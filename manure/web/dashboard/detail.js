@@ -45,7 +45,7 @@ var MISSING = {
 export function createDetail(ctx, catalogue) {
   var document = ctx.document, window = ctx.window, $ = ctx.$, setText = ctx.setText, element = ctx.element, apiFetch = ctx.apiFetch;
   var overlays = ctx.overlays, deleting = ctx.deleting, accessMutations = ctx.accessMutations;
-  var readRoute = catalogue.readRoute, routeHash = catalogue.routeHash, renderList = catalogue.renderList,
+  var readRoute = catalogue.readRoute, routeIs = catalogue.routeIs, routeHash = catalogue.routeHash, renderList = catalogue.renderList,
     invalidateCatalogue = catalogue.invalidateCatalogue, failVisible = catalogue.failVisible;
   var dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   var section = $("detail-section");
@@ -86,6 +86,8 @@ export function createDetail(ctx, catalogue) {
     $("detail-expired-link").hidden = !missing.expired;
   }
   function currentRouteId() { return readRoute().id; }
+  // An answer read for an artifact's page is rendered only while the workspace's route is that page (catalogue.routeIs).
+  function onPage(id) { return routeIs(function (route) { return route.id === id; }); }
   function notifier(boxId, textId, actionsId) {
     // kind: null (hide) | "info" | "warn" | "danger"; reload: show the reload action.
     return function (kind, text, reload) {
@@ -253,14 +255,14 @@ export function createDetail(ctx, catalogue) {
     updateDetailActions();
     $("dashboard-section").hidden = true; section.hidden = false;
     apiFetch(current.artifact(id)).then(function (info) {
-      if (epoch !== ctx.sessionEpoch || generation !== detailGeneration) { return; }
+      if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || !onPage(id)) { return; }
       renderDetail(info, id);
       if (accessMutations.has(id)) { accessNotice("info", "An access or password update is still in progress. Wait for its status to be refreshed.", false); }
       if (opening) { handOff(id, info); }
       loadFiles();
       if (info.state !== "ready") { loadProgress(id, generation, epoch); }
     }).catch(function (error) {
-      if (epoch !== ctx.sessionEpoch || generation !== detailGeneration) { return; }
+      if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || !onPage(id)) { return; }
       currentDetailId = null; currentDetailInfo = null;
       var label = errorLabel(error);
       // The artifact is gone: no list may keep showing it (or the retrieval evidence that matched it).
@@ -277,13 +279,13 @@ export function createDetail(ctx, catalogue) {
     var epoch = ctx.sessionEpoch;
     manifest = null; renderManifest();
     apiFetch(current.manifest(id)).then(function (body) {
-      if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || id !== currentDetailId) { return; }
+      if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || id !== currentDetailId || !onPage(id)) { return; }
       if (!Array.isArray(body.files) || !body.files.every(function (file) { return typeof file.path === "string" && (file.kind === "file" || file.kind === "dir"); })) { throw new Error("bad-response"); }
       manifest = { id: id, files: body.files.slice().sort(function (a, b) { return a.path < b.path ? -1 : a.path > b.path ? 1 : 0; }) };
       if (!folderExists(folder)) { folder = ""; replaceFolderRoute(); }
       renderManifest();
     }).catch(function (error) {
-      if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || id !== currentDetailId) { return; }
+      if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || id !== currentDetailId || !onPage(id)) { return; }
       renderManifest();
       $("manifest-skeleton").hidden = true;
       $("manifest-foot").dataset.state = "error";
@@ -295,7 +297,7 @@ export function createDetail(ctx, catalogue) {
   // One snapshot of an unfinished upload's received bytes (Reload reads it again).
   function loadProgress(id, generation, epoch) {
     apiFetch(current.uploadStatus(id)).then(function (status) {
-      if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || id !== currentDetailId) { return; }
+      if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || id !== currentDetailId || !onPage(id)) { return; }
       if (status.artifact_id !== id || !Array.isArray(status.files)) { throw new Error("bad-response"); }
       var total = 0, received = 0;
       status.files.forEach(function (file) { total += Number(file.size); received += Number(file.received_bytes); });
@@ -306,7 +308,7 @@ export function createDetail(ctx, catalogue) {
       setText("upload-progress-text", percent + " %");
       $("upload-progress").hidden = false;
     }).catch(function (error) {
-      if (epoch === ctx.sessionEpoch && generation === detailGeneration && id === currentDetailId) { setText("upload-received", "Upload progress is unavailable (" + errorLabel(error) + "). "); }
+      if (epoch === ctx.sessionEpoch && generation === detailGeneration && id === currentDetailId && onPage(id)) { setText("upload-received", "Upload progress is unavailable (" + errorLabel(error) + "). "); }
     });
   }
 

@@ -1,0 +1,322 @@
+// An answer of the dashboard and the route it was asked for (app.js routeIs and pumpRead; detail.js showDetail,
+// loadFiles, loadProgress), over the real API. Runnable alone: `node response-address.mjs < payload.json` (payload
+// from test_browser_response_address.py). Answers are held in the page (test-only); credentials arrive over stdin and
+// never appear in the output.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+let raw = "";
+for await (const chunk of process.stdin) raw += chunk;
+const input = JSON.parse(raw);
+const { chromium } = createRequire(path.join(input.core, "package.json"))("playwright-core");
+const browser = await chromium.launch({ executablePath: input.browser, args: ["--no-sandbox", "--no-proxy-server", `--host-resolver-rules=${input.resolver}`] });
+// The list's page of catalogue rows (app.js PAGE_LIMIT).
+const PAGE = 25;
+const ALPHA = Object.keys(input.alpha).sort();
+const BETA = Object.keys(input.beta).sort();
+const [ALPHA_NAME, ALPHA_ID] = Object.entries(input.alpha)[0];
+const [BETA_NAME, BETA_ID] = Object.entries(input.beta)[0];
+// The expression every case leaves for, and the one of the artifacts whose list has a further page.
+const OTHER = "mode:catalogue beta";
+const PAGED = "mode:catalogue gamma";
+const FURTHER_PAGE = "ListArtifacts after the first page";
+const results = [];
+
+const check = async (name, run) => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  try {
+    const page = await context.newPage();
+    const problems = [];
+    page.on("pageerror", (error) => problems.push("pageerror: " + error.message));
+    page.on("console", (message) => { if (/Content Security Policy/i.test(message.text())) problems.push("console: " + message.text()); });
+    page.on("dialog", (dialog) => { problems.push("native dialog: " + dialog.type()); dialog.dismiss().catch(() => {}); });
+    await page.addInitScript((further) => {
+      // hold: the request whose next answer is held (null: none): a command, or FURTHER_PAGE for a list's page after
+      // its first, which "ListArtifacts" does not name. The request is sent and answered, and the dashboard is handed
+      // the answer at once; reading its body, the last thing the dashboard waits for, completes when the case calls
+      // release (null: nothing is held). A release in the task that changes the address therefore reaches the
+      // dashboard after the address changed and before `hashchange`, as an answer does that arrives in between.
+      // sent: the requests sent; records: what the workspace showed after each change, with the address at that moment,
+      // and each `hashchange` before the dashboard handles it (this listener is added before the dashboard's).
+      const state = window.__answers = { hold: null, release: null, sent: [], records: [] };
+      const shown = () => ({
+        address: location.hash,
+        status: document.querySelector("#list-status").textContent,
+        names: [...document.querySelectorAll('#catalogue-table a[data-action="details"], #result-cards a[data-action="details"]')].map((link) => link.textContent),
+        empty: !document.querySelector("#empty-state").hidden,
+        artifact: document.querySelector('[data-view="artifact"]').hidden ? null : document.querySelector('[data-view="artifact"] h1').textContent,
+        files: [...document.querySelectorAll('[data-list="manifest"] > tr')].map((row) => row.dataset.path),
+        progress: document.querySelector("#upload-received").textContent,
+      });
+      state.watch = () => new MutationObserver(() => state.records.push(shown()))
+        .observe(document.querySelector("#main"), { subtree: true, childList: true, characterData: true, attributes: true });
+      window.addEventListener("hashchange", () => state.records.push({ hashchange: location.hash }));
+      const original = window.fetch.bind(window);
+      window.fetch = (url, options) => {
+        let envelope = null;
+        try { envelope = JSON.parse(options?.body || "null"); } catch (_) { envelope = null; }
+        const command = new URL(String(url), location.href).pathname === "/api/current" ? envelope?.command ?? null : null;
+        if (command === null) return original(url, options);
+        const kind = command.ListArtifacts && command.ListArtifacts.query.cursor != null ? further : Object.keys(command)[0];
+        state.sent.push(kind);
+        if (state.hold !== kind) return original(url, options);
+        state.hold = null;
+        return original(url, options).then(async (answer) => {
+          const body = await answer.text();
+          const held = new Response(body, { status: answer.status, headers: { "Content-Type": "application/json" } });
+          held.text = () => new Promise((resolve) => { state.release = () => resolve(body); });
+          return held;
+        });
+      };
+    }, FURTHER_PAGE);
+    await page.goto(input.base + "/", { waitUntil: "domcontentloaded" });
+    await page.locator("[data-account-login] input[name=login]").fill(input.login);
+    await page.locator("[data-account-login] input[name=password]").fill(input.loginPassword);
+    await page.locator("[data-account-login] button[type=submit]").click();
+    await page.getByRole("button", { name: input.userId }).waitFor();
+    await settled(page, "the list of the first view", page.waitForFunction(() => / loaded/.test(document.querySelector("#list-status").textContent)));
+    await page.evaluate(() => window.__answers.watch());
+    await run(page);
+    assert.deepEqual(problems, []);
+    results.push({ name, ok: true });
+  } catch (error) {
+    results.push({ name, ok: false, error: error.message.split("\n").slice(0, 8).join(" ") });
+  } finally { await context.close(); }
+};
+// Waits name what they waited for and what the page showed instead.
+const settled = async (page, what, wait) => {
+  try { await wait; }
+  catch (error) {
+    const shown = await page.evaluate(() => ({ hash: location.hash, status: document.querySelector("#list-status").textContent,
+      names: document.querySelectorAll('#catalogue-table a[data-action="details"], #result-cards a[data-action="details"]').length,
+      artifact: document.querySelector('[data-view="artifact"]').hidden ? null : document.querySelector('[data-view="artifact"] h1').textContent,
+      held: window.__answers.release !== null }));
+    throw new Error(`${what}: page shows ${JSON.stringify(shown)}: ${error.message.split("\n")[0]}`);
+  }
+};
+const address = (view, expression) => "#/" + view + "?query=" + encodeURIComponent(expression);
+const artifactAddress = (id) => "#/artifact/" + id;
+const query = (page) => page.getByRole("combobox", { name: "Search artifacts" });
+const statusText = (page) => page.locator("#list-status").textContent();
+const names = async (page) => (await page.locator('#catalogue-table a[data-action="details"], #result-cards a[data-action="details"]').allTextContents()).sort();
+const records = (page) => page.evaluate(() => window.__answers.records);
+const sent = (page, request) => page.evaluate((wanted) => window.__answers.sent.filter((kind) => kind === wanted).length, request);
+// The view of a list: the navigation entry leads to it.
+const enter = async (page, view) => {
+  await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: view === "search" ? "Search" : "Artifacts", exact: true }).click();
+  await page.locator(`[data-view="${view === "search" ? "search" : "catalogue"}"]`).waitFor({ state: "visible" });
+};
+const apply = async (page, expression) => {
+  await query(page).fill(expression);
+  await query(page).press("Enter");
+};
+// The next answer of a request is held; what the workspace showed before is of no interest to the case.
+const hold = (page, request) => page.evaluate((wanted) => {
+  window.__answers.hold = wanted; window.__answers.release = null; window.__answers.records.length = 0;
+}, request);
+const held = (page) => settled(page, "a held answer", page.waitForFunction(() => window.__answers.release !== null));
+// One task changes the address and completes the held answer.
+const releaseAt = (page, next) => page.evaluate((hash) => { location.hash = hash; window.__answers.release(); }, next);
+// The list (rows or cards) of exactly these artifacts, loaded.
+const listed = (page, wanted) => settled(page, `the list of ${JSON.stringify(wanted)}`, page.waitForFunction((expected) => {
+  const shown = [...document.querySelectorAll('#catalogue-table a[data-action="details"], #result-cards a[data-action="details"]')].map((link) => link.textContent).sort();
+  return JSON.stringify(shown) === JSON.stringify(expected) && / loaded$| hits · /.test(document.querySelector("#list-status").textContent);
+}, wanted));
+// A list view that is shown and no longer waits for an answer.
+const idleList = async (page, view) => {
+  await page.locator(`[data-view="${view === "search" ? "search" : "catalogue"}"]`).waitFor({ state: "visible" });
+  await settled(page, "a list that waits for no answer", page.waitForFunction(() =>
+    document.querySelector("#catalogue-table").getAttribute("aria-busy") === "false" && document.querySelector("#result-cards").getAttribute("aria-busy") === "false"));
+};
+const artifactShown = (page, name) => settled(page, `the page of ${name}`, page.getByRole("heading", { level: 1, name, exact: true }).waitFor());
+// What the workspace showed while the address was `at` that only the held answer could put there (none: []).
+const renderedUnder = async (page, at, rendered, what) => (await records(page)).filter((record) => record.address === at && rendered(record)).slice(0, 1)
+  .map((record) => `${what} was rendered under ${at}: ${JSON.stringify({ status: record.status, artifacts: record.names.length, artifact: record.artifact, files: record.files, progress: record.progress })}`);
+const toEnd = (page) => page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
+
+for (const [what, view, expression, command] of [
+  ["the list", "artifacts", "mode:catalogue alpha", "ListArtifacts"],
+  ["the cards", "search", "mode:catalogue alpha", "ListArtifacts"],
+  ["the ranked list", "artifacts", "mode:lexical alpha", "Search"],
+  ["the ranked cards", "search", "mode:lexical alpha", "Search"]]) {
+  await check(`an answer of ${what} is not rendered under the address of another expression`, async (page) => {
+    await enter(page, view);
+    await hold(page, command);
+    await apply(page, expression);
+    await held(page);
+    const next = address(view, OTHER);
+    await releaseAt(page, next);
+    await listed(page, BETA);
+    assert.deepEqual(await renderedUnder(page, next, (record) => record.names.some((name) => ALPHA.includes(name)), `the answer of ${expression}`), []);
+  });
+}
+
+// The first page of the list that has a further one. The list that was shown before may have a page of rows as well:
+// the status is the one of this expression's first page.
+const firstPage = async (page) => {
+  await apply(page, PAGED);
+  await settled(page, "the first page", page.waitForFunction(([count, expression]) => document.querySelectorAll("#artifact-list > tr").length === count &&
+    new URLSearchParams(location.hash.split("?")[1]).get("query") === expression && document.querySelector("#list-status").textContent === count + " loaded · more available", [PAGE, PAGED]));
+};
+// Back shows the rows that were loaded (the page after them may follow at once).
+const backToRows = async (page) => {
+  await page.goBack();
+  await page.locator('[data-view="catalogue"]').waitFor({ state: "visible" });
+  await settled(page, "the rows that were loaded", page.waitForFunction(([count, expression]) => document.querySelectorAll("#artifact-list > tr").length >= count &&
+    new URLSearchParams(location.hash.split("?")[1]).get("query") === expression, [PAGE, PAGED]));
+};
+// The list continues after the rows that were loaded, to its end.
+const continues = async (page) => {
+  await toEnd(page);
+  await settled(page, "the whole list", page.waitForFunction((count) => document.querySelectorAll("#artifact-list > tr").length === count, input.paged));
+  assert.equal(await statusText(page), `All ${input.paged} artifacts loaded`);
+  assert.equal(new Set(await names(page)).size, input.paged, "no duplicates");
+};
+
+await check("a further page of one expression is not rendered under the address of another, and the rows before it are kept", async (page) => {
+  await firstPage(page);
+  await hold(page, FURTHER_PAGE);
+  await toEnd(page);
+  await held(page);
+  const next = address("artifacts", OTHER);
+  await releaseAt(page, next);
+  await listed(page, BETA);
+  assert.deepEqual(await renderedUnder(page, next, (record) => record.names.length > PAGE, `a further page of ${PAGED}`), []);
+  // The discarded page lost nothing: Back shows the rows that were loaded, and the list continues after them.
+  await backToRows(page);
+  await continues(page);
+});
+
+await check("a further page discarded because an artifact was opened from a row leaves the rows and the place: Back returns to them", async (page) => {
+  await firstPage(page);
+  await hold(page, FURTHER_PAGE);
+  await toEnd(page);
+  await held(page);
+  // One task opens the artifact of the first row and completes the held page.
+  const opened = await page.evaluate(() => {
+    const link = document.querySelector('#artifact-list a[data-action="details"]');
+    link.click(); window.__answers.release();
+    return { id: link.dataset.artifactId, name: link.textContent };
+  });
+  await artifactShown(page, opened.name);
+  assert.deepEqual(await renderedUnder(page, await page.evaluate(() => location.hash), (record) => record.names.length > PAGE, `a further page of ${PAGED}`), []);
+  await backToRows(page);
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.artifactId), opened.id, "focus returns to the row the artifact was opened from");
+  await continues(page);
+});
+
+await check("an answer discarded because the address left the list settles nothing: the list loads when it is shown again", async (page) => {
+  // Leaves the list for the Upload view in the task that completes the held answer, and comes back.
+  const leaveAndReturn = async (command, expression) => {
+    await hold(page, command);
+    await apply(page, expression);
+    await held(page);
+    await releaseAt(page, "#/upload");
+    await page.getByRole("heading", { name: "Upload", exact: true }).waitFor();
+    const withoutMatches = (await records(page)).some((record) => record.address === "#/upload" && record.empty);
+    await page.goBack();
+    await idleList(page, "artifacts");
+    return `${expression}: ${await statusText(page)}, ${(await names(page)).length} artifacts${withoutMatches ? ", after a list without matches was shown" : ""}`;
+  };
+  // A ranked query whose answer was discarded waits for Search, as one that was left before its answer came.
+  assert.deepEqual([await leaveAndReturn("ListArtifacts", "mode:catalogue alpha"), await leaveAndReturn("Search", "mode:lexical alpha")],
+    [`mode:catalogue alpha: All ${ALPHA.length} artifacts loaded, ${ALPHA.length} artifacts`, "mode:lexical alpha: Not searched, 0 artifacts"]);
+});
+
+await check("an artifact's page is not rendered under the address of another artifact or of the list", async (page) => {
+  const rendered = [];
+  await hold(page, "GetArtifact");
+  await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(ALPHA_ID));
+  await held(page);
+  await releaseAt(page, artifactAddress(BETA_ID));
+  await artifactShown(page, BETA_NAME);
+  rendered.push(...await renderedUnder(page, artifactAddress(BETA_ID), (record) => record.artifact === ALPHA_NAME, `the page of ${ALPHA_NAME}`));
+  await hold(page, "GetArtifact");
+  await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(ALPHA_ID));
+  await held(page);
+  await releaseAt(page, "#/artifacts");
+  await idleList(page, "artifacts");
+  rendered.push(...await renderedUnder(page, "#/artifacts", (record) => record.artifact === ALPHA_NAME, `the page of ${ALPHA_NAME}`));
+  assert.deepEqual(rendered, []);
+});
+
+await check("an artifact's manifest and upload progress are not rendered under the address of another artifact", async (page) => {
+  const rendered = [];
+  await hold(page, "GetManifest");
+  await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(ALPHA_ID));
+  await held(page);
+  await artifactShown(page, ALPHA_NAME);
+  await releaseAt(page, artifactAddress(BETA_ID));
+  await artifactShown(page, BETA_NAME);
+  await page.getByRole("table", { name: "Content manifest" }).getByText("beta-notes.txt", { exact: true }).waitFor();
+  rendered.push(...await renderedUnder(page, artifactAddress(BETA_ID), (record) => record.files.includes("alpha-notes.txt"), `the manifest of ${ALPHA_NAME}`));
+  await hold(page, "GetUploadStatus");
+  await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(input.uploading));
+  await held(page);
+  await releaseAt(page, artifactAddress(ALPHA_ID));
+  await artifactShown(page, ALPHA_NAME);
+  rendered.push(...await renderedUnder(page, artifactAddress(ALPHA_ID), (record) => record.progress !== "", "the upload progress of the unfinished artifact"));
+  assert.deepEqual(rendered, []);
+});
+
+await check("an answer released in the task that respells the address of its own route is rendered at once, and the list is not requested again", async (page) => {
+  const before = async (rendered, hash) => {
+    await settled(page, "hashchange", page.waitForFunction((wanted) => window.__answers.records.some((record) => record.hashchange === wanted), hash));
+    const seen = await records(page);
+    const at = seen.findIndex(rendered);
+    assert.ok(at !== -1 && at < seen.findIndex((record) => record.hashchange === hash), `the answer was rendered before hashchange: ${JSON.stringify(seen.map((record) => record.hashchange ?? record.address))}`);
+  };
+  await hold(page, "ListArtifacts");
+  await apply(page, "mode:catalogue alpha");
+  await held(page);
+  const requests = await sent(page, "ListArtifacts");
+  const respelled = await page.evaluate(() => location.hash) + "&again=1";
+  await releaseAt(page, respelled);
+  await listed(page, ALPHA);
+  await before((record) => record.address === respelled && record.names.length === ALPHA.length, respelled);
+  assert.equal(await sent(page, "ListArtifacts"), requests, "the list was not requested again");
+  await hold(page, "GetArtifact");
+  await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(ALPHA_ID));
+  await held(page);
+  await releaseAt(page, artifactAddress(ALPHA_ID) + "?again=1");
+  await artifactShown(page, ALPHA_NAME);
+  await before((record) => record.address === artifactAddress(ALPHA_ID) + "?again=1" && record.artifact === ALPHA_NAME, artifactAddress(ALPHA_ID) + "?again=1");
+});
+
+await check("the list that follows a delete on an artifact's page loads, also when its expression was spelled otherwise than the dashboard writes it", async (page) => {
+  // `expired:false` repeats a default: the dashboard writes this expression as `mode:catalogue doomed`, and so the
+  // address of the list after the delete, which no navigation handles.
+  await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(input.doomed) + "?query=" + encodeURIComponent("expired:false doomed"));
+  await artifactShown(page, "address doomed");
+  await page.getByRole("button", { name: "Delete artifact…", exact: true }).click();
+  await page.getByRole("dialog", { name: "Delete artifact?" }).getByRole("button", { name: "Delete artifact", exact: true }).click();
+  await idleList(page, "artifacts");
+  assert.equal(await page.evaluate(() => location.hash), "#/artifacts?query=mode%3Acatalogue+doomed");
+  assert.equal(await statusText(page), "No matches");
+});
+
+await check("an answer that arrives while an account page is open is there on return, in the Search view as in the Artifacts view", async (page) => {
+  const variants = [["search", "mode:catalogue alpha", "ListArtifacts", `All ${ALPHA.length} artifacts loaded`],
+    ["search", "mode:lexical alpha", "Search", `${ALPHA.length} hits · lexical`],
+    ["artifacts", "mode:catalogue alpha", "ListArtifacts", `All ${ALPHA.length} artifacts loaded`]];
+  const onReturn = [];
+  for (const [view, expression, command] of variants) {
+    await enter(page, view);
+    await hold(page, command);
+    await apply(page, expression);
+    await held(page);
+    await page.getByRole("button", { name: input.userId }).click();
+    await page.getByRole("menuitem", { name: "Access tokens" }).click();
+    await page.getByRole("heading", { name: "Access tokens", exact: true }).waitFor();
+    await page.evaluate(() => window.__answers.release());
+    await page.goBack();
+    await idleList(page, view);
+    onReturn.push(`#/${view} ${expression}: ${await statusText(page)}, ${(await names(page)).length} artifacts`);
+  }
+  assert.deepEqual(onReturn, variants.map(([view, expression, _command, status]) => `#/${view} ${expression}: ${status}, ${ALPHA.length} artifacts`));
+});
+
+await browser.close();
+process.stdout.write(JSON.stringify(results));
+process.exitCode = results.some((result) => !result.ok) ? 1 : 0;
