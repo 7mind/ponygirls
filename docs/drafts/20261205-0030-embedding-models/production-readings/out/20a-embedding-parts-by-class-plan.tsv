@@ -1,0 +1,29 @@
+QUERY PLAN
+Sort  (cost=3764076.51..3764077.01 rows=200 width=56)
+  Sort Key: classed.class
+  CTE classed
+    ->  Hash Left Join  (cost=3784.71..3746081.11 rows=653991 width=36)
+          Hash Cond: (j.session_id = s.id)
+          ->  Hash Join  (cost=3264.30..65058.38 rows=653991 width=315)
+                Hash Cond: (k.job_id = j.id)
+                ->  Seq Scan on ch_index_checkpoints k  (cost=0.00..60077.24 rows=653991 width=271)
+                      Filter: (stage = 'Embedding'::text)
+                ->  Hash  (cost=2478.58..2478.58 rows=62858 width=60)
+                      ->  Seq Scan on ch_jobs j  (cost=0.00..2478.58 rows=62858 width=60)
+          ->  Hash  (cost=361.29..361.29 rows=12729 width=20)
+                ->  Seq Scan on ch_sources s  (cost=0.00..361.29 rows=12729 width=20)
+          SubPlan 2
+            ->  Hash Left Join  (cost=3784.71..7736.68 rows=1 width=50)
+                  Hash Cond: (rj.session_id = rs.id)
+                  Filter: (((rs.id IS NOT NULL) AND ((rj.run_id <> r.run_id) OR (rj.state = 'Complete'::text) OR ((rj.state = 'Failed'::text) AND (rj.revision < rs.revision)))) IS NOT TRUE)
+                  ->  Hash Left Join  (cost=3264.30..7007.73 rows=79399 width=110)
+                        Hash Cond: (r.job_id = rj.id)
+                        ->  Seq Scan on ch_index_checkpoint_refs r  (cost=0.00..3534.99 rows=79399 width=82)
+                        ->  Hash  (cost=2478.58..2478.58 rows=62858 width=60)
+                              ->  Seq Scan on ch_jobs rj  (cost=0.00..2478.58 rows=62858 width=60)
+                  ->  Hash  (cost=361.29..361.29 rows=12729 width=20)
+                        ->  Seq Scan on ch_sources rs  (cost=0.00..361.29 rows=12729 width=20)
+  ->  HashAggregate  (cost=17984.75..17987.75 rows=200 width=56)
+        Group Key: classed.class
+        ->  CTE Scan on classed  (cost=0.00..13079.82 rows=653991 width=36)
+(27 rows)
