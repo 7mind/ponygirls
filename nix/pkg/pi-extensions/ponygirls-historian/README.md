@@ -358,17 +358,18 @@ is not bounded by characters. A request that takes longer than 600 seconds is ca
 The pinned Codex adapter does **not** send an output limit on the wire. For it the
 600-second deadline and the answer's character bound are the operative safeguards.
 
-A batch holds at most 48 events. An attempt that fails as `output-truncated`, `output-limit`, `deadline` or
+A batch holds at most 48 events. An attempt that fails as `output-truncated`, `output-limit` or
 `context-capacity` on a batch of more than one event did not fit: the next attempt follows at once with at most half
 as many events. That failure has its receipt and the status line `Batch limit: K of 48 events (an answer did not fit)`;
 it is not counted in the streak, sets no error and is not notified. Every committed batch doubles the limit again, up
 to 48, and applied settings restore it. With a single event such a failure counts like any other.
 
-Any other failed attempt is retried after 10 seconds, a second one in a row after 20 seconds, and from the third on
-every 10 minutes, for as long as evidence is pending and Historian is on. A validated and committed attempt or applied
-settings end the streak. A failure is notified when it starts a streak or differs from the failure before it; a
+Any other failed attempt, a `deadline` among them, is retried after 10 seconds, a second one in a row after 20
+seconds, and from the third on every 10 minutes, for as long as evidence is pending and Historian is on. A validated
+and committed attempt or applied settings end the streak. A failure is notified when it starts a streak or differs from the failure before it; a
 repeated one updates the status only. The status text reads `failed attempts in a row: N; next attempt in 2m14s`, and
-the error row keeps the message of the last failure.
+the error row keeps the message of the last failure. An attempt whose receipt cannot be stored schedules no retry:
+the error row shows the storage error, and applied settings or a restart resume.
 
 ## Evidence and limitations
 
