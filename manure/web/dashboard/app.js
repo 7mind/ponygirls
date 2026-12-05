@@ -129,8 +129,9 @@ function expressionInput(input, list, change, compositionChange) {
   var listCache = new Map();
   var dragDepth = 0;
   var state = readRoute().state;
-  // The list view that holds the applied expression and the loaded rows: the one the address names, or was shown last.
-  var listView = isList(readRoute().view) ? readRoute().view : "catalogue";
+  // The list view that holds the applied expression and the loaded rows: the one the address belongs to (listOf), or
+  // was shown last.
+  var listView = listOf(readRoute()) === null ? "catalogue" : listOf(readRoute());
   // Where each list view was last: its navigation entry returns there.
   var listAddresses = Object.assign({}, LIST_ROUTES);
   var dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -258,11 +259,25 @@ function expressionInput(input, list, change, compositionChange) {
     var expression = [params.get("query"),parts.join(" ")].filter(function (value) { return value; }).join(" ");
     try {
       if (params.getAll("query").length > 1) { throw new current.ExpressionError("Duplicate query URL parameter.",0,expression.length); }
-      return { view: address.view, id: address.id, state: parseExpression(expression), error: null, expression: expression };
+      return { view: address.view, id: address.id, state: appliedState(address.view, parseExpression(expression), expression), error: null, expression: expression };
     }
     catch (error) { return { view: address.view, id: address.id, state: parseExpression(""), error: error, expression: expression }; }
   }
   function isList(name) { return Object.hasOwn(LISTS, name); }
+  // In the Search view nothing applied means nothing requested. An expression that is not blank but compiles to the
+  // defaults (sort:created_at, expired:false) asks for the whole catalogue and must stay distinct from the empty one:
+  // there it is held, and so written to the field and the address, with its mode explicit (mode:catalogue).
+  function appliedState(presentation, value, expression) {
+    return presentation === "search" && expression.trim() !== "" && JSON.stringify(value) === EMPTY_KEY ? Object.assign({}, value, { modeExplicit: true }) : value;
+  }
+  // The list view an artifact page was opened from is recorded with its history entry (openArtifact): Back, Forward and
+  // a reload keep it. An artifact address opened afresh has none and belongs to the catalogue.
+  function artifactOrigin() {
+    var entry = window.history.state;
+    return entry !== null && typeof entry === "object" && isList(entry.origin) ? entry.origin : "catalogue";
+  }
+  // The list view a route belongs to: its own for a list view, its origin for an artifact page, none (null) otherwise.
+  function listOf(route) { return isList(route.view) ? route.view : route.id !== null ? artifactOrigin() : null; }
   // What loaded rows, a submission and a remembered list belong to: a presentation and an applied expression.
   function listKey(presentation, value) { return presentation + " " + JSON.stringify(value); }
   function appliedKey() { return listKey(listView, state); }
@@ -282,7 +297,7 @@ function expressionInput(input, list, change, compositionChange) {
     }
     markNav(navName(name));
   }
-  // An artifact page belongs to the list view it was opened from (after a reload: the catalogue).
+  // An artifact page belongs to the list view it was opened from (artifactOrigin).
   function navName(name) { return name === "detail" ? LISTS[listView].nav : isList(name) ? LISTS[name].nav : name; }
   function plainClick(event) { return event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey; }
   function markNav(current) {
@@ -458,8 +473,8 @@ function expressionInput(input, list, change, compositionChange) {
       }
       return;
     }
-    // The address of an artifact page names no list view: the page continues the one shown last.
-    var routeList = route.id === null ? route.view : listView;
+    // An artifact page's expression belongs to the list view of its origin, never to the other one.
+    var routeList = listOf(route);
     var changed = routeList !== listView || JSON.stringify(route.state) !== JSON.stringify(state);
     var currentDraft = keepDraft === true || !changed ? $("filter-text").value : null;
     var restored = null;
@@ -528,12 +543,17 @@ function expressionInput(input, list, change, compositionChange) {
       if (target !== null) { target.focus({ preventScroll: true }); }
     }
   }
-  function openFromList(event, id) {
-    if (!plainClick(event)) { return; }
-    event.preventDefault();
+  // Opens an artifact's page from the list view shown and records that view as the origin of the new history entry.
+  function openArtifact(id) {
     listPlace = { pendingFocus: id };
     detailFromList = true;
     window.location.hash = routeHash(id);
+    window.history.replaceState({ origin: listView }, "", window.location.href);
+  }
+  function openFromList(event, id) {
+    if (!plainClick(event)) { return; }
+    event.preventDefault();
+    openArtifact(id);
   }
 
   // ── Session ────────────────────────────────────────────────────────────
@@ -556,7 +576,7 @@ function expressionInput(input, list, change, compositionChange) {
     // session boundary remove applied queries, owner filters and unsent input.
     if (hadAccount) { window.history.replaceState(null, "", "#/artifacts"); }
     state = readRoute().state;
-    listView = isList(readRoute().view) ? readRoute().view : "catalogue";
+    listView = listOf(readRoute()) === null ? "catalogue" : listOf(readRoute());
     listAddresses = Object.assign({}, LIST_ROUTES);
     updateControls();
     summaries = []; searchPage = null; submittedKey = null; queuedRead = null; loadedKey = ""; nextCursor = null; listError = false;
@@ -770,7 +790,7 @@ function expressionInput(input, list, change, compositionChange) {
     menu.append(
       item_("Copy ID", "copy", "copy-id", function () { overlays.copyText("Artifact ID · " + label, id, "Artifact ID copied"); }),
       item_("Copy content link", "link", "copy-link-menu", function () { copyLink(item, label); }),
-      item_("Details", "info", "details-menu", function () { listPlace = { pendingFocus: id }; detailFromList = true; window.location.hash = routeHash(id); }),
+      item_("Details", "info", "details-menu", function () { openArtifact(id); }),
       element("div", null, "menu-sep"), remove);
     anchor.append(more, menu);
     hover.append(copy, anchor);
@@ -1097,7 +1117,7 @@ function expressionInput(input, list, change, compositionChange) {
   $("list-form").addEventListener("submit", function (event) {
     event.preventDefault();
     if (composing || event.isComposing || pointerCompositionBlocked) { return; }
-    try { navigateList(listView, draftState(), true); }
+    try { navigateList(listView, appliedState(listView, draftState(), $("filter-text").value), true); }
     catch (error) { updateDraft(); $("filter-text").focus(); $("filter-text").setSelectionRange(error.start,error.end); }
   });
   var queryEditor = expressionInput($("filter-text"), $("query-suggestions"), updateDraft, function (active) { composing = active; updateDraft(); });
