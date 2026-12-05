@@ -148,7 +148,7 @@ describe('the native server', () => {
       '1:0001-initial');
     assert.equal(await sql("SELECT to_regclass('public.participants') IS NOT NULL"), 't');
     // The search index's tables, by the shared retrieval library's own ledger.
-    assert.equal(await sql("SELECT string_agg(version::text, ',' ORDER BY version) FROM pony_retrieval_migrations"), '1,2,3,4');
+    assert.equal(await sql("SELECT string_agg(version::text, ',' ORDER BY version) FROM pony_retrieval_migrations"), '1,2,3,4,5');
   });
 
   it('serves: health is open, an operation without a valid token is refused, one with a token is answered', async () => {

@@ -3,7 +3,7 @@ package chronicle
 import chronicle.api.*
 import io.circe.Json
 import java.util.UUID
-import ponygirls.retrieval.{CandidateSql,RetrievalMode}
+import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode}
 import scala.concurrent.duration.*
 import scala.util.Try
 
@@ -377,9 +377,11 @@ final class SearchManyMatchesTest extends munit.FunSuite {
 
   test("specified: the count is taken once a search and its choice holds for both passes of a hybrid search") { database { (store,searches) =>
     // SemanticLegBudgetTest's device: pieces of another owner nearest the query, more than a first pass of one tuple
-    // meets, so that the semantic leg comes back short and is run again, exactly.
+    // meets, so that the semantic leg comes back short and is run again, exactly. As there, each of the two hidden
+    // sessions has `CandidatePolicy.efSearch` pieces: with 200 each and the constant at 1,000 the first pass was whole.
     def turned(theta: Double,turn: Double): List[Double] = List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
-    (0 until 2).foreach(n => session(store,"c",s"passes-hidden-$n",List.tabulate(200)(index => s"hidden piece $index"),vector=index => turned(0.002+0.0002*(n*200+index),index*2.399)))
+    val hidden=CandidatePolicy.efSearch
+    (0 until 2).foreach(n => session(store,"c",s"passes-hidden-$n",List.tabulate(hidden)(index => s"hidden piece $index"),vector=index => turned(0.002+0.08*(n*hidden+index)/(2*hidden),index*2.399)))
     val own=session(store,"a","passes-own",List(holding(1,"first"),holding(2,"second"),holding(3,"third")),vector=index => turned(0.3+0.001*index,index*2.399))
     store.db.transaction(c => Sql.exec(c,"ANALYZE"))
     val budget=SemanticLegBudget(1,50,10000,64,5000)

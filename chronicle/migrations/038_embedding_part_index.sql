@@ -7,7 +7,7 @@
 -- nothing is promised of the other scans, which can meet decisions while the selection uses the index, nor of a table
 -- on which the planner prefers the heap. A removal that removes nothing reads no accepted value, whatever its plan.
 -- The build reads the table's main heap, not the accepted values (those are out of line), under the table's SHARE
--- lock. A start reaches this only when the index exists or the heap was small when the start began
+-- lock. A start reaches this only when the index exists or the heap is small immediately before it
 -- (Database.startupEmbeddingPartIndexBytes); a larger archive gets the index from the operator's concurrent build
 -- first (docs/operations.md, "Embedding parts of ended runs").
 -- Runs at every start; idempotent; DDL only. No rollback script: the previous release runs with the index.
