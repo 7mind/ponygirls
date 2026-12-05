@@ -1,6 +1,6 @@
 package blabber
 
-import blabber.IndexStartContract.{Process, Store}
+import blabber.IndexStartContract.{Job, Process, Store}
 import blabber.retrieval.SearchIndex
 import blabber.storage.PostgresBlabberStorage
 import blabber.support.{NoAccounts, PostgresAdapter}
@@ -41,6 +41,17 @@ final class PostgresIndexStartSuite extends IndexStartContract {
       }
       def history: IO[List[AdoptedManifest]] = database.transaction(c => ledger.on(c).history(ManifestLedger.MaxHistory))
       def jobs: IO[Vector[String]] = database.transaction(texts(_, "pony_retrieval_jobs"))
+      def indexing: IO[Vector[Job]] = database.transaction { c =>
+        Using.resource(c.prepareStatement("SELECT id, profile, state, attempts FROM pony_retrieval_jobs ORDER BY source_id, epoch")) { statement =>
+          Using.resource(statement.executeQuery()) { result =>
+            val out = Vector.newBuilder[Job]
+            while (result.next()) out += Job(result.getString("id"), result.getString("profile"), result.getString("state"), result.getInt("attempts"))
+            out.result()
+          }
+        }
+      }
+      val queued = "Queued"
+      val complete = "Complete"
       def published: IO[Vector[String]] = database.transaction(c => texts(c, "pony_retrieval_generations") ++ texts(c, "pony_retrieval_chunks"))
       def profiles: IO[Int] = database.transaction(texts(_, "pony_retrieval_profiles").size)
       def adopt(manifest: EmbeddingManifest, at: Instant): IO[Unit] = database.transaction { c =>

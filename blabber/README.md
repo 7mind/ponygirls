@@ -574,7 +574,9 @@ meaning with a configured embedding endpoint (design section 8; rulings R37 to R
     not come up, and it does not come up without semantic search instead: `blabber failure stage=manifest
     code=model-identity-unknown error=RetrievalError message="the embedding service did not report its manifest
     (<code>) and none is saved"`, exit 1. A configuration of the endpoint that cannot be used fails the start
-    whatever is saved (`code=config … message="retrieval.embedding: model credential file unavailable"`).
+    whatever is saved (`code=config … message="retrieval.embedding: model credential file unavailable"`). The
+    service is bound to the manifest, and the binding's watch runs, before the projection at start, so that a line
+    of the watch can precede `blabber: ready`.
   - *An adoption is written in the unit of work that initialises the index under the manifest's profile*
     (`Adoption.record` of the shared layer): on PostgreSQL the transaction that registers the profile's row and
     makes the vector index of its dimension, after it has taken the library's lock; on ClickHouse the unit that
@@ -1624,9 +1626,10 @@ process after another on it. They hold: a first start with a reported identity a
 holds and finds it by meaning, and a second start keeps the manifest, queues no job and asks for no vector; a start
 after the manifest changed, in its revision and in its dimensions, adopts, embeds every source again, counts what is
 not embedded again as pending and ranks no vector of the earlier manifest, and the record holds every adoption; the
-switch from a declared identity to a reported one with the same seven values embeds nothing, also while the service
-cannot be asked (the saved manifest stays bound unverified, no job is superseded, and the binding is verified once
-the service answers); with nothing saved and no answer the start fails `model-identity-unknown`, and the layout
+switch from a declared identity to a reported one with the same seven values embeds nothing and supersedes no job (a
+job that a failed attempt had returned is the same row after the start, by its id, profile, state and count of
+attempts, and then completes), also while the service cannot be asked (the saved manifest stays bound unverified, no
+job is superseded, and the binding is verified once the service answers); with nothing saved and no answer the start fails `model-identity-unknown`, and the layout
 alone asks nothing; a reported identity is held against the settings at start with the configuration's failure, and
 a credential that cannot be read fails the start whatever is saved; while a server runs and its service reports
 another manifest, indexing attempts fail with their back-off, Semantic and Hybrid are unavailable, Lexical answers,
@@ -1640,8 +1643,10 @@ the record indexed under a declared space adopts that manifest first and embeds 
 through the start's timing; `ConfigSuite` holds production's (30 s, and 10 s for a request for the manifest) and the
 two kinds of `retrieval.embedding` with their refusals. `PostgresMainSuite` and `ClickHouseMainSuite` hold that
 `Main` starts by that code: `migrate` and `check-config` with an endpoint that nothing serves, the failure line of a
-`serve` without a saved manifest, and a message embedded and found by meaning through HTTP under a reported identity,
-with the lines of an adoption and of a kept manifest.
+`serve` without a saved manifest, a message embedded and found by meaning through HTTP under a reported identity,
+with the lines of an adoption and of a kept manifest, and the hold on the wire: once the service reports another
+manifest, a semantic and a hybrid search are answered 503 with the code `unavailable` and the message "query
+embedding failed", written out in the cases, and a lexical search as before.
 
 The dashboard's own cases (`web/README.md`, "Tests"): its Node cases run in the build of its package
 (`nix/pkg/blabber/web.nix`), its Chromium cases in the check `blabber-browser` (`nix/tests/blabber-browser.nix`), both

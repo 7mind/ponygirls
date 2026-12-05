@@ -181,7 +181,8 @@ abstract class IndexStartContract extends ChatSuite {
     } yield ()
   }
 
-  check("the switch of a deployment from a declared identity to a reported one with the same seven values embeds nothing: the declared start records its adoption, and the reported start keeps it, queues no job and asks for no vector") { (held, server) =>
+  check("the switch of a deployment from a declared identity to a reported one with the same seven values, while the service answers, embeds nothing again: the declared start records its adoption; the reported start keeps it, queues no job and supersedes none, so that a job which a failed attempt had returned is the same job after the start (its id, its profile, its state and its count of attempts), and it alone is then embedded") { (held, server) =>
+    val profile = RetrievalProfile(First.space, Projection.id).id
     for {
       _ <- server.serve(First)
       at <- serving(held, declared(server)) { s => for {
@@ -190,27 +191,45 @@ abstract class IndexStartContract extends ChatSuite {
         _ <- attached(s) *> posted(s, Kestrel) *> posted(s, Osprey)
         embedded <- s.drain
         saved <- held.history
+        // A third message, and one attempt at it while the service is away: its job is returned, an attempt counted.
+        _ <- posted(s, Plover) *> server.away
+        failed <- s.once.attempt
+        _ <- server.serve(First)
         asked <- server.questions
         _ = assertEquals((said, s.binding.manifest, s.binding.source, state), (Vector(ManifestEvent.Adopted(None, FirstDeclared).line), FirstDeclared, ManifestSource.Declared, IdentityState.Declared))
         // A declared identity is recorded as it is adopted, and its service is asked nothing.
-        _ = assertEquals((embedded, saved, asked), (2, List(AdoptedManifest(FirstDeclared, ManifestSource.Declared, s.at)), 0))
+        _ = assertEquals((embedded, failed.isLeft, saved, asked), (2, true, List(AdoptedManifest(FirstDeclared, ManifestSource.Declared, s.at)), 0))
       } yield s.at }
       sent <- server.received(DocumentPrefix)
       jobs <- held.jobs
+      indexing <- held.indexing
       vectors <- held.published
+      waiting = indexing.filterNot(_.state == held.complete)
+      // Two jobs complete and the third unfinished: queued again after its one attempt.
+      _ = assertEquals((sent, indexing.size, waiting.map(job => (job.profile, job.state, job.attempts))), (Vector(Kestrel, Osprey, Plover), 3, Vector((profile, held.queued, 1))))
       _ <- serving(held, reported(server)) { s => for {
         said <- s.said
         state <- s.binding.state
         saved <- held.history
-        idle <- s.once
-        after <- answers(s.world)
+        // After the start and before the worker: every job is the row the declared start left, the unfinished one too.
         jobsNow <- held.jobs
+        indexingNow <- held.indexing
         vectorsNow <- held.published
+        before <- answers(s.world)
+        _ <- s.world.time.advance(RetrievalUnit.RetryBase)
+        worked <- s.once
+        idle <- s.once
+        done <- held.indexing
+        after <- answers(s.world)
         sentNow <- server.received(DocumentPrefix)
         _ = assertEquals((said, s.binding.manifest, s.binding.source, verified(state)), (Vector(ManifestEvent.Kept(First.id).line), First, ManifestSource.Reported, true))
         // Kept: the record still holds the declared adoption alone.
         _ = assertEquals(saved, List(AdoptedManifest(FirstDeclared, ManifestSource.Declared, at)))
-        _ = assertEquals((idle, jobsNow == jobs, vectorsNow == vectors, sentNow, after), (false, true, true, sent, all(Set(1, 2), 2L, 0L)))
+        _ = assertEquals((indexingNow.filterNot(_.state == held.complete), indexingNow, jobsNow == jobs, vectorsNow == vectors, before), (waiting, indexing, true, true, all(Set(1, 2), 2L, 1L)))
+        // That job completes, under its own id, at its second attempt; no other job exists and no other text was sent.
+        _ = assertEquals((worked, idle, done.size, done.filterNot(_.state == held.complete), done.filter(job => waiting.exists(_.id == job.id))),
+          (true, false, 3, Vector.empty, waiting.map(_.copy(state = held.complete, attempts = 2))))
+        _ = assertEquals((sentNow, after), (sent :+ Plover, all(Set(1, 2, 3), 3L, 0L)))
       } yield () }
     } yield ()
   }
@@ -305,7 +324,7 @@ abstract class IndexStartContract extends ChatSuite {
           _ = assertEquals(said.filter(_.startsWith("retrieval indexing")), Vector(IndexingEvent.AttemptFailed(SearchIndex.Namespace, SearchSource.id(MainRoom, 2), 1,
             Some(failedAt.plusMillis(RetrievalUnit.RetryBase.toMillis)), "model-identity").line))
           _ = assertEquals(said.count(_ == ManifestEvent.Changed(First.id, Second).line), 1)
-          _ = assertEquals((refusedQueries, lexical.total), (Vector.fill(meaning.size)(UnavailableReason.EmbeddingFailed.text), 2L))
+          _ = assertEquals((refusedQueries, lexical.total), (Vector.fill(meaning.size)(QueryEmbeddingFailed), 2L))
           // Held: not before the back-off, and after it the attempt and the queries fail without reaching the service.
           early <- s.once
           _ <- s.world.time.advance(RetrievalUnit.RetryBase)
@@ -316,7 +335,7 @@ abstract class IndexStartContract extends ChatSuite {
           askedAfter <- server.received
           vectorsHeld <- held.published
           _ = assertEquals((early, heldAttempt.isLeft, heldQueries, askedAfter == askedBefore, vectorsHeld == vectors),
-            (false, true, Vector.fill(meaning.size)(UnavailableReason.EmbeddingFailed.text), true, true))
+            (false, true, Vector.fill(meaning.size)(QueryEmbeddingFailed), true, true))
           // The service goes back to the bound manifest: the same process goes on.
           _ <- server.serve(First)
           _ <- eventually("the binding is verified again")(s.binding.state.map(verified))
@@ -470,6 +489,11 @@ object IndexStartContract {
     /** Every row of an indexing job the index holds, as text: a job queued, claimed, returned or superseded is
       * another row or one more. */
     def jobs: IO[Vector[String]]
+    /** Every indexing job the index holds now, in the order of the store's rows. */
+    def indexing: IO[Vector[Job]]
+    /** The store's names of the state of a job that waits to be claimed and of the state of one that is finished. */
+    def queued: String
+    def complete: String
     /** Every row of what the index has published, as text. */
     def published: IO[Vector[String]]
     /** How many index profiles the store holds a row for; a store that keeps no row for a profile answers 0. */
@@ -481,6 +505,8 @@ object IndexStartContract {
       * of a storage without a profile is not refused where the store can tell the two apart. */
     def spoil(profile: RetrievalProfile): IO[Unit]
   }
+  /** An indexing job as its store names it: its id, the profile it is for, its state and its count of attempts. */
+  final case class Job(id: String, profile: String, state: String, attempts: Int)
   /** A failure of a start with the stage it arose in, the innermost, as `Main` names its stages. */
   final case class Staged(stage: String, error: Throwable) extends RuntimeException(stage, error)
   object Staged {
@@ -491,6 +517,9 @@ object IndexStartContract {
   val Timing: ManifestTiming = ManifestTiming(watchInterval = 50.millis, deadline = 5.seconds)
 
   private val Session = "pi:a1"
+  /** The message of a search by meaning whose query could not be embedded, as the wire contract fixes it: written
+    * out here, so that a change of the text fails the cases. */
+  private val QueryEmbeddingFailed = "query embedding failed"
   /** A word of every message, and the messages. */
   val Common = "harbour"
   private val Kestrel = "harbour kestrel"
