@@ -361,8 +361,8 @@ object Http {
     * (`PostgresTimeBoundsHttpTest`). Nothing of the unit exists, so the request may be sent again, and it succeeds
     * when the store was slow for a while: any request reaches the bound (60 s from a unit's opening read) while the
     * statements of its unit take that long together. A read that is too slow by what it reads is answered so each
-    * time, as a statement that always times out is on PostgreSQL: `search`, `complete` and `values`, in the routes
-    * and in the MCP tool, on a store whose current items, with their history until old versions are collected, take
+    * time, as a statement that always times out is on PostgreSQL: `search`, `find`, `complete` and `values`, in the
+    * routes and in the MCP tool `search`, on a store whose current items, with their history until old versions are collected, take
     * the bound to read (every page is read in the one unit, at about 24 ms for 1 000 items of 940 bytes).
     *
     * `outcome-unknown` and `conflict-with-writer` are `unavailable` too. PostgreSQL raises none of the four classes,
