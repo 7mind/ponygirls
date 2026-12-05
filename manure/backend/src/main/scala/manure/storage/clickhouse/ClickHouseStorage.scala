@@ -19,11 +19,12 @@ import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval,PreferenceRows}
   * own and without a lease.
   *
   * Nothing extends `manure.Metadata` yet, and no configuration selects this storage: the port's members come as
-  * views of the units, by groups of members, with the slices that build them.
+  * views of the units, by groups of members, with the slices that build them. Of them the accounts are built
+  * (`accounts` of [[WritingUnit]] and of [[ReadingUnit]]).
   *
   * `engine`: the engine of the process, over the store's database. `root`: the lease of the payload root, of the
   * kind the wiring picked with the store: every unit of work runs under it. `index`: the retrieval index of the store
-  * ([[ClickHouseStorage.index]]). `clock`: the time of the account storage of the units ([[ClickHouseUnits]]).
+  * ([[ClickHouseStorage.index]]). `clock`: the clock of the account storage of the units ([[ClickHouseUnits]]).
   */
 final class ClickHouseStorage(engine: ClickHouseEngine,root: RootLease,index: ClickHouseRetrieval,clock: Clock):
   private val fence = new RootFence

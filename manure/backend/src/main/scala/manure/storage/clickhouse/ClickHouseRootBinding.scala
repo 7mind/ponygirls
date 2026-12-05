@@ -64,8 +64,10 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,Row,WriteView}
   *    blocks on nothing but its view; this `work` validates the payload root and enters the root lease, which
   *    waits for another body where the lease is of the exclusive kind. It is accepted here because the unit is a
   *    start's, made once before the service takes a request, with no other unit of the process beside it: nothing
-  *    waits in the engine's queue behind it. The engine's sentence is amended with the units of `Metadata`
-  *    (slice S2-M2).
+  *    waits in the engine's queue behind it. This port's unit stays a unit of `engine.write`, whose sentence stands
+  *    as it was; the entry of the engine whose sentence admits such work, `engine.writeHolding`, is the one that
+  *    the start of a serving storage and the units of `Metadata` run through ([[ClickHouseStartup]],
+  *    [[ClickHouseUnits]]).
   *  - '''`observe` reads one state''', where PostgreSQL reads each of the four as it is committed when it is read.
   *  - '''The layout is one row''' and its history one number: there is no ledger whose prefix could be compared,
   *    and `migrate` is not one unit with the making of the tables. Of two calls at once one writes the two rows
@@ -76,8 +78,11 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,Row,WriteView}
   *  - '''The receipt has no guard of the store's own''' (owner decision Q303): it is kept by the rules of this
   *    storage, which has no other write of it, and by the privileges of the service's user. `observe` judges the
   *    row against the plan it holds; it cannot tell a row that was replaced by another well-formed one.
-  *  - '''Nothing of the search index or of the accounts is prepared''' by `initialize`: their adapters are bound
-  *    into this storage with `Metadata` (slice S2-M2).
+  *  - '''Nothing of the search index or of the accounts is prepared''' by this port, neither by its `migrate`
+  *    nor by its `initialize`: it is the port over the root's rows alone, and the store it leaves is bound and has
+  *    no layout of the account kinds or of the index. A storage that serves starts through [[ClickHouseStartup]],
+  *    which makes the index's tables after this port's `migrate` and runs this port's unit of the binding with both
+  *    preparations in it; what a cancelled caller of the unit sees differs there as well (the unit holds it).
   *  - '''A failure of the store''' is the engine's (`ponygirls.storage.StorageFailure` of the four classes,
   *    `ClickHouseFailure`, the failures of its queue and admission) or this storage's [[StoreRefusal]]; none is a
   *    failure of the JDBC runtime.

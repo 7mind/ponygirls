@@ -95,7 +95,7 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
-  test("a start does not pass on an observation that is no longer the store's: where another engine began a root-identity migration between the observation and the unit of the binding, the unit fails root-binding-changed and writes nothing; a port that never observed is not held to an observation") {
+  test("a start does not pass on an observation that is no longer the store's: where another engine began a root-identity migration between the observation and the unit of the binding, the unit fails root-binding-changed and writes nothing; a port that never observed is not held to an observation, and a storage whose start accepted the store with that receipt writes") {
     serving.use { s =>
       for
         _ <- s.storage.binding.migrate() *> s.storage.binding.initialize(_.adopt(s.own))
@@ -105,8 +105,10 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
         stale <- failed(s.storage.binding.initialize(_ => ()))
         after <- IO.blocking(blocks(s))
         // Another process's storage, which has observed nothing: its unit of the binding is held to no observation.
-        other <- another(s)(_.binding.initialize(_ => ()).attempt)
-      yield assertEquals((stale,after,other),(changed,log,Right(())))
+        // What it accepted is the store with the receipt: the fence judges its units by that, and they write.
+        other <- another(s)(storage => (storage.binding.initialize(_ => ()) *> storage.units.transaction(_.rows.put(Row(Password,"a","written",Columns.empty)))).attempt)
+        stored <- written(s)
+      yield assertEquals((stale,after,other,stored),(changed,log,Right(()),Vector("a")))
     }.unsafeRunSync()
   }
 
