@@ -47,14 +47,16 @@ class Fresh<Answer> {
   }
 
   answer(): Promise<Answer> {
+    // The waiting question is joined whether or not one is under way: in the instant the one under way has
+    // settled and the waiting one has not begun, whoever asks would otherwise begin a second beside it.
+    if (this.waiting !== null) return this.waiting;
     if (this.underWay === null) return this.begin();
-    if (this.waiting === null) {
-      this.waiting = this.underWay.then(() => {
-        this.waiting = null;
-        return this.begin();
-      });
-    }
-    return this.waiting;
+    const waiting = this.underWay.then(() => {
+      this.waiting = null;
+      return this.begin();
+    });
+    this.waiting = waiting;
+    return waiting;
   }
 
   private begin(): Promise<Answer> {

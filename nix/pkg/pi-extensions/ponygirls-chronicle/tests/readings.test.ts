@@ -261,3 +261,19 @@ test("the complete status has the same bound, and is not asked for after the sto
   assert.deepEqual(await s.readings.statusText(), { kind: "failed", reason: "the Pi session ended" });
   assert.equal(statuses(), 3);
 });
+
+// Whoever asks again as soon as a reading settles finds none under way in that instant, while one already waits.
+test("a refresh asked for in the instant a reading settles joins the one that waits: no second reading runs beside it", async (t) => {
+  const s = schedule(t, RESOLVED);
+  s.collector.hold();
+  const underWay = s.readings.refresh();
+  const chained = underWay.then(() => s.readings.refresh());
+  const waiting = s.readings.refresh();
+  await settled();
+  assert.deepEqual(s.collector.asked, [ASKED]);
+  s.collector.release();
+  const [again, waited] = await Promise.all([chained, waiting]);
+  await settled();
+  assert.deepEqual(s.collector.asked, [ASKED, ASKED], "the reading under way, and one for both who asked");
+  assert.equal(again, waited);
+});
