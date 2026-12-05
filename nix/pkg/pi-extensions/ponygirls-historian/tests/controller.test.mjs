@@ -839,3 +839,59 @@ test('a controller disposed from the callback of the model record ends a session
   await disposing;
   assert.deepEqual(entries.map(entry => entry.customType), [MODEL_TYPE]);
 });
+
+const SESSION_MODEL = { provider: 'fixture', id: 'session-own', thinking: 'low' };
+for (const [name, repeated] of Object.entries({
+  'ON': { key: 'enabled', op: 'set', value: true },
+  'model': { key: 'model', op: 'set', value: SESSION_MODEL },
+  'focus': { key: 'focus', op: 'set', value: 'Session focus' },
+})) test(`a session Apply that repeats the session's own ${name} appends no record and starts no boundary: what was said before it is captured`, async t => {
+  const { make, entries, preferences, defaults } = fixture(t); const sent = [];
+  preferences.write({ ...defaults, enabled: false });
+  t.mock.method(HistorianWorker.prototype, 'run', async batch => { sent.push(batch.evidence.map(evidence => evidence.entryId)); return scripted; });
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  const apply = changes => controller.applyScopedSettings('session', changes, new AbortController().signal, controller.settingsSnapshot().targets.session);
+  await apply([{ key: 'model', op: 'set', value: SESSION_MODEL }, { key: 'focus', op: 'set', value: 'Session focus' }, { key: 'enabled', op: 'set', value: true }]);
+  const records = () => entries.filter(entry => entry.type === 'custom').map(entry => entry.customType);
+  assert.deepEqual(records(), [MODEL_TYPE, FOCUS_TYPE, ENABLED_TYPE]);
+  const boundaryKey = controller.effective().boundaryKey;
+  assert.equal(controller.statusSnapshot().capturing, true, 'the session has its baseline');
+  entries.push(userEntry('said-before-the-repeated-apply'));
+  await apply([repeated]); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual({ records: records(), sameBoundaryKey: controller.effective().boundaryKey === boundaryKey, sent },
+    { records: [MODEL_TYPE, FOCUS_TYPE, ENABLED_TYPE], sameBoundaryKey: true, sent: [['said-before-the-repeated-apply']] });
+});
+
+test('a session Apply of inherit where the session holds no value appends no record and starts no boundary; a first ON under a global ON appends its record', async t => {
+  const { make, entries, defaults } = fixture(t); const sent = [];
+  t.mock.method(HistorianWorker.prototype, 'run', async batch => { sent.push(batch.evidence.map(evidence => evidence.entryId)); return scripted; });
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  const apply = changes => controller.applyScopedSettings('session', changes, new AbortController().signal, controller.settingsSnapshot().targets.session);
+  const boundaryKey = controller.effective().boundaryKey;
+  entries.push(userEntry('said-before-the-inherit'));
+  await apply([{ key: 'enabled', op: 'inherit' }, { key: 'model', op: 'inherit' }, { key: 'focus', op: 'inherit' }]); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual({ records: entries.filter(entry => entry.type === 'custom').map(entry => entry.customType), sameBoundaryKey: controller.effective().boundaryKey === boundaryKey, sent },
+    { records: [], sameBoundaryKey: true, sent: [['said-before-the-inherit']] });
+  await apply([{ key: 'enabled', op: 'set', value: true }, { key: 'model', op: 'set', value: defaults.model }, { key: 'focus', op: 'set', value: defaults.focus }]);
+  assert.deepEqual(entries.filter(entry => entry.type === 'custom').map(entry => entry.customType), [MODEL_TYPE, FOCUS_TYPE, ENABLED_TYPE], 'the same effective values, now the session\'s own');
+  const pinned = controller.effective();
+  assert.deepEqual([pinned.enabled, pinned.enabledSource, pinned.modelSource, pinned.focusSource], [true, 'session', 'session', 'session']);
+  assert.notEqual(pinned.boundaryKey, boundaryKey);
+  await apply([{ key: 'focus', op: 'inherit' }]);
+  assert.deepEqual(entries.filter(entry => entry.type === 'custom').map(entry => [entry.customType, entry.data.focus]).at(-1), [FOCUS_TYPE, null], 'an inherit of a held value appends');
+  await apply([{ key: 'focus', op: 'inherit' }]);
+  assert.equal(entries.filter(entry => entry.type === 'custom').length, 4, 'and a second inherit does not');
+});
+
+test('a session Apply that appends nothing still ends a failure streak and its wait', async t => {
+  let calls = 0;
+  const { controller, entries, pass } = paced(t, async () => { calls++; throw new WorkerFailure('provider-error', NO_METRICS); });
+  const apply = () => controller.applyScopedSettings('session', [{ key: 'enabled', op: 'set', value: true }], new AbortController().signal, controller.settingsSnapshot().targets.session);
+  await pass(0); await apply(); await pass(0);
+  const records = entries.length; entries.push(userEntry('streak'));
+  await pass(0);
+  assert.deepEqual([calls, controller.statusSnapshot().failures, controller.statusSnapshot().nextAttemptInMs], [1, 1, 10000]);
+  await apply(); await new Promise(resolve => setImmediate(resolve));
+  // The streak was ended and the attempt made at once: one failure in a row again, not two.
+  assert.deepEqual({ appended: entries.length - records, calls, failures: controller.statusSnapshot().failures }, { appended: 1, calls: 2, failures: 1 });
+});
