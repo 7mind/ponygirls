@@ -253,6 +253,14 @@ database, a connection or SQL. `haystack.storage.HaystackStorage` is the storage
 | `index`, `background` | `ponygirls.retrieval.RetrievalStore` (`shared/model-http`) | the account-controlled index of namespace `haystack`, for queries and for the indexing worker (capacity of its own where the backend has one) |
 | `migrate`, `initializeProjection` | | start-up: the store's layout and its activity project; then every current item projected under the corpus policy and profile, and publications without owners attributed |
 
+Beside it, for a serving start, `haystack.storage.IndexManifests` (PostgreSQL and ClickHouse:
+`PostgresStorage.manifests`, `ClickHouseStorage.manifests`): the embedding manifests the store's index was built with,
+the shared ledger of the namespace `haystack` (`ponygirls.retrieval.ManifestLedger`). A start reads the last adoption
+and records a new one through it before it opens the storage it serves from, whose index has the adopted manifest's
+profile ("The embedding identity"; `haystack.EmbeddingStart`). Its suites are `EmbeddingStartContract`, the start and
+the server over it against a controlled embedding service on both stores, and `EmbeddingMain`, the same through
+`Main` in a child JVM.
+
 Beside it, for a migration, two ports that a storage gives where it can (`haystack.storage.StoreTransfer.scala`):
 
 | Port | Given by | Content |
