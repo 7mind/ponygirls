@@ -279,13 +279,26 @@ export function chronicleText(reading: Reading, shown: Shown): string {
   return lines.join("\n");
 }
 
-/** What the pane shows behind `d`: the collector's complete status once it was fetched, until then why not. */
-export function chronicleDetails(status: TextAnswer | null): string {
-  if (status === null) return "The collector's complete status is being read.";
-  switch (status.kind) {
-    case "text": return status.text.replace(UNPRINTABLE, " ").trimEnd();
-    case "absent": return "The collector's complete status was not read: the collector is not installed.";
-    case "failed": return `The collector's complete status was not read: ${printed(status.reason)}.`;
+/**
+ * What the pane shows behind `d`: the collector's complete status once it was fetched, and until then why it is
+ * not there. It is asked for only over a reading with a summary, so `reading` says why there is none.
+ */
+export function chronicleDetails(status: TextAnswer | null, reading: Reading): string {
+  if (status !== null) {
+    switch (status.kind) {
+      case "text": return status.text.replace(UNPRINTABLE, " ").trimEnd();
+      case "absent": return "The collector's complete status was not read: the collector is not installed.";
+      case "failed": return `The collector's complete status was not read: ${printed(status.reason)}.`;
+    }
+  }
+  switch (reading.kind) {
+    case "none":
+    case "summary": return "The collector's complete status is being read.";
+    case "absent":
+    case "unconfigured": return "No complete status: the collector is not installed.";
+    case "disabled": return "No complete status: the collector is disabled.";
+    case "uninitialized": return "No complete status: no collector state is visible here.";
+    case "failed": return `No complete status: the collector's status is unreadable (${printed(reading.reason)}).`;
   }
 }
 

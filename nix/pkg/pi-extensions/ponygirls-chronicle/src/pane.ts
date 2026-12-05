@@ -1,7 +1,8 @@
 /**
  * The `/chronicle` pane: the collector's state in the title, its facts below, and the collector's complete
- * status text behind `d`. While it is open it follows the readings; the complete status is the one fetched
- * when it opened. It has no action keys.
+ * status text behind `d`. While it is open it follows the readings. The complete status is fetched once, after
+ * the first reading with a summary that arrives while the pane is open: asking for it creates the collector's
+ * state where there is none, which a pane must not do. It has no action keys.
  */
 import { FactsView, type FactsViewOptions, type InlinePane } from "@ponygirls/pi-ui";
 import type { TextAnswer } from "./collector.ts";
@@ -27,16 +28,22 @@ export function chroniclePane(deps: ChroniclePaneDeps, host: ChroniclePaneHost):
     // Read at every frame: the pane's state is the state of the reading it shows.
     get state() { return chronicleState(readings.last, clock()); },
     facts: () => chronicleFacts(readings.last, { now: clock(), home }),
-    details: () => chronicleDetails(status),
+    details: () => chronicleDetails(status, readings.last),
   });
   const redraw = (): void => {
     view.invalidate();
     host.requestRender();
   };
-  const unwatch = readings.watch(redraw);
-  void readings.statusText().then((answer) => {
-    if (!open) return;
-    status = answer;
+  let asked = false;
+  const unwatch = readings.watch(() => {
+    if (!asked && readings.last.kind === "summary") {
+      asked = true;
+      void readings.statusText().then((answer) => {
+        if (!open) return;
+        status = answer;
+        redraw();
+      });
+    }
     redraw();
   });
   return Object.assign(view, {

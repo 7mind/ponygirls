@@ -201,11 +201,19 @@ test("without the terminal UI the status is the state and the pane's facts, one 
   assert.equal(chronicleText({ kind: "none" }, SHOWN), "Chronicle: reading the collector's status");
 });
 
-test("the details are the collector's complete status, and until it is there they say why it is not", () => {
-  assert.equal(chronicleDetails(null), "The collector's complete status is being read.");
-  assert.equal(chronicleDetails({ kind: "text", text: "Queue\n\trequest 1\x1b[2J\n\n" }), "Queue\n\trequest 1 [2J");
-  assert.equal(chronicleDetails({ kind: "absent" }), "The collector's complete status was not read: the collector is not installed.");
-  assert.equal(chronicleDetails({ kind: "failed", reason: "spool-busy" }), "The collector's complete status was not read: spool-busy.");
+test("the details are the collector's complete status; until it is there they say why it is not, and why there is none without a summary", () => {
+  assert.equal(chronicleDetails(null, COLLECTING), "The collector's complete status is being read.");
+  assert.equal(chronicleDetails(null, { kind: "none" }), "The collector's complete status is being read.");
+  assert.equal(chronicleDetails({ kind: "text", text: "Queue\n\trequest 1\x1b[2J\n\n" }, COLLECTING), "Queue\n\trequest 1 [2J");
+  assert.equal(chronicleDetails({ kind: "absent" }, COLLECTING), "The collector's complete status was not read: the collector is not installed.");
+  assert.equal(chronicleDetails({ kind: "failed", reason: "spool-busy" }, COLLECTING), "The collector's complete status was not read: spool-busy.");
+  assert.equal(chronicleDetails(null, { kind: "absent", at: NOW }), "No complete status: the collector is not installed.");
+  assert.equal(chronicleDetails(null, { kind: "unconfigured", at: NOW }), "No complete status: the collector is not installed.");
+  assert.equal(chronicleDetails(null, { kind: "disabled", at: NOW }), "No complete status: the collector is disabled.");
+  assert.equal(chronicleDetails(null, { kind: "uninitialized", at: NOW }), "No complete status: no collector state is visible here.");
+  assert.equal(chronicleDetails(null, { kind: "failed", reason: "spool-busy\x07", at: NOW }), "No complete status: the collector's status is unreadable (spool-busy).");
+  // A status that was fetched stays, whatever the readings after it say.
+  assert.equal(chronicleDetails({ kind: "text", text: "Queue" }, { kind: "failed", reason: "spool-busy", at: NOW }), "Queue");
 });
 
 test("a control is answered with one sentence in the words of the extension's commands, or with why it failed", () => {

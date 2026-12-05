@@ -62,7 +62,10 @@ configuration excludes it, no key lifts that and none is offered; the
 ```
 
 `d` shows the collector's complete status text (queue entries, diagnostics,
-roots) as it was when the pane opened. The pane has no action keys.
+roots) as it was when the pane opened. It is asked for only when the collector
+answered with a summary: asking for the complete status creates the
+collector's state where there is none. Without a summary the details say in
+one sentence why there is no status. The pane has no action keys.
 
 ## Commands
 
@@ -92,7 +95,7 @@ reads none of the collector's files.
 | For | It runs |
 |---|---|
 | a reading | `--summary PROJECT --json` |
-| the pane's details | `--status` |
+| the pane's details, over a reading with a summary | `--status` |
 | pause, resume | `--pause --json`, `--resume --json` |
 | exclude, include | `--exclude PROJECT --json`, `--unexclude PROJECT --json` |
 
