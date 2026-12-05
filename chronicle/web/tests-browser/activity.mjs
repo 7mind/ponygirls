@@ -12,7 +12,7 @@ import {
 } from './activity-scenes.mjs';
 
 const rig = await startRig('Activity');
-const FAILED = 'status:"failed"', STALE = 'freshness:"stale"', MIN_TEXT_CONTRAST = 4.5;
+const FAILED = 'status:"failed"', STALE = 'freshness:"stale"', MINE = 'user:"alice"', MIN_TEXT_CONTRAST = 4.5;
 const sourceReads = fixture => fixture.calls.filter(call => [api.Operation_GetSession, api.Operation_GetMessages, api.Operation_GetRaw, api.Operation_GetChunks, api.Operation_Search].some(Type => call.operation instanceof Type)).length;
 async function poll(page) { await advanceClock(page, ACTIVITY_POLL_INTERVAL_MS); }
 async function expand(page, kind, id) { await button(row(page, kind, id), 'Details').click(); await detail(page, kind, id).waitFor(); return detail(page, kind, id); }
@@ -87,6 +87,19 @@ try {
     await page.goBack(); await region(page, 'Overview').locator('[data-list="attention"] [data-attention="stale"]').click(); await region(page, 'Collectors').waitFor(); await idle(page, 'collectors');
     assert.equal(await hashParam(page, 'q'), STALE); assert.deepEqual(await rowIds(page, 'collectors'), ['collector-007']);
     assert.equal(sourceReads(fixture), 0, 'the overview reads no source');
+    await context.close();
+  });
+
+  await rig.run('the overview\'s tiles of the owner\'s conversations lead to Archive with their expression applied: all of the owner\'s, and those without a target job', async () => {
+    const { context, page, fixture } = await scene(rig, { route: '/activity', configure: leaseFixture });
+    const overview = region(page, 'Overview'), archive = page.getByRole('main', { name: 'Archive', exact: true });
+    const requested = () => fixture.calls.filter(call => call.operation instanceof api.Operation_Archive).map(call => call.operation.query.expression);
+    for (const [tile, expression] of [['Archive HEADs', MINE], ['Without target job', `(${MINE}) AND status:"unscheduled"`]]) {
+      await overview.getByRole('link', { name: new RegExp(`^${tile}`) }).click(); await archive.waitFor();
+      await fixture.waitUntil(() => requested().at(-1) === expression, `${tile}: Archive did not request the expression of the link`);
+      assert.equal(await archive.getByRole('combobox', { name: 'Search conversations', exact: true }).inputValue(), expression, `${tile}: Archive's query field holds the expression of the link`);
+      await page.goBack(); await overview.waitFor();
+    }
     await context.close();
   });
 
