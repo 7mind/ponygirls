@@ -252,6 +252,9 @@ class QueriesOnDisk(unittest.TestCase):
         store.write_lines(os.path.join(self.data, "transcripts", "queries.jsonl"), [{"id": benchmark_data.query_id(service, text), "service": service, "query": text, "split": split}
                                                                                     for service, text, split in dataset])
         store.write_lines(os.path.join(self.student, "train", "fq", "queries.jsonl"), [{"id": "w", "text": "A written training query"}])
+        # The unit's tuning run: the benchmark's model by a link, a model of its own by a directory.
+        os.makedirs(os.path.join(self.student, "runs", "tuning", "vectors", "LK-s1", "chronicle"))
+        os.symlink(os.path.join(tuning, "vectors", "eg2"), os.path.join(self.student, "runs", "tuning", "vectors", "eg2"))
         store.write_json(os.path.join(self.student, "choice.json"), choice())
         # The scan: the campaign's root with a sub-agent, and two other roots. Sessions of the corpus end before every call.
         files = []
@@ -300,7 +303,10 @@ class QueriesOnDisk(unittest.TestCase):
         self.assertEqual(sorted((line["service"], line["cohort"], line["cluster"]) for line in meta.values()),
                          [("chronicle", "later", "root-b"), ("haystack", "held-out", "root-a"), ("haystack", "later", "root-a")])
         self.assertEqual(out["slices"]["T"], {"held-out": {"queries": 1, "scored": 1}, "later": {"queries": 1, "scored": 1}})
-        self.assertTrue(os.path.islink(os.path.join(run, "chronicle", "texts.jsonl")) and os.path.islink(os.path.join(run, "vectors", "eg2", "chronicle")))
+        self.assertTrue(os.path.islink(os.path.join(run, "chronicle", "texts.jsonl")))
+        self.assertEqual(os.readlink(os.path.join(run, "vectors", "eg2", "chronicle")), os.path.realpath(os.path.join(self.data, "runs", "tuning", "vectors", "eg2", "chronicle")))
+        self.assertEqual(os.readlink(os.path.join(run, "vectors", "LK-s1", "chronicle")), os.path.realpath(os.path.join(self.student, "runs", "tuning", "vectors", "LK-s1", "chronicle")))
+        self.assertFalse(os.path.lexists(os.path.join(run, "vectors", "LK-s1", "haystack")))
         self.assertEqual(store.read_json(os.path.join(run, "prepare.json"))["exports"], {"chronicle": "x", "haystack": "y"})
         with self.assertRaises(SystemExit):
             self.lay_out()
