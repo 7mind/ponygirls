@@ -8,8 +8,9 @@ team's database.
 
 `schema.sql` makes the schema from the repository's migration files, in the order of `PostgresLifecycle.start`, with
 the three migrations of the units in review (037 of `agent/em-chronicle-identity`, 038 of `agent/em-e1`, 039 of
-`agent/em-e2`), which `reset.sh` takes from a directory of copies made with `git show <branch>:<path>`. The vector
-index and migrations 017 and 034 are not made.
+`agent/em-e2`), which `reset.sh` takes from a directory of copies made with `git show <branch>:<path>`. The copies
+are of 08:32 UTC; at 09:45 UTC the files of 037 and 039 were the same on their branches and that of 038 differed in
+its comment only. The vector index and migrations 017 and 034 are not made.
 
 Every row is synthetic and holds no text of any session. A hash that the server computes over a window's input is
 replaced by a stand-in of the same structure: `h_in(run, window)` stands for the input hash that the run stored for

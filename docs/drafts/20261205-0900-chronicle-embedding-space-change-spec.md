@@ -221,7 +221,7 @@ profile is of another embedding space keep their earlier profile until they rebu
   no retirement that this unit's switches queue depends on that guard.
 - **Word lists** (migration 036, on `main`). A trigger on `ch_search_chunks` writes each new search row's word list
   into `ch_search_words`, and the list goes with its search row through a foreign key
-  (`PostgresLifecycle.scala:69-78`; the scratch schema's `\d ch_search_chunks`). The lexical mode reads lists of
+  (`migrations/036_search_words.sql:49`, `:66-67`; `PostgresLifecycle.scala:69-78`). The lexical mode reads lists of
   every profile; the hybrid mode's text leg reads only lists of a profile of the configured space
   (`Search.scala:360`).
 
