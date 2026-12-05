@@ -8,6 +8,7 @@ import {
   type BoundEmbedder, type EmbeddingFailure, type EmbeddingManifest, type EmbeddingService, type GraphClock, type SearchIndex, type SemanticClock, type SemanticRefusalReason,
   type SemanticSearch, type StepReport, type TextSource, type WorkBudget,
 } from '../src/index.ts';
+import { storeOf } from '../src/search-index.ts';
 
 export const NEVER_ABORTED = new AbortController().signal;
 /** As much as a step can be given: its graph takes in every stored vector. */
@@ -161,16 +162,11 @@ export class Texts implements TextSource {
     this.answers.set(key, answer);
   }
 
-  digestOf(text: string): string {
-    return digestOf(text);
-  }
-
   text(key: string, digest: string): string | null {
     this.asked.push(key);
     if (this.answers.has(key)) return this.answers.get(key) ?? null;
-    // Whatever the source has under the key, as a source does that was not told of a change: the digest is the
-    // engine's to compare.
-    return this.held.get(key) ?? null;
+    const text = this.held.get(key);
+    return text !== undefined && digestOf(text) === digest ? text : null;
   }
 }
 
@@ -254,6 +250,30 @@ export function putNumbered(index: SearchIndex, texts: Texts, prefix: string, co
   index.transaction(() => { for (const key of keys) texts.put(index, key, numberedText(prefix, key)); });
   return keys;
 }
+
+/** Counts, from now on, how often the store of `index` is asked for rows by a statement whose text holds `marker`:
+ *  how a test sees how much of the store a piece of work read. Statements prepared before are not counted. */
+export function countingReads(index: SearchIndex, marker: string): () => number {
+  const { database } = storeOf(index);
+  const prepare = database.prepare.bind(database);
+  let reads = 0;
+  database.prepare = (sql: string) => {
+    const statement = prepare(sql);
+    if (sql.includes(marker)) {
+      const all = statement.all.bind(statement);
+      statement.all = ((...parameters: Parameters<typeof all>) => {
+        reads += 1;
+        return all(...parameters);
+      }) as typeof statement.all;
+    }
+    return statement;
+  };
+  return () => reads;
+}
+/** What the statements of `Vectors.missing` and `missingAfter` have and no other statement has. */
+export const MISSING_CHUNKS_STATEMENT = 'ORDER BY d.key, c.start LIMIT';
+/** What the statement of `vectorSpaces` has: the proof before a removal begins with it. */
+export const VECTOR_SPACES_STATEMENT = 'FROM vector_space s';
 
 /** A clock on which a millisecond passes at every reading, and which does what a test gives it at one reading:
  *  so a test acts between two pieces of the work of a step. */

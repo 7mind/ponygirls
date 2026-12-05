@@ -507,10 +507,10 @@ import { openSemanticSearch, embeddingService, nodeEmbeddingDependencies } from 
 const search = openSemanticSearch({
   index,
   service: embeddingService(configuration, nodeEmbeddingDependencies()),   // null: no service is configured
-  texts: { text: (key, digest) => textOfTheDocument(key, digest), digestOf: sha256Of },   // the index stores no text
+  texts: { text: (key, digest) => textOfTheDocument(key, digest) },        // the index stores no text
   dependencies: { clock: Date, graph: { clock: performance } },
 });
-let report = await search.step({ vectors: 2_000, milliseconds: 200 }, signal);   // again while report.more
+let report = await search.step({ vectors: 2_000, milliseconds: 200 }, signal);   // again, at the consumer's own pace
 const page = await search.hybrid('how the server restarts', { kind: 'all' }, { limit: 10, offset: 0 }, signal);
 page.hits;      // [{ key, start, length, score }, ...]
 page.pending;   // how many chunks in scope could not take part in the vector ranking
@@ -533,7 +533,7 @@ index to it, embeds the chunks of the index in the background in steps that the 
 - **Another manifest than last time** is adopted. Its space has no vector yet, so the chunks are embedded again
   by the steps, and a search ranks in the new space only and counts what it lacks. The vectors of every other
   space are removed when, in one state of the store, every chunk without a vector in the adopted space belongs to
-  an unavailable document (below, When nothing is left); until then they are all there.
+  an unavailable document (below, Removing the vectors of other spaces); until then they are all there.
 - **Hold.** An object holds for the rest of its life when the service answers a request for documents or a query
   under another identity than the adopted one, or without a stamp (the client's `stamp` failure; hold
   `another-identity`), and when it finds that the index has adopted another manifest through another object (hold
@@ -562,16 +562,17 @@ of chunks without a vector and stores the vectors that come back; lets the graph
 - **The chunks** are read in the order of the store (key, then start), from where the step before stopped
   (`Vectors.missingAfter`), so documents that cannot be embedded do not stand in the way of those after them.
 - **The text of a chunk** is cut from the text that the consumer gives for the chunk's document
-  (`TextSource.text(key, digest)`). The text is used only where it is the text that was indexed: its digest, made
-  by the consumer's `TextSource.digestOf` as the consumer made the digest it gave to `put`, is the digest the index
-  holds for the document; and, cut by the chunk rule, it gives exactly the chunks the index holds for it. The index
-  holds digests and makes none, so the consumer says how one is made. The text asked for last is kept, so a
-  document of many chunks is asked for and cut once.
-- **Unavailable documents.** A document is unavailable when its text is null (`no-text`), has another digest
-  (`other-text`), does not cut into the index's chunks (`other-chunks`), or holds a chunk that the embedding client
-  refuses before it sends anything (its `input` failure: beyond a bound of the configuration, or not encodable).
-  Its chunks are passed over and counted (`status().unavailable`). It stays unavailable for the life of the
-  object and is not asked for again; put again under another digest it is another document.
+  (`TextSource.text(key, digest)`). The consumer is trusted: the text it gives for a key and a digest is taken to
+  be the text it indexed under them. The package makes and compares no digest of a text; a digest is the
+  consumer's own name for a text, of a form the package does not know. One cheap check guards against a bug of
+  the consumer and is no proof of identity: cut by the chunk rule, the text must give exactly the chunks the index
+  holds for the document. Another text that cuts at the same places passes it. The text asked for last is kept,
+  so a document of many chunks is asked for and cut once.
+- **Unavailable documents.** A document is unavailable when its text is null (`no-text`), does not cut into the
+  index's chunks (`other-chunks`), or holds a chunk that the embedding client refuses before it sends anything
+  (its `input` failure: beyond a bound of the configuration, or not encodable). Its chunks are passed over and
+  counted (`status().unavailable`). It stays unavailable for the life of the object and is not asked for again;
+  put again under another digest it is another document.
 - **Storing.** The vectors of a request are stored a document at a time in one transaction, in which the object
   first looks whether the index has adopted another manifest meanwhile; it stores nothing then, and holds.
   `Vectors.put` refuses a chunk whose document was replaced or removed while its text was embedded; those vectors
@@ -583,21 +584,30 @@ of chunks without a vector and stores the vectors that come back; lets the graph
   lasts, a step still lets the graph take in vectors. A step throws nothing that the service did; what is no
   failure of the embedding client (a broken invariant, an error of the store) is thrown.
 - **The budget** is the graph's (`{ vectors, milliseconds }`, checked as there: `budget-out-of-range`). Its time is
-  measured on the graph's clock and counts the work of the step, not its wait for the service. Once it is spent,
-  no further page of chunks is read from the store (256 at a time, `MISSING_PAGE_CHUNKS`) and no document is asked
-  for and cut: the next step goes on where this one stopped. The graph gets what is left of the time, and the
-  number of vectors.
-- **When nothing is left.** When the pass has come to the last chunk without a vector and found none to embed, the
-  step looks, in one transaction, whether every chunk without a vector in the adopted space belongs to an
-  unavailable document. If so, and in that transaction, the vectors of other spaces are removed (once); if not
-  (a document was put behind the pass, by this process or another), the next pass begins at the first chunk.
-- **The report**: `embedded` and `superseded` (chunks), `cancelled`, `more` (whether a further step has
-  something to do, at once or from `nextAttemptAt` on) and `nextAttemptAt` (null where a request may be made
-  now). `more` is false only when that look found nothing left, with the graph lacking nothing; and for an object
-  without a service or one that holds.
-- **Cancelled or closed.** A step whose signal is aborted reports `cancelled` and changes nothing, whenever the
-  signal was aborted and whatever its request came to: nothing is adopted, stored, recorded as failed or as
-  unavailable, waited for or held. A step whose object is closed while its request is out does the same.
+  measured on the graph's clock and counts the work of the step, not its wait for the service. It bounds the work
+  that grows with the corpus: once it is spent, no further page of chunks is read from the store (256 at a time,
+  `MISSING_PAGE_CHUNKS`), no document is asked for and cut, and the proof before a removal (below) is not begun;
+  the next step goes on where this one stopped. The graph gets what is left of the time, and the number of
+  vectors. Two things are outside it (What it costs, below): the graph's count of its live keys, and the proof
+  once it has begun.
+- **Removing the vectors of other spaces.** A step whose pass came to the last chunk without a vector and found
+  none to embed looks whether the index holds another space. Where it holds none, there is nothing to prove, and
+  no later step looks again. Where it holds one, the step proves in one transaction that every chunk without a
+  vector in the adopted space belongs to an unavailable document, and removes the other spaces in that
+  transaction; where the proof fails (a document was put behind the pass, by this process or another), nothing is
+  removed and the next pass begins at the first chunk.
+- **The report** says what its step saw: `embedded` and `superseded` (chunks), `cancelled`, `more`, and
+  `nextAttemptAt` (the time before which no request is made; null where one may be made now). `more: false` means
+  that this step found no chunk to embed and nothing for the graph to take in (or that the object has no service,
+  or holds). It is no promise about a later moment: another process, or a later `put`, adds work at any time, and
+  a pass that went on from an earlier step has not seen what was put behind it. A consumer goes on calling `step`
+  at its own pace for as long as the object is open; a page's `pending` and `status()` are computed when asked.
+- **Cancelled or closed.** Cancellation is the caller's way to stop waiting for the service. A step whose signal
+  is aborted before it begins, or while it waits for the service, reports `cancelled`, and nothing that the
+  service answered after that is kept: no manifest is adopted, no vector stored, no failure or wait recorded, no
+  hold begun. An abort after the last wait for the service may be too late: the step may complete. What a step
+  found out by itself before it was cancelled (that a document is unavailable) stays. A step whose object is
+  closed while its request is out reports `cancelled` too.
 
 ### `semantic` and `hybrid`
 
@@ -617,7 +627,7 @@ of chunks without a vector and stores the vectors that come back; lets the graph
 - **`ranked`** is how many chunks the ranking holds within the window; a page beyond them is refused, so an empty
   page means that nothing was ranked.
 - **Refusals** (`SemanticRefusal`, with its `reason`), looked for in this order: `closed`; `cancelled` (the signal
-  was aborted, before the call or while the query was out; nothing is changed, whatever the query came to);
+  was aborted, before the call or while the query was out; nothing that the service answered after that is kept);
   `not-configured`; `held`;
   `not-adopted`; `query-too-long` (the bound of the word search, `MAX_QUERY_UNITS`); `blank-query` (nothing but
   white space); `limit-out-of-range` (1 to 100); `offset-out-of-range`; `beyond-window` (the page does not end
@@ -653,17 +663,19 @@ refused (`closed`).
 
 - **The graph is built again by the steps of every start** (The graph, above). Until it holds a vector, the
   chunk is pending under scope `all`.
-- **A pass begins at the first key.** `Vectors.missing` reads the chunks from the first key on (40 ms for 20,000
-  chunks that all have vectors), so the pass that finds nothing to embed reads them all; and the look that lets
-  `more` be false counts the chunks and the vectors once more. Neither is cut short by the budget: the budget is
-  looked at between the pages of a pass, not inside SQLite.
+- **What the budget does not bound.** The graph counts its live keys at each `advance`, whatever its budget (40 ms
+  for 20,000 vectors; The graph, above). The proof before a removal, once begun, is one transaction that lists
+  the spaces with their vectors and counts the chunks and the vectors of the adopted space: it reads every chunk
+  and every vector once, and runs only in a step that finds nothing to embed while the index holds another space.
+  The budget is looked at between the pages of a pass, not inside SQLite: `Vectors.missing` reads the chunks from
+  the first key on (40 ms for 20,000 chunks that all have vectors) to fill one page.
 - **A scope of few keys is asked of the graph while the graph is behind in it**, which costs what a large scope
   costs (The graph, above); when the graph holds the scope it is ranked exactly, as before.
 - **`status()` counts in the store** and asks the graph one question to learn what it lacks; it is as dear as a
   small search.
 - **A step blocks the process** while it reads texts, stores vectors and lets the graph work; its budget bounds
   the pages read, the texts asked for and the graph, not the storing of at most 16 vectors, one page, or one text
-  that is being cut and digested.
+  that is being cut.
 - **An unavailable document is not looked at again** by the object that found it so, also where the consumer
   could give its text later. The next object asks again.
 - **The time of an adoption and of the next attempt** are readings of the clock given; a clock that is set back
