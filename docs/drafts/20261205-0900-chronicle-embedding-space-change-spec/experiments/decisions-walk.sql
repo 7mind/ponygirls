@@ -3,6 +3,10 @@
 -- version's run holds there when it carries the expected input hash. `expected` is here h_in(governing run, window):
 -- the stand-in for the input hash recomputed for that run over the window's input; psql variable `changed` names a
 -- window whose input the new job derives otherwise (its expected hash differs), -1 for none.
+-- This file is of the specification's first version: for a reference it compares the reference's own input hash
+-- and the named row's output hash, and it does not verify the decision that the reference names. The corrected
+-- rule (U7.R10: the named decision's input hash recomputed for the run that holds it) is decision-read.sql. What
+-- this file still shows is which version governs a window and which row is compared.
 -- psql variables: source, windows (how many the new job has), changed.
 WITH published AS (SELECT p.id,p.lineage,p.lineage_version FROM ch_sources s JOIN ch_generations p ON p.id=s.published WHERE s.id=:'source'),
 chain AS (

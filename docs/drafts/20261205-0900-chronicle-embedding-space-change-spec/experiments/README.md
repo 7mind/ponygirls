@@ -13,12 +13,15 @@ the three migrations of the units in review (037 of `agent/em-chronicle-identity
 of the first round were of 08:32 UTC; at 09:45 UTC the files of 037 and 039 were the same on their branches and
 that of 038 differed in its comment only. The vector index and migrations 017 and 034 are not made.
 
-The experiments of the correction round (the last five rows of the table, and `retarget.out` again) were run on
+The experiments of the correction round (the last four rows of the table, and `retarget.out` again) were run on
 2026-12-05 between 11:10 and 12:00 UTC on a second scratch cluster of the same kind (load average 12 to 40), with
 037 and 038 taken from `main` at `ef46c4003` and 039 from `agent/em-e2` at `e4625a60f`. `decisions.out`,
 `production-size.out`, `index-of-a-new-dimension.out` and `stored-forms.out` are of the first round and were not
 run again: `production-size.out` measured the retargeting's statement as the first version had it, without the
-rows of U7.R30 and U7.R8.
+rows of U7.R30 and U7.R8. `decisions-walk.sql` and `decisions-take.sql` are of the first round as well. They show
+which version of a published lineage governs a window and which row is compared. Their test of a reference is the
+first version's, which compares the reference's own input hash and the named row's output hash and does not verify
+the named decision; `decision-read.sql` has the corrected rule (specification U7.R10).
 
 Every row is synthetic and holds no text of any session. A hash that the server computes over a window's input is
 replaced by a stand-in of the same structure: `h_in(run, window)` stands for the input hash that the run stored for

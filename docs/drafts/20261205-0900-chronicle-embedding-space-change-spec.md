@@ -2022,7 +2022,8 @@ queued, whatever state the job it replaces had (U7.R5). What the job model permi
 No option meets decisions 1 and 5 without a new mechanism, so none is chosen beyond (a), which adds nothing. To
 judge them, three numbers of the team's database, read-only: the published sessions by the state of their head's
 job; of those `Failed`, how many are published at their head (queued by U7.R5) and how many below it; and for the
-latter the failure's code and stage (`ch_jobs.error`, `.failure_stage`).
+latter the failure's code and stage (`ch_jobs.error`, `.failure_stage`). And beside them every job `Failed` at
+its source's head by code, published or not: these are what U7.R5 carries.
 
 **O9. For the owner's information: what holds only by an order of operations.** Nothing is to be decided for this
 unit; U7 builds no fence.
@@ -2035,6 +2036,12 @@ unit; U7 builds no fence.
   ranks the new model's query vectors against the earlier space's rows, and nothing refuses.
 - Q421 names the dashboard as well as the refusal. U7 gives the dashboard's unit its read (U7.R23) and no view: a
   rollout of U7 before that unit shows the progress in the refusal's text only (C7).
+- Two choices change what a job takes when no embedding space has changed (C5, C11; the first review names C5 as
+  the owner's). A job of the published generation's own profile takes the published decision of a window whose
+  input is unchanged by its position, also where that decision has no content key; today it asks the annotation
+  model again for such a window. And a job takes, by content key, a decision that a job of its session accepted
+  under another profile of the same annotation identity. Each only puts a stored decision for the same input, the
+  same model and the same request in the place of a call.
 
 **O10. Work that was accepted and not published, and that a change does not take** (4.6). The first two are
 caused by the change; each has a number that says how much.
