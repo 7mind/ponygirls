@@ -97,6 +97,16 @@ def main():
         if whole is not None and reserved is not None:
             print("| %s | %+.2f | %+.2f | %+.2f |" % (model, whole["primary"]["difference_with_those_as_zero"] * POINTS, whole["guard"]["difference_with_those_as_zero"] * POINTS,
                                                     reserved["primary"]["difference_with_those_as_zero"] * POINTS))
+    without = "primary_without_the_queries_a_training_passage_holds"
+    if any(without in by_width[width] for by_width in figures["models"].values() for width in by_width):
+        print("\n**R+T nDCG@10 on the whole corpus without the %d scored queries whose text a training passage holds (A2): difference to eg2-768**\n" % figures["scored_queries_of_R_and_T_whose_text_a_training_passage_holds"])
+        print("| Model | 256: all scored queries (the rule's figure) | 256: without them | 128: all scored queries | 128: without them |")
+        print("|---|---|---|---|---|")
+        for model, by_width in figures["models"].items():
+            if all(by_width[width].get(without) for width in ("256", "128")):
+                print("| %s | " % model + " | ".join(difference(row) for width in ("256", "128") for row in (by_width[width]["whole_corpus"]["primary"], by_width[width][without])) + " |")
+        some = next(by_width["256"][without] for by_width in figures["models"].values() if by_width["256"].get(without))
+        print("\nWithout them: %d queries with a value in %d clusters." % (some["queries"], some["clusters"]))
     shares = figures["share_of_relevant_sessions_found"]
     print("\n**Share of a query's relevant sessions that the top ten holds (whole-corpus run, R and T): difference to eg2-768**\n")
     kinds = list(shares)
