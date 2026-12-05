@@ -54,7 +54,7 @@ function ThemeMenu() {
 
 export interface Identity { userId: string; type: "human" | "agent"; activityProjectId: string; admin: boolean }
 
-function UserMenu({ identity }: { identity: Identity }) {
+function UserMenu({ identity, models }: { identity: Identity; models: boolean }) {
   const overlay = useOverlay();
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => { if (overlay.open) focusMenu(menu.current); }, [overlay.open]);
@@ -72,6 +72,7 @@ function UserMenu({ identity }: { identity: Identity }) {
       <button type="button" {...item} data-account-settings=""><UiIcon name="user" />Account settings</button>
       <button type="button" {...item} data-account-settings="tokens"><UiIcon name="key" />Access tokens</button>
       {identity.admin && <a {...link} href="#account/users"><UiIcon name="users" />Users</a>}
+      {models && <><div className="menu-sep" role="separator" /><a {...link} href="#models"><UiIcon name="activity" />Models</a></>}
       <div className="menu-sep" role="separator" />
       <button type="button" {...item} data-account-logout=""><UiIcon name="arrow-right" />Sign out</button>
     </div>}
@@ -82,7 +83,8 @@ export interface NavState { active: Origin | null; inbox: { count: number; more:
 /** Browse, then ranked Search next to it, then the other presets. */
 const NAV_ORDER: readonly Origin[] = ["browse", "search", "inbox", "upstream", "skills", "archive"];
 
-export function Masthead({ identity, nav }: { identity: Identity; nav: NavState }) {
+/** `models`: whether the server has a Models view, which the user menu then offers. */
+export function Masthead({ identity, nav, models }: { identity: Identity; nav: NavState; models: boolean }) {
   return <header className="masthead">
     <Brand />
     <nav className="nav" aria-label="Main navigation">{NAV_ORDER.map((origin) => {
@@ -98,7 +100,7 @@ export function Masthead({ identity, nav }: { identity: Identity; nav: NavState 
     <div className="masthead-end">
       <ConnectionIndicator />
       <ThemeMenu />
-      <UserMenu identity={identity} />
+      <UserMenu identity={identity} models={models} />
     </div>
   </header>;
 }
