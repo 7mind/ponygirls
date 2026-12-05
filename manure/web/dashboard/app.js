@@ -114,10 +114,6 @@ function expressionInput(input, list, change, compositionChange) {
   var capabilityGeneration = 0;
   var searchPage = null;
   var submittedKey = null;
-  // The list whose ranked request was sent for the reader and whose answer was refused for the route (pumpRead): the
-  // reader's submission stands when that list is shown again (handleRoute), wherever the address has been since, and
-  // so its request is made again. Sending that request clears the mark.
-  var refusedKey = null;
   var composing = false;
   var pointerCompositionBlocked = false;
   var nextCursor = null;
@@ -519,7 +515,6 @@ function expressionInput(input, list, change, compositionChange) {
     detail.leave(); detailFromList = false;
     var returning = view !== listView;
     showView(listView);
-    if (refusedKey === appliedKey()) { submittedKey = refusedKey; }
     if (loadedKey !== appliedKey()) {
       listPlace = null;
       summaries = []; searchPage = null; nextCursor = null; renderList();
@@ -590,7 +585,7 @@ function expressionInput(input, list, change, compositionChange) {
     listView = listOf(readRoute()) === null ? "catalogue" : listOf(readRoute());
     listAddresses = Object.assign({}, LIST_ROUTES);
     updateControls();
-    summaries = []; searchPage = null; submittedKey = null; refusedKey = null; queuedRead = null; loadedKey = ""; nextCursor = null; listError = false;
+    summaries = []; searchPage = null; submittedKey = null; queuedRead = null; loadedKey = ""; nextCursor = null; listError = false;
     listPlace = null; detailFromList = false; view = null; listCache.clear();
     if (observer !== null) { observer.disconnect(); }
     $("artifact-list").textContent = ""; $("retrieval-results").textContent = ""; $("result-cards").textContent = ""; $("result-summary").textContent = "";
@@ -1001,7 +996,6 @@ function expressionInput(input, list, change, compositionChange) {
     var intent = queuedRead;
     queuedRead = null; readBusy = true;
     var generation = intent.generation, epoch = intent.epoch, value = intent.value, cursor = intent.cursor;
-    if (refusedKey === listKey(intent.view, value)) { refusedKey = null; }
     // The mode sent and the reason it replaces the default hybrid (null: no substitution).
     var sent = value.mode === "catalogue" ? null : intent.retrieval.mode, reason = value.mode === "catalogue" ? null : intent.retrieval.reason;
     // Of another session or generation, or of a list the workspace has left (routeIs): another view, or another
@@ -1011,7 +1005,6 @@ function expressionInput(input, list, change, compositionChange) {
     function stale() {
       if (epoch !== ctx.sessionEpoch || generation !== listGeneration) { return true; }
       if (routeIs(function (route) { return route.error === null && route.view === intent.view && serializeExpression(route.state) === serializeExpression(value); })) { return false; }
-      if (value.mode !== "catalogue") { refusedKey = listKey(intent.view, value); }
       invalidateNavigation();
       return true;
     }
