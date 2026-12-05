@@ -1,10 +1,13 @@
-import { COLLECTION_PAUSED_TEXT, uploadsPausedText, type Collector, type SourceLocation } from './collector.ts';
+import { COLLECTION_PAUSED_TEXT, queueAdmission, uploadsPausedText, type Collector, type SourceLocation } from './collector.ts';
 import { EVIDENCE_LIMITS } from './passes.ts';
-import type { IdentifierRefusal, RecordOverLimit } from './spool.ts';
+import type { EntryStatus, IdentifierRefusal, RecordOverLimit, Spool, UploadProbe } from './spool.ts';
+import type { Config, UploadProtocol } from './config.ts';
+import { coveringExclusion, type Controls } from './controls.ts';
+import { excludedPath } from './discovery.ts';
 import { IDENTIFIER_UNICODE } from './unicode.ts';
 import { holdReason } from './admission.ts';
 import { SERVER_PAYLOAD_TOO_LARGE } from './ingest.ts';
-import type { Diagnostic, UploadsPaused } from './domain.ts';
+import type { CollectorReport, Diagnostic, UploadsPaused } from './domain.ts';
 
 export type CollectorStatus = ReturnType<Collector['status']>;
 /** `files` and `unidentifiedFiles` are present when the sources were located (the dry run). */
@@ -106,10 +109,14 @@ export class PauseNotices {
   }
 }
 
+// Refused records and identifiers are shown on lines of their own while they last, not only in the scan that found them.
+const listedDiagnostics = (diagnostics: Diagnostic[]): Diagnostic[] => diagnostics.filter(diagnostic => diagnostic.code !== 'record-over-limit' && diagnostic.code !== IDENTIFIER_UNICODE);
+const probeText = (probe: UploadProbe): string => probe.outcome === 'failed' ? `not reached (${literal(probe.code ?? 'unknown')})` : probe.outcome === 'supported' ? 'has the part-upload API' : 'has no part-upload API';
+
 export function formatCollectorStatus(status: CollectorStatus): string {
   const paused = status.uploadProtocol === 'parts' && status.server.probe?.outcome === 'unsupported';
   const lines = [...(paused ? [uploadsPausedText(literal(status.server.endpoint))] : []), 'Chronicle collector: enabled (configuration)', `Namespace: ${literal(status.namespace)}`,
-    `Upload protocol: ${status.uploadProtocol}${status.uploadProtocol === 'parts' && status.server.probe !== null ? ` · server ${status.server.probe.outcome === 'failed' ? `not reached (${literal(status.server.probe.code ?? 'unknown')})` : status.server.probe.outcome === 'supported' ? 'has the part-upload API' : 'has no part-upload API'}` : ''}`];
+    `Upload protocol: ${status.uploadProtocol}${status.uploadProtocol === 'parts' && status.server.probe !== null ? ` · server ${probeText(status.server.probe)}` : ''}`];
   lines.push(`Collection control: ${status.controls.paused ? 'paused' : 'resumed'} (durable; not daemon liveness)`, `Dynamic exclusions: ${count(status.controls.exclusions.length)}`);
   for (const path of status.controls.exclusions) lines.push(`  ${literal(path)}`);
   if (status.heldRequests.length > 0) lines.push(`Durable admission: ${count(status.heldRequests.length)} queued requests held (exact payloads retained)`);
@@ -154,8 +161,7 @@ export function formatCollectorStatus(status: CollectorStatus): string {
   for (const refusal of status.identifierRefusals) lines.push(`  ${identifierRefusalText(refusal)}`);
   if (status.recordsOverLimit.length > 0) lines.push(`Records over the record limit: ${count(status.recordsOverLimit.length)}`);
   for (const row of status.recordsOverLimit) lines.push(`  ${recordOverLimitText(row)}`);
-  // Refused records and identifiers are shown above while they last, not only in the scan that found them.
-  const diagnostics = status.diagnostics.filter(diagnostic => diagnostic.code !== 'record-over-limit' && diagnostic.code !== IDENTIFIER_UNICODE);
+  const diagnostics = listedDiagnostics(status.diagnostics);
   lines.push(`Diagnostics: ${count(diagnostics.length)}`);
   for (const diagnostic of diagnostics) lines.push(diagnosticLine(diagnostic));
   lines.push(`Dropped: ${count(status.dropped.length)}`);
@@ -165,5 +171,66 @@ export function formatCollectorStatus(status: CollectorStatus): string {
   if (reporting.acceptedAt !== null) lines.push(`  Last acknowledged: ${new Date(reporting.acceptedAt).toISOString()}`);
   if (reporting.error !== null) lines.push(`  Error: ${literal(reporting.error)}${reporting.cause === undefined || reporting.cause === null ? '' : ` · ${reportCause(reporting.cause)}`}`);
   lines.push('Saved local collection status; uploads do not imply completed server indexing.');
+  return lines.join('\n') + '\n';
+}
+
+/** What `--summary PATH` reports; every field is always present. */
+export interface CollectorSummary {
+  /** Whether a process holds the daemon lock of the state directory: the daemon, or `--once`, `--retry` or `--drop` while it runs. */
+  daemon: 'running' | 'stopped';
+  controls: Controls;
+  /** `excludedBy`: the dynamic exclusion that covers `path` or what it links to. `excludedByConfiguration`: the
+   * configuration's `exclusions.projects` cover it, compared as the scan compares a recorded working directory. */
+  path: { path: string; excludedBy: string | null; excludedByConfiguration: boolean };
+  uploadProtocol: UploadProtocol;
+  server: { endpoint: string; probe: UploadProbe | null };
+  lastRun: Pick<CollectorReport, 'at' | 'counters'> | null;
+  /** Whole payloads and part uploads together; `held` are those among them that `--status` lists in `heldRequests`. */
+  queue: { pending: number; stopped: number; conflicts: number; held: number };
+  /** The number of the `Diagnostics:` line of `--status`. */
+  diagnostics: number;
+  reporting: { acceptedAt: number | null; error: string | null; cause: string | null };
+}
+/** Reads the queue, the diagnostics, the controls and four saved records: not the sources, the dropped requests or the
+ * refusals that `--status` lists. `path` is absolute. */
+export function collectorSummary(config: Config, spool: Spool, daemonLockHeld: boolean, path: string): CollectorSummary {
+  const { queued, uploads, diagnostics, controls, heldRequests } = queueAdmission(config, spool);
+  const statuses = [...queued.map(({ entry }) => entry.status), ...uploads.map(entry => entry.status)];
+  const entries = (status: EntryStatus): number => statuses.filter(value => value === status).length;
+  const report = spool.report(); const reporting = spool.reporting();
+  return {
+    daemon: daemonLockHeld ? 'running' : 'stopped', controls,
+    path: { path, excludedBy: coveringExclusion(path, controls.exclusions) ?? null, excludedByConfiguration: excludedPath(path, config.exclusions.projects) },
+    uploadProtocol: config.uploadProtocol, server: { endpoint: config.endpoint, probe: spool.probe() },
+    lastRun: report === null ? null : { at: report.at, counters: report.counters },
+    queue: { pending: entries('pending'), stopped: entries('stopped'), conflicts: entries('conflict'), held: heldRequests.length },
+    diagnostics: listedDiagnostics(diagnostics).length,
+    reporting: { acceptedAt: reporting.acceptedAt, error: reporting.error, cause: reporting.cause ?? null },
+  };
+}
+const SUMMARY_COUNTERS: [string, (counters: CollectorReport['counters']) => number | undefined, (value: number) => string][] = [
+  ['Discovered', c => c.discovered, count], ['Scanned', c => c.scanned, count], ['Unchanged', c => c.unchanged, count], ['Read', c => c.scannedBytes, bytes],
+  ['Waiting', c => c.waiting, count], ['Excluded', c => c.excluded, count], ['Deferred by scan budget', c => c.deferred, count],
+  ['Enqueued', c => c.enqueued, count], ['Uploaded', c => c.uploaded, count], ['Upload failures', c => c.uploadFailures, count],
+  ['Quarantined', c => c.quarantined, count], ['Pending', c => c.pending, count], ['Stopped', c => c.stopped, count], ['Conflicts', c => c.conflicts, count],
+  ['Replacements', c => c.replacements, count]];
+export function formatCollectorSummary(summary: CollectorSummary): string {
+  const { path, queue, server, reporting } = summary;
+  const exclusions = [...(path.excludedBy === null ? [] : [`excluded by ${literal(path.excludedBy)} (--exclude)`]), ...(path.excludedByConfiguration ? ['excluded by the configuration (exclusions.projects)'] : [])];
+  const lines = [`Daemon: ${summary.daemon}`, `Collection control: ${summary.controls.paused ? 'paused' : 'resumed'}`,
+    `Path: ${literal(path.path)} · ${exclusions.length === 0 ? 'not excluded' : exclusions.join(' · ')}`];
+  if (summary.lastRun === null) lines.push('No saved scan recorded.');
+  else {
+    const counters = summary.lastRun.counters;
+    const shown = SUMMARY_COUNTERS.flatMap(([label, read, format]) => { const value = read(counters); return value === undefined || value === 0 ? [] : [`${label}: ${format(value)}`]; });
+    lines.push(`Last saved scan started: ${new Date(summary.lastRun.at).toISOString()}`, ...(shown.length === 0 ? [] : [`  ${shown.join(' · ')}`]));
+  }
+  const total = queue.pending + queue.stopped + queue.conflicts;
+  const parts = [['Pending', queue.pending], ['Stopped', queue.stopped], ['Conflicts', queue.conflicts], ['Held among them', queue.held]] as const;
+  lines.push(total === 0 ? 'Queue: empty' : `Queue: ${[`${count(total)} ${total === 1 ? 'entry' : 'entries'}`, ...parts.flatMap(([label, value]) => value === 0 ? [] : [`${label}: ${count(value)}`])].join(' · ')}`);
+  if (summary.diagnostics > 0) lines.push(`Diagnostics: ${count(summary.diagnostics)}`);
+  const probe = summary.uploadProtocol === 'parts' ? server.probe : null;
+  lines.push(`Server: ${literal(server.endpoint)} · upload protocol ${summary.uploadProtocol}${probe === null ? '' : ` · ${probeText(probe)} · probed ${new Date(probe.at).toISOString()}`}`);
+  if (reporting.error !== null) lines.push(`Reporting error: ${literal(reporting.error)}${reporting.cause === null ? '' : ` · ${reportCause(reporting.cause)}`}`);
   return lines.join('\n') + '\n';
 }
