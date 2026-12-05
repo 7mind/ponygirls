@@ -1038,11 +1038,29 @@ search row retirement left queued: it names chunks that a staged or a published 
 ```
 
 The maintenance's `retire` writes the line as it is, at every pass that meets the retirement; the worker's
-`retire(claim)` adds ` jobId=<id>`. The pass goes on to its other retirements, and it does not fail. `<n>` is of the
-unit that met the chunks, at most `vectorRowsPerStatement`: the call ends at that unit (E2.R17), so it is not the
-number of such chunks in the whole generation or range. A queued retirement that names what a staged or a published
+`retire(claim)` adds ` jobId=<id>`. The pass goes on to its other retirements, and it does not fail. `<n>` is the
+number of such chunks in the unit that met them: the call ends at that unit (E2.R17), so it is not the number of
+such chunks in the whole generation or range. A queued retirement that names what a staged or a published
 generation holds is an internal fault of whatever queued it: no writer of this release queues one (4.2). The unit's
 part is to erase nothing for it and to make it visible; the operations text says what an operator does (E2.R15).
+
+*The snapshot.* The rule is evaluated on the snapshot of the statement that erases, and nothing fences what comes
+after it: neither the script's lock on `ch_chunks` nor `SKIP LOCKED` keeps another transaction from staging or
+publishing while the statement runs. It rests on the writers alone: none of the server stages or publishes a chunk
+that a snapshot found neither staged nor held **[I from C]**. A generation is staged only by the transaction that
+creates it, under a new id (`PassageStorage.scala:78-95`; `Database.scala:746-758`). `ch_sources.published` is set to
+a generation only by the switch, and only to the one whose staged row the same transaction deletes
+(`Database.scala:870-871`, `:882`; a purge sets it to NULL, `Auth.scala:525`). A root's switch makes valid the segment
+rows that its staging wrote, whose origin is the root itself (`PassageStorage.scala:81-82`, `:120`). The switch of a
+version is not made unless its parent is its source's published generation (`PublicationRules.scala:60-62`;
+`Database.scala:861-865`) and its lineage's latest version (`PassageStorage.scala:47-49`, `:140`); of segment rows it
+closes those open at that version, and it writes their parts outside its own ranges, with their origin, and its own
+ranges, with itself as the origin, and no other row (`PassageStorage.scala:156-177`). So whatever a generation holds
+of an earlier one when it is published, its parent held, and the parent was published then; with 4.2 (one job of a
+source and profile works at a time, and nothing publishes an earlier generation again) a chunk that is staged or held
+after a snapshot was staged or held on it. This is P4 (4.5) without its clause of the search row, and it holds for the
+units by the same statements. A change of these tables by hand, or by a writer that does not keep these statements,
+between a statement's snapshot and its commit is not fenced: that is the limit of the rule.
 
 *Basis* **[X** the first review of unit E2, `review-1.md` of its evidence**]**. The review reproduced two states that
 the schema admits and no writer of the tree produces, on PostgreSQL 18.7 with `experiments/fixture-real-k2.sql`:
@@ -1314,6 +1332,32 @@ size. The script's default `batch_rows` stays 2,500 (E2.R11): its statements tak
 in which they lie, and a statement of 2,500 chunks of production's sizes wrote 34 to 50 MB, in 0.2 to 0.5 s in a
 generation of up to 50,000 chunks and in up to 1.7 s in one of 100,000 (E2.R11). Of narrow rows spread over the
 table a statement wrote 35 to 62 MB: the page of each row and the page that takes its new version.
+
+*What the bound is.* A generation's unit takes at most 1,250 chunks: its batch is a `LIMIT` on rows. A range's unit
+takes at most 1,250 consecutive ordinals of its origin, which is as many chunks while the origin's ordinals are
+unique. The writers keep them unique within a generation **[C]**: a piece's ordinal is a counter that goes up by one
+for each piece (`ProblemPassages.scala:224`), and the line before it gives the chunk its id, the name-based UUID of
+its run and that ordinal (`:223`, `:511`; of a piece that a version writes again, `Models.scala:497`). The row is
+written with both (`Models.scala:517`; `PassageStorage.scala:251`, the one `INSERT INTO ch_chunks`), a generation is
+staged for one run (`PassageStorage.scala:78-95`; `migrations/026_staged_generations.sql:11-17`), and `ch_chunks.id`
+is the primary key (`migrations/001.sql:13`). So two chunks of one generation at one ordinal would have one id. The
+releases before the streamed publication gave a publication's chunks their positions in its list
+(`chunks.zipWithIndex`: `Database.scala:148` at commit `afe87354e`, `:322` before commit `4a4602c83`). The schema does
+not enforce it: `ch_chunks_order` is not unique (`migrations/001.sql:17`), and `migrations/001.sql:16` gives the
+ordinal 0 to every chunk of a table that lacks the column. No form of that file in the repository creates such a table
+(its first commit has the column). On the team's database on 2026-12-05 no generation had two chunks at ordinal 0:
+30,502 generations have a chunk there, each of them one (the coordinator's reading at 14:51 UTC, read-only, counts;
+reading 38 of the campaign's production readings). The other ordinals were not read there: that they are unique is by
+the writers' code above. The range's unit follows the code's own convention: the removal of an abandoned staged
+generation bounds itself by an interval of ordinals (`PassageStorage.scala:210`), and so did the range's unit before
+E2 (`:368`). Where an origin's ordinals are not unique, a range's unit takes more chunks than the units measured
+above. It runs under the statement timeout of the server's connections (30 s, `config.example.json:6`). A unit that
+exceeds it is rolled back and leaves its range as it was, queued, and the maintenance pass that ran it ends there, as
+at any step that fails, so the steps after it wait for as long as it fails (`EpochMaintenance.scala:11-13`). The rule
+of E2.R18 decides every chunk of a unit, whatever their number **[X** the second review of unit E2, `review-2.md` of
+its evidence**]**: with 1,250 more chunks at one ordinal of a published generation, a unit passed over and kept all
+1,251 and changed none. So the consequence is a larger transaction, or a retirement that fails until it is looked at,
+and never the erasure of something held; no guard and no `LIMIT` is added for a state that no writer produces.
 *Tests:* `VectorRetentionTest`: "a unit clears at most `vectorRowsPerStatement` chunks" (a generation of one more
 than the bound needs two units) and a case that asserts the production value.
 
@@ -1424,8 +1468,9 @@ the repository's operator scripts (`scripts/down-027-window-reuse.sql:9-12` for 
   and has no statement timeout, and a transaction of it that does not end keeps its lock on `ch_chunks`, behind
   which the first transaction of every starting process waits (2.4): what the plan above would have done to a
   deployment. On PostgreSQL 18.7 **[X** unit E2, `r18/experiments/transaction-timeout.txt` of its evidence**]** the
-  bound counts from the moment the transaction sets it and is gone at its commit, so the waits between statements,
-  which lie in the transaction after, are not counted: three transactions of 1.2 s under a bound of 2 s, each
+  bound counts from the statement that sets it and is gone at the transaction's commit. So a transaction's wait for
+  `ch_chunks` is inside its 60 s (`lock_timeout` cuts it earlier), and a wait between statements is not: it lies in
+  the transaction after, before that one sets its own bound. Three transactions of 1.2 s under a bound of 2 s, each
   followed by a wait of 3 s, all committed. A transaction that takes longer is ended, whether it waits or computes,
   and PostgreSQL ends it by ending the session (`FATAL: terminating connection due to transaction timeout`; psql
   exits 2): its rows are unchanged, the transactions before it stay committed, and the run prints no totals. Set for
@@ -1520,8 +1565,10 @@ At 100,000 chunks the generation's first statement, explained with its execution
 100,000 and 0.22 to 0.25 s where none is). A statement after the 5,000th chunk read the 95,000 chunks after its cursor and
 sorted them (0.9 s), one after the 50,000th the 50,000 left (0.5 s), one after the 97,500th the last 2,500 in their
 order (0.16 s). The count of what such a generation has left took 0.5 to 1.1 s. A statement of 2,500 chunks wrote 34
-to 50 MB of write-ahead log (a checkpoint before each run, none between its statements). No statement came near the
-bound of 60 s.
+to 50 MB of write-ahead log (a checkpoint before each run, none between its statements). These times are of the
+sizes and the statistics measured: a margin, not a guarantee. PostgreSQL may read and sort all that a generation has
+left, and on other statistics it may choose another plan. What bounds a transaction of the loop is its
+`transaction_timeout`.
 
 The first value of the result is the number of chunks the statement found, by which the loop ends a generation; the
 second the number it cleared. The first version of this specification gave the statement without `holding` (its
@@ -1541,10 +1588,23 @@ were; "a chunk whose row another transaction holds locked is passed over, the ou
 run clears it"; "runs of `max_batches` 1 with `from_generation` clear together what one run clears"; "a second run
 after `cleared` changes nothing"; "a statement clears at most `batch_rows` chunks"; "a chunk that a statement passed
 over while it was locked is not taken again by the later statements of the run, though its lock is released
-meanwhile"; "a chunk without a generation is never cleared and never counted as to clear"; "every statement of an
-apply runs in a transaction that has a bound of its own, a transaction_timeout of 60 s" (a statement trigger of the
-case writes down the setting of the transaction in which a statement's update runs; that PostgreSQL ends a
-transaction at its bound is the experiment above, since 60 s is no time for a case); and the cases of E2.R18.
+meanwhile"; "a chunk without a generation is never cleared and never counted as to clear"; and the cases of E2.R18.
+For the bound of a transaction: "the script as shipped gives every statement of an apply a transaction with a bound
+of its own, a transaction_timeout of 60 s" (a statement trigger of the case writes down the setting of the
+transaction in which a statement's update runs). The script takes the 60 s from its own text alone, so the cases in
+which a transaction reaches its bound run the script with that one value read as 2 s, in a copy of the file for the
+time of the case, and none waits 60 s: "the bound ends a statement's transaction that is held longer than it, by
+ending the session, and nothing of that transaction stays" (a statement that has cleared its chunks and is held
+before its commit, by a trigger of the case that asks for a lock of another session: its chunks keep their vectors
+and the statement before it stays committed); "the bound of a transaction counts from the statement that sets it,
+before the transaction's request for ch_chunks" (the table held by another session: the bound ends the wait before
+`lock_timeout` would); "the transaction that counts what a generation has left has the same bound, set before its
+request for ch_chunks"; "the bound ends with its transaction, so the waits between statements are not counted" (one
+chunk a statement and a wait of 3 s after each). And on the script as shipped: "a bound that the session began with
+ends no wait of an apply, because the script gives its session none before its loop" (a session that began with a
+`transaction_timeout` of 1 s, a wait of 2 s after each statement); "the bound is of its transaction alone: after an
+apply of the script as shipped the session's own transaction_timeout is the 0 that the script gave it before its
+loop".
 
 **E2.R12. The script beside the serving release.** It never waits for a row lock while it holds one (`SKIP
 LOCKED`), so it is in no cycle of row locks with a statement of the server. Each transaction of its apply that reads
@@ -1630,8 +1690,10 @@ meet a start, as before this release, with what each of the two leaves when it i
 It says what the warning line of E2.R18 means and what an operator does when it appears, that the script leaves
 chunks without a generation and that their count is reported to the owner (E2.R11), and that the script's apply
 comes after the removal of E1 has ended (5.1: the counting script's `removable` is 0). It says which lock a
-transaction of the apply takes first and for how long it may hold it (60 s), what an operator sees when PostgreSQL
-ends one at that bound, and how the run is made again (E2.R11).
+transaction of the apply takes first and for how long it may hold it (60 s, counted from the statement that sets
+them), what an operator sees when PostgreSQL ends one at that bound, and how the run is made again (E2.R11). It says
+what the bound of a unit is, chunks for a generation's and ordinals for a range's, and what a range's unit does in a
+generation whose ordinals are not unique (E2.R8).
 The on-demand upload harness bounds the "chunk updates and deletes" of an incremental publication by the pieces it
 wrote (`scripts/upload-bounds.py:2059`); with E2 the updates are the parent's pieces that the version superseded,
 and the unit restates that bound. The harness is on demand (`README.md:88-91`); the unit's report says whether it
@@ -1927,7 +1989,9 @@ such vectors. The coordinator took both and ruled one rule for every erasure. Th
 what the unit had built otherwise than this specification said, as its report named it and the coordinator accepted
 it. The list is M1 to M7. M8 and M9 are of the same round, later: the unit measured the script once more before its
 report, on a generation of 50,000 chunks, and a statement did not end. The coordinator ruled the form of M8, a case
-for the order of its tables, a measurement at the sizes of production's generations, and the bound of M9.
+for the order of its tables, a measurement at the sizes of production's generations, and the bound of M9. M10 and
+M11 are of the reviewer's check of the corrections, which closed both findings of the first review: texts and cases
+only.
 
 | | What was wrong or open | What changed |
 |---|---|---|
@@ -1940,6 +2004,8 @@ for the order of its tables, a measurement at the sizes of production's generati
 | M7 | The operations text did not put E1's gate before the script's apply | E2.R15: the apply comes after E1's removal has ended; with the warning line of E2.R18 and the chunks without a generation |
 | M8 | The correction of M1 had put `holding` inside the fourth clause of the script's statement, so that the statement named `ch_chunks` first. PostgreSQL estimated that clause for every chunk, and for a generation of 50,000 chunks it chose to read the search rows from the first row for each chunk: a statement had not ended after 6.5 minutes. No suite shows it: a case's generations are small | `holding` stands at the head of the statement and of the count, and each transaction of the apply begins with `LOCK TABLE ch_chunks`, which keeps the order of E2.R12 (E2.R11, E2.R12). Three cases read that order from `pg_locks`. The statements are measured at 7,500 to 100,000 chunks, in three states of a generation |
 | M9 | A transaction of the apply had no bound: its loop has no statement timeout, and a transaction that does not end keeps a lock on `ch_chunks`, behind which every starting process waits | E2.R11: a `transaction_timeout` of 60 s for each transaction of the loop that locks `ch_chunks`, set for that transaction alone. By experiment on PostgreSQL 18.7 it counts from there and not across the waits, and it ends the run with that transaction rolled back. One case reads the setting; E2.R15 carries it into the operations text |
+| M10 | E2.R8 and the warning of E2.R18 spoke of at most 1,250 chunks a unit. A range's unit bounds an interval of ordinals, and the schema does not make a generation's ordinals unique (the second review, by a fixture with 1,250 more chunks at one ordinal) | E2.R8 says what the bound is for each unit, where the writers keep ordinals unique, what the schema leaves open and what happens otherwise; the warning's number is a count of chunks. The coordinator ruled no guard: the consequence is a larger transaction, never the erasure of something held |
+| M11 | E2.R11 did not say from where the 60 s of a transaction count, and read the measured times as if they bounded a statement; E2.R18 did not say that nothing fences what comes after a statement's snapshot; the bound had one case, of its value | E2.R11: the bound counts from the statement that sets it, the wait for the table inside it; the times are a margin. E2.R18, "The snapshot": on which statements of the writers the rule rests. Six more cases of the bound, four of them with the script's one value read as 2 s; no case waits 60 s |
 
 E2.R18 has the next free number and stands at the head of 4.4, before the statements that carry it. The warning line
 needs the process's log where the units run: `PostgresMaintenance` has it from E1, and `PostgresArchive` is given it

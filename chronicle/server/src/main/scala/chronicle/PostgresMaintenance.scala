@@ -16,8 +16,8 @@ import java.util.UUID
   * of a session and of raw files never depend on it, and no hit of a search does (they join on the head's epoch and
   * count, and on the published generation); whether a semantic search is answered at all can, while the entries a
   * pass has not yet removed fill its scan's budget ([[StorageMaintenance]], ''Search''). Each
-  * statement touches at most `rowsPerStatement` rows (a unit of a retirement of search rows at most
-  * `PassageStorage.vectorRowsPerStatement` chunks), the merge the pending list, in a transaction of its own on `db`
+  * statement touches at most `rowsPerStatement` rows (a unit of a retirement of search rows has the bound of
+  * `PassageStorage.vectorRowsPerStatement`), the merge the pending list, in a transaction of its own on `db`
   * (the server's: `Database.maintenance`, every transaction behind the publication gate). The removal of embedding
   * parts has bounds of its own, because a part is large (its vectors as text, out of line): a statement removes at most
   * `partsPerStatement` parts, and a pass makes at most `statementsPerPass` such statements, so an archive that holds

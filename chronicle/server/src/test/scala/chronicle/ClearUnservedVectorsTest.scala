@@ -1,7 +1,7 @@
 package chronicle
 
 import chronicle.api.*
-import java.nio.file.Path
+import java.nio.file.{Files,Path}
 import java.util.UUID
 import scala.concurrent.duration.*
 
@@ -25,10 +25,15 @@ import scala.concurrent.duration.*
   * is released meanwhile; the case of that name holds it.
   *
   * The order in which a transaction of an apply asks for its tables (ch_chunks first, by LOCK TABLE, E2.R12) is read
-  * from pg_locks while the transaction waits behind another session. The bound of such a transaction
-  * (transaction_timeout, 60 s) is read by a trigger where a statement's update runs; that PostgreSQL ends a transaction
-  * at its bound, and that the waits between statements are outside it, is an experiment of the unit's evidence
-  * (60 s is no time for a case), as is the bound of a count's transaction, which fires no trigger. */
+  * from pg_locks while the transaction waits behind another session.
+  *
+  * The bound of such a transaction (transaction_timeout, E2.R11). The script takes its 60 s from nowhere but its own
+  * text, where they stand once, so no session can give it another value. The cases in which a transaction reaches its
+  * bound, or a wait outlasts it, run the script with that one value read as 2 s (`withBound`: a copy of the file for
+  * the time of the case, every other line the script's); no case waits 60 s. That the script as shipped sets 60 s is
+  * a case of its own, which reads the setting where a statement's update runs. What the session's own setting is
+  * during the waits and after an apply is read on the script as shipped: in a session that began with a bound of
+  * 1 s (PGOPTIONS), and by a statement after the script in its session. */
 final class ClearUnservedVectorsTest extends munit.FunSuite {
   import VectorRetentionFixtures.*
   override val munitTimeout=5.minutes
@@ -44,13 +49,30 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     /** The statements of an apply as its notices name them: (number, generation, chunks cleared). */
     def batches: List[(Int,UUID,Int)] = batch.findAllMatchIn(err).map(found => (found.group(1).toInt,UUID.fromString(found.group(2)),found.group(3).toInt)).toList
   }
+  /** What a case gives a session of psql beside the script's variables: the file it runs (the script, or `withBound`'s
+    * copy), the options of the session (PGOPTIONS: what its role or its caller set before the script's first line), and
+    * a statement after the script in the same session. */
+  private final case class Session(file: Path=script,options: Option[String]=None,after: Option[String]=None)
   /** psql as the operator runs it, as the service's database role. */
-  private def psql(config: Config,variables: (String,String)*): Ran = {
+  private def psql(config: Config,variables: (String,String)*): Ran = psqlIn(config,Session(),variables)
+  private def psqlIn(config: Config,session: Session,variables: Seq[(String,String)]): Ran = {
     val executable=Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString
     val address=config.jdbcUrl.stripPrefix("jdbc:postgresql://").takeWhile(_!='/')
-    val connection=Map("PGHOST"->address.takeWhile(_!=':'),"PGPORT"->address.dropWhile(_!=':').drop(1),"PGUSER"->config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,"PGDATABASE"->OwnedDatabase.name(config))
-    val ran=CheckChild.run(List(executable,"-X","-q","-v","ON_ERROR_STOP=1")++variables.flatMap((key,value) => List("-v",s"$key=$value"))++List("-f",script.toString),sys.env,connection,childLimit)
+    val connection=Map("PGHOST"->address.takeWhile(_!=':'),"PGPORT"->address.dropWhile(_!=':').drop(1),"PGUSER"->config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,"PGDATABASE"->OwnedDatabase.name(config))++
+      session.options.map("PGOPTIONS"->_)
+    val ran=CheckChild.run(List(executable,"-X","-q","-v","ON_ERROR_STOP=1")++variables.flatMap((key,value) => List("-v",s"$key=$value"))++List("-f",session.file.toString)++session.after.toList.flatMap(List("-c",_)),
+      sys.env,connection,childLimit)
     Ran(ran.exit,ran.out.linesIterator.toList,ran.err)
+  }
+  /** The bound of a transaction of the apply's loop as the script states it: once, a constant of the loop. */
+  private val shippedBound="bound constant text := '60s';"
+  /** The script with its bound read as `bound`, in a file of its own for the time of `run`; every other line is the
+    * script's. */
+  private def withBound[A](bound: String)(run: Path => A): A = {
+    val text=Files.readString(script)
+    assertEquals(text.split(java.util.regex.Pattern.quote(shippedBound),-1).length-1,1,"the script states the bound of a transaction once, as 60 s")
+    val copy=Files.createTempFile("clear-unserved-vectors-",".sql")
+    try { Files.writeString(copy,text.replace(shippedBound,s"bound constant text := '$bound';")); run(copy) } finally Files.delete(copy)
   }
   private def confirmed(config: Config): List[(String,String)] = List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->OwnedDatabase.name(config))
   /** A confirmed apply that reached its end. */
@@ -392,7 +414,7 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     assertEquals(f.chunks(replaced),before.map(_.unserved))
     assertEquals(f.broken,Nil)
   }}
-  test("E2.R11: every statement of an apply runs in a transaction that has a bound of its own, a transaction_timeout of 60 s") { archive { f =>
+  test("E2.R11: the script as shipped gives every statement of an apply a transaction with a bound of its own, a transaction_timeout of 60 s") { archive { f =>
     val k=kept(f)
     val before=f.chunks; val expected=toClear(f,k)
     // What a statement of the script cannot say of itself is read where its update runs: a statement trigger writes
@@ -412,6 +434,121 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
       assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT bound FROM unserved_bound_seen")(_.getString(1))),List.fill(ran.batches.size)("1min"))
     } finally remove()
     assertEquals(f.chunks,before.map(row => if(expected(row.id)) row.unserved else row))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R11: the bound ends a statement's transaction that is held longer than it, by ending the session, and nothing of that transaction stays: with a bound of 2 s, a statement that has cleared its eight chunks and is held before its commit by another session's lock ends with the timeout's error, those chunks keep their vectors, the statement before it stays committed, and the run made again clears the rest") { archive { f =>
+    val replaced=replacedBefore(f)
+    val before=f.chunks(replaced)
+    // What holds a statement after its update is a trigger of the case: at the end of a statement that updated chunks
+    // it says how many of them the statement cleared, and then asks for a lock that another session of the case may
+    // hold. The group's database outlives the case, so the case removes the two objects it makes, and before it makes
+    // them what a case that died may have left.
+    val lock=2026120511L
+    def remove(): Unit = f.db.transaction(c => List("DROP TRIGGER IF EXISTS unserved_bound_held ON ch_chunks","DROP FUNCTION IF EXISTS unserved_bound_held()").foreach(Sql.exec(c,_)))
+    remove()
+    try {
+      f.db.transaction { c =>
+        Sql.exec(c,"CREATE FUNCTION unserved_bound_held() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'HELD.cleared|%', (SELECT count(*) FROM changed WHERE embedding IS NULL); PERFORM pg_advisory_xact_lock_shared("+lock+"); RETURN NULL; END $$")
+        Sql.exec(c,"CREATE TRIGGER unserved_bound_held AFTER UPDATE ON ch_chunks REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION unserved_bound_held()")
+      }
+      withBound("2s") { file => OwnedDatabase.connected(f.config) { holder =>
+        holder.setAutoCommit(false)
+        // Statements of eight chunks with a wait after each. The first clears eight and commits; during the wait that
+        // follows, another session takes the lock that the trigger asks for. The second statement clears its eight
+        // chunks and is held at its end, before its commit, until the bound of its transaction ends it.
+        val (_,run)=UploadHooks.started("clear-unserved-vectors")(psqlIn(f.config,Session(file=file),confirmed(f.config)++List("batch_rows"->"8","pause_seconds"->"2","from_generation"->replaced.toString)))
+        val deadline=System.nanoTime()+childLimit.toNanos
+        while(f.chunks(replaced).count(_.vector.isEmpty)<8 && !run.isDone && System.nanoTime()<deadline) Thread.sleep(5)
+        assertEquals(f.chunks(replaced).count(_.vector.isEmpty),8,"the generation's first statement cleared eight chunks")
+        Sql.one(holder,"SELECT pg_advisory_xact_lock(?)",lock)(_ => ())
+        val ran=try ended(run) finally holder.rollback()
+        assertEquals(ran.exit,2,ran.all)
+        assert(ran.err.contains("terminating connection due to transaction timeout") && ran.err.contains("PL/pgSQL function unserved_bound_held()"),ran.all)
+        // Each statement's trigger saw eight chunks cleared; only the first statement committed and was announced.
+        assertEquals(("""HELD\.cleared\|(\d+)""".r.findAllMatchIn(ran.err).map(_.group(1)).toList,ran.lines.filter(_.startsWith("UNSERVED.result")),ran.batches.map(_._3)),(List("8","8"),Nil,List(8)),ran.all)
+      }}
+      assertEquals(f.chunks(replaced),before.take(8).map(_.unserved)++before.drop(8))
+    } finally remove()
+    val again=applied(f.config)
+    assertEquals((again.last,again.value("UNSERVED.cleared")),("UNSERVED.result|cleared","12"),again.all)
+    assertEquals(f.chunks(replaced),before.map(_.unserved))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R11: the bound of a transaction counts from the statement that sets it, before the transaction's request for ch_chunks: with a bound of 2 s, a statement's transaction that waits for the table behind another session is ended by its bound, before the script's lock_timeout of 5 s, and has changed nothing; the statement before it stays committed") { archive { f =>
+    val replaced=replacedBefore(f)
+    val before=f.chunks(replaced)
+    withBound("2s") { file => OwnedDatabase.connected(f.config) { holder =>
+      holder.setAutoCommit(false)
+      // Statements of eight chunks with a wait after each. The first clears eight; during the wait that follows another
+      // session takes the table. The second statement's transaction sets its bound and then asks for the table: the
+      // wait for the table is inside the bound, which ends it before the script's lock_timeout of 5 s would.
+      val (_,run)=UploadHooks.started("clear-unserved-vectors")(psqlIn(f.config,Session(file=file),confirmed(f.config)++List("batch_rows"->"8","pause_seconds"->"2","from_generation"->replaced.toString)))
+      val deadline=System.nanoTime()+childLimit.toNanos
+      while(f.chunks(replaced).count(_.vector.isEmpty)<8 && !run.isDone && System.nanoTime()<deadline) Thread.sleep(5)
+      assertEquals(f.chunks(replaced).count(_.vector.isEmpty),8,"the generation's first statement cleared eight chunks")
+      Sql.exec(holder,"LOCK TABLE ch_chunks IN ACCESS EXCLUSIVE MODE")
+      val ran=try ended(run) finally holder.rollback()
+      assertEquals(ran.exit,2,ran.all)
+      assert(ran.err.contains("terminating connection due to transaction timeout") && ran.err.contains("""SQL statement "LOCK TABLE ch_chunks IN ROW EXCLUSIVE MODE""""),ran.all)
+      assertEquals((ran.lines.filter(_.startsWith("UNSERVED.result")),ran.batches.map(_._3)),(Nil,List(8)),ran.all)
+    }}
+    assertEquals(f.chunks(replaced),before.take(8).map(_.unserved)++before.drop(8))
+    val again=applied(f.config)
+    assertEquals((again.last,again.value("UNSERVED.cleared")),("UNSERVED.result|cleared","12"),again.all)
+    assertEquals(f.chunks(replaced),before.map(_.unserved))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R11: the transaction that counts what a generation has left has the same bound, set before its request for ch_chunks: with a bound of 2 s, a count that waits for the table behind another session is ended in the same way, and the statements before it stay committed") { archive { f =>
+    val generations=List(replacedBefore(f),replacedBefore(f))
+    val before=generations.flatMap(f.chunks)
+    def cleared: Int = generations.map(f.chunks(_).count(_.vector.isEmpty)).sum
+    withBound("2s") { file => OwnedDatabase.connected(f.config) { holder =>
+      holder.setAutoCommit(false)
+      // Statements of at most 30 chunks: each generation's 20 are one statement, and the script waits once it has
+      // cleared 30, which is after the second generation's statement and before that generation's count. During that
+      // wait another session takes the table; the count's transaction sets its bound and then asks for the table.
+      val (_,run)=UploadHooks.started("clear-unserved-vectors")(psqlIn(f.config,Session(file=file),confirmed(f.config)++List("batch_rows"->"30","pause_seconds"->"2")))
+      val deadline=System.nanoTime()+childLimit.toNanos
+      while(cleared<40 && !run.isDone && System.nanoTime()<deadline) Thread.sleep(5)
+      assertEquals(cleared,40,"both generations' statements cleared their chunks")
+      Sql.exec(holder,"LOCK TABLE ch_chunks IN ACCESS EXCLUSIVE MODE")
+      val ran=try ended(run) finally holder.rollback()
+      assertEquals(ran.exit,2,ran.all)
+      assert(ran.err.contains("terminating connection due to transaction timeout") && ran.err.contains("""SQL statement "LOCK TABLE ch_chunks IN ACCESS SHARE MODE""""),ran.all)
+      assertEquals((ran.lines.filter(_.startsWith("UNSERVED.result")),ran.batches.filter(found => generations.contains(found._2)).map(_._3)),(Nil,List(20,20)),ran.all)
+    }}
+    assertEquals(generations.flatMap(f.chunks),before.map(_.unserved))
+    val again=applied(f.config)
+    assertEquals((again.last,again.value("UNSERVED.cleared"),again.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","0","0"),again.all)
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R11: the bound ends with its transaction, so the waits between statements are not counted: with a bound of 2 s, one chunk a statement and a wait of 3 s after each, an apply goes on through its waits") { archive { f =>
+    val replaced=replacedBefore(f)
+    val before=f.chunks(replaced)
+    val ran=withBound("2s") { file =>
+      psqlIn(f.config,Session(file=file),confirmed(f.config)++List("batch_rows"->"1","pause_seconds"->"3","max_batches"->"2","from_generation"->replaced.toString))
+    }
+    assertEquals(ran.exit,0,ran.all)
+    assertEquals((ran.last,ran.value("UNSERVED.cleared"),ran.value("UNSERVED.waits"),ran.batches.map(_._3)),("UNSERVED.result|slice-complete","2","2",List(1,1)),ran.all)
+    assertEquals(f.chunks(replaced),before.take(2).map(_.unserved)++before.drop(2))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R11: a bound that the session began with ends no wait of an apply, because the script gives its session none before its loop: in a session that began with a transaction_timeout of 1 s, an apply of the script as shipped, one chunk a statement and a wait of 2 s after each, goes on through its waits") { archive { f =>
+    val replaced=replacedBefore(f)
+    val before=f.chunks(replaced)
+    val ran=psqlIn(f.config,Session(options=Some("-c transaction_timeout=1s")),confirmed(f.config)++List("batch_rows"->"1","pause_seconds"->"2","max_batches"->"2","from_generation"->replaced.toString))
+    assertEquals(ran.exit,0,ran.all)
+    assertEquals((ran.last,ran.value("UNSERVED.cleared"),ran.value("UNSERVED.waits"),ran.batches.map(_._3)),("UNSERVED.result|slice-complete","2","2",List(1,1)),ran.all)
+    assertEquals(f.chunks(replaced),before.take(2).map(_.unserved)++before.drop(2))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R11: the bound is of its transaction alone: after an apply of the script as shipped the session's own transaction_timeout is the 0 that the script gave it before its loop, not the 60 s of its statements") { archive { f =>
+    val replaced=replacedBefore(f)
+    val before=f.chunks(replaced)
+    val ran=psqlIn(f.config,Session(after=Some("DO $$ BEGIN RAISE NOTICE 'AFTER.transaction_timeout|%', current_setting('transaction_timeout'); END $$")),confirmed(f.config)++List("batch_rows"->"8","pause_seconds"->"0"))
+    assertEquals(ran.exit,0,ran.all)
+    assertEquals((ran.last,ran.value("UNSERVED.cleared"),"""AFTER\.transaction_timeout\|(\S+)""".r.findFirstMatchIn(ran.err).map(_.group(1))),("UNSERVED.result|cleared","20",Some("0")),ran.all)
+    assertEquals(f.chunks(replaced),before.map(_.unserved))
     assertEquals(f.broken,Nil)
   }}
   test("E2.R11: runs of max_batches 1 with from_generation clear together what one run clears") { archive { f =>
