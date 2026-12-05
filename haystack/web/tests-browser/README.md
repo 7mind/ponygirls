@@ -34,14 +34,9 @@ to 575 seconds plus a ten-second termination grace; individual assertion,
 heartbeat, concurrency and restart deadlines are unchanged. Use the parent's
 background execution lane rather than extending foreground tool timeouts.
 
-`inventory.json` is checked exactly against all 81 JUnit leaf cases (82 Node
-cases including the helper-mode group), 39 main browser checks, sixteen controlled
-layout checks, the controlled account fixture, five shell checks, HTTPS restart,
-preview restart, and markup case. The original 36 atomic cases remain.
-A fresh report records source and inventory hashes, dependency identities,
+A fresh report records source hashes, dependency identities,
 JAR/ELF SHA256 before and after, complete logs, XML, and a zero-skip receipt.
-Failed/missing case inventories fail the runner; existing reports are never
-reused or overwritten.
+Existing reports are never reused or overwritten.
 
 ## Optional paired provisioning helper
 
