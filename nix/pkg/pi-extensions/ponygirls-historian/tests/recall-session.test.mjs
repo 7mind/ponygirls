@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { DEFAULT_FOCUS, PreferenceStore } from '../src/preferences.ts';
@@ -67,6 +67,22 @@ test('the tool is hidden without a journal while Historian is off, and offered w
   assert.equal(later.exposure(), 'direct');
   assert.match(await later.status(), /^Historian OFF \(global\)\n/);
   assert.deepEqual(errors(session).concat(errors(later)), []);
+});
+
+test('a configuration that cannot be read decides nothing: the tool stays as it was offered', async t => {
+  const { agentDir, cwd } = place(t, false);
+  const session = await instance(t, { agentDir, cwd, sessionId: 'root', ports: watchedPorts(steppingClock(0)).ports });
+  await session.command('on');
+  assert.equal(session.exposure(), 'direct');
+  const preferences = join(agentDir, 'historian.json'), valid = readFileSync(preferences, 'utf8');
+  writeFileSync(preferences, '{');
+  await session.emit('turn_end');
+  await eventually(() => errors(session).some(notice => /Invalid Historian defaults/.test(notice.message)), 'the Historian reports the configuration');
+  assert.match(await session.status(), /^Historian ERROR: /);
+  assert.equal(session.exposure(), 'direct', 'the journal of a session that was on is still offered');
+  writeFileSync(preferences, valid);
+  await session.command('off');
+  assert.equal(session.exposure(), 'hidden');
 });
 
 test('a session reads the journal of its own project and nothing of another project', async t => {
