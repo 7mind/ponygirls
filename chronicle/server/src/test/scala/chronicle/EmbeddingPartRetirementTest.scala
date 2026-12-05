@@ -714,10 +714,14 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
   }}
 
   test("a statement that removes nothing examines no more rows of ch_index_checkpoints than there are embedding parts and none of its out-of-line values, where the embedding parts are few among the checkpoints and the planner reads them by their index") { database(Fixtures.config()) { (s,db) => import s.*
-    // The distribution on which the planner uses the index of the embedding parts: an unfinished run's 200 parts, which
-    // no removal selects, among 5,000 decisions; a part's value is stored out of line. On another distribution (a small
-    // table; embedding parts are most of the rows) the planner may read the heap in sequence, and then meets the
-    // decisions: this case does not say otherwise. No plan reads a value.
+    // What this case holds, and of which table: an unfinished run's 200 parts, which no removal selects, among 5,000
+    // decisions; a part's value is stored out of line. On this table the planner reads the parts by their index for the
+    // selection, and the deletion's own scan is never started, so every row the statement examines is an embedding
+    // part. The index is promised for the selection only (Database.embeddingPartIndex): which rows of the heap each
+    // scan reads (the selection, the joins of the references, the deletion's own scan) is the planner's choice. On
+    // other tables the selection read the heap in sequence (two rows), and the deletion's scan read the heap in
+    // sequence and met a decision while the selection used the index (9,000 rows, nothing removed): this case does not
+    // say otherwise. No plan reads a value.
     val receipt=ingested(messages(0,202)); stoppedAtSixthPart(receipt.jobId)
     val runId=run(db,receipt.jobId)
     db.transaction { c =>

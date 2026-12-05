@@ -66,11 +66,13 @@ object Database {
     * workers and 4.8 s serially from the page cache; 1 GiB from a disk at 100 MB/s takes about 11 s. */
   val startupCandidateIndexBytes: Long = 1024L*1024*1024
   /** The index of migration 038 over the embedding parts, in whose order a removal selects them
-    * (IndexCheckpoints.removeEnded). Where the planner reads the parts by it (they are few among the checkpoints: the
-    * steady state), a removal that finds nothing reads the entries of the embedding parts and never the decisions
-    * beside them. The planner may read the heap in sequence instead, on a small table and where embedding parts are
-    * most of the rows, and then meets the decisions. No plan reads an accepted value. The index does not bound what a
-    * removal reads while kept parts precede the removable ones in its order: every statement passes over them again. */
+    * (IndexCheckpoints.removeEnded). It is there for that selection: where the planner uses it for the selection's
+    * scan, the scan visits entries of embedding parts only. Which rows of the table's main heap a statement reads is
+    * the planner's choice for each of its scans (the selection, the joins of the references, the deletion's own scan of
+    * the table), and the heap's size bounds each: nothing is promised of the other scans, which can meet decisions
+    * while the selection uses the index, nor of a table on which the planner prefers the heap. A statement that
+    * removes nothing reads no accepted value, whatever its plan. The index does not bound what a removal reads while
+    * kept parts precede the removable ones in its order: every statement passes over them again. */
   val embeddingPartIndex = "ch_index_checkpoints_embedding"
   /** The operator's build of [[embeddingPartIndex]] beside a serving release (psql, autocommit). */
   val embeddingPartIndexBuild = s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $embeddingPartIndex ON ch_index_checkpoints(job_id,run_id,window_ordinal,part) WHERE stage='Embedding'"

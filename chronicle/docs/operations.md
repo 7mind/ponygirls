@@ -714,13 +714,17 @@ run can still present a claim.
   over a row that another transaction holds (a later statement takes it), so it waits for no row lock; it locks no job
   and no source. Nothing is removed inside a publication, a claim, an ingest or a retry.
 - **Migration 038** (applied by the start) creates the partial index `ch_index_checkpoints_embedding` over the keys of
-  the embedding parts, in whose order a removal selects them. A statement that finds nothing to remove reads no
-  accepted value, whatever its plan. Where the planner uses the index, it reads the index entries of the parts that
-  are kept and the rows of their jobs and sources, and no decision: that is the steady state, in which embedding parts
-  are few. The planner may read the heap in sequence instead, and then meets the decisions too: on a small table, and
-  where embedding parts are most of the rows, as on production before the first removal (639,068 of 824,640 rows);
-  the heap's size, 0.37 GiB, bounds such a read. The index does not bound what a statement reads while kept parts
-  precede the removable ones in its order ("Before the deployment on an existing archive" below).
+  the embedding parts, in whose order a removal selects them. A statement that removes nothing reads no accepted
+  value, whatever its plan: no step of it names the value, and a row's out-of-line value is touched only where the
+  row is deleted. Which rows of the table's main heap a statement reads is the planner's choice for each of its scans
+  (the selection of the parts, the joins of the references, the deletion's own scan of the table), and the heap's
+  size, 0.37 GiB on production, bounds each of them. The index is there for the selection of the parts: where the
+  planner uses it for that scan, the scan visits entries of embedding parts only. Nothing is promised of the other
+  scans, nor of a table on which the planner prefers the heap. On test tables the selection read the heap in sequence
+  (a table of two rows), and the deletion's scan read the heap in sequence and met a decision, though nothing was
+  removed, while the selection used the index (a table of 9,000 rows). The index does not bound what a statement
+  reads while kept parts precede the removable ones in its order ("Before the deployment on an existing archive"
+  below).
 - **The build of the index at a start.** The build reads the table's main heap (0.37 GiB on production; the values are
   out of line, and migration 027 built an index over the same heap at a start), about 4 s at 100 MB/s. It holds the
   table's SHARE lock, for which checkpoint writes of another process wait. It also lengthens the start's first
@@ -771,24 +775,26 @@ run can still present a claim.
   runs hold. Run it before the deployment, so that `removable` and what stays are known; and afterwards as often as
   wanted: `removable` falls to 0 over the passes, and the other classes change only as their jobs do. Beside the start
   of another process it can be ended as a request can (below); it is then run again.
-- **Before the deployment on an existing archive: time one statement.** A removal statement keeps no cursor. It
-  selects its 256 parts in the index's order (job, run, window, part), so while kept parts precede the removable ones
-  in that order, every statement of every pass reads them again before it reaches a part it may remove. A statement
-  that exceeds the statement timeout (`databaseLimits.statementTimeoutMs`, 30 s) is rolled back and ends its pass:
-  nothing is removed and nothing is harmed, the pass is logged as failed (`epoch maintenance pass failed, next pass in
-  60 seconds: …`), no `embedding parts removed` line appears, and `removable` does not fall. The time was measured on
-  the test host only, under load and with the table in memory: the selecting part of a statement that passed over
-  640,000 kept parts before it found its 256 took 1.7 to 2.4 s. So, on the archive itself, before the release that
-  removes is deployed there:
+- **Before the deployment on an existing archive: estimate a statement's time.** A removal statement keeps no
+  cursor. It selects its 256 parts in the index's order (job, run, window, part), so while kept parts precede the
+  removable ones in that order, every statement of every pass reads them again before it reaches a part it may remove.
+  A statement that exceeds the statement timeout (`databaseLimits.statementTimeoutMs`, 30 s) is rolled back and ends
+  its pass. Only that statement is undone: it removed nothing and harmed nothing. What the statements of the same pass
+  removed before it is committed and stays removed, and the pass logs their totals in its `embedding parts removed`
+  line before it is logged as failed (`epoch maintenance pass failed, next pass in 60 seconds: …`). A pass whose first
+  statement fails logs no such line, and while every pass ends so, `removable` does not fall. The time was measured on
+  the test host only, under load and with the table in memory: a statement that passed over 640,000 kept parts before
+  it found its 256 took 1.6 to 2.0 s. So, on the archive itself, before the release that removes is deployed there:
   1. Build the index with the command above, if the archive does not have it (the serving release runs with it).
   2. Run `embedding-part-counts.sql`. `pinned`, `open`, `failed_at_head` and `no_source` are the kept parts, which a
      statement may have to pass over; `removable` is what the passes will take.
-  3. Time the selecting part of one statement: the `SELECT` of its first step, without its row locks, with its bound.
-     It is read-only. Run it twice; the first run also shows what reading the pages from the disk costs.
+  3. Run a probe of a statement's selection: the `SELECT` of its first step with its bound, without its row locks, in
+     a read-only transaction. Run it twice.
 
      ```
      BEGIN TRANSACTION READ ONLY;
      SET LOCAL statement_timeout = '120s';
+     SET LOCAL enable_indexonlyscan = off;
      EXPLAIN (ANALYZE, BUFFERS)
      SELECT k.job_id,k.run_id,k.window_ordinal,k.part
      FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id JOIN ch_sources s ON s.id=j.session_id
@@ -804,18 +810,32 @@ run can still present a claim.
      ROLLBACK;
      ```
 
-  4. Read `Execution Time` and, at the scan of `ch_index_checkpoints`, the rows it read: those beyond 256 are kept
-     parts that it passed over. That is the time of the removal's first statements. Its last statements pass over
-     every kept part: where the plan shows that the first ones pass over few, estimate the last ones from the kept
-     parts of step 2 (on the test host a kept part cost about 3 µs, with the table in memory).
+  4. Read `Execution Time` and, at the scan of `ch_index_checkpoints`, which scan it is and the rows it read: those
+     beyond 256 are kept parts that it passed over.
+
+  What the probe is: a screening estimate of a statement's time from below, and not a measurement of the statement.
+  It is planned on its own, and it does a part of a statement's work: it locks and removes nothing. A statement locks
+  the parts it selects, so its selection fetches the row of every index entry it visits. Without
+  `enable_indexonlyscan = off` the probe may be answered from an index alone and read none of those rows: on the test
+  host, on a vacuumed table, it was then an `Index Only Scan using ch_index_checkpoints_pkey` with `Heap Fetches: 0`
+  and took 0.3 to 0.5 s against the statement's 1.6 to 2.0 s. With the setting its plan was that of the statement's
+  selection, an `Index Scan using ch_index_checkpoints_embedding` over the same entries with the same number of
+  buffers, and it took 1.6 to 1.9 s. Where the probe's scan of the table is another one, the statement's may differ
+  from it too, and the probe says less. Of the two runs, the first reads from the disk those of its pages that are not
+  in memory, and the second shows the time without that. What a statement will read from the disk depends on what is
+  in memory when it runs, so neither run measures that; and neither includes the pages a statement reads and writes
+  to remove its parts (0.1 to 0.7 s for 256 parts with the table in memory; up to 5 s is assumed for production's disk
+  in the estimate below). The probe's time is an estimate for the removal's first statements. The last statements
+  pass over every kept part: where the plan shows that the first ones pass over few, estimate the last ones from the
+  kept parts of step 2 (on the test host a kept part whose row is fetched cost about 3 µs, with the table in memory).
 
   What the numbers must show: the time read and the time estimated are each a small part of the 30 s, a few seconds
-  at most, because the statement then also removes its 256 parts (0.1 to 0.7 s with the table in memory; up to 5 s is
-  assumed for production's disk in the estimate below). Where one of them is near the timeout, the release that
-  removes is not deployed on that archive as it is. What is done instead is the owner's decision, taken with these
-  numbers: the timeout, the bounds and what is kept (the jobs Failed at their source's head are the class
-  `failed_at_head`) are not changed quietly to make a statement fit. The same holds if, after a deployment, the passes
-  fail by the timeout.
+  at most, because both are estimates from below. Where one of them is near the timeout, the release that removes is
+  not deployed on that archive as it is. What is done instead is the owner's decision, taken with these numbers: the
+  timeout, the bounds and what is kept (the jobs Failed at their source's head are the class `failed_at_head`) are
+  not changed quietly to make a statement fit. Small numbers do not prove that the statements fit. That shows in the
+  passes after the deployment: they log `embedding parts removed`, and none is logged as failed. The same decision is
+  due if passes fail by the timeout after a deployment.
 - **The first hours after the deployment.** The maintenance passes remove the existing parts, and a run that is in
   flight at the deployment removes its own after its switch, those it stored before the deployment among them. Nothing
   else removes them: no script deletes, and no start does. At 256 parts a statement and 8 statements a pass,
