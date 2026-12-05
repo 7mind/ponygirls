@@ -1,8 +1,15 @@
 """Tests of the student unit's reading of a measured run. Run: python3 -m unittest discover -s scripts/embedding-benchmark -p 'test_*.py'"""
 
+import argparse
+import contextlib
+import io
+import json
+import os
+import tempfile
 import unittest
 
 import benchmark_eval
+import store
 import student_rule as rule
 
 
@@ -113,6 +120,58 @@ class Audit(unittest.TestCase):
         self.assertEqual(student_audit.long_lines("  %s\t" % long_one), student_audit.long_lines(long_one))
         corpus = set(student_audit.long_lines(long_one))
         self.assertEqual(student_audit.shared_lines(["%s\n%s" % (long_one, other), "short", other], corpus), [(2, 1), (0, 0), (1, 0)])
+
+
+class AuditOnDisk(unittest.TestCase):
+    """The audit of A2 over fabricated tables: three training passages (one kept out for a held-out query, one
+    left out), two queries."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.student = os.path.join(self.temporary.name, "student")
+        for part in ("train/fq", "train/pool", "runs/final/queries"):
+            os.makedirs(os.path.join(self.student, part))
+        os.chmod(self.student, 0o700)
+        store.write_lines(os.path.join(self.student, "train", "pool", "passages.jsonl"), [{"t": "the made up lease note"}, {"t": "kept out"}, {"t": "left out"}, {"t": "another Made  Up text"}])
+        store.write_lines(os.path.join(self.student, "train", "fq", "queries.jsonl"), [{"row": 1, "held_out": True}, {"row": 0, "held_out": False}])
+        store.write_lines(os.path.join(self.student, "train", "fq", "left_out.jsonl"), [{"row": 2}])
+        store.write_json(os.path.join(self.student, "train", "fq", "record.json"), {"passages_in_the_table": 3, "queries_held_out_by_the_builder": 1})
+        store.write_lines(os.path.join(self.student, "runs", "final", "queries", "R.jsonl"), [{"id": "a", "text": "made up", "scored": True}])
+        store.write_lines(os.path.join(self.student, "runs", "final", "queries", "T.jsonl"), [{"id": "b", "text": "nowhere to be found", "scored": True}])
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def audit(self):
+        import student_audit
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            student_audit.queries(argparse.Namespace(student_dir=self.student, name="train", run="final", slices="R,T", workers=1))
+        return json.loads(out.getvalue())
+
+    def test_the_audit_reads_every_passage_the_trainer_draws_from_and_every_table_it_is_asked_for(self):
+        out = self.audit()
+        self.assertEqual((out["passages_read"], out["query_texts"], out["query_texts_a_passage_holds"], out["passages_that_hold_one_or_more"]), (2, 2, 1, 2))
+        self.assertEqual(out["scored_queries_a_passage_holds"], {"R": 1, "T": 0})
+
+    def test_a_table_that_is_not_there_or_passages_that_are_not_the_record_s_are_a_refusal(self):
+        # C3: an audit of nothing would say that no query's text is held.
+        table = os.path.join(self.student, "runs", "final", "queries", "T.jsonl")
+        os.rename(table, table + ".kept")
+        with self.assertRaises(SystemExit) as refusal:
+            self.audit()
+        self.assertIn(table, str(refusal.exception))
+        os.rename(table + ".kept", table)
+        store.write_json(os.path.join(self.student, "train", "fq", "record.json"), {"passages_in_the_table": 4, "queries_held_out_by_the_builder": 1})
+        with self.assertRaises(SystemExit) as refusal:
+            self.audit()
+        self.assertIn("passages", str(refusal.exception))
+        for name in ("left_out.jsonl", "queries.jsonl"):
+            path = os.path.join(self.student, "train", "fq", name)
+            os.rename(path, path + ".kept")
+            with self.assertRaises(SystemExit) as refusal:
+                self.audit()
+            self.assertIn(path, str(refusal.exception))
+            os.rename(path + ".kept", path)
 
 
 if __name__ == "__main__":

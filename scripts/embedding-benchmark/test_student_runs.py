@@ -73,6 +73,15 @@ class Reserved(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.make()
 
+    def test_a_slice_whose_table_is_not_there_is_a_refusal_that_names_it(self):
+        # C3: a table of the whole run that is not there is not a slice without queries.
+        path = os.path.join(self.student, "runs", "tuning", "queries", "H.jsonl")
+        os.remove(path)
+        with self.assertRaises(SystemExit) as refusal:
+            self.make()
+        self.assertIn(path, str(refusal.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.student, "runs", "tuning-reserved", "reserve.json")))
+
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "needs numpy (the harness's environment)")
     def test_the_reserved_run_s_synthetic_vectors_are_the_rows_its_table_kept(self):
         import numpy

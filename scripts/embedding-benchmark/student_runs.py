@@ -101,17 +101,18 @@ def reserved(arguments):
     source, target = os.path.join(student, "runs", arguments.run), os.path.join(student, "runs", arguments.to)
     if os.path.exists(os.path.join(target, "reserve.json")):
         raise SystemExit("refused: this reserved run exists")
+    sessions = store.required_lines(os.path.join(source, "chronicle", "sessions.jsonl"))
+    places, without_family = reserved_places(student, sessions)
+    # Every table is read before anything is written: a table that is not there is not a slice without queries.
+    tables = {name: store.required_lines(os.path.join(source, "queries", name + ".jsonl")) for name in arguments.slices.split(",")}
     os.makedirs(os.path.join(target, "queries"), mode=0o700, exist_ok=True)
     for name in LINKED:
         link(os.path.join(source, name), os.path.join(target, name))
-    sessions = store.read_lines(os.path.join(source, "chronicle", "sessions.jsonl"))
-    places, without_family = reserved_places(student, sessions)
     record = {"run": arguments.to, "of": arguments.run, "corpus_sessions": len(sessions), "corpus_sessions_without_a_family": without_family,
               "reserved_corpus": {kind: {"sessions": sum(1 for value in places.values() if value == kind),
                                          "pieces": sum(session["pieces"] for session in sessions if places.get(session["place"]) == kind)}
                                   for kind in ("reserved family", "other family without a training session")}, "slices": {}}
-    for name in arguments.slices.split(","):
-        queries = store.read_lines(os.path.join(source, "queries", name + ".jsonl"))
+    for name, queries in tables.items():
         if name == "H":
             out = queries
         elif name == "S":
