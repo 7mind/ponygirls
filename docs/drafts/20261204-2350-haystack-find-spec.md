@@ -515,8 +515,8 @@ names of the cursor codec's arguments are H1a's; the format is R24.
 
 ### 11.2 The port
 
-`ItemRepository` gains one abstract member. The two test wrappers of the port (`FailingItems`, the counted storage of
-`TestSupport`) gain a delegating member each; no existing case changes.
+`ItemRepository` gains one abstract member. The three test implementations of the port (`FailingItems`, the counted
+storage of `TestSupport`, the delayed repository of `auth/HttpAuthorityLifetimeTest`) gain a delegating member each; no existing case changes.
 
 ```scala
   /** One page of the unified search (`docs/drafts/20261204-2350-haystack-find-spec.md`), read in one unit of work that
@@ -712,14 +712,14 @@ says so ("revision 3 · the current revision is 4"). The score is drawn from the
 
 | Part | Content | Owns | Starts from | Hands on |
 |---|---|---|---|---|
-| H1a | The model and generated code; the kernel (11.1) with its pure suites; the port member with its Scaladoc and the two wrappers; the in-memory adapter; the abstract store suite and the HTTP suite with their Memory legs; the service, the two routes (`find`, `find-analyze`), their labels; in the PostgreSQL and ClickHouse adapters a `find` that fails `Fault("unavailable", "find is not built on this store")` | `haystack/models/`, `haystack/generated/`, `haystack/server/src/main/scala/haystack/{query,application,http}/`, `storage/ItemRepository.scala`, one member in each of the two other adapters, the new test files, `FailingStorage.scala`, `TestSupport.scala` | this document | the interface commit |
+| H1a | The model and generated code; the kernel (11.1) with its pure suites; the port member with its Scaladoc and the three test implementations of the port; the in-memory adapter; the abstract store suite and the HTTP suite with their Memory legs; the service, the two routes (`find`, `find-analyze`), their labels; in the PostgreSQL and ClickHouse adapters a `find` that fails `Fault("unavailable", "find is not built on this store")` | `haystack/models/`, `haystack/generated/`, `haystack/server/src/main/scala/haystack/{query,application,http}/`, `storage/ItemRepository.scala`, one member in each of the two other adapters, the new test files, `FailingStorage.scala`, `TestSupport.scala`, one line of `auth/HttpAuthorityLifetimeTest.scala` | this document | the interface commit |
 | H1b | `PostgresFind`, `PostgresItemRepository.find`; the Postgres legs; case X1; the measured cost | `storage/postgres/`, the Postgres leg classes | H1a's interface commit | the adapter |
 | H1c | `ClickHouseItemRepository.find`; the ClickHouse legs; case X2; the measured cost and the README's section | `storage/clickhouse/`, the ClickHouse leg classes, `haystack/server/README.md` "Storage on ClickHouse" | H1a's interface commit | the adapter |
 | H1d | The transport case T1; the documents of section 13; a check that no adapter holds the refusal of H1a | `haystack/server/tests-current/`, `haystack/docs/{query,api,decisions}.md` (of `api.md` all but the sentence on the dashboard's default rule), `haystack/server/README.md` except "Storage on ClickHouse" | H1a, H1b, H1c merged | the server, complete |
 | H2 | The dashboard (section 14), `browsing.md` | `haystack/web/`, `haystack/docs/browsing.md`, the sentence of `api.md` on the dashboard's default rule | the interface commit for the types; H1b for the browser suite, which runs the executable on PostgreSQL | |
 
 **The interface commit** of H1a holds, compiling and with its suites green on memory: the model text of R37 with both
-generated trees and the lock; all of 11.1 implemented, with the pure suites; the port member of 11.2 and the wrappers;
+generated trees and the lock; all of 11.1 implemented, with the pure suites; the port member of 11.2 and the three test implementations;
 the in-memory adapter; the refusing member in the two other adapters; `FindContract` with `MemoryFindTest`. H1b and H1c
 build on it in parallel and touch disjoint paths; each adds its leg classes of both abstract suites (H1a's later commits
 add `FindHttpContract`, onto which they rebase). H1b and H1c do not edit the kernel: a defect of it goes back to H1a.
@@ -840,7 +840,7 @@ Choices of this unit, each with the alternative not taken:
 
 | Choice | Alternative |
 |---|---|
-| `find` is abstract in the port; two test wrappers gain a member | a default in the trait, which a wrapper would inherit without reaching the store it wraps |
+| `find` is abstract in the port; three test implementations gain a member | a default in the trait, which a wrapper would inherit without reaching the store it wraps |
 | The bounds travel in `FindInput.bounds` | constants: the three-store suite would need more than 100 published records a case |
 | The cursor carries the fallback reason (R24) | later pages of a defaulted lexical answer without the reason |
 | `limit` out of range is `bad-envelope` | `search`'s `invalid-query` with the span [0, 0) |
