@@ -102,6 +102,8 @@ Pure table-width tests (`tests/table-widths.test.ts`) cover bounds, immutable in
 
 `tests-browser/session.mjs` (`test:session`) checks the session page: the two-pane scroll model, deep links and the reading place, Find in a session, passages, source pins, exact Unicode message/code clipboard content, inert untrusted markup, the session's authorization fences and pages opened from Search links. The cross-view source-authority fence with the real Search view is checked in `search-serp.mjs`. Pure `message-format.test.ts` checks the bounded presentation grammar and code-body fidelity.
 
+`tests-browser/masthead-nav.mjs` checks the masthead's navigation at 390px, where it is a strip that scrolls sideways: the current entry stands inside the part of the strip that shows after a load of each view, before and after the attention dot beside Activity arrives, and after every navigation (by address, Back and Forward, the brand link, a click on an entry of which only an edge shows); the reader's own scrolling of the strip stays; and only the strip is scrolled for it (the document keeps its place when the account page is left, and when the dot arrives while a widened Jobs table is scrolled sideways).
+
 Fixtures use synthetic content and generated WebSocket codecs; they are not a real Scala/PostgreSQL server. The separate native-server integration gate remains necessary. Only isolated synthetic browser fixtures produce screenshots; no native/private session is captured. Ignored `test-results/` retains those synthetic PNGs, metrics and sanitized logs; never capture private source content.
 
 Stable selectors for the separate real-server browser gate:
