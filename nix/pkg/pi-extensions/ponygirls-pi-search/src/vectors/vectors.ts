@@ -8,8 +8,9 @@ import { dot, requireLittleEndian, storedBytes, storedComponents, unit } from '.
 
 /** An embedding space: the id that its manifest gives it, and the length of its vectors. */
 export interface VectorSpace { readonly id: string; readonly dimensions: number }
-/** A chunk of a document of the index, in UTF-16 units of the document's text. */
-export interface ChunkRef { readonly key: string; readonly start: number; readonly length: number }
+/** A chunk of one text of a document: the document's key, the digest of that text, and the chunk's place in UTF-16
+ *  units of the text. The digest is what binds a vector to the text it was made from. */
+export interface ChunkRef { readonly key: string; readonly digest: string; readonly start: number; readonly length: number }
 export interface ChunkVector { readonly chunk: ChunkRef; readonly vector: Float32Array }
 /** A vector as it is stored: at unit length, each component a 2-byte float. */
 export interface StoredVector { readonly id: number; readonly chunk: ChunkRef; readonly vector: Float32Array }
@@ -21,12 +22,14 @@ export interface Vectors {
   readonly space: VectorSpace;
   /** Chunks of the index that have no vector in this space, by key, then start. */
   missing(limit: number): readonly ChunkRef[];
-  /** Stores one vector for each chunk named; all of them or none. */
+  /** Stores one vector for each chunk named; all of them or none. A chunk is named with the digest of the text that
+   *  was embedded: it is refused when the index holds another text under the key by now. */
   put(vectors: readonly ChunkVector[]): void;
   counts(scope: Scope): VectorCounts;
   /** The `k` chunks in scope nearest to `query` by cosine. Exact: every vector in scope is compared. */
   exact(query: Float32Array, k: number, scope: Scope): readonly VectorHit[];
-  /** The stored vectors of live chunks with an id above `afterId`, ids ascending: what a graph index is built from. */
+  /** The stored vectors of live chunks with an id above `afterId`, ids ascending: what a graph index is built from.
+   *  Refused inside a transaction, which may still be taken back: an id that was read is an id that stays. */
   read(afterId: number, limit: number): readonly StoredVector[];
   /** Of `ids`, those that are still the vector of a chunk of the index. */
   live(ids: readonly number[]): ReadonlySet<number>;
@@ -50,7 +53,7 @@ const SELECT_SPACE = 'SELECT id, dimensions FROM vector_space WHERE name = ?';
 // The unary plus keeps SQLite from reading the vectors by an index of the space or the key: a page is read by id.
 const OF_SPACE_AFTER = 'WHERE +v.space = ? AND v.id > ?';
 const SCOPED_VECTORS = 'AND +v.key IN (SELECT value FROM json_each(?))';
-const VECTOR_COLUMNS = 'SELECT v.id AS id, v.key AS key, v.start AS start, v.length AS length, v.value AS value';
+const VECTOR_COLUMNS = 'SELECT v.id AS id, v.key AS key, v.digest AS digest, v.start AS start, v.length AS length, v.value AS value';
 const VECTOR_PAGE = 'ORDER BY v.id LIMIT ?';
 const CHUNKS = 'FROM document d JOIN chunk c ON c.document = d.id';
 const VECTOR_OF_CHUNK = 'vector v WHERE v.space = ? AND v.key = d.key AND v.start = c.start AND v.length = c.length AND v.digest = d.digest';
@@ -99,9 +102,11 @@ export function vectorSpaces(index: SearchIndex): readonly VectorSpaceCount[] {
     .map((row) => ({ space: { id: text(row, 'name'), dimensions: integer(row, 'dimensions') }, vectors: integer(row, 'n') })));
 }
 
-/** Removes the space of that id with every vector of it. A space that is not held is left as it is: absent. */
+/** Removes the space of that id with every vector of it. An id that no space is held under removes nothing; an id
+ *  that SQLite would not keep as it is names no space, and must not reach SQLite to be taken for another. */
 export function dropVectorSpace(index: SearchIndex, spaceId: string): void {
   const store = storeOf(index);
+  if (unstorable(spaceId) !== null) return;
   store.writing(() => {
     store.database.prepare('DELETE FROM vector WHERE space IN (SELECT id FROM vector_space WHERE name = ?)').run(spaceId);
     store.database.prepare('DELETE FROM vector_space WHERE name = ?').run(spaceId);
@@ -131,10 +136,10 @@ class StoredVectors implements Vectors {
     const database = store.database;
     this.selectSpace = database.prepare(SELECT_SPACE);
     this.insertSpace = database.prepare('INSERT INTO vector_space(name, dimensions) VALUES(?, ?)');
-    this.selectChunk = database.prepare(`SELECT d.digest AS digest ${CHUNKS} WHERE d.key = ? AND c.start = ? AND c.length = ?`);
+    this.selectChunk = database.prepare(`SELECT c.id AS id ${CHUNKS} WHERE d.key = ? AND d.digest = ? AND c.start = ? AND c.length = ?`);
     this.deleteVector = database.prepare('DELETE FROM vector WHERE space = ? AND key = ? AND start = ? AND length = ?');
     this.insertVector = database.prepare('INSERT INTO vector(space, key, digest, start, length, value) VALUES(?, ?, ?, ?, ?, ?)');
-    this.missingChunks = database.prepare(`SELECT d.key AS key, c.start AS start, c.length AS length ${CHUNKS} WHERE NOT EXISTS (SELECT 1 FROM ${VECTOR_OF_CHUNK}) ORDER BY d.key, c.start LIMIT ?`);
+    this.missingChunks = database.prepare(`SELECT d.key AS key, d.digest AS digest, c.start AS start, c.length AS length ${CHUNKS} WHERE NOT EXISTS (SELECT 1 FROM ${VECTOR_OF_CHUNK}) ORDER BY d.key, c.start LIMIT ?`);
     this.countChunksAll = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE TRUE`);
     this.countChunksScoped = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE TRUE ${IN_SCOPE}`);
     this.countVectorsAll = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE EXISTS (SELECT 1 FROM ${VECTOR_OF_CHUNK})`);
@@ -159,18 +164,17 @@ class StoredVectors implements Vectors {
     const stored = vectors.map((given, at) => ({ chunk: given.chunk, bytes: storedBytes(unit(given.vector, this.space.dimensions, at)) }));
     this.store.writing(() => {
       // Every chunk is looked up before the first vector is written: the caller's own transaction may go on after
-      // a refusal. The digest is read now: a vector belongs to the text the index holds under the key at this moment.
-      const digests = stored.map(({ chunk }, at) => {
-        const held = unstorable(chunk.key) === null ? this.selectChunk.get(chunk.key, chunk.start, chunk.length) : undefined;
-        if (held === undefined) throw new VectorRefusal({ kind: 'not-a-chunk', at, chunk });
-        return text(held, 'digest');
+      // a refusal. The digest is the caller's, of the text it embedded: the index must hold that text now.
+      stored.forEach(({ chunk }, at) => {
+        const nameable = unstorable(chunk.key) === null && unstorable(chunk.digest) === null;
+        if (!nameable || this.selectChunk.get(chunk.key, chunk.digest, chunk.start, chunk.length) === undefined) throw new VectorRefusal({ kind: 'not-a-chunk', at, chunk });
       });
       const space = this.heldSpace() ?? Number(this.insertSpace.run(this.space.id, this.space.dimensions).lastInsertRowid);
-      stored.forEach(({ chunk, bytes }, at) => {
+      for (const { chunk, bytes } of stored) {
         // A new row, not a changed one: the id of the vector replaced must not come to mean another vector.
         this.deleteVector.run(space, chunk.key, chunk.start, chunk.length);
-        this.insertVector.run(space, chunk.key, digests[at] as string, chunk.start, chunk.length, bytes);
-      });
+        this.insertVector.run(space, chunk.key, chunk.digest, chunk.start, chunk.length, bytes);
+      }
     });
   }
 
@@ -208,6 +212,7 @@ class StoredVectors implements Vectors {
   }
 
   read(afterId: number, limit: number): readonly StoredVector[] {
+    if (this.store.database.isTransaction) throw new VectorRefusal({ kind: 'read-in-transaction' });
     if (!Number.isSafeInteger(afterId)) throw new VectorRefusal({ kind: 'id-out-of-range', id: afterId });
     requireLimit(limit);
     return this.store.reading(() => this.pageAll.all(this.spaceRow(), afterId, limit).map((row) => ({
@@ -238,7 +243,7 @@ class StoredVectors implements Vectors {
 }
 
 function chunkOf(row: Row): ChunkRef {
-  return { key: text(row, 'key'), start: integer(row, 'start'), length: integer(row, 'length') };
+  return { key: text(row, 'key'), digest: text(row, 'digest'), start: integer(row, 'start'), length: integer(row, 'length') };
 }
 
 function count(row: Row | undefined): number {

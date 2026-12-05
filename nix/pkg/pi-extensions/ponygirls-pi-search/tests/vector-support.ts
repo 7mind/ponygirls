@@ -54,9 +54,9 @@ export function nearestByLoop(query: Float32Array, stored: readonly ChunkVector[
   return hits.slice(0, k);
 }
 
-/** The chunks that a document of `text` has under `key`. */
-export function chunkRefs(key: string, text: string): ChunkRef[] {
-  return chunksOf(text).map((chunk) => ({ key, start: chunk.start, length: chunk.length }));
+/** The chunks that a document of `text` has under `key` with `digest`. */
+export function chunkRefs(key: string, digest: string, text: string): ChunkRef[] {
+  return chunksOf(text).map((chunk) => ({ key, digest, start: chunk.start, length: chunk.length }));
 }
 
 /** A text of `chunks` chunks: lines that fill a chunk each. */

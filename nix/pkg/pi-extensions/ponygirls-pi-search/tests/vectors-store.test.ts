@@ -37,7 +37,7 @@ interface Corpus { readonly texts: ReadonlyMap<string, string>; readonly chunks:
 function putCorpus(index: SearchIndex): Corpus {
   const texts = new Map([['one', 'a single chunk'], ['four', textOfChunks(4, 'four')], ['two', textOfChunks(2, 'two')]]);
   for (const [key, text] of texts) index.put({ key, digest: `first ${key}`, text });
-  return { texts, chunks: [...texts].flatMap(([key, text]) => chunkRefs(key, text)) };
+  return { texts, chunks: [...texts].flatMap(([key, text]) => chunkRefs(key, `first ${key}`, text)) };
 }
 
 function vectorsFor(random: Random, chunks: readonly ChunkRef[]): ChunkVector[] {
@@ -99,6 +99,8 @@ for (const place of places()) {
       [withLast({ chunk: { ...chunk, length: chunk.length - 1 }, vector: randomVector(random, DIMENSIONS) }), { kind: 'not-a-chunk', at: 4, chunk: { ...chunk, length: chunk.length - 1 } }],
       [withLast({ chunk: { ...chunk, key: 'not indexed' }, vector: randomVector(random, DIMENSIONS) }), { kind: 'not-a-chunk', at: 4, chunk: { ...chunk, key: 'not indexed' } }],
       [withLast({ chunk: { ...chunk, key: 'a\ud800' }, vector: randomVector(random, DIMENSIONS) }), { kind: 'not-a-chunk', at: 4, chunk: { ...chunk, key: 'a\ud800' } }],
+      [withLast({ chunk: { ...chunk, digest: 'of another text' }, vector: randomVector(random, DIMENSIONS) }), { kind: 'not-a-chunk', at: 4, chunk: { ...chunk, digest: 'of another text' } }],
+      [withLast({ chunk: { ...chunk, digest: 'first two\ud800' }, vector: randomVector(random, DIMENSIONS) }), { kind: 'not-a-chunk', at: 4, chunk: { ...chunk, digest: 'first two\ud800' } }],
       [Array.from({ length: MAX_VECTOR_BATCH + 1 }, () => good[0] as ChunkVector), { kind: 'too-many-vectors', vectors: MAX_VECTOR_BATCH + 1, limit: MAX_VECTOR_BATCH }],
     ];
     for (const [call, reason] of refused) {
@@ -150,10 +152,10 @@ for (const place of places()) {
     // Replaced by a text that is cut at the same places: every chunk of the old text is a chunk of the new one.
     const replacement = (texts.get('four') as string).replaceAll('four', 'FOUR');
     index.put({ key: 'four', digest: 'second four', text: replacement });
-    assert.deepEqual(chunkRefs('four', replacement), chunks.filter((chunk) => chunk.key === 'four'));
+    assert.deepEqual(chunkRefs('four', 'first four', replacement), chunks.filter((chunk) => chunk.key === 'four'));
     assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: 7, withVector: 3 });
     assert.deepEqual(vectors.counts({ kind: 'keys', keys: new Set(['four']) }), { chunks: 4, withVector: 0 });
-    assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), chunkRefs('four', replacement));
+    assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), chunkRefs('four', 'second four', replacement));
     assert.deepEqual(servedKeys(), ['one', 'two']);
     assert.deepEqual(vectors.live([...ids.values()]), new Set([...idsOf('one'), ...idsOf('two')]));
     assert.deepEqual(vectorSpaces(index), [{ space: SPACE, vectors: 3 }]);
@@ -186,6 +188,46 @@ for (const place of places()) {
     index.put({ key: 'note', digest: 'two', text: 'a second and longer text' });
     assert.deepEqual(refusal(() => vectors.put(vectorsFor(new Random(6), asked))), { kind: 'not-a-chunk', at: 0, chunk: asked[0] as ChunkRef });
     assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: 1, withVector: 0 });
+  }));
+
+  test(`${place.name}: a vector made from a text is refused once another text stands at the same place under the key`, () => withIndex(place, (index) => {
+    index.put({ key: 'note', digest: 'a', text: 'cat' });
+    const vectors = openVectors(index, SPACE);
+    const asked = vectors.missing(1);
+    assert.deepEqual(asked, [{ key: 'note', digest: 'a', start: 0, length: 3 }]);
+    const ofCat = vectorsFor(new Random(6), asked);
+    // While `cat` was being embedded the document became `dog`: the same key, start and length.
+    index.put({ key: 'note', digest: 'b', text: 'dog' });
+    const ofDog = { key: 'note', digest: 'b', start: 0, length: 3 };
+    assert.deepEqual(refusal(() => vectors.put(ofCat)), { kind: 'not-a-chunk', at: 0, chunk: asked[0] as ChunkRef });
+    assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), [ofDog], 'the chunk of the new text is still to be embedded');
+    assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: 1, withVector: 0 });
+    assert.deepEqual([vectors.read(0, 10), vectors.exact((ofCat[0] as ChunkVector).vector, 10, EVERYWHERE), vectorSpaces(index)], [[], [], []]);
+    vectors.put([{ chunk: ofDog, vector: (ofCat[0] as ChunkVector).vector }]);
+    assert.deepEqual(vectors.read(0, 10).map((stored) => stored.chunk), [ofDog]);
+    assert.deepEqual(vectors.exact((ofCat[0] as ChunkVector).vector, 10, EVERYWHERE).map((hit) => hit.chunk), [ofDog]);
+  }));
+
+  test(`${place.name}: vectors are not read with their ids inside a transaction, so no id of a vector taken back is known to anyone`, () => withIndex(place, (index) => {
+    const { chunks } = putCorpus(index);
+    const vectors = openVectors(index, SPACE);
+    const given = vectorsFor(new Random(10), chunks);
+    vectors.put(given.slice(0, 2));
+    const kept = vectors.read(0, MAX_VECTOR_BATCH).map((stored) => stored.id);
+    assert.throws(() => index.transaction(() => {
+      vectors.put(given.slice(2, 5));
+      assert.deepEqual(refusal(() => vectors.read(0, MAX_VECTOR_BATCH)), { kind: 'read-in-transaction' });
+      assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: 7, withVector: 5 }, 'what carries no id is read as ever');
+      assert.deepEqual(vectors.exact((given[3] as ChunkVector).vector, 1, EVERYWHERE)[0]?.chunk, chunks[3]);
+      assert.deepEqual(vectors.live(kept), new Set(kept));
+      throw new RangeError('given up');
+    }), RangeError);
+    assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH).map((stored) => stored.id), kept, 'the vectors of the transaction were taken back');
+    vectors.put(given.slice(5));
+    const now = vectors.read(0, MAX_VECTOR_BATCH);
+    assert.deepEqual(now.map((stored) => stored.chunk), [...chunks.slice(0, 2), ...chunks.slice(5)]);
+    assert.ok(now.slice(2).every((stored) => stored.id > Math.max(...kept)));
+    assert.deepEqual(vectors.live(now.map((stored) => stored.id)), new Set(now.map((stored) => stored.id)));
   }));
 
   test(`${place.name}: read gives the vectors by ascending id above the one named, and live the ids still served`, () => withIndex(place, (index) => {
@@ -236,6 +278,7 @@ for (const place of places()) {
     const wideBefore = observed(wide, Float32Array.of(1, 2, 3, 4, 5));
     dropVectorSpace(index, 'narrow');
     dropVectorSpace(index, 'never held');
+    dropVectorSpace(index, 'wide "space" 🔑\ud800');
     assert.deepEqual(vectorSpaces(index), [{ space: wide.space, vectors: 5 }]);
     assert.deepEqual(observed(wide, Float32Array.of(1, 2, 3, 4, 5)), wideBefore);
     assert.deepEqual([narrow.counts(EVERYWHERE), narrow.read(0, 10), narrow.exact(Float32Array.of(1, 1, 1), 10, EVERYWHERE)], [{ chunks: 7, withVector: 0 }, [], []]);
@@ -244,6 +287,17 @@ for (const place of places()) {
     again.put([{ chunk: chunks[0] as ChunkRef, vector: Float32Array.of(1, 0, 0, 0) }]);
     assert.deepEqual(vectorSpaces(index), [{ space: again.space, vectors: 1 }, { space: wide.space, vectors: 5 }]);
     assert.deepEqual(refusal(() => narrow.counts(EVERYWHERE)), { kind: 'space-of-other-dimensions', id: 'narrow', dimensions: 3, held: 4 });
+  }));
+
+  test(`${place.name}: dropping a space under an id that no space can have leaves the space that SQLite would take it for`, () => withIndex(place, (index) => {
+    const { chunks } = putCorpus(index);
+    const replacement = openVectors(index, { id: '\ufffd', dimensions: 2 });
+    replacement.put([{ chunk: chunks[0] as ChunkRef, vector: Float32Array.of(1, 2) }]);
+    for (const id of ['\ud800', '\udfff', '\ufffd\u0000']) dropVectorSpace(index, id);
+    assert.deepEqual(vectorSpaces(index), [{ space: replacement.space, vectors: 1 }]);
+    assert.deepEqual(replacement.counts(EVERYWHERE), { chunks: 7, withVector: 1 });
+    dropVectorSpace(index, '\ufffd');
+    assert.deepEqual(vectorSpaces(index), []);
   }));
 
   test(`${place.name}: a transaction that fails takes its vectors and its documents back together`, () => withIndex(place, (index) => {

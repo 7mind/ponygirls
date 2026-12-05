@@ -5,8 +5,8 @@ import { chunksOf } from './chunks.ts';
 import { IndexDirectoryNotNameable, IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal } from './errors.ts';
 import { literalForm, trigramExpression } from './literal.ts';
 import {
-  DELETE_VECTORS_OF_KEY, DELETE_VECTORS_OF_OTHER_DIGESTS, INSERT_VECTOR_VERSION, SELECT_VECTOR_VERSION, VECTOR_FORM_VERSION, VECTOR_SCHEMA,
-  VECTOR_TABLE_PREFIX,
+  DELETE_VECTORS_OF_KEY, DELETE_VECTORS_OF_OTHER_DIGESTS, INSERT_HIGHEST_VECTOR_ID, INSERT_VECTOR_VERSION, SELECT_HIGHEST_VECTOR_ID, SELECT_VECTOR_VERSION,
+  VECTOR_FORM_VERSION, VECTOR_SCHEMA, VECTOR_TABLE_PREFIX,
 } from './vectors/schema.ts';
 import { indexBody, wordExpression } from './word-tokens.ts';
 
@@ -202,9 +202,12 @@ export function openSearchIndexOfVersions(directory: string | null, versions: In
           database.prepare('INSERT INTO version(format, word_rule, chunk_rule) VALUES(?, ?, ?)').run(versions.format, versions.wordRule, versions.chunkRule);
         }
         if (!halves.vectors) {
+          // The vectors go; the ids they had are not given again to the vectors that come.
+          const highest = database.prepare(SELECT_HIGHEST_VECTOR_ID).get();
           dropTables(database, 'vectors');
           database.exec(VECTOR_SCHEMA);
           database.prepare(INSERT_VECTOR_VERSION).run(versions.vectorForm, versions.chunkRule);
+          if (highest !== undefined) database.prepare(INSERT_HIGHEST_VECTOR_ID).run(integer(highest, 'seq'));
         }
       });
     }

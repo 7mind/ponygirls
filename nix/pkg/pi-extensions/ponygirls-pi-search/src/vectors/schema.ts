@@ -20,6 +20,9 @@ export const VECTOR_SCHEMA = `
   CREATE INDEX vector_key ON vector(key);
   CREATE INDEX IF NOT EXISTS chunk_start ON chunk(document, start);
 `;
+/** The highest id a vector was ever given. SQLite forgets it when the table is dropped, so it is carried over. */
+export const SELECT_HIGHEST_VECTOR_ID = "SELECT seq FROM sqlite_sequence WHERE name = 'vector'";
+export const INSERT_HIGHEST_VECTOR_ID = "INSERT INTO sqlite_sequence(name, seq) VALUES('vector', ?)";
 export const INSERT_VECTOR_VERSION = 'INSERT INTO vector_version(stored_form, chunk_rule) VALUES(?, ?)';
 export const SELECT_VECTOR_VERSION = 'SELECT stored_form, chunk_rule FROM vector_version';
 

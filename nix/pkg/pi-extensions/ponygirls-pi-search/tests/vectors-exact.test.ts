@@ -37,7 +37,7 @@ for (const place of places()) {
           const key = `document ${random.below(1_000_000)} ${number}`;
           const text = number % 40 === 0 ? textOfChunks(Math.min(5, wanted - chunks.length), `w${number}`) : `text ${number}`;
           index.put({ key, digest: `digest ${number}`, text });
-          chunks.push(...chunkRefs(key, text));
+          chunks.push(...chunkRefs(key, `digest ${number}`, text));
         }
       });
       assert.equal(chunks.length, wanted);
@@ -75,10 +75,10 @@ for (const place of places()) {
     for (const [key, text] of texts) index.put({ key, digest: 'd', text });
     const vectors = openVectors(index, { id: 'space', dimensions: 3 });
     const same = Float32Array.of(1, 2, 2);
-    const all = texts.flatMap(([key, text]) => chunkRefs(key, text));
+    const all = texts.flatMap(([key, text]) => chunkRefs(key, 'd', text));
     vectors.put(all.toReversed().map((chunk) => ({ chunk, vector: chunk.key === 'c' ? Float32Array.of(-2, 1, 0) : same })));
     const hits = vectors.exact(same, MAX_NEAREST, EVERYWHERE);
-    assert.deepEqual(hits.map((hit) => `${hit.chunk.key} ${hit.chunk.start}`), [...chunkRefs('a', several).map((chunk) => `a ${chunk.start}`), 'b 0', '\uff5e 0', '😀 0', 'c 0']);
+    assert.deepEqual(hits.map((hit) => `${hit.chunk.key} ${hit.chunk.start}`), [...chunkRefs('a', 'd', several).map((chunk) => `a ${chunk.start}`), 'b 0', '\uff5e 0', '😀 0', 'c 0']);
     assert.equal(new Set(hits.slice(0, -1).map((hit) => hit.score)).size, 1);
     assert.ok((hits.at(-1)?.score as number) < (hits[0]?.score as number));
     assert.deepEqual(vectors.exact(same, 4, EVERYWHERE), hits.slice(0, 4), 'a smaller k is the head of the same order');
@@ -90,14 +90,14 @@ for (const place of places()) {
     const vectors = openVectors(index, { id: 'space', dimensions: 3 });
     const query = Float32Array.of(1, 0, 0);
     assert.deepEqual(vectors.exact(query, 5, EVERYWHERE), [], 'no vector is stored yet');
-    vectors.put([{ chunk: { key: 'a', start: 0, length: 5 }, vector: query }]);
+    vectors.put([{ chunk: { key: 'a', digest: 'd', start: 0, length: 5 }, vector: query }]);
     for (const k of [0, -1, MAX_NEAREST + 1, 1.5, Number.NaN]) assert.deepEqual(refusal(() => vectors.exact(query, k, EVERYWHERE)), { kind: 'k-out-of-range', k, minimum: 1, maximum: MAX_NEAREST });
     assert.deepEqual(refusal(() => vectors.exact(Float32Array.of(1, 0), 1, EVERYWHERE)), { kind: 'wrong-dimensions', at: 0, dimensions: 2, expected: 3 });
     assert.deepEqual(refusal(() => vectors.exact(Float32Array.of(1, Number.NaN, 0), 1, EVERYWHERE)), { kind: 'not-finite', at: 0, component: 1 });
     assert.deepEqual(refusal(() => vectors.exact(Float32Array.of(1, 0, Number.POSITIVE_INFINITY), 1, EVERYWHERE)), { kind: 'not-finite', at: 0, component: 2 });
     assert.deepEqual(refusal(() => vectors.exact(Float32Array.of(0, 0, 0), 1, EVERYWHERE)), { kind: 'zero-vector', at: 0 });
     assert.deepEqual(vectors.exact(query, 5, { kind: 'keys', keys: new Set() }), []);
-    assert.deepEqual(vectors.exact(Float32Array.of(1000, 0, 0), 5, EVERYWHERE), [{ chunk: { key: 'a', start: 0, length: 5 }, score: 1 }], 'the query is brought to unit length');
+    assert.deepEqual(vectors.exact(Float32Array.of(1000, 0, 0), 5, EVERYWHERE), [{ chunk: { key: 'a', digest: 'd', start: 0, length: 5 }, score: 1 }], 'the query is brought to unit length');
   }));
 
   test(`${place.name}: a scope of ${LARGE_SCOPE_KEYS} keys spans several pages of exact`, () => withIndex(place, (index) => {
@@ -107,7 +107,7 @@ for (const place of places()) {
     const key = (number: number): string => `document "${number}" 🔑`;
     const total = LARGE_SCOPE_KEYS + outside;
     index.transaction(() => { for (let number = 0; number < total; number++) index.put({ key: key(number), digest: 'd', text: `text ${number}` }); });
-    const given: ChunkVector[] = Array.from({ length: total }, (_, number) => ({ chunk: { key: key(number), start: 0, length: `text ${number}`.length }, vector: randomVector(random, dimensions) }));
+    const given: ChunkVector[] = Array.from({ length: total }, (_, number) => ({ chunk: { key: key(number), digest: 'd', start: 0, length: `text ${number}`.length }, vector: randomVector(random, dimensions) }));
     const vectors = openVectors(index, { id: 'space', dimensions });
     index.transaction(() => putAll(vectors, given));
     // Every second of the first documents is outside, so the scope is no range of keys or of ids.

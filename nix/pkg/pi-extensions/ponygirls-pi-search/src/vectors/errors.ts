@@ -10,6 +10,7 @@ export type VectorRefusalReason =
   | { readonly kind: 'k-out-of-range'; readonly k: number; readonly minimum: number; readonly maximum: number }
   | { readonly kind: 'limit-out-of-range'; readonly limit: number; readonly minimum: number; readonly maximum: number }
   | { readonly kind: 'id-out-of-range'; readonly id: number }
+  | { readonly kind: 'read-in-transaction' }
   | { readonly kind: 'space-not-storable'; readonly cause: 'unpaired-surrogate' | 'null-character' | 'too-long' | 'dimensions' }
   | { readonly kind: 'space-of-other-dimensions'; readonly id: string; readonly dimensions: number; readonly held: number };
 
@@ -27,11 +28,12 @@ function describe(reason: VectorRefusalReason): string {
     case 'wrong-dimensions': return `vector ${reason.at} has ${reason.dimensions} components, the space has ${reason.expected}`;
     case 'not-finite': return `component ${reason.component} of vector ${reason.at} is not a finite number`;
     case 'zero-vector': return `vector ${reason.at} has no direction: every component is zero`;
-    case 'not-a-chunk': return `vector ${reason.at} is for a chunk the index does not have now`;
+    case 'not-a-chunk': return `vector ${reason.at} is for a chunk of a text the index does not hold now`;
     case 'too-many-vectors': return `${reason.vectors} vectors in one call, above the limit of ${reason.limit}`;
     case 'k-out-of-range': return `k ${reason.k} is not a whole number from ${reason.minimum} to ${reason.maximum}`;
     case 'limit-out-of-range': return `the limit ${reason.limit} is not a whole number from ${reason.minimum} to ${reason.maximum}`;
     case 'id-out-of-range': return `the id ${reason.id} is not a whole number`;
+    case 'read-in-transaction': return 'vectors are not read with their ids inside a transaction, which may be taken back';
     case 'space-not-storable': return `the space cannot be stored: ${reason.cause}`;
     case 'space-of-other-dimensions': return `the space ${reason.id} is held with ${reason.held} dimensions, not ${reason.dimensions}`;
   }
