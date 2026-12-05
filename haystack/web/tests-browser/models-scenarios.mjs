@@ -121,7 +121,7 @@ export async function modelsScenarios({ check, browser, password, configured, le
     await done();
   });
 
-  await check("Models, navigation: a first load at #models opens the view over the default list with no entry of the navigation current; a list reached from it is current again; from a scrolled list the view opens at the top, and Back returns to the list where it was; signing out on #models leaves no outlet and asks nothing more", async () => {
+  await check("Models, navigation: a first load at #models opens the view over the default list with no entry of the navigation current; a list reached from it is current again; from a scrolled list, and from a scrolled answer of Search, the view opens at the top and Back returns to the place; signing out on #models leaves no outlet and asks nothing more", async () => {
     const { page, asked, done } = await open(configured, "#models", { viewport: SHORT, clock: false, noView: false });
     await opened(page);
     assert.equal(await outlet(page).getAttribute("data-models-outlet"), "routed");
@@ -141,6 +141,20 @@ export async function modelsScenarios({ check, browser, password, configured, le
     await closed(page);
     await page.waitForFunction(() => window.scrollY === 240);
     assert.deepEqual(await current(page), ["Browse"]);
+    // The same from the Search view, which is no list of a preset: the workspace leaves the fragment to the module,
+    // so it has not gone to another page of its own under the view, and the answer is where the reader left it.
+    await page.evaluate(() => { window.location.hash = "#/search?q=harbour"; });
+    await shownList(page).locator("tbody tr[data-row-id], li[data-hit-key]").first().waitFor();
+    assert.deepEqual(await current(page), ["Search"]);
+    await page.evaluate(() => window.scrollTo(0, 240));
+    assert.equal(await page.evaluate(() => window.scrollY), 240, "the answer is long enough to scroll");
+    await menuItem(page, "Models");
+    await opened(page);
+    assert.deepEqual([await current(page), await page.evaluate(() => window.scrollY)], [[], 0]);
+    await page.goBack();
+    await closed(page);
+    await page.waitForFunction(() => window.scrollY === 240);
+    assert.deepEqual(await current(page), ["Search"]);
     await menuItem(page, "Models");
     await opened(page);
     // The workspace has rendered again many times since the first load (the view opened, closed and opened, two lists).
