@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,6 +18,8 @@ const OFF = { key: 'upload', op: 'set', value: false };
 const INHERIT = { key: 'upload', op: 'inherit' };
 const SCOPES = ['session', 'project', 'global'];
 const TOKEN = 'synthetic-secret-'.repeat(4);
+/** In `statuses`: the server keeps that request unanswered until its entry of `held` is called. */
+const HOLD = 'hold';
 const summary = (batch, recent) => ({
   proposals: [{ episodeId: recent.length === 0 ? null : recent[0].episodeId, expectedRevision: recent.length === 0 ? 0 : recent[0].revision,
     title: 'Synthetic discovery', kind: 'discovery', status: 'ongoing', claims: [{ section: 'observation', basis: 'reported', text: `Summary revision ${recent.length === 0 ? 1 : recent[0].revision + 1}`, evidence: [batch.evidence[0].ref] }] }],
@@ -40,11 +42,15 @@ async function fixture(t) {
   const preferences = new PreferenceStore(join(agentDir, 'historian.json'));
   preferences.write({ enabled: true, model: { provider: 'fixture', id: 'scripted', thinking: 'off' }, focus: DEFAULT_FOCUS });
   const chronicle = new ChroniclePreferences(join(agentDir, 'historian-chronicle.json'));
-  const received = [], controllers = [], attempts = [], state = { trusted: true };
+  const received = [], statuses = [], held = [], controllers = [], attempts = [], state = { trusted: true };
   const server = createServer(async (req, res) => {
     let payload = ''; for await (const chunk of req) payload += chunk;
     const parsed = JSON.parse(payload); received.push(parsed);
-    res.end(JSON.stringify({ requestId: parsed.requestId, revision: parsed.expectedRevision + 1, sessionId: '00000000-0000-4000-8000-000000000001', jobId: '00000000-0000-4000-8000-000000000002' }));
+    const acknowledge = () => res.end(JSON.stringify({ requestId: parsed.requestId, revision: parsed.expectedRevision + 1, sessionId: '00000000-0000-4000-8000-000000000001', jobId: '00000000-0000-4000-8000-000000000002' }));
+    const status = statuses.shift();
+    if (status === HOLD) held.push(acknowledge);
+    else if (status !== undefined) { res.statusCode = status; res.end(); }
+    else acknowledge();
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => {
@@ -77,7 +83,7 @@ async function fixture(t) {
     };
   };
   const stored = () => JSON.parse(readFileSync(chronicle.path, 'utf8'));
-  return { agentDir, cwd, preferences, chronicle, token, received, state, destination, session, stored, holdAttempts, projectFile: join(cwd, '.pi', 'historian.json') };
+  return { agentDir, cwd, preferences, chronicle, token, received, statuses, held, state, destination, session, stored, holdAttempts, projectFile: join(cwd, '.pi', 'historian.json') };
 }
 
 const CAPTURE_HELD = [{ key: 'enabled', op: 'set', value: true }, { key: 'focus', op: 'set', value: 'Held beside the switch' }];
@@ -302,4 +308,38 @@ test('U6: an Apply of a capture setting with the switch saves the capture settin
   root.pi.appendEntry = append;
   await root.apply('session', [ON, { key: 'focus', op: 'inherit' }]);
   assert.deepEqual([root.records(), effective(root)], [[FOCUS_TYPE, FOCUS_TYPE, UPLOAD_TYPE], [true, 'session']], 'the capture records precede the upload record');
+});
+
+test('review 1: a switch that a narrower one shadows leaves a delivery in flight alone, also the last attempt of its summary; the switch that decides ends it', async t => {
+  const f = await fixture(t); f.destination();
+  const root = f.session('root');
+  const real = performance.now.bind(performance); let skipped = 0;
+  t.mock.method(performance, 'now', () => real() + skipped);
+  const delivery = () => /\nChronicle delivery: ([^\n]*)\n/.exec(root.controller.chronicleStatus())[1];
+  await root.apply('session', [ON]);
+  f.statuses.push(503, 503, HOLD);
+  root.say('queued'); await root.pass(); await root.pass();
+  await eventually(() => f.received.length === 1 && delivery().startsWith('idle'));
+  // Past the wait after a failed delivery.
+  skipped += 11000; await root.pass();
+  await eventually(() => f.received.length === 2 && delivery().startsWith('idle'));
+  skipped += 11000; await root.pass();
+  await eventually(() => f.received.length === 3);
+  assert.match(delivery(), /^uploading; pending: 1;/, 'the third and last attempt is in flight');
+  await root.controller.enableChronicle(false, null);
+  await root.apply('project', [OFF]);
+  await root.apply('global', [INHERIT]);
+  assert.deepEqual([effective(root)[0], f.received.length], [true, 3]);
+  assert.match(delivery(), /^uploading; pending: 1;/, 'none of the three decides for this session: its request continues');
+  f.held.shift()();
+  await eventually(() => delivery().startsWith('idle'));
+  assert.equal(delivery(), 'idle; pending: 0; stopped: 0; acknowledged: 1; paused/other destinations: 0');
+  assert.deepEqual([root.controller.statusSnapshot().chronicle.error, root.controller.badge()], [null, 'idle']);
+
+  f.statuses.push(HOLD);
+  root.say('queued-next'); await root.pass(); await root.pass();
+  await eventually(() => f.received.length === 4);
+  await root.apply('session', [OFF]);
+  assert.equal(delivery(), 'idle; pending: 1; stopped: 0; acknowledged: 1; paused/other destinations: 0', 'the session switch decides: OFF ends the request');
+  assert.notEqual(root.controller.badge(), 'attention', 'and its late result is no error of the session');
 });
