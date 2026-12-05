@@ -49,6 +49,8 @@ export const SCENARIOS = new Map([
   state('mark', { app: 'manure', summary: STEADY, history: { '7d': example('history/7d-mark') }, held: ['history/24h'], steps: d => d.choose('Range', '7 d'), ready: '.chart-mark' }),
   state('30d', { app: 'manure', summary: STEADY, history: { '30d': example('history/30d') }, held: ['history/24h'], steps: d => d.choose('Range', '30 d') }),
   state('largest', { app: 'chronicle', summary: STEADY, history: { '24h': example('history/24h-largest') } }),
+  // The plane's own answer of a day in which a third of the annotation calls completed without reporting their tokens.
+  state('annotation-usage-partial', { app: 'chronicle', summary: STEADY, history: { '24h': example('history/24h-annotation-usage-partial') }, steps: d => d.choose('Model', 'Annotation') }),
   state('history-unavailable', { app: 'haystack', summary: STEADY, history: { '24h': { status: 503 } }, ready: '[data-notice="history-unavailable"]' }),
   state('history-failed', { app: 'haystack', summary: STEADY, history: { '24h': { text: 'no answer of the plane' } }, ready: '[data-notice="history-failed"]' }),
   state('history-version', { app: 'haystack', summary: STEADY, history: { '24h': { text: '{"version":2}' } }, ready: '[data-notice="history-version"]' }),

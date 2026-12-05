@@ -12,7 +12,7 @@ import { extractView, measureDistances } from '../dev/mock/extract.js';
 import { differencesFromMockups, distanceDifferences } from '../dev/mock/compare.mjs';
 import { auditView } from './audit.js';
 import { modelsViewFlow } from './e2e/view.mjs';
-import { HISTORY_REFRESH_MS, MODELS_REQUEST_TIMEOUT_MS, SUMMARY_REFRESH_MS } from '../models-client.js';
+import { HISTORY_REFRESH_MS, MODELS_REQUEST_TIMEOUT_MS, SUMMARY_REFRESH_MS, formatRate } from '../models-client.js';
 import { LAYOUT_SCALES, launchWithScrollbars, layoutContext, resizeWindow, assertQuiescentAroundThreshold } from '../../ui-web/tests/layout-quiescence.mjs';
 
 const require = createRequire(new URL('../../../chronicle/web/package.json', import.meta.url));
@@ -737,6 +737,38 @@ try {
     assert.deepEqual(await tiles(page), [['Calls', '0', 'annotation and MCP test'], ['Tokens', '0', 'nothing was sent'], ['Median', '–', 'no calls'], ['95th percentile', '–', 'no calls'], ['Failed', '–', 'no calls'], ['Busiest minute', '–', 'no calls']]);
     const none = await chartFacts(page);
     assert.deepEqual([none.latency.empty, none.throughput.empty, none.failures.empty, none.backlog.empty, none.throughput.unit, await choicesOf(page, 'Calls')], ['No calls in this range.', 'No calls in this range.', 'No calls in this range.', null, 'tokens per second', ['All', 'Annotation', 'MCP test']]);
+  });
+  await run('the plane\'s own answer of calls that did not all report their tokens, under "Annotation": the average is per reporting call, the chart says whose tokens it draws and breaks where nothing is known, and "Data" has the calls that reported', async ({ page, open }) => {
+    const history = examples['history/24h-annotation-usage-partial'], all = history.calls.find(entry => entry.role === 'annotation' && entry.purpose === 'all'), range = all.range;
+    const whole = number => Math.round(number).toLocaleString('en-US'), points = all.completed.map((_, index) => index);
+    const ended = index => all.completed[index] + all.cancelled[index] + Object.values(all.failed).reduce((sum, values) => sum + values[index], 0);
+    const tokensOf = index => all.inputTokens[index] + all.outputTokens[index];
+    // A point's tokens are not known where calls completed, none of them reported and no token is there.
+    const unknown = index => all.completed[index] > 0 && all.usageCalls[index] === 0 && tokensOf(index) === 0;
+    // What the example is for: fewer calls reported than completed, over the range and in some points none of them.
+    assert.equal(range.usageCalls > 0 && range.usageCalls < range.completed && points.some(unknown) && points.some(index => all.usageCalls[index] > 0 && all.usageCalls[index] < all.completed[index]) && history.covered.every(minutes => minutes > 0), true, 'the example');
+    await open('state-annotation-usage-partial', AS_DRAWN);
+    await drawn(page);
+    assert.deepEqual([await pressed(page, 'Model'), await pressed(page, 'Calls')], [['Annotation'], ['All']]);
+    // The tiles: every call of the range; the tokens reported, and their average over the calls that reported them.
+    const tokens = range.inputTokens + range.outputTokens, calls = range.completed + range.cancelled + Object.values(range.failed).reduce((sum, count) => sum + count, 0);
+    assert.equal(tokens >= 1_000_000, true, 'the example\'s tokens are shown in millions');
+    assert.deepEqual((await tiles(page)).slice(0, 2), [['Calls', whole(calls), 'annotation and MCP test'], ['Tokens', `${(tokens / 1_000_000).toFixed(1)} M`, `input and output · ${whole(tokens / range.usageCalls)} per reporting call on average`]]);
+    // The chart says whose tokens it draws, and breaks where nothing is known: a piece of the area for each run of
+    // known points, and a marker for a run of one point.
+    const runs = points.filter(index => !unknown(index) && (index === 0 || unknown(index - 1))).map(first => { let end = first; while (end < points.length && !unknown(end)) end++; return end - first; });
+    assert.equal(runs.length > 1, true, 'the example breaks the chart');
+    const throughput = view(page).locator('[data-chart="throughput"]');
+    assert.deepEqual((await chartFacts(page)).throughput.legend, ['Input and output tokens of the calls that reported their tokens']);
+    assert.deepEqual(await throughput.locator('svg.chart').evaluate(chart => [(chart.querySelector('path.series-area').getAttribute('d').match(/M/g) ?? []).length, (chart.querySelector('path.series-line').getAttribute('d').match(/M/g) ?? []).length, chart.querySelectorAll('circle.marker-main').length]),
+      [runs.length, runs.length, runs.filter(length => length === 1).length]);
+    // "Data": beside the calls of a point, those that reported; the tokens, and a dash where nothing is known.
+    await throughput.locator('[data-chart-data="throughput"] > summary').click();
+    await throughput.locator('[data-chart-data="throughput"] table').waitFor();
+    assert.deepEqual(await throughput.locator('thead th').allTextContents(), ['5 minutes from', 'Calls', 'Reported', 'Tokens', 'Per second']);
+    const rows = await throughput.locator('tbody tr').evaluateAll(list => list.map(row => [...row.children].slice(1).map(cell => cell.textContent)));
+    assert.deepEqual(rows, points.toReversed().map(index => [whole(ended(index)), whole(all.usageCalls[index]), ...(unknown(index) ? ['–', '–'] : [whole(tokensOf(index)), formatRate(tokensOf(index) / (history.covered[index] * 60))])]));
+    assert.equal(rows.filter(cells => cells[2] === '–').length, points.filter(unknown).length);
   });
   await run('a service without an annotation model has no control "Model"; one that loses it while "Annotation" is chosen returns to the embedding model', async ({ page, open }) => {
     await page.clock.install({ time: START });
