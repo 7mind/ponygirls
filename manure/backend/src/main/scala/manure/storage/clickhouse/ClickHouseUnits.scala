@@ -65,10 +65,17 @@ import ponygirls.clickhouse.{ClickHouseEngine,Parameter,SnapshotQuery,SnapshotTa
   *
   * Where it cannot equal PostgreSQL:
   *
-  *  - '''A unit is bounded as a whole.''' A unit that may write commits within the engine's bound from its opening
-  *    read (60 s in production), its work and the file work inside it included, and a read is admitted until then:
-  *    `unit-too-long`, with nothing of the unit existing. PostgreSQL bounds each statement and each pause between
-  *    two. A unit also changes at most one block of rows: `unit-too-large`.
+  *  - '''A unit's bound is on its reads and on its commit, not on its work.''' A read of a unit is admitted until
+  *    the engine's bound from the unit's opening read (60 s in production), and a unit that has written commits
+  *    only where its work returned within it, the file work inside it included: a later read fails
+  *    `unit-too-long`, and so does a unit that has written and whose work returns later, with nothing of it
+  *    existing. The work itself is not ended by the bound. The engine fails no unit that wrote nothing, whatever
+  *    its age: a unit that changed no row and made its reads in time is answered what its work returned, however
+  *    late (the cleaner's pass, whose file work follows its reads; the design's amendment of its 2.6). Such a unit
+  *    holds the writers' queue until its work returns, so what bounds it for the service is the wait of the units
+  *    behind it (below), not this bound. A unit that no use has judged reads the fence's rows when its work has
+  *    returned: that is a read, and after the bound it fails as every late read does. PostgreSQL bounds each
+  *    statement and each pause between two. A unit also changes at most one block of rows: `unit-too-large`.
   *  - '''The work holds the writers' queue.''' While a writing unit's work runs, its file work included, no other
   *    unit of the process that may write runs, and a unit that waits behind it longer than the queue's time fails
   *    `admission-timeout`. On PostgreSQL such a unit waits at the advisory lock, inside its transaction.

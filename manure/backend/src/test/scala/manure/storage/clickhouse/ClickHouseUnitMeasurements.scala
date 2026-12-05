@@ -10,8 +10,8 @@ import ponygirls.auth.{PasswordDerivations,PasswordHasher}
 import ponygirls.clickhouse.{ClickHouseEngine,Columns,FaultProxy,Row,WireCall}
 
 /** What the units of a serving storage on ClickHouse cost ([[ClickHouseStorage]]): the start through its start-up
-  * port, the unit of work with the fence, and the accounts in the unit. For each: the statements it sends, in their
-  * order, and its time. Not a suite: it asserts nothing and is run by hand, on an owned server, with production's
+  * port, the unit of work with the fence, and the accounts in the unit, with what a body asks again of a caller it
+  * has judged. For each: the statements it sends, in their order, and its time. Not a suite: it asserts nothing and is run by hand, on an owned server, with production's
   * bounds of an engine:
   *
   *   nix develop .#backend --command env MANURE_SOURCE_ROOT="$PWD" MANURE_POSIX_LIBRARY=/path/to/libmanure_posix.so \
@@ -110,7 +110,17 @@ object ClickHouseUnitMeasurements:
                 measure("the accounts, a unit that only reads judges a browser session",units.read(unit => auth.browser(unit.accounts,login.session.secret))),
                 measure("the creator check in a unit that only reads",units.read(unit => CreatorCheck.created(unit.rows,"nobody"))),
                 measure("the creator check in a unit that may write",units.transaction(unit => CreatorCheck.created(unit.rows,"nobody")))).sequence
-            yield start ++ List(bringUp) ++ plain ++ List(signIn,issue) ++ rest
+              // What a body asks again of the caller it has judged (`Auth.live`), as a query does for each of its hits.
+              identities <- units.read(unit => (auth.bearer(unit.accounts,deployment.ownerToken).get,auth.bearer(unit.accounts,issued.secret).get,
+                auth.browser(unit.accounts,login.session.secret).get))
+              live <- List(
+                measure("the accounts, a unit that only reads asks whether a configured token is live",units.read(unit => auth.live(unit.accounts,identities._1))),
+                measure("the accounts, a unit that only reads asks whether an issued token is live",units.read(unit => auth.live(unit.accounts,identities._2))),
+                measure("the accounts, a unit that only reads asks whether a browser session is live",units.read(unit => auth.live(unit.accounts,identities._3))),
+                measure("the accounts, a unit that only reads asks ten times whether an issued token is live",
+                  units.read(unit => (1 to 10).foreach(_ => auth.live(unit.accounts,identities._2)))),
+                measure("the accounts, a unit that may write asks whether an issued token is live",units.transaction(unit => auth.live(unit.accounts,identities._2)))).sequence
+            yield start ++ List(bringUp) ++ plain ++ List(signIn,issue) ++ rest ++ live
           }
         yield (first ++ serving).toVector
       }
