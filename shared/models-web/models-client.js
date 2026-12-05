@@ -683,13 +683,15 @@ export function describeHistory(history, selection, app) {
   const size = role === 'embedding' ? { many: 'texts', title: 'Texts', legend: 'Texts sent to the model', label: 'Throughput in texts per second.' }
     : { many: 'tokens', title: 'Tokens', legend: partly ? 'Input and output tokens of the calls that reported their tokens' : 'Input and output tokens', label: 'Throughput in tokens per second, input and output together.' };
   // An annotation row has the calls that reported their tokens beside the calls that ended: its tokens are theirs.
-  const reportedColumn = role === 'annotation' ? ['Calls that reported'] : [];
+  // The annotation model's table has a column more than the embedding model's, in the same half of the page: its
+  // headers are short, and the legend says whose tokens they are.
+  const reportedColumn = role === 'annotation' ? ['Reported'] : [];
   const reportedCell = index => (role === 'annotation' ? [formatCount(entry === null ? 0 : entry.usageCalls[index])] : []);
   const throughput = {
     ...base, id: 'throughput', title: 'Throughput', unit: `${size.many} per second`, kind: 'area', whole: false, empty: noTokens,
     label: noTokens === null ? `${size.label} ${TEXT.dataNote}` : `Throughput: ${lower(noTokens)}`,
     series: [{ key: 'main', label: size.legend, values: Array.from({ length: points }, (_, index) => rate(index)) }], legend: [{ sample: 'area', label: size.legend }],
-    table: table('Throughput', ['Calls', ...reportedColumn, size.title, `${size.title} per second`], index => [formatCount(ended(index)), ...reportedCell(index), sized === null || sized[index] === null ? null : formatCount(sized[index]), rate(index) === null ? null : formatRate(rate(index))])
+    table: table('Throughput', ['Calls', ...reportedColumn, size.title, role === 'annotation' ? 'Per second' : `${size.title} per second`], index => [formatCount(ended(index)), ...reportedCell(index), sized === null || sized[index] === null ? null : formatCount(sized[index]), rate(index) === null ? null : formatRate(rate(index))])
   };
   const kindValues = kind => Array.from({ length: points }, (_, index) => (entry === null || state[index] !== 'recorded' ? 0 : sum(kind.names.filter(name => Object.hasOwn(entry.failed, name)).map(name => entry.failed[name][index]))));
   const stacks = FAILURE_KINDS.map(kind => ({ key: kind.key, label: kind.label, always: kind.always, values: kindValues(kind) })).filter(stack => stack.always || sum(stack.values) > 0);
