@@ -15,6 +15,12 @@ amendments A5, A7, A11 and A12 of its section 12).
             the primary difference at 256 on the reserved run is at least -1.0 point; among eligible recipes the
             largest mean primary difference at 256 on the whole corpus; its seed-1 run is the chosen checkpoint.
             Writes <student-dir>/choice.json once, with the identity of the chosen run's delivered directory.
+    final   the final test's figures for the arms it names, from a measured final run and its reserved run (A11):
+            the three measures with both intervals, the rule's conditions and the outcome's words read on the
+            interval that resamples clusters (a real query's cluster is the family of the session that asked it,
+            a written query's the session its passage is of), the interval over single queries beside; the
+            primary measure apart for Chronicle's and Haystack's queries, for the held-out and the later cohort,
+            and without the queries whose text a training passage holds (A2).
 
 The benchmark's rule decides the choice (its interval over single queries); the clustered interval is reported
 beside. Every command names the judge whose grades it reads (--judge, the key of the judge's own store:
@@ -108,6 +114,15 @@ def share_found(arm_units, relevant):
         return None
     found = sum(1 for place, grade in arm_units[:benchmark_eval.TOP] if grade >= benchmark_eval.RELEVANT_GRADE and place in relevant)
     return found / min(len(relevant), benchmark_eval.TOP)
+
+
+def subset(lines, key, arm, baseline, clusters, keep):
+    """The comparison of an arm with the baseline, with both intervals, over the per-query lines that `keep` admits
+    and that have a value; None when there is none. `lines`: lines of per-query.jsonl; `key`: the measure."""
+    chosen = [line for line in lines if line[key][baseline] is not None and keep(line)]
+    if not chosen:
+        return None
+    return both_intervals([line[key][arm] for line in chosen], [line[key][baseline] for line in chosen], [clusters[line["id"]] for line in chosen])
 
 
 def both_intervals(arm, baseline, clusters):
@@ -216,7 +231,9 @@ def measured(run, arm, clusters, synthetic_clusters):
     out["confirming"] = comparison
     out["conditions"] = conditions(out["primary"], out["confirming"], out["guard"])
     out["outcome"] = outcome(out["primary"], out["confirming"], out["guard"])
-    out["conditions_on_the_clustered_interval"] = conditions(*(dict(out[name], low=out[name]["clustered_low"], high=out[name]["clustered_high"]) for name in ("primary", "confirming", "guard")))
+    clustered = [dict(out[name], low=out[name]["clustered_low"], high=out[name]["clustered_high"]) for name in ("primary", "confirming", "guard")]
+    out["conditions_on_the_clustered_interval"] = conditions(*clustered)
+    out["outcome_on_the_clustered_interval"] = outcome(*clustered)
     return out
 
 
@@ -283,6 +300,39 @@ def read(arguments):
     print(json.dumps(out, indent=1))
 
 
+def final(arguments):
+    student = store.require_data_dir(arguments.student_dir)
+    view = judge_view(student, arguments.judge)
+    whole, reserved_run = os.path.join(view, "runs", arguments.run), os.path.join(view, "runs", arguments.reserved)
+    for run in (arguments.run, arguments.reserved):
+        graded_record = os.path.join(view, "runs", run, "graded.json")
+        if not os.path.exists(graded_record) or not store.read_json(graded_record)["holds"]:
+            raise SystemExit("withheld: run %s has no record that every pair is graded (A7)" % run)
+    meta = {line["id"]: line for line in store.read_lines(arguments.meta or os.path.join(whole, "queries", "meta.jsonl"))}
+    clusters = {query_id: line["cluster"] for query_id, line in meta.items()}
+    audit_path = os.path.join(student, "runs", arguments.run, "results", "audit-queries.jsonl")
+    held_by_a_passage = {line["id"] for line in store.read_lines(audit_path) if line["passages"]} if os.path.exists(audit_path) else None
+    lines = [line for name in ("R", "T") for line in per_query_of(whole).get(name, {}).values()]
+    apart = [("Chronicle's queries", lambda line: line["slice"] == "R"), ("Haystack's queries", lambda line: line["slice"] == "T"),
+             *((cohort, lambda line, cohort=cohort: meta[line["id"]]["cohort"] == cohort) for cohort in sorted({line["cohort"] for line in meta.values()}))]
+    if held_by_a_passage is not None:
+        apart.append(("without the queries whose text a training passage holds", lambda line: line["id"] not in held_by_a_passage))
+    out = {"written_at": utc_now(), "run": arguments.run, "reserved_run": arguments.reserved, "judge": arguments.judge,
+           "judge_model": store.read_json(os.path.join(view, "identity.json")), "baseline": benchmark_eval.BASELINE,
+           "the_rule_is_read_on": "the interval that resamples clusters (conditions_on_the_clustered_interval, outcome_on_the_clustered_interval)",
+           "scored_queries_of_R_and_T_whose_text_a_training_passage_holds": None if held_by_a_passage is None else sum(1 for line in lines if line["id"] in held_by_a_passage),
+           "arms": {}}
+    for arm in arguments.arms.split(","):
+        figures = {}
+        for label, run in (("whole_corpus", whole), ("reserved", reserved_run)):
+            synthetic = {query["id"]: query["target_group"] for query in store.read_lines(os.path.join(run, "queries", "S.jsonl"))}
+            figures[label] = measured(run, arm, clusters, synthetic)
+        figures["primary_apart"] = {name: subset(lines, "ndcg", arm, benchmark_eval.BASELINE, clusters, keep) for name, keep in apart}
+        out["arms"][arm] = figures
+    store.write_json(os.path.join(whole, "results", "final.json"), out)
+    print(json.dumps(out, indent=1))
+
+
 def choose(arguments):
     student = store.require_data_dir(arguments.student_dir)
     path = os.path.join(student, "choice.json")
@@ -344,8 +394,15 @@ def main():
     three.add_argument("--train", required=True, help="the directory of the trained runs below the student directory")
     three.add_argument("--recipes", required=True, help="comma-separated, in the order that decides between equal ones")
     three.add_argument("--seeds", required=True)
+    four = commands.add_parser("final")
+    four.add_argument("--student-dir", required=True)
+    four.add_argument("--judge", required=True)
+    four.add_argument("--run", required=True)
+    four.add_argument("--reserved", required=True)
+    four.add_argument("--arms", required=True, help="comma-separated arms, e.g. LK-s1-256,LK-s1-128,LK-s1-768,student-256,eg2-256")
+    four.add_argument("--meta", default=None, help="the queries' cohorts and clusters; by default the run's queries/meta.jsonl")
     arguments = parser.parse_args()
-    {"graded": graded, "read": read, "choose": choose}[arguments.command](arguments)
+    {"graded": graded, "read": read, "choose": choose, "final": final}[arguments.command](arguments)
 
 
 if __name__ == "__main__":
