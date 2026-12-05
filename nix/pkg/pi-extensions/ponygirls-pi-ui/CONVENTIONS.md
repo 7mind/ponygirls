@@ -89,7 +89,11 @@ overview lists what answers; neither side imports the other.
   take a lower-case letter, a digit or `?`. An extension whose only pane is its
   settings opens them with `PONY_ENTER`. A command that only prints a notice is
   no action: the overview covers the transcript, and the entry's facts are the
-  place for what it says.
+  place for what it says. An entry whose actions depend on its state returns
+  them with its summary (`actions`): they replace the entry's own list while
+  that summary stands, and the entry's own list is what remains when the
+  summary cannot be read. A label names what the key does now (`p pause
+  uploads`, and `p resume uploads` once they are paused).
 - **`summary` is cheap**: it is called about once a second while the overview
   is open. It is synchronous and costs about a millisecond at most: what the
   extension holds in memory, what its status command already reads from small
