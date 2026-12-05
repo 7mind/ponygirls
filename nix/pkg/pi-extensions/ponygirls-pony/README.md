@@ -31,6 +31,10 @@ holds the keys that open its panes and settings.
   one of the extension's own slash commands. The pane sends it as typed input,
   which Pi runs at once, also while the model is answering. What the command
   opens lies above the overview; closing it returns to the overview.
+- An extension may report, with its state, the actions that apply now. The
+  hint line, the keys and the clicks then follow that report from one reading
+  to the next: `p pause uploads` becomes `p resume uploads` once uploads are
+  paused.
 - `esc` closes the pane; `q` does too.
 - With the mouse (fullscreen mode, or regular mode with `regularMouse`): a
   click on a row selects it, a click on a hint does what the hint says.
@@ -48,7 +52,8 @@ holds the keys that open its panes and settings.
   verifies none of it.
 - `status unavailable` on a row: that extension's report could not be read
   (its summary threw or was malformed). The reason is the fact under the row.
-  The row's actions stay available, and the other rows are not affected.
+  The actions the extension registered with its entry stay available, and the
+  other rows are not affected.
 - A line above the hints after a key: the action's command is not a command of
   this session, so nothing was sent.
 - A state too long for the room beside the names is shown under its name.
@@ -89,6 +94,12 @@ The rules for the state, the facts, the actions and the cost of `summary` are
 in the kit's [interface conventions](../ponygirls-pi-ui/CONVENTIONS.md),
 section "Overview entries". A new place in the list is a new line in
 `PONY_ORDER`.
+
+An entry whose actions depend on its state returns them from `summary`, as
+`actions` beside `state` and `facts`. They take the place of the entry's
+`actions` while that summary stands. The entry's `actions` are what the row
+offers when the summary throws or is malformed, so they hold what works in
+every state: the command that opens the pane.
 
 ## Limits
 

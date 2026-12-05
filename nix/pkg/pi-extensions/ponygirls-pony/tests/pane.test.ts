@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
-import { PLAIN_THEME, PONY_ORDER, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
+import { PLAIN_THEME, PONY_ENTER, PONY_ORDER, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
 import { EMPTY_TEXT, FAILED_STATE } from "../src/overview.ts";
 import { REFRESH_MS } from "../src/pane.ts";
 import { DEFAULTS, DOWN, ENTER, ENTRIES, ESC, TAB, UP, entry, screen, type Screen } from "./fixtures.ts";
@@ -184,6 +184,53 @@ test("an entry whose summary throws shows that on its own row, with the reason a
   ]);
   s.press("s");
   assert.deepEqual(s.ran.map((action) => action.command), ["inbox settings"]);
+});
+
+// An entry whose actions depend on its state returns them with its summary: the row offers what applies now.
+test("a row whose summary carries actions offers those in place of the entry's, and follows them from one reading to the next", (t) => {
+  const s = screen(t, DEFAULTS);
+  const status = { key: PONY_ENTER, label: "status", command: "inbox" };
+  s.board.summaries.inbox = { state: { text: "automation on", state: "ok" }, facts: [], actions: [status, { key: "p", label: "pause automation", command: "inbox pause" }] };
+  t.mock.timers.tick(REFRESH_MS);
+  s.press(DOWN);
+  assert.equal(s.draw(WIDTH).at(-1), "↑↓ select  ⏎ status  p pause automation  tab all widgets  esc close");
+  s.press("p", "s");
+  assert.deepEqual(s.ran.map((action) => action.command), ["inbox pause"], "the entry's own settings key is not offered while the summary carries actions");
+
+  s.board.summaries.inbox = { state: { text: "automation paused", state: "settled" }, facts: [], actions: [status, { key: "p", label: "resume automation", command: "inbox resume" }] };
+  t.mock.timers.tick(REFRESH_MS);
+  assert.equal(s.draw(WIDTH).at(-1), "↑↓ select  ⏎ status  p resume automation  tab all widgets  esc close");
+  s.press("p");
+  // "p resume automation" starts at column 21 of the hint line.
+  mouse(s, "click", 23, s.draw(WIDTH).length - 1);
+  assert.deepEqual(s.ran.map((action) => action.command), ["inbox pause", "inbox resume", "inbox resume"], "the key and the click run what the hint names now");
+
+  s.board.summaries.inbox = { state: { text: "nothing pending", state: "settled" }, facts: [] };
+  t.mock.timers.tick(REFRESH_MS);
+  assert.equal(s.draw(WIDTH).at(-1), "↑↓ select  ⏎ inbox  s settings  tab all widgets  esc close", "a summary without actions leaves the entry's own");
+  s.press("p", "s");
+  assert.deepEqual(s.ran.map((action) => action.command).slice(3), ["inbox settings"]);
+});
+
+test("a row whose summary can no longer be read falls back to the entry's own actions", (t) => {
+  const s = screen(t, DEFAULTS);
+  s.board.summaries.inbox = { state: { text: "automation on", state: "ok" }, facts: [], actions: [{ key: "p", label: "pause automation", command: "inbox pause" }] };
+  t.mock.timers.tick(REFRESH_MS);
+  s.press(DOWN);
+  assert.equal(s.draw(WIDTH).at(-1), "↑↓ select  p pause automation  tab all widgets  esc close");
+  s.board.summaries.inbox = new Error("Inbox unavailable: database is locked");
+  t.mock.timers.tick(REFRESH_MS);
+  assert.equal(s.draw(WIDTH)[2], `▌ 📥 Inbox            ${FAILED_STATE}`);
+  assert.equal(s.draw(WIDTH).at(-1), "↑↓ select  ⏎ inbox  s settings  tab all widgets  esc close");
+  s.press("p", ENTER);
+  assert.deepEqual(s.ran.map((action) => action.command), ["inbox"]);
+
+  // Actions the overview cannot use make the whole summary unreadable: the row fails and keeps the entry's.
+  s.board.summaries.inbox = { state: { text: "automation on", state: "ok" }, facts: [], actions: [{ key: "q", label: "queue", command: "inbox" }] };
+  t.mock.timers.tick(REFRESH_MS);
+  assert.equal(s.draw(WIDTH)[2], `▌ 📥 Inbox            ${FAILED_STATE}`);
+  assert.match(s.draw(WIDTH)[3]!, /Error  summary\.actions\[0\]\.key/);
+  assert.equal(s.draw(WIDTH).at(-1), "↑↓ select  ⏎ inbox  s settings  tab all widgets  esc close");
 });
 
 test("the summaries are read again once a second, and the screen is drawn again only when one changed", (t) => {

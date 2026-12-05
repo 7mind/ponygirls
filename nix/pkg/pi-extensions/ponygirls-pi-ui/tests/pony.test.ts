@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  PONY_CHANNEL, PONY_ENTER, checkPonyEntry, checkPonySummary, collectPonyEntries, providePonyEntry,
+  PONY_CHANNEL, PONY_ENTER, PONY_GROUP_SPAN, PONY_ORDER, checkPonyEntry, checkPonySummary, collectPonyEntries, providePonyEntry,
   type PonyEmittingBus, type PonyEntry, type PonyListeningBus, type PonySummary,
 } from "../src/index.ts";
 
@@ -185,4 +185,39 @@ test("checkPonySummary names what is wrong with a summary", () => {
     ["segment state", { state: { text: "on", state: "ok" }, facts: [[{ label: "State", value: [{ text: "on", state: "green" }] }]] }, /summary\.facts\[0\]\[0\]\.value\[0\]\.state is not a state/],
   ];
   for (const [name, offered, expected] of cases) assert.throws(() => checkPonySummary(offered), expected, name);
+});
+
+test("a summary may carry the actions that apply now; one without them has no such field", () => {
+  const state = { text: "paused", state: "settled" };
+  const summary = checkPonySummary({ state, facts: [], actions: [
+    { key: PONY_ENTER, label: "status\n", command: "chronicle" },
+    { key: "p", label: "resume uploads", command: "chronicle resume", note: "not part of an action" },
+  ] });
+  assert.deepEqual(summary, { state, facts: [], actions: [
+    { key: PONY_ENTER, label: "status", command: "chronicle" }, { key: "p", label: "resume uploads", command: "chronicle resume" },
+  ] });
+  assert.deepEqual(checkPonySummary({ state, facts: [], actions: [] }), { state, facts: [], actions: [] }, "no action applies now");
+  assert.equal(Object.hasOwn(checkPonySummary({ state, facts: [] }), "actions"), false);
+  assert.equal(Object.hasOwn(checkPonySummary({ state, facts: [], actions: undefined }), "actions"), false);
+});
+
+test("checkPonySummary names what is wrong with a summary's actions, by the rules of an entry's", () => {
+  const summary = (actions: unknown): unknown => ({ state: { text: "on", state: "ok" }, facts: [], actions });
+  const cases: readonly [string, unknown, RegExp][] = [
+    ["not a list", { key: "p", label: "pause", command: "chronicle pause" }, /summary\.actions is not a list/],
+    ["null", null, /summary\.actions is not a list/],
+    ["not an object", ["chronicle pause"], /summary\.actions\[0\] is not an object/],
+    ["upper-case key", [{ key: "P", label: "pause", command: "chronicle pause" }], /summary\.actions\[0\]\.key/],
+    ["the overview's own key", [{ key: "q", label: "queue", command: "chronicle" }], /summary\.actions\[0\]\.key/],
+    ["empty label", [{ key: PONY_ENTER, label: "status", command: "chronicle" }, { key: "p", label: " ", command: "chronicle pause" }], /summary\.actions\[1\]\.label is empty/],
+    ["missing command", [{ key: "p", label: "pause" }], /summary\.actions\[0\]\.command is not a string/],
+    ["slash", [{ key: "p", label: "pause", command: "/chronicle pause" }], /summary\.actions\[0\]\.command names the command without its slash/],
+    ["shared key", [{ key: "p", label: "pause", command: "chronicle pause" }, { key: "p", label: "resume", command: "chronicle resume" }], /summary: two actions share a key/],
+  ];
+  for (const [name, offered, expected] of cases) assert.throws(() => checkPonySummary(summary(offered)), expected, name);
+});
+
+test("Chronicle has its place between Historian and Compaction, in their group", () => {
+  assert.ok(PONY_ORDER.historian < PONY_ORDER.chronicle && PONY_ORDER.chronicle < PONY_ORDER.compaction);
+  assert.equal(Math.floor(PONY_ORDER.chronicle / PONY_GROUP_SPAN), Math.floor(PONY_ORDER.historian / PONY_GROUP_SPAN));
 });

@@ -4,7 +4,7 @@
  * whose summary throws or is malformed gets a failed row of its own; nothing
  * of one entry reaches another.
  */
-import { checkPonySummary, type PonyEntry, type PonySummary, type UiState } from "@ponygirls/pi-ui";
+import { checkPonySummary, type PonyAction, type PonyEntry, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 
 export interface OverviewRow<Context> {
   readonly entry: PonyEntry<Context>;
@@ -53,6 +53,14 @@ function readSummary<Context>(entry: PonyEntry<Context>, context: Context): Pony
   } catch (thrown) {
     return failure(thrown);
   }
+}
+
+/**
+ * What the row's keys and hints do now: the actions its summary carries, else the entry's own. A summary that
+ * could not be read carries none, so a failed row keeps the entry's.
+ */
+export function rowActions<Context>(row: OverviewRow<Context>): readonly PonyAction[] {
+  return row.summary.actions === undefined ? row.entry.actions : row.summary.actions;
 }
 
 /** What every entry reports now. Never throws: an entry that cannot be read is a failed row. */
