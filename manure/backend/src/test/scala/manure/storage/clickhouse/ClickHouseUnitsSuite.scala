@@ -4,6 +4,7 @@ import cats.effect.{IO,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.{Files,Path}
+import java.time.Clock
 import java.util.concurrent.{CopyOnWriteArrayList,CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicReference}
 import manure.*
@@ -63,7 +64,7 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
     port.migrate() *> port.initialize(_.adopt(RootBinding.physical(s.files.payload))) *>
       s.store.own.read(view => (view.get("manure.root","binding"),view.get("manure.root","receipt"))).map { (binding,receipt) =>
         fence.accept(RootAccepted(receipt,Option.when(compared)(binding)))
-        (new ClickHouseUnits(s.engine,s.files.lease,fence),fence)
+        (new ClickHouseUnits(s.engine,s.files.lease,fence,Clock.systemUTC()),fence)
       }
   /** Another engine begins a root-identity migration on the store: the receipt, `pending`. */
   private def begin(s: Serving): IO[Unit] = ClickHouseLeg.engine(s.store.database).use { engine =>
@@ -165,7 +166,7 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
   test("a storage whose start has not ended its unit of the binding runs no unit that may write: the unit fails before its work runs, and a unit that only reads runs") {
     serving(RootLeaseKind.Shared).use { s =>
       val ran = new AtomicBoolean(false)
-      val units = new ClickHouseUnits(s.engine,s.files.lease,new RootFence)
+      val units = new ClickHouseUnits(s.engine,s.files.lease,new RootFence,Clock.systemUTC())
       for
         _ <- new ClickHouseRootBinding(s.engine,s.files.lease).migrate()
         writing <- failed(units.transaction(_ => ran.set(true)))
