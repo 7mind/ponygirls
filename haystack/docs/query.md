@@ -319,14 +319,14 @@ returns twice is taken once.
 - **The approximate scan.** On PostgreSQL the window is the exact nearest 1 000
   while at most 20 000 published chunks are in the query's scope. Above that
   the index's approximate scan (HNSW) chooses it, and it can miss records.
-  Where many published chunks share one vector (each tag of a record is a
-  chunk of its own, and equal texts have equal vectors), a nearest set can
-  then come back short, or full and not the nearest, and nothing in the answer
-  says so. Both were measured, with synthetic vectors. An earlier figure, 45
-  hits in one run over 20 000 records, was a property of that measurement's
-  four-dimensional vectors. The figures are in `../server/README.md`, "The
-  unified search on PostgreSQL". The index on ClickHouse has no approximate
-  scan.
+  Where many published chunks share one vector (each tag that the corpus
+  policy projects is a chunk of its own, and equal texts have equal vectors),
+  a nearest set can then come back short, or full and not the nearest, and
+  nothing in the answer says so. Both were measured, with synthetic vectors.
+  An earlier figure, 45 hits in one run over 20 000 records, was a property of
+  that measurement's four-dimensional vectors. The figures are in
+  `../server/README.md`, "The unified search on PostgreSQL". The index on
+  ClickHouse has no approximate scan.
 - **`pending`.** The answer's `pending` is the largest `pending` the index
   reports for the query's search texts (records without a usable current
   publication under the active profile, as for `retrieve`); 0 when no nearest
