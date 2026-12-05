@@ -1,22 +1,24 @@
 package haystack.http
 
-import cats.effect.{IO,Resource}
+import cats.effect.{Deferred,IO,Resource}
 import cats.syntax.all.*
-import haystack.api
+import haystack.{api,domain}
 import haystack.application.ItemService
-import haystack.auth.{AccountService,Auth}
+import haystack.auth.{AccountService,Auth,RequestHeaders}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,MemoryStorageAdapter,StorageAdapter,TestSupport}
+import haystack.storage.{ContractSuite,ItemRepository,MemoryStorageAdapter,StorageAdapter,TestSupport}
 import io.circe.Json
 import java.io.{ByteArrayOutputStream,PrintStream}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files,Path}
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 /** Blackbox-GoodCommunication: `/api/v1/find` and `/api/v1/find-analyze` through the production routes and the
@@ -54,8 +56,19 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
     def query(text:String):IO[List[Double]]=answer(text)
   }
 
-  /** The three servers, and the texts the configured server's embedding client was asked for, in order. */
-  private final case class Servers(lexical:Http,configured:Http,failing:Http,embedded:ConcurrentLinkedQueue[String])
+  /** The query embeddings of the configured server: the texts it was asked for, in order; what each call does between
+    * being asked and answering (`during`); and the texts whose call fails with the provider's text (`failing`). */
+  private final class QueryEmbeddings {
+    val asked=new ConcurrentLinkedQueue[String]
+    /** `asked <text>` when a call begins, `answered <text>` when it ends, in the order they happen. */
+    val events=new ConcurrentLinkedQueue[String]
+    val during=new AtomicReference[String=>IO[Unit]](_=>IO.unit)
+    val failing=new AtomicReference[Set[String]](Set.empty)
+    def query(text:String):IO[List[Double]]=IO { asked.add(text); events.add("asked "+text) } *> IO.defer(during.get()(text)) *> IO { events.add("answered "+text) } *>
+      IO.defer(if(failing.get()(text)) IO.raiseError(RetrievalError("model-http",ProviderCanary)) else IO.pure(Towards))
+  }
+  /** The three servers, and the query embeddings of the configured one. */
+  private final case class Servers(lexical:Http,configured:Http,failing:Http,embeddings:QueryEmbeddings)
   private def temporary:Resource[IO,Path]=Resource.make(IO.blocking(Files.createTempDirectory("haystack-find-http-"))) { dir=>IO.blocking {
     val paths=Files.walk(dir);try paths.iterator.asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)) finally paths.close()
   }}
@@ -70,8 +83,8 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       auth=Auth.load(config(dir))
       hub<-LiveHub.create
       accounts=new AccountService(ponygirls.auth.UnitsOpen.counted(profiled.accounts),()=>auth,imperative)
-      embedded=new ConcurrentLinkedQueue[String]
-      configured=new HaystackRetrieval(policy,profile,profiled.index,profiled.background,Some(embedding(text=>IO { embedded.add(text); Towards })),4)
+      embeddings=new QueryEmbeddings
+      configured=new HaystackRetrieval(policy,profile,profiled.index,profiled.background,Some(embedding(embeddings.query)),4)
       failing=new HaystackRetrieval(policy,profile,profiled.index,profiled.background,Some(embedding(_=>IO.raiseError(RetrievalError("model-http",ProviderCanary)))),4)
       lexical=new HaystackRetrieval(policy,None,unprofiled.index,unprofiled.background,None,4)
       repository=profiled.items
@@ -83,7 +96,7 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       _<-commit(unpublished,published.length+1)
       service=new ItemService(repository,(_,_)=>IO.unit)
       http=(retrieval:HaystackRetrieval)=>new Http(()=>auth,service,hub,None,retrieval,accounts)
-    } yield Servers(http(lexical),http(configured),http(failing),embedded))
+    } yield Servers(http(lexical),http(configured),http(failing),embeddings))
   } yield servers
   private val surface=new Fixture[Servers]("three find servers over one store") {
     private var allocated=Option.empty[(Servers,IO[Unit])]
@@ -135,9 +148,9 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
   }
   /** The texts the configured server's embedding client is asked for while `body` runs. */
   private def embeddedDuring(body: =>Any):List[String]={
-    surface().embedded.clear()
+    surface().embeddings.asked.clear()
     body
-    surface().embedded.asScala.toList
+    surface().embeddings.asked.asScala.toList
   }
   private val ByWords=List("p:delta"->Some(Rank1),"p:charlie"->Some(Rank1),"p:alpha"->Some(Rank1))
   private val ByEither=List("p:alpha"->Some(WordsAndRank1),"p:charlie"->Some(WordsAndRank3),"p:delta"->Some(Rank1),"p:bravo"->Some(Rank2))
@@ -161,6 +174,22 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
     assertEquals(invalid(find(surface().configured,NineTexts)),List(api.Span(TooManyTexts,48,54)))
     assertEquals(invalid(find(surface().failing,NineTexts)),List(api.Span(TooManyTexts,48,54)))
     assertEquals(scored(found(find(surface().configured,s"mode:lexical ($NineTexts)"))),ByWords)
+  }
+  check("W1: a defaulted hybrid whose embedding fails on the second of two search texts is answered lexically with the fixed reason; a directive is refused") {
+    val twoTexts="(rollback deploy) OR \"flake lock\""
+    surface().embeddings.failing.set(Set("flake lock"))
+    try {
+      val asked=embeddedDuring {
+        val result=find(surface().configured,twoTexts)
+        assert(!result._2.noSpaces.contains(ProviderCanary))
+        val lexical=found(result)
+        assertEquals((answered(lexical),scored(lexical)),((Some(api.RetrievalMode.Lexical),true,Some(EmbeddingFailed),None),List("p:charlie"->Some(Rank1),"p:alpha"->Some(Rank1))))
+        assertEquals((lexical.total,lexical.pending),(Some(2L),0L))
+      }
+      assertEquals(asked,List("rollback deploy","flake lock"))
+      assertEquals(unavailable(find(surface().configured,s"mode:hybrid ($twoTexts)")),EmbeddingFailed)
+    } finally surface().embeddings.failing.set(Set.empty)
+    assertEquals(answered(found(find(surface().configured,twoTexts))),(Some(api.RetrievalMode.Hybrid),true,None,Some(100)))
   }
   check("W2: a directive is served in its mode or refused with the fixed message, never answered in another mode and never with the provider's text") {
     val semantic=found(find(surface().configured,"mode:semantic deploy"))
@@ -196,6 +225,26 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
     assertEquals(embeddedDuring(found(find(surface().configured,"(deploy type:fact) OR (deploy type:decision)"))),List("deploy"))
     assertEquals(embeddedDuring(found(find(surface().configured,"mode:lexical rollback of a failed deploy"))),Nil)
     assertEquals(embeddedDuring(found(find(surface().configured,"type:fact Deploy   \"flake  lock\" checklist"))),List("Deploy flake  lock checklist"))
+  }
+  check("W4: the query embeddings are asked for one after the other: the second call begins only when the first has answered") {
+    val embeddings=surface().embeddings
+    val observed=run(for {
+      held<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
+      _<-IO { embeddings.asked.clear(); embeddings.events.clear(); embeddings.during.set(text=>if(text=="rollback deploy") held.complete(()).void *> release.get else IO.unit) }
+      answer<-(for {
+        ws<-WebSocketBuilder2[IO]
+        body=Wire.encode(api.FindRequest.codecJson,api.FindRequest("(rollback deploy) OR \"flake lock\"",20,None,Newest,true,false))
+        fiber<-surface().configured.routes(ws).orNotFound(request("/api/v1/find",body,bearer=true)).start
+        _<-held.get.timeout(5.seconds)
+        // The first call is held: time for a second call to begin, if one were made beside it.
+        _<-IO.sleep(500.millis)
+        whileHeld<-IO(embeddings.asked.asScala.toList)
+        _<-release.complete(())
+        response<-fiber.joinWithNever.timeout(10.seconds)
+      } yield (whileHeld,response.status)).guarantee(IO(embeddings.during.set(_=>IO.unit)))
+    } yield answer)
+    assertEquals(observed,(List("rollback deploy"),Status.Ok))
+    assertEquals(embeddings.events.asScala.toList,List("asked rollback deploy","answered rollback deploy","asked flake lock","answered flake lock"))
   }
   check("W5: a cursor is answered in its mode or refused, never in another mode, and a defaulted lexical answer repeats its reason") {
     val first=found(find(surface().configured,"deploy",limit=1))
@@ -256,6 +305,21 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
     assertEquals(code(find(surface().configured,"mode:fast",limit=0,cursor=Some("garbage")),Status.BadRequest),"bad-envelope")
     assertEquals(code(find(surface().configured,"mode:fast",cursor=Some("garbage")),Status.BadRequest),"invalid-query")
     assertEquals(code(find(surface().lexical,"mode:semantic deploy",cursor=Some("garbage")),Status.BadRequest),"invalid-cursor")
+  }
+  check("W6: a request that is refused before the vectors are asked for makes no embedding call") {
+    val asked=embeddedDuring {
+      val first=found(find(surface().lexical,"deploy",limit=1)).cursor
+      assertEquals(invalid(find(surface().configured,"deploy mode:fast")).map(_.message),List("mode must be lexical, semantic, or hybrid"))
+      assertEquals(invalid(find(surface().configured,"deploy (rollback")).map(_.message),List("unclosed parenthesis"))
+      assertEquals(code(find(surface().configured,"deploy",cursor=Some("garbage")),Status.BadRequest),"invalid-cursor")
+      assertEquals(code(find(surface().configured,"mode:hybrid deploy",limit=1,cursor=first),Status.BadRequest),"invalid-cursor")
+      assertEquals(code(find(surface().configured,"deploy",limit=0),Status.BadRequest),"bad-envelope")
+      assertEquals(code(find(surface().configured,"deploy",sort=api.SearchSort("size","asc")),Status.BadRequest),"bad-envelope")
+      assertEquals(code(post(surface().configured,"/api/v1/find",Json.obj("query"->Json.fromString("deploy"))),Status.BadRequest),"bad-envelope")
+      assertEquals(code(post(surface().configured,"/api/v1/find",Wire.encode(api.FindRequest.codecJson,api.FindRequest("deploy",20,None,Newest,true,false)),bearer=false),Status.Unauthorized),"unauthorized")
+      assertEquals(invalid(find(surface().configured,NineTexts)).map(_.message),List(TooManyTexts))
+    }
+    assertEquals(asked,Nil)
   }
   check("W7: every member of an answer through the generated codec, with evidence") {
     val (status,body)=find(surface().configured,"deploy",evidence=true)
@@ -319,6 +383,40 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
     val searched=post(surface().configured,"/api/v1/search",Wire.encode(api.SearchRequest.codecJson,api.SearchRequest("mode:lexical deploy",None,20,None,Newest)))
     assertEquals(invalid(searched),List(api.Span("unknown attribute 'mode'",0,12)))
   }
+  check("R38: the identity is checked again before delivery: a bearer revoked while the find's read is held gets 401 and no result") { directory { dir=>
+    val auth=Auth.load(passwordConfig(dir))
+    val secret="synthetic-private-find-canary"
+    val body=Wire.encode(api.FindRequest.codecJson,api.FindRequest("mode:lexical synthetic",20,None,Newest,true,true))
+    run(adapter.store.use { store=>for {
+      server<-ServerUnderTest.start(store,auth,imperative)
+      accounts=server.accounts
+      signed<-signIn(accounts,"alice",AlicePassword,None)
+      owner<-accounts.resolve(RequestHeaders("ts.test:8445",cookie=Vector("__Host-haystack="+signed.session.secret)))
+      issued<-accounts.issue(owner,"held find",Vector("api"),Vector(ponygirls.auth.AccountJson.actor("alice")))
+      repo=server.storage.items
+      _<-repo.commit(TestSupport.op("p:private",document=TestSupport.doc(secret)),TestSupport.Bot,TestSupport.Now)
+      entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
+      delayed=new ItemRepository {
+        export repo.{current,revision,history,allCurrent,commit}
+        def find(input:haystack.query.FindInput):IO[haystack.query.FindPage]=repo.find(input).flatTap(_=>entered.complete(()).void *> release.get)
+      }
+      ws<-WebSocketBuilder2[IO]
+      asked=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/find")).withEntity(body.noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+issued.secret),Header.Raw(CIString("Content-Type"),"application/json"))
+      // While the bearer stands, the same request delivers the record.
+      delivered<-server.http.routes(ws).orNotFound(asked)
+      shown<-delivered.as[String]
+      _=assertEquals((delivered.status,shown.contains(secret)),(Status.Ok,true))
+      fiber<-server.routes(new ItemService(delayed,(_,_)=>IO.unit),server.retrieval).routes(ws).orNotFound(asked).start
+      _<-entered.get.timeout(2.seconds)
+      _<-accounts.revoke(owner,issued.token.id,Vector(ponygirls.auth.AccountJson.actor("alice")))
+      _<-release.complete(())
+      response<-fiber.joinWithNever.timeout(5.seconds)
+      text<-response.as[String]
+    } yield {
+      assertEquals((response.status,Wire.decode(api.Failure.codecJson,io.circe.parser.parse(text).fold(throw _,identity)).code),(Status.Unauthorized,"unauthorized"))
+      assert(!text.contains(secret))
+    } })
+  } }
   check("R38: the access-log rows of the two routes carry their own labels") {
     def route(path:String,body:Json):String={
       val output=new ByteArrayOutputStream();val original=System.out
