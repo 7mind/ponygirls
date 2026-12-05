@@ -469,6 +469,40 @@ test('a count is a whole number of zero or more as a browser reads it: a sum bey
   assert.equal((await read(value => { allOf(value).range.inputTokens = 1.5; })).reason, 'calls[5].range.inputTokens');
   assert.equal((await read(value => { allOf(value).inputTokens[10] = -1; })).reason, 'calls[5].inputTokens');
 });
+test('a number of a point is null exactly in a gap: a null in a recorded point and a number in a gap are refused, so that nothing formats a null of a recorded point', async () => {
+  const read = async (range, answer, edit) => { const { fetch } = fakeFetch(reply(200, edited(answer, edit))); return client(fetch).history(range, never()).then(() => null, failure => failure.reason); };
+  const day = ANNOTATION.history['24h'];
+  assert.deepEqual(day.covered.filter(minutes => minutes === 0), [], 'every point of the page\'s day is recorded');
+  // Recorded points: each count series of an entry, and a histogram's count, refuse a null.
+  for (const [where, put] of [['calls[5].usageCalls', entry => { entry.usageCalls[10] = null; }], ['calls[5].completed', entry => { entry.completed[10] = null; }], ['calls[5].inputTokens', entry => { entry.inputTokens[10] = null; }],
+    ['calls[5].failed.model-timeout', entry => { entry.failed['model-timeout'][10] = null; }], ['calls[5].total.count', entry => { entry.total.count[10] = null; }]]) assert.equal(await read('24h', day, value => put(value.calls[5])), where);
+  assert.equal(await read('24h', day, value => { value.calls[0].texts[10] = null; }), 'calls[0].texts');
+  // A percentile is null without an observation, also in a recorded point.
+  assert.equal(await read('24h', day, value => { for (const key of ['p50', 'p95', 'p99']) value.calls[5].total[key][10] = null; }), null);
+  // A gap: every count of it is null, and a number there is refused.
+  const gap = value => { value.covered[10] = 0; for (const entry of value.calls) { for (const member of ['completed', 'cancelled', 'texts', 'inputTokens', 'outputTokens', 'usageCalls']) if (entry[member] !== undefined) entry[member][10] = null; for (const values of Object.values(entry.failed)) values[10] = null; for (const histogram of ['wait', 'request', 'total']) for (const key of ['count', 'p50', 'p95', 'p99']) entry[histogram][key][10] = null; } };
+  assert.equal(await read('24h', day, gap), null);
+  assert.equal(await read('24h', day, value => { gap(value); value.calls[5].usageCalls[10] = 0; }), 'calls[5].usageCalls');
+  assert.equal(await read('24h', day, value => { gap(value); value.calls[0].completed[10] = 3; }), 'calls[0].completed');
+});
+test('a count is at most 2^63, the largest a server\'s number holds: beyond it the answer is refused, and no sum of two counts overflows', async () => {
+  const read = async edit => { const { fetch } = fakeFetch(reply(200, edited(ANNOTATION.history['24h'], edit))); return client(fetch).history('24h', never()).then(() => null, failure => failure.reason); };
+  assert.equal(await read(value => { value.calls[5].range.inputTokens = 2 ** 63; value.calls[5].range.outputTokens = 2 ** 63; }), null);
+  assert.equal(await read(value => { value.calls[5].range.inputTokens = 1e308; }), 'calls[5].range.inputTokens');
+  assert.equal(await read(value => { value.calls[5].outputTokens[10] = 2 ** 64; }), 'calls[5].outputTokens');
+  assert.equal(Number.isFinite(2 ** 63 + 2 ** 63), true);
+});
+test('an annotation entry with calls in flight only, and a point with tokens and no reporting call', () => {
+  // Calls were started and none ended in the range: the entry is there, with nothing counted but the number in flight.
+  const flying = describeHistory(edited(ANNOTATION.history['24h'], value => { emptied(value); for (const entry of value.calls.filter(item => item.role === 'annotation' && item.inFlightMax !== undefined)) { entry.inFlightMax[100] = 2; entry.range.inFlightMax = 2; } }), OF_ANNOTATION, 'chronicle');
+  assert.deepEqual(tilesAs(flying), [['Calls', '0', null, 'annotation and MCP test'], ['Tokens', '0', null, 'nothing was sent'], ['Median', '–', null, 'no calls'], ['95th percentile', '–', null, 'no calls'], ['Failed', '–', null, 'no calls'], ['Busiest minute', '–', null, 'no calls']]);
+  assert.deepEqual(flying.charts.map(chart => chart.empty), ['No calls in this range.', 'No calls in this range.', 'No calls in this range.', null]);
+  // The split of a minute's edge the other way round: the tokens are in the point, the count of the call that reported them is not.
+  const split = describeHistory(edited(ANNOTATION.history['24h'], value => { const all = value.calls[5]; all.completed[60] = 0; all.usageCalls[60] = 0; all.inputTokens[60] = 120; all.outputTokens[60] = 40; all.completed[61] = 3; all.usageCalls[61] = 0; all.inputTokens[61] = 0; all.outputTokens[61] = 90; }), OF_ANNOTATION, 'chronicle');
+  const throughput = chartOf(split, 'throughput');
+  assert.deepEqual(throughput.series[0].values.slice(60, 62), [160 / 300, 90 / 300]);
+  assert.deepEqual(throughput.table.rows()[287 - 60].cells.slice(1), ['0', '160', formatRate(160 / 300)]);
+});
 test('"All" of a role of which one purpose has readings is that purpose\'s entry, with its number in flight', () => {
   const one = edited(ANNOTATION.history['24h'], value => { value.calls = value.calls.filter(item => item.role !== 'annotation' || item.purpose === 'mcp-test'); });
   assert.deepEqual(one.calls.filter(item => item.role === 'annotation').map(item => item.purpose), ['mcp-test']);
