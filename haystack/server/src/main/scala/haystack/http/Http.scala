@@ -67,22 +67,33 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     version(r)
     accounts.caller(callers.admit(r,route(mutate,mcp=false))).flatTap(resolved=>IO(limiter.check(resolved.principal,getAuth().config.rateLimit)))
   }
+  /** `current` is the last check before an answer: its principal labels the log row. */
+  private def labelled(response:Response[IO],current:Authenticated):Response[IO]=response.withAttribute(authenticatedPrincipal,current.principal)
   /** `current` is the last check before delivery: its principal labels the log row and its browser session is renewed. */
   private def delivered(response:Response[IO],current:Authenticated):Response[IO]=
-    callers.renewed(response.withAttribute(authenticatedPrincipal,current.principal),AccountService.captured(current))
-  /** A handler that waits (a read, a write): the captured identity is checked once more when its result exists, and
-    * only then is the result rendered. A caller revoked meanwhile is unauthorized, whatever `render` would answer. */
+    callers.renewed(labelled(response,current),AccountService.captured(current))
+  /** The last check before an answer that follows a wait. When `waited` has its outcome, a failure as well as a
+    * result, the captured identity is checked once more, and only then is the outcome answered: a caller revoked
+    * meanwhile is unauthorized and a failure of the check is the answer, whatever the outcome was. Otherwise a result
+    * is answered by `succeeded`; a failure by `failed`, as it would have been without the check, with the label of
+    * its log row and without a renewal of the session. */
+  private def lastCheck[A](r:Request[IO],captured:Authenticated,mutate:Boolean,mcp:Boolean)(waited:IO[A])(succeeded:(A,Authenticated)=>Response[IO],failed:Throwable=>Response[IO]):IO[Response[IO]]=
+    waited.attempt.flatMap(outcome=>revalidate(r,captured,mutate,mcp).map(current=>outcome.fold(error=>labelled(failed(error),current),succeeded(_,current))))
+  /** A handler that waits (a read, a write): the captured identity is checked once more when its outcome exists, and
+    * only then is a result rendered or a failure answered ([[lastCheck]]). A caller revoked meanwhile is unauthorized,
+    * whatever `render` or the handler's failure would answer. */
   private def authedResult[A](r:Request[IO],mutate:Boolean)(f:Authenticated=>IO[A])(render:A=>Response[IO]):IO[Response[IO]]=
-    admitted(r,mutate).flatMap(resolved=>f(resolved).flatMap(result=>revalidate(r,resolved,mutate).map(current=>delivered(render(result),current))))
+    admitted(r,mutate).flatMap(resolved=>lastCheck(r,resolved,mutate,mcp=false)(f(resolved))((result,current)=>delivered(render(result),current),failure))
   /** A handler that waits and renders its own response. */
   private def authed(r:Request[IO],mutate:Boolean=false)(f:Authenticated=>IO[Response[IO]]):IO[Response[IO]]=authedResult(r,mutate)(f)(identity)
   /** A handler that cannot wait: its response follows the check that admitted the request without any wait, so that
     * check is also the one before delivery. */
   private def authedPure(r:Request[IO])(f:Authenticated=>Response[IO]):IO[Response[IO]]=
     admitted(r,mutate=false).map(resolved=>delivered(f(resolved),resolved))
-  /** A body, then a handler that cannot wait: the check after the body is the one before delivery. */
+  /** A body, then a handler that cannot wait: the check after the body is the one before delivery, also where the
+    * body's reading failed. */
   private def authedBodyPure(r:Request[IO])(f:Json=>Response[IO]):IO[Response[IO]]=
-    admitted(r,mutate=false).flatMap(resolved=>body(r).flatMap(raw=>revalidate(r,resolved).map(current=>delivered(f(raw),current))))
+    admitted(r,mutate=false).flatMap(resolved=>lastCheck(r,resolved,mutate=false,mcp=false)(body(r))((raw,current)=>delivered(f(raw),current),failure))
   private def status(code:String):Status=code match {
     case "unauthorized"|"ambiguous-credentials"=>Status.Unauthorized
     case "forbidden"=>Status.Forbidden
@@ -117,6 +128,11 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     json(status(code),Wire.encode(api.Failure.codecJson,api.Failure(code,message,spans,current)))
   }
   private def handled(operation: =>IO[Response[IO]]):IO[Response[IO]]=IO.defer(operation).handleError(e=>failure(e))
+  /** A failure of the `/mcp` route itself: a JSON-RPC error under the code's status. */
+  private def mcpFailure(error:Throwable):Response[IO]={
+    val code=error match{case f:AccountFailure=>f.code;case f:Fault if f.code=="config"=>"unavailable";case f:Fault=>f.code;case f:StorageFailure=>Http.storeFailure(f);case _=>"unavailable"}
+    json(status(code),Json.obj("jsonrpc"->Json.fromString("2.0"),"id"->Json.Null,"error"->Json.obj("code"->Json.fromInt(if(code=="unauthorized"||code=="ambiguous-credentials") -32001 else -32000),"message"->Json.fromString(code))))
+  }
   /** Haystack's account failure codes: the shared refusals as Haystack's `Fault`s, then the account protocol's codes. */
   private def accountCode(raw:Throwable):String={
     val category=Refused.asFault(raw) match {
@@ -208,14 +224,10 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
         val accept=all(r,"Accept").mkString(",")
         if(!accept.contains("application/json") || !accept.contains("text/event-stream")) throw Fault("bad-envelope","unsupported accept")
         if(all(r,"MCP-Protocol-Version").exists(_!="2025-11-25")) throw Fault("bad-envelope","unsupported MCP version")
-        authorizedBody(r,a,mcp=true).flatMap(raw=>new Mcp(service,retrieval).handle(a.principal,raw)).flatMap { result=>
-          revalidate(r,a,mcp=true).map(current=>result.fold(json(Status.Accepted,Json.Null))(json(Status.Ok,_)).withAttribute(authenticatedPrincipal,current.principal))
-        }
+        lastCheck(r,a,mutate=false,mcp=true)(authorizedBody(r,a,mcp=true).flatMap(raw=>new Mcp(service,retrieval).handle(a.principal,raw)))(
+          (result,current)=>labelled(result.fold(json(Status.Accepted,Json.Null))(json(Status.Ok,_)),current),mcpFailure)
       }
-    }.handleError { error=>
-      val code=error match{case f:AccountFailure=>f.code;case f:Fault if f.code=="config"=>"unavailable";case f:Fault=>f.code;case f:StorageFailure=>Http.storeFailure(f);case _=>"unavailable"}
-      json(status(code),Json.obj("jsonrpc"->Json.fromString("2.0"),"id"->Json.Null,"error"->Json.obj("code"->Json.fromInt(if(code=="unauthorized"||code=="ambiguous-credentials") -32001 else -32000),"message"->Json.fromString(code))))
-    }
+    }.handleError(mcpFailure)
     case r if r.uri.path.renderString=="/mcp"=>IO.pure(json(Status.MethodNotAllowed,Json.Null).putHeaders(Header.Raw(CIString("Allow"),"POST")))
     case r if r.method==Method.GET && !r.uri.path.renderString.startsWith("/api/")=>handled(static(r))
     case r if r.uri.path.renderString.startsWith("/api/")=>IO.pure(failure(Fault("not-found","unknown API operation")))

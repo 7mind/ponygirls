@@ -1,16 +1,16 @@
 package haystack.auth
 
-import cats.effect.{Deferred,IO}
+import cats.effect.{Deferred,IO,Resource}
 import cats.syntax.all.*
 import fs2.Stream
 import haystack.{api,domain}
 import haystack.application.ItemService
-import haystack.http.{ServerUnderTest,Wire}
+import haystack.http.{Http,ServerUnderTest,Wire}
 import haystack.retrieval.HaystackRetrieval
-import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
+import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,ItemRepository,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
-import org.http4s.{Header,Method,Request,Status,Uri}
+import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.http4s.ember.client.EmberClientBuilder
 import org.http4s.ember.server.EmberServerBuilder
 import org.http4s.server.websocket.WebSocketBuilder2
@@ -214,6 +214,82 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
   }}
   }
 
+  // A failure is an answer too: where it follows a wait, the identity is checked once more before it is delivered, as
+  // before a result. Each case holds a request inside the server, after its admission, and lets it fail when released.
+  private val Absent="authority:absent"
+  private val Actor=Vector(ponygirls.auth.AccountJson.actor("alice"))
+  /** What a refused request says: its status and the code of its failure (`/mcp` answers a JSON-RPC error, whose
+    * message is the code). */
+  private def refusal(response:Response[IO]):IO[(Status,String)]=response.as[String].map { text=>
+    val answer=io.circe.parser.parse(text).fold(throw _,identity).hcursor
+    response.status->answer.get[String]("code").orElse(answer.downField("error").get[String]("message")).fold(throw _,identity)
+  }
+  /** `request` through `http`, held in the server from `entered` until `release`, while `meanwhile` runs: its refusal. */
+  private def heldRefusal(http:Http,request:Request[IO],entered:Deferred[IO,Unit],release:Deferred[IO,Unit],meanwhile:IO[Unit]):IO[(Status,String)]=
+    WebSocketBuilder2[IO].flatMap { ws=>(for{
+      held<-http.routes(ws).orNotFound(request).background
+      // On every exit, and before the request's fiber is ended: a wait that times out leaves no request held.
+      _<-Resource.onFinalize(release.complete(()).void)
+    }yield held).use { held=>for{
+      _<-entered.get.timeout(2.seconds)
+      _<-meanwhile
+      _<-release.complete(())
+      response<-held.flatMap(_.embedNever).timeout(5.seconds)
+      answer<-refusal(response)
+    }yield answer } }
+  /** A bearer issued to alice on `server`: its secret, and its revocation. */
+  private def issuedBearer(server:ServerUnderTest):IO[(String,IO[Unit])]=for{
+    signed<-signIn(server.accounts,"alice",AlicePassword,None)
+    owner<-server.accounts.resolve(RequestHeaders("ts.test:8445",cookie=Vector("__Host-haystack="+signed.session.secret)))
+    issued<-server.accounts.issue(owner,"held failure",Vector("api"),Actor)
+  }yield issued.secret->server.accounts.revoke(owner,issued.token.id,Actor)
+  /** The routes of `server` over a repository whose read of a current item says that it has ended and then waits. */
+  private def readHeld(server:ServerUnderTest,entered:Deferred[IO,Unit],release:Deferred[IO,Unit]):Http={
+    val repo=server.storage.items
+    server.routes(new ItemService(new ItemRepository {
+      export repo.{revision,history,allCurrent,commit,find}
+      def current(key:domain.ItemKey):IO[Option[domain.StoredItem]]=repo.current(key).flatTap(_=>entered.complete(()).void *> release.get)
+    },(_,_)=>IO.unit),server.retrieval)
+  }
+  private def getAbsent(credential:Header.Raw):Request[IO]=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/get")).withEntity(Wire.encode(api.GetRequest.codecJson,api.GetRequest(Absent,None)).noSpaces)
+    .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),credential,Header.Raw(CIString("Content-Type"),"application/json"))
+  // (whether the bearer is revoked while the request is held, how a case's name says so)
+  private val StandsOrRevoked=Vector((false,"the bearer stands"),(true,"the bearer is revoked meanwhile"))
+  StandsOrRevoked.foreach { (revoked,meanwhile)=>
+    check("a get of an absent item, held in its read: not-found while the bearer stands, unauthorized once it is revoked: "+meanwhile) { directory { dir=>
+      val auth=Auth.load(passwordConfig(dir))
+      run(adapter.store.use { store=>for{
+        server<-ServerUnderTest.start(store,auth,imperative)
+        (bearer,revoke)<-issuedBearer(server)
+        entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
+        answer<-heldRefusal(readHeld(server,entered,release),getAbsent(Header.Raw(CIString("Authorization"),"Bearer "+bearer)),entered,release,if(revoked)revoke else IO.unit)
+      }yield assertEquals(answer,if(revoked)Status.Unauthorized->"unauthorized" else Status.NotFound->"not-found")})
+    }}
+  }
+  check("a get of an absent item, held in its read, by a session whose store fails meanwhile: the failure of the identity's check is the answer") { directory { dir=>
+    val auth=Auth.load(passwordConfig(dir))
+    run(adapter.store.use { store=>for{
+      server<-ServerUnderTest.start(store,auth,imperative)
+      signed<-signIn(server.accounts,"alice",AlicePassword,None)
+      entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
+      answer<-heldRefusal(readHeld(server,entered,release),getAbsent(Header.Raw(CIString("Cookie"),"__Host-haystack="+signed.session.secret)),entered,release,store.loseSessions)
+    }yield assertEquals(answer,Status.ServiceUnavailable->"unavailable")})
+  }}
+  Vector("get"->"/api/v1/get","analyze"->"/api/v1/query/analyze","find-analyze"->"/api/v1/find-analyze","mcp"->"/mcp").foreach { (route,path)=>
+    StandsOrRevoked.foreach { (revoked,meanwhile)=>
+      check(s"a body that is no JSON, held before its bytes: bad-envelope while the bearer stands, unauthorized once it is revoked: $route, $meanwhile") { directory { dir=>
+        val auth=Auth.load(passwordConfig(dir))
+        run(adapter.store.use { store=>for{
+          server<-ServerUnderTest.start(store,auth,imperative)
+          (bearer,revoke)<-issuedBearer(server)
+          entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
+          body=Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits("{".getBytes(java.nio.charset.StandardCharsets.UTF_8)).covary[IO]
+          request=Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(body).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+bearer),Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Accept"),"application/json, text/event-stream"))
+          answer<-heldRefusal(server.http,request,entered,release,if(revoked)revoke else IO.unit)
+        }yield assertEquals(answer,if(revoked)Status.Unauthorized->"unauthorized" else Status.BadRequest->"bad-envelope")})
+      }}
+    }
+  }
 }
 class MemoryHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(MemoryStorageAdapter)
 class PostgresHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(PostgresStorageAdapter)
