@@ -455,7 +455,7 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     val planting=generation(config,db)
     earlier(config)
     planted(config,planting,1,4)
-    def start(rows: Int,heads: Int): Unit = new PostgresLifecycle(db,config,Database.startupCandidateIndexBytes,rows,heads).start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
+    def start(rows: Int,heads: Int): Unit = new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => (),Database.startupCandidateIndexBytes,rows,heads).start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
     def refused(rows: Int,heads: Int,detail: String): Unit = {
       val error=intercept[DomainError](start(rows,heads))
       assertEquals((error.code,error.detail),("migration-required",detail))

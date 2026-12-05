@@ -682,7 +682,7 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
     assertEquals(Database.startupEmbeddingPartIndexBytes,1024L*1024*1024)
     assertEquals(Database.embeddingPartIndexBuild,"CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_index_checkpoints_embedding ON ch_index_checkpoints(job_id,run_id,window_ordinal,part) WHERE stage='Embedding'")
     val receipt=ingested(messages(0,202)); crashed()
-    def started(bound: Long): Unit = new PostgresLifecycle(db,config,Database.startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads,bound).start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
+    def started(bound: Long): Unit = new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => (),Database.startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads,bound).start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
     def refused(bound: Long,remedy: String): Unit = {
       val error=intercept[DomainError](started(bound))
       assertEquals(error.code,"migration-required"); assert(error.detail.contains(remedy),error.detail)

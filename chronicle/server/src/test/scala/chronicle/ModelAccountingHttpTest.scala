@@ -67,7 +67,7 @@ abstract class ModelAccountingContract extends munit.FunSuite {
       store <- telemetry(config)
       admission <- ModelAdmission.make(config.indexing)
       _ <- connection(app,config).use { (client,url) =>
-        val service=new OpenAIEmbedder(new ModelHttp(client,store,admission),config.copy(embedding=config.embedding.copy(endpoint=url)))
+        val service=ModelFixtures.embedder(new ModelHttp(client,store,admission),config.copy(embedding=config.embedding.copy(endpoint=url)))
         for {
           _ <- service.documents("a",List("one","two"))
           _ <- service.query("b","query")

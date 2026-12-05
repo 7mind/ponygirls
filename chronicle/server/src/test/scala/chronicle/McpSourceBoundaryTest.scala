@@ -39,7 +39,9 @@ class McpSourceBoundaryTest extends munit.FunSuite {
     test(s"WG GoodCommunication: huge deployment $field is preflighted before the authoritative guard fetches any text") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
       val selected=if(field=="descriptor") f.config.copy(embedding=f.config.embedding.copy(documentPrefix="\u0080"*50000)) else f.config
       if(field=="descriptor") {
-        Fixtures.initialize(selected)
+        // Registered as a start of an earlier release left it: a declared identity outside an embedding manifest's bounds
+        // (a prefix of 50,000 characters of U+0080) is refused where the configuration is read, and no start records one.
+        f.db.transaction(c => IndexProfileCatalog.current(selected).register(c))
         f.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'",selected.profile))
       } else f.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'","opaque"*20000))
       val tools=new LiveMcpRunTools(new Mcp(f.application(selected),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])))
