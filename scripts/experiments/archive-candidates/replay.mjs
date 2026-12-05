@@ -426,7 +426,7 @@ const USAGE_FLOOR = 0.9, SUMMARY_FALLBACK_CHARS = 100000;
 export const usageFloor = (real, held) => Math.min(USAGE_FLOOR, real.usage / real.sum) * held;
 const newMetrics = () => ({ requests: 0, boundaries: 0, plannerCalls: 0, batches: 0, entries: 0, release: 0, releases: [], capBound: 0, reread: 0, prefixKept: 0, thinkingDropped: 0, thinkingProduced: 0, thinkingAlive: 0,
   compactions: { synced: 0, later: 0, overflow: 0, other: 0 }, skipped: 0, refused: 0, cuts: 0, sameCut: 0, summarized: 0, afterCompaction: 0, deferrals: [],
-  contextTokens: 0, floorHits: 0, maxOfWindow: 0, above95: 0, aboveLevelStretch: { overflow: 0, above95: 0, later: 0 }, byWindow: {} });
+  contextTokens: 0, floorHits: 0, maxOfWindow: 0, above95: 0, aboveLevelStretch: { overflow: 0, above95: 0, later: 0 }, counted: { carried: 0, acrossSessionCompaction: 0, anchored: 0, anchoredOnCurrent: 0 }, byWindow: {} });
 
 /** What these drafts release, and how much of the context stands before the first entry they change. */
 function batchOf(sdk, world, drafts) {
@@ -445,9 +445,13 @@ function batchOf(sdk, world, drafts) {
 }
 
 /**
- * What the provider would count for a request in a policy's branch is the session's own figure for that request, changed by
- * what the two branches hold differently: content the policy archived and the session did not (by class), content one
- * of them compacted away, and thinking that a batch or a compaction of one of them took out of the count.
+ * What the provider would count for a request in a policy's branch is carried forward from the branch's own previous
+ * request: by the change the session's real figure shows between the same two requests, with what the session's batch
+ * took out of that change put back and what the branch's own batch takes out removed. Where the session compacted
+ * between the two requests and the branch did not, the change is what arrived, by its density. After a compaction of
+ * the branch the count starts again from a real figure of the session for a context like it: the session's own request
+ * where both compacted at the same point, else the session's first request after the compaction whose summary the
+ * branch borrowed; what the two contexts hold differently is counted by its density.
  * `observe(policy, event)` is told every usage, batch and compaction. `scale` multiplies the calibrated factors: `release`
  * the four release factors, `small` those of results below the shipped minimum, `growth` the growth factor, `theta` the
  * share of live thinking a batch removes.
@@ -461,9 +465,18 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
     return { growth: k.growth * factor.growth, release: [k.release[0] * factor.release, k.release[1] * factor.release * factor.small, k.release[2] * factor.release * factor.small, k.release[3] * factor.release],
       theta: Math.min(1, k.theta * factor.theta), visible: k.visible };
   };
-  // Thinking since the last batch or compaction (`batch`) and since the last compaction (`compaction`): in the session, and in each policy's branch.
-  const session = { batch: 0, compaction: 0 }, batchAfterTurn = new Set(traceData.turns.filter((turn) => turn.batch > 0).map((turn) => turn.a));
-  const runs = policies.map((policy) => ({ policy, world: new World(sdk), ids: 0, metrics: newMetrics(), template: null, pending: [], alive: { batch: 0, compaction: 0 } }));
+  // Thinking produced since the last batch or compaction, in the session and (`alive`) in each policy's branch: a batch takes its share of it.
+  const session = { batch: 0 }, batchAfterTurn = new Set(traceData.turns.filter((turn) => turn.batch > 0).map((turn) => turn.a));
+  // `prev`: the branch's last request with a count; `anchor`: set where the count has to start again; `dropped`: thinking its batches took out since `prev`.
+  const runs = policies.map((policy) => ({ policy, world: new World(sdk), ids: 0, metrics: newMetrics(), template: null, pending: [], alive: { batch: 0 },
+    prev: null, anchor: { post: null }, dropped: 0, sessionCompacted: false }));
+  let sessionPrev = null, sessionDropped = 0;
+  // The session's first request with a usage figure after each of its compactions: a real count of a context just compacted.
+  const postOf = new Map();
+  regimes.compactions.forEach((compaction, n) => {
+    const until = regimes.compactions[n + 1]?.at ?? Infinity, first = traceData.assistants.find((a) => a.at > compaction.at && a.at < until && a.valid);
+    if (first !== undefined) postOf.set(path[compaction.at].id, { usage: first.usage, arch: first.arch, N: first.gross - first.thinking, p: thinkingTokens(first, factorsOf(traceData.models[first.model]).visible) });
+  });
   const templateFrom = (index) => { const found = regimes.compactions.find((compaction) => compaction.at >= index) ?? regimes.compactions[regimes.compactions.length - 1]; return found ? path[found.at] : null; };
   // Where each real compaction's cut begins in the context: the first message at or after the entry it kept first.
   const indexOf = new Map(path.map((entry, index) => [entry.id, index])), realCut = new Map();
@@ -489,7 +502,10 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
     const slot = metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 };
     slot[how]++;
     for (const since of run.pending) metrics.deferrals.push(request - since);
-    run.pending = []; run.template = null; run.alive = { batch: 0, compaction: 0 };
+    run.pending = []; run.alive = { batch: 0 };
+    // Where the session compacted at the same point, its own next request is the like context; else the one after the compaction whose summary was borrowed.
+    run.anchor = { post: how === 'synced' || how === 'other' ? null : postOf.get(template?.id) ?? null }; run.prev = null; run.dropped = 0; run.sessionCompacted = false;
+    run.template = null;
     return true;
   };
 
@@ -508,10 +524,10 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
     observe(policy.name, { type: 'batch', turn: request - 1, targets: batch.targets, saving: batch.saving, reread: batch.rest });
     metrics.batches++; metrics.entries += batch.targets; metrics.release += batch.saving; metrics.releases.push(batch.saving); metrics.reread += batch.rest; metrics.prefixKept += batch.prefix;
     if (batch.targets === policy.maxTargets) metrics.capBound++;
-    metrics.thinkingDropped += open.theta * run.alive.batch; run.alive.batch = 0;
+    metrics.thinkingDropped += open.theta * run.alive.batch; run.dropped += open.theta * run.alive.batch; run.alive.batch = 0;
   };
   const turnEnd = (open) => {
-    if (batchAfterTurn.has(open.at)) session.batch = 0;
+    if (batchAfterTurn.has(open.at)) { sessionDropped += open.theta * session.batch; session.batch = 0; }
     if (open.ok && regimes.activeFrom !== null && open.at >= regimes.activeFrom) for (const run of runs) boundary(run, open);
   };
 
@@ -522,17 +538,17 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
     if (kind === 'manifest' || kind === 'archiveEdit') continue;
     if (kind === 'compaction') {
       const part = partAt(i - 1);
-      session.batch = 0; session.compaction = 0;
+      session.batch = 0;
       for (const run of runs) {
         if (kindOf.get(i) === 'other') compact(run, 'other', entry, part);
         else if (run.world.piEstimate().tokens > part.configured) compact(run, 'synced', entry, part);
-        else { run.metrics.skipped++; (run.metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 }).skipped++; run.template = entry; run.pending.push(request); }
+        else { run.metrics.skipped++; (run.metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 }).skipped++; run.template = entry; run.pending.push(request); run.sessionCompacted = true; }
       }
       continue;
     }
     if (kind === 'assistant') {
       const real = realAt.get(i), part = partAt(i), k = factorsOf(`${entry.message.provider}/${entry.message.model}`), own = sdk.estimate(entry.message) - thinkingEstimate(entry.message);
-      const produced = thinkingTokens(real, k.visible), alive = (of) => (1 - k.theta) * of.compaction + k.theta * of.batch;
+      const produced = thinkingTokens(real, k.visible);
       for (const run of runs) {
         const { world, metrics } = run;
         // Pi before the request: compaction above the threshold, as far as its estimate shows it.
@@ -540,15 +556,26 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
         if (seen.tokens > part.threshold) compact(run, 'later', run.template ?? templateFrom(i), part, { seen: seen.tokens, usageBased: seen.lastUsageIndex !== null });
         let message = entry.message;
         if (real.valid) {
-          const counted = () => { const m = world.measure(); return real.usage - k.release.reduce((n, each, c) => n + each * (m.archived[c] - real.arch[c]), 0)
-            - k.growth * (real.gross - real.thinking - (m.gross - m.thinking + own)) + alive(run.alive) - alive(session); };
-          let usage = counted();
+          const counted = () => {
+            const m = world.measure(), N = m.gross - m.thinking + own, released = (since) => k.release.reduce((n, each, c) => n + each * (m.archived[c] - since[c]), 0);
+            if (run.anchor !== null) {
+              const like = run.anchor.post ?? { usage: real.usage, arch: real.arch, N: real.gross - real.thinking, p: produced };
+              return { how: run.anchor.post ? 'anchored' : 'anchoredOnCurrent', usage: like.usage - released(like.arch) - k.growth * (like.N - N) + produced - like.p, N, m };
+            }
+            const mine = released(run.prev.arch) + run.dropped;
+            if (run.sessionCompacted) return { how: 'acrossSessionCompaction', usage: run.prev.usage + k.growth * (N - run.prev.N) + produced - mine, N, m };
+            const sessions = k.release.reduce((n, each, c) => n + each * (real.arch[c] - sessionPrev.arch[c]), 0) + sessionDropped;
+            return { how: 'carried', usage: run.prev.usage + real.usage - sessionPrev.usage + sessions - mine, N, m };
+          };
+          let now = counted(), usage = now.usage;
           // A request beyond the window is refused by the provider; Pi compacts and repeats it.
           // `ahead`: what the branch holds beyond what the session held at this request, in the character estimate.
           if (usage > part.window && compact(run, 'overflow', run.template ?? templateFrom(i), part, { seen: seen.tokens, usageBased: seen.lastUsageIndex !== null, counted: Math.round(usage), window: part.window,
-            level: part.threshold, ahead: Math.round(world.measure().gross + own - real.gross), sessionUsage: real.usage })) usage = counted();
+            level: part.threshold, ahead: Math.round(now.m.gross + own - real.gross), sessionUsage: real.usage, countedHow: now.how })) { now = counted(); usage = now.usage; }
+          metrics.counted[now.how]++;
           const floor = usageFloor(real, world.measure().sum + sdk.estimate(entry.message)), floored = usage < floor;
           if (floored) { usage = floor; metrics.floorHits++; }
+          run.prev = { usage, arch: now.m.archived, N: now.N }; run.anchor = null; run.dropped = 0; run.sessionCompacted = false;
           usage = Math.max(1, Math.round(usage));
           message = { ...entry.message, usage: { ...entry.message.usage, input: usage, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: usage } };
           observe(run.policy.name, { type: 'usage', usage, floored, sum: world.measure().sum + sdk.estimate(entry.message) });
@@ -557,9 +584,10 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
           if (usage > 0.95 * part.window) { metrics.above95++; if (part.threshold - part.configured > CHECK_TOLERANCE) metrics.aboveLevelStretch.above95++; }
         }
         world.append({ ...entry, message });
-        run.alive.batch += produced; run.alive.compaction += produced;
+        run.alive.batch += produced;
       }
-      session.batch += produced; session.compaction += produced;
+      session.batch += produced;
+      if (real.valid) { sessionPrev = { usage: real.usage, arch: real.arch }; sessionDropped = 0; }
       request++;
       open = { at: i, ok: completed(entry.message), pending: pendingCalls(entry.message), part, theta: k.theta };
       if (open.pending.size === 0) { turnEnd(open); open = null; }
@@ -696,8 +724,9 @@ function emulate(sdk, turns, policy, exogenous, activeFrom = 0) {
     if (valid) {
       const text = turn.content.reduce((n, part) => n + (part.type === 'text' ? part.text.length : 0), 0), calls = turn.content.reduce((n, part) => n + (part.type === 'toolCall' ? part.name.length + JSON.stringify(part.arguments).length : 0), 0);
       const own = sdk.estimateTokens(message) - turn.content.reduce((n, part) => n + (part.type === 'thinking' ? part.thinking.length / 4 : 0), 0);
-      let usage = counted(state(), own);
-      if (usage > FIXTURE.window && compact('overflow', t)) { log.overflows.push(t); usage = counted(state(), own); }
+      // A request's count includes its own response, thinking and all.
+      let usage = counted(state(), own) + turn.thinkingTokens;
+      if (usage > FIXTURE.window && compact('overflow', t)) { log.overflows.push(t); usage = counted(state(), own) + turn.thinkingTokens; }
       message.usage = usageOf(usage, turn.thinkingTokens + (FIXTURE.visible[0] * text + FIXTURE.visible[1] * calls) / 4);
       log.usages.push(usage);
     }
@@ -735,7 +764,8 @@ async function selftest([archiveArg]) {
   const kappa = { families: { gpt: { growth: FIXTURE.growth, release: FIXTURE.release, theta: FIXTURE.theta, visible: FIXTURE.visible } }, models: {} };
   const shipped = POLICIES[0], cases = [];
   assert.deepEqual([shipped.minPayloadChars, shipped.maxTargets, HIGH], [sdk.archive.DEFAULT_POLICY.minPayloadChars, sdk.archive.DEFAULT_POLICY.maxTargets, sdk.archive.DEFAULT_POLICY.highWatermark]);
-  const totals = { runs: 0, batches: 0, compactions: 0, later: 0, skipped: 0, fewer: 0, overflow: 0, exogenous: 0, capBound: 0, deferred: 0, pending: 0, floored: 0 };
+  const totals = { runs: 0, batches: 0, compactions: 0, later: 0, skipped: 0, fewer: 0, overflow: 0, exogenous: 0, capBound: 0, deferred: 0, pending: 0, floored: 0, apart: 0 };
+  const GROWTH_OFF_TOLERANCE = 0.005;
   // The third session ran under the policy that archives most, and Pi's own level lay beyond the window: every compaction
   // of it that was not forced is the provider's refusal, and a policy that archives less meets that refusal earlier.
   for (const [seed, count, forced, margin, sessionPolicy] of [[7, 420, [150], 60000, shipped], [11, 420, [], 60000, shipped], [33, 520, [40, 300], -20000, POLICIES[11]]]) {
@@ -798,10 +828,25 @@ async function selftest([archiveArg]) {
       assert.ok(event.usage >= Math.round(0.9 * event.sum));
       if (event.floored) { totals.floored++; assert.equal(event.usage, Math.round(0.9 * event.sum)); }
     });
-    cases.push(`seed ${seed}: ${turns.length} turns under ${sessionPolicy.name}; the session has ${real.log.batches.length} batches and ${real.log.compactions.length} compactions (${real.log.overflows.length} by overflow); every policy run equal to its emulation`);
+    // A growth density that is a quarter off moves the counts little: they are carried by the session's own figures, and
+    // the density only bridges one interval or the difference between two contexts just compacted.
+    for (const policy of POLICIES.filter((each) => ['4096/256', '2048/32', '1024/256'].includes(each.name))) {
+      const emulated = emulate(sdk, turns, policy, policy === sessionPolicy ? new Set(forced) : exogenous, activeTurn).log, expected = emulated.usages, seen = [];
+      let compactions = 0, batches = 0;
+      simulate(sdk, path, traced, regimes, { families: { gpt: { ...kappa.families.gpt, growth: 0.75 * FIXTURE.growth } }, models: {} }, [policy], {}, (_name, event) => { if (event.type === 'usage') seen.push(event.usage); else if (event.type === 'compaction') compactions++; else batches++; });
+      assert.equal(seen.length, expected.length);
+      // The typical request: a compaction that falls one request earlier or later puts two counts far apart and says nothing of the count.
+      const apart = seen.map((usage, at) => Math.abs(usage - expected[at]) / FIXTURE.window).sort((x, y) => x - y), typical = apart[Math.floor(apart.length / 2)], far = apart.filter((each) => each > 0.05).length / apart.length;
+      totals.apart = Math.max(totals.apart, typical);
+      if (process.env.REPLAY_SELFTEST_VERBOSE) console.log(`seed ${seed}, policy ${policy.name}: growth density a quarter off: median ${(100 * typical).toFixed(2)}% of the window apart, p90 ${(100 * apart[Math.floor(0.9 * apart.length)]).toFixed(2)}%, more than 5% apart at ${(100 * far).toFixed(1)}% of requests; compactions ${compactions} against ${emulated.compactions.length}, batches ${batches} against ${emulated.batches.length}`);
+      assert.ok(typical < GROWTH_OFF_TOLERANCE, `seed ${seed}, policy ${policy.name}: counts ${(100 * typical).toFixed(2)}% of the window apart with the growth density a quarter off`);
+      assert.ok(far < 0.25, `seed ${seed}, policy ${policy.name}: ${(100 * far).toFixed(1)}% of the requests more than 5% of the window apart with the growth density a quarter off`);
+      assert.ok(Math.abs(compactions - emulated.compactions.length) <= 1, `seed ${seed}, policy ${policy.name}: ${compactions} compactions against ${emulated.compactions.length} with the growth density a quarter off`);
+    }
+    cases.push(`seed ${seed}: ${turns.length} turns under ${sessionPolicy.name}; the session has ${real.log.batches.length} batches and ${real.log.compactions.length} compactions (${real.log.overflows.length} by overflow); every policy run equal to its emulation, and close to it with the growth density a quarter off`);
   }
   // The scripted sessions reach what the replay has to get right.
-  for (const [what, count] of Object.entries(totals)) assert.ok(count > 0, `the scripted sessions reach: ${what}`);
+  for (const [what, count] of Object.entries(totals)) if (what !== 'apart') assert.ok(count > 0, `the scripted sessions reach: ${what}`);
 
   // Limits read from a trace: the window from the archive's lowest trigger and from the compaction, a window that grew inside a run, a level Pi tolerated, a compaction below the level.
   const turn = (a, usage, batch = 0) => ({ a, end: a + 2, ok: true, model: 0, usage, usageBased: true, batch, saving: [0, batch * 5000], ts: '' });
