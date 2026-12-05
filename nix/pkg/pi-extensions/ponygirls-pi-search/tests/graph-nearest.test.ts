@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  ADVANCE_PAGE_VECTORS, MAX_NEAREST, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE, VectorRefusal, nodeGraphFiles, openVectorGraph, openVectors,
+  ADVANCE_PAGE_VECTORS, MAX_NEAREST, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE, VectorRefusal, openVectorGraph, openVectors,
   type Scope, type SearchIndex, type VectorGraph, type Vectors,
 } from '../src/index.ts';
 import { EVERYWHERE, Random, places, withIndex } from './support.ts';
@@ -98,7 +98,7 @@ for (const place of places()) {
     const given = clusteredVectors(random, count, DIMENSIONS, CLUSTERS);
     putCorpus(index, vectors, 0, given);
     // The clock is read once when advance begins and once before each insertion, and tells 10 more each time.
-    const graph = openVectorGraph(index, vectors, { clock: new SteppingClock(10), files: nodeGraphFiles });
+    const graph = openVectorGraph(index, vectors, { clock: new SteppingClock(10) });
     assert.equal(graph.advance({ vectors: 7, milliseconds: 1_000_000 }), count - 7, 'the number of vectors ends the budget');
     assert.equal(graph.advance({ vectors: 1_000, milliseconds: 45 }), count - 7 - 4, 'the time ends the budget: readings at 10, 20, 30 and 40 are within 45 of the first');
     assert.equal(graph.advance({ vectors: ADVANCE_PAGE_VECTORS + 3, milliseconds: 1_000_000 }), count - 7 - 4 - ADVANCE_PAGE_VECTORS - 3, 'a budget of more than one reading');
@@ -197,7 +197,7 @@ for (const place of places()) {
     assert.equal(graph.nearest(given[0] as Float32Array, MAX_NEAREST, EVERYWHERE).hits.length, MAX_NEAREST);
   }));
 
-  test(`${place.name}: advance and save are refused inside a transaction; nearest answers there from the graph as it is, checked against the transaction's view`, () => withCorpus(place, 7, 120, ({ index, vectors, graph, given, random }) => {
+  test(`${place.name}: advance is refused inside a transaction, and so is opening a graph; nearest answers there from the graph as it is, checked against the transaction's view`, () => withCorpus(place, 7, 120, ({ index, vectors, graph, given, random }) => {
     assert.equal(graph.advance(TO_THE_END), 0);
     const query = given[30] as Float32Array;
     const before = graph.nearest(query, K, EVERYWHERE);
@@ -205,7 +205,6 @@ for (const place of places()) {
     const undone = new Error('taken back');
     assert.throws(() => index.transaction(() => {
       assert.deepEqual(graphRefusal(() => graph.advance(TO_THE_END)), { kind: 'in-transaction', operation: 'advance' });
-      assert.deepEqual(graphRefusal(() => graph.save(true)), { kind: 'in-transaction', operation: 'save' });
       assert.deepEqual(graphRefusal(() => openGraph(index, vectors)), { kind: 'in-transaction', operation: 'open' });
       index.remove(keyOf(30));
       putCorpus(index, vectors, 120, clusteredVectors(random, 3, DIMENSIONS, CLUSTERS));
@@ -248,7 +247,7 @@ for (const place of places()) {
     assert.deepEqual(graph.nearest(longer, K, EVERYWHERE).hits.map((hit) => hit.chunk), graph.nearest(query, K, EVERYWHERE).hits.map((hit) => hit.chunk));
     assert.equal(graph.agreement([], K), 1);
     graph.close();
-    for (const call of [() => graph.nearest(query, K, EVERYWHERE), () => graph.advance(TO_THE_END), () => graph.save(true), () => graph.agreement([query], K)]) {
+    for (const call of [() => graph.nearest(query, K, EVERYWHERE), () => graph.advance(TO_THE_END), () => graph.agreement([query], K)]) {
       assert.deepEqual(graphRefusal(call), { kind: 'closed' });
     }
   }));
@@ -271,12 +270,3 @@ for (const place of places()) {
     graph.close();
   }));
 }
-
-test('an index in memory has a graph in memory and no file', () => {
-  const [memory] = places();
-  if (memory === undefined) throw new Error('no place in memory');
-  withCorpus(memory, 9, 30, ({ graph }) => {
-    assert.equal(graph.advance(TO_THE_END), 0);
-    assert.deepEqual(graph.save(true), { kind: 'not-saved', reason: 'in-memory' });
-  });
-});

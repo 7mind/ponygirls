@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  VectorGraphRefusal, nodeGraphFiles, openVectorGraph,
+  VectorGraphRefusal, openVectorGraph,
   type ChunkRef, type ChunkVector, type GraphClock, type GraphRefusalReason, type Nearest, type SearchIndex, type VectorGraph, type VectorHit, type Vectors, type WorkBudget,
 } from '../src/index.ts';
 import type { Random } from './support.ts';
@@ -64,7 +64,7 @@ export const TO_THE_END: WorkBudget = { vectors: Number.MAX_SAFE_INTEGER, millis
 export const vectorsOnly = (vectors: number): WorkBudget => ({ vectors, milliseconds: Number.MAX_VALUE });
 
 export function openGraph(index: SearchIndex, vectors: Vectors): VectorGraph {
-  return openVectorGraph(index, vectors, { clock: STOPPED_CLOCK, files: nodeGraphFiles });
+  return openVectorGraph(index, vectors, { clock: STOPPED_CLOCK });
 }
 
 export function graphRefusal(call: () => unknown): GraphRefusalReason {

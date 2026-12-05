@@ -1,6 +1,6 @@
 /** Why a call on a graph was refused. */
 export type GraphRefusalReason =
-  | { readonly kind: 'in-transaction'; readonly operation: 'open' | 'advance' | 'save' }
+  | { readonly kind: 'in-transaction'; readonly operation: 'open' | 'advance' }
   | { readonly kind: 'budget-out-of-range'; readonly vectors: number; readonly milliseconds: number }
   | { readonly kind: 'closed' };
 
