@@ -185,11 +185,11 @@ object SnapshotQuery {
   * whenever it does, where none of its reads failed. A read that the server or the network fails ends the
   * unit `store-unavailable`; a unit whose read failed never commits, whatever its `work` returns.
   *
-  * The floor of collection. A snapshot is usable only while no collection pass has recorded a floor above its head:
-  * every read that the store answers checks the recorded floor, whatever the clock says, and fails `unit-too-long`
-  * below it, which ends the unit as a read after the deadline does ([[get]], [[range]] and [[getAll]] in their own
-  * statement; [[staged]] and [[select]] by a statement of the engine that follows them). A read that the unit's own
-  * writes answer is not checked: it sends nothing and tells nothing of the store's history, and its unit commits
+  * The floor of collection. A read gives a unit rows of the store only where a check of the recorded floor found no
+  * floor above the unit's head, whatever the clock says ([[get]], [[range]] and [[getAll]] in their own statement;
+  * [[staged]] and [[select]] by a statement of the engine that follows them), and a read that this check refuses
+  * fails `unit-too-long`, which ends the unit as a read after the deadline does. A read that the unit's own writes
+  * answer is not checked: it tells nothing of the store's history, and sends
   * nothing. The check is no fence against a block that lands late below the floor (the README's "Every read checks
   * the floor").
   */
@@ -398,7 +398,8 @@ trait WriteView extends ReadView {
 
 /** The bounds of a unit of work.
   *
-  * @param duration how long a unit may last from its opening read; equal to the `not_stale` bound of the `control`
+  * @param duration how long from its opening read a unit's reads are admitted and its commit may begin; the engine's
+  *   own statement makes `control` with it as the `not_stale` bound of the
   *   table, which is what the server enforces. At most [[ControlTable.MaxStaleSeconds]] (159 s): a slot's token must
   *   outlive every block for that slot that can still land, and the window covers no longer bound
   *   ([[ControlTable.covers]]). (An hour was admitted, beside the same window.)
@@ -920,8 +921,8 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     *
     * Where the server answered with more than the engine takes of an answer, the floor is asked all the same,
     * before the read fails: the rows of such an answer are not read, so nothing of them is accepted, but the server
-    * did answer at the snapshot, and a snapshot below the floor is refused as that, `unit-too-long`, which is the
-    * verified refusal; only at or above the floor is the read the failure it was, `store-unavailable`. (The floor
+    * did answer at the snapshot, and where the floor's statement refuses the snapshot the read fails `unit-too-long`;
+    * where it passes or has no answer, `store-unavailable`. (The floor
     * was not asked then: below a floor, a statement whose answer grew beyond the bound because a pass had removed
     * the row it reads failed as a store that may answer later: the second review of slice X8.) The statement
     * travels with the engine's bound for an answer as a bound of its own, so that the wire tells a longer answer
@@ -1038,14 +1039,16 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     * of an answer, was a lost answer to an engine bounded at 40: it recorded its first floor, since there is no row
     * to read then, and every pass after it failed `store-unavailable`; so did every unit of it that recorded a
     * stage. The second review of slice X8, its third round.) A row longer than this layout writes one is a later
-    * engine's, as one that names another layout is: the unit fails `store-layout`. */
+    * engine's: `store-layout` is thrown here ([[refuse]]). */
   def floor(): Option[Floor] = client.bounded(Statements.point(at, Rows.FloorKind, Rows.FloorKey), Floor.RowBytes)(record => (record.whole("deleted"), row(Rows.FloorKind, record))) match {
     case Answer.Done(rows) => rows.headOption.collect { case (0, found) => Floor.of(found) }
     case Answer.Beyond => refuse(ClickHouseFailure(ClickHouseFailure.Kind.Layout))
     case other => failed(other)
   }
-  /** What a read of the unit found of the store ends the unit: the failure is kept, as that of a read which had no
-    * answer is, and the unit does not commit, whatever its `work` does with what is thrown here. */
+  /** What a read of the unit found of the store ends the unit, as a read which had no answer does. The failure is
+    * thrown into `work`, and kept unless a read of the unit kept one before. The unit sends no block, also where its
+    * `work` catches what is thrown here; its caller is told what escapes `work`, else the first failure that a read
+    * of the unit kept. */
   def refuse(failure: RuntimeException): Nothing = {
     if (first.isEmpty) first = Some(failure)
     throw failure

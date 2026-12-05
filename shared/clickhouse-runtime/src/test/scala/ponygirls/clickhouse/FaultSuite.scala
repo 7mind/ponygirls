@@ -7,7 +7,8 @@ import scala.concurrent.duration.*
 
 /** The commit protocol of design 5.2 with its faults forced one by one against the owned server: answers dropped,
   * requests lost, held or paused by a proxy between the engine and the server, and the server killed by its control
-  * command. Each case says which attempt meets which fault; nothing is left to timing. */
+  * command. Each case says which attempt meets which fault; the two cases of a block that the server holds verify
+  * their schedule ([[whileHeld]]). */
 final class FaultSuite extends ServerSuite {
   import Engines.{row, await}
 
@@ -822,7 +823,7 @@ final class FaultSuite extends ServerSuite {
     val until = System.nanoTime() + 20.seconds.toNanos
     while (!serverHolds(db, slow)) { if (System.nanoTime() > until) throw new AssertionError("the server did not judge and hold a block"); Thread.sleep(5) }
   }
-  /** A row that takes the server a second or more to write under [[SlowBlocks]], which knows its block by its key. */
+  /** A row whose block the server publishes slowly under [[SlowBlocks]], which knows its block by its key. */
   private def slowRow(body: String): Row = row("item", SlowKey, body + " " + "x" * 2000)
   /** `competing`, which a case runs while the server holds the block of [[slowRow]], and then the case's schedule,
     * verified whatever became of `competing`: when it has ended, the attempt that `slow` bounded is still held,
