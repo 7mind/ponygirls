@@ -470,10 +470,11 @@ async function extensionFixture(t) {
     join(agentDir, 'historian.json'),
   );
 
+  let appendHook = () => {};
   registerHistorian({
     on(name, handler) { handlers.set(name, handler); },
     registerCommand(name, command) { commands.set(name, command); },
-    appendEntry(type, data) { manager.appendCustomEntry(type, data); },
+    appendEntry(type, data) { manager.appendCustomEntry(type, data); appendHook(type, data); },
     events: { emit() {}, on: () => () => {} },
   });
 
@@ -497,6 +498,7 @@ async function extensionFixture(t) {
   );
   return {
     ctxA, ctxB, manager, preferences, startUI, commandUI, handlers,
+    setAppendHook(value) { appendHook = value; },
     command: commands.get('historian'),
   };
 }
@@ -523,6 +525,29 @@ test('real extension factory: the dialog switches capture on at Apply, without a
   assert.match(f.commandUI.notices.at(-1).message, /\nError: none\n/);
   f.commandUI.panels[1].component.handleInput('\x1b');
   await showing;
+});
+
+test('real extension factory: a session shutdown from the callback of the model record ends the Apply before it appends enablement', {
+  timeout: 15000,
+}, async t => {
+  const f = await extensionFixture(t); let shutdown;
+  f.setAppendHook(type => {
+    if (type === MODEL_TYPE) shutdown = f.handlers.get('session_shutdown')({ type: 'session_shutdown', reason: 'quit' }, f.ctxA);
+  });
+  const records = () => f.manager.getEntries().filter(entry => entry.type === 'custom').map(entry => entry.customType);
+  f.commandUI.inputValues.push('fixture-b candidate high');
+  const showing = f.command.handler('settings', f.ctxB);
+  await eventually(() => f.commandUI.panels.length >= 1);
+  const first = f.commandUI.panels[0].component;
+  first.handleInput(' ');
+  first.handleInput('\x1b[B');
+  first.handleInput('\r');
+  await eventually(() => f.commandUI.panels.length >= 2);
+  assert.deepEqual(records(), [], 'the switch and the model are staged only');
+  f.commandUI.panels[1].component.handleInput('\x13');
+  await eventually(() => shutdown !== undefined);
+  await shutdown; await showing;
+  assert.deepEqual(records(), [MODEL_TYPE]);
 });
 
 test('real extension factory: bare status and functional fresh-context settings', {
