@@ -11,10 +11,12 @@ const BARE_VALUE = /^[A-Za-z0-9._~-]+$/;
 const lexerSpace = (char: string) => char === " " || char === "\t" || char === "\n" || char === "\r";
 /**
  * Whether the server reads `query` as no query at all (`Parser.blank`: every character is white space by Java's
- * `Character.isWhitespace` or `Character.isSpaceChar`, or U+FEFF). ECMAScript's `trim()` removes that same set but for
- * U+001C to U+001F. A blank query has no terms and an empty body for every edit.
+ * `Character.isWhitespace` or `Character.isSpaceChar`, or U+FEFF). That is ECMAScript's `\s` and U+001C to U+001F, which
+ * Java's `isWhitespace` has and `\s` has not. A blank query has no terms and an empty body for every edit; in a query
+ * that is not blank these characters separate nothing (`lexerSpace`).
  */
-const blank = (query: string) => query.trim() === "";
+const BLANK = /^[\s\u001c-\u001f]*$/;
+const blank = (query: string) => BLANK.test(query);
 /** `query` without the separators at its end, and at both ends: any other character there belongs to a term. */
 function withoutTrailingSpace(query: string): string {
   if (blank(query)) return "";

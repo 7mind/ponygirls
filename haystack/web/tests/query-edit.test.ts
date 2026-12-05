@@ -496,7 +496,9 @@ test("the structural gate judges white space as the server's lexer does: a no-br
 });
 
 test("a query the server reads as blank is no query for the edits: they give what they give for the empty query", () => {
-  for (const blank of [NBSP, ` ${NBSP} `, "\ufeff"]) {
+  // `Parser.blank` (haystack/server/src/main/scala/haystack/query/Parser.scala): Java's `Character.isWhitespace`, which has
+  // U+001C to U+001F, or `isSpaceChar`, or U+FEFF.
+  for (const blank of [NBSP, ` ${NBSP} `, "\ufeff", "\u001c", "\u001d", "\u001e", "\u001f", " \u001c\t\u001f\n", `\u001e${NBSP}\ufeff`]) {
     assert.equal(toggleConjunct(blank, "archived:true"), "archived:true");
     assert.equal(hasConjunct(blank, NBSP), false, "a blank query has no terms");
     assert.equal(directiveOf(blank), null);
@@ -505,5 +507,17 @@ test("a query the server reads as blank is no query for the edits: they give wha
     assert.equal(conjoinTerms(blank, ["archived:all", "mode:lexical"]), conjoinTerms("", ["archived:all", "mode:lexical"]));
     assert.equal(appendField(blank, "type"), "type:");
     assert.equal(appendField(blank, DIRECTIVE_FIELD), appendField("", DIRECTIVE_FIELD));
+  }
+});
+
+test("U+001C to U+001F make a query blank only when nothing else stands in it: beside other characters they are characters of a word, as to the server's lexer", () => {
+  for (const control of ["\u001c", "\u001d", "\u001e", "\u001f"]) {
+    assert.equal(toggleConjunct(`${control} a`, "archived:true"), `${control} a archived:true`, "not blank: the query is kept");
+    assert.equal(toggleConjunct(`a${control}`, "archived:true"), `a${control} archived:true`);
+    assert.equal(hasConjunct(`a${control}archived:true`, "archived:true"), false, "the character separates nothing");
+    assert.equal(hasConjunct(`${control}archived:true`, "archived:true"), false);
+    assert.equal(directiveOf(`a${control}mode:lexical`), null);
+    assert.equal(appendFilter(`tag:${control}`, "project", "p"), `(tag:${control}) project:"p"`, "a tag's value, which leaves nothing unfinished");
+    assert.deepEqual(completionRange(`ty${control}x`, 2, 2), { start: 0, end: 4, fragment: "ty" }, "the token being completed goes on over it");
   }
 });
