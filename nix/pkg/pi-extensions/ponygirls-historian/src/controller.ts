@@ -365,10 +365,23 @@ export class HistorianController {
     return this.projectSettings.withSnapshot(this.ctx, config =>
       this.chroniclePreferences.withSnapshot(settings => use(settings, effectiveUpload(config.scopedUpload, settings))));
   }
-  /** Ends the delivery in flight and what the last upload pass left: the next pass starts from the settings as they are now. */
+  /** Whether, by the settings as they are now, upload is on for this session and bound to the target that the delivery in flight was started for: what the upload pass decides. */
+  private deliveryAuthorized(): boolean {
+    try {
+      const settings = this.chroniclePreferences.read();
+      const binding = effectiveUpload(this.projectSettings.read(this.ctx, null).scopedUpload, settings).enabled ? completeChronicleBinding(settings) : null;
+      return binding !== null && chronicleTarget(binding) === this.uploadTarget;
+    } catch { return false; }
+  }
+  /**
+   * After a change of upload settings the next pass starts from the settings as they are now, without the wait and the
+   * error of the last one. A delivery in flight ends only when the change took its authority away; a change that a
+   * narrower scope shadows leaves it running, since an aborted request counts as an attempt of its summary.
+   */
   private async uploadSettingsChanged(): Promise<void> {
-    this.uploadRequest?.abort();
-    if (this.uploading !== null) await this.uploading;
+    const request = this.uploadRequest;
+    if (request !== null && !this.deliveryAuthorized()) request.abort();
+    if (request !== null && request.signal.aborted && this.uploading !== null) await this.uploading;
     this.uploadRetryAt = 0; this.uploadError = null;
   }
   private async chronicleSettingsChanged(): Promise<void> {
