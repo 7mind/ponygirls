@@ -3,8 +3,13 @@ import { ConnectionManager, connectionLabel, type ConnectionStats, type Connecti
 import { useOverlay, type Overlay } from "./overlay";
 import { uuidv7 } from "./api";
 
-interface Invalidation { version: number; key: string | null; revision: number | null }
-const LiveContext = createContext<Invalidation>({ version: 0, key: null, revision: null });
+/**
+ * What the live connection last said: the record `key` changed, or (`key` null) the connection was resynchronised.
+ * `interrupted` says of a resynchronisation that the connection was not live at some time since the one before it, so
+ * that changes may have been missed; the replacement of a connection that stayed live is none.
+ */
+interface Invalidation { version: number; key: string | null; revision: number | null; interrupted: boolean }
+const LiveContext = createContext<Invalidation>({ version: 0, key: null, revision: null, interrupted: false });
 /** The live connection as the masthead indicator and the lists show it; `details` is the indicator's popover. */
 interface ConnectionView { stats: ConnectionStats | null; retry: () => void; details: Overlay }
 const ConnectionContext = createContext<ConnectionView | null>(null);
@@ -18,16 +23,22 @@ export function useConnection(): ConnectionView {
 export function LiveProvider({ children, onAuthLost }: { children: ReactNode; onAuthLost: () => void }) {
   const manager = useRef<ConnectionManager | null>(null);
   const [stats, setStats] = useState<ConnectionStats | null>(null);
-  const [invalidation, setInvalidation] = useState<Invalidation>({ version: 0, key: null, revision: null });
+  const [invalidation, setInvalidation] = useState<Invalidation>({ version: 0, key: null, revision: null, interrupted: false });
+  // Not live until the first connection is verified.
+  const interrupted = useRef(true);
   // Owned here, not by the indicator: a list's failure notice opens the same details.
   const details = useOverlay();
   useEffect(() => {
     const url = new URL("/api/v1/live", location.href);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const connection = new ConnectionManager(url.href, {
-      status: setStats,
-      resync: () => setInvalidation((v) => ({ version: v.version + 1, key: null, revision: null })),
-      changed: (key, revision) => setInvalidation((v) => ({ version: v.version + 1, key, revision })),
+      status: (next) => { if (next.state !== "ALIVE") interrupted.current = true; setStats(next); },
+      resync: () => {
+        const since = interrupted.current;
+        interrupted.current = false;
+        setInvalidation((v) => ({ version: v.version + 1, key: null, revision: null, interrupted: since }));
+      },
+      changed: (key, revision) => setInvalidation((v) => ({ version: v.version + 1, key, revision, interrupted: false })),
       authLost: onAuthLost,
     }, {
       now: () => Date.now(), random: () => Math.random(), nonce: uuidv7,

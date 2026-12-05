@@ -1,18 +1,25 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
-import { api, ApiError, AuthError, NetworkError, summaryKey, type SearchSort, type SearchSortField, type Summary } from "./api";
-import { browseHash, PRESETS, readBrowseState, sameBrowseState, type BrowseState, type Preset } from "./browse-state";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { api, ApiError, AuthError, NetworkError, RetrievalUnavailable, summaryKey, type FindAnswer, type FoundPage, type FoundRecord, type SearchSort, type SearchSortField } from "./api";
+import {
+  BY_RELEVANCE, DEFAULT_SORT, otherPresentationHash, PRESETS, readViewState, sameBrowseState, viewHash, viewLabel,
+  type BrowseState, type ListOrder, type Preset, type View,
+} from "./browse-state";
+import { afterRefusal, findQuery, lexicalNotice, liveChange, loadedCounter, modeLine, PAGE_SIZE, pendingNotice, records, refreshLimit, shownSort } from "./find-state";
+import { RecordCard, RecordRow } from "./Found";
 import { useConnection, useLiveUpdates } from "./Live";
 import { connectionLabel } from "./connection";
 import { UiIcon } from "./Masthead";
 import { QueryInput } from "./QueryInput";
-import { appendField, appendFilter, filterTerm, hasConjunct, toggleConjunct } from "./query-edit";
+import { appendField, appendFilter, directiveOf, filterTerm, hasConjunct, replaceDirective, toggleConjunct, type DirectiveMode } from "./query-edit";
 
-const PAGE_SIZE = 20;
+// One query in two presentations (`POST /api/v1/find`): the list of a preset and the cards of Search. Both have the
+// same query editor; the search mode is a term of the query (`mode:lexical`, `mode:semantic`, `mode:hybrid`).
+
 /** The next page is requested when the end of the list comes this close to the viewport (the document scrolls). */
 const PREFETCH_MARGIN = "0px 0px 240px 0px";
-/** Largest page the search API serves (limit 1–100); a refresh reloads the loaded chain in pages of this size. */
-const SEARCH_LIMIT_MAX = 100;
 const SKELETON_ROWS = 14;
+const SKELETON_CARDS = 4;
+const SKELETON_CARD_LINES = 3;
 /**
  * What a Search of the route shown (with the applied query) was started from: the settled first page the reader saw
  * (`firstPage`), compared with the answer so that an unchanged list says so, and the visit and user action it was
@@ -25,32 +32,41 @@ interface Recheck { shown: string; visit: number; action: number }
  * rejected query) is shown. A response that settles after the visit ended applies its rows but never confirms.
  */
 interface Confirmation { visit: number; action: number; load: number }
+/** Where a chain of pages goes on: the cursor of its next page and the limit the cursor is bound to. */
+interface Continuation { cursor: string; limit: number }
 /**
  * first: a new query or sort (the list restarts), or the route shown searched again (`recheck`); append: the next page
  * of the chain; refresh: reload the first `rows` rows of the same query in place — rows stay until the new chain
  * arrives and the first visible row keeps its position (live updates, spec §5 rule 6).
  */
-type Load = { kind: "first"; recheck: Recheck | null } | { kind: "append"; cursor: string } | { kind: "refresh"; rows: number };
-/** The load whose failure is shown: its Retry repeats it. */
-type Failure = { load: Load["kind"]; message: string };
+type Load = { kind: "first"; recheck: Recheck | null } | { kind: "append"; continuation: Continuation } | { kind: "refresh"; rows: number };
+/**
+ * The load whose failure is shown: its Retry repeats it. `refusal`: the server refused the mode the query names, with
+ * one of its fixed reasons; no other mode was used.
+ */
+type Failure = { load: Load["kind"]; message: string; refusal: { mode: DirectiveMode; reason: string } | null };
 interface Anchor { key: string; top: number }
 type Diagnostic = { message: string; start: number; end: number };
 /**
  * A route this list showed before another query or sort replaced it (spec §5 rule 2). Only a settled search is kept:
- * `complete` — its settled chain (`cursor` undefined: the end was reached), an append or refresh failure exactly as
- * shown, whether live changes were pending, and where the reader was; `failed` — the initial search failed, with its
+ * `complete` — its settled chain (`continuation` undefined: the end was reached) with what its answer said of itself
+ * (`answer` null: cards before a query is applied), an append or refresh failure exactly as shown, whether live
+ * changes were pending, and where the reader was; `failed` — the initial search failed, with its
  * error and diagnostics exactly as shown. A route left while its initial search was in flight is not kept: it
  * searches again on return. Returning (Back, Forward, an address or link) restores a kept route without searching;
  * an explicit Search or sort runs anew. `version` is the live-update count when kept: later changes are announced.
  */
 type Kept =
-  | { tag: "complete"; items: Summary[]; cursor: string | undefined; failure: Failure | null; changesPending: boolean; version: number;
-      pageTop: number; focus: Element | null }
+  | { tag: "complete"; found: FoundRecord[]; continuation: Continuation | undefined; answer: FindAnswer | null; failure: Failure | null; changesPending: boolean;
+      version: number; pageTop: number; focus: Element | null }
   | { tag: "failed"; failure: Failure; diagnostics: Diagnostic[]; pageTop: number; focus: Element | null };
 /** Settlement of the initial search of the route shown: only a settled route may be kept. */
 type Phase = "loading" | "settled" | "failed";
 const MAX_KEPT_ROUTES = 6;
 const INVALID_QUERY = "Invalid search query.";
+const UNREACHABLE = "Server unreachable — the service may be down.";
+/** What the cards offer before a query is applied. */
+const EXAMPLES: readonly string[] = ["rollback of a failed deploy", "type:decision deploy", 'tag:nix "flake lock"', "mode:lexical project:ponygirls migration -draft"];
 
 /** One table column; `hide` names the shared responsive class that drops it at narrower widths (spec §3.2). */
 /** Skeleton cell of the loading state (mockup "loading"): bar widths as shared classes, `record` the icon tile + two lines. */
@@ -76,20 +92,21 @@ const toggles = (userId: string): ReadonlyArray<{ label: string; term: string }>
 const ACTIVITY_PRESETS: ReadonlySet<Preset> = new Set(["upstream", "skills"]);
 const FIELD_INSERTERS: ReadonlyArray<{ field: string; hide: "" | "hide-md" }> = [
   { field: "type", hide: "" }, { field: "project", hide: "" }, { field: "tag", hide: "" }, { field: "status", hide: "" },
-  { field: "importance", hide: "" }, { field: "modified-by", hide: "hide-md" }, { field: "created-by", hide: "hide-md" },
+  { field: "importance", hide: "" }, { field: "modified-by", hide: "hide-md" }, { field: "created-by", hide: "hide-md" }, { field: "mode", hide: "" },
 ];
-const TYPE_ICONS: Readonly<Record<string, string>> = {
-  fact: "layers", todo: "list", decision: "shield", note: "file", "skill-draft": "sparkle", "github-issue": "hash", "github-pr": "branch",
-};
-const TYPE_FAMILIES: Readonly<Record<string, string>> = { "skill-draft": "work", "github-issue": "upstream", "github-pr": "upstream" };
-const DEFAULT_TYPE_ICON = "layers";
-const VISIBLE_TAGS = 2;
-const DATE_FORMAT: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
-
-const records = (count: number) => `${count} ${count === 1 ? "record" : "records"}`;
 /** The first page of a list: its records at their revisions, and whether more follow. */
-const firstPage = (items: readonly Summary[], more: boolean) =>
-  JSON.stringify([items.slice(0, PAGE_SIZE).map((item) => [summaryKey(item), item.revision]), more || items.length > PAGE_SIZE]);
+const firstPage = (found: readonly FoundRecord[], more: boolean) =>
+  JSON.stringify([found.slice(0, PAGE_SIZE).map((record) => [summaryKey(record.summary), record.summary.revision]), more || found.length > PAGE_SIZE]);
+const keyOf = (record: FoundRecord) => summaryKey(record.summary);
+/** The name of the column a sort field belongs to, as its header button says it. */
+function columnName(field: SearchSortField): string {
+  for (const column of COLUMNS) if (column.sort !== null && column.sort.field === field) return column.sort.name;
+  return field;
+}
+const capitalized = (text: string) => `${text.slice(0, 1).toUpperCase()}${text.slice(1)}`;
+const defaultDirection = (field: SearchSortField): SearchSort["direction"] => field === "modified-at" || field === "revision" ? "desc" : "asc";
+/** A column order as an address spells it, for the dependencies of an effect. */
+const orderKey = (order: ListOrder) => order.kind === "column" ? `${order.sort.field}:${order.sort.direction}` : "";
 const visible = (element: Element | null) => element !== null && element.getClientRects().length > 0;
 
 function SkeletonCell({ shape }: { shape: Skeleton }) {
@@ -121,21 +138,6 @@ function QueryDiagnostics({ query, diagnostics }: { query: string; diagnostics: 
   </div>;
 }
 
-function Tags({ tags }: { tags: readonly string[] }) {
-  if (tags.length === 0) return <span className="none">—</span>;
-  const sorted = [...tags].sort();
-  // At most two chips then "+N"; one chip below 1100 px (the narrow counter replaces the wide one there).
-  return <div className="tags">
-    {sorted.slice(0, VISIBLE_TAGS).map((tag) => <span key={tag} className="chip" title={tag}>{tag}</span>)}
-    {sorted.length > VISIBLE_TAGS && <span className="tags-more tags-more-wide" title={sorted.slice(VISIBLE_TAGS).join(", ")}>+{sorted.length - VISIBLE_TAGS}</span>}
-    {sorted.length > 1 && <span className="tags-more tags-more-narrow" title={sorted.slice(1).join(", ")}>+{sorted.length - 1}</span>}
-  </div>;
-}
-
-function Importance({ value }: { value: string }) {
-  return value === "critical" ? <span className="status status-danger">critical</span> : <span className={`importance importance-${value}`}>{value}</span>;
-}
-
 /** The list's notice while the live connection is stale or offline (masthead tones; mockup "offline"): the rows stay. */
 function ConnectionNotice() {
   const { stats, retry } = useConnection();
@@ -154,41 +156,22 @@ function ConnectionDetailsButton() {
   return <button type="button" className="btn btn-sm btn-ghost" onClick={details.show}>Connection details</button>;
 }
 
-function RecordRow({ item, onOpen }: { item: Summary; onOpen: (key: string) => void }) {
-  const key = summaryKey(item);
-  const archived = item.status === "archived";
-  const review = item.humanAttention === "required";
-  const modified = new Date(item.modifiedAt);
-  // The whole row opens the record; its button is the keyboard path and keeps text selection usable.
-  const open = (event: MouseEvent<HTMLTableRowElement>) => {
-    if (event.target instanceof Element && event.target.closest("button, a") !== null) return;
-    if (window.getSelection()?.isCollapsed === false) return;
-    onOpen(key);
-  };
-  return <tr data-row-id={key} className={archived ? "is-archived" : undefined} onClick={open}>
-    <td><div className="rec">
-      <span className="rec-icon" data-family={TYPE_FAMILIES[item.type]}><UiIcon name={TYPE_ICONS[item.type] ?? DEFAULT_TYPE_ICON} /></span>
-      <button type="button" className="rec-open" aria-label={key} onClick={() => onOpen(key)}>
-        <span className="cell-title" title={item.title}>{item.title}</span>
-        <span className="cell-sub"><span className="rec-key" title={key}>{key}</span>
-          {archived ? <span className="chip">archived</span> : item.status !== "actual" && <span className="chip chip-outline">{item.status}</span>}
-          {review && <span className="chip chip-warn show-sm">Needs review</span>}</span>
-      </button>
-    </div></td>
-    <td className="hide-sm"><span className="chip chip-outline" title={item.type}>{item.type}</span></td>
-    <td className="hide-md" title={item.project}>{item.project}</td>
-    <td className="hide-sm"><Tags tags={item.tags ?? []} /></td>
-    <td className="hide-sm">{review && <span className="chip chip-warn">Needs review</span>}</td>
-    <td className="hide-sm"><Importance value={item.importance} /></td>
-    <td><time dateTime={item.modifiedAt} title={item.modifiedAt}>{modified.toLocaleString(undefined, DATE_FORMAT)}</time>
-      <span className="cell-sub" title={item.modifiedBy}><span>by {item.modifiedBy}</span></span></td>
-    <td className="col-num hide-md" title={String(item.revision)}>{item.revision}</td>
-  </tr>;
+/** The List and Cards switch: each presentation as a link that carries the applied query; without one applied it leads nowhere. */
+function PresentationSwitch({ view, applied, place }: { view: View; applied: BrowseState; place: "hide-sm" | "show-sm" }) {
+  const here = applied.migrationError === null ? viewHash(applied, view) : null;
+  const other = otherPresentationHash(applied, view);
+  const cards = view.presentation === "cards";
+  const href = (hash: string | null) => hash === null ? undefined : hash;
+  return <div className={`segmented ${place}`} role="group" aria-label="Presentation">
+    <a href={href(cards ? other : here)} aria-current={cards ? undefined : "true"}>List</a>
+    <a href={href(cards ? here : other)} aria-current={cards ? "true" : undefined}>Cards</a>
+  </div>;
 }
 
-export function Browse({ initial, preset, active, userId, activityProjectId, onOpen, onAuthLost }: {
+export function Browse({ initial, view, active, userId, activityProjectId, onOpen, onAuthLost }: {
   initial: BrowseState;
-  preset: Preset;
+  /** The list of a preset, or the cards of Search. */
+  view: View;
   /** This list is the view shown: not hidden behind another route or covered by the account page. */
   active: boolean;
   /** The signed-in user: "Modified by me". */
@@ -198,10 +181,14 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
   onOpen: (key: string) => void;
   onAuthLost: () => void;
 }) {
+  const cards = view.presentation === "cards";
+  const preset: Preset | null = view.presentation === "list" ? view.preset : null;
   const [query, setQuery] = useState(initial.query);
-  const [sort, setSort] = useState<SearchSort>(initial.sort);
-  const [items, setItems] = useState<Summary[]>([]);
-  const [cursor, setCursor] = useState<string | undefined>(undefined);
+  const [order, setOrder] = useState<ListOrder>(initial.order);
+  const [found, setFound] = useState<FoundRecord[]>([]);
+  const [continuation, setContinuation] = useState<Continuation | undefined>(undefined);
+  // What the answer shown says of itself; null until the first page of a route is there, and for cards before a query is applied.
+  const [answer, setAnswer] = useState<FindAnswer | null>(null);
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [busy, setBusy] = useState(true);
@@ -209,7 +196,7 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
   const composing = useRef(false);
   const blockedSearchPointer = useRef(false);
   const pending = useRef<number | null>(null);
-  const continuation = useRef<string | undefined>(undefined);
+  const following = useRef<Continuation | undefined>(undefined);
   const applied = useRef(initial);
   const table = useRef<HTMLTableElement>(null);
   const sentinel = useRef<HTMLDivElement>(null);
@@ -254,24 +241,27 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
   const live = useLiveUpdates();
 
   // The first row below the sticky table header and its offset, so that a refreshed chain keeps it in place. The
-  // header cells are what sticks (components.css `.table th`); <thead> itself scrolls away with the table.
+  // header cells are what sticks (components.css `.table th`); <thead> itself scrolls away with the table. Cards
+  // have no header of their own: the view bar is what sticks above them.
+  const rowsShown = () => section.current === null ? [] : [...section.current.querySelectorAll<HTMLElement>("tbody tr[data-row-id], li[data-hit-key]")];
+  const rowKey = (row: HTMLElement) => row.dataset.rowId ?? row.dataset.hitKey!;
   function captureAnchor(): Anchor | null {
-    const element = table.current;
-    if (element === null || !visible(element) || window.scrollY === 0) return null;
-    const top = element.tHead!.rows[0]!.cells[0]!.getBoundingClientRect().bottom;
-    for (const row of element.querySelectorAll<HTMLElement>("tbody tr[data-row-id]")) {
+    if (!visible(section.current) || window.scrollY === 0) return null;
+    const sticky = table.current === null ? section.current!.querySelector(".viewbar")! : table.current.tHead!.rows[0]!.cells[0]!;
+    const top = sticky.getBoundingClientRect().bottom;
+    for (const row of rowsShown()) {
       const rect = row.getBoundingClientRect();
-      if (rect.bottom > top) return { key: row.dataset.rowId!, top: rect.top };
+      if (rect.bottom > top) return { key: rowKey(row), top: rect.top };
     }
     return null;
   }
   useLayoutEffect(() => {
     const kept = anchor.current;
     anchor.current = null;
-    if (kept === null || table.current === null) return;
-    const row = [...table.current.querySelectorAll<HTMLElement>("tbody tr[data-row-id]")].find((candidate) => candidate.dataset.rowId === kept.key);
+    if (kept === null) return;
+    const row = rowsShown().find((candidate) => rowKey(candidate) === kept.key);
     if (row !== undefined) window.scrollBy(0, row.getBoundingClientRect().top - kept.top);
-  }, [items]);
+  }, [found]);
   // A restored route gets its scroll position and focus back once its rows are rendered.
   useLayoutEffect(() => {
     const route = restored.current;
@@ -279,7 +269,7 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
     if (route === null) return;
     window.scrollTo(0, route.pageTop);
     if (route.focus instanceof HTMLElement && route.focus.isConnected) route.focus.focus({ preventScroll: true });
-  }, [items]);
+  }, [found]);
   useLayoutEffect(() => { if (syntaxOpen) syntax.current!.showModal(); }, [syntaxOpen]);
   // A filter shortcut edited the draft: the caret goes to its end so that completions follow the inserted term.
   useLayoutEffect(() => {
@@ -290,7 +280,7 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
   }, [query]);
 
   const run = useCallback(async (state: BrowseState, load: Load) => {
-    if (load.kind === "append" && (pending.current !== null || load.cursor !== continuation.current)) return;
+    if (load.kind === "append" && (pending.current !== null || following.current === undefined || load.continuation.cursor !== following.current.cursor)) return;
     const request = ++sequence.current;
     pending.current = request;
     setBusy(true);
@@ -300,38 +290,47 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
     refreshing.current = load.kind === "refresh";
     if (load.kind === "first") {
       phase.current = "loading";
-      setItems([]);
-      continuation.current = undefined;
-      setCursor(undefined);
+      setFound([]);
+      setAnswer(null);
+      following.current = undefined;
+      setContinuation(undefined);
       // A new query or sort starts at the top of its list.
       if (visible(section.current) && window.scrollY > 0) window.scrollTo(0, 0);
     }
+    // The cursor of the request in flight: a refusal of a later page is not one of a first page.
+    let next = load.kind === "append" ? load.continuation.cursor : undefined;
     try {
-      if (state.migrationError !== null) { phase.current = "failed"; setFailure({ load: "first", message: state.migrationError }); return; }
-      const wanted = load.kind === "refresh" ? load.rows : PAGE_SIZE;
-      const rows: Summary[] = [];
-      let next = load.kind === "append" ? load.cursor : undefined;
+      if (state.migrationError !== null) { phase.current = "failed"; setFailure({ load: "first", message: state.migrationError, refusal: null }); return; }
+      // Cards before a query is applied: nothing is requested.
+      if (cards && state.query.trim() === "") { phase.current = "settled"; refreshing.current = false; return; }
+      // One limit for the whole chain: a cursor is bound to the limit of the page it came with.
+      const limit = load.kind === "refresh" ? refreshLimit(load.rows) : load.kind === "append" ? load.continuation.limit : PAGE_SIZE;
+      const wanted = load.kind === "refresh" ? load.rows : limit;
+      const rows: FoundRecord[] = [];
+      let page: FoundPage;
       do {
-        const page = await api.search(state.query, {
-          limit: Math.min(SEARCH_LIMIT_MAX, wanted - rows.length),
-          cursor: next,
-          sort: state.sort,
-        });
+        page = await api.find(findQuery(state, limit, next));
         if (request !== sequence.current) return;
         if (next !== undefined && page.cursor === next) throw new Error("Search returned a repeated continuation cursor.");
-        rows.push(...page.items);
+        rows.push(...page.records);
         next = page.cursor;
       } while (load.kind === "refresh" && next !== undefined && rows.length < wanted);
       if (load.kind === "refresh") anchor.current = captureAnchor();
-      setItems((previous) => [...new Map([...(load.kind === "append" ? previous : []), ...rows].map((item) => [summaryKey(item), item])).values()]);
-      continuation.current = next;
-      setCursor(next);
+      setFound((previous) => [...new Map([...(load.kind === "append" ? previous : []), ...rows].map((record) => [keyOf(record), record])).values()]);
+      const onward = next === undefined ? undefined : { cursor: next, limit };
+      following.current = onward;
+      setContinuation(onward);
+      setAnswer({ mode: page.mode, defaulted: page.defaulted, fallbackReason: page.fallbackReason, relevanceOrdered: page.relevanceOrdered, total: page.total,
+        nearestPerText: page.nearestPerText, pending: page.pending });
       if (load.kind === "first" && load.recheck !== null && firstPage(rows, next !== undefined) === load.recheck.shown)
         setConfirmation({ visit: load.recheck.visit, action: load.recheck.action, load: request });
       if (load.kind !== "append") phase.current = "settled";
       refreshing.current = false;
     } catch (err) {
       if (request !== sequence.current) return;
+      const refusal = err instanceof RetrievalUnavailable ? afterRefusal(state.query, next !== undefined) : null;
+      // A later page of a query that names no mode was refused: the first page again, so that rankings are not mixed.
+      if (refusal !== null && refusal.kind === "restart") { void run(state, { kind: "first", recheck: null }); return; }
       // A failed first search fails the route; a failed append or refresh keeps the settled rows and shows the error.
       if (load.kind === "first") phase.current = "failed";
       // A failed refresh of shown rows announces the change again; a failed route offers Retry instead.
@@ -342,14 +341,19 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
       }
       if (err instanceof ApiError && err.code === "invalid-query") {
         setDiagnostics(err.spans ?? []);
-        setFailure({ load: load.kind, message: INVALID_QUERY });
+        setFailure({ load: load.kind, message: INVALID_QUERY, refusal: null });
         return;
       }
-      setFailure({ load: load.kind, message: err instanceof NetworkError ? "Server unreachable — the service may be down." : `Search failed: ${err instanceof Error ? err.message : "unknown"}.` });
+      if (err instanceof RetrievalUnavailable && refusal !== null && refusal.kind === "refused") {
+        setFailure({ load: load.kind, message: `The server answered: ${err.reason}.`, refusal: { mode: refusal.mode, reason: err.reason } });
+        return;
+      }
+      setFailure({ load: load.kind, refusal: null,
+        message: err instanceof NetworkError || err instanceof RetrievalUnavailable ? UNREACHABLE : `Search failed: ${err instanceof Error ? err.message : "unknown"}.` });
     } finally {
       if (request === sequence.current) { pending.current = null; settledLoad.current = request; setBusy(false); }
     }
-  }, [onAuthLost]);
+  }, [onAuthLost, cards]);
 
   useEffect(() => {
     // A submitted route can arrive after the user starts a newer draft.
@@ -358,23 +362,23 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
     }
     validation.current++;
     setRejected(null);
-    setSort(initial.sort);
+    setOrder(initial.order);
     applied.current = initial;
     const outgoing = shown.current;
     shown.current = initial;
     if (outgoing !== null && outgoing.migrationError === null && !sameBrowseState(outgoing, initial)) {
-      const key = browseHash(outgoing, preset);
+      const key = viewHash(outgoing, view);
       const focused = document.activeElement;
       const focus = focused !== null && section.current !== null && section.current.contains(focused) ? focused : null;
       const top = visible(section.current) ? window.scrollY : pageTop.current;
       kept.current.delete(key);
-      // `cursor` is the settled continuation: an append in flight has not replaced it, so the next append can follow.
-      if (phase.current === "settled") kept.current.set(key, { tag: "complete", items, cursor, failure, changesPending: changed || refreshing.current,
+      // `continuation` is the settled one: an append in flight has not replaced it, so the next append can follow.
+      if (phase.current === "settled") kept.current.set(key, { tag: "complete", found, continuation, answer, failure, changesPending: changed || refreshing.current,
         version: live.version, pageTop: top, focus });
       else if (phase.current === "failed" && failure !== null) kept.current.set(key, { tag: "failed", failure, diagnostics, pageTop: top, focus });
       if (kept.current.size > MAX_KEPT_ROUTES) kept.current.delete(kept.current.keys().next().value!);
     }
-    const hash = initial.migrationError === null ? browseHash(initial, preset) : null;
+    const hash = initial.migrationError === null ? viewHash(initial, view) : null;
     const back = hash === null || fresh.current ? undefined : kept.current.get(hash);
     fresh.current = false;
     if (hash !== null) kept.current.delete(hash);
@@ -388,44 +392,50 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
     setFailure(back.failure);
     if (back.tag === "failed") {
       phase.current = "failed";
-      continuation.current = undefined;
-      setItems([]);
-      setCursor(undefined);
+      following.current = undefined;
+      setFound([]);
+      setContinuation(undefined);
+      setAnswer(null);
       setDiagnostics(back.diagnostics);
       setChanged(false);
       return;
     }
     phase.current = "settled";
-    continuation.current = back.cursor;
-    setItems(back.items);
-    setCursor(back.cursor);
+    following.current = back.continuation;
+    setFound(back.found);
+    setContinuation(back.continuation);
+    setAnswer(back.answer);
     setDiagnostics([]);
     setChanged(back.changesPending || back.version !== live.version);
-  }, [initial.query, initial.migrationError, initial.sort.field, initial.sort.direction, run]);
+  }, [initial.query, initial.migrationError, orderKey(initial.order), run]);
 
-  // A live change never resets a list: an untouched first page reloads in place; a list the reader has scrolled or
-  // extended announces the change, and Show reloads the whole loaded chain in place (spec §1.5, §5 rule 6).
-  const refresh = () => run(applied.current, { kind: "refresh", rows: Math.max(items.length, PAGE_SIZE) });
+  // A live change never resets a list: an untouched first page in column order reloads in place; a list the reader
+  // has scrolled or extended announces the change, and so does an answer in relevance order when records may have
+  // changed since it was read; Show reloads the whole loaded chain in place (spec §1.5, §5 rule 6; find specification R42).
+  const refresh = () => run(applied.current, { kind: "refresh", rows: Math.max(found.length, PAGE_SIZE) });
   // The first connection's resynchronisation follows the list's own first load and does not refetch it (spec §5
   // rule 6, H-03); a list mounted later starts from the live version it was mounted at.
   const mountedVersion = useRef(live.version);
   useEffect(() => {
     if (live.version === mountedVersion.current || (live.version === 1 && live.key === null)) return;
+    // Cards before a query is applied show nothing that could have changed.
+    if (cards && applied.current.query.trim() === "") return;
     const top = visible(section.current) ? window.scrollY : pageTop.current;
-    if (top === 0 && items.length <= PAGE_SIZE) void refresh();
-    else setChanged(true);
+    const change = liveChange(answer, phase.current === "failed", applied.current.order, top === 0, found.length, live.key !== null || live.interrupted);
+    if (change === "reload") void refresh();
+    else if (change === "announce") setChanged(true);
   }, [live.version, run]);
   useEffect(() => () => { sequence.current++; }, []);
 
   const blocked = failure !== null && failure.load === "append";
   useEffect(() => {
-    if (cursor === undefined || busy || blocked || sentinel.current === null || typeof IntersectionObserver === "undefined") return;
+    if (continuation === undefined || busy || blocked || sentinel.current === null || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) void run(applied.current, { kind: "append", cursor });
+      if (entries.some((entry) => entry.isIntersecting)) void run(applied.current, { kind: "append", continuation });
     }, { rootMargin: PREFETCH_MARGIN });
     observer.observe(sentinel.current);
     return () => observer.disconnect();
-  }, [cursor, busy, blocked, run]);
+  }, [continuation, busy, blocked, run]);
 
   function apply(state: BrowseState) {
     if (state.migrationError !== null) return;
@@ -434,36 +444,40 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
     setRejected(null);
     // Invalidate an in-flight page before the hashchange event can arrive.
     pending.current = ++sequence.current;
-    continuation.current = undefined;
+    following.current = undefined;
     setBusy(true);
     applied.current = state;
     // The route shown is searched again where it is: navigating to it would not search (its address may also be spelled
-    // otherwise than `browseHash`: the address without a fragment shows Browse). An address another Search or sort has
+    // otherwise than `viewHash`: the address without a fragment shows Browse). An address another Search or sort has
     // just set, whose route is not shown yet, is replaced by this one: the `fresh` flag set with that address ends with
     // it, as no route change is left to consume it.
     if (shown.current !== null && sameBrowseState(state, shown.current)) {
       fresh.current = false;
       void run(state, { kind: "first", recheck: phase.current === "settled"
-        ? { shown: firstPage(items, cursor !== undefined), visit: visit.current, action: action.current } : null });
-      if (!sameBrowseState(state, readBrowseState(location.hash, preset))) location.hash = browseHash(state, preset);
+        ? { shown: firstPage(found, continuation !== undefined), visit: visit.current, action: action.current } : null });
+      if (!sameBrowseState(state, readViewState(location.hash, view))) location.hash = viewHash(state, view);
       return;
     }
-    const hash = browseHash(state, preset);
+    const hash = viewHash(state, view);
     // An explicit Search or sort searches again even where a kept route exists.
     if (location.hash !== hash) { fresh.current = true; location.hash = hash; return; }
     void run(state, { kind: "first", recheck: null });
   }
 
+  function changeOrder(next: ListOrder) {
+    setOrder(next);
+    apply({ ...applied.current, order: next });
+  }
+
+  /** A column heading: that column, never relevance; the column the header marks, in its other direction. */
   function changeSort(field: SearchSortField) {
-    const direction = sort.field === field ? sort.direction === "asc" ? "desc" : "asc" : field === "modified-at" || field === "revision" ? "desc" : "asc";
-    const next: SearchSort = { field, direction };
-    setSort(next);
-    apply({ ...applied.current, sort: next });
+    const direction = headerSort !== null && headerSort.field === field ? headerSort.direction === "asc" ? "desc" : "asc" : defaultDirection(field);
+    changeOrder({ kind: "column", sort: { field, direction } });
   }
 
   /** Search: a changed expression is checked by the server's analyzer first, so that an invalid one is not applied. */
   async function submit() {
-    const state: BrowseState = { query, sort, migrationError: initial.migrationError };
+    const state: BrowseState = { query, order, migrationError: initial.migrationError };
     if (query === applied.current.query) { apply(state); return; }
     act();
     const check = ++validation.current;
@@ -471,7 +485,7 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
     const from = location.hash;
     const current = () => check === validation.current && location.hash === from;
     let result: { valid: boolean; diagnostics: Diagnostic[] };
-    try { result = await api.analyze(query); }
+    try { result = await api.findAnalyze(query); }
     catch (err) {
       if (!current()) return;
       if (err instanceof AuthError) { onAuthLost(); return; }
@@ -498,29 +512,70 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
   function retry(load: Failure["load"]) {
     if (load === "first") void run(applied.current, { kind: "first", recheck: null });
     else if (load === "refresh") void refresh();
-    else if (cursor !== undefined) void run(applied.current, { kind: "append", cursor });
+    else if (continuation !== undefined) void run(applied.current, { kind: "append", continuation });
+  }
+
+  /** The applied query with the value of its directive replaced by `lexical`; null when it has none or the result passes the query limit. */
+  function lexicalQuery(): string | null {
+    const directive = directiveOf(applied.current.query);
+    return directive === null ? null : replaceDirective(applied.current.query, directive, "lexical");
+  }
+  function searchLexically(next: string) {
+    changeDraft(next);
+    apply({ ...applied.current, query: next });
   }
 
   const migration = initial.migrationError !== null;
   const draft = !migration && query !== applied.current.query;
   const appliedQuery = applied.current.query;
-  const firstFailure = failure !== null && items.length === 0 ? failure : null;
-  const laterFailure = failure !== null && items.length > 0 ? failure : null;
-  const loadingFirst = busy && items.length === 0 && failure === null;
-  const empty = !busy && failure === null && items.length === 0;
+  // Cards before a query is applied: nothing is requested, the examples are offered.
+  const idle = cards && !migration && appliedQuery.trim() === "";
+  const firstFailure = failure !== null && found.length === 0 ? failure : null;
+  const laterFailure = failure !== null && found.length > 0 ? failure : null;
+  // The mode the query names was refused for the first page: the refusal stands where the results would.
+  const refused = firstFailure !== null && firstFailure.refusal !== null ? firstFailure.refusal : null;
+  const loadingFirst = busy && found.length === 0 && failure === null && !idle;
+  const empty = !busy && failure === null && found.length === 0 && !idle;
   const inboxEmpty = empty && preset === "inbox" && appliedQuery === PRESETS.inbox.query;
-  const counter = rejected !== null ? `Query not applied · ${items.length} loaded`
+  const counter = rejected !== null ? `Query not applied · ${found.length} loaded`
     : migration || (firstFailure !== null && diagnostics.length === 0) ? "Not loaded"
     : firstFailure !== null ? "Query not applied"
-    : loadingFirst ? "Loading records…"
+    : idle ? ""
+    : loadingFirst || answer === null ? "Loading records…"
     : empty ? inboxEmpty ? "Nothing to review" : "No matches"
-    : cursor === undefined ? `All ${records(items.length)} loaded` : `${items.length} loaded · more available`;
+    : loadedCounter(found.length, continuation !== undefined, answer);
   const includeArchived = appendFilter(appliedQuery, "archived", "all");
+  const line = answer === null ? null : modeLine(answer);
+  const headerSort = shownSort(order, answer);
+  const lexically = failure !== null && failure.refusal !== null ? lexicalQuery() : null;
+  const noun = cards ? "results" : "records";
   const confirmed = confirmation !== null && active && !busy && !changed && rejected === null && confirmation.visit === visit.current
     && confirmation.action === actions && confirmation.load === settledLoad.current;
 
-  return (<section ref={section} className="browse" aria-labelledby={headingId} aria-busy={busy}>
-    <h1 id={headingId} className="sr-only">{PRESETS[preset].label}</h1>
+  const emptyState = empty && !inboxEmpty && <div className="empty" data-empty="no-matches">
+    <UiIcon name="search" />
+    <h2>No matching records</h2>
+    <p>{appliedQuery.trim() === "" ? "There are no records yet." : <>Nothing matches <code>{appliedQuery}</code>.</>} Archived records are not searched unless the query says <code>archived:all</code>.</p>
+    <div className="row">
+      {appliedQuery !== "" && <button type="button" className="btn" onClick={() => { changeDraft(""); apply({ ...applied.current, query: "" }); }}>Clear query</button>}
+      {includeArchived !== null && !/\barchived:/i.test(appliedQuery) && <button type="button" className="btn" onClick={() => { changeDraft(includeArchived); apply({ ...applied.current, query: includeArchived }); }}>Include archived</button>}
+      <button type="button" className="btn btn-ghost" onClick={() => setSyntaxOpen(true)}>Query syntax</button>
+    </div>
+  </div>;
+  const foot = found.length > 0 && (laterFailure !== null ? <div className="inline-notice foot-notice">
+    <div className="notice notice-danger notice-row" role="alert" data-notice={laterFailure.refusal === null ? undefined : "unavailable"}><UiIcon name="alert" /><div className="grow">
+      <span className="notice-title">{laterFailure.load === "refresh" ? `The changed ${noun} could not be loaded` : `The next ${noun} could not be loaded`}
+        {laterFailure.refusal === null ? "." : `: ${capitalized(laterFailure.refusal.mode)} search is unavailable.`}</span>
+      {" "}{laterFailure.message} The {records(found.length)} above {found.length === 1 ? "is" : "are"} kept{laterFailure.refusal === null ? "." : "; no other mode was used."}
+      {laterFailure.load === "append" && " Automatic loading is paused."}
+    </div>
+    {laterFailure.refusal !== null && lexically !== null && <button type="button" className="btn btn-sm" onClick={() => searchLexically(lexically)}>Search lexically instead</button>}
+    <button type="button" className="btn btn-sm" onClick={() => retry(laterFailure.load)}>Retry loading {noun}</button></div>
+  </div> : continuation === undefined ? <div className="list-foot list-end" data-list-end="">End of list · {records(found.length)}</div>
+    : <div ref={sentinel} className="list-foot">{busy && <span className="spinner" aria-hidden="true" />}{busy ? `Loading more ${noun}…` : `More ${noun} load as you scroll`}</div>);
+
+  return (<section ref={section} className={cards ? "retrieve" : "browse"} aria-labelledby={headingId} aria-busy={busy}>
+    <h1 id={headingId} className="sr-only">{viewLabel(view)}</h1>
     <form className="viewbar" role="search" aria-label="Search records" onSubmit={(e) => {
       e.preventDefault();
       if (composing.current) return;
@@ -532,6 +587,7 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
           onClickCapture={(event) => { if (composing.current || blockedSearchPointer.current) { event.preventDefault(); event.stopPropagation(); } blockedSearchPointer.current = false; }}>Search</button>
       </QueryInput>
       <div className="viewbar-meta" role="status" aria-live="polite">{counter}</div>
+      <PresentationSwitch view={view} applied={applied.current} place="hide-sm" />
     </form>
     <div className="filterbar" role="group" aria-label="Filter shortcuts">
       {toggles(userId).map(({ label, term }) => <button key={term} type="button" className="filter" aria-pressed={hasConjunct(query, term)} title={term}
@@ -540,10 +596,21 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
       {FIELD_INSERTERS.map(({ field, hide }) => <button key={field} type="button" className={`filter filter-field ${hide}`} aria-label={`Add ${field} filter`}
         disabled={migration} onClick={() => editDraft(appendField(query, field))}>{field}:</button>)}
       <div className="sortline">
-        {ACTIVITY_PRESETS.has(preset) && <span className="chip" title="Upstream activity and skill drafts are written to this project">namespace {activityProjectId}</span>}
+        {preset !== null && ACTIVITY_PRESETS.has(preset) && <span className="chip" title="Upstream activity and skill drafts are written to this project">namespace {activityProjectId}</span>}
+        {/* Shown while the answer names a mode: without search text there is no relevance to order by. */}
+        {!cards && line !== null && <><span aria-hidden="true">Order</span><div className="segmented" role="group" aria-label="Result order">
+          <button type="button" aria-pressed={order.kind === "relevance"} onClick={() => { if (order.kind !== "relevance") changeOrder(BY_RELEVANCE); }}>Relevance</button>
+          {order.kind === "column"
+            ? <button type="button" aria-pressed="true">{columnName(order.sort.field)} <span aria-hidden="true">{order.sort.direction === "asc" ? "↑" : "↓"}</span></button>
+            : <button type="button" aria-pressed="false" onClick={() => changeOrder({ kind: "column", sort: DEFAULT_SORT })}>Modified</button>}
+        </div></>}
+        {/* At phone widths the switch stands here and scrolls away with the row: the sticky view bar keeps its width for the query. */}
+        <PresentationSwitch view={view} applied={applied.current} place="show-sm" />
         <button type="button" className="link-button" aria-haspopup="dialog" aria-controls={syntaxOpen ? syntaxId : undefined} onClick={() => setSyntaxOpen(true)}>Query syntax</button>
       </div>
     </div>
+    {answer !== null && line !== null && <p className="retrieve-summary" data-effective-mode={answer.mode}>Mode <strong>{line.mode}</strong> ({line.origin}) · {line.rule}</p>}
+    {cards && answer !== null && line === null && found.length > 0 && <p className="retrieve-summary">No search text: ordered by Modified, newest first</p>}
     {rejected !== null && <div className="inline-notice">
       <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
         <div className="notice-title">{INVALID_QUERY}</div>
@@ -560,7 +627,18 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
       </div></div>
     </div>}
     <ConnectionNotice />
-    {firstFailure !== null && !migration && diagnostics.length === 0 && <div className="page">
+    <div className="retrieve-notices">
+      {answer !== null && answer.fallbackReason !== undefined &&
+        <div className="notice notice-warn notice-row" role="status" data-notice="lexical"><UiIcon name="alert" /><div className="grow">{lexicalNotice(answer.fallbackReason)}</div></div>}
+      {answer !== null && answer.pending > 0 &&
+        <div className="notice notice-row" role="status" data-notice="pending"><UiIcon name="info" /><div className="grow">{pendingNotice(answer.pending)}</div></div>}
+      {refused !== null && <div className="notice notice-warn" role="alert" data-notice="unavailable"><UiIcon name="alert" /><div className="grow">
+        <div className="notice-title">{capitalized(refused.mode)} search is unavailable</div>
+        The server answered: {refused.reason}. No other mode was used.
+        {lexically !== null && <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={() => searchLexically(lexically)}>Search lexically instead</button></div>}
+      </div></div>}
+    </div>
+    {firstFailure !== null && !migration && diagnostics.length === 0 && refused === null && <div className="page">
       <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
         <div className="notice-title">Records could not be loaded</div>
         {firstFailure.message} Your query is unchanged and nothing was modified.
@@ -573,13 +651,29 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
       {confirmed && <div className="toast"><UiIcon name="check" /><span>No changes</span>
         <button type="button" className="btn btn-sm btn-icon" aria-label="Dismiss" onClick={() => setConfirmation(null)}><UiIcon name="x" /></button></div>}
     </div>
-    <div className="records" role="region" aria-label="Record results">
-      {(items.length > 0 || loadingFirst) && <table ref={table} className="table table-2line" aria-label="Records">
+    {cards ? <div className="retrieve-results" role="region" aria-label="Search results" data-state={idle ? "idle" : loadingFirst ? "loading" : firstFailure !== null ? "failed" : "settled"}>
+      {loadingFirst && <ol className="retrieve-hits" aria-hidden="true" data-skeleton="">
+        {Array.from({ length: SKELETON_CARDS }, (_, index) => <li key={index} className="hit-row"><span className="skeleton sk-30" />
+          {Array.from({ length: SKELETON_CARD_LINES }, (_, row) => <span key={row} className="skeleton" />)}</li>)}
+      </ol>}
+      {found.length > 0 && <ol className="retrieve-hits">{found.map((record) => <RecordCard key={keyOf(record)} record={record} onOpen={onOpen} />)}</ol>}
+      {idle && <div className="empty" data-empty="idle">
+        <UiIcon name="search" />
+        <h2>Search records by words, meaning and attributes</h2>
+        <p>The same query language as Browse. Text is searched by words and by meaning (hybrid) unless the query says <code>mode:lexical</code> or <code>mode:semantic</code>.</p>
+        {/* An example fills the query bar: Enter or Search applies it. */}
+        <div className="row row-wrap retrieve-examples">{EXAMPLES.map((example) => <button key={example} type="button" className="filter filter-field"
+          onClick={() => editDraft(example)}>{example}</button>)}</div>
+      </div>}
+      {emptyState}
+      {foot}
+    </div> : <div className="records" role="region" aria-label="Record results">
+      {(found.length > 0 || loadingFirst) && <table ref={table} className="table table-2line" aria-label="Records">
         <colgroup>{COLUMNS.map((column) => <col key={column.label} className={`${column.col} ${column.hide}`} />)}</colgroup>
         <thead><tr>{COLUMNS.map((column) => {
-          const sorted = column.sort !== null && sort.field === column.sort.field;
+          const sorted = column.sort !== null && headerSort !== null && headerSort.field === column.sort.field ? headerSort : null;
           return <th key={column.label} scope="col" className={column.label === "Rev" ? `col-num ${column.hide}` : column.hide}
-            aria-sort={sorted ? sort.direction === "asc" ? "ascending" : "descending" : undefined}>
+            aria-sort={sorted === null ? undefined : sorted.direction === "asc" ? "ascending" : "descending"}>
             {column.sort === null ? column.label : <button type="button" className="th-sort" disabled={migration} aria-label={`Sort by ${column.sort.name}`}
               onClick={() => changeSort(column.sort!.field)}>{column.label}</button>}
           </th>;
@@ -587,7 +681,7 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
         {loadingFirst ? <tbody aria-hidden="true" data-skeleton="">
           {Array.from({ length: SKELETON_ROWS }, (_, row) => <tr key={row}>{COLUMNS.map((column) => <td key={column.label} className={column.hide}>
             <SkeletonCell shape={column.skeleton} /></td>)}</tr>)}
-        </tbody> : <tbody>{items.map((item) => <RecordRow key={summaryKey(item)} item={item} onOpen={onOpen} />)}</tbody>}
+        </tbody> : <tbody>{found.map((record) => <RecordRow key={keyOf(record)} record={record} onOpen={onOpen} />)}</tbody>}
       </table>}
       {inboxEmpty && <div className="empty">
         <UiIcon name="check-circle" />
@@ -595,30 +689,16 @@ export function Browse({ initial, preset, active, userId, activityProjectId, onO
         <p>No record is waiting for human review. Records flagged by agents or people appear here automatically.</p>
         <div className="row"><a className="btn" href="#/browse">Browse all records</a></div>
       </div>}
-      {empty && !inboxEmpty && <div className="empty">
-        <UiIcon name="search" />
-        <h2>No matching records</h2>
-        <p>{appliedQuery.trim() === "" ? "There are no records yet." : <>Nothing matches <code>{appliedQuery}</code>.</>} Archived records are not searched unless the query says <code>archived:all</code>.</p>
-        <div className="row">
-          {appliedQuery !== "" && <button type="button" className="btn" onClick={() => { changeDraft(""); apply({ ...applied.current, query: "" }); }}>Clear query</button>}
-          {includeArchived !== null && !/\barchived:/i.test(appliedQuery) && <button type="button" className="btn" onClick={() => { changeDraft(includeArchived); apply({ ...applied.current, query: includeArchived }); }}>Include archived</button>}
-          <button type="button" className="btn btn-ghost" onClick={() => setSyntaxOpen(true)}>Query syntax</button>
-        </div>
-      </div>}
-      {items.length > 0 && (laterFailure !== null ? <div className="inline-notice foot-notice">
-        <div className="notice notice-danger notice-row" role="alert"><UiIcon name="alert" /><div className="grow">
-          <span className="notice-title">{laterFailure.load === "refresh" ? "The changed records could not be loaded." : "The next records could not be loaded."}</span>
-          {" "}{laterFailure.message} The {records(items.length)} above {items.length === 1 ? "is" : "are"} kept.{laterFailure.load === "append" && " Automatic loading is paused."}
-        </div><button type="button" className="btn btn-sm" onClick={() => retry(laterFailure.load)}>Retry loading records</button></div>
-      </div> : cursor === undefined ? <div className="list-foot list-end" data-list-end="">End of list · {records(items.length)}</div>
-        : <div ref={sentinel} className="list-foot">{busy && <span className="spinner" aria-hidden="true" />}{busy ? "Loading more records…" : "More records load as you scroll"}</div>)}
-    </div>
+      {emptyState}
+      {foot}
+    </div>}
     {syntaxOpen && <dialog ref={syntax} id={syntaxId} className="dialog dialog-wide" aria-labelledby={`${syntaxId}-title`} onClose={() => setSyntaxOpen(false)}>
       <div className="dialog-head"><h2 id={`${syntaxId}-title`}>Query syntax</h2>
         <button type="button" className="btn btn-ghost btn-icon" aria-label="Close" onClick={() => syntax.current!.close()}><UiIcon name="x" /></button></div>
       <div className="dialog-body">
-        <p>Unquoted words match normalised text; quoted text matches a phrase. All filters belong in the expression: combine them with <code>AND</code>, <code>OR</code>, <code>NOT</code> and parentheses. A space means <code>AND</code>; quote values that contain spaces or colons.</p>
+        <p>Text is searched by its words and by meaning; quoted text matches a phrase. All filters belong in the expression: combine them with <code>AND</code>, <code>OR</code>, <code>NOT</code> and parentheses. A space means <code>AND</code>; quote values that contain spaces or colons.</p>
         <dl className="dl syntax-dl">
+          <dt><code>mode:lexical</code></dt><dd>how text is searched: every word must occur; <code>mode:semantic</code> nearest in meaning; <code>mode:hybrid</code> both (default)</dd>
           <dt><code>type:todo</code></dt><dd>record type</dd>
           <dt><code>project:example</code></dt><dd>project (namespace) of the record</dd>
           <dt><code>tag:"machine learning"</code></dt><dd>has the tag</dd>

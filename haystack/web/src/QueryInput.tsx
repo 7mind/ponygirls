@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { api, AuthError } from "./api";
 import { UiIcon } from "./Masthead";
-import { completionEdit, completionRange, NO_SUGGESTION, suggestionList } from "./query-edit";
+import { completionEdit, completionRange, directiveValues, NO_SUGGESTION, suggestionDetail, suggestionList, withDirectivePrefix } from "./query-edit";
 
 /** The suggestions last received: `state` numbers the state of the input they answer, `start` and `end` are its token. */
 interface Completion { state: number; start: number; end: number; values: string[] }
@@ -52,13 +52,21 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
     let ready = false, mounted = true;
     setError("");
     if (range === null) setCompletion(null);
+    const offer = (suggestions: readonly string[]) => {
+      if (range === null) return;
+      const list = suggestionList(value, range, suggestions, COMPLETION_LIMIT);
+      setCompletion({ state, start: range.start, end: range.end, values: list.values }); setActive(list.preselected);
+    };
     pump.current = () => {
-      if (!mounted || !ready || busy.current || current.current !== stamp || range === null) return;
+      if (!mounted || !ready || current.current !== stamp || range === null) return;
+      // The mode directive is completed here: the server's completion does not know it.
+      const modes = directiveValues(range.fragment);
+      if (modes !== null) { ready = false; offer(modes); return; }
+      if (busy.current) return;
       busy.current = true; ready = false;
       void api.complete(range.fragment, range.fragment.length).then((result) => {
         if (!mounted || serial.current !== token || current.current !== stamp) return;
-        const list = suggestionList(value, range, result.suggestions, COMPLETION_LIMIT);
-        setCompletion({ state, start: range.start, end: range.end, values: list.values }); setActive(list.preselected);
+        offer(withDirectivePrefix(range.fragment, result.suggestions));
       }).catch((err: unknown) => {
         if (!mounted || serial.current !== token || current.current !== stamp) return;
         if (err instanceof AuthError) onAuthLost();
@@ -159,9 +167,12 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
     {children}
     {expanded && <div className="query-suggest">
       <ul ref={list} id={`${id}-options`} role="listbox" aria-label="Query suggestions" aria-busy={completion !== null && !fresh}>
-        {values.map((suggestion, index) => <li key={`${index}:${suggestion}`} id={`${id}-option-${index}`} role="option"
-          aria-selected={chosen === index} onMouseDown={(event) => event.preventDefault()}
-          onMouseMove={() => { if (fresh) setActive(index); }} onClick={() => accept(suggestion)}>{suggestion}</li>)}
+        {values.map((suggestion, index) => {
+          const detail = suggestionDetail(suggestion);
+          return <li key={`${index}:${suggestion}`} id={`${id}-option-${index}`} role="option"
+            aria-selected={chosen === index} onMouseDown={(event) => event.preventDefault()}
+            onMouseMove={() => { if (fresh) setActive(index); }} onClick={() => accept(suggestion)}>{suggestion}{detail !== null && <span>{detail}</span>}</li>;
+        })}
       </ul>
       {error !== "" && <p role="status">{error}</p>}
       {values.length > 0 && <footer aria-hidden="true"><span><span className="kbd">↑</span> <span className="kbd">↓</span> select</span>
