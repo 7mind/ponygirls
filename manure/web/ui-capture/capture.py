@@ -112,18 +112,18 @@ class EmbeddingStub:
         self.http.server_close()
 
 
-def await_indexing(fix, token: str) -> None:
-    """Waits until every public artifact is indexed (hybrid pending 0 in that scope), within a bounded deadline."""
+def await_indexing(fix, token: str, text: str, scope, what: str) -> None:
+    """Waits until every artifact in `scope` (a SearchFilter) is indexed: a hybrid search for `text` there has hits and
+    nothing pending, within a bounded deadline."""
     auth = {"Authorization": f"Bearer {token}"}
-    command = bf.cp.Command_Search(bf.cp.SearchQuery("capacity", bf.cp.SearchMode.Hybrid,
-                                                     bf.cp.SearchFilter(bf.cp.Visibility.Public, None, None, [], None, None), 25, None))
+    command = bf.cp.Command_Search(bf.cp.SearchQuery(text, bf.cp.SearchMode.Hybrid, scope, 25, None))
     deadline = time.monotonic() + INDEXING_DEADLINE_S
     while time.monotonic() < deadline:
         result = fix.http.current(fix.api_base, command, headers=auth).current_result
         if isinstance(result, bf.cp.Result_SearchResults) and result.page.pending == 0 and result.page.hits:
             return
         time.sleep(INDEXING_POLL_S)
-    raise RuntimeError("public artifacts were not indexed before the deadline")
+    raise RuntimeError(what + " were not indexed before the deadline")
 
 
 def issue_account_tokens(fix, person: Person, names: list[str], revoke: list[str]) -> None:
@@ -159,7 +159,7 @@ def main() -> int:
     parser.add_argument("--hold-payload", default="", help="developer option: seed, write the browser payload (contains throwaway credentials, mode 0600) to this path, "
                         "then keep the server up until PATH.stop exists, so capture.mjs can be re-run with `node capture.mjs < PATH`")
     parser.add_argument("--timeout", type=int, default=1500, help="browser phase deadline in seconds")
-    parser.add_argument("--embedding-stub", action="store_true", help="configure a loopback embedding stub (retrieval scenes: mnd)")
+    parser.add_argument("--embedding-stub", action="store_true", help="configure a loopback embedding stub (retrieval scenes: mnd, su)")
     args = parser.parse_args()
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
@@ -203,8 +203,12 @@ def main() -> int:
             if stub is not None:
                 seedmod.upload(types.SimpleNamespace(http=fix.http, api_base=fix.api_base), users["alice"]["token"],
                                name="unindexed capacity notes.md", kind="file", visibility="internal", files={"notes.md": b"# notes\n"})
-                await_indexing(fix, users["alice"]["token"])
+                await_indexing(fix, users["alice"]["token"], "capacity", bf.cp.SearchFilter(bf.cp.Visibility.Public, None, None, [], None, None), "public artifacts")
                 log("public artifacts indexed; one internal artifact stays unindexed")
+                if "su" in args.scenes.split(","):
+                    seedmod.seed_reports(fix, users)
+                    await_indexing(fix, users["alice"]["token"], "quarterly numbers", bf.cp.SearchFilter(None, None, None, ["report"], None, None), "the report artifacts")
+                    log("report artifacts indexed")
             alice = people[0]
             issue_account_tokens(fix, alice, [f"{n}" for n in [
                 "laptop-cli", "ci-pipeline-main", "gpu-node-1137 nightly export", "agent: capacity-review bot",
