@@ -1,8 +1,8 @@
 /**
  * Layout and accessibility (U15): the narrow layout's drawers (10a to 10c), both themes (11a, 11b) with the precedent's
  * text audit (no text below 12 px, contrast at least 4.5:1), no horizontal overflow, the keyboard in menus and the log
- * region; a room id of the greatest length (63 characters) in the composer's room chip, in the menu of the masthead's room
- * switcher and in the dialogs that name the room.
+ * region; a room id of the greatest length (63 characters) in the composer's room chip, in the masthead's room switcher
+ * (its menu, and its button in the masthead's row) and in the dialogs that name the room.
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -257,3 +257,25 @@ for (const width of [390, 1440]) {
     }, { width, height: 844 });
   });
 }
+
+/** The narrowest width of the wide layout (the narrow one ends at 720 px: `NARROW` of src/RoomPage.tsx), where the
+ * masthead's row has the least room beside the brand's name and the search field. */
+const WIDE_FROM = 721;
+/** Whether the masthead's row holds its last control inside its content box: the row's right padding stays free. */
+const rowFits = (page: Page): Promise<boolean> => page.locator("header.masthead").evaluate((row) =>
+  row.lastElementChild!.getBoundingClientRect().right <= row.getBoundingClientRect().right - parseFloat(getComputedStyle(row).paddingRight));
+
+test(`a room id of the greatest length at ${WIDE_FROM} px, on the room's page: the masthead's row is not wider than its box and the document does not overflow sideways; the switcher's button gives way, its label cut, its text and title keeping the whole id, and the account button stays inside the viewport`, async () => {
+  const room = longId("row");
+  await world.join("alice", room);
+  await scene(world, "alice", `#/room/${room}`, async ({ page }) => {
+    await composer(page).waitFor();
+    // Found by its accessible name: the whole id.
+    const button = page.getByRole("button", { name: room, exact: true });
+    await button.waitFor();
+    same(await noOverflow(page), true, "with the id in the switcher's button the document does not overflow sideways");
+    same(await rowFits(page), true, "the masthead's row is not wider than its box");
+    same([await inside(button), await inside(page.getByRole("button", { name: "Account: alice", exact: true }))], [true, true], "the switcher's button and the account button lie inside the viewport");
+    same([await text(button), await button.getAttribute("title")], [room, room], "the switcher's button keeps the whole id in its text and title");
+  }, { width: WIDE_FROM, height: 844 });
+});

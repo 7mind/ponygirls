@@ -8,6 +8,10 @@
 .bb-masthead { gap: var(--space-3); }
 .room-switch-btn { max-width: 240px; color: var(--text); font-weight: var(--weight-medium); }
 .room-switch-btn .truncate { min-width: 0; }
+/* Where the masthead's row has no room for the current room's id (the button's title holds it whole) the switcher gives
+ * way: its button shrinks and the label is cut. Without a current room the button has no title and nothing changes. */
+.room-switch:has(> .room-switch-btn[title]) { min-width: 0; }
+.room-switch-btn[title] { flex-shrink: 1; min-width: 0; }
 .room-switch .menu { min-width: 260px; }
 .mast-search { flex: 1; max-width: 440px; min-width: 160px; }
 .mast-search .querybar { height: var(--control-h); min-width: 0; }

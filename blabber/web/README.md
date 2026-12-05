@@ -163,10 +163,12 @@ room at its message, or "Back to results" when retention removed it).
 - **A room id of the greatest length (63 characters).** A label that holds a room id is cut where its row ends and its
   `title` holds the id whole, as the search page's labels (below): the composer's room chip, also as "Choose the room";
   an entry of the masthead's room switcher, whose menu in the narrow layout (up to 720 px) ends where the masthead's row
-  does. A dialog that names a room (Join, Remove, Archive, Unarchive) breaks the id inside its heading and its sentences
-  instead: the person confirms an act on that room and reads its id whole. Recorded limit: above 720 px the switcher's
-  menu starts behind the brand's name, whose width no token holds, and is not bounded: with an id of 63 letters "w" it
-  reaches beyond a viewport of 721 to 869 px.
+  does; the switcher's button, which gives way where the masthead's row has no room for the current room's id (the row
+  keeps its right padding: the label is cut before the row's last control enters it). A dialog that names a room (Join,
+  Remove, Archive, Unarchive) breaks the id inside its heading and its sentences instead: the person confirms an act on
+  that room and reads its id whole. Recorded limit: above 720 px the switcher's menu starts behind the brand's name,
+  whose width no token holds, and is not bounded: with an id of 63 letters "w" it reaches beyond a viewport of 721 to
+  869 px.
 - **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one, set by `rate-limited` and
   `unavailable` alike on every route, reads and acts. Nothing of that route is sent before it, Retry included (it
   shows the wait); an act asked for meanwhile is refused by the page, a read is sent once at the deadline; a read mark
@@ -432,7 +434,8 @@ the composer's room chip nor with "Choose the room" of a direct draft without a 
 with the whole id in its text and title; with the room switcher open the document does not overflow either, the menu and
 the room's entry inside the viewport; the Join dialog (also with a refusal that names the room), the Archive dialog and
 the Remove dialog, at 390 and at 1440 px, are not wider inside than their box and not scrolled sideways, the id wrapped
-whole.
+whole; at 721 px, the narrowest wide layout, the masthead's row on the room's page is not wider than its content box,
+the switcher's button cut with the id in its title and the account button inside the viewport.
 
 What this test double does not exercise: the real server and its account transport (the account plane answers
 sign-in, sign-out and the degraded account read, and where a case asks for it the policy, the profile, a password change,
