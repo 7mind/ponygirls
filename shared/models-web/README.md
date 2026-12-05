@@ -199,7 +199,12 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
 
 - **Must be equal**: every item of the six lists, 671 in all, in order; of the 16 drawn charts every x and every bar's
   width to one decimal, and the y of the 11 whose value scale is the mockups'. Of the layout: the cards' widths (1152,
-  or 568 and 568), the chart cards (568 × 331), one line of legend, the rows of facts, the controls' heights.
+  or 568 and 568), the chart cards (568 × 331), one line of legend, the rows of facts, the controls' heights; and the
+  vertical distance between each two consecutive blocks of the view (the page head, a notice above the parts, each
+  part's head and the blocks under it: the cards, a card, the range's line, the tiles, the charts, the foot line),
+  53 distances, read from the mockups' pages by the measure that reads the module's (`measureDistances` in
+  `dev/mock/extract.js`). Every scenario keeps the mockups' three distances at every width: 12 px between two blocks
+  of a part, 32 px above a part's head, 24 px (routed) or 48 px (embedded) under the page head.
 - **Different on purpose**, named in `export.mjs` with the items each changes (21 in all):
   - "HTTP error" for the mockups' "HTTP 5xx" (5 pages);
   - the disabled choice "Annotation" (2);

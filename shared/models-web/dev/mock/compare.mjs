@@ -66,3 +66,19 @@ export function differencesFromMockups(expected, shown) {
   }
   return found;
 }
+
+/**
+ * The differences between the mockups' vertical distances of a page and the module's (extract.js, measureDistances):
+ * the same blocks in the same order, each as far under the one before it as the mockups draw it.
+ */
+export function distanceDifferences(expected, measured) {
+  const found = [], pair = entry => `${entry[0]} → ${entry[1]}`;
+  const length = Math.max(expected.distances.length, measured.length);
+  for (let index = 0; index < length; index++) {
+    const want = expected.distances[index], have = measured[index];
+    if (want === undefined || have === undefined) { found.push(`${expected.page}: ${want === undefined ? `a block more than the mockups have: ${pair(have)}` : `a block is missing: ${pair(want)}`}`); continue; }
+    if (pair(want) !== pair(have)) { found.push(`${expected.page}: ${pair(have)} where the mockups have ${pair(want)}`); continue; }
+    if (want[2] !== have[2]) found.push(`${expected.page}: ${pair(have)} is ${have[2]} px, the mockups' ${want[2]} px`);
+  }
+  return found;
+}

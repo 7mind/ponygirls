@@ -361,6 +361,11 @@ mockups were kept out, `shared/ui-web/README.md:31-32`.)
   eleven charts whose scale is the generator's. Built: 671 items over the six pages. **Of the layout**, the facts of
   the mockups' audit (`checks/audit.txt` **[K]**): card widths 1152, or 568 and 568; chart cards 568 × 331; tiles 118
   high where the last note has two lines and 101 where it has one; legends 20; a fact row 28; the charts' scale 1.000.
+  Built after the coordinator looked at the captures (the first build drew the tiles, the charts and the foot line
+  with no distance between them: they stood in a wrapper without the part's gap): **the vertical distance between each
+  two consecutive blocks of the view**, 53 over the six pages, read from the mockups' pages by the measure that reads
+  the module's; and in every scenario at every width the mockups' three distances (12 px in a part, 32 px above a
+  part's head, 24 or 48 px under the page head).
 - **Different on purpose**, each named in the script with the items it changes (built: eight entries, 21 items): the
   five scale tops of 4.3; "HTTP error" (O4); the disabled choice "Annotation" (O2); the hold's Identity row, "another
   model since <time>" (A1), which is two lines there; no "In use since" on the Annotation card (A4); no number in
@@ -527,5 +532,7 @@ The coordinator's, of 2026-12-05 (`unit-V2-partB.md` of the campaign, and its me
   probe counts. The sentence on the whole service stands on Chronicle's pages and nowhere else.
 - **O7** Four charts; none of calls.
 - **O8** Not this unit's: the module shows what it is given.
+- **After the captures** The distances between the view's blocks are part of "must be equal" (7.3); the wrapper that
+  swallowed the part's gap in "Performance" is gone.
 - **The author's own choices** marked "(mine; …)" stand, with two notes: an age is counted against the answer's `at`
   and changes when an answer arrives; the selected range is not in the address.
