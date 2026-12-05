@@ -22,8 +22,10 @@ stdenv.mkDerivation {
   # The pin of the embedding runtime, with embedding-wheels.json and embedding-requirements.in. Whoever changes it
   # runs chronicle/scripts/compare-embedding-runtimes.py on a GPU before the changed runtime serves an index that
   # the runtime before the change built. Its verdict says whether the changed runtime meets that check's two bounds
-  # against the earlier one; where it does not, the comparison on the benchmark is owed first. The revision text of
-  # an embedding space does not change with this pin, and so shows nothing of the runtime.
+  # against the earlier one; where it does not, the comparison on the benchmark is owed first. Give it the pin
+  # before the change as its reference: it refuses this pin's own program file and cannot tell another file that
+  # starts the same build. The revision text of an embedding space does not change with this pin, and so shows
+  # nothing of the runtime.
   version = "0.34.0";
   dontUnpack = true;
   dontStrip = true;
