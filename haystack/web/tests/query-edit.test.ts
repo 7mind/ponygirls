@@ -272,3 +272,16 @@ test("a no-break space stays inside its term through every conjoining edit", () 
     assert.ok(off !== null && off.split(LEXER_SPACE).some((part) => part === term || part === `(${term}` || part === `${term})`), `toggleConjunct off of ${JSON.stringify(on)} keeps ${JSON.stringify(term)}: ${JSON.stringify(off)}`);
   }
 });
+
+test("a query the server reads as blank is no query for the edits: they give what they give for the empty query", () => {
+  for (const blank of [NBSP, ` ${NBSP} `, "\ufeff"]) {
+    assert.equal(toggleConjunct(blank, "archived:true"), "archived:true");
+    assert.equal(hasConjunct(blank, NBSP), false, "a blank query has no terms");
+    assert.equal(directiveOf(blank), null);
+    assert.equal(appendFilter(blank, "project", "p"), appendFilter("", "project", "p"));
+    assert.equal(appendFilter(blank, "archived", "all"), 'archived:"all"');
+    assert.equal(conjoinTerms(blank, ["archived:all", "mode:lexical"]), conjoinTerms("", ["archived:all", "mode:lexical"]));
+    assert.equal(appendField(blank, "type"), "type:");
+    assert.equal(appendField(blank, DIRECTIVE_FIELD), appendField("", DIRECTIVE_FIELD));
+  }
+});
