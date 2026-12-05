@@ -5,8 +5,10 @@ text half is a SQLite index (`node:sqlite`, FTS5) that names the documents that 
 chunks by words. It stores no text, and it is as private as the text it indexes. It also stores the embedding
 vectors of chunks and ranks them exactly (below, Vectors), answers "the chunks nearest to this vector" from a
 USearch graph that each process builds over them in memory (below, The graph), and has the client of an embedding
-service (below, the embedding client). Everything but the graph depends on Node's own modules only; the USearch
-addon is loaded when a graph is opened. The search that joins words and vectors, and the tools, are not here.
+service (below, the embedding client). One object puts these together (below, Semantic and hybrid search): it
+embeds the chunks in the background and answers a query in words by meaning, alone or joined with the word
+ranking. Everything but the graph depends on Node's own modules only; the USearch addon is loaded when a graph is
+opened, or a semantic search with a service. The tools that use the engine are not here.
 
 ```ts
 import { openSearchIndex } from '@ponygirls/pi-search';
@@ -495,3 +497,153 @@ the id computed from the manifest, the vectors' lengths and norms, and whether a
 answers it than to an unrelated one. It prints no credential, and no text that the service chose (a model's name, a
 revision, a prefix, a stamp), because a service can put into those what it was sent. Every line it prints passes
 through one function that puts `<credential>` in the place of the credential's text.
+
+## Semantic and hybrid search
+
+```ts
+import { openSemanticSearch, embeddingService, nodeEmbeddingDependencies } from '@ponygirls/pi-search';
+
+const search = openSemanticSearch({
+  index,
+  service: embeddingService(configuration, nodeEmbeddingDependencies()),   // null: no service is configured
+  texts: { text: (key, digest) => textOfTheDocument(key, digest) },        // the index stores no text
+  dependencies: { clock: Date, graph: { clock: performance } },
+});
+let report = await search.step({ vectors: 2_000, milliseconds: 200 }, signal);   // again while report.more
+const page = await search.hybrid('how the server restarts', { kind: 'all' }, { limit: 10, offset: 0 }, signal);
+page.hits;      // [{ key, start, length, score }, ...]
+page.pending;   // how many chunks in scope could not take part in the vector ranking
+search.close();
+```
+
+`src/semantic/` is one object over an index. It learns which manifest the embedding service serves and binds the
+index to it, embeds the chunks of the index in the background in steps that the consumer asks for, and answers
+`semantic` and `hybrid` searches from the graph over the stored vectors. It makes no request of its own accord:
+`step`, `semantic` and `hybrid` each make at most one.
+
+### Which model an index is bound to
+
+- **Adoption.** The first step learns the service's manifest (`EmbeddingService.current`) and adopts it for the
+  life of the object: the manifest's document and the time by the clock given are recorded in the index (table
+  `vector_adoption`, which lives and goes with the vectors), and everything the object embeds and ranks is in the
+  space of that manifest's id. The space of an index is the one adopted last.
+- **The same manifest as last time** is not adopted again: the adoption keeps its time, the stored vectors are
+  used, and nothing is embedded again.
+- **Another manifest than last time** is adopted. Its space has no vector yet, so the chunks are embedded again
+  by the steps, and a search ranks in the new space only and counts what it lacks. The vectors of every other
+  space are removed by the step in which one pass over the chunks without a vector, from the first to the last,
+  found none whose text is available; until then they are all there.
+- **Hold.** An object holds for the rest of its life when the service answers a request for documents or a query
+  under another identity than the adopted one, or without a stamp (the client's `stamp` failure; hold
+  `another-identity`), and when it finds, before a step's request, before a query and before it removes anything,
+  that the index has adopted another manifest through another object (hold `superseded`). An object that holds
+  sends no text, stores no vector (also none of a request that was out when it began to hold), removes nothing,
+  and refuses `semantic` and `hybrid` with its hold. The next object adopts what the service serves then. A failure
+  of the kind of a stamp before a manifest is adopted is a failed request.
+- **No service** (`service: null`): the status says so, a step does nothing, and both searches are refused
+  (`not-configured`). The text half of the index is not touched, and the addon is not loaded.
+- **The manifest cannot be learnt**: the status carries the client's failure, a step asks again after the wait
+  (below), and both searches are refused (`not-adopted`, with that failure).
+
+### `step(budget, signal)`
+
+A step does, in this order: learns and adopts the manifest if that is still to do; else puts together one request
+of chunks without a vector and stores the vectors that come back; lets the graph take in stored vectors
+(`VectorGraph.advance`); removes the vectors of other spaces where the rule above allows.
+
+- **At most one request to the service a step**: the request for the manifest, or one call of the bound client
+  with at most 16 chunks (`CHUNKS_PER_REQUEST`). The step that learns the manifest sends no chunk. The client
+  makes that call one HTTP request where the configuration's `maxBatch` and `maxRequestBytes` hold the chunks, and
+  several otherwise. A second `step` while one is running is refused (`step-running`).
+- **The chunks** are read in the order of the store (key, then start), from where the request before ended
+  (`Vectors.missingAfter`, added for this: the chunks without a vector after a given one), so documents that
+  cannot be embedded do not stand in the way of those after them.
+- **The text of a chunk** is cut from the text that the consumer gives for the chunk's document
+  (`TextSource.text(key, digest)`). The text is used only where, cut by the chunk rule, it gives exactly the
+  chunks the index holds for the document. That check finds a text of other chunk places; it cannot find another
+  text that happens to cut at the same places, and the index holds no digest of its own making to compare with.
+  The text asked for last is kept, so a document of many chunks is asked for and cut once.
+- **Unavailable documents.** A document is unavailable when its text is null (`no-text`), does not pass the check
+  (`other-chunks`), or holds a chunk that the embedding client refuses before it sends anything (its `input`
+  failure: beyond a bound of the configuration, or not encodable). Its chunks are passed over and counted
+  (`status().unavailable`). It stays unavailable for the life of the object and is not asked for again; put again
+  under another digest it is another document.
+- **Storing.** The vectors of a request are stored a document at a time in one transaction. `Vectors.put` refuses
+  a chunk whose document was replaced or removed while its text was embedded; those vectors are dropped
+  (`report.superseded`), the other documents of the request keep theirs, and the new text is embedded by a later
+  step.
+- **A failed request** (of the manifest or of chunks) is recorded in the status, and the next one is not made
+  before a time that grows with each failure in a row: 2 s after the first, doubled each time, at most 5 minutes
+  (`BACKOFF_FIRST_MILLISECONDS`, `BACKOFF_MAX_MILLISECONDS`), by the clock given. A success ends it. While it
+  lasts, a step still lets the graph take in vectors. A step throws nothing that the service did; what is no
+  failure of the embedding client (a broken invariant, an error of the store) is thrown.
+- **The budget** is the graph's (`{ vectors, milliseconds }`, checked as there: `budget-out-of-range`). Its time is
+  measured on the graph's clock and counts the work of the step, not its wait for the service: no document is
+  asked for and cut once it is spent, and the graph gets what is left of it and the number of vectors.
+- **The report**: `embedded` and `superseded` (chunks), `cancelled`, `more` (whether a further step has
+  something to do, at once or from `nextAttemptAt` on) and `nextAttemptAt` (null where a request may be made
+  now). `more` is false only after a pass that began in the step looked at every chunk without a vector and
+  found none to embed, with the graph lacking nothing; and for an object without a service or one that holds.
+- **Cancelled or closed.** A step whose signal is aborted, before it or while its request is out, reports
+  `cancelled` and changes nothing: nothing is adopted, stored or waited for. A step whose object is closed while
+  its request is out does the same.
+
+### `semantic` and `hybrid`
+
+- **`semantic(query, scope, page, signal)`** embeds the query with the bound client (one request, also while the
+  background waits after a failure), asks the graph for the nearest 100 chunks in scope (`LEG_WINDOW`,
+  `VectorGraph.nearest`) and returns the page of them: best first, each with the score of its stored vector.
+- **`hybrid`** asks the word search for its best 100 for the same query and scope and joins the two answers by
+  reciprocal rank: a chunk's score is the sum, over the legs that returned it, of 1 / (60 + its rank in that leg),
+  ranks from 1 (`RECIPROCAL_RANK_CONSTANT`, the shared retrieval core's); higher first, equal scores by key (by
+  code point), then start. A chunk that one leg alone returned has that leg's term alone. The page is of the best
+  100 of the join. The word leg, both counts and the graph's answer are read in one state of the store.
+- **`pending`** is on every page: the chunks in scope without a vector in the adopted space, plus the vectors in
+  scope that the graph does not hold yet (`Nearest.lacking`). `partial` is `pending > 0`: the answer was made
+  without those chunks. A hybrid page ranks such a chunk by its words where it has them. A scope of few keys is
+  ranked from the stored vectors themselves (The graph, above), so nothing of it waits for the graph.
+- **`ranked`** is how many chunks the ranking holds within the window; a page beyond them is refused, so an empty
+  page means that nothing was ranked.
+- **Refusals** (`SemanticRefusal`, with its `reason`), looked for in this order: `closed`; `cancelled` (the signal
+  was aborted, before the call or while the query was out; nothing is changed); `not-configured`; `held`;
+  `not-adopted`; `query-too-long` (the bound of the word search, `MAX_QUERY_UNITS`); `blank-query` (nothing but
+  white space); `limit-out-of-range` (1 to 100); `offset-out-of-range`; `beyond-window` (the page does not end
+  within the first 100); for `hybrid`, `words-refused` with the word search's own refusal (a query without a word
+  character, a word above its bound), before the query is sent anywhere; `embedding-failed` with the client's
+  failure; `offset-beyond-ranked`. A search is never answered in another mode, and `hybrid` never with one leg
+  because the other was refused or failed.
+
+### Status and close
+
+`status()` makes no request. It tells whether a service is configured; the adopted manifest, its space and the
+time of its adoption (null before a step has learnt it); the chunks of the index, how many have a vector in the
+adopted space, how many of those the graph holds, and how many chunks without a vector belong to unavailable
+documents that the index still holds; the failure of the last request of the background and the time before
+which no other is made; and the hold. `close()` closes the graph, of which nothing is kept; every later call is
+refused (`closed`).
+
+### What it costs, and its limits
+
+- **The graph is built again by the steps of every start** (The graph, above). Until it holds a vector, the
+  chunk is pending under scope `all`.
+- **A pass begins at the first key.** `Vectors.missing` reads the chunks from the first key on (40 ms for 20,000
+  chunks that all have vectors), and the pass that finds nothing to embed, which is what lets `more` be false,
+  reads them all. So does the step after new documents were put.
+- **`status()` counts in the store** and asks the graph one question to learn what it lacks; it is as dear as a
+  small search.
+- **A step blocks the process** while it reads texts, stores vectors and lets the graph work; its budget bounds
+  the reading of texts and the graph, not the storing of at most 16 vectors or one text that is being cut.
+- **An unavailable document is not looked at again** by the object that found it so, also where the consumer
+  could give its text later. The next object asks again.
+- **The time of an adoption and of the next attempt** are readings of the clock given; a clock that is set back
+  makes a wait longer.
+- **Two objects of different services on one index** do not share it: the one whose manifest was adopted last
+  works, the other holds.
+
+### Tests
+
+`tests/semantic-search.test.ts`, `tests/semantic-adoption.test.ts` and `tests/semantic-background.test.ts` run the
+object over a real store and a real graph, in memory and in a directory, with a scripted embedding service
+(`tests/semantic-support.ts`): the vector of a text is made of its words, so texts that share words are near; it
+fails in the client's ways, serves another manifest, and waits until a test lets it answer. The clocks move when
+a test moves them.
