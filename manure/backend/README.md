@@ -473,8 +473,14 @@ The accounts are built; an artifact's rows are next (S2-M2b).
   own. The first unit of a process that may write pays the writer's registration once. A credential judged through
   the accounts is 3 or 4 statements more, and in a unit that may write it is the unit's first use where the body
   judges its credential first, as the service's bodies do: the fence's two rows are then a statement of their own.
-- **Where a unit cannot equal PostgreSQL's**: it is bounded as a whole (the engine's 60 s from its opening read, the
-  work and its file work included: `unit-too-long`, with nothing of the unit existing) and changes one block of rows
+  A body that asks again whether the caller it judged is still live (`Auth.live`, as a query does for each hit)
+  sends 2 statements for a configured token, 4 for a browser session and 5 for an issued token, each time.
+- **Where a unit cannot equal PostgreSQL's**: its bound is on its reads and on its commit, not on its work. A read is
+  admitted for the engine's 60 s from the unit's opening read, and a unit that has written commits only where its
+  work, the file work in it included, returned within them: later it fails `unit-too-long`, with nothing of it
+  existing. A unit that wrote nothing is failed by no age: where its reads were made in time it is answered however
+  late its work returns (the cleaner's pass, whose file work follows its reads), and it holds the queue until then.
+  A unit changes one block of rows
   at the most; its work holds the engine's one queue of writers, where a unit of PostgreSQL waits at the advisory
   lock; a unit that only reads sees one state in all its calls and, with the shared lease, runs beside the units
   that write; and the root is validated twice. `ClickHouseUnits`' Scaladoc says what keeps each sentence of the port.

@@ -5612,8 +5612,9 @@ built that review's findings as the integrator ruled them, the accounts in the u
   `manure.`: a row is asked of the store once, several keys and ranges are one statement (`getAll`) in calls of 256
   keys, a range's rows are kept as the keys' are, whether the range was read with keys or by itself, and no further
   call is made for keys whose rows a range of the first call returned (20.6); a write and a deletion replace what
-  the unit read, and where the rows of a call measure more than one call is answered (`AnswerTooLarge`) the same
-  keys and ranges are read one by one. A range itself is never answered from what the unit holds. A kind of another
+  the unit read, and where the rows of a call measure more than one call is answered (`AnswerTooLarge`) its ranges
+  and then its keys are read one by one, no key whose row a range returned among them. A range itself is never
+  answered from what the unit holds. A kind of another
   adapter is refused there as a broken invariant: those rows go through `view` and `writing`.
 - **The fence** (`RootFence`, `RootAccepted`; the design's 5.2, the owner's Q301). What the start accepted: the
   receipt's row as the start's unit read it, and the binding's row as the start's work last saw it, read or adopted,
@@ -5664,8 +5665,16 @@ one state" is `engine.read`; "a unit of work fails with what `body` threw, and t
 engine's; and the fence is `RootMigrationStore`'s "no unit of work that may write ... takes effect for a process whose
 start observed the store without that receipt".
 
-Where it cannot equal PostgreSQL: a unit is bounded as a whole (60 s from its opening read, the work and its file
-work included; `unit-too-long`) and changes one block of rows at the most (`unit-too-large`), where PostgreSQL
+Where it cannot equal PostgreSQL: a unit's bound is on its reads and on its commit, not on its work. A read is
+admitted for 60 s from the unit's opening read, and a unit that has written commits only where its work, the file
+work in it included, returned within them (`unit-too-long` otherwise, with nothing of it existing). The engine
+fails no unit that wrote nothing, whatever its age (`Units.scala`: an empty change set is answered before the time
+is looked at): where its reads were made in time, such a unit is answered however late its work returns, and it
+holds the writers' queue until then. That is the cleaner's pass, whose file work follows its reads, and the Manure
+design says so in the amendment of its 2.6 that binds S2-M2's measurement ("the cleaner's unit is not ended by the
+unit's bound"): the bounds that bite first are the 30 s of the writers' queue and of a request at the gate. This
+section's first form said "bounded as a whole", which the third review corrected (20.6). A unit changes one block
+of rows at the most (`unit-too-large`), where PostgreSQL
 bounds each statement and each pause; the work holds the writers' queue, where a unit of PostgreSQL waits at the
 advisory lock inside its transaction (`admission-timeout` for a unit that waits behind it for the queue's time); a
 unit that only reads sees one state and, with the shared lease, runs beside the units that write; the root is
@@ -5675,36 +5684,41 @@ the unit).
 
 ### 20.3 The statements a unit sends
 
-`ClickHouseUnitMeasurements`, run by hand on `17c62f4c1` (it asserts nothing, and no case pins a time): fifteen
+`ClickHouseUnitMeasurements`, run by hand on `c20698378` (it asserts nothing, and no case pins a time): fifteen
 rounds, a database each, two engines a round as two processes have them, through the engine's fault proxy, which
-tells the statements; the time is the median with the least and the most, at a 1-minute load of 24 to 30
-(`measure/units-17c62f4c1.log`; the run on `302f07152`, before the second review, is kept beside it and has
-the same statements). Every unit sent the same statements in all fifteen rounds. The counts of the units of work
-are pinned by cases of `ClickHouseUnitsSuite` and `ClickHouseUnitAccountsSuite`; those of the accounts' operations
-are the account library's and are pinned there.
+tells the statements; the time is the median with the least and the most, at a 1-minute load of 47 to 62
+(`measure/units-c20698378.log`; the runs on `302f07152` and `17c62f4c1`, before the second and the third
+review, are kept beside it and have the same statements for the units they have). Every unit sent the same
+statements in all fifteen rounds. The counts of the units of work are pinned by cases of `ClickHouseUnitsSuite` and
+`ClickHouseUnitAccountsSuite`; those of the accounts' operations are the account library's and are pinned there.
 
 | Unit | Statements | What they are | Time, ms |
 |---|---|---|---|
-| a first start, `migrate` | 16 | `laidOut`; the engine's two tables made, their definitions, the recorded floor, the writer's registration; the unit of the layout (the head and the clock, its reads, the block, the read-back); the engine's tables again with the index's two staged tables, the definitions, the recorded floor | 100 (93 to 250) |
-| a first start, the unit of the binding that adopts | 9 | `laidOut`; the head and the clock; the layout and the binding, one statement; the receipt, the accounts' layout and the index's layout, a point read each; a range of the index's jobs; the block; the read-back | 85 (76 to 159) |
-| a second start, `observe` | 4 | `laidOut`; the definitions; the head and the clock; the four reads, one statement | 34 (31 to 62) |
-| a second start, `migrate` | 14 | as the first's, without the first reading of the definitions (`observe` made it) and without the block of the layout and its read-back, and with a page of the chain | 67 (60 to 157) |
-| a second start, the unit of the binding on the stored binding | 8 | as the first's without the range: the index's layout is recorded. It writes the mark alone | 72 (68 to 141) |
-| the accounts' bring-up and the installation of the declared directory, one unit (here the process's first unit of work) | 13 | the head and the clock; the fence's two rows; the accounts' layout; eight ranges of the account kinds; the block; the read-back | 138 (126 to 316) |
-| a unit that may write and uses nothing | 2 | the head and the clock; the fence's two rows, when the work has returned | 22 (20 to 33) |
-| a unit that may write and reads a row | 2 | the head and the clock; the row with the fence's two | 22 (20 to 35) |
-| a unit that may write and writes a row | 4 | the head and the clock; the fence's two rows; the block; the read-back | 43 (38 to 62) |
-| a unit that may write, reads two rows and writes one | 4 | the head and the clock; the two rows with the fence's two; the block; the read-back | 45 (40 to 56) |
-| a unit that only reads, a row | 2 | the head and the clock; a point read | 16 (15 to 22) |
-| a unit that only reads, two rows and a range | 2 | the head and the clock; one statement | 22 (20 to 29) |
-| the accounts: a unit that only reads judges a configured token | 4 | the head and the clock; two ranges; a point read | 36 (33 to 55) |
-| the accounts: a unit that may write judges a configured token (it reconciles first) | 5 | the same after the fence's two rows | 49 (47 to 71) |
-| the accounts: a declared sign-in (the unit that names the hash, the derivation with no unit open, the unit that decides) | 12 | 3 and 9: in each the head and the clock and the fence's two rows; a range, then two ranges and three point reads; the block and the read-back of the second | 267 (255 to 346) |
-| the accounts: a token issued to a session | 11 | the head and the clock; the fence's two rows; three ranges and four point reads; the block; the read-back | 115 (109 to 157) |
-| the accounts: a unit that only reads judges an issued token | 5 | the head and the clock; two ranges; two point reads | 53 (47 to 124) |
-| the accounts: a unit that only reads judges a browser session | 5 | the same | 48 (46 to 67) |
-| the creator check in a unit that only reads | 3 | the head and the clock; the statement over `manure.listed`; the floor's statement | 22 (20 to 62) |
-| the creator check in a unit that may write | 4 | the same after the fence's two rows | 40 (36 to 151) |
+| a first start, `migrate` | 16 | `laidOut`; the engine's two tables made, their definitions, the recorded floor, the writer's registration; the unit of the layout (the head and the clock, its reads, the block, the read-back); the engine's tables again with the index's two staged tables, the definitions, the recorded floor | 109 (90 to 293) |
+| a first start, the unit of the binding that adopts | 9 | `laidOut`; the head and the clock; the layout and the binding, one statement; the receipt, the accounts' layout and the index's layout, a point read each; a range of the index's jobs; the block; the read-back | 89 (74 to 183) |
+| a second start, `observe` | 4 | `laidOut`; the definitions; the head and the clock; the four reads, one statement | 36 (30 to 64) |
+| a second start, `migrate` | 14 | as the first's, without the first reading of the definitions (`observe` made it) and without the block of the layout and its read-back, and with a page of the chain | 72 (59 to 151) |
+| a second start, the unit of the binding on the stored binding | 8 | as the first's without the range: the index's layout is recorded. It writes the mark alone | 79 (72 to 115) |
+| the accounts' bring-up and the installation of the declared directory, one unit (here the process's first unit of work) | 13 | the head and the clock; the fence's two rows; the accounts' layout; eight ranges of the account kinds; the block; the read-back | 144 (128 to 299) |
+| a unit that may write and uses nothing | 2 | the head and the clock; the fence's two rows, when the work has returned | 24 (22 to 38) |
+| a unit that may write and reads a row | 2 | the head and the clock; the row with the fence's two | 22 (20 to 39) |
+| a unit that may write and writes a row | 4 | the head and the clock; the fence's two rows; the block; the read-back | 46 (40 to 54) |
+| a unit that may write, reads two rows and writes one | 4 | the head and the clock; the two rows with the fence's two; the block; the read-back | 49 (43 to 57) |
+| a unit that only reads, a row | 2 | the head and the clock; a point read | 18 (16 to 23) |
+| a unit that only reads, two rows and a range | 2 | the head and the clock; one statement | 25 (22 to 31) |
+| the accounts: a unit that only reads judges a configured token | 4 | the head and the clock; two ranges; a point read | 37 (33 to 74) |
+| the accounts: a unit that may write judges a configured token (it reconciles first) | 5 | the same after the fence's two rows | 52 (48 to 82) |
+| the accounts: a declared sign-in (the unit that names the hash, the derivation with no unit open, the unit that decides) | 12 | 3 and 9: in each the head and the clock and the fence's two rows; a range, then two ranges and three point reads; the block and the read-back of the second | 283 (254 to 428) |
+| the accounts: a token issued to a session | 11 | the head and the clock; the fence's two rows; three ranges and four point reads; the block; the read-back | 119 (109 to 185) |
+| the accounts: a unit that only reads judges an issued token | 5 | the head and the clock; two ranges; two point reads | 54 (48 to 71) |
+| the accounts: a unit that only reads judges a browser session | 5 | the same | 49 (45 to 75) |
+| the creator check in a unit that only reads | 3 | the head and the clock; the statement over `manure.listed`; the floor's statement | 22 (19 to 53) |
+| the creator check in a unit that may write | 4 | the same after the fence's two rows | 39 (35 to 57) |
+| `Auth.live` in a unit that only reads: a configured token | 3 | the head and the clock; two ranges (the directory) | 29 (26 to 36) |
+| `Auth.live` in a unit that only reads: an issued token | 6 | the head and the clock; two ranges; three point reads | 59 (54 to 75) |
+| `Auth.live` in a unit that only reads: a browser session | 5 | the head and the clock; two ranges; two point reads | 52 (43 to 60) |
+| `Auth.live` ten times in one unit that only reads: an issued token | 51 | the head and the clock; ten times the two ranges and the three point reads | 558 (510 to 647) |
+| `Auth.live` in a unit that may write: an issued token | 7 | as in a unit that only reads, after the fence's two rows | 82 (68 to 109) |
 
 The first unit of an engine that may write also registers its writer and reads the chain (in the table that is
 `migrate`'s unit of each start), and the first unit after another engine's commit reads a page of the chain. The
@@ -5718,11 +5732,15 @@ table a unit that may write judges a configured token in 5 statements where a un
 design's 5.2 and its Q-M1 count none "once the unit's reads are one statement" (20.4).
 
 **What a credential costs.** The account rows are read through the unit's view as the engine gives it and are not
-kept for the unit: `UnitRows` keeps the kinds that begin with `manure.` alone. Each judgement of a credential sends
-the account library's statements again: three or four beyond the opening read, by the table. `Search.query` asks
-`auth.live` once before the index and once for each hit (`Search.scala:175`, `180`): a page of 200 hits is 600 to
-800 statements in one unit that only reads, where the design's N6 and its section 4 read the credential once in the
-unit (20.4, 20.7).
+kept for the unit: `UnitRows` keeps the kinds that begin with `manure.` alone. To judge a credential (`Auth.bearer`,
+`Auth.browser`) is three or four statements beyond the opening read, by the table. What a body asks again of the
+caller it has judged, `Auth.live`, is measured by itself, since it does not make the same reads: beyond the opening
+read, two statements for a configured token (the directory's two ranges), four for a browser session (two point
+reads more) and five for an issued token (three). Asked ten times in one unit it is ten times that: 51 statements
+with the opening read, 558 ms. `Search.query` asks it once before the index and once for each hit
+(`Search.scala:175`, `180`): a page of 200 hits is some 400 statements for a configured token, 800 for a browser
+session and 1 000 for an issued token, in one unit that only reads, where the design's N6 and its section 4 read
+the credential once in the unit (20.4, 20.7).
 
 ### 20.4 Design amendments (for the integrator: this slice edits neither the design nor the plan)
 
@@ -5802,11 +5820,13 @@ review's `two-20s-guards-not-listed`, which the integrator ruled not built: ruli
 **Mutations** of the slice's main code, by a script that applies one to the worktree, runs the suites that hold it
 on an owned server and puts the file back (`tools/mutate.py`; for each, its diff, the log of the run and its status,
 and a line in `SUMMARY.tsv`): 49 on `302f07152` before the second review (`mutations/`), and all of them again with
-six more on `17c62f4c1`, the code as it is after it (`mutations-2/`): 55, and every one fails at least one case; none
-survives. The six: a range by itself not kept; the later calls of a read not held against what the first returned;
-the bring-up's refusal not kept, and `kept` that keeps nothing; the fence's signal raised by a unit that the fence
-passes; and the preparations of the start-up port alone outside the lease, with the validation still after them.
-The 49:
+six more on `17c62f4c1`, the code as it was after it (`mutations-2/`), and all 55 with three more on `c20698378`,
+the code as it is after the third (`mutations-3/`): 58, and every one fails at least one case; none survives. The
+six: a range by itself not kept; the later calls of a read not held against what the first returned; the bring-up's
+refusal not kept, and `kept` that keeps nothing; the fence's signal raised by a unit that the fence passes; and the
+preparations of the start-up port alone outside the lease, with the validation still after them. The three: the
+fallback that reads the keys before the ranges; and the later calls not held against the first at each of the two
+places that make them, the first read of a unit that may write and every other read. The 49:
 
 - The engine's entry, 2: the hold removed, so that a cancelled caller is let go at once as with `write` (4 of
   `HoldingSuite`'s 7 cases fail, each at its guard); and a caller held until the writer has ended its work on the
@@ -5861,13 +5881,24 @@ right on the code and built it, with the reviewer's schedule as a case that fail
 | no case held that the start-up port's preparations run inside the lease: the case and its mutation moved the validation with them | a case on the exclusive lease that asks, at each statement of the preparations, whether the unit's thread holds the lease; a mutation of the preparations alone (`17c62f4c1`) |
 | advisories: the signal's "not before" asked by a race; `ClickHouseStartup`'s sentence on a held start, wrong for a commit in doubt; the costs of a credential and of the fence not in this section | `RootFence.signalled`, asked without a wait; the sentence; 20.3 and 20.4 (`17c62f4c1`, this section) |
 
+The third review was of `ed5616496`. Again one reviewer required no change and the other two, and no ruling was
+made on them; both were right and are built.
+
+| Finding | Built |
+|---|---|
+| on the fallback to single reads every key was read before the ranges, so a key whose row a range returns was fetched twice (N6) | the ranges first, then the keys that the unit does not hold (`c20698378`) |
+| the Scaladoc, the README and this section said that a unit is bounded as a whole, its work included; the engine fails no unit that wrote nothing | the three texts say what the bound is on (20.2); a reading of the bound's case holds a late work that wrote nothing (`c20698378`, this section) |
+| advisories: the later calls of a writing unit's first read had no reading of their own; a query's cost was derived from `bearer`'s and `browser`'s statements, which are not `live`'s | a reading, and a mutation of each of the two places; `Auth.live` measured, five units (20.3) |
+
 ### 20.7 What the next part takes over (S2-M2b, an artifact's rows)
 
 - **The views.** `WritingUnit` and `ReadingUnit` are what the members are built over: `rows` (`UnitRows`: `get`,
   `all`, `read` by keys and ranges, `range`, `select`, `put`, `delete`, `head`, `stamp`), and `rows.view` and
   `rows.writing` for an adapter that reads and writes its own rows in the unit (the index: `index.on(...)`). Each is
   a use that the fence judges. `ClickHouseUnits` and `ClickHouseStorage.units` are package-private until a class
-  extends `Metadata` (S2-M2c).
+  extends `Metadata` (S2-M2c). The retrieval adapter keeps no failure for its caller's unit, as the account
+  library's row store does: a call of the index in a unit goes through `rows.kept`, as the accounts' bring-up
+  does, so that a refusal of the index that a work kept to itself ends the unit (the third review's note).
 - **`manure.listed`.** The creator check reads the creator at `a1[5]` (`CreatorCheck.Creator`), as the design's 3.2
   places it: the codec of that kind writes it there, and a case of the check then runs over rows the storage wrote
   (here they are planted). The index's preference keys (`IndexingPreferenceLayout.key`) are to be held against the
@@ -5881,6 +5912,9 @@ right on the code and built it, with the reviewer's schedule as a case that fail
 - **The cost of a credential** (20.3): for S2-M3, whose query judges the credential once for each hit, a view that
   keeps the account rows of a unit, or one judgement a unit; and for S2-M2c's measurement, the statement of the
   fence in every unit of the service that may write.
+- **The cleaner's pass and the unit's bound** (20.2): a unit that wrote nothing is not ended at 60 s and holds the
+  writers' queue for its whole length. S2-M2c measures the pass against the queue's 30 s, as the design's amendment
+  says, and not against a failing unit.
 - **A statement of the storage's own costs two statements** (20.4): the catalogue page and the admission count so.
 - **`observe`'s question** whether the store holds an artifact (17.10) may ask `manure.listed` once the kind is
   written.
@@ -5899,3 +5933,7 @@ right on the code and built it, with the reviewer's schedule as a case that fail
 - Under the standard rules of the accounts no session has an end, so nothing a unit that only reads answers depends
   on the clock that `ClickHouseAccounts.reading` is given: only the stamp of an issued token is held by a case.
 - `engine.holding` and `RootFence.refused` have no consumer in main code yet (the suites, and S2-M4).
+- A unit that no use has judged reads the fence's rows when its work has returned (ruling 13). Where the work
+  returns after the unit's bound, that read is a late read and fails `unit-too-long` by the engine's rule. No case
+  holds it: the server's clock decides a read, the engine's controlled pace does not move it, and no case is
+  decided by real time. Every body of the service uses its unit first.
