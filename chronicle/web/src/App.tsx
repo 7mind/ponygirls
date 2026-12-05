@@ -143,12 +143,13 @@ function showCurrentEntry(strip: HTMLElement): void {
   // An entry wider than the strip shows its start.
   strip.scrollLeft += Math.min(before, Math.max(beyond, 0));
 }
-function MainNavigation({ current, attention, route }: { current: NavView | null; attention: string | null; route: Route }) {
+function MainNavigation({ current, attention }: { current: NavView | null; attention: string | null }) {
   const strip = useRef<HTMLElement>(null), dot = attention !== null;
   // Where the navigation does not fit it is a strip that scrolls sideways (components.css). Its current entry is brought into view
-  // after every navigation (the router's route, also one that keeps `current`) and when the dot beside Activity moves the entries
-  // behind it; what the reader scrolls in between stays.
-  useLayoutEffect(() => showCurrentEntry(strip.current!), [route, current, dot]);
+  // when the strip is rendered, when another entry becomes current and when the dot beside Activity moves the entries behind it.
+  // The address is not followed: a navigation that keeps the entry current, and an address a view rewrites (a transcript's
+  // reading place), leave the strip where the reader scrolled it.
+  useLayoutEffect(() => showCurrentEntry(strip.current!), [current, dot]);
   // Also when the strip's own box changes: a window that becomes narrow (a phone turned) makes the strip scroll without a navigation.
   useLayoutEffect(() => {
     const shown = strip.current!, resized = new ResizeObserver(() => showCurrentEntry(shown));
@@ -339,7 +340,7 @@ export function App({ connection, theme }: { connection: ChronicleConnection; th
   }
   return <RouteStateContext.Provider value={scope.cache}><div className="app-shell" onFocusCapture={dismissPopoverOnExternalFocus}><a className="skip-link" href={`#${MAIN_CONTENT_ID}`} onClick={skipToContent}>Skip to content</a>
     <header className="masthead"><Brand/>
-      {user && <MainNavigation current={accountShown ? null : current} attention={attentionText} route={route}/>}
+      {user && <MainNavigation current={accountShown ? null : current} attention={attentionText}/>}
       <div className="masthead-end">{stats.terminal !== 'unauthorized' && <ConnectionHealth connection={connection} stats={stats}/>}<ThemeControl controller={theme}/>{user && <UserMenu user={user} admin={admin}/>}</div></header>
     <div id={MAIN_CONTENT_ID} className="app-views" tabIndex={-1}><div className="global-mutation-notices"><MutationNotice actions={actions}/><ReindexProgress progress={rebuild}/></div>
       {identity.error && stats.terminal !== 'unauthorized' && <div className="page shell-notice"><div className="notice notice-danger" role="alert">{identity.error}</div></div>}

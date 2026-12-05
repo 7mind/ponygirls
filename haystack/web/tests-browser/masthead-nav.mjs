@@ -1,8 +1,9 @@
 // Behavioral blackbox: the built dashboard (web/dist) in pinned Chromium against a controlled API (page routes and a
 // routed live socket), not a backend. The masthead's navigation at 390 pixels, where it is a strip that scrolls sideways:
-// the current entry stands inside the part of the strip that shows after a load, after every navigation and when the
-// window becomes that narrow, the strip is the only thing that is scrolled for it, and the reader's own scrolling of
-// the strip is left alone until the next navigation.
+// the current entry stands inside the part of the strip that shows after a load, when another entry becomes current,
+// when the Inbox count moves the entries behind it and when the strip's own box changes its size (the window becomes
+// that narrow), and the strip is the only thing that is scrolled for it. Nothing else moves the strip: a navigation
+// that keeps the entry current leaves it where the reader scrolled it, and the reader's own scrolling sets nothing off.
 // Runs alone: HAYSTACK_CHROMIUM=/abs/chrome node tests-browser/masthead-nav.mjs (after `npm run build`).
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -119,6 +120,12 @@ async function scrollStripToStart(page) {
   const { shows, entry } = await strip(page).evaluate(measure);
   assert.ok(entry[1] > shows[1] + EDGE_TOLERANCE_PX, `at its start the strip cuts the current entry: ${JSON.stringify({ shows, entry })}`);
 }
+/** Two frames on, fails unless the entry with the text `label` is still the current one and the strip is still scrolled by `offset` pixels, where the reader put it. */
+async function assertStripStays(page, label, offset, when) {
+  await frames(page);
+  const { current, scrolledBy } = await strip(page).evaluate((element) => ({ current: element.querySelector('[aria-current="page"]')?.textContent ?? null, scrolledBy: element.scrollLeft }));
+  assert.ok(current === label && scrolledBy === offset, `${when}: the reader had put the strip at ${offset} px with ${label} current; it is at ${scrolledBy} px with ${current} current`);
+}
 
 let browser;
 const results = [];
@@ -145,7 +152,7 @@ try {
     });
   }
 
-  await check("masthead navigation at 390 px: after every navigation the current entry is in view, only the strip is scrolled for it, and the reader's scrolling of the strip stays", PHONE, async (page, inbox) => {
+  await check("masthead navigation at 390 px: when another entry becomes current it is brought into view, only the strip is scrolled for it, and the reader's scrolling of the strip stays", PHONE, async (page, inbox) => {
     inbox.release();
     await load(page, "browse");
     await assertCurrentInView(page, ENTRIES.browse, "after the load");
@@ -168,7 +175,7 @@ try {
     await page.mouse.click((edge.from + edge.to) / 2, edge.y);
     await assertCurrentInView(page, ENTRIES.archive, "after a click on the edge of Archive");
 
-    // The strip is the reader's to scroll: nothing brings it back until the next navigation.
+    // The strip is the reader's to scroll: the scrolling itself sets nothing off.
     await strip(page).evaluate((element) => { element.scrollLeft = 0; });
     await frames(page);
     assert.equal(await strip(page).evaluate((element) => element.scrollLeft), 0, "the strip stays where the reader scrolled it");
@@ -188,21 +195,20 @@ try {
     assert.deepEqual(await documentScroll(page), left, "the document is where the reader left the list: only the strip was scrolled");
   });
 
-  await check("masthead navigation at 390 px: a navigation that keeps the entry current brings it into view again where the reader had scrolled the strip away", PHONE, async (page, inbox) => {
+  await check("masthead navigation at 390 px: a navigation that keeps the entry current leaves the strip where the reader scrolled it", PHONE, async (page, inbox) => {
     inbox.release();
     await load(page, "archive");
     await strip(page).locator(".count").waitFor();
     await assertCurrentInView(page, ENTRIES.archive, "after the load");
-    // A record opened from Archive, and the way back to the list: Archive stays the current entry.
+    // A record opened from Archive, and the way back to the list: Archive stays the current entry, and the strip is the reader's.
     const record = summary(0, {}).key;
     await scrollStripToStart(page);
     await page.getByRole("button", { name: record, exact: true }).click();
     await page.getByRole("heading", { name: `Title of ${record}`, exact: true }).waitFor();
-    await assertCurrentInView(page, ENTRIES.archive, "after a record was opened from Archive");
-    await scrollStripToStart(page);
+    await assertStripStays(page, ENTRIES.archive, 0, "after a record was opened from Archive");
     await page.getByRole("button", { name: "Back to Archive", exact: true }).click();
     await rows(page);
-    await assertCurrentInView(page, ENTRIES.archive, "after the way back to Archive");
+    await assertStripStays(page, ENTRIES.archive, 0, "after the way back to Archive");
   });
 
   await check("masthead navigation: a phone turned upright, whose window becomes 390 px wide and makes the strip scroll, brings the current entry into view", PHONE_TURNED, async (page, inbox) => {

@@ -1,7 +1,9 @@
 // The masthead's navigation at 390 pixels, where it is a strip that scrolls sideways (redesign spec §3.1 shell): the current
-// entry stands inside the part of the strip that shows after a load, after every navigation and when the window becomes that
-// narrow, the strip is the only thing that is scrolled for it, and the reader's own scrolling of the strip is left alone
-// until the next navigation.
+// entry stands inside the part of the strip that shows after a load, when another entry becomes current, when the attention
+// dot moves the entries behind it and when the strip's own box changes its size (the window becomes that narrow), and the
+// strip is the only thing that is scrolled for it. Nothing else moves the strip: a navigation that keeps the entry current
+// and the reading place a transcript writes into the address leave it where the reader scrolled it, and the reader's own
+// scrolling sets nothing off.
 // Behavioral-Active Blackbox / Good Communication: real React app, scripted Chronicle server (SearchFixture).
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +23,8 @@ const PHONE = { width: 390, height: 844 }, PHONE_TURNED = { width: PHONE.height,
 // The entries in the strip's order, by address.
 const ENTRIES = { '#/archive': 'Archive', '#/search': 'Search', '#/activity': 'Activity', '#/access': 'Access', '#/mcp': 'MCP' };
 const ARCHIVE = '#/archive', ACTIVITY = '#/activity', LAST = '#/mcp', HOME_LABEL = 'Search', ACCOUNT_PAGE = '#account/tokens', JOBS = '#/activity/jobs';
+// A message of a transcript's first page, far enough down for the reader to scroll to it.
+const READ_TO = 'm6';
 // Enough Archive rows and jobs for a document taller than the window, and where the reader leaves it.
 const ARCHIVE_ROWS = 60, JOB_ROWS = 40, READING_PLACE = 300;
 // Positions are fractions of a pixel and a scroll offset is whole pixels: an edge may stand this far outside.
@@ -83,6 +87,19 @@ async function scrollStripToStart(page) {
   const { shows, entry } = await strip(page).evaluate(measure);
   assert.ok(entry[1] > shows[1] + EDGE_TOLERANCE_PX, `at its start the strip cuts the current entry: ${JSON.stringify({ shows, entry })}`);
 }
+/** The reader scrolls the strip to its end; fails unless that leaves the current entry cut. Returns the strip's offset there. */
+async function scrollStripToEnd(page) {
+  const end = await strip(page).evaluate(element => { element.scrollLeft = element.scrollWidth; return element.scrollLeft; });
+  const { shows, entry } = await strip(page).evaluate(measure);
+  assert.ok(entry[0] < shows[0] - EDGE_TOLERANCE_PX, `at its end the strip cuts the current entry: ${JSON.stringify({ end, shows, entry })}`);
+  return end;
+}
+/** Two frames on, fails unless the entry with the text `label` is still the current one and the strip is still scrolled by `offset` pixels, where the reader put it. */
+async function assertStripStays(page, label, offset, when) {
+  await frames(page);
+  const { current, scrolledBy } = await strip(page).evaluate(element => ({ current: element.querySelector('[aria-current="page"]')?.textContent ?? null, scrolledBy: element.scrollLeft }));
+  assert.ok(current === label && scrolledBy === offset, `${when}: the reader had put the strip at ${offset} px with ${label} current; it is at ${scrolledBy} px with ${current} current`);
+}
 // Runs in the page. The part of a strip that shows is its padding box: there its scrolled content is drawn.
 function measure(element) {
   const left = element.getBoundingClientRect().left + element.clientLeft, entry = element.querySelector('[aria-current="page"]');
@@ -111,7 +128,7 @@ try {
     });
   }
 
-  await run('390 px, after every navigation the current entry is in view, only the strip is scrolled for it, and the reader\'s scrolling of the strip stays', PHONE, async ({ page, fixture }) => {
+  await run('390 px, when another entry becomes current it is brought into view, only the strip is scrolled for it, and the reader\'s scrolling of the strip stays', PHONE, async ({ page, fixture }) => {
     await load(page, ARCHIVE);
     await showAttention(page, fixture);
     await assertCurrentInView(page, ENTRIES[ARCHIVE], 'after the load');
@@ -135,7 +152,7 @@ try {
     await page.mouse.click((edge.from + edge.to) / 2, edge.y);
     await assertCurrentInView(page, edge.label, `after a click on the edge of ${edge.label}`);
 
-    // The strip is the reader's to scroll: nothing brings it back until the next navigation.
+    // The strip is the reader's to scroll: the scrolling itself sets nothing off.
     await goTo(page, ARCHIVE);
     await assertCurrentInView(page, ENTRIES[ARCHIVE], `after the address changed to ${ARCHIVE}`);
     const end = await strip(page).evaluate(element => { element.scrollLeft = element.scrollWidth; return element.scrollLeft; });
@@ -157,15 +174,36 @@ try {
     assert.deepEqual(await documentScroll(page), [0, READING_PLACE], 'the document is where the reader left the list: only the strip was scrolled');
   });
 
-  await run('390 px, a navigation that keeps the entry current brings it into view again where the reader had scrolled the strip away', PHONE, async ({ page, fixture }) => {
+  await run('390 px, a navigation that keeps the entry current leaves the strip where the reader scrolled it', PHONE, async ({ page, fixture }) => {
     await load(page, ACTIVITY);
     await showAttention(page, fixture);
     await assertCurrentInView(page, ENTRIES[ACTIVITY], 'after the load');
-    // Another section of Activity: Activity stays the current entry.
+    // Another section of Activity: Activity stays the current entry, and the strip is the reader's.
     await scrollStripToStart(page);
     await goTo(page, JOBS);
     await page.locator('main[aria-label="Activity"][data-section="jobs"]').waitFor();
-    await assertCurrentInView(page, ENTRIES[ACTIVITY], `after the address changed to ${JOBS}`);
+    await assertStripStays(page, ENTRIES[ACTIVITY], 0, `after the address changed to ${JOBS}`);
+  });
+
+  await run('390 px, the reading place a transcript writes into the address while the reader scrolls it leaves the strip where the reader scrolled it', PHONE, async ({ page, fixture }) => {
+    await load(page, ARCHIVE);
+    await showAttention(page, fixture);
+    await assertCurrentInView(page, ENTRIES[ARCHIVE], 'after the load');
+    // A session opened from Archive: Archive stays the current entry.
+    await page.getByRole('main', { name: 'Archive', exact: true }).getByRole('table', { name: 'Conversations', exact: true }).locator('tbody tr[data-row-id]').first().getByRole('link').click();
+    const transcript = page.getByRole('main', { name: 'Session', exact: true }).locator('[data-pane="transcript"]');
+    await transcript.locator(`#message-${READ_TO}`).waitFor();
+    const end = await scrollStripToEnd(page);
+    await assertStripStays(page, ENTRIES[ARCHIVE], end, 'before the transcript is scrolled');
+    // The reader scrolls the transcript: when the scrolling ends, the message at its top is written into the address (`at`).
+    const readingPlace = () => page.evaluate(() => new URLSearchParams(location.hash.split('?')[1]).get('at'));
+    assert.notEqual(await readingPlace(), READ_TO, `the address does not hold the reading place ${READ_TO} yet`);
+    await transcript.evaluate((pane, id) => {
+      const message = document.getElementById(`message-${id}`);
+      pane.scrollTo({ top: message.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop, behavior: 'instant' });
+    }, READ_TO);
+    await page.waitForFunction(id => new URLSearchParams(location.hash.split('?')[1]).get('at') === id, READ_TO);
+    await assertStripStays(page, ENTRIES[ARCHIVE], end, `after the transcript wrote the reading place ${READ_TO} into the address`);
   });
 
   await run('a phone turned upright, whose window becomes 390 px wide and makes the strip scroll, brings the current entry into view', PHONE_TURNED, async ({ page, fixture }) => {
@@ -193,6 +231,6 @@ try {
     await showAttention(page, fixture);
     assert.deepEqual(await documentScroll(page), left, 'the document is where the reader left the table');
   });
-  assert.equal(cases, Object.keys(ENTRIES).length + 4);
+  assert.equal(cases, Object.keys(ENTRIES).length + 5);
   console.log(`PASS ${cases} masthead navigation cases`);
 } finally { await browser.close(); await server.close(); }

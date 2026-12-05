@@ -1,8 +1,8 @@
 """The masthead's navigation at 390 px in real Chromium against the real server, where it is a strip that scrolls sideways:
-the current entry stands inside the part of the strip that shows after a load and after every navigation, only the strip is
-scrolled for it, and the reader's own scrolling of the strip is left alone until the next navigation; a window that becomes
-that narrow brings the entry into view as well; at 360 px, where the strip is narrower than an entry, the entry shows from
-its start (browser/masthead-nav.mjs)."""
+the current entry stands inside the part of the strip that shows after a load, when another entry becomes current and when
+the strip's own box changes its size (the window becomes that narrow), and only the strip is scrolled for it; nothing else
+moves the strip: a navigation that keeps the entry current leaves it where the reader scrolled it; at 360 px, where the
+strip is narrower than an entry, the entry shows from its start (browser/masthead-nav.mjs)."""
 import json
 from pathlib import Path
 import subprocess
@@ -12,8 +12,9 @@ import browser_fixtures as bf
 
 # A catalogue taller than a phone's window, complete on its first page: the document scrolls and loads nothing more.
 RECORDS = 20
-# A load at each of the four entries, the navigations, the phone turned, and the strip narrower than an entry.
-CHECKS = 7
+# A load at each of the four entries, the changes of entry, a navigation that keeps the entry, the phone turned, and the
+# strip narrower than an entry.
+CHECKS = 8
 
 
 class MastheadNavigationTests(unittest.TestCase):
