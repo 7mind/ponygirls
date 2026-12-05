@@ -97,7 +97,10 @@ reads none of the collector's files.
 
 - Every run is asynchronous and bounded: it is ended after 15 s or when it
   prints more than 1 MiB, and that reading fails with the reason.
-- Readings run one process at a time.
+- Readings run one process at a time. While one is under way at most one more
+  waits behind it, for the summary and for the complete status each: whatever
+  asks meanwhile shares that one, so a slow collector is not sent a queue of
+  questions.
 - Every run is a session of its own, outside the terminal's job control. A
   collector command holds a read lock on the collector's state for the moment
   of its read, and a process suspended with Pi at that moment would make the
@@ -116,14 +119,17 @@ pane from it; reading the row starts nothing. It asks the collector
 - every 5 s while the pane is open, and at once when it opens,
 - at once after a control.
 
-A reading that fails replaces the one before it whole. The timers do not keep
-Pi alive and end with the session.
+A reading starts when the one under way has answered, so with a slow collector
+the row is older than that. A reading that fails replaces the one before it
+whole. The timers do not keep Pi alive and end with the session; after its end
+nothing asks the collector.
 
 ## Limits
 
-- A reading is at most a minute old. Ages (`last scan 4m ago`) are counted
-  from the scan to now, so the age of an unchanged reading grows until the
-  next one.
+- The row shows the collector's last answer: read about once a minute, and
+  older while the collector answers slowly. Ages (`last scan 4m ago`) are
+  counted from the scan to now, so the age of an unchanged reading grows until
+  the next one.
 - Excluding the project covers sessions recorded in or under the main
   checkout. Sessions recorded elsewhere are not covered: a subagent's worktree
   under `~/.pi/agent/subagents/`, a linked worktree outside the checkout. The

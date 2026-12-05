@@ -74,10 +74,19 @@ export class MemoryCollector implements Collector {
   abandoned = 0;
   /** While not null, answers wait here until `release`. */
   private waiting: (() => void)[] | null = null;
+  /** Whether only the complete status waits. */
+  private statusOnly = false;
 
   /** From now on every answer waits for `release`. */
   hold(): void {
     this.waiting = [];
+    this.statusOnly = false;
+  }
+
+  /** From now on the complete status waits for `release`; everything else answers. */
+  holdStatus(): void {
+    this.waiting = [];
+    this.statusOnly = true;
   }
 
   release(): void {
@@ -86,9 +95,9 @@ export class MemoryCollector implements Collector {
     for (const answer of waiting) answer();
   }
 
-  private answered(): Promise<void> {
+  private answered(asked: "status" | "other"): Promise<void> {
     const waiting = this.waiting;
-    return waiting === null ? Promise.resolve() : new Promise((resolve) => { waiting.push(resolve); });
+    return waiting === null || (this.statusOnly && asked !== "status") ? Promise.resolve() : new Promise((resolve) => { waiting.push(resolve); });
   }
 
   private unanswered(): Unanswered | null {
@@ -99,7 +108,7 @@ export class MemoryCollector implements Collector {
 
   async summary(path: string): Promise<SummaryAnswer> {
     this.asked.push(`summary ${path}`);
-    await this.answered();
+    await this.answered("other");
     const unanswered = this.unanswered();
     if (unanswered !== null) return unanswered;
     if (this.mode === "disabled" || this.mode === "uninitialized") return { kind: this.mode };
@@ -108,7 +117,7 @@ export class MemoryCollector implements Collector {
 
   private async control(asked: string, change: (controls: CollectorControls) => CollectorControls): Promise<ControlsAnswer> {
     this.asked.push(asked);
-    await this.answered();
+    await this.answered("other");
     const unanswered = this.unanswered();
     if (unanswered !== null) return unanswered;
     if (this.mode === "disabled") return { kind: "failed", reason: "collector-disabled" };
@@ -133,7 +142,7 @@ export class MemoryCollector implements Collector {
 
   async statusText(): Promise<TextAnswer> {
     this.asked.push("status");
-    await this.answered();
+    await this.answered("status");
     const unanswered = this.unanswered();
     return unanswered === null ? { kind: "text", text: this.mode === "disabled" ? "Chronicle collector: disabled\n" : this.status } : unanswered;
   }
