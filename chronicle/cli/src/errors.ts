@@ -50,9 +50,10 @@ export function terminalSafe(text: string): string {
   const parts: string[] = []; for (let at = 0; at < text.length; at += TERMINAL_SAFE_SLICE) parts.push(text.slice(at, at + TERMINAL_SAFE_SLICE).replace(TERMINAL_UNSAFE, escape));
   return parts.join('');
 }
-/** A server's text as the CLI shows it: every secret of the request masked (as sent and as a JSON string body), one
-  * terminal-safe line of at most this many characters. So the failure's code and message after the CLI's own text
-  * (`serverText`), and the message alone in a fallback notice (`RemoteError.remoteMessage`). */
+/** A server's text as the CLI shows it: every secret of the request masked (as sent and as a JSON string body), as one
+  * terminal-safe line; of a longer one its first characters, this many, and an ellipsis. So the failure's code and
+  * message after the CLI's own text (`serverText`), and the message alone in a fallback notice
+  * (`RemoteError.remoteMessage`). */
 export const SERVER_TEXT_CHARACTERS = 512;
 export interface ServerFailure { readonly message: unknown; readonly secrets: readonly string[] }
 function masked(text: string, secrets: readonly string[]): string {

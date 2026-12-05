@@ -203,11 +203,13 @@ which lasts until the server is restarted or the service serves the earlier
 model again). The CLI decides by the code alone and reads nothing out of the
 server's text. `REASON` is then the server's own message and the code,
 `MESSAGE [embedding-held]`: the message as the CLI shows every server text,
-with the request's credential masked, as one terminal-safe line of at most 512
-characters; where the server sent no message the CLI's own words stand in its
-place. A search with `--mode semantic` or `--mode hybrid` is not asked again: it
-ends with status 6 and `chronicle: unavailable: Service temporarily unavailable;
-no automatic mutation retry was attempted. Server embedding-held: MESSAGE`.
+with the request's credential masked, as one terminal-safe line, of a longer
+one its first 512 characters and an ellipsis; where the server sent no message
+the CLI's own words stand in its place. A search with `--mode semantic` or
+`--mode hybrid` is not asked again: it ends with status 6 and `chronicle:
+unavailable: Service temporarily unavailable; no automatic mutation retry was
+attempted.`, followed by ` Server embedding-held: MESSAGE` where the server sent
+a message, as for every failure.
 
 A fallback costs two search operations in the place of one, each with what the
 CLI sends before a search (with a bearer token `GET /api/versions`; with a
