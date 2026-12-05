@@ -107,6 +107,27 @@ def rounds_summary(path):
     return out
 
 
+def rounds_by_band(path, bands):
+    """Of the timed rounds, per band of the scope's share ({band: [qid]}) and slot: the queries timed, the median
+    and the 95th percentile over them of the query's median over the rounds, and the mean blocks of the candidate
+    statement."""
+    after_warm_up = store.read_lines(path)[1:]
+    if not after_warm_up:
+        return None
+    place = {qid: index for index, qid in enumerate(after_warm_up[0]["queries"])}
+    out = {}
+    for name, members in bands.items():
+        places = [place[qid] for qid in members if qid in place]
+        if places:
+            out[name] = {"queries": len(places), "slots": {}}
+            for slot in rules.SLOTS:
+                per_query = [index_rules.median([one["slots"][slot][index]["ms"] for one in after_warm_up]) for index in places]
+                out[name]["slots"][slot] = {"median_ms": index_rules.median(per_query), "p95_ms": index_rules.percentile(per_query, 95),
+                                            "candidate_statement_blocks": mean([one["slots"][slot][index]["candidate_hit"] + one["slots"][slot][index]["candidate_read"]
+                                                                                for one in after_warm_up for index in places])}
+    return out
+
+
 def points(row):
     return "%.2f" % (POINTS * row["mean"])
 
@@ -219,7 +240,9 @@ def main():
                             "quality_by_share": {name: dict(quality=quality(per_setting, members, members), scope_pieces=[min(visible[order[index]] for index in members),
                                                                                                                           max(visible[order[index]] for index in members)])
                                                  for _, name in rules.SHARE_BANDS for members in [bands.get(name, [])] if members},
-                            "rounds": rounds_summary(os.path.join(directory, "scoped-rounds-%s.jsonl" % arguments.rounds_label))}
+                            "rounds": rounds_summary(os.path.join(directory, "scoped-rounds-%s.jsonl" % arguments.rounds_label)),
+                            "rounds_by_share": rounds_by_band(os.path.join(directory, "scoped-rounds-%s.jsonl" % arguments.rounds_label),
+                                                              {name: [order[index] for index in members] for name, members in bands.items()})}
     store.write_json(os.path.join(directory, "metrics.json"), result)
 
     print("**Checks.** The measure over the earlier saved answers: at 200 agreement@10 %.2f, %d with the exact ten, %d with none, S recall@10 %.2f; at 1,000: %.2f, %d, %d, %.2f. "
@@ -251,6 +274,14 @@ def main():
               % (", ".join(str(part["quality"][str(setting)]["asked_twice_answers_the_same"]) for setting in rules.SETTINGS), part["quality"][str(rules.PRODUCTION)]["queries"]))
         if part["rounds"]:
             timing_tables("Time, scoped", part["rounds"])
+            print("\n| Scope's share of the pieces | Queries timed | " + " | ".join("%s: median ms, 95th percentile ms, blocks of the candidate statement"
+                                                                                % ("200 again" if slot == rules.CONTROL else rules.slot_setting(slot)) for slot in rules.SLOTS) + " |")
+            print("|---|---:|" + "---:|" * len(rules.SLOTS))
+            for _, name in rules.SHARE_BANDS:
+                if name in part["rounds_by_share"]:
+                    band = part["rounds_by_share"][name]
+                    print("| %s | %d | %s |" % (name, band["queries"], " | ".join("%.1f, %.1f, %.0f" % (one["median_ms"], one["p95_ms"], one["candidate_statement_blocks"])
+                                                                               for one in (band["slots"][slot] for slot in rules.SLOTS))))
 
 
 if __name__ == "__main__":
