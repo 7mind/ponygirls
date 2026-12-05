@@ -17,7 +17,9 @@ amendments A5, A7, A11 and A12 of its section 12).
             Writes <student-dir>/choice.json once, with the identity of the chosen run's delivered directory.
 
 The benchmark's rule decides the choice (its interval over single queries); the clustered interval is reported
-beside. Nothing here needs a GPU. Standard output holds aggregates only.
+beside. Every command names the judge whose grades it reads (--judge, the key of the judge's own store:
+student_judge.py); the choice is by the grades of the judge it names, and records which. Nothing here needs a GPU.
+Standard output holds aggregates only.
 """
 
 import argparse
@@ -31,6 +33,7 @@ import measure
 import store
 import student_data
 import student_deliver
+import student_judge
 import student_runs
 
 GRADED = ("R", "T", "H")
@@ -117,16 +120,26 @@ def both_intervals(arm, baseline, clusters):
 
 # --- files ----------------------------------------------------------------------------------------------------------
 
-def grades_of(student):
+def grades_of(view):
+    """The grades of one judge's store ({(query id, piece id): grade}); `view`: the judge's data directory."""
     prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
-    return {(line["query_id"], line["piece_id"]): line["grade"] for line in store.read_lines(os.path.join(student, "judge", "grades.jsonl")) if line["prompt"] == prompt}
+    return {(line["query_id"], line["piece_id"]): line["grade"] for line in store.read_lines(os.path.join(view, "judge", "grades.jsonl")) if line["prompt"] == prompt}
+
+
+def judge_view(student, key):
+    """The data directory of a judge's own store and results; refused when the unit has no such judge."""
+    view = student_judge.view_of(student, key)
+    if not os.path.exists(os.path.join(view, "identity.json")):
+        raise SystemExit("refused: no store of a judge %s" % key)
+    return store.require_data_dir(view)
 
 
 def graded(arguments):
     student = store.require_data_dir(arguments.student_dir)
-    run = os.path.join(student, "runs", arguments.run)
-    grades = grades_of(student)
-    out = {"run": arguments.run, "slices": {}}
+    view = judge_view(student, arguments.judge)
+    run = os.path.join(view, "runs", arguments.run)
+    grades = grades_of(view)
+    out = {"run": arguments.run, "judge": arguments.judge, "slices": {}}
     for name in arguments.slices.split(","):
         pool = {(pair["query_id"], pair["piece"]): pair["piece_id"] for pair in store.read_lines(os.path.join(run, "pool", name + ".jsonl"))}
         pairs, not_pooled, not_stored, without_grade = set(), set(), set(), set()
@@ -170,7 +183,7 @@ def per_query_of(run):
     return out
 
 
-def measured(run, student, arm, clusters, synthetic_clusters):
+def measured(run, arm, clusters, synthetic_clusters):
     """The three measures of one arm in one measured run, each with both intervals, the zero-inclusive figure and
     the number of scored queries without a value; None when the run holds no ranking of the arm."""
     metrics = store.read_json(os.path.join(run, "results", "metrics.json"))
@@ -207,12 +220,12 @@ def measured(run, student, arm, clusters, synthetic_clusters):
     return out
 
 
-def shares(run, student, arms, clusters):
+def shares(run, student, view, arms, clusters):
     """A5's added figure, from the whole-corpus run: for the relevant sessions of the reserved corpus and for the
     others apart, the share an arm's top ten holds, each arm against the baseline over the queries of R and T that
     have such a session, with both intervals."""
     places, _ = student_runs.reserved_places(student, store.read_lines(os.path.join(run, "chronicle", "sessions.jsonl")))
-    grades = grades_of(student)
+    grades = grades_of(view)
     values = {kind: {arm: {} for arm in arms + [benchmark_eval.BASELINE]} for kind in ("of the reserved corpus", "of the other sessions")}
     for name in ("R", "T"):
         pool = {(pair["query_id"], pair["piece"]): pair["piece_id"] for pair in store.read_lines(os.path.join(run, "pool", name + ".jsonl"))}
@@ -243,13 +256,15 @@ def shares(run, student, arms, clusters):
 
 def read(arguments):
     data, student = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir)
-    whole, reserved_run = os.path.join(student, "runs", arguments.run), os.path.join(student, "runs", arguments.reserved)
+    view = judge_view(student, arguments.judge)
+    whole, reserved_run = os.path.join(view, "runs", arguments.run), os.path.join(view, "runs", arguments.reserved)
     for run in (arguments.run, arguments.reserved):
-        graded_record = os.path.join(student, "runs", run, "graded.json")
+        graded_record = os.path.join(view, "runs", run, "graded.json")
         if not os.path.exists(graded_record) or not store.read_json(graded_record)["holds"]:
             raise SystemExit("withheld: run %s has no record that every pair is graded (A7)" % run)
     clusters = clusters_of(data, student, arguments.scan)
-    out = {"written_at": utc_now(), "run": arguments.run, "reserved_run": arguments.reserved, "baseline": benchmark_eval.BASELINE, "models": {},
+    out = {"written_at": utc_now(), "run": arguments.run, "reserved_run": arguments.reserved, "judge": arguments.judge,
+           "judge_model": store.read_json(os.path.join(view, "identity.json")), "baseline": benchmark_eval.BASELINE, "models": {},
            "bootstrap": {"resamples": benchmark_eval.BOOTSTRAP_RESAMPLES, "seed": benchmark_eval.BOOTSTRAP_SEED}}
     arms = []
     for model in arguments.models.split(","):
@@ -259,12 +274,12 @@ def read(arguments):
             figures = {}
             for label, run in (("whole_corpus", whole), ("reserved", reserved_run)):
                 synthetic = {query["id"]: query["target_group"] for query in store.read_lines(os.path.join(run, "queries", "S.jsonl"))}
-                figures[label] = measured(run, student, arm, clusters, synthetic)
+                figures[label] = measured(run, arm, clusters, synthetic)
             out["models"][model][str(width)] = figures
             if figures["whole_corpus"] is not None:
                 arms.append(arm)
-    out["share_of_relevant_sessions_found"] = shares(whole, student, arms, clusters)
-    store.write_json(os.path.join(student, "runs", arguments.run, "results", "student.json"), out)
+    out["share_of_relevant_sessions_found"] = shares(whole, student, view, arms, clusters)
+    store.write_json(os.path.join(whole, "results", "student.json"), out)
     print(json.dumps(out, indent=1))
 
 
@@ -273,7 +288,10 @@ def choose(arguments):
     path = os.path.join(student, "choice.json")
     if os.path.exists(path):
         raise SystemExit("refused: a choice is recorded; it is recorded once")
-    figures = store.read_json(os.path.join(student, "runs", arguments.run, "results", "student.json"))
+    view = judge_view(student, arguments.judge)
+    figures = store.read_json(os.path.join(view, "runs", arguments.run, "results", "student.json"))
+    if figures["judge"] != arguments.judge:
+        raise SystemExit("refused: the figures were read from another judge's grades")
     recipes, seeds = arguments.recipes.split(","), [int(seed) for seed in arguments.seeds.split(",")]
     verdicts, per_seed = {}, {}
     for recipe in recipes:
@@ -295,10 +313,10 @@ def choose(arguments):
             raise SystemExit("refused: the chosen run's delivered directory is not as it was recorded before it was scored: %s" % json.dumps(differences))
         chosen = {"recipe": recipe, "seed": CHOSEN_SEED, "run": run, "delivered_identity": record["identity"],
                   "delivered_files": {name: entry["sha256"] for name, entry in record["files"].items()}}
-    out = {"recorded_at": utc_now(), "chosen": chosen, "recipes": verdicts, "seeds": {recipe: {str(seed): value for seed, value in values.items()} for recipe, values in per_seed.items()},
+    out = {"recorded_at": utc_now(), "chosen": chosen, "judge": arguments.judge, "judge_model": figures["judge_model"], "recipes": verdicts, "seeds": {recipe: {str(seed): value for seed, value in values.items()} for recipe, values in per_seed.items()},
            "rule": "the benchmark's three conditions at 256 for each seed (its interval over single queries); the mean over seeds of the primary difference at 256 on the reserved run at least %.1f; "
                    "among eligible recipes the largest mean primary difference at 256; the checkpoint of seed %d" % (MIN_RESERVED_PRIMARY_POINTS, CHOSEN_SEED),
-           "figures_read_from": os.path.join("runs", arguments.run, "results", "student.json")}
+           "figures_read_from": os.path.join("judges", arguments.judge, "runs", arguments.run, "results", "student.json")}
     store.write_json(path, out)
     print(json.dumps(out, indent=1))
 
@@ -308,17 +326,20 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     one = commands.add_parser("graded")
     one.add_argument("--student-dir", required=True)
+    one.add_argument("--judge", required=True, help="the key of the judge's store (student_judge.py key)")
     one.add_argument("--run", required=True)
     one.add_argument("--slices", required=True, help="comma-separated, of R,T,H")
     two = commands.add_parser("read")
     two.add_argument("--data-dir", required=True, help="the benchmark's data directory (the tuning queries' asking sessions)")
     two.add_argument("--student-dir", required=True)
+    two.add_argument("--judge", required=True)
     two.add_argument("--run", required=True)
     two.add_argument("--reserved", required=True)
     two.add_argument("--scan", required=True, help="the scan whose components are the families")
     two.add_argument("--models", required=True, help="comma-separated names the unit's models are kept under")
     three = commands.add_parser("choose")
     three.add_argument("--student-dir", required=True)
+    three.add_argument("--judge", required=True)
     three.add_argument("--run", required=True)
     three.add_argument("--train", required=True, help="the directory of the trained runs below the student directory")
     three.add_argument("--recipes", required=True, help="comma-separated, in the order that decides between equal ones")

@@ -26,11 +26,13 @@ def marks(conditions):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--student-dir", required=True)
+    parser.add_argument("--judge", required=True, help="the key of the judge whose grades the figures are of")
     parser.add_argument("--run", required=True)
     arguments = parser.parse_args()
     student = store.require_data_dir(arguments.student_dir)
+    figures = store.read_json(os.path.join(student, "judges", arguments.judge, "runs", arguments.run, "results", "student.json"))
     results = os.path.join(student, "runs", arguments.run, "results")
-    figures = store.read_json(os.path.join(results, "student.json"))
+    print("Judge: %s." % figures["judge"])
     for width in ("256", "128"):
         for label, title in RUNS:
             print("\n**%s dimensions, %s: difference to eg2-768 (95 %% interval; clustered interval)**\n" % (width, title))
