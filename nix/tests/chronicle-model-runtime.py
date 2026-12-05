@@ -1,6 +1,7 @@
 """Behavioral effectual/local-filesystem tests; no hub, GPU, or credentials required."""
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from types import SimpleNamespace
@@ -518,9 +520,13 @@ class ServedManifestReadinessTests(unittest.TestCase):
         self.status = 200
         self.stamps = [self.id]
         self.vectors = [[0.5, 0.5, 0.5, 0.5]]
-        # The stub's answer to a request that names other dimensions than the manifest's, as (status, vectors); None: the
-        # answer above, that of a server which takes no notice of the parameter.
+        # The stub's answer to a request that names other dimensions than the manifest's (`other`) and to one that names
+        # none where the manifest sends them (`unsaid`): (status, vectors) or (status, vectors, further headers); "close":
+        # the connection is closed without an answer; "hold": nothing is answered until the test releases the stub; None:
+        # the answer above, that of a server which takes no notice of the parameter.
         self.other = None
+        self.unsaid = None
+        self.release = threading.Event()
         self.requests = []
         test = self
 
@@ -552,10 +558,17 @@ class ServedManifestReadinessTests(unittest.TestCase):
                 if self.headers.get("Authorization") != "Bearer local-key":
                     self.answer(401, b'{"error":"Unauthorized"}', [])
                 else:
-                    status, vectors = (test.status, test.vectors) if test.other is None or asked.get("dimensions") in (None, test.dimensions) else test.other
+                    named = asked.get("dimensions")
+                    special = test.unsaid if named is None and test.sent else test.other if named not in (None, test.dimensions) else None
+                    if special in ("close", "hold"):
+                        if special == "hold":
+                            test.release.wait(60)
+                        self.close_connection = True
+                        return
+                    status, vectors, *further = (test.status, test.vectors) if special is None else special
                     data = [{"index": index, "object": "embedding", "embedding": vector} for index, vector in enumerate(vectors)]
                     body = vectors if isinstance(vectors, bytes) else json.dumps({"object": "list", "data": data, "model": "answer-marker"}).encode()
-                    self.answer(status, body, [("Content-Type", "application/json"), *(("X-Embedding-Space", stamp) for stamp in test.stamps)])
+                    self.answer(status, body, [("Content-Type", "application/json"), *(("X-Embedding-Space", stamp) for stamp in test.stamps), *(further[0] if further else [])])
 
             def log_message(self, *args):
                 pass
@@ -565,10 +578,11 @@ class ServedManifestReadinessTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
+        self.addCleanup(lambda: self.release.set())
         self.url = f"http://127.0.0.1:{server.server_port}"
 
     def write(self, native=8, matryoshka=(8, 4), **space):
-        self.dimensions = space["dimensions"]
+        self.dimensions, self.sent = space["dimensions"], space["sendDimensions"]
         details = {"name": "Synthetic model", "weights": runtime.identity(self.spec), "runtime": "stub", "dtype": "bfloat16", "pooling": "mean",
                    "maxInputTokens": 8192, "nativeDimensions": native, "matryoshka": list(matryoshka)}
         document = {"format": "embedding-manifest-v1", "model": "served-model", "revision": "revision-of-the-readiness-test", **space,
@@ -602,11 +616,12 @@ class ServedManifestReadinessTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
         self.assertEqual(self.requests, [("GET", "/health", None), ("GET", "/v1/models", None), ("GET", "/v1/embeddings/manifest", None), ("POST", "/v1/embeddings", probe),
                                          ("POST", "/v1/embeddings", {**probe, "dimensions": 8})])
-        # A manifest whose dimensions are sent: the probe names them, as the services' client does.
+        # A manifest whose dimensions are sent: the probe names them, as the services' client does; then the same text is
+        # asked for without them, which for a manifest that sends none the probe itself was; then for another width.
         self.write(dimensions=4, sendDimensions=True)
         self.served, self.stamps = self.manifest.read_bytes(), [self.id]
         self.assertEqual(self.with_manifest().returncode, 0)
-        self.assertEqual(self.requests[-2:], [("POST", "/v1/embeddings", {**probe, "dimensions": 4}), ("POST", "/v1/embeddings", {**probe, "dimensions": 8})])
+        self.assertEqual(self.requests[3:], [("POST", "/v1/embeddings", {**probe, "dimensions": 4}), ("POST", "/v1/embeddings", probe), ("POST", "/v1/embeddings", {**probe, "dimensions": 8})])
 
     def test_the_other_width_ready_asks_for_is_a_matryoshka_width_or_half_the_manifests(self):
         def asked(dimensions, native, matryoshka):
@@ -650,6 +665,74 @@ class ServedManifestReadinessTests(unittest.TestCase):
                 self.other = (200, vectors)
                 result = self.with_manifest()
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_a_server_that_answers_a_request_without_dimensions_with_another_width_than_a_sent_manifests_is_not_ready(self):
+        # A manifest that states the native width wrongly: 4 called native and sent, of a model whose vectors have 8. The
+        # launcher cuts nothing for it, the probe that names 4 gets 4, and a request that names none gets 8 under the stamp.
+        wide = [0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]
+        self.write(native=4, matryoshka=[4], dimensions=4, sendDimensions=True)
+        self.served, self.stamps, self.unsaid, self.other = self.manifest.read_bytes(), [self.id], (200, [wide]), (400, b"{}")
+        self.not_ready("the server answered a request without dimensions with a vector of 8 components, under a manifest of 4 dimensions")
+        self.assertEqual([body for _, _, body in self.requests[3:]], [{**self.requests[3][2], "dimensions": 4}, {name: value for name, value in self.requests[3][2].items() if name != "dimensions"}])
+        self.unsaid = (200, [[0.5, 0.5, 0.5, 0.5], [1.0, 0.0, 0.0]])
+        self.not_ready("the server answered a request without dimensions with a vector of 3 components, under a manifest of 4 dimensions")
+        # Judged as the request for another width is: a refusal, the manifest's width and an answer without a vector pass.
+        for unsaid in ((400, [wide]), (404, b"answer-marker"), (503, b""), (200, [[0.5, 0.5, 0.5, 0.5]]), (200, []), (200, b"answer-marker"), None):
+            with self.subTest(unsaid):
+                self.unsaid = unsaid
+                result = self.with_manifest()
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assertEqual([body.get("dimensions") for _, _, body in self.requests[3:]], [4, None, 2])
+        # A manifest that sends no dimensions is not asked a second time without them: `unsaid` is never answered.
+        self.write(dimensions=4, sendDimensions=False)
+        self.served, self.stamps, self.unsaid, self.other = self.manifest.read_bytes(), [self.id], (200, [wide]), None
+        self.assertEqual(self.with_manifest().returncode, 0)
+        self.assertEqual([body.get("dimensions") for _, _, body in self.requests[3:]], [None, 8])
+
+    NO_ANSWER = {"other": "the server did not answer a request for 8 dimensions within the probe's bound",
+                 "unsaid": "the server did not answer a request without dimensions within the probe's bound"}
+
+    def test_a_connection_closed_without_an_answer_to_a_request_for_another_width_or_without_dimensions_is_not_ready(self):
+        self.other = "close"
+        self.not_ready(self.NO_ANSWER["other"])
+        self.write(dimensions=4, sendDimensions=True)
+        self.served, self.stamps, self.other, self.unsaid = self.manifest.read_bytes(), [self.id], None, "close"
+        self.not_ready(self.NO_ANSWER["unsaid"])
+
+    def test_the_bound_of_a_wait_is_sixty_seconds(self):
+        self.assertEqual(runtime.PROBE_SECONDS, 60)
+        self.assertEqual(inspect.signature(runtime.confirm_served).parameters["wait"].default, runtime.PROBE_SECONDS)
+
+    def test_no_answer_in_time_to_a_request_for_another_width_or_without_dimensions_is_not_ready(self):
+        # The production bound of a wait is PROBE_SECONDS (the test above); the same code is run here with a bound of one
+        # second, after which and not before it gives the server up.
+        self.write(dimensions=4, sendDimensions=True)
+        self.served, self.stamps = self.manifest.read_bytes(), [self.id]
+        configuration = {"manifest": {"document": str(self.manifest), "middleware": str(middleware_path), "hfOverrides": {}}}
+        for held, fault in self.NO_ANSWER.items():
+            with self.subTest(held):
+                self.other, self.unsaid = None, None
+                setattr(self, held, "hold")
+                self.release = threading.Event()
+                started = time.monotonic()
+                with self.assertRaises(runtime.ModelError) as raised:
+                    runtime.confirm_served(self.url, "local-key", *runtime.checked_manifest(configuration, self.spec), wait=1)
+                waited = time.monotonic() - started
+                self.release.set()
+                self.assertEqual(str(raised.exception), "Model readiness failed: " + fault)
+                self.assertGreaterEqual(waited, 1)
+
+    def test_a_redirect_of_a_request_for_another_width_or_without_dimensions_is_refused_as_every_redirect_is(self):
+        # A redirect is no refusal: `ready` follows none, for these requests as for every other, with or without a target.
+        self.write(dimensions=4, sendDimensions=True)
+        self.served, self.stamps = self.manifest.read_bytes(), [self.id]
+        for held in ("unsaid", "other"):
+            for headers in ([("Location", self.url + "/v1/embeddings")], []):
+                with self.subTest(f"{held} {headers}"):
+                    self.other, self.unsaid = None, None
+                    setattr(self, held, (307, b"", headers))
+                    result = self.with_manifest()
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", "Chronicle model runtime failed: Loopback model readiness endpoint unexpectedly redirected\n"))
 
     def test_without_a_manifest_ready_asks_neither(self):
         self.served, self.stamps, self.vectors = None, [], []
