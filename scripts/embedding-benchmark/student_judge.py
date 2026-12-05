@@ -11,15 +11,22 @@ measure.py are used unchanged, with --data-dir <the view>.
     view   makes the view of a judge for a run (once a run; the judge's directory once). The view of the judge that
            made the benchmark's grades (every run of <data-dir>/judge/runs.jsonl names its identity) starts from
            the unit's copy of the benchmark's store (<student-dir>/judge/); any other judge's store starts empty.
-    grade  grades the pooled pairs of a run into the judge's own store: judge.py's main, unchanged, on the view.
-           Refused when the view is of another model than --model-dir. Needs vLLM and one GPU.
+    options
+           gives the judge of a view its loading options (local_llm: what the engine needs to load and run that
+           model, not what it is asked): <view>/options.json, a checked copy of --file. Options that differ from
+           the view's replace them only while the judge's store holds no grade: the grades of a store are of one
+           way of loading the model.
+    grade  grades the pooled pairs of a run into the judge's own store: judge.py's main on the view, with the
+           view's options. Refused when the view is of another model than --model-dir or has no options. Needs
+           vLLM and the GPUs the options ask for.
     same   counts the pairs that are both in the judge's own store and in the benchmark's store, and how many of
            them have the same grade: of all such pairs, and of those that each store got for itself after the
            unit's copy was made (the benchmark's store grows by other units' runs; nothing is merged).
 
 A judge model's own loading options (an engine's tokenizer mode for a model family, for one) have their place
-beside its identity, <view>/options.json, read by `grade` and named in the judge's run record; nothing reads such
-a file yet: the harness's LocalModel takes no option, and none is built until a second judge is confirmed.
+beside its identity, <view>/options.json: written by `options`, read by `grade`, and held by each record of the
+judge's runs (judge/runs.jsonl). The options of the judges the campaign uses are in judge-options/ beside this
+file, by the model directory's name.
 
 Standard output holds names, digests and counts.
 """
@@ -114,13 +121,34 @@ def same(arguments):
     print(json.dumps(dict(same_grades(ours, theirs, len(copied)), lines_copied=len(copied))))
 
 
+def options_path(directory):
+    return os.path.join(directory, "options.json")
+
+
+def options(arguments):
+    student = store.require_data_dir(arguments.student_dir)
+    directory = checked_view(student, arguments.model_dir)
+    wanted = local_llm.read_options(arguments.file)
+    path = options_path(directory)
+    grades = len(store.read_lines(os.path.join(directory, "judge", "grades.jsonl")))
+    had = os.path.exists(path)
+    if had and store.read_json(path) != wanted and grades:
+        raise SystemExit("refused: the view has other options, and its store holds %d grades made with them" % grades)
+    if not had or store.read_json(path) != wanted:
+        store.write_json(path, wanted)
+    print(json.dumps({"judge": os.path.basename(directory), "options": wanted, "the_view_had_options": had, "grades_in_the_store": grades}))
+
+
 def grade(arguments):
     import judge
     student = store.require_data_dir(arguments.student_dir)
     directory = checked_view(student, arguments.model_dir)
     if not os.path.isdir(os.path.join(directory, "runs", arguments.run)):
         raise SystemExit("refused: the judge's view has no run %s" % arguments.run)
-    sys.argv = ["judge.py", "--data-dir", directory, "--run", arguments.run, "--slices", arguments.slices, "--model-dir", arguments.model_dir]
+    if not os.path.exists(options_path(directory)):
+        raise SystemExit("refused: the judge's view has no loading options (give them with `options`)")
+    sys.argv = ["judge.py", "--data-dir", directory, "--run", arguments.run, "--slices", arguments.slices, "--model-dir", arguments.model_dir,
+                "--options", options_path(directory)]
     judge.main()
 
 
@@ -143,11 +171,15 @@ def main():
     four.add_argument("--data-dir", required=True)
     four.add_argument("--student-dir", required=True)
     four.add_argument("--model-dir", required=True)
+    five = commands.add_parser("options")
+    five.add_argument("--student-dir", required=True)
+    five.add_argument("--model-dir", required=True)
+    five.add_argument("--file", required=True, help="the file of the judge model's loading options")
     arguments = parser.parse_args()
     if arguments.command == "key":
         print(judge_key(local_llm.identity(arguments.model_dir)))
     else:
-        {"view": view, "grade": grade, "same": same}[arguments.command](arguments)
+        {"view": view, "grade": grade, "same": same, "options": options}[arguments.command](arguments)
 
 
 if __name__ == "__main__":

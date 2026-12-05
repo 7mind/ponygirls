@@ -284,7 +284,7 @@ def write(arguments):
     texts_of = [("equal to a query of slice S", synthetic_texts), ("equal to a query of the tuning split", tuning_texts), ("equal to a written training query", training_texts),
                 ("equal to a query of the other new slice", folded_texts(other_path) if os.path.exists(other_path) else set())]
     started = time.monotonic()
-    model = local_llm.LocalModel(arguments.model_dir)
+    model = local_llm.LocalModel(arguments.model_dir, local_llm.PLAIN_OPTIONS)
     loaded = time.monotonic()
     written, pending, counts = {}, drawn, {}
     for attempt, sampling in (("first", benchmark_eval.WRITER_FIRST), ("second", benchmark_eval.WRITER_SECOND)):
