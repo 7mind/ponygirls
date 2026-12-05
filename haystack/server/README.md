@@ -81,10 +81,11 @@ The third read operation is the unified search, `POST /api/v1/find` using genera
 `FindRequest` (`../docs/query.md` §7, `../docs/api.md` "Unified search"): the browse
 language with the directive `mode:`, whose search texts match by words, by meaning
 or by either. For a query with search text and no directive the server itself
-chooses hybrid when it offers it and otherwise answers lexically and says why; a
-mode the query names is served or typed unavailable as above. It asks the embedding
-endpoint for one query vector for each distinct search text, and for none when the
-query has no search text or its mode is lexical.
+chooses the mode of the first page: hybrid when it offers it, and lexical, with the
+reason in the answer, when it offers none or a query embedding fails. A mode that a
+directive or a cursor names is served or typed unavailable as above, never replaced.
+It asks the embedding endpoint for one query vector for each distinct embedding
+text, and for none when the query has no search text or its mode is lexical.
 `includeMetadata` explicitly approves title/description/tags.
 `approvedFieldPrefixes` are RFC6901 pointers rooted at fields; `[]` approves no
 field leaves, `[""]` deliberately approves all string leaves. Do not approve
@@ -269,23 +270,26 @@ and start-up project of one revision is held by `StorageContract` on the three s
 ### The unified search on PostgreSQL
 
 `find` (`ItemRepository.find`, the route `POST /api/v1/find`) is one transaction of `PostgresItemRepository.find`
-whose first statement is `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`: every statement after it
-reads the state that statement saw, so the nearest sets, the selection, the order, `total`, `pending` and the
+whose first statement, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, sets the transaction's mode:
+the statements after it read one snapshot, so the nearest sets, the selection, the order, `total`, `pending` and the
 evidence of an answer are of one state, and nothing is asked again at delivery. `PostgresFind`, which has the
-statements, refuses a connection that is in no such transaction (`PostgresFindTest`, case X1). The values of a query,
+statements, refuses a connection whose transaction is neither repeatable read nor serializable (`PostgresFindTest`,
+case X1); it does not check that the transaction only reads. The values of a query,
 the keys and contributions of the nearest sets and a cursor's position are bound values of closed templates. Its
 statements:
 
 - for a semantic or hybrid answer, for each page of 100 hits of each search text: the index's own statements on the
   same connection (`PostgresRetrieval.reads(c)`: a bounded count that decides between the exact and the approximate
-  scan, then the semantic page), and one statement that says of the page's records whether the store holds the
-  revision of each hit and whether the record's current revision passes the search text's context;
+  scan, then the semantic page, before which the approximate scan sets its four `hnsw` settings for the
+  transaction), and, unless the page of hits is empty, one statement that says of the page's records whether the
+  store holds the revision of each hit and whether the record's current revision passes the search text's context;
 - one statement for the page. The nearest sets are joined to the items as bound arrays; a search text is true by
   its words, by its join or by either; everything else of the query is compiled as `PostgresSearch` compiles it for
   `search`. In relevance order it scores, counts and orders the whole selection and returns one page of summaries; in
   a column order it is the statement of `search` over that selection;
-- with evidence, one statement over the page's records only: the beginning of each description, and the stored text
-  of those that matched by their words. No other statement reads a description or a stored text.
+- with evidence, unless the page is empty, one statement over the page's records only: the beginning of each
+  description, and the stored text of those that matched by their words. No other statement reads a description or
+  a stored text.
 
 A query without search text and a lexical one run the page's statement (and the evidence's) alone and call no member
 of the index. **How many pages** a nearest set takes is as on ClickHouse ("The unified search" below): one where
@@ -323,9 +327,9 @@ shares, one in twenty archived, with two or three chunks each (title, descriptio
 What the figures show:
 
 - **The statements of `find` itself cost what `search` costs.** Attribute terms and a lexical query in column order
-  are within 8 % of `search`; relevance order, which scores and counts the whole selection, took 10 to
-  45 % more than the column statement at 20 000 records (184 against 167 ms, 68.5 against 47.7 ms); evidence added
-  at most about 1 ms.
+  are within 8 % of `search`; relevance order, which scores and counts the whole selection, took 68.5 ms against
+  49.3 ms in column order for the same call (`mode:lexical type:decision deploy`, 20 000 records); evidence added at
+  most about 1 ms.
 - **A semantic or hybrid find costs the index's statements.** One pass with every statement timed by `auto_explain`
   (instrumented, so slower than the table), `type:decision deploy` at 20 000 records: the index's bounded count 554 ms,
   its semantic page by the exact scan 548 ms, the verdicts 0.45 ms, the page's statement 48.7 ms. At 1 000 records
@@ -341,7 +345,7 @@ What the figures show:
   index's approximate scan over these vectors (`shared/retrieval-postgres/README.md`, "Worker and queries");
   `../docs/query.md` §7.4 states it as a limit of a nearest set.
 
-Not measured: vectors of a model's dimensions, with which the index's two statements cost more than with four;
+Not measured: vectors of a model's dimensions;
 whether the approximate scan returns as few hits over a model's vectors; a query of eight search texts with ten
 pages each, the most a find reads; `find` through the route, with the query embeddings; concurrent requests; a store
 above 20 000 records.

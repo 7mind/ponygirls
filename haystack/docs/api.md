@@ -61,8 +61,8 @@ large. `unavailable` (503) may succeed later and is to be sent again, a write un
 its request id: the store was away, or did not finish in time (PostgreSQL's
 statement and queue timeouts; on ClickHouse a unit of work of 60 seconds). A read
 that is too slow for the store's time bound by what it reads (a `search`,
-`complete` or `values` over a very large store) is answered `unavailable` each
-time, as a statement that always times out is.
+`find`, `complete` or `values` over a very large store) is answered
+`unavailable` each time, as a statement that always times out is.
 
 ## Independent account API
 
@@ -173,7 +173,9 @@ server's response; upgrade clients with the server.
 is (bearer or session cookie), and the identity is checked once more before
 delivery. `FindRequest`:
 
-- `query`: the query text. `limit`: 1 to 100. `cursor`: null, or the cursor of
+- `query`: the query text. `limit`: 1 to 100, judged as the request's codec
+  reads it (the model's 32-bit integer; the pinned codec narrows a larger JSON
+  number, as for `search` and `retrieve`). `cursor`: null, or the cursor of
   the page before, of a request with the same `query`, `limit`, `sort` and
   `preferRelevance`.
 - `sort`: the column order, `SearchSort(field,direction)` with the fields and
@@ -193,14 +195,15 @@ delivery. `FindRequest`:
   entries, at most two `FindEvidence(kind,field,pointer,revision,excerpt,cutBefore,cutAfter,marks)`
   with `kind` `Words` or `Meaning` and `marks` as half-open UTF-16 ranges of
   `excerpt`; otherwise `description` is absent and `evidence` empty.
-- `cursor`: present exactly when records follow the page.
+- `cursor`: present exactly when records follow the page; `query.md` §7.6 says
+  what it binds and its two limits.
 - `mode`: the mode that answered, absent for a query without search text.
   `defaulted`: the query has search text and no directive, so the server chose
   the mode. `fallbackReason`: present when a defaulted answer is lexical because
   hybrid could not be served: one of the two fixed messages above.
 - `relevanceOrdered`: whether the answer is in relevance order. `total`: present
   exactly then, the number of records the query selects. `nearestPerText`:
-  present exactly when the mode is semantic or hybrid, how many records a
+  present exactly when the mode is semantic or hybrid, the most records a
   nearest set holds (100). `pending`: as `RetrieveResult.pending`, the largest
   count over the query's search texts; `"0"` when the mode is lexical or absent.
 
@@ -219,15 +222,15 @@ without search text, and one in lexical mode, calls no model.
 | 200 | | `FindResult` |
 | 400 | `invalid-query` | a diagnostic of the language or of the directive, or a semantic or hybrid query beyond 8 search texts or 2048 UTF-16 code units in one; with spans |
 | 400 | `invalid-cursor` | a cursor that is malformed, of `search`, or of another request or mode |
-| 400 | `bad-envelope` | a body that is no `FindRequest`; `limit` outside 1 to 100; an invalid `sort`; a URL query parameter |
-| 503 | `unavailable` | one of the two fixed messages, for a mode a directive or a cursor names |
+| 400 | `bad-envelope` | a body that is no `FindRequest`; `limit` outside 1 to 100; an invalid `sort`; a URL query parameter; another content type than `application/json` |
+| 503 | `unavailable` | one of the two fixed messages, for a mode a directive or a cursor names; any failure without a code of its own, with the message `unavailable` |
 
 Credentials, origin, version, rate limit and body size are answered as on every
 route (401, 403, 400 `version-mismatch`, 429, 413), and a failure of the store
 as for `search`. The decisions are made in this order and the first refusal is
-the answer: `limit` and `sort`, the query, the cursor, the bounds of a semantic
-or hybrid query, whether the named mode is offered, the query embeddings, the
-store.
+the answer: `limit` and `sort`, the query, the cursor, the mode, the bounds of
+a semantic or hybrid query, whether the named mode is offered, the query
+embeddings, the store.
 
 A hybrid answer with evidence, as the native executable gave it in the transport
 suite (`harbour` without a directive, `limit` 1; the first of three records, found
@@ -239,9 +242,9 @@ by its words and as the nearest):
 
 `POST /api/v1/find-analyze` takes `QueryRequest` (`caret` is not used) and
 answers `AnalyzeResult`: the diagnostics of the unified language for the query,
-`valid` when there is none. It is authenticated as `query/analyze`, reads no
-store and calls no model, and does not report the bounds of a semantic or
-hybrid query. `query/analyze` and `complete` do not know the directive.
+`valid` when there is none. It is authenticated as every route is, reads no
+item and no index, calls no model, and does not report the bounds of a semantic
+or hybrid query. `query/analyze` and `complete` do not know the directive.
 
 The access log's `route` label of the two routes is `find` and `find-analyze`.
 

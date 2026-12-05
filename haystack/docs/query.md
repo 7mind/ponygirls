@@ -23,13 +23,18 @@ atom        := word | quoted-string | predicate
   diagnostic, not match-all. Only an entirely empty/whitespace query browses
   (all eligible items, keyset order).
 
-`search`, `query/analyze` and `complete` read this language. `find` and
-`find-analyze` read it with one addition, the directive `mode:` (§7); to the
-first three a `mode:` token is an unknown attribute.
+`search` and `query/analyze` read this language and refuse a `mode:` token as
+an unknown attribute; `complete` completes a fragment of it and does not suggest
+the directive. `find` and `find-analyze` read it with one addition, the
+directive `mode:` (§7).
 
 ### Browser editor
 
-The browser uses this same language in one query field. Project, tag, and
+The browser's one query field takes the unified language of §7, this language
+with the directive `mode:`: a changed query is checked by `find-analyze` before
+it is applied, and `find` runs it. `complete` completes the names and values of
+attributes; the directive, which `complete` does not know, is completed by the
+dashboard itself. Project, tag, and
 archive constraints are expression predicates, not separate filter controls.
 Completion, clear, and typing edit the draft; only **Search** applies it. The
 submitted expression is the exact visible applied text, without hidden scopes.
@@ -151,7 +156,9 @@ predicates — every authenticated user reads everything.
   inserts/moves before the boundary can be missed; a previously emitted row
   moved after it can recur; removed or newly ineligible rows disappear.
   Duplicate-free/exhaustive traversal is guaranteed only for an unchanged
-  result set. The UI restarts browsing after writes/change notifications.
+  result set. After a change notification the dashboard reloads an untouched
+  first page of a list in column order; an answer in relevance order announces
+  the change and is reloaded when the reader asks.
   Cursors are positions, not authorization tokens or snapshot handles.
 - Explicit project scope parameter intersects query predicates; it restricts
   candidates, never the permitted project of link targets.
@@ -183,7 +190,9 @@ above. The wire types and the statuses are in [api.md](api.md). `search`,
 
 `mode:lexical`, `mode:semantic` or `mode:hybrid` is one word token: name and
 value are compared without case, the value is unquoted and in the same token.
-White space or an end of the query stands on both sides of it. It is an operand
+One of the lexer's four separators (space, tab, line feed, carriage return) or
+an end of the query stands on both sides of it; a no-break space does not
+separate it. It is an operand
 of the query's top-level conjunction, and that top level has no `OR`; it is not
 inside parentheses and not under `NOT` or `-`. A query has at most one.
 `(type:fact OR type:decision) deploy mode:lexical` is valid;
@@ -209,9 +218,9 @@ is `missing value for 'tag:'` (in `search` it is the tag's value);
 `tag:"mode:lexical"` and `tag:mode:lexical` are that tag in both.
 
 `POST /api/v1/find-analyze` answers these diagnostics and those of §1 for a
-query, and `valid` when there is none. It reads no store and calls no model,
-and it does not report the bounds of §7.3, which depend on the mode that
-answers.
+query, and `valid` when there is none. It reads no item and no index and calls
+no model, and it does not report the bounds of §7.3, which depend on the mode
+that answers.
 
 ### 7.2 Search texts
 
@@ -291,23 +300,25 @@ taken. In `deploy type:fact -draft` the context of `deploy` is `type:fact`,
 `NOT draft` and the archive default; in `deploy OR archived:all` the text has
 no context, which every record satisfies.
 
-The *nearest set* of a search text is the 100 records nearest in meaning to its
-embedding text whose current revision satisfies its context, nearest first. It
-is read from the index's semantic ranking in pages of 100 hits. The index
-applies the context's `project:`, `type:`, `status:`, `importance:` and
-`human-attention:` terms and the archive scope itself; every other member of the
-context is checked on each hit's record, and the reading goes on until 100
-records pass, a page is short or the ranking ends. A record the ranking returns
-twice is taken once.
+The *nearest set* of a search text is up to 100 records: the nearest in meaning
+to its embedding text whose current revision satisfies its context, nearest
+first. It is read from the index's semantic ranking in pages of 100 hits. The
+index is given as filters the members of the context that are themselves a
+`project:`, `type:`, `status:`, `importance:` or `human-attention:` term (up to
+64), and whether the query has an archive selector. Every member of the context
+is then checked on the current record of each hit, and the reading goes on until
+100 records pass, a page is short or the ranking ends. A record the ranking
+returns twice is taken once.
 
 - **What is ranked.** What the corpus policy puts into the index: title,
   description and tags where it includes metadata, and the string values of
   `fields` it approves. A hit can be of an earlier revision than the record's
   current one; the context is evaluated on the current revision.
-- **The window.** The index ranks at most 1 000 records for one search text.
-  Where more indexed records are in the scope of the index's own filters, the
-  nearest set is chosen among the 1 000 nearest and can hold fewer than 100
-  although more records would qualify.
+- **The window.** The index ranks at most 1 000 records for one search text,
+  under its filters alone. Records the context then drops take places among
+  them (with an archive selector the index ranks archived and other records
+  alike, whatever the selector asks for), so a nearest set can hold fewer than
+  100 records although more would qualify.
 - **The approximate scan.** On PostgreSQL the window is the exact nearest 1 000
   while at most 20 000 published chunks are in the query's scope. Above that
   the index's approximate scan (HNSW) chooses it: it can miss records, and it
@@ -315,11 +326,12 @@ twice is taken once.
   20 000 records with four-dimensional synthetic vectors,
   `../server/README.md`, "The unified search on PostgreSQL"). The index on
   ClickHouse has no approximate scan.
-- **`pending`.** The answer's `pending` is the largest count, over the query's
-  search texts, of records in the index's scope whose current revision is not
-  published; 0 when no nearest set was read.
-- **A hit without its record.** A hit whose record or revision the store does
-  not hold fails the answer as `unavailable`; it is never dropped.
+- **`pending`.** The answer's `pending` is the largest `pending` the index
+  reports for the query's search texts (records without a usable current
+  publication under the active profile, as for `retrieve`); 0 when no nearest
+  set was read.
+- **A hit without its record.** A record's first hit whose revision the store
+  does not hold fails the answer as `unavailable`.
 
 On PostgreSQL and ClickHouse the nearest sets, the selection, the order,
 `total`, `pending` and the evidence of one answer are of one state of the
@@ -354,13 +366,16 @@ query has at least one search text; otherwise in the column order, selected by
 A cursor of `find` is opaque and binds the exact query text, the limit, the
 sort field and direction, `preferRelevance`, the kind of order, the mode that
 answered and, for a defaulted lexical answer, its reason. `evidence` is not
-bound. A cursor that fits none of these, or a cursor of `search`, is
-`invalid-cursor`, and `search` refuses a cursor of `find`. The cursor is
-checked before a model is called or the store is read.
+bound. A cursor that fails any of these checks, a malformed one, or a cursor of
+`search`, is `invalid-cursor`, and `search` refuses a cursor of `find`. The
+cursor is checked before a model is called or the store is read.
 
 - A relevance cursor holds the score, the modification time and the key of the
-  page's last record; the next page holds the records after that position in
-  relevance order. A column cursor continues as in §6.
+  page's last record. For a cursor the server issued, the next page holds the
+  records after that position in relevance order; a column cursor continues as
+  in §6. Two limits: a record whose modification time lies outside the years
+  0001 to 9999 gets a cursor that is refused, and on PostgreSQL a hand-made
+  position finer than a microsecond is compared after rounding.
 - Pages are live views, as in §6: between two pages records and nearest sets
   can change, so a record can be missed or met twice. A relevance page that
   begins after the last record is empty and carries `total`.
@@ -374,8 +389,8 @@ checked before a model is called or the store is read.
 
 Requested by the request's `evidence` and computed for the records of the page.
 Without it a record's `evidence` is empty and its `description` absent. With it
-every record carries `description`, the first 240 UTF-16 code units of its
-description and `cut`, whether the description goes on, and at most two
+every record carries `description`, up to 240 UTF-16 code units from the start
+of its description and `cut`, whether the description goes on, and at most two
 entries, in this order:
 
 - `Words`, in lexical and hybrid mode, when the record matches a search text by
@@ -384,16 +399,17 @@ entries, in this order:
   entry is for the first segment that holds the most distinct words of that
   search text. `field` and `pointer` name it as the index names a chunk
   (`title` `/title`, `description` `/description`, `tags` `/tags/<index>`,
-  `fields` with the RFC 6901 pointer under `fields`); `revision` is the current
-  revision. The excerpt begins 60 code units before the first run of letters,
-  digits and marks that holds a word of the search text, or at the segment's
-  start, and has at most 240 code units. `marks` are those runs inside the
-  excerpt, as half-open UTF-16 ranges of the excerpt, ascending.
+  `fields` with the RFC 6901 pointer under `fields`, empty for a string at the
+  root of `fields`); `revision` is the current revision. The excerpt begins 60
+  code units before the first run of letters, digits and marks that holds a word
+  of the search text, or at the segment's start, and has at most 240 code units.
+  `marks` are the parts of those runs that lie inside the excerpt, as half-open
+  UTF-16 ranges of the excerpt, ascending.
 - `Meaning`, in semantic and hybrid mode, when the record is in a nearest set:
   for the first such search text. It is the chunk of the hit that put the record
-  there: its `field` and `pointer`, the revision the hit is of (which can be
-  earlier than the current one), the first 240 code units of the chunk's text,
-  and no marks.
+  there: its `field` and `pointer` (empty for a hit without one), the revision
+  the hit is of (which can be earlier than the current one), up to 240 code
+  units from the start of the chunk's text, and no marks.
 
 `cutBefore` and `cutAfter` say that the string begins before the excerpt and
 goes on after it (for `Meaning`: that the chunk begins after its string's start,
