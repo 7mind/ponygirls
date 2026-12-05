@@ -305,54 +305,34 @@ await check("a further page discarded because an artifact was opened from a row 
   await continues(page);
 });
 
-await check("an answer discarded because the address left the list settles nothing: on return the list, and a ranked query that the reader had submitted, are requested again, once", async (page) => {
-  const upload = () => page.getByRole("heading", { name: "Upload", exact: true }).waitFor();
-  const handled = () => page.evaluate(() => window.__answers.records.filter((record) => record.hashchange !== undefined).length);
-  // What the list shows after Back to its address, and the requests that the return made.
-  const onReturn = async (request, what) => {
-    const requests = await sent(page, request);
-    const before = await handled();
-    await page.goBack();
-    await settled(page, "the list's address, handled", page.waitForFunction((count) => window.__answers.records.filter((record) => record.hashchange !== undefined).length > count, before));
-    await idleList(page, "artifacts");
-    return `${what}: ${await statusText(page)}, ${(await names(page)).length} artifacts, ${await sent(page, request) - requests} requests on return`;
-  };
-  // Leaves the list in the task that completes the held answer, for an address that shows `elsewhere`, and comes back.
-  const leaveAndReturn = async (request, expression, next, elsewhere, where) => {
+await check("an answer discarded because the address left the list settles nothing: the list loads when it is shown again, and a ranked query, which has no result then, waits for Search", async (page) => {
+  // Leaves the list for the Upload view in the task that completes the held answer, and comes back: what the list
+  // shows then, and the requests that the return made.
+  const leaveAndReturn = async (request, expression) => {
     await hold(page, request);
     await apply(page, expression);
     await held(page);
-    await releaseAt(page, next);
-    await elsewhere();
+    await releaseAt(page, "#/upload");
+    await page.getByRole("heading", { name: "Upload", exact: true }).waitFor();
     const withoutMatches = (await records(page)).some((record) => record.address === "#/upload" && record.empty);
-    return await onReturn(request, `${expression}, left for ${where}`) + (withoutMatches ? ", after a list without matches was shown" : "");
+    const requests = await sent(page, request);
+    await page.goBack();
+    await idleList(page, "artifacts");
+    return `${expression}: ${await statusText(page)}, ${(await names(page)).length} artifacts, ${await sent(page, request) - requests} requests on return` +
+      (withoutMatches ? ", after a list without matches was shown" : "");
   };
-  const outcomes = [await leaveAndReturn("ListArtifacts", "mode:catalogue alpha", "#/upload", upload, "the Upload view"),
-    await leaveAndReturn("Search", "mode:lexical alpha", "#/upload", upload, "the Upload view"),
-    await leaveAndReturn("Search", "mode:lexical alpha", address("artifacts", OTHER), () => listed(page, BETA), "another expression"),
-    await leaveAndReturn("Search", "mode:lexical alpha", artifactAddress(BETA_ID), () => artifactShown(page, BETA_NAME), "an artifact's page")];
-  // A ranked expression that only arrived by an address was never run: it waits for Search, before and after the visit.
-  await page.evaluate((hash) => { location.hash = hash; }, address("artifacts", "mode:lexical beta"));
-  await settled(page, "a ranked address", page.waitForFunction(() => document.querySelector("#list-status").textContent === "Not searched"));
-  await page.evaluate(() => { location.hash = "#/upload"; });
-  await upload();
-  outcomes.push(await onReturn("Search", "a ranked address that was not run"));
-  // A ranked query that the reader left before its answer came waits for Search as well: its answer was not refused
-  // for the route, it came after the list had been left.
-  await hold(page, "Search");
-  await apply(page, "mode:lexical beta");
-  await held(page);
-  await page.evaluate(() => { location.hash = "#/upload"; });
-  await upload();
-  await page.evaluate(() => window.__answers.release());
-  outcomes.push(await onReturn("Search", "a ranked query left before its answer"));
-  const answered = `${ALPHA.length} hits · lexical, ${ALPHA.length} artifacts, 1 requests on return`;
-  assert.deepEqual(outcomes, [`mode:catalogue alpha, left for the Upload view: All ${ALPHA.length} artifacts loaded, ${ALPHA.length} artifacts, 1 requests on return`,
-    `mode:lexical alpha, left for the Upload view: ${answered}`,
-    `mode:lexical alpha, left for another expression: ${answered}`,
-    `mode:lexical alpha, left for an artifact's page: ${answered}`,
-    "a ranked address that was not run: Not searched, 0 artifacts, 0 requests on return",
-    "a ranked query left before its answer: Not searched, 0 artifacts, 0 requests on return"]);
+  const outcomes = [await leaveAndReturn("ListArtifacts", "mode:catalogue alpha"), await leaveAndReturn("Search", "mode:lexical alpha")];
+  // No result is held for the ranked query, as for one that was left before its answer came: retrieval runs on Search,
+  // and a press of it asks once.
+  outcomes.push("its notice: " + await page.evaluate(() => document.querySelector("#list-notice").hidden ? null : document.querySelector("#list-notice-text").textContent));
+  const searches = await sent(page, "Search");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await listed(page, ALPHA);
+  outcomes.push(`after Search: ${await statusText(page)}, ${await sent(page, "Search") - searches} requests`);
+  assert.deepEqual(outcomes, [`mode:catalogue alpha: All ${ALPHA.length} artifacts loaded, ${ALPHA.length} artifacts, 1 requests on return`,
+    "mode:lexical alpha: Not searched, 0 artifacts, 0 requests on return",
+    "its notice: Press Search to run retrieval. No model query has been sent.",
+    `after Search: ${ALPHA.length} hits · lexical, 1 requests`]);
 });
 
 await check("an artifact's page is not rendered under the address of another artifact or of the list", async (page) => {
