@@ -22,21 +22,40 @@ object PostgresAdapter extends StoreAdapter {
     * sources, epochs, uploads, ingest receipts, rebuild requests, sharing groups, sessions, tokens, mutation receipts and
     * collector reports, with every table that references one of them (CASCADE: revisions, jobs and their checkpoints and
     * annotation ledger, generations and what they publish, members and invitations); the owners' indexing choices; and
-    * every owner target, set to `config`'s profile at epoch 0. What a start writes alike for every case stays: users,
-    * profiles and spaces, the schema ledger, and the security epoch, which only grows. A configured static token goes
+    * every owner target, set to `config`'s profile at epoch 0; and every registered profile and embedding space but
+    * `config`'s own ([[unregistered]]). What a start writes alike for every case stays: users, the profile and the
+    * space of `config`, the schema ledger, and the security epoch, which only grows. A configured static token goes
     * with the tokens; a case that needs one starts the database again. Reached through [[database]] only, which has
     * refused every database but the runner's by then. */
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
     Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
     unchosen(c)
-    Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile); ()
+    Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
+    unregistered(c,config)
+  }
+  /** Removes from the registry what `config`'s own start does not write: every profile but `config`'s one, and every
+    * embedding space but that profile's. A start registers the profiles it is given and never removes one, so a
+    * profile of another embedding space that a case registered (a start under another `embedding` block, a second
+    * deployment's start, a planted row) would stay for every case and suite that follows in the group's database, and
+    * what is registered decides what a start and a job do there: whether a second embedding space of an annotation
+    * identity is registered (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R1, U7.R11,
+    * U7.R31). So a case finds the registry of its own configuration alone, and one that needs a second space
+    * registers it itself. Called in the caller's transaction by every reset that follows a start of `config`: this
+    * adapter's ([[empty]]) and that of each suite that has a fixture of its own, where the sources are emptied; and by
+    * this adapter when a case ends, for what the case's starts registered. Nothing references a registry row by a
+    * foreign key: a target, a job or a generation that is left naming a removed profile names an unregistered one. */
+  def unregistered(c: java.sql.Connection,config: Config): Unit = {
+    Sql.exec(c,"DELETE FROM ch_index_profiles WHERE profile<>?",config.profile)
+    Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id<>?",EmbeddingSpaceDescriptor.from(config.embedding).id); ()
   }
   /** Removes the owners' indexing choices: every owner's indexing is the configuration's default again. */
   private def unchosen(c: java.sql.Connection): Unit = { Sql.exec(c,"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle'"); () }
   /** The database started with `config` and emptied, for one case; its pool is closed afterwards. The owners' indexing
     * choices that the case made are removed when it ends, as they are before it starts: the suite that follows in the
-    * group's database may have a fixture of its own that does not reset them, and would find an owner's indexing off. */
+    * group's database may have a fixture of its own that does not reset them, and would find an owner's indexing off.
+    * So are the profiles and embedding spaces that the case's starts registered beyond `config`'s own
+    * ([[unregistered]]): the suite that follows may not reset them either, and its first start would act on them. */
   def database(config: Config)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase))(run) }
   /** The refusal of a configuration that names another database than the runner's. */
   val foreignDatabase = s"the configuration's JDBC URL is not the one $runnerDatabase names: this fixture starts and empties only the runner's database"
@@ -49,7 +68,7 @@ object PostgresAdapter extends StoreAdapter {
     try {
       db.initialize(); empty(db,config)
       val store=new PostgresStore(config,catalog,db)
-      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); db.transaction(unchosen) }
+      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); db.transaction { c => unchosen(c); unregistered(c,config) } }
     } finally db.close()
   }
   /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration): the store emptied again,

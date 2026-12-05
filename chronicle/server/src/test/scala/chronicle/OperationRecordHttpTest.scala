@@ -67,6 +67,7 @@ final class OperationRecordHttpTest extends munit.FunSuite {
         services.database.transaction { c =>
           Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations,ch_collector_progress CASCADE")
           Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
+          PostgresAdapter.unregistered(c,config)
         }
       } *> services.http.accountPlane.use { plane =>
         EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get)
