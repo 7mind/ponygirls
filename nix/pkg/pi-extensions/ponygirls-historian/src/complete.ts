@@ -6,9 +6,9 @@ const choice = (token: string, description: string, continues: boolean): Argumen
 export function completeHistorianArguments(prefix: string, models: readonly CompletionModel[]): CompletionItem[] | null {
   return completeArgument(prefix, tokens => {
     if (tokens[0] === 'chronicle') return tokens.length === 1 ? [
-      choice('settings', 'Configure global summary upload with separate disclosure approval', false),
+      choice('settings', 'Configure global summary upload', false),
       choice('configure', 'Store URL and absolute token-file path; leave upload OFF', true),
-      choice('on', 'Approve new-summary upload to the configured Chronicle destination', false),
+      choice('on', 'Upload new summaries to the configured Chronicle destination', false),
       choice('off', 'Pause Chronicle upload; retain pending summaries', false),
       choice('status', 'Show Chronicle upload configuration and delivery diagnostics', false),
       choice('retry', 'Retry stopped pending summaries without changing request identities', false),
@@ -16,12 +16,12 @@ export function completeHistorianArguments(prefix: string, models: readonly Comp
     const global = tokens[0] === 'default';
     const previous = global ? tokens.slice(1) : tokens;
     if (previous.length === 0) return [
-      choice('on', 'Enable and approve disclosure to the configured provider', false),
+      choice('on', 'Enable capture', false),
       choice('off', 'Disable capture', false),
       ...(!global ? [choice('inherit', 'Use the default enabled setting', false), choice('status', 'Show configuration and diagnostics', false),
         choice('journal', 'Read the shared project journal', false), choice('default', 'Change defaults for new sessions', true),
         choice('settings', 'Open scoped settings', false),
-        choice('chronicle', 'Opt-in summary upload, separate from capture/provider approval', true)] : []),
+        choice('chronicle', 'Summary upload, switched separately from capture', true)] : []),
       choice('model', 'Choose PROVIDER MODEL THINKING, or inherit', true),
       choice('focus', 'Set free-text journal focus', true),
     ];

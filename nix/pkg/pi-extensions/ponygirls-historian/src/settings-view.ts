@@ -56,6 +56,8 @@ function requireCurrent(
   signal.throwIfAborted();
 }
 
+const CAPTURE_DESCRIPTION = 'Journals this session family: while on, the provider of the worker model receives its eligible evidence.';
+
 export function createHistorianSettingsController(
   callbacks: HistorianSettingsCallbacks,
   ctx: ExtensionContext,
@@ -66,13 +68,11 @@ export function createHistorianSettingsController(
     enabled: {
       ...scopedBooleanField(
         'Historian capture',
-        'Requested capture intent. Apply is not disclosure approval.',
+        CAPTURE_DESCRIPTION,
       ),
       get description(): string {
         return [
-          'Requested capture intent. Apply is not disclosure approval.',
-          'Project ON additionally needs a live runtime-local grant.',
-          'For unchanged requested project ON, close this dialog and run /historian project on.',
+          CAPTURE_DESCRIPTION,
           `Configured journal root (read-only): ${latest.configuredJournalRoot}.`,
           'Managed journal-root changes require controller reload and do not migrate journals.',
         ].join(' ');
@@ -86,7 +86,6 @@ export function createHistorianSettingsController(
         const managed = latest.managed.model ?? null;
         return [
           'Edit one complete PROVIDER MODEL THINKING value.',
-          'Changing selection does not approve disclosure.',
           `Managed model (read-only): ${modelText(managed)}.`,
           'Use Inherit to remove this scope’s override.',
         ].join(' ');

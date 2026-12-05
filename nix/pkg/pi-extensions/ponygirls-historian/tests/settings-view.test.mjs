@@ -348,6 +348,7 @@ test('the row note says what capture still needs, on the switch only', async t =
   );
   assert.equal(row(controller, 'model').inactive, '');
   assert.equal(row(controller, 'focus').inactive, '');
+  for (const item of controller.state().rows) assert.doesNotMatch(`${item.description} ${item.inactive}`, /approv|consent|disclos|grant|project on/i);
 });
 
 test('cancelled owner editors preserve existing drafts, not inheritance', async t => {

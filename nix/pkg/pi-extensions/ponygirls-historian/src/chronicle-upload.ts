@@ -54,9 +54,9 @@ export function resolveChronicleBinding(settings: ChroniclePreferencesValue): Ch
 export function configuredChronicleBinding(settings: ChroniclePreferencesValue): ChronicleBinding | null {
   return settings.tokenHash === null ? null : boundConfiguration(settings, settings.tokenHash);
 }
-export function approvedChronicleBinding(settings: ChroniclePreferencesValue): ChronicleBinding {
+export function enabledChronicleBinding(settings: ChroniclePreferencesValue): ChronicleBinding {
   const binding = configuredChronicleBinding(settings);
-  if (!settings.enabled || binding === null) throw new ChronicleFailure('upload-approval-required');
+  if (!settings.enabled || binding === null) throw new ChronicleFailure('upload-off');
   return binding;
 }
 export function encodeSummary(pending: ChroniclePending): string {

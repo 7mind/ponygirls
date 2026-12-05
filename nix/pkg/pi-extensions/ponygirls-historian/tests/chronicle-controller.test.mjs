@@ -84,7 +84,14 @@ test('credential disappearance does not prevent new canonical summaries or lose 
   assert.equal(received.length, 0); assert.match(controller.status(), /Error: none/);
 });
 
-test('stale destination approval cannot enable a replacement configuration', async t => {
+test('a retry while uploads are off is refused as `upload-off` and sends nothing', async t => {
+  const { controller, publish, received } = await fixture(t);
+  await publish('local');
+  await assert.rejects(controller.retryChronicle(null), /^Error: upload-off$/);
+  assert.equal(controller.chronicleConfiguration().enabled, false); assert.equal(received.length, 0);
+});
+
+test('a displayed destination that was replaced meanwhile cannot be enabled', async t => {
   const { controller, token } = await fixture(t);
   const displayed = controller.chronicleConfiguration();
   await controller.configureChronicle('https://replacement.example', token, null);
