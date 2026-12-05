@@ -24,7 +24,10 @@ import { pathToFileURL } from 'node:url';
 /** Pi's compaction settings on the host the sessions ran on (settings.json). */
 export const COMPACTION_SETTINGS = { enabled: true, reserveTokens: 100000, keepRecentTokens: 20000 };
 const SHIPPED_MIN_CHARS = 4096, HIGH = 0.7;
-/** The grid: size minimum of the classes already archived, and entries per batch. The first is the shipped policy. */
+/**
+ * The grid: size minimum of the classes already archived, and entries per batch. The first is the policy the sessions
+ * of the replay ran under (the extension's default until 5 December 2026) and the cell every other is compared with.
+ */
 export const POLICIES = [4096, 2048, 1024].flatMap((minPayloadChars) => [16, 32, 64, 256].map((maxTargets) => ({ name: `${minPayloadChars}/${maxTargets}`, minPayloadChars, maxTargets })));
 
 export async function load(archiveArg) {
@@ -767,7 +770,9 @@ async function selftest([archiveArg]) {
   const sdk = await load(archiveArg);
   const kappa = { families: { gpt: { growth: FIXTURE.growth, release: FIXTURE.release, theta: FIXTURE.theta, visible: FIXTURE.visible } }, models: {} };
   const shipped = POLICIES[0], cases = [];
-  assert.deepEqual([shipped.minPayloadChars, shipped.maxTargets, HIGH], [sdk.archive.DEFAULT_POLICY.minPayloadChars, sdk.archive.DEFAULT_POLICY.maxTargets, sdk.archive.DEFAULT_POLICY.highWatermark]);
+  // The grid holds the extension's default policy, and the trigger the limits are read with is the extension's.
+  assert.ok(POLICIES.some((policy) => policy.minPayloadChars === sdk.archive.DEFAULT_POLICY.minPayloadChars && policy.maxTargets === sdk.archive.DEFAULT_POLICY.maxTargets));
+  assert.equal(HIGH, sdk.archive.DEFAULT_POLICY.highWatermark);
   const totals = { runs: 0, batches: 0, compactions: 0, later: 0, skipped: 0, fewer: 0, overflow: 0, exogenous: 0, capBound: 0, deferred: 0, pending: 0, floored: 0, apart: 0 };
   const GROWTH_OFF_TOLERANCE = 0.005;
   // The third session ran under the policy that archives most, and Pi's own level lay beyond the window: every compaction
