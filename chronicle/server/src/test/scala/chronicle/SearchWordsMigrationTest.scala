@@ -19,8 +19,9 @@ import scala.util.Using
   *
   * The concurrent cases order their sessions by transactions the case holds open and by locks: the script's batch
   * waits at an advisory lock that the case holds (a trigger of the case on ch_search_words takes it for the script's
-  * session alone), the script's statement waits for a lock of a transaction of the case, or the script must not wait
-  * at all; the case reads the waits in pg_locks. */
+  * session alone), the script's statement waits for a lock of a transaction of the case or for the start lock that
+  * the case holds, or the script must not wait at all; the case reads the waits in pg_locks. Sessions of the script
+  * that the case starts together are ordered by nothing. */
 final class SearchWordsMigrationTest extends munit.FunSuite {
   import OwnedDatabase.{connected,service}
   import SearchWordsFixtures.*
@@ -31,6 +32,8 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
   private val childLimit=5.minutes
   private val scriptSession="build-036-of-the-case"
   private val gateKey=20261204L
+  /** The key of the start lock (PostgresLifecycle.start). */
+  private val startLock=71393721L
   private val batchRows=200
 
   private def exec(c: Connection,statements: String*): Unit = statements.foreach(sql => Using.resource(c.createStatement())(_.execute(sql)))
@@ -358,12 +361,101 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     assertEquals((count(config,"SELECT count(*) FROM pg_attribute WHERE attrelid='ch_revision_info'::regclass AND attname='words'"),index(config),ledger(config)),(1,"valid",1))
   }}
 
+  test("specified: step 2 waits for the start lock, and the wait is not bounded by its lock timeout") { started { (config,db) =>
+    val rows=30
+    val timeoutMs=200
+    val planting=generation(config,db)
+    earlier(config)
+    planted(config,planting,1,rows+1)
+    val ran=connected(config) { holder =>
+      // The start lock, as the first phase of a start holds it.
+      Sql.exec(holder,"SELECT pg_advisory_lock(?)",startLock)
+      val (_,task)=UploadHooks.started("build-036-of-the-case")(script(config,"lock_timeout"->s"${timeoutMs}ms"))
+      try connected(config) { observer =>
+        /** For how many milliseconds the script's session has waited for the start lock, while it waits for it. */
+        def waited: Option[Long] = Sql.one(observer,"""SELECT (extract(epoch FROM clock_timestamp()-coalesce(l.waitstart,clock_timestamp()))*1000)::bigint
+          FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
+          WHERE l.locktype='advisory' AND (l.classid::bigint<<32|l.objid::bigint)=? AND l.objsubid=1 AND NOT l.granted AND a.application_name=?""",startLock,scriptSession)(_.getLong(1))
+        while(!waited.exists(_>timeoutMs) && !task.isDone) Thread.sleep(5)
+        assert(!task.isDone,"the script ended without a wait for the start lock that outlasts its lock timeout")
+        // It waits for nothing else, and nothing of step 2 is done.
+        assertEquals(waits(observer).map(_.contains("pg_advisory_lock")),List(true))
+        assertEquals((exists(config,"ch_search_words"),count(config,"SELECT count(*) FROM pg_proc WHERE proname='ch_words_plain'")),(false,0))
+      } finally Sql.exec(holder,"SELECT pg_advisory_unlock(?)",startLock)
+      task.get(childLimit.toSeconds,TimeUnit.SECONDS)
+    }
+    // The holder released: the script ends as without the lock, step 2 under the timeout it was given.
+    assertEquals((ran.exit,ran.last),(0,"BUILD036.result|built"),ran.all)
+    assertEquals(ran.lines.filter(line => List("BUILD036.start_lock|","BUILD036.lock_timeout|","BUILD036.objects|").exists(line.startsWith)),
+      List("BUILD036.start_lock|held",s"BUILD036.lock_timeout|${timeoutMs}ms","BUILD036.objects|present"),ran.all)
+    complete(config,rows)
+    assertEquals((index(config),ledger(config)),("valid",1))
+  }}
+
+  test("specified: the start lock is released before the batches") { started { (config,db) =>
+    val rows=30
+    val planting=generation(config,db)
+    earlier(config)
+    planted(config,planting,1,rows+1)
+    /** Whether another session gets the start lock at once (it gives it back by ending). */
+    def free: Boolean = connected(config)(c => Sql.one(c,"SELECT pg_try_advisory_lock(?)",startLock)(_.getBoolean(1)).get)
+    // The objects, by a run confined to no id: the case's gate needs the lists' table.
+    val objects=script(config,"until"->id(1).toString)
+    assertEquals((objects.exit,objects.last,objects.value("BUILD036.start_lock")),(0,"BUILD036.result|range-complete","held"),objects.all)
+    gate(config)
+    // A run whose first batch stands at the gate: its step 2 is behind it.
+    val half=held(config,"until"->id(rows/2+1).toString)(assertEquals(free,true,"the script holds the start lock in a batch"))
+    assertEquals((half.exit,half.last,half.value("BUILD036.start_lock"),half.value("BUILD036.batches")),(0,"BUILD036.result|range-complete","held","1"),half.all)
+    // A run held up at its index build by an open transaction that has written the lists' table.
+    val whole=connected(config) { holder =>
+      deleting(holder,planting,rows)
+      val (_,task)=UploadHooks.started("build-036-of-the-case")(script(config))
+      connected(config) { observer =>
+        while(waits(observer).isEmpty && !task.isDone) Thread.sleep(5)
+        assert(!task.isDone,"the script ended although a transaction that wrote the lists' table is open")
+        assertEquals(waits(observer).map(_.contains("CREATE INDEX CONCURRENTLY")),List(true))
+      }
+      assertEquals(free,true,"the script holds the start lock after step 2")
+      holder.commit()
+      task.get(childLimit.toSeconds,TimeUnit.SECONDS)
+    }
+    assertEquals((whole.exit,whole.last,whole.value("BUILD036.start_lock")),(0,"BUILD036.result|built","held"),whole.all)
+    complete(config,rows-1)
+    assertEquals((index(config),ledger(config)),("valid",1))
+  }}
+
+  test("specified: sessions started together over ranges all end range-complete") { started { (config,db) =>
+    val sessions=6
+    val share=100
+    val rows=sessions*share
+    val planting=generation(config,db)
+    earlier(config)
+    planted(config,planting,1,rows+1)
+    // Each session over the ids between two bounds; the threads start their sessions when all six are ready.
+    val ready=new java.util.concurrent.CyclicBarrier(sessions)
+    val tasks=(0 until sessions).toList.map { n =>
+      UploadHooks.started(s"build-036-of-the-case-$n") {
+        ready.await(childLimit.toSeconds,TimeUnit.SECONDS)
+        script(config,"from"->id(n*share).toString,"until"->id((n+1)*share).toString)
+      }._2
+    }
+    val ran=tasks.map(_.get(2*childLimit.toSeconds,TimeUnit.SECONDS))
+    assertEquals(ran.map(session => (session.exit,session.last)),List.fill(sessions)((0,"BUILD036.result|range-complete")),ran.map(_.all).mkString("\n"))
+    assertEquals(ran.map(session => (session.value("BUILD036.batches"),session.value("BUILD036.range.search_rows_without_list"))),List.fill(sessions)(("1","0")))
+    // `from` and `until` are exclusive: the six rows whose ids are bounds are left, with the heads, the index and the ledger row.
+    assertEquals((count(config,"SELECT count(*) FROM ch_search_words"),index(config),ledger(config)),(rows-sessions,"missing",0))
+    val last=built(config)
+    assertEquals(List("BUILD036.lists","BUILD036.batches").map(last.value),List((rows-sessions).toString,"1"))
+    complete(config,rows)
+    assertEquals((index(config),ledger(config),headsWithoutLists(config)),("valid",1,0))
+  }}
+
   test("specified: a large archive refuses the start until the lists are built") { started { (config,db) =>
     assertEquals((Database.startupWordRows,Database.startupWordHeads),(10000,50000))
     val planting=generation(config,db)
     earlier(config)
     planted(config,planting,1,4)
-    def start(rows: Int,heads: Int): Unit = new PostgresLifecycle(db,config,Database.startupCandidateIndexBytes,rows,heads).start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
+    def start(rows: Int,heads: Int): Unit = new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => (),Database.startupCandidateIndexBytes,rows,heads).start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
     def refused(rows: Int,heads: Int,detail: String): Unit = {
       val error=intercept[DomainError](start(rows,heads))
       assertEquals((error.code,error.detail),("migration-required",detail))

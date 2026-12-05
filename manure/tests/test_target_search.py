@@ -29,14 +29,30 @@ import browser_fixtures as bf
 EXPIRY_LEAD_S=4
 
 
+def space_id(manifest):
+    """The id of a manifest: that of its embedding space, as every reader derives it."""
+    descriptor=['embedding-space-v2']+[manifest[key] for key in ('model','revision','dimensions','sendDimensions','queryPrefix','documentPrefix','normalization')]
+    return hashlib.sha256(json.dumps(descriptor,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+
+
 class ControlledEmbedding:
+    """`manifest` None: an endpoint that reports nothing, for a declared identity. Set: the service publishes it at
+    `manifest_url` and stamps every answer with its id; a test changes what it serves by assigning another."""
     def __init__(self):
         self.lock=threading.Lock();self.calls=[];self.document_started=threading.Event();self.query_started=threading.Event()
         self.fail_documents=False;self.fail_all=False;self.slow_document_once=4.0;self.slow_query_once=0
+        self.manifest=None
         owner=self
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version='HTTP/1.1'
             def log_message(self,*args):pass
+            def do_GET(self):
+                with owner.lock:manifest=owner.manifest
+                if self.path!='/v1/embedding-manifest' or manifest is None:
+                    self.send_error(404);return
+                payload=json.dumps(manifest).encode()
+                self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(payload)))
+                self.end_headers();self.wfile.write(payload)
             def do_POST(self):
                 length=int(self.headers.get('Content-Length','0'))
                 if self.path!='/v1/embeddings' or not 0<length<=65536:
@@ -45,6 +61,7 @@ class ControlledEmbedding:
                 inputs=value['input'];document=all(s.startswith('doc: ') for s in inputs)
                 with owner.lock:
                     owner.calls.append({'model':value['model'],'inputs':list(inputs),'authorization':self.headers.get('Authorization')})
+                    manifest=owner.manifest
                     failure=owner.fail_all or owner.fail_documents and document
                     delay=(owner.slow_document_once if document else owner.slow_query_once) if not failure else 0
                     if delay:
@@ -60,12 +77,14 @@ class ControlledEmbedding:
                     payload=json.dumps({'data':list(reversed(vectors))}).encode();status=200
                 try:
                     self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(payload)))
+                    if manifest is not None and status==200:self.send_header('X-Embedding-Space',space_id(manifest))
                     self.end_headers();self.wfile.write(payload)
                 except (BrokenPipeError,ConnectionResetError):pass
         self.http=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
         self.http.daemon_threads=True
         self.thread=threading.Thread(target=self.http.serve_forever,daemon=True);self.thread.start()
         self.url=f'http://127.0.0.1:{self.http.server_port}/v1/embeddings'
+        self.manifest_url=f'http://127.0.0.1:{self.http.server_port}/v1/embedding-manifest'
     def snapshot(self):
         with self.lock:return list(self.calls)
     def close(self):
@@ -245,6 +264,70 @@ class TargetSearchTests(unittest.TestCase):
                 if server is not None:server.close()
                 database.close();model.close()
 
+
+    def test_reported_identity_is_adopted_held_while_the_service_reports_another_and_adopted_again_by_a_restart(self):
+        with tempfile.TemporaryDirectory(prefix='manure-target-identity-') as tmp:
+            root=Path(tmp);data=root/'data';data.mkdir(mode=0o700)
+            token=A.generate_token();hashfile=root/'operator.digest';hashfile.write_text(A.sha256_hex(token)+'\n');hashfile.chmod(0o600)
+            credential=root/'empty-model-credential';credential.write_text('');credential.chmod(0o600)
+            model=ControlledEmbedding();model.slow_document_once=0;database=OwnedDatabase(tmp)
+            first={'format':'embedding-manifest-v1','model':'fixture-model','revision':'reported-v1','dimensions':3,'sendDimensions':False,
+                'queryPrefix':'query: ','documentPrefix':'doc: ','normalization':'cosine',
+                'details':{'name':'Fixture model','weights':'0'*64,'runtime':'fixture runtime','dtype':'float32','pooling':'mean',
+                    'maxInputTokens':512,'nativeDimensions':3,'matryoshka':[]}}
+            second=dict(first,revision='reported-v2')
+            model.manifest=first
+            # The block of a reported identity: how the operation is reached and bounded, and where the manifest is.
+            reported={'operationUrl':model.url,'manifestUrl':model.manifest_url,'credentialFile':str(credential),
+                'deadlineMs':10000,'maxResponseBytes':65536,'maxBatch':8,'maxInputBytes':16384,'maxRequestBytes':65536,
+                'maxConcurrent':2,'maxQueued':4,'batchSize':1,'leaseSeconds':3,'pollIntervalMs':500}
+            config={'data_dir':str(data),'api_origin':'http://127.0.0.1:0','listen_address':'127.0.0.1','port':0,
+                'content_mode':'path','content_suffix':'','loopback_dev':True,'chunk_bytes':262144,'sweep_interval_s':3600,
+                'dashboard_dir':None,'unlock_shell_dir':None,'embedding':reported,
+                'users':[{'id':'search-manager','type':'human','tokens':[{'id':'primary','hashFile':str(hashfile)}]}]}
+            def eventually(client):
+                deadline=time.monotonic()+25
+                while time.monotonic()<deadline:
+                    page=client.search('hayneedle','semantic')
+                    if page['hits']:return page
+                    time.sleep(.1)
+                self.fail('publication did not complete before bounded deadline')
+            def written(target,text):
+                # The process's standard error, where the service writes the lines of its embedding identity.
+                deadline=time.monotonic()+10
+                while time.monotonic()<deadline:
+                    if any(text in line for line in list(target._stderr)):return
+                    time.sleep(.1)
+                self.fail('the service did not write: '+text)
+            server=None
+            try:
+                server=TargetServer(config,tmp,owned_database=database,close_database=False)
+                client=ManureClient(server.api_url,token=token,cache_dir=str(root/'cache'))
+                self.assertEqual(client.capabilities()['search_modes'],['lexical','semantic','hybrid'])
+                written(server,f'manure embedding manifest adopted id={space_id(first)} model="fixture-model" revision="reported-v1" dimensions=3 replaced=none')
+                aid=client.init_upload('identity hayneedle','dir','internal',[{'kind':'dir','path':'empty'}])['artifact_id']
+                client.publish(aid)
+                hit=eventually(client)['hits'][0]
+                self.assertEqual((hit['artifact']['artifact_id'],hit['embedding_space']),(aid,space_id(first)))
+                # The service starts to serve another model: its answers carry another stamp and none is accepted.
+                model.manifest=second
+                with self.assertRaises(ManureError) as held:client.search('hayneedle','semantic')
+                self.assertEqual((held.exception.code,held.exception.message),('search-unavailable','query embedding failed'))
+                written(server,f'manure embedding service reports another manifest bound={space_id(first)} reported={space_id(second)}')
+                self.assertEqual(client.search('hayneedle','lexical')['hits'][0]['artifact']['artifact_id'],aid)
+                server.close();server=None
+                # A restart adopts what the service reports, and what the index holds is embedded again.
+                server=TargetServer(config,tmp,owned_database=database,close_database=False)
+                client=ManureClient(server.api_url,token=token,cache_dir=str(root/'cache2'))
+                written(server,f'manure embedding manifest adopted id={space_id(second)} model="fixture-model" revision="reported-v2" dimensions=3 replaced={space_id(first)}')
+                written(server,'manure embedding manifest replaced: what the index holds under the earlier embedding space is embedded again')
+                replacement=eventually(client)['hits'][0]
+                self.assertEqual((replacement['artifact']['artifact_id'],replacement['embedding_space']),(aid,space_id(second)))
+                self.assertNotEqual(replacement['generation_id'],hit['generation_id'])
+                self.assertEqual(replacement['source_version'],hit['source_version'])
+            finally:
+                if server is not None:server.close()
+                database.close();model.close()
 
     def test_dashboard_retrieval_real_browser_controlled_provider_and_no_provider(self):
         with tempfile.TemporaryDirectory(prefix='manure-dashboard-retrieval-') as tmp:

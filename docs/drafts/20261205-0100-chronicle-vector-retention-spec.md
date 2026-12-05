@@ -621,11 +621,24 @@ an index built inside a start (`Database.scala:64-67`: 1 GiB from a disk at 100 
 of another process for that time and nothing of search. The start follows the rule of migration 017
 (`PostgresLifecycle.scala:60-100`): above a named bound of 1 GiB of heap a missing index refuses the start with
 `migration-required` and the operator's `CREATE INDEX CONCURRENTLY IF NOT EXISTS …` command, and an invalid index
-refuses it at any size. The migration is listed in `PostgresLifecycle.start` (`PostgresLifecycle.scala:125-140`) and in
+refuses it at any size. The heap is measured when the start begins, before its locks, as migration 017's is: the
+bound is a threshold of cost, and a heap that grows across it while the start waits for its locks is built inline
+at about the bound's size (review of E1, by experiment; not rechecked under the lock). The migration is listed in `PostgresLifecycle.start` (`PostgresLifecycle.scala:125-140`) and in
 `chronicle/server/src/main/resources/META-INF/native-image/chronicle/native-image.properties:1`. It needs no rollback
 script: the previous release runs with the index.
-A statement of E1.R8 that finds nothing to remove reads index entries of embedding parts and the job and source rows
-of their runs, no checkpoint value and no row of stage `Annotation`.
+A statement of E1.R8 that removes nothing reads no checkpoint value, whatever its plan: no step of it names the
+column, and a row's out-of-line value is touched only where the row is deleted. Which rows of the table's main heap it reads is the planner's choice for each of its scans (the selection of
+the parts, the joins of the references, the deletion's own scan of the table), and the heap's size, 0.37 GiB
+**[M 02]**, bounds each of them. The index is there for the selection of the parts: where the planner uses it for
+that scan, the scan visits entries of embedding parts only. Nothing is promised of the other scans, nor of a table on
+which the planner prefers the heap: in the review's experiments the selection read the heap in sequence on a table
+of two rows, and on a table of 9,000 rows it used the index while the deletion's scan read the heap in sequence and
+met a row of stage `Annotation`, though nothing was removed. The selection passes over kept parts again in every
+statement (E1.R8 has no cursor), so while a long run of kept parts precedes the removable ones, the time of a
+statement on production's distribution is measured before the removal is enabled there (operations; the counting
+script gives the classes). The selection locks the rows it selects: in the review's experiment it was an index scan
+that fetched each visited entry's row, where the same selection without its locks was an index-only scan, so a
+read-only probe of the selection reads less than the statement does and is a lower estimate of its time.
 *Tests:* `NativeResourcesTest` (the resource is listed). `EmbeddingPartRetirementTest`: "a start creates the index and
 a second start changes nothing"; "a start refuses a missing index above the bound and an invalid one, naming the
 command"; "a statement that removes nothing examines no more rows of `ch_index_checkpoints` than there are embedding

@@ -50,6 +50,14 @@ object HttpEmbeddingService {
     case (held,Left(_)) => (held,None)
   }
 
+  /** What [[reported]] refuses of a configuration, without acquiring anything, for a service's check of its
+    * configuration where it reads it: `config` when `transport` is outside its own bounds
+    * ([[EmbeddingTransport.validate]]), or the manifest URL is no full HTTP URL or differs from the operation's in
+    * origin (scheme, host and port). */
+  def check(transport: EmbeddingTransport,manifestUrl: String): Unit = {
+    transport.validate()
+    RetrievalChecks(origin(JsonHttp.operationUri(manifestUrl))==origin(JsonHttp.operationUri(transport.operationUrl)),"config","the manifest URL is not of the embedding operation's origin")
+  }
   /** A service of a reported identity.
     *
     * `transport` reaches the embedding operation. `manifestUrl` is where the service publishes its manifest: it has
@@ -72,8 +80,7 @@ object HttpEmbeddingService {
   def reported(transport: EmbeddingTransport,manifestUrl: String,watchInterval: FiniteDuration,manifestDeadline: FiniteDuration,events: ManifestEvent => IO[Unit],clock: IO[Instant]): Resource[IO,EmbeddingService] =
     Resource.eval(IO {
       RetrievalChecks(watchInterval>Duration.Zero && manifestDeadline>Duration.Zero,"config","invalid manifest watch interval/deadline")
-      transport.validate()
-      RetrievalChecks(origin(JsonHttp.operationUri(manifestUrl))==origin(JsonHttp.operationUri(transport.operationUrl)),"config","the manifest URL is not of the embedding operation's origin")
+      check(transport,manifestUrl)
     }).flatMap(_ => JsonHttp.client(transport.deadline.max(manifestDeadline))).map(http => new Reported(transport,manifestUrl,watchInterval,manifestDeadline,events,clock,http))
 
   /** A service of a declared identity: `endpoint` reaches the embedding operation and states its space. What it serves

@@ -101,6 +101,9 @@ trait StorageMaintenance {
     * that stopped after its switch did not remove, as [[SessionArchive.retire]] removes it for one source. It deletes
     * no generation and advances no epoch. What it removes made replaced generations searchable: no hit of a search,
     * and on PostgreSQL entries that cost a semantic search's scan its budget until the store has reclaimed them
-    * (above). */
+    * (above). It also removes the embedding parts of ended runs, of every source and whichever way the run ended
+    * ([[IndexCheckpoints]], ''What is kept''), with the references that name them: never a decision, never a part of
+    * a run that has not ended or one that a reference of such a run names. Of those parts a store may remove a
+    * bounded amount a call, where one is large; later calls remove the rest. */
   def retire: IO[Unit]
 }

@@ -84,17 +84,33 @@ class ArchiveIndexTest extends munit.FunSuite {
     }
   }
   // PostgreSQL-only: its 1,105 sources are rows written by SQL, which no port writes that fast.
-  test("BG GoodCommunication specified: raw browsing and Hybrid literal membership remain unbounded beyond ANN1000") { database { (config,db,archive,index) =>
+  test("BG GoodCommunication specified: raw browsing, Lexical literal membership and Hybrid membership by a metadata word remain unbounded beyond ANN1000 over heads that are not published") { database { (config,db,archive,index) =>
     seed(config,db,1105,false)
     val rows=all(index,"",ArchiveSort.LastTimestamp,SortDirection.Desc,100)
     assertEquals(rows.size,1105); assertEquals(rows.map(_.head.id).distinct.size,1105)
-    val hybrid=browse(index,"a",query("needlealpha",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100))
+    // No head is published: Hybrid finds none by a word of its text and every one by a word of its title.
+    val text=browse(index,"a",query("needlealpha",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100))
+    assertEquals(text.total,0L); assertEquals(text.annChunkLimitPerOperand,Some(1000)); assertEquals(text.textScope,ArchiveTextScope.BoundedCandidateSets)
+    val literal=browse(index,"a",query("mode:lexical needlealpha",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100))
+    assertEquals(literal.total,1105L); assertEquals(literal.textScope,ArchiveTextScope.ExactLexical)
+    val hybrid=browse(index,"a",query("archive",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100))
     assertEquals(hybrid.total,1105L); assertEquals(hybrid.annChunkLimitPerOperand,Some(1000)); assertEquals(hybrid.textScope,ArchiveTextScope.BoundedCandidateSets)
-    val ranked=browse(index,"a",query("needlealpha",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100).copy(preferRelevance=true))
+    val ranked=browse(index,"a",query("archive",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100).copy(preferRelevance=true))
     assertEquals(ranked.total,1105L); assert(ranked.relevanceOrdered)
     assert(ranked.rows.forall(row => row.publishedView.isEmpty && row.matchedView.contains(row.head.view)))
     val complement=browse(index,"a",query("mode:semantic NOT absent",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100))
     assertEquals(complement.total,1105L); assert(complement.rows.forall(_.matchedView.isEmpty))
+  }}
+  // PostgreSQL-only: its 1,105 publications are rows written by SQL.
+  test("specified: Hybrid membership by a word of a published piece is unbounded beyond ANN1000") { database { (config,db,archive,index) =>
+    seed(config,db,1105,true)
+    // Every session has one piece, all at the operand's vector: a window holds 1,000 of them.
+    val semantic=browse(index,"a",query("mode:semantic needlealpha",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100))
+    assertEquals(semantic.total,1000L)
+    val hybrid=browse(index,"a",query("needlealpha",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100))
+    assertEquals(hybrid.total,1105L); assertEquals(hybrid.annChunkLimitPerOperand,Some(1000)); assertEquals(hybrid.textScope,ArchiveTextScope.BoundedCandidateSets)
+    assert(hybrid.rows.forall(row => row.publishedView.nonEmpty && row.matchedView==row.publishedView))
+    assertEquals(all(index,"needlealpha",ArchiveSort.LastTimestamp,SortDirection.Desc,100).map(_.head.id).distinct.size,1105)
   }}
   // PostgreSQL-only: a corpus written by SQL, planner settings of the connection and the statement's plan.
   test("BG GoodCommunication specified: required metadata-only subtrees restrict candidate SQL before limit under exact scan control; mixed Boolean syntax does not") { database { (config,db,archive,index) =>

@@ -3,14 +3,14 @@ package haystack.storage.clickhouse
 import cats.effect.IO
 import haystack.domain.{Fault, QualifiedId}
 import haystack.retrieval.ProjectionPolicy
-import haystack.storage.{ExportView, HaystackStorage, ImportProgress, ImportSource, ImportState, PieceBounds, RecordedWrite, RevisionSnapshot, StoreExport, StoreImport,
+import haystack.storage.{ExportView, HaystackStorage, ImportProgress, ImportSource, ImportState, IndexManifests, PieceBounds, RecordedWrite, RevisionSnapshot, StoreExport, StoreImport,
   TransferRefusal, TransferRefused}
 import java.time.Clock
 import ponygirls.auth.{AccountRecord, AccountStorage, IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.clickhouse.{AccountKinds, ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, KeyRange, ReadView, Row, WriteView}
-import ponygirls.retrieval.{RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, PreferenceRows}
+import ponygirls.retrieval.{AdoptedManifest, ManifestLedger, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval, PreferenceRows}
 
 /** Retained identities: the names the accounts' own rows hold and every identity the items name, read in the unit of
   * the account transaction that asks. An identity has its row from the commit that first named it
@@ -55,7 +55,7 @@ private final class HaystackIdentityHistory(view: ReadView, fingerprints: Identi
   * the free-text atoms of the item search to the accounts' preferences; none leaves them unbound. `clock` stamps the
   * creation time of an issued token. */
 final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy, retrieval: ClickHouseRetrieval, indexing: Option[IndexingPolicy], clock: Clock)
-    extends HaystackStorage with StoreExport with StoreImport {
+    extends HaystackStorage with StoreExport with StoreImport with IndexManifests {
   val items: ClickHouseItemRepository = new ClickHouseItemRepository(engine, Some(new ClickHouseProjection(policy, retrieval)), indexing, ClickHouseItemRepository.PageBytes)
   val accounts: AccountStorage = new ClickHouseAccountStorage(engine, clock, (view, fingerprints) => new HaystackIdentityHistory(view, fingerprints))
   val index: RetrievalStore = retrieval.units(engine)
@@ -89,6 +89,19 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     * and left, the others projected, at most [[ClickHouseItemRepository.ProjectionItems]] in a unit. A store in the
     * middle of an import is refused by the first page's unit, before it reads an item, as `migrate` refuses it. */
   def initializeProjection: IO[Unit] = engine.createTables(retrieval.tables) *> items.initializeProjection()
+  /** The manifests adopted for the index's namespace are rows of the kind `ClickHouseManifestLedger.Kind` in the
+    * store's `control` table, beside the index's. One unit that only reads, which waits for no unit that writes;
+    * the layout of the index is `migrate`'s. */
+  def saved: IO[Option[AdoptedManifest]] = engine.read(ClickHouseStorage.manifests.current)
+  /** The staged tables of the index, then the unit of the projection's first page: the first unit of a start that
+    * writes rows of the index under the storage's profile, and the one that refuses a store that is not a server's
+    * to write, by its layout's row as `migrate` does: in the middle of an import, left for another, or of a layout
+    * that is not this binary's. `record` is given the ledger over that unit's view after those refusals, so an
+    * adoption is in the unit's block with the page's projections, or nowhere. Nothing makes the starts of two
+    * processes run one after another on this store: of two such units that read the same head, the one that loses
+    * its slot fails `conflict-with-writer` and is decided again, on a ledger that then holds what the other wrote. */
+  def openIndex(record: ManifestLedger => Unit): IO[IO[Unit]] =
+    engine.createTables(retrieval.tables) *> items.openProjection(view => record(ClickHouseStorage.manifests.on(view)))
 
   /** One read of the store's own rows gives the head the export is of; every piece is then a unit that only reads
     * and fails unless it opened at that head ([[ClickHouseExport]]). A store in the middle of an import is exported
@@ -101,7 +114,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
 
   /** The engine's tables and the staged tables of the index, where they do not exist yet, then one unit that only
     * reads: the store's import row says in which state an import is; without one, a store is empty when no kind of
-    * Haystack's, of the accounts or of the index has a row. */
+    * Haystack's, of the accounts, of the index or of the index's adopted manifests has a row. */
   def importState: IO[ImportState] = engine.createTables(retrieval.tables) *> engine.read { view =>
     ImportMarker.read(view) match {
       case Some(marker) if ClickHouseStorage.retired(view) => ImportState.Retired(marker.source)
@@ -177,6 +190,11 @@ object ClickHouseStorage {
       PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Haystack), IndexingPreferenceLayout.key, IndexingPreferenceLayout.Enabled,
         IndexingPreferenceLayout.Epoch, indexing.defaultEnabled)))
 
+  /** What a start is told of a store whose layout's row no build of this binary's knowledge wrote. */
+  private[clickhouse] val UnknownLayout = "unknown database migration"
+  /** The ledger of the manifests adopted for Haystack's index: the index's namespace. */
+  private val manifests = new ClickHouseManifestLedger(HaystackStorage.IndexNamespace)
+
   /** A row of the store's own that is written once: absent, it is written; equal, it is found; another value is a
     * configuration fault, and nothing is written. */
   private def settled(view: WriteView, key: String, value: String, refusal: String): Unit = view.get(HaystackKinds.Store, key) match {
@@ -194,7 +212,7 @@ object ClickHouseStorage {
   /** What a server is told of such a store: the configuration fault that names the store it was left for, by the
     * origin its import's row holds (a store is left by `retireImport` only, which requires that row). */
   private[clickhouse] def left(view: ReadView): Fault =
-    Fault("config", ImportMarker.read(view).map(_.source.origin).filter(_.matches(Origin)).fold("unknown database migration")(StoreImport.retiredText))
+    Fault("config", ImportMarker.read(view).map(_.source.origin).filter(_.matches(Origin)).fold(UnknownLayout)(StoreImport.retiredText))
   /** The import the unit's state is in the middle of; a store that was left is in the middle of none. */
   private def importing(view: ReadView): ImportMarker = {
     if (retired(view)) throw TransferRefused(TransferRefusal.NotImporting)
@@ -212,11 +230,14 @@ object ClickHouseStorage {
       case Some(body) if body == HaystackKinds.PreviousLayout.toString => view.put(current)
       case Some(body) if body == HaystackKinds.ImportingLayout => throw Fault("config", StoreImport.UnfinishedText)
       case Some(body) if HaystackKinds.retiredLayout(body) => throw left(view)
-      case Some(_) => throw Fault("config", "unknown database migration")
+      case Some(_) => throw Fault("config", UnknownLayout)
     }
   }
-  /** Whether the unit's state has no row of a kind of Haystack's, of the accounts or of the index: one bounded read for
-  * each kind. */
+  /** Whether the unit's state has no row of a kind the storage keeps: of Haystack's own, of the accounts, of the index
+    * and of the index's adopted manifests (the ledger's kind is none of the index's own). One bounded read for each
+    * kind. A store that holds an adoption and nothing else is therefore not empty: no start of a server leaves one
+    * (`migrate` writes the layout's row before a start adopts), so its adoptions are of an index this store does not
+    * hold, and an import that began on it would start its first server under a manifest nobody adopted for it. */
   private def holdsNothing(view: ReadView): Boolean =
-    (HaystackKinds.All ++ AccountKinds.All ++ ClickHouseRetrieval.Kinds).forall(kind => view.range(KeyRange(kind, "", None, 1, reverse = false)).isEmpty)
+    (HaystackKinds.All ++ AccountKinds.All ++ ClickHouseRetrieval.Kinds :+ ClickHouseManifestLedger.Kind).forall(kind => view.range(KeyRange(kind, "", None, 1, reverse = false)).isEmpty)
 }

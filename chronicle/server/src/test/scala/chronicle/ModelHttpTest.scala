@@ -56,7 +56,7 @@ class ModelHttpTest extends munit.FunSuite {
       """{"data":[{"index":0,"embedding":[null,0,0]}]}""" -> false
     )
     replies.foreach { case (response,valid) => simulator(Status.Ok,response,(http,url) => {
-      val c=Fixtures.config(); new OpenAIEmbedder(http,c.copy(embedding=c.embedding.copy(endpoint=url))).query("a","synthetic").attempt.map(r => assertEquals(r.isRight,valid))
+      val c=Fixtures.config(); ModelFixtures.embedder(http,c.copy(embedding=c.embedding.copy(endpoint=url))).query("a","synthetic").attempt.map(r => assertEquals(r.isRight,valid))
     }) }
   }
   test("Blackbox-GoodCommunication regression: fixed-dimension endpoints reject truncation parameters; dimensional request is explicit opt-in") {
@@ -74,7 +74,7 @@ class ModelHttpTest extends munit.FunSuite {
         client <- ModelHttp.client(Fixtures.config())
       } yield (server,client)).use { case (server,client) =>
         val original=Fixtures.config(); val config=original.copy(embedding=original.embedding.copy(endpoint=s"http://127.0.0.1:${server.address.getPort}/embedding",sendDimensions=sendDimensions))
-        new OpenAIEmbedder(ModelFixtures.http(client,Fixtures.config()),config).query("a","synthetic fixed-dimension request").map { values => assertEquals(values,List(1.0,0.0,0.0)); assertEquals(requests.get(),1) }
+        ModelFixtures.embedder(ModelFixtures.http(client,Fixtures.config()),config).query("a","synthetic fixed-dimension request").map { values => assertEquals(values,List(1.0,0.0,0.0)); assertEquals(requests.get(),1) }
       }.unsafeRunSync()
     }
   }

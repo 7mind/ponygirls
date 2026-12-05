@@ -120,11 +120,11 @@ try {
     await context.addInitScript(() => {
       window.nativeDialogs = [];
       for (const name of ["alert", "confirm", "prompt"]) window[name] = (...args) => { window.nativeDialogs.push([name, ...args]); return null; };
-      // Record-list searches as the page sends them (the masthead's Inbox count uses its own page size).
+      // The lists' pages of 20 as the page sends them (a reload of a longer loaded chain asks for larger pages).
       window.listSearches = [];
       const send = window.fetch.bind(window);
       window.fetch = (resource, init) => {
-        if (String(resource).endsWith("/api/v1/search") && JSON.parse(String(init.body)).limit === 20) window.listSearches.push(JSON.parse(String(init.body)).query);
+        if (String(resource).endsWith("/api/v1/find") && JSON.parse(String(init.body)).limit === 20) window.listSearches.push(JSON.parse(String(init.body)).query);
         return send(resource, init);
       };
     });
@@ -149,6 +149,8 @@ try {
     return { context, page, done, sockets };
   }
   const scrollList = `#/browse?${new URLSearchParams({ q: "project:scroll" })}`;
+  /** What a list without a column in force asks for its first page (find specification R41): every member of the request. */
+  const firstPage = (text) => ({ query: text, limit: PAGE, cursor: null, sort: { field: "modified-at", direction: "desc" }, preferRelevance: true, evidence: true });
 
   await check("browse: the document is the only scroller; the view bar and the table header stick under the masthead", async () => {
     for (const viewport of [DESKTOP, SMALL]) {
@@ -220,7 +222,7 @@ try {
     const { page, done } = await open({ hash: scrollList });
     const cursors = [];
     page.on("request", (request) => {
-      if (request.url().endsWith("/api/v1/search") && request.postDataJSON().query === "project:scroll" && request.postDataJSON().cursor) cursors.push(request.postDataJSON().cursor);
+      if (request.url().endsWith("/api/v1/find") && request.postDataJSON().query === "project:scroll" && request.postDataJSON().cursor) cursors.push(request.postDataJSON().cursor);
     });
     await waitRows(page, PAGE);
     await counter(page).getByText(`${PAGE} loaded · more available`, { exact: true }).waitFor();
@@ -244,11 +246,11 @@ try {
     let arrived; let release;
     const started = new Promise((resolve) => { arrived = resolve; });
     const held = new Promise((resolve) => { release = resolve; });
-    await page.route("**/api/v1/search", async (route) => {
+    await page.route("**/api/v1/find", async (route) => {
       if (route.request().postDataJSON().cursor !== null) { arrived(); await held; }
       await route.continue();
     });
-    const stale = page.waitForResponse((response) => response.url().endsWith("/api/v1/search") && response.request().postDataJSON().cursor !== null);
+    const stale = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && response.request().postDataJSON().cursor !== null);
     try {
       await toEnd(page);
       await started;
@@ -265,7 +267,7 @@ try {
     const { page, done } = await open({ hash: scrollList });
     await waitRows(page, PAGE);
     const attempts = [];
-    await page.route("**/api/v1/search", async (route) => {
+    await page.route("**/api/v1/find", async (route) => {
       const cursor = route.request().postDataJSON().cursor;
       if (cursor !== null) {
         attempts.push(cursor);
@@ -300,9 +302,9 @@ try {
   await check("legacy URL filters become the exact visible applied expression", async () => {
     const { page, done } = await open();
     const expression = '(((id:"ui:note" OR project:scroll) project:"scroll") tag:"odd") archived:"all"';
-    const result = page.waitForResponse((response) => response.url().endsWith("/api/v1/search") && response.request().postDataJSON().query === expression);
+    const result = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && response.request().postDataJSON().query === expression);
     await page.goto(`${base}/#/browse?${new URLSearchParams({ q: 'id:"ui:note" OR project:scroll', project: "scroll", tag: "odd", archive: "show" })}`);
-    assert.equal((await result).request().postDataJSON().project, null, "there is no hidden project scope");
+    assert.deepEqual((await result).request().postDataJSON(), firstPage(expression), "the visible expression is all that selects: there is no hidden project scope");
     await waitRows(page, PAGE);
     assert.equal(await query(page).inputValue(), expression);
     const params = new URLSearchParams(new URL(page.url()).hash.split("?")[1]);
@@ -312,9 +314,9 @@ try {
     await page.reload();
     await waitRows(page, PAGE);
     assert.equal(await query(page).inputValue(), expression, "canonical URL does not compose the scopes twice");
-    const archive = page.waitForResponse((response) => response.url().endsWith("/api/v1/search") && response.request().postDataJSON().query === "archived:true");
+    const archive = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && response.request().postDataJSON().query === "archived:true");
     await nav(page).getByRole("link", { name: "Archive", exact: true }).click();
-    assert.equal((await archive).request().postDataJSON().project, null);
+    assert.deepEqual((await archive).request().postDataJSON(), firstPage("archived:true"));
     await list(page).getByRole("button", { name: "ui:old", exact: true }).waitFor();
     assert.equal(await query(page).inputValue(), "archived:true", "navigation presets also use the expression");
     assert.equal(await list(page).getByRole("button", { name: "Archived", exact: true }).getAttribute("aria-pressed"), "true", "the Archived shortcut reflects the preset expression");
@@ -324,7 +326,7 @@ try {
   await check("unsafe legacy URL filters show a migration error without searching", async () => {
     const { page, done } = await open();
     const searches = [];
-    page.on("request", (request) => { if (request.url().endsWith("/api/v1/search")) searches.push(request.postDataJSON()); });
+    page.on("request", (request) => { if (request.url().endsWith("/api/v1/find")) searches.push(request.postDataJSON()); });
     for (const draft of ['tag:"unfinished', "type:fact OR", "(type:fact", 'link:["depends-on","p:i"', 'link:["depends-on",]', 'link:["depends-on"]', 'field["/n"]', 'field["/n"] >=']) {
       const hash = `#/browse?${new URLSearchParams({ q: draft, project: "scroll", archive: "show" })}`;
       await page.goto(`${base}/${hash}`);
@@ -403,8 +405,7 @@ try {
   await check("one expression, filter shortcuts, clear, keyboard focus and explicit Search keep the draft separate", async () => {
     const { page, done } = await open();
     const searches = [];
-    // Record-list searches only: the masthead's Inbox count is a search of its own.
-    page.on("request", (request) => { if (request.url().endsWith("/api/v1/search") && request.postDataJSON().limit === PAGE) searches.push(request.postDataJSON().query); });
+    page.on("request", (request) => { if (request.url().endsWith("/api/v1/find")) searches.push(request.postDataJSON().query); });
     const input = query(page);
     await input.fill("type:todo OR type:fact");
     for (const role of ["radio", "checkbox"]) assert.equal(await page.getByRole(role).count(), 0);
@@ -446,9 +447,9 @@ try {
     assert.equal(await syntax.evaluate((element) => element === document.activeElement), true, "focus returns to the trigger");
     const expression = "  type:todo  ";
     await input.fill(expression);
-    const applied = page.waitForResponse((response) => response.url().endsWith("/api/v1/search") && response.request().postDataJSON().query === expression);
+    const applied = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && response.request().postDataJSON().query === expression);
     await searchButton(page).click();
-    assert.equal((await applied).request().postDataJSON().project, null, "no invisible project constraint is sent");
+    assert.deepEqual((await applied).request().postDataJSON(), firstPage(expression), "no invisible constraint is sent");
     assert.equal(await input.inputValue(), expression, "the applied query is exactly the visible text, including whitespace");
     await list(page).getByRole("button", { name: "ui:todo", exact: true }).waitFor();
     assert.equal(await list(page).getByText("Draft · press Enter to apply").count(), 0);
@@ -525,14 +526,14 @@ try {
     let arrived; let release;
     const seen = new Promise((resolve) => { arrived = resolve; });
     const held = new Promise((resolve) => { release = resolve; });
-    await page.route("**/api/v1/query/analyze", async (route) => { arrived(); await held; await route.continue(); });
+    await page.route("**/api/v1/find-analyze", async (route) => { arrived(); await held; await route.continue(); });
     await list(page).getByRole("button", { name: "ui:note", exact: true }).waitFor();
     await query(page).fill("hello");
     await searchButton(page).click();
     await seen;
     await list(page).getByRole("button", { name: "ui:note", exact: true }).click();
     await page.getByRole("button", { name: "Edit", exact: true }).waitFor();
-    const checked = page.waitForResponse((response) => response.url().endsWith("/api/v1/query/analyze"));
+    const checked = page.waitForResponse((response) => response.url().endsWith("/api/v1/find-analyze"));
     release();
     await (await checked).finished();
     await frames(page);
@@ -676,7 +677,7 @@ try {
     // A search submitted before its suggestions arrive: they do not open over the results.
     await input.fill("hello");
     route = await nextHeld();
-    const submitted = page.waitForRequest((request) => request.url().endsWith("/api/v1/query/analyze") && request.postDataJSON().query === "hello");
+    const submitted = page.waitForRequest((request) => request.url().endsWith("/api/v1/find-analyze") && request.postDataJSON().query === "hello");
     await input.press("Enter");
     await submitted;
     await answer(route, ['id:"ui:note"']);
@@ -693,7 +694,7 @@ try {
     const selected = () => listbox.locator('[role="option"][aria-selected="true"]').allTextContents();
     /** What the popup's key legend says Enter does. */
     const enterDoes = () => list(page).locator(".query-suggest footer > span").nth(1).textContent();
-    const analyzed = (text) => page.waitForRequest((request) => request.url().endsWith("/api/v1/query/analyze") && request.postDataJSON().query === text);
+    const analyzed = (text) => page.waitForRequest((request) => request.url().endsWith("/api/v1/find-analyze") && request.postDataJSON().query === text);
     // "ui" begins no field and no operator: the keys that contain it are offered and none of them is preselected.
     await input.fill("ui");
     await page.getByRole("option", { name: 'id:"ui:note"', exact: true }).waitFor();
@@ -813,7 +814,7 @@ try {
     await page.clock.runFor(250);
     await shown(["type:", "tag:", "tags:"]);
     await input.press("z");
-    const submitted = page.waitForRequest((request) => request.url().endsWith("/api/v1/query/analyze") && request.postDataJSON().query === "tz");
+    const submitted = page.waitForRequest((request) => request.url().endsWith("/api/v1/find-analyze") && request.postDataJSON().query === "tz");
     await input.press("Enter");
     await submitted;
     assert.equal(await input.inputValue(), "tz");
@@ -924,7 +925,7 @@ try {
     let release;
     const held = new Promise((resolve) => { release = resolve; });
     let holding = true;
-    await page.route("**/api/v1/search", async (route) => {
+    await page.route("**/api/v1/find", async (route) => {
       const body = route.request().postDataJSON();
       if (holding && body.query === "" && body.limit === PAGE) { holding = false; await held; }
       await route.continue();
@@ -935,7 +936,7 @@ try {
     release();
     // The hidden Browse list settles with the released answer.
     await page.waitForFunction(() => document.querySelector('[data-list="browse"] > section[aria-busy="false"] tbody tr[data-row-id]') !== null);
-    await page.unroute("**/api/v1/search");
+    await page.unroute("**/api/v1/find");
     await page.goBack();
     await waitRows(page, PAGE);
     assert.equal(await confirmation.count(), 0, "no toast from a Search answered after the visit ended");
@@ -952,13 +953,24 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "no horizontal document overflow");
     await confirmation.getByRole("button", { name: "Dismiss", exact: true }).click();
     await confirmation.waitFor({ state: "detached" });
+    // A column in force is part of the address (find specification R44): Modified, newest first, as a column is a
+    // route of its own. The header reaches it from the list without a column: the other direction first, then this one.
+    const byModified = "#/browse?sort=modified-at&direction=desc";
+    await list(page).getByRole("button", { name: "Sort by Modified", exact: true }).click();
+    await page.waitForFunction(() => location.hash === "#/browse?sort=modified-at&direction=asc");
+    await firstTitle(page, "Record 00");
+    await waitRows(page, PAGE);
+    await list(page).getByRole("button", { name: "Sort by Modified", exact: true }).click();
+    await page.waitForFunction((hash) => location.hash === hash, byModified);
+    await firstTitle(page, title);
+    await waitRows(page, PAGE);
     // A sort back to the route shown before the previous sort's route is shown (a busy page delivers it late).
     await page.evaluate(() => window.holdRoutes());
     await list(page).getByRole("button", { name: "Sort by Record", exact: true }).click();
     await page.waitForFunction(() => window.heldRoutes() > 0);
     await list(page).getByRole("button", { name: "Sort by Modified", exact: true }).click();
     await page.evaluate(() => window.releaseRoutes());
-    await page.waitForFunction(() => location.hash === "#/browse");
+    await page.waitForFunction((hash) => location.hash === hash, byModified);
     await waitRows(page, PAGE);
     assert.equal(await list(page).getByRole("columnheader", { name: "Modified" }).getAttribute("aria-sort"), "descending", "the last sort is applied");
     assert.equal((await titles(page))[0], title);
@@ -975,13 +987,13 @@ try {
     await confirmation.waitFor();
     let releaseAnalysis;
     const analysis = new Promise((resolve) => { releaseAnalysis = resolve; });
-    await page.route("**/api/v1/query/analyze", async (route) => { await analysis; await route.continue(); });
+    await page.route("**/api/v1/find-analyze", async (route) => { await analysis; await route.continue(); });
     await query(page).fill("hello");
     await searchButton(page).click();
     await confirmation.waitFor({ state: "detached" });
     releaseAnalysis();
     await list(page).getByRole("button", { name: "ui:note", exact: true }).waitFor();
-    await page.unroute("**/api/v1/query/analyze");
+    await page.unroute("**/api/v1/find-analyze");
     // A sort that is cancelled by sorting back before its route is shown leaves nothing behind: a later return through
     // history to a route the list kept still restores its extended rows and scroll, and is not searched again.
     await page.setViewportSize(DESKTOP);

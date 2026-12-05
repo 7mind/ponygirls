@@ -33,9 +33,11 @@ final class MessageIndexer(policy: ProjectionPolicy, val bounds: PartBounds) {
     * handed over in parts, each within both (or one message), one call a
     * part in the order of the messages: each part's projections are built,
     * passed and released before the next part's are built, so that the unit never holds the projections of a whole
-    * batch of large bodies. Nothing is asked of the index for a batch without a Chat message. */
-  def reproject(transaction: ChatTransaction, room: Room, messages: Vector[Message]): Unit = {
-    var rest = messages.filter(_.kind == MessageKind.Chat)
+    * batch of large bodies. Nothing is asked of the index for a batch without a Chat message. Answers how many
+    * sources it gave the index: the batch's Chat messages. */
+  def reproject(transaction: ChatTransaction, room: Room, messages: Vector[Message]): Int = {
+    val sources = messages.filter(_.kind == MessageKind.Chat)
+    var rest = sources
     while (rest.nonEmpty) {
       // A body's chunks are counted as its projection cuts them ([[MessageProjection.chunkCount]]), before it is built.
       val (part, later) = rest.splitAt(MessageIndexer.part(bounds, rest.iterator.map(m => (MessageProjection.bodyBytes(m.body), MessageProjection.chunkCount(m.body, policy.maxChunkBytes)))))
@@ -43,6 +45,7 @@ final class MessageIndexer(policy: ProjectionPolicy, val bounds: PartBounds) {
       transaction.indexSources(part.map(MessageProjection.of(policy, room, _)))
       rest = later
     }
+    sources.size
   }
 }
 object MessageIndexer {

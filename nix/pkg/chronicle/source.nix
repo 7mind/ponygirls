@@ -44,7 +44,7 @@ let
   manureServedAssets = [ "manure/web/dashboard/index.html" "manure/web/dashboard/favicon.svg" "manure/web/dashboard/current"
     "manure/web/unlock" "manure/web/viewer/index.html" "manure/web/viewer/styles.css" ];
   runtime = common ++ shared ++ [ "chronicle/generated/scala" "chronicle/server/src/main" "chronicle/migrations" ];
-  webEntries = [ "package.json" "web" "generated/typescript" "tests/archive-expression-cases.json" "tests/recorded-yolo-profile-cases.json" ];
+  webEntries = [ "package.json" "web" "generated/typescript" "tests/archive-expression-cases.json" "tests/recorded-yolo-profile-cases.json" "tests/archive-search-word-place.json" ];
   # The scripts the fast gate and chronicle-backend-full run; not the inner-loop dispatcher chronicle/scripts/test.sh.
   tests = [ "chronicle/server/src/test" "chronicle/tests" "chronicle/models" "chronicle/config.example.json"
     "chronicle/scripts/test-postgres.sh" "chronicle/scripts/test-fast.sh" "chronicle/scripts/fast-suites.txt" "chronicle/scripts/sbt.sh"
@@ -53,13 +53,15 @@ let
     # TransientPublicationTest the transient failures', AnnotationContinuationTest the continuations' and their counts,
     # ClaimOrderMigrationTest the claim order's, StartTimeDomainCheckTest the count of stored start times outside the
     # domain of search's time rule, SharedCredentialsCheckTest the count of what the credential store's move will find,
-    # SearchWordsMigrationTest the build of the word lists and its way back.
+    # SearchWordsMigrationTest the build of the word lists and its way back, EmbeddingPartRetirementTest the count of the
+    # embedding parts by what becomes of each.
     "chronicle/scripts/check-legacy-free.sql" "chronicle/scripts/down-024-epoch-layout.sql" "chronicle/scripts/down-025-uploads.sql"
     "chronicle/scripts/down-026-staged-generations.sql" "chronicle/scripts/down-027-window-reuse.sql" "chronicle/scripts/down-028-generation-lineage.sql"
     "chronicle/scripts/down-029-transient-failures.sql" "chronicle/scripts/down-031-annotation-partials.sql" "chronicle/scripts/down-033-claim-order.sql"
     "chronicle/scripts/annotation-counts.sql" "chronicle/scripts/check-start-time-domain.sql"
     "chronicle/scripts/check-shared-credentials.sql" "chronicle/scripts/down-034-shared-sessions.sql"
-    "chronicle/scripts/build-036-search-words.sql" "chronicle/scripts/down-036-search-words.sql" ];
+    "chronicle/scripts/build-036-search-words.sql" "chronicle/scripts/down-036-search-words.sql"
+    "chronicle/scripts/embedding-part-counts.sql" ];
   sharedModuleTests = [ "shared/lossless-json/src/test"
     "shared/service-runtime/src/test" "shared/service-auth/src/test" "shared/model-http/src/test"
     "shared/retrieval-core/src/test" "shared/retrieval-postgres/src/test" ];

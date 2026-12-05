@@ -10,7 +10,8 @@ object ChroniclePlugin extends PluginDef {
   make[logstage.IzLogger].fromValue(logstage.IzLogger())
   make[IndexProfileCatalog].from { (config: Config) => IndexProfileCatalog.current(config) }
   make[Database].fromResource[DatabaseResource]
-  make[ArchiveLifecycle].from { (db: Database,config: Config) => new PostgresLifecycle(db,config) }
+  // The embedding identity is the process's own value, as its configuration is: `Main` resolves it before the graph.
+  make[ArchiveLifecycle].from { (db: Database,config: Config,identity: EmbeddingIdentity) => new PostgresLifecycle(db,config,identity.resolution,identity.told) }
   make[ArchiveDeclaration].from { (config: Config,catalog: IndexProfileCatalog) => ArchiveDeclaration.of(config,catalog) }
   make[JobBudget].from { (clock: java.time.Clock) => new JobBudget(JobLimits.production,clock) }
   make[Auth]
@@ -67,7 +68,7 @@ object ChroniclePlugin extends PluginDef {
   make[UploadStore].from[PostgresUploads]
   make[RawStream.Policy].fromValue(RawStream.Policy.production)
   make[RawStream]
-  make[StorageMaintenance].from { (db: Database) => new PostgresMaintenance(db.maintenance) }
+  make[StorageMaintenance].from { (db: Database,logger: logstage.IzLogger) => new PostgresMaintenance(db.maintenance,logger) }
   make[EpochMaintenance].fromResource[EpochMaintenanceResource]
   make[BrowserRpc]
   make[Http]

@@ -2,7 +2,7 @@ package haystack.storage.clickhouse
 
 import cats.effect.IO
 import haystack.domain.*
-import haystack.query.{Search, SearchInput, SearchResult}
+import haystack.query.{FindInput, FindKernel, FindPage, Search, SearchInput, SearchResult}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.{CommitSuccess, ImportRules, ItemRepository, Mutation, RecordedWrite, RevisionSnapshot, StoreImport, TransferRefusal, TransferRefused}
 import java.time.Instant
@@ -32,8 +32,10 @@ final class ClickHouseProjection(val policy: ProjectionPolicy, val index: ClickH
   * read at that state, with the definition the in-memory repository answers by (`haystack.query.Search`): the query
   * language compares numbers of any length exactly and walks pointers into a document, which the server's SQL does
   * not do. Their cost is that of reading every current item; `haystack/server/README.md` has what was measured.
-  * `indexing` binds the free-text atoms of `search` to the accounts' indexing preferences, read in the unit that
-  * searches.
+  * `find` answers the same way (`haystack.query.FindKernel`) and reads, in its unit, the index's view of that state:
+  * one statement of the index for each page of each nearest set, beside the read of every current item.
+  * `indexing` binds the free-text atoms of `search` and of `find` to the accounts' indexing preferences, read in the
+  * unit that searches.
   *
   * '''Failures.''' A refusal of the port is a `Fault`; a stored row this code cannot read is `unavailable`. The
   * store's own failures are the engine's, passed on as they are (`ponygirls.storage.StorageFailure` of the four
@@ -86,6 +88,18 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     }
   }
 
+  /** The whole page in one unit: the items, the index's pages of each nearest set and, for a search text's words and a
+    * negated atom, the preferences of the accounts an item names are of one state, the one at the unit's opening
+    * read. The kernel answers in this process over every current item, as `search` does. */
+  def find(input: FindInput): IO[FindPage] = engine.read { view =>
+    // Each account is asked once for a find, as `search` asks.
+    val asked = scala.collection.mutable.Map.empty[String, Boolean]
+    val indexable: StoredItem => Boolean = indexing.fold((_: StoredItem) => true) { policy =>
+      def allows(owner: String): Boolean = asked.getOrElseUpdate(owner, ClickHouseAccounts.preference(view, IndexingService.Haystack, owner).enabled(policy))
+      item => allows(item.metadata.createdBy) && allows(item.metadata.modifiedBy)
+    }
+    FindKernel.answer(everything(view), input, projection.map(_.index.reads(view)), indexable)
+  }
   def commit(operation: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] = engine.write { view =>
     val identity = Keys.write(principal, operation.requestId)
     view.get(HaystackKinds.Write, identity).map(WriteRow.of) match {
@@ -202,7 +216,10 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * state. No later page asks again: an import begins only on a store that holds nothing, so a store in which the
     * first page found an item beside a layout that is not an import's will never be in the middle of one, and a
     * first page that found no item is the last. A start pays one statement for it (a row by its key), whatever the
-    * store holds; a first page that is decided again reads the row again, as it reads everything again.
+    * store holds; a first page that is decided again reads the row again, as it reads everything again. The same
+    * read refuses, as `migrate` does, a store that was left for the one it was filled from and a row of a layout
+    * that is not this binary's (another build laid the store out after `migrate` had found it this one's): the unit
+    * that opens the index is the one that makes sure the store is a server's to write.
     *
     * '''What a failure leaves.''' A unit is whole or absent, and each item is with its projection in the unit that
     * read it. A start that ends at any point, by this process or by the store, leaves the pages whose units
@@ -218,16 +235,26 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * back is the items of its unit that had something to do, up to
     * [[ClickHouseItemRepository.ProjectionItems]] less one, anywhere in its page: they stay unprojected at every
     * start until the fault is gone. */
-  def initializeProjection(): IO[Unit] = projection.fold(IO.unit) { shared =>
+  def initializeProjection(): IO[Unit] = openProjection(_ => ()).flatten
+  /** `initializeProjection` in two parts. The effect is the first page, decided again as every page is: `opened` is
+    * given the view of its unit, once in each unit that decides it, after the layout's row was read and the store
+    * found a server's to project. What it puts is in the unit's block with the page's projections, and what it
+    * throws fails the unit, which then writes nothing. The answer is the pages after the first. */
+  def openProjection(opened: WriteView => Unit): IO[IO[Unit]] = projection.fold(IO.pure(IO.unit)) { shared =>
     /** One unit: the page of at most `rows` items after `after`. Where the next page begins and how many items it
       * may hold; none when no item follows. */
     def page(after: String, rows: Int): IO[Option[(String, Int)]] = engine.write { view =>
-      // A store in the middle of an import is not a server's to project: its first unit says so.
-      // Nor is a store that was left for the store it was filled from: the one read of the layout's row says both.
-      if (after.isEmpty) view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
-        case Some(HaystackKinds.ImportingLayout) => throw Fault("config", StoreImport.UnfinishedText)
-        case Some(body) if HaystackKinds.retiredLayout(body) => throw ClickHouseStorage.left(view)
-        case _ => ()
+      // A store in the middle of an import is not a server's to project: its first unit says so. Nor is a store that
+      // was left for the store it was filled from, or one of another layout: the one read of the layout's row says all.
+      if (after.isEmpty) {
+        view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
+          case Some(HaystackKinds.ImportingLayout) => throw Fault("config", StoreImport.UnfinishedText)
+          case Some(body) if HaystackKinds.retiredLayout(body) => throw ClickHouseStorage.left(view)
+          // Any other row than this binary's: another build laid the store out since `migrate` found it this one's.
+          case Some(body) if body != HaystackKinds.LayoutVersion.toString => throw Fault("config", ClickHouseStorage.UnknownLayout)
+          case _ => ()
+        }
+        opened(view)
       }
       val read = ItemRow.page(view, after, rows, pageBytes)
       val index = shared.index.on(view)
@@ -253,8 +280,9 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     def decided(after: String, rows: Int, refused: Int): IO[Option[(String, Int)]] = page(after, rows).recoverWith {
       case failure if refused < ConflictRepeats && StorageFailure.classOf(failure).contains(StorageFailureClass.ConflictWithWriter) => decided(after, (rows / 2).max(1), refused + 1)
     }
-    def loop(after: String, rows: Int): IO[Unit] = decided(after, rows, 0).flatMap(_.fold(IO.unit)(loop(_, _)))
-    loop("", ProjectionItems)
+    def loop(after: String, rows: Int): IO[Unit] = decided(after, rows, 0).flatMap(following)
+    def following(next: Option[(String, Int)]): IO[Unit] = next.fold(IO.unit)(loop(_, _))
+    decided("", ProjectionItems, 0).map(following)
   }
 }
 object ClickHouseItemRepository {
