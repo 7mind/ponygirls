@@ -73,6 +73,8 @@ function args(argv: string[], defaultConfigPath: string): Arguments {
     if (expected === undefined) continue;
     operand = argv[++i] ?? '';
     if (operand.length === 0) throw new UsageError(`${argument} needs ${expected}`);
+    // What begins with -- is an option or a command that was meant as one, never the path of --summary.
+    if (command === 'summary' && operand.startsWith('--')) throw new UsageError(`--summary needs a path, got '${literal(operand)}'; ./${literal(operand)} names a directory of that name`);
   }
   if ((operation === 'retry' || operation === 'drop') && !/^[0-9a-f-]{36}$/i.test(operand!)) throw new UsageError(`--${operation} needs a request id as --status prints it, got '${literal(operand!)}'`);
   if (apply && operation !== 'clear-policy-tombstones') throw new UsageError('--apply needs --clear-policy-tombstones');

@@ -182,6 +182,8 @@ test('Summary reports the controls, and for its path the dynamic exclusion that 
     await answer(config, project, '--resume');
     assert.deepEqual((await summaryOf(config, project, '.')).controls, { paused: false, exclusions: [] });
 
+    // A directory whose name begins with two hyphens is named with a path that does not.
+    assert.deepEqual((await summaryOf(config, dir, './--json')).path, { path: join(dir, '--json'), excludedBy: null, excludedByConfiguration: false });
     // The path itself, and through it a directory below it that does not exist.
     await answer(config, project, '--exclude', '.');
     summary = await summaryOf(config, dir, 'work/project');
