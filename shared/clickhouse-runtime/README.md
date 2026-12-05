@@ -2865,13 +2865,13 @@ For the adapter slices:
 - A staged table declares which rows name its stages (`StagedTable.named`), or is never collected. A stage id is
   written by the unit that recorded the stage or copied from a row of the copying unit's snapshot, never from memory.
 - A kind is not `engine.floor`: it is the engine's own.
-- No adapter uses `view.attempt` or `view.getAll` yet (slices X4 and X2 changed none). Where a scope fits what is
+- Where a scope fits what is
   there: the account adapter keeps the first refusal of a row store and fails the whole unit once its work has
   returned (`UnitRows.verify`), because what the refused call had written could not be dropped; Haystack's start-up
   projection runs 32 items in one unit (`ClickHouseItemRepository.initializeProjection`), and one item whose
   projection fails ends the unit of all of them; the retrieval port's publication is a savepoint on PostgreSQL
-  (`PostgresRetrieval`), and a row change checked before it is written here. Chronicle's `OwnerMutations.attempt` is
-  the first user planned. Where the reads fit: every unit that compares several rows before it writes (the account
+  (`PostgresRetrieval`), and a row change checked before it is written here.
+  Where the reads fit: every unit that compares several rows before it writes (the account
   adapter's row stores, the retrieval adapter's claim checks, Haystack's item commit).
 - `OwnedServer`, `TestDatabase`, `FaultProxy` and `Script` are test sources of this module: an adapter's module needs a
   test-to-test dependency on it to use them.
