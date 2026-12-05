@@ -19,7 +19,7 @@ const PAGE = 'tests-browser/live-archive.html';
 const PHONE = { width: 390, height: 844 };
 // The entries in the strip's order, by address.
 const ENTRIES = { '#/archive': 'Archive', '#/search': 'Search', '#/activity': 'Activity', '#/access': 'Access', '#/mcp': 'MCP' };
-const ARCHIVE = '#/archive', LAST = '#/mcp', HOME_LABEL = 'Search', ACCOUNT_PAGE = '#account/tokens', JOBS = '#/activity/jobs';
+const ARCHIVE = '#/archive', ACTIVITY = '#/activity', LAST = '#/mcp', HOME_LABEL = 'Search', ACCOUNT_PAGE = '#account/tokens', JOBS = '#/activity/jobs';
 // Enough Archive rows and jobs for a document taller than the window, and where the reader leaves it.
 const ARCHIVE_ROWS = 60, JOB_ROWS = 40, READING_PLACE = 300;
 // Positions are fractions of a pixel and a scroll offset is whole pixels: an edge may stand this far outside.
@@ -58,6 +58,12 @@ async function load(page, address) {
   await strip(page).getByRole('link', { name: HOME_LABEL, exact: true }).waitFor();
 }
 async function showAttention(page, fixture) { fixture.releaseAttention(); await strip(page).locator('.nav-dot').waitFor(); }
+/** The reader scrolls the strip back to its start; fails unless that leaves the current entry cut. */
+async function scrollStripToStart(page) {
+  await strip(page).evaluate(element => { element.scrollLeft = 0; });
+  const { shows, entry } = await strip(page).evaluate(measure);
+  assert.ok(entry[1] > shows[1] + EDGE_TOLERANCE_PX, `at its start the strip cuts the current entry: ${JSON.stringify({ shows, entry })}`);
+}
 // Runs in the page. The part of a strip that shows is its padding box: there its scrolled content is drawn.
 function measure(element) {
   const left = element.getBoundingClientRect().left + element.clientLeft, entry = element.querySelector('[aria-current="page"]');
@@ -132,6 +138,17 @@ try {
     assert.deepEqual(await documentScroll(page), [0, READING_PLACE], 'the document is where the reader left the list: only the strip was scrolled');
   });
 
+  await run('390 px, a navigation that keeps the entry current brings it into view again where the reader had scrolled the strip away', async ({ page, fixture }) => {
+    await load(page, ACTIVITY);
+    await showAttention(page, fixture);
+    await assertCurrentInView(page, ENTRIES[ACTIVITY], 'after the load');
+    // Another section of Activity: Activity stays the current entry.
+    await scrollStripToStart(page);
+    await goTo(page, JOBS);
+    await page.locator('main[aria-label="Activity"][data-section="jobs"]').waitFor();
+    await assertCurrentInView(page, ENTRIES[ACTIVITY], `after the address changed to ${JOBS}`);
+  });
+
   await run('390 px, the document is not moved when the attention dot arrives while the reader has scrolled a widened Jobs table sideways', async ({ page, fixture }) => {
     await load(page, JOBS);
     const jobs = page.getByRole('main', { name: 'Activity', exact: true }).getByRole('region', { name: 'Jobs', exact: true });
@@ -144,6 +161,6 @@ try {
     await showAttention(page, fixture);
     assert.deepEqual(await documentScroll(page), left, 'the document is where the reader left the table');
   });
-  assert.equal(cases, Object.keys(ENTRIES).length + 2);
+  assert.equal(cases, Object.keys(ENTRIES).length + 3);
   console.log(`PASS ${cases} masthead navigation cases`);
 } finally { await browser.close(); await server.close(); }

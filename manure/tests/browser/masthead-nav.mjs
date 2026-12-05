@@ -18,6 +18,8 @@ const PHONE = { width: 390, height: 844 }, NARROW_PHONE = { width: 360, height: 
 // The entries in the strip's order, by address.
 const ENTRIES = { "#/artifacts": "Artifacts", "#/search": "Search", "#/upload": "Upload", "#/cli": "CLI" };
 const FIRST = "#/artifacts", LAST = "#/cli", ACCOUNT_PAGE = "#account/tokens";
+// A tag no fixture artifact has: an expression to apply by address.
+const TAG = "masthead";
 // Positions are fractions of a pixel and a scroll offset is whole pixels: an edge may stand this far outside.
 const EDGE_TOLERANCE_PX = 1;
 
@@ -76,7 +78,7 @@ for (const [address, label] of Object.entries(ENTRIES)) {
   });
 }
 
-await check("at 390 px the current entry is in view after every navigation, only the strip is scrolled for it, and the reader's scrolling of the strip stays", PHONE, async (page) => {
+await check("at 390 px the current entry is in view after every navigation, also one that keeps it current, only the strip is scrolled for it, and the reader's scrolling of the strip stays", PHONE, async (page) => {
   await signIn(page, FIRST);
   await assertCurrentInView(page, ENTRIES[FIRST], "after signing in");
   // By address, and by Back and Forward: between the first entry and the last, which do not fit the strip together.
@@ -120,10 +122,19 @@ await check("at 390 px the current entry is in view after every navigation, only
   await page.goBack();
   await assertCurrentInView(page, ENTRIES[FIRST], "after leaving the account page");
   assert.deepEqual(await documentScroll(page), left, "the document is where the reader left the catalogue: only the strip was scrolled");
+
+  // A navigation that keeps the entry current, an expression applied by address in the catalogue: the entry is in view
+  // again where the reader had scrolled the strip away.
+  await strip(page).evaluate((element) => { element.scrollLeft = element.scrollWidth; });
+  const away = await strip(page).evaluate(measure);
+  assert.ok(away.entry[0] < away.shows[0] - EDGE_TOLERANCE_PX, `at its end the strip cuts the current entry: ${JSON.stringify(away)}`);
+  await goTo(page, `${FIRST}?query=tag%3A${TAG}`);
+  await page.waitForFunction((tag) => document.querySelector("#filter-text").value.includes(tag), TAG);
+  await assertCurrentInView(page, ENTRIES[FIRST], "after an expression was applied by address in the catalogue");
 });
 
 await check("at 360 px, where the strip is narrower than an entry, the current entry shows from its start, and marking it again leaves the strip where it is", NARROW_PHONE, async (page) => {
-  const SEARCH = "#/search", TAG = "masthead";
+  const SEARCH = "#/search";
   // Where the current entry starts in the part of the strip that shows, and how wide the two are.
   const place = () => strip(page).evaluate((element) => {
     const rect = element.querySelector('[aria-current="page"]').getBoundingClientRect();

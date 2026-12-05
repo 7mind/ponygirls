@@ -59,7 +59,7 @@ async function open(browser) {
         await inbox.released;
         await json(route, 200, { items: Array.from({ length: INBOX }, (_, index) => summary(index, { humanAttention: "required" })), cursor: null });
         return;
-      case "/api/v1/get": await json(route, 200, { key: body.key, revision: 1, document: { json: JSON.stringify({ title: `Title of ${body.key}`, description: "d", fields: { table: { type: "md", content: WIDE_TABLE } },
+      case "/api/v1/get": await json(route, 200, { key: body.key, revision: 1, document: { json: JSON.stringify({ title: `Title of ${body.key}`, description: "d", fields: body.key === WIDE_RECORD ? { table: { type: "md", content: WIDE_TABLE } } : {},
         type: "fact", status: "actual", importance: "low", "human-attention": "cleared", links: [], tags: [] }) },
         metadata: { createdAt: "2026-11-17T21:00:00.000Z", createdBy: "agent", modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent" } }); return;
       case "/api/v1/history": await json(route, 200, { revisions: [{ revision: 1, modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent", tokenId: "default" }] }); return;
@@ -110,6 +110,12 @@ async function load(page, address) {
   if (address !== "search") await rows(page);
 }
 const goTo = (page, hash) => page.evaluate((target) => { location.hash = target; }, hash);
+/** The reader scrolls the strip back to its start; fails unless that leaves the current entry cut. */
+async function scrollStripToStart(page) {
+  await strip(page).evaluate((element) => { element.scrollLeft = 0; });
+  const { shows, entry } = await strip(page).evaluate(measure);
+  assert.ok(entry[1] > shows[1] + EDGE_TOLERANCE_PX, `at its start the strip cuts the current entry: ${JSON.stringify({ shows, entry })}`);
+}
 
 let browser;
 const results = [];
@@ -179,6 +185,23 @@ try {
     assert.deepEqual(await documentScroll(page), left, "the document is where the reader left the list: only the strip was scrolled");
   });
 
+  await check("masthead navigation at 390 px: a navigation that keeps the entry current brings it into view again where the reader had scrolled the strip away", async (page, inbox) => {
+    inbox.release();
+    await load(page, "archive");
+    await strip(page).locator(".count").waitFor();
+    await assertCurrentInView(page, ENTRIES.archive, "after the load");
+    // A record opened from Archive, and the way back to the list: Archive stays the current entry.
+    const record = summary(0, {}).key;
+    await scrollStripToStart(page);
+    await page.getByRole("button", { name: record, exact: true }).click();
+    await page.getByRole("heading", { name: `Title of ${record}`, exact: true }).waitFor();
+    await assertCurrentInView(page, ENTRIES.archive, "after a record was opened from Archive");
+    await scrollStripToStart(page);
+    await page.getByRole("button", { name: "Back to Archive", exact: true }).click();
+    await rows(page);
+    await assertCurrentInView(page, ENTRIES.archive, "after the way back to Archive");
+  });
+
   await check("masthead navigation at 390 px: the document is not moved when the Inbox count arrives while the reader has scrolled a record's wide table sideways", async (page, inbox) => {
     await page.goto(`${base}/#/item/${encodeURIComponent(WIDE_RECORD)}`);
     await page.getByRole("heading", { name: `Title of ${WIDE_RECORD}`, exact: true }).waitFor();
@@ -194,4 +217,4 @@ try {
   if (browser !== undefined) await browser.close();
   await new Promise((resolve) => server.close(resolve));
 }
-assert.equal(results.length, Object.keys(ENTRIES).length + 2);
+assert.equal(results.length, Object.keys(ENTRIES).length + 3);

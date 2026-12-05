@@ -276,7 +276,7 @@ function Workspace({ identity, notice, onAuthLost }: { identity: Identity; notic
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main" onClick={(event) => { event.preventDefault(); main.current!.focus(); }}>Skip to main content</a>
-      <Masthead identity={identity} nav={{ active, inbox }} />
+      <Masthead identity={identity} nav={{ active, inbox, route: routeKey(route) }} />
       <main ref={main} id="main" className="workspace" tabIndex={-1} data-view={route.name === "item" ? route.edit ? "edit" : "record" : route.name}>
         <PendingWriteNotice />
         {notice !== "" && <p role="status" className="notice">{notice}</p>}
