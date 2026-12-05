@@ -142,6 +142,13 @@ class IndexedSearchTest extends munit.FunSuite {
       val hybrid=query(SearchMode.Hybrid)
       val hybridPlan=explain(c,index.pageStatement(index.statement("c",hybrid,embedding),hybrid)); println("PRODUCTION NATURAL HYBRID\n"+hybridPlan)
       assert(hybridPlan.contains("ch_search_hnsw_d32") && hybridPlan.contains("ch_search_words_fts") && !hybridPlan.contains("ch_search_fts"),hybridPlan)
+      // The empty lexical query under a scope has no word to start from: it reaches the scope's pieces through the
+      // index of their sessions and reads no list. Planned, not executed: the subject is the planner's choice.
+      val scope=Sql.rows(c,"SELECT id FROM ch_sources WHERE owner='c' ORDER BY id LIMIT 3")(_.getObject(1,classOf[UUID])).mkString("{",",","}")
+      val browse=SearchQuery("",SearchMode.Lexical,emptyFilter,resultSize,0)
+      val scopedPage=index.pageStatement(index.statement("c",browse,None,LegPass.Index,Some(scope)),browse)
+      val scoped=Sql.rows(c,"EXPLAIN "+scopedPage.sql,scopedPage.args*)(_.getString(1)).mkString("\n"); println("PRODUCTION SCOPED EMPTY LEXICAL\n"+scoped)
+      assert(scoped.contains("ch_search_session") && !scoped.contains("ch_search_words"),scoped)
       val generic=genericExplain(c,page)
       println("PRODUCTION GENERIC HNSW\n"+generic); assert(generic.contains("ch_search_hnsw_d32"),generic)
       val genericGin=genericExplain(c,lexicalPage)

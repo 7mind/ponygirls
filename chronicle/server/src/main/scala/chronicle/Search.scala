@@ -318,26 +318,31 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * row's generation, session, revision and profile and the chunk's ordinal beside the list), rewritten term by term
     * as the lists are cut ([[WordRule.websearch]]). Lexical mode reads the lists alone. In hybrid a candidate's
     * `document` is its list: the nearest pieces are joined to theirs, and the lexical leg takes its best pieces from
-    * the lists and joins the search rows for their vectors. Semantic mode reads no list. `ch` is the row a leg selects
-    * by: a search row in a semantic leg, a list row where the text selects. */
-  private def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String]): SearchStatement = {
+    * the lists and joins the search rows for their vectors. Semantic mode reads no list.
+    * `ch` is the row a leg selects by: a search row in a semantic leg, a list row where the text selects.
+    *
+    * The empty query in lexical mode (the typed text empty) has no word to start from and reads no list: every
+    * search row is a candidate, of the score `ts_rank_cd` gives an empty query, so that a scope reaches its pieces
+    * through the index of their sessions (`ch_search_session`), which the lists do not have. */
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String]): SearchStatement = {
     val (fs,fp)=filter(q.filter,None); val (in,ids)=within("ch.session_id",scope)
     // OFFSET 0 keeps the live authorization check inside the ordered index scan, before its limit: the row is a piece of
     // the published generation, whose revision's metadata the filters read.
     val authorized=s"(SELECT true FROM ch_sources s CROSS JOIN LATERAL(${GenerationRows.publishedInfo("s.id","s.published","ch")}) r WHERE s.id=ch.session_id AND ${archive.indexVisible}$fs OFFSET 0)"
     val acl: List[Sql.Param]=List(reader,reader,reader)++fp
-    // The empty query is the typed text being empty; every other typed text is bound rewritten.
+    // Every typed text but the empty one is bound rewritten.
     val text=WordRule.websearch(q.query)
-    val lexicalPredicate=if(q.query.nonEmpty) "ch.words @@ websearch_to_tsquery('english',?) AND " else ""
-    val lexicalArgs: List[Sql.Param]=(if(q.query.nonEmpty) List(text) else Nil)++acl
     val listed="ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal"
-    if(q.mode==SearchMode.Lexical) {
-      SearchStatement(s"WITH candidates AS(SELECT $listed,ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) AS lex FROM ch_search_words ch WHERE $lexicalPredicate$authorized$in),scored AS(SELECT *,lex AS score FROM candidates),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,${SearchPolicy.tieBreakSql("")})",List(text)++lexicalArgs++ids)
+    val sessions=s"scored AS(SELECT *,lex AS score FROM candidates),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,${SearchPolicy.tieBreakSql("")})"
+    if(q.mode==SearchMode.Lexical && q.query.isEmpty) {
+      SearchStatement(s"WITH candidates AS(SELECT $listed,ch.embedding,0::real AS lex FROM ch_search_chunks ch WHERE $authorized$in),$sessions",acl++ids)
+    } else if(q.mode==SearchMode.Lexical) {
+      SearchStatement(s"WITH candidates AS(SELECT $listed,ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) AS lex FROM ch_search_words ch WHERE ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in),$sessions",List[Sql.Param](text,text)++acl++ids)
     } else {
       val dimensions=SearchPolicy.dimensions(config)
       val queryVector=SearchPolicy.vector(vector.getOrElse(throw DomainError("unavailable","query embedding unavailable")),config)
       val hybrid=q.mode==SearchMode.Hybrid
-      val fields=if(hybrid) "ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding" else "ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,ch.document,ch.embedding"
+      val fields=if(hybrid) "ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding" else s"$listed,ch.document,ch.embedding"
       val (nearest,annArgs)=pass match {
         case LegPass.Index =>
           (s"SELECT $fields FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}",
@@ -352,7 +357,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       val (legs,legArgs)=if(hybrid && q.query.nonEmpty) {
         // A list row has no vector: the leg takes its best pieces without the test of the vector's dimension, which
         // stands where the search rows are joined, so that no vector of another dimension reaches a distance.
-        (s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND $lexicalPredicate$authorized$in ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++lexicalArgs++ids++List(text))
+        (s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id,text)++acl++ids++List(text))
       } else (",candidates AS(SELECT * FROM ann)",Nil)
       // Shared executable reranking retains the exact original-vector/RRF/entity algorithm.
       val mode=if(q.mode==SearchMode.Semantic) RetrievalMode.Semantic else RetrievalMode.Hybrid

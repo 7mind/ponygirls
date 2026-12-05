@@ -435,6 +435,16 @@ final class GenerationLineageTest extends munit.FunSuite {
     assertEquals(f.search.search("a",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter,10,0),None).hits,Nil)
     assertEquals(f.search.search("a",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter.copy(tags=List("t-secret")),10,0),None).hits,Nil)
     assertEquals(f.search.search("c",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter,10,0),None).hits.map(_.session.id),List(h.secret))
+    // The empty lexical query lists the sessions with a published piece the reader may read, each by such a piece,
+    // without a scope and under one.
+    val browse=SearchQuery("",SearchMode.Lexical,emptyFilter,10,0)
+    val listed=List[(String,SessionScope,Set[UUID])](("a",SessionScope.none,Set(h.s1,h.s2)),("a",SessionScope(List(h.s1,h.secret),Nil),Set(h.s1)),("a",SessionScope(List(h.secret),Nil),Set.empty),
+      ("c",SessionScope.none,Set(h.secret)),("c",SessionScope(List(h.s1,h.secret),Nil),Set(h.secret)))
+    listed.foreach { (reader,scope,sessions) =>
+      val result=f.search.search(reader,browse,scope,None,ReadBudget.unrestricted)
+      assertEquals((result.hits.map(_.session.id).toSet,result.total),(sessions,sessions.size),s"$reader $scope")
+      if(reader=="a") assertEquals(chunks(result).intersect(h.invisible),Set.empty[UUID],s"$reader $scope")
+    }
     // A first pass of one tuple meets only the hidden rows nearest the query: the second pass is exact (visible set within
     // the exact limit) or the wider index scan (exact limit 0).
     val passes=List("index"->SemanticLegBudget.production,"exact"->SemanticLegBudget(1,10000,10000,64,5000),"wider"->SemanticLegBudget(1,0,10000,64,5000))
