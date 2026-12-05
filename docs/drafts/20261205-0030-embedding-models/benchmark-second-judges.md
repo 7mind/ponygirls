@@ -172,8 +172,10 @@ unrelated passage relevant for words it shares with the title.
 ## 5. The tuning pool graded by each judge
 
 The pairs are those of the benchmark's tuning run as it was on 2026-12-05 18:02 UTC: its 13 arms and its pool of
-**18,903 pairs** (R 2,388, T 10,003, H 6,512). J1's store holds 20,408 grades: these and 1,505 that only the smoke
-run pooled; the further judges graded the tuning pool only. No held-out query is in any of this.
+**18,903 pairs** (R 2,388, T 10,003, H 6,512). J1's store held 20,408 grades then: these and 1,505 that only the
+smoke run pooled (unit B3 has since graded its own arms' pairs into it: 39,265 grades and 37 arms in its run at
+22:20 UTC **[O]**; a pair keeps the grade it has). The further judges graded the tuning pool only. No held-out query
+is in any of this.
 
 Unit B3 adds arms to its copy of the run, and a pool grows with the arms. So the judges grade a **frozen run**:
 `student_judge.py freeze` copied the 56 ranking and pool files of `student/runs/tuning` to
