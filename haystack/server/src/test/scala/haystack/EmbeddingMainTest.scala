@@ -87,7 +87,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
     } finally server.close()
   }
 
-  test(s"serve with a reported identity: with nothing saved and the embedding service away the start ends in the stage embedding with model-identity-unknown and exit 1; with the service there it adopts the manifest and says so, embeds what is written and answers semantic queries under the manifest's space; the next start keeps the manifest and embeds nothing; when the service reports another manifest the running server says that it holds, refuses semantic queries and answers lexical ones; the start after that adopts the other manifest, says that the index is embedded again, and embeds it [$label]") {
+  test(s"with a reported identity migrate lays the store out and asks nothing of the embedding service; serve: with nothing saved and the embedding service away the start ends in the stage embedding with model-identity-unknown and exit 1; with the service there it adopts the manifest and says so, embeds what is written and answers semantic queries under the manifest's space; the next start keeps the manifest and embeds nothing; when the service reports another manifest the running server says that it holds, refuses semantic queries and answers lexical ones; the start after that adopts the other manifest, says that the index is embedded again, and embeds it [$label]") {
     directory { dir => held.use { store => IO.blocking { Using.resource(new ControlledEmbedding) { service =>
       val files = new java.util.concurrent.atomic.AtomicInteger
       /** A complete configuration of this store with the reported block of the case's service, in a file of its own,
@@ -110,6 +110,9 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
         case other => fail(s"a semantic query was answered $other")
       }
 
+      // `migrate` lays the store out without an embedding profile: it asks nothing of the service, which is away.
+      assertEquals(child(dir, Vector.empty, ExitBound, "migrate", configuration()._1.toString), (0, Nil, ""))
+      assertEquals((service.manifestQuestions, store.adoptions.unsafeRunSync()), (0, Nil))
       // Nothing saved, and the service away: the server does not come up, and says why in one line.
       val unknown = start(dir, Vector.empty, "serve", configuration()._1.toString)
       try assertEquals((unknown.exited(ExitBound), unknown.errors(Serving), unknown.output),
