@@ -1039,7 +1039,7 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     * of an answer, was a lost answer to an engine bounded at 40: it recorded its first floor, since there is no row
     * to read then, and every pass after it failed `store-unavailable`; so did every unit of it that recorded a
     * stage. The second review of slice X8, its third round.) A row longer than this layout writes one is a later
-    * engine's, as one that names another layout is: `store-layout` is thrown here ([[refuse]]). */
+    * engine's: `store-layout` is thrown here ([[refuse]]). */
   def floor(): Option[Floor] = client.bounded(Statements.point(at, Rows.FloorKind, Rows.FloorKey), Floor.RowBytes)(record => (record.whole("deleted"), row(Rows.FloorKind, record))) match {
     case Answer.Done(rows) => rows.headOption.collect { case (0, found) => Floor.of(found) }
     case Answer.Beyond => refuse(ClickHouseFailure(ClickHouseFailure.Kind.Layout))
