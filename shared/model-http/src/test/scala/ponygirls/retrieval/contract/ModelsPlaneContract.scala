@@ -297,7 +297,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     process.minute(minute-5,Some(IndexState(100,90,8,2)))
     process.minute(minute-4,Some(IndexState(100,95,3,2)))
     process.embedded(EmbeddingPurpose.Query,Duration.Zero,15.millis,completed(1)); process.embedded(EmbeddingPurpose.Query,Duration.Zero,15.millis,EmbeddingCallEnd.Cancelled)
-    process.annotated(AnnotationPurpose.Annotation,Duration.Zero,900.millis,AnnotationCallEnd.Completed(Some(700),Some(90)))
+    process.annotated(AnnotationPurpose.Annotation,Duration.Zero,900.millis,AnnotationCallEnd.Completed(Some(TokenUsage(700,90))))
     process.minute(minute-2,None)
     val answer=f.ok(plane,history(HistoryRange.Hour))
     assertEquals(entries(answer),List("embedding" -> "documents","embedding" -> "queries","embedding" -> "all","annotation" -> "annotation"))

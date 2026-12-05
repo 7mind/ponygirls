@@ -19,11 +19,15 @@ object MonotonicNanos {
 
 /** What a call of an annotation model is for. */
 enum AnnotationPurpose { case Annotation, McpTest }
+/** The tokens an answer of an annotation model reported: of its prompt and of its completion, each zero or more.
+  * The two come together: there is no usage of one of them. */
+final case class TokenUsage(inputTokens: Long,outputTokens: Long)
 /** How a call of an annotation model ended, as its caller is told. */
 enum AnnotationCallEnd {
-  /** The caller got its answer. `inputTokens`, `outputTokens`: the prompt and the completion tokens the answer
-    * reported, None where it reported none. */
-  case Completed(inputTokens: Option[Long],outputTokens: Option[Long])
+  /** The caller got its answer. `usage`: the tokens the answer reported, None where it reported none. A caller
+    * whose provider reported one of the two counters passes None: such a call is counted as one that reported
+    * none, so that the calls with usage are exactly those whose tokens are in both sums. */
+  case Completed(usage: Option[TokenUsage])
   /** The caller cancelled the call. */
   case Cancelled
   /** The call failed. `code`: the fixed code of its failure where it has one of the shared layer's; None otherwise. */
@@ -46,7 +50,11 @@ final case class Drained(seconds: Long,readings: List[Reading])
   *
   * '''What a call is counted as.''' It ends once: completed, cancelled, or failed under the name of its code
   * ([[FailureName.of]]: a code outside the ten is `other`, and no code is ever kept as it came). The sizes and the
-  * tokens are those of completed calls. The calls that ended in a minute, whichever way, are its `ended_max`, of
+  * tokens are those of completed calls. The calls with usage (`usage_calls`) are the completed calls that reported
+  * their tokens, an annotation call's of the prompt and of the completion together ([[TokenUsage]]): a call is
+  * among them exactly when its tokens are in the sums. The counters of one call are added one after another, so a
+  * call that ends while a drain runs can have them in two minutes: a minute can hold tokens without the call that
+  * reported them, and the next that call without its tokens. The calls that ended in a minute, whichever way, are its `ended_max`, of
   * each pair and of each role's pairs together ([[Series.ended]]). The wait is observed when a call gets its running slot, of every call that
   * was told `queued` before; the request's time when a call that held a slot completes; the total, from `queued` to
   * the end, when a call that was told `queued` completes. A failed or cancelled call has neither a request time nor
@@ -170,7 +178,7 @@ final class ModelRecorder(clock: MonotonicNanos) {
       def started: IO[Unit] = IO(marks.started())
       def left: IO[Unit] = IO(marks.left())
       def ended(end: AnnotationCallEnd): IO[Unit] = IO(marks.ended(end match {
-        case AnnotationCallEnd.Completed(inputTokens,outputTokens) => End.Completed(NoTexts,NoBytes,inputTokens,outputTokens)
+        case AnnotationCallEnd.Completed(usage) => End.Completed(NoTexts,NoBytes,usage.map(_.inputTokens),usage.map(_.outputTokens))
         case AnnotationCallEnd.Cancelled => End.Cancelled
         case AnnotationCallEnd.Failed(code) => End.Failed(code)
       }))
