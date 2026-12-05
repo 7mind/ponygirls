@@ -414,43 +414,51 @@ abstract class FindContract(adapter: StorageAdapter) extends ContractSuite {
   /** Registered by the stores whose bounds let a read after the first carry several pages
     * (`ItemRepository.findBounds`): bounds with such reads against bounds whose every read is a page, through the
     * port, on a generated store. Records are nearer to `Rollback` in the order of their numbers and to `Lock` in a
-    * shuffled one; every record has the tag `all`, every second `half`, four of them `few`, and one in ten is
+    * shuffled one; every record has the tag `all`, every second `half`, one in twelve `few`, and one in ten is
     * archived. */
-  protected def laterReads(): Unit = check("X4: on a generated store, a find whose later reads of a ranking ask for several pages answers as one whose every read is a page: under contexts that few, half and all of the records pass, in the modes that read nearest sets, and where a publication without its item fails the find") {
-    val count = 48
+  protected def laterReads(): Unit = check("X4: on a generated store, a find whose later reads of a ranking ask for several pages answers as one whose every read is a page: under production's bounds for the smallest and for the largest chunks and under small bounds, for contexts that few, half and all of the records pass, in the modes that read nearest sets, and where a publication without its item fails the find") {
+    val count = 260
     val byLock = new scala.util.Random(20261205L).shuffle((1 to count).toVector)
+    def angle(rank: Int): Double = 1.5 * rank / count
     val records = (1 to count).toVector.map { n =>
       val tags = Vector("all") ++ Option.when(n % 2 == 0)("half") ++ Option.when(n % 12 == 5)("few")
-      Record(f"p:gen-$n%02d", if (n % 3 == 0) "decision" else "fact", if (n % 10 == 7) "archived" else "actual", (if (n % 3 == 1) "Release" else "Deploy") + s" note $n", 0.03 * n, 0.03 * byLock(n - 1), tags, if (n % 2 == 0) Alice else Bot)
+      Record(f"p:gen-$n%03d", if (n % 3 == 0) "decision" else "fact", if (n % 10 == 7) "archived" else "actual", (if (n % 3 == 1) "Release" else "Deploy") + s" note $n", angle(n), angle(byLock(n - 1)), tags, if (n % 2 == 0) Alice else Bot)
     }
     val queries = for {
       context <- Vector("tag:few", "tag:half", "tag:all", "tag:half archived:all", "type:decision tag:half", "-tag:half")
       text <- Vector("deploy", "mode:semantic deploy", "flake lock")
     } yield s"$context $text"
     val asked = queries ++ Vector("(tag:few deploy) OR (tag:half flake lock)", "mode:semantic ((tag:half deploy) OR (tag:all nix) OR (tag:few release))")
-    /** Every page of each query's answer, or its refusal, under bounds of `perText` records and pages of five. */
-    def answers(storage: HaystackStorage, perText: Int, later: Int): IO[Vector[Either[Any, Vector[FindPage]]]] =
-      asked.traverse(query => pages(storage.items, input(query, limit = 7, evidence = true, bounds = FindBounds(perText, 5, later))).attempt.map(_.left.map {
+    val largest = FindBounds.weighed(ProjectionPolicy("largest-chunks", true, Vector.empty, ProjectionPolicy.MaxChunkBytes))
+    // In each group the first bounds read a page at a time, and the others are held against them.
+    val groups = Vector(Vector(largest, FindBounds.weighed(policy)), Vector(FindBounds(4, 10, 10), FindBounds(4, 10, 20), FindBounds(4, 10, 100)),
+      Vector(FindBounds(20, 10, 10), FindBounds(20, 10, 20), FindBounds(20, 10, 100)))
+    assertEquals((largest, FindBounds.weighed(policy)), (FindBounds.Paged, FindBounds(100, 100, 1000)))
+    /** The first hundred rows of each query's answer, or its refusal. */
+    def answers(storage: HaystackStorage, bounds: FindBounds): IO[Vector[Either[Any, FindPage]]] =
+      asked.traverse(query => storage.items.find(input(query, limit = FindInput.MaxLimit, evidence = true, bounds = bounds)).attempt.map(_.left.map {
         case fault: Fault => (fault.code, fault.getMessage)
         case other => other
       }))
     run(adapter.store.use { store => for {
       storage <- loaded(store, records)
-      sound <- Vector(4, 20).traverse(perText => Vector(5, 10, 50).traverse(answers(storage, perText, _)))
-      few <- storage.items.find(input("mode:semantic tag:few deploy", bounds = FindBounds(4, 5, 50)))
+      sound <- groups.traverse(_.traverse(answers(storage, _)))
+      few <- storage.items.find(input("mode:semantic tag:few deploy", bounds = FindBounds(4, 10, 100)))
       // A publication without an item, farther from both query vectors than every record.
       _ <- planted(storage, "p:ghost", 1L)
-      broken <- Vector(4, 20).traverse(perText => Vector(5, 10, 50).traverse(answers(storage, perText, _)))
+      broken <- groups.traverse(_.traverse(answers(storage, _)))
     } yield {
-      // The records with the tag that are not archived, nearest first: the last of them is the 37th of the ranking.
-      assertEquals(keys(few), Vector("p:gen-05", "p:gen-29", "p:gen-41"))
+      // The nearest records with the tag that are not archived: the reading passes the first page for them.
+      assertEquals(keys(few), Vector("p:gen-005", "p:gen-029", "p:gen-041", "p:gen-053"))
       for ((byBounds, at) <- (sound ++ broken).zipWithIndex; later <- byBounds.tail; ((paged, read), query) <- byBounds.head.zip(later).zip(asked))
         assertEquals(read, paged, s"$query, the bounds' place $at")
       assert(sound.flatten.flatten.forall(_.isRight), "every find of the sound store is answered")
-      val refused = broken.map(_.head.count(_.isLeft))
+      assert(sound.head.head.count(_.exists(_.rows.length == FindInput.MaxLimit)) > 0, "an answer under production's bounds fills its page")
       assertEquals(broken.flatten.flatten.collect { case Left(refusal) => refusal }.distinct, Vector[Any](("unavailable", "invalid published projection identity")))
-      // A set that fills before the ranking's end never reaches the planted publication; the larger set fills less often.
-      assert(refused.forall(n => n > 0 && n < asked.length) && refused(1) > refused(0), refused.toString)
+      // A set that fills before the ranking's end never reaches the planted publication: with four records a text
+      // every set fills, with twenty and with a hundred the sets of the rarest tag do not.
+      val refused = broken.map(_.head.count(_.isLeft))
+      assert(refused(1) == 0 && refused(2) > 0 && refused(0) > 0 && refused.forall(_ < asked.length), refused.toString)
     } })
   }
   check("K1: a request without search text, and a lexical one, pass on a storage whose index fails every nearest set that is read") {
