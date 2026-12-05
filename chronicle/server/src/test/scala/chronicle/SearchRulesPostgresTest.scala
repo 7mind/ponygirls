@@ -842,6 +842,48 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     creditsTheList(listed,other,store.search.search("a",_,Some(ProblemPublicationFixtures.vector)))
   }}
 
+  /** A published session of owner `a` (a source of its own, `namespace`) with a piece for each text and vector, in
+    * their order. */
+  private def pieces(store: PostgresStore,namespace: String,chunks: List[(String,List[Double])]): UUID = {
+    val session=store.archive.ingest("a",snapshot(namespace,plain,List("synthetic"))).sessionId
+    val claim=store.archive.claim(Set(store.config.profile),ClaimScope.Owner("a"),300).get
+    assertEquals(claim.sessionId,session)
+    store.storePublication(claim,chunks.map((text,vector) => IndexedChunk(Chunk(UUID.randomUUID(),session,text,"synthetic",Nil,Nil,0.0),vector)))
+    session
+  }
+  private def hybridQuery(text: String): SearchQuery = SearchQuery(text,SearchMode.Hybrid,unfiltered,lexicalPage,0)
+  /** A term that the rule cuts: typed as it is, PostgreSQL reads it as one lexeme, which no list holds. */
+  private val cutTerm="flake.lock"
+
+  test("specified: in hybrid the lexical credit goes to the piece whose list matches the rewritten term") { database { store =>
+    // Two pieces of equal vectors, both among the nearest: only the ranking of the candidates tells them apart.
+    val dotted=piece(store,"credit-dotted","update flake.lock and commit","synthetic",Nil)
+    val other=piece(store,"credit-other","another chunk","synthetic",Nil)
+    def read(text: String): SearchResult = store.search.search("a",hybridQuery(text),Some(ProblemPublicationFixtures.vector))
+    def scores(result: SearchResult): Map[UUID,Double] = result.hits.map(hit => hit.session.id -> hit.score).toMap
+    val (cut,neither)=(read(cutTerm),read("neitherword"))
+    assertEquals(scores(neither).keySet,Set(dotted,other))
+    assertEquals(cut.hits.map(_.session.id),List(dotted,other))
+    assertEqualsDouble(scores(cut)(dotted)-scores(neither)(dotted),1.0/(SearchPolicy.reciprocalRankConstant+1),scoreTolerance)
+    assertEqualsDouble(scores(cut)(other),scores(neither)(other),scoreTolerance)
+  }}
+
+  test("specified: in hybrid the lexical leg brings a piece that matches the rewritten term and is not among the nearest") { database { store =>
+    // One session holds more pieces than a leg takes, each nearer the query than the one piece of the other session,
+    // whose list matches the term. Under a scope the semantic leg ranks exactly: its window is the crowd's nearest.
+    val crowded=SearchPolicy.candidatesPerLeg+1
+    def near(index: Int): List[Double] = { val angle=0.1+0.0005*index; List(math.cos(angle),math.sin(angle),0.0) }
+    val crowd=pieces(store,"leg-crowd",List.tabulate(crowded)(index => s"crowd piece $index" -> near(index)))
+    val far=pieces(store,"leg-far",List("update flake.lock and commit" -> List(0.0,0.0,1.0)))
+    val scope=SessionScope(List(crowd,far),Nil)
+    def read(mode: SearchMode,text: String): SearchResult = store.search.search("a",SearchQuery(text,mode,unfiltered,lexicalPage,0),scope,Some(ProblemPublicationFixtures.vector),ReadBudget.unrestricted)
+    assertEquals(read(SearchMode.Semantic,cutTerm).hits.map(_.session.id),List(crowd))
+    assertEquals(read(SearchMode.Hybrid,"neitherword").hits.map(_.session.id),List(crowd))
+    val found=read(SearchMode.Hybrid,cutTerm)
+    assertEquals(found.hits.map(_.session.id).toSet,Set(crowd,far)); assertEquals(found.total,2)
+    assertEquals(found.hits.find(_.session.id==far).map(_.chunks.map(_.text)),Some(List("update flake.lock and commit")))
+  }}
+
   test("specified: the oracle reads the list of each stored chunk and takes the rewritten text") { database { store =>
     val (listed,other)=listedAndDocument(store)
     creditsTheList(listed,other,store.search.searchLegacy("a",_,Some(ProblemPublicationFixtures.vector)))
