@@ -513,12 +513,16 @@ export function readOnlySpool(directory: string): Spool | null {
   return new DurableSpool(storage, namespace);
 }
 
+/** How long `DaemonLock` waits for its lock before it reports a running collector. A command that asks whether the lock
+ * is held reads through the lock database and holds it for an instant; a start at that instant waits instead of failing. */
+export const DAEMON_LOCK_WAIT_MS = 250;
 export class DaemonLock {
   private readonly db: DatabaseSync;
-  constructor(directory: string) {
+  /** `waitMs`: the commands give none, a test may give another. */
+  constructor(directory: string, waitMs: number = DAEMON_LOCK_WAIT_MS) {
     secureDirectory(directory);
     const path = join(directory, 'daemon-lock.sqlite'); secureFile(path); this.db = new DatabaseSync(path);
-    try { this.db.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;'); }
+    try { this.db.exec(`PRAGMA busy_timeout=${waitMs}; BEGIN EXCLUSIVE;`); }
     catch { this.db.close(); throw new CollectorError('collector-already-running'); }
   }
   close(): void { this.db.exec('ROLLBACK'); this.db.close(); }
