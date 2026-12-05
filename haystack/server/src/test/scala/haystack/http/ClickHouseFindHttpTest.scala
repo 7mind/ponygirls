@@ -1,0 +1,5 @@
+package haystack.http
+
+import haystack.storage.ClickHouseStorageAdapter
+
+class ClickHouseFindHttpTest extends FindHttpContract(ClickHouseStorageAdapter)
