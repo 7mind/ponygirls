@@ -28,6 +28,8 @@ let
         inherit files;
         apiKeyFile = "/run/secrets/${role}-api-key";
         maxModelLength = 8192;
+      } // lib.optionalAttrs (role == "embedding") {
+        manifest = { name = "Example embedding model"; nativeDimensions = 2048; matryoshka = [ 2048 1024 ]; pooling = "mean"; };
       });
     };
   };
@@ -51,6 +53,7 @@ let
     };
   };
   annotation = evaluated.systemd.services.chronicle-model-annotation;
+  embedding = evaluated.systemd.services.chronicle-model-embedding;
   weights = evaluated.systemd.services.chronicle-model-annotation-weights;
   native = invalid { smind.services.chronicle.models.annotation.backend = "native"; };
   badImage = invalid { smind.services.chronicle.models.annotation.image = "vllm/vllm-openai:latest"; };
@@ -60,6 +63,12 @@ let
   missingNativePackage = invalid { smind.services.chronicle.models.annotation = { backend = "native"; package = null; }; };
   badManagedRevision = invalid { smind.services.chronicle.embedding.revision = "stale-identity"; };
   codeChange = invalid { smind.services.chronicle.models.embedding.trustRemoteCode = true; };
+  cutDimensions = invalid { smind.services.chronicle.embedding.dimensions = 1024; };
+  untrainedDimensions = invalid { smind.services.chronicle.embedding.dimensions = 300; };
+  # The id of the embedding space Chronicle is configured with, computed here from the evaluated profile: the
+  # manifest the managed server reports must have it.
+  profile = evaluated.smind.services.chronicle.embedding;
+  manifestId = builtins.hashString "sha256" (builtins.toJSON [ "embedding-space-v2" profile.model profile.revision profile.dimensions profile.sendDimensions profile.queryPrefix profile.documentPrefix "cosine" ]);
   operationalChange = invalid { smind.services.chronicle.models.embedding = { port = 48000; cudaVisibleDevices = [ "3" ]; readinessTimeoutSeconds = 15; apiKeyFile = "/run/secrets/rotated-key"; hfTokenFile = "/run/secrets/hf-token"; }; };
 in
 assert failures evaluated == [ ];
@@ -86,6 +95,9 @@ assert builtins.elem "chronicle-model-embedding.service" evaluated.systemd.servi
 assert builtins.elem "chronicle-model-annotation-weights.service" annotation.requires;
 assert builtins.elem "chronicle.service" annotation.before;
 assert annotation.serviceConfig.ExecStartPost != "";
+# `ready` is given the configuration the unit starts with: for the embedding role the one that names the manifest, of
+# which `ready` then requires that the started server serves it and stamps a probe's answer.
+assert lib.all (unit: lib.hasSuffix " ready ${lib.last (lib.splitString " " unit.serviceConfig.ExecStart)}" unit.serviceConfig.ExecStartPost) [ annotation embedding ];
 assert annotation.serviceConfig.Restart == "on-failure";
 assert annotation.serviceConfig.User == "root";
 assert annotation.serviceConfig.RuntimeDirectoryMode == "0700";
@@ -116,6 +128,8 @@ assert builtins.elem "nvidia-container-toolkit-cdi-generator.service" annotation
 assert builtins.elem "nvidia-container-toolkit-cdi-generator.service" annotation.after;
 assert failures badImage != [ ];
 assert failures badManagedRevision != [ ];
+assert failures cutDimensions == [ ];
+assert failures untrainedDimensions != [ ];
 assert codeChange.smind.services.chronicle.embedding.revision != evaluated.smind.services.chronicle.embedding.revision;
 assert semanticChange.smind.services.chronicle.embedding.revision != evaluated.smind.services.chronicle.embedding.revision;
 assert dimensionsRequest.smind.services.chronicle.embedding.revision != evaluated.smind.services.chronicle.embedding.revision;
@@ -125,6 +139,7 @@ assert !(builtins.elem 47331 evaluated.networking.firewall.allowedTCPPorts);
 assert evaluated.smind.services.chronicle.models.annotation.image == "docker.io/vllm/vllm-openai@sha256:082ca6f035279109041ffd3fe0695cb568b29bc580b35c4f297a66a08b216c1b";
 assert disabled.smind.services.chronicle.models.annotation.package == null;
 pkgs.runCommandLocal "chronicle-models-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-  python ${./chronicle-model-runtime.py} ${../pkg/chronicle/model-runtime.py} ${lib.last (lib.splitString " " annotation.serviceConfig.ExecStart)} ${lib.last (lib.splitString " " evaluated.systemd.services.chronicle-model-embedding.serviceConfig.ExecStart)}
+  python ${./chronicle-model-runtime.py} ${../pkg/chronicle/model-runtime.py} ${lib.last (lib.splitString " " annotation.serviceConfig.ExecStart)} ${lib.last (lib.splitString " " embedding.serviceConfig.ExecStart)} ${manifestId}
+  CHRONICLE_EMBEDDING_MANIFEST_MODULE=${../pkg/chronicle/embedding_manifest.py} EMBEDDING_MANIFEST_CASES=${../../shared/retrieval-core/src/test/resources/embedding-manifest-cases.json} python ${./test_embedding_manifest.py} -v
   touch "$out"
 ''
