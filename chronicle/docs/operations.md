@@ -143,15 +143,19 @@ connection pool), each statement of 500 rows committed.
 
 ## Window reuse (migration 027)
 
-A job annotates and embeds only the windows no earlier run of the same source and index profile accepted for the same
-input: after an append, the windows from the previous revision's last one on (a window's input is its source fragments
-with their message positions and the passage carried into it). Each reused decision or embedding part is recorded as a
-reference to the exact checkpoint it took (`ch_index_checkpoint_refs`); the publication and a resumed job read those
-references, never a new lookup. A `RetryJob` of a Complete job is a cached republication: its new run reuses every
-window of its revision (no model call). A confirmed owner rebuild ("Rebuild archive index") reuses no earlier run's
-work, also into an unchanged profile: it annotates and embeds every window again — use it to replace accepted
-annotations. A replacement reuses a decision only where the source and its positions are unchanged. Purge removes jobs,
-checkpoints and references together.
+A job annotates only the windows no earlier run of the same source and index profile accepted for the same input:
+after an append, the windows from the previous revision's last one on (a window's input is its source fragments with
+their message positions and the passage carried into it). Each reused decision is recorded as a reference to the exact
+checkpoint it took (`ch_index_checkpoint_refs`); the publication and a resumed job read those references, never a new
+lookup. Embedding parts are not reused across runs: a run embeds the pieces of every window it indexes, keeps its own
+parts across its attempts, and loses them once it has ended
+([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038); the releases before that one also took
+an embedding part of equal texts by reference, and their references stay readable). A `RetryJob` of a Complete job
+republishes its revision from its decisions: its new run takes every window's decision (no annotation call) and embeds
+every piece again. A confirmed owner rebuild ("Rebuild archive index") reuses no earlier run's work, also into an
+unchanged profile: it annotates and embeds every window again — use it to replace accepted annotations. A replacement
+reuses a decision only where the source and its positions are unchanged. Purge removes jobs, checkpoints and references
+together.
 
 - **Nothing is indexed again.** Profiles, checkpoint keys and published rows are unchanged; checkpoints written before
   027 have no content hash and are never reused.
@@ -658,6 +662,173 @@ below).
   `mode=apply` with the confirmation it names): it drops the triggers, the table, the column, the functions and ledger
   row 36. For an older rollback run it first: `down-028` refuses while `ch_search_words` exists, because it relabels
   search rows whose generation and revision the lists repeat.
+
+## Embedding parts of ended runs (migration 038)
+
+An *embedding part* is a row of `ch_index_checkpoints` with the stage `Embedding`: one batch of a window's accepted
+vectors as JSON text, stored out of line (a part of 16 vectors of 768 components is about 245 KB of text; on production
+a part takes 174 KB as stored, on average). Before this release only a purge removed them: on production 639,068
+parts held 103.4 GiB of the table's 108 GiB (read on 2026-12-05). From this release on a part is kept only while its
+run can still present a claim.
+
+- **What is kept.** A run has *ended* when its job has its source row and was given another run (a `RetryJob` of a
+  Complete job, a confirmed owner rebuild), or is Complete, or is Failed at a revision below its source's head
+  (superseded, or failed before its source moved on: no claim and no retry takes such a job). The embedding parts of an
+  ended run are removed, except a part that a reference of a run that has not ended names; a reference to an embedding
+  part goes only together with the part it names, and so only once its own run has ended. Such references were written
+  by the releases before this one; this release writes none. Kept: every part of a job that is Queued or Running, of a
+  job that is Failed at its source's head (`RetryJob` and the retry of failed jobs keep the run and read them), and of
+  a job without a source row. Annotation decisions and the references to them are never removed: a later run still
+  takes them, and calls the annotation model only for the windows no earlier run accepted.
+- **What changes for indexing.** No run takes an embedding part of another run: a run embeds what it publishes. Where
+  an earlier release took the parts of equal texts, this one embeds again: a `RetryJob` of a Complete job, a revision
+  that is published whole (`indexing.incrementalPublication` off, or a published generation that cannot be continued),
+  and a run that follows one that ended without a publication. Each part costs one request of at most
+  `indexing.embeddingBatchSize` texts to the embedding server. A run's own parts still serve all its attempts (a
+  reclaim, a hold, a retry of a Failed job), and annotation calls are as before. The worker's `windows accepted` line
+  no longer carries `reusedEmbeddingParts`.
+- **Who removes.** The worker removes the parts of its own run right after its switch; if that fails, the job stays
+  Complete, the worker logs `retirement left to maintenance jobId=… exceptionClass=… sqlState=…` and the rest is the
+  maintenance's. The maintenance pass (every 60 s) removes the parts of every ended run, whichever way it ended, as the
+  last work of its last step. Both remove in statements of at most 256 parts, each a transaction of its own, and a
+  pass makes at most 8 of them. A statement locks the parts it removes and the references that name them, and passes
+  over a row that another transaction holds (a later statement takes it), so it waits for no row lock; it locks no job
+  and no source. Nothing is removed inside a publication, a claim, an ingest or a retry.
+- **Migration 038** (applied by the start) creates the partial index `ch_index_checkpoints_embedding` over the keys of
+  the embedding parts, in whose order a removal selects them: a pass that finds nothing to remove reads the index
+  entries of the parts that are kept and the rows of their jobs and sources, no accepted value and no decision. The
+  build reads the table's main heap (0.37 GiB on production; the values are out of line, and migration 027 built an
+  index over the same heap at a start), about 4 s at 100 MB/s, under the table's SHARE lock: checkpoint writes of
+  another process wait for it, search does not. A start builds the index itself only on a heap of at most 1 GiB. Above
+  that it refuses with `migration-required` and names the command, which is run before the upgrade while the running
+  release keeps serving, in psql (autocommit) as the table's owner:
+
+  ```
+  SET statement_timeout=0; SET lock_timeout=0;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_index_checkpoints_embedding ON ch_index_checkpoints(job_id,run_id,window_ordinal,part) WHERE stage='Embedding';
+  ```
+
+  An invalid index of that name (an interrupted concurrent build) refuses the start at any size, until
+  `DROP INDEX CONCURRENTLY ch_index_checkpoints_embedding;` and the build above have run.
+- **Count before the deployment, and after.** `chronicle/scripts/embedding-part-counts.sql` is read-only (one
+  transaction of one snapshot, with a statement timeout and a lock timeout) and runs on the release before this one
+  too:
+
+  ```
+  psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/embedding-part-counts.sql
+  ```
+
+  It prints `EMBPARTS.<key>|<value>` lines and ends with `EMBPARTS.result|complete`; where its tables do not resolve it
+  prints `EMBPARTS.result|refused-missing-objects` and exits 3. Counts only: no id, no owner and no stored value, and
+  it reads no value (the stored size of a value is in its row). Each class is its number of parts and, under
+  `<class>.bytes`, the bytes its values take as stored:
+
+  | Key | The embedding parts |
+  |---|---|
+  | `parts` | all |
+  | `removable` | that the removal takes: of an ended run, named by no reference of a run that has not ended |
+  | `removable.earlier_run`, `removable.published`, `removable.superseded` | of `removable`, by the way the run ended: its job holds another run; is Complete; is Failed below its source's head |
+  | `pinned` | of an ended run, kept because a reference of a run that has not ended names them |
+  | `open` | of a job that is Queued or Running |
+  | `failed_at_head` | of a job that is Failed at its source's head; kept |
+  | `no_source` | of a job without a source row; kept; expected 0 |
+
+  `references.ended` and `references.other` are the references to embedding parts that ended runs hold and that other
+  runs hold. Run it before the deployment, so that `removable` and what stays are known; and afterwards as often as
+  wanted: `removable` falls to 0 over the passes, and the other classes change only as their jobs do. Beside the start
+  of another process it can be ended as a request can (below); it is then run again.
+- **The first hours after the deployment.** The maintenance passes remove the existing parts, and a run that is in
+  flight at the deployment removes its own after its switch, those it stored before the deployment among them. Nothing
+  else removes them: no script deletes, and no start does. At 256 parts a statement and 8 statements a pass,
+  production's 639,068 parts are 2,497 statements and about 312 passes. The passes are 60 s apart, which alone is
+  5.2 hours; with half a second to five seconds a statement the whole takes five to nine hours from the first pass of
+  the first start of this release, less if the script shows that some parts are kept. (On the test host, with the
+  table in memory, a statement of 256 parts of production's shape took 0.1 to 0.7 s.) A restart or a failed pass loses
+  nothing: the next pass goes on. Each pass that removed at least one part logs one line at INFO, and a pass that
+  removed none logs nothing:
+
+  ```
+  embedding parts removed parts=<n> references=<n>
+  ```
+
+  While the existing parts go, that is up to `parts=2048` a pass; afterwards a pass finds only the parts of runs that
+  ended without their worker's removal.
+- **What the removal does to the table's files.** From PostgreSQL's behaviour and the sizes above; none of it was
+  measured on production.
+  - *Space is made reusable, not returned.* A removed part leaves its heap row and its out-of-line rows dead until the
+    table is vacuumed; after that later parts reuse the space. The files do not shrink: after the removal the relation
+    is still 108 GiB on disk and nearly empty.
+  - *WAL.* The removal changes every out-of-line page that the removed parts fill, once. The first change of a page
+    after a checkpoint writes the page's image (`full_page_writes = on`), so the removal of the existing parts writes
+    about one image for each of those pages: about 103 GiB before compression, over the hours of the removal, at most
+    about 6 MB a second at the bounds above (on the test host a statement of 256 parts wrote 46 MB right after a
+    checkpoint, 55 MB where the values were stored with lz4). The vacuum that follows changes the same pages again, and
+    writes their images again where a checkpoint lies between.
+  - *What the deployment's settings change* (the chart as read on 2026-12-05, not the running server). Page images are
+    compressed before they are written (`wal_compression = lz4`), so what reaches the disk is less than these figures.
+    The factor was not measured on production and is small: these pages hold values that are compressed already
+    (145.9 GiB of text in 103.4 GiB), and on the test host it took 1 to 5 % off a removal statement's WAL. A page that
+    is changed again and again has its image written at most once in 15 minutes (`checkpoint_timeout`); a removal
+    changes a page once. At 6 MB a second an interval of 15 minutes collects at most about 5.4 GB, below `max_wal_size`
+    (16 GB), so the removal starts no checkpoint of its own. WAL is recycled after a checkpoint and not kept (no
+    archiving), so the removal's WAL does not collect on the disk.
+  - *Autovacuum.* No migration sets a vacuum parameter for this table. With PostgreSQL's default scale factor of 0.2
+    the out-of-line relation, about 58 million rows, is vacuumed whenever about 11.6 million of them are dead: about
+    every 133,000 removed parts, four or five times during the removal.
+  - *To make the space reusable at once*, after the removal: `VACUUM (VERBOSE) ch_index_checkpoints;`. It takes the
+    table's SHARE UPDATE EXCLUSIVE lock, which blocks no read and no write.
+  - *To return the space to the file system*: optional, an operator's command, at a time the owner chooses:
+
+    ```
+    SET lock_timeout = '5s';
+    VACUUM FULL ch_index_checkpoints;
+    ```
+
+    It writes a new copy of what is left (the decisions, 0.17 GiB, and the parts that are kept, whose bytes the script
+    prints) and needs that much free disk. It holds the table's ACCESS EXCLUSIVE lock for the whole copy: seconds to a
+    few minutes at the disk's rate. While it holds the lock every checkpoint statement waits: the running jobs' reads
+    and writes of accepted work, a purge, and the removals. A statement of the server that waits longer than its
+    statement timeout (30 s, below the lock timeout of 35 s) is cancelled; the worker records that as a transient
+    failure, holds the job with back-off and does not charge the attempt. Search never names the table. The
+    `lock_timeout` keeps the command from waiting behind a long transaction while every checkpoint statement queues
+    behind it; if it times out, it is run again.
+- **One release on the database.** A precondition of the deployment, which no gate in the code enforces: no process of
+  an earlier release works on the database beside this one. A deployment that stops the earlier server before it
+  starts this one meets it. A worker of an earlier release still takes embedding parts across runs: it reads a
+  candidate part without a lock and then records its reference. Where an earlier release does work beside this one,
+  two failures are possible, and neither loses a row that a run needs:
+  - A removal takes the part between that worker's read and its reference. The reference fails on the foreign key
+    (SQLSTATE 23503) and that worker's transaction changes nothing. The earlier release takes this for a fault of the
+    store and records the attempt as failed; such a failure counts against the job's attempts like any other, so a job
+    can end `Failed` by them. While the job has attempts left, its next attempt finds no part to take and embeds.
+  - That worker commits its reference after a removal's snapshot and before the removal locks the part. The removal's
+    statement fails on the foreign key and changes nothing; its pass fails (`epoch maintenance pass failed, next pass
+    in 60 seconds: …`) or, in a worker's lane, its retirement is left to the maintenance. The next pass finds the part
+    named by a reference of a run that has not ended, and keeps it.
+
+  A reference that an earlier release committed before a removal's snapshot keeps its part.
+- **A removal beside the start of another process.** A removal statement joins the list of what can still meet a start
+  (the paragraph "A start beside a serving stand-by, after the first application" under
+  [Browser sessions on the shared account tables](#browser-sessions-on-the-shared-account-tables-migration-034)). The
+  start's first transaction takes tables in the order of its migrations and holds each to its end: `ch_jobs`
+  exclusively in migration 003, `ch_index_checkpoints` in 010. A removal statement asks for `ch_index_checkpoints`
+  first, then for `ch_jobs`, `ch_sources` and `ch_index_checkpoint_refs`. One that begins while the start is between
+  003 and 010 holds `ch_index_checkpoints` and waits for `ch_jobs`; the start then waits for `ch_index_checkpoints`,
+  and PostgreSQL ends one of the two (`deadlock detected`, after its deadlock timeout). Which one is a matter of
+  timing. A start that is ended fails, leaves nothing (its transaction is rolled back) and is started again. A removal
+  that is ended has changed nothing: its pass is logged as failed, or its worker logs the retirement as left to the
+  maintenance, and the next pass removes the parts. It takes a second process whose start runs beside a serving one: a
+  stand-by, a server started beside a serving stand-by, or the `migrate` command beside a server. A process alone
+  meets its own start only if that start still runs 60 s after the process began: its maintenance makes its first
+  pass then, and its workers begin after the start. Migration 038 adds nothing to the start's order: it asks for SHARE
+  on `ch_index_checkpoints`, which the start holds exclusively from 010 on. The kind of failure is not new: requests
+  meet a start in the same way (that paragraph), and so do the retirements of the releases before this one.
+- **Rollback.** No script. The previous release starts and serves on a database that this release has served, once
+  this release is stopped (one after the other; both at once is what the precondition above excludes). A part that
+  this release removed is a miss of that release's lookup, after which it embeds. The parts and the references of the
+  runs that have not ended are all there. A part that this release stored has no content hash and is never taken by
+  that release's lookup. `down-027-window-reuse.sql` finds the part of every reference that is left. The index stays,
+  and that release runs with it. Nothing brings the removed parts back, and nothing needs them.
 
 ## Provider back-off (`indexing.providerBackoff`)
 
