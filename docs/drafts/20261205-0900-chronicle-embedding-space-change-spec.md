@@ -8,7 +8,9 @@ touched. Not reviewed.
 Base: the line `task/embedding-models` at `3476da6a8` (local `main` of 2026-12-05 07:50 UTC with migration 036 and
 the word lists). On 2026-12-05 09:45 UTC the line was at `5b186d074` and `main` at `34c9b2e8c`; nothing under
 `chronicle/` differs between either and the base (`git diff --stat`). Three units are built and in review and are
-not in that tree. The specification holds after they have landed, and cites them as they stood at that time:
+not in that tree. The specification holds after they have landed, and cites them as they stood at that time.
+(At 10:09 UTC the line was at `5886ff734` with U6 merged as cited, and `agent/em-e1` at `07709a97d` had merged the
+line; the citations are of the commits of the table.)
 
 | Cited as | Branch | Head | Unit |
 |---|---|---|---|
