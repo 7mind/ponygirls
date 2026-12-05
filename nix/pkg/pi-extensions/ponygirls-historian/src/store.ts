@@ -33,15 +33,15 @@ function lockContention(cause: unknown): boolean {
   const code = cause.errcode & SQLITE_PRIMARY_CODE_MASK;
   return code === SQLITE_BUSY || code === SQLITE_LOCKED;
 }
+/** The lock has another holder: nothing is wrong with the lock itself. */
+export class LockHeld extends Error {}
 function acquireLock(directory: string, key: string, timeout: number, context: string): () => void {
   const db = new DatabaseSync(privatePath(join(directory, `session-${digest(key)}.lock.sqlite`)));
   try { db.exec(`PRAGMA busy_timeout=${timeout}; BEGIN EXCLUSIVE;`); }
   catch (cause) {
     db.close();
-    const message = lockContention(cause)
-      ? timeout === SESSION_LOCK_TIMEOUT_MS ? `${context} is already owned by another process` : `${context} lock timed out after ${timeout}ms`
-      : `${context} lock acquisition failed`;
-    throw new Error(message, { cause });
+    if (!lockContention(cause)) throw new Error(`${context} lock acquisition failed`, { cause });
+    throw new LockHeld(timeout === SESSION_LOCK_TIMEOUT_MS ? `${context} is already owned by another process` : `${context} lock timed out after ${timeout}ms`, { cause });
   }
   let held = true;
   return () => { if (held) { held = false; db.exec('ROLLBACK'); db.close(); } };
@@ -132,10 +132,11 @@ export class JournalStore {
       if (previous === null || JSON.stringify(previous.gaps) !== JSON.stringify(state.gaps)) this.db.exec('UPDATE projection SET dirty=1');
     });
   }
-  batch(owner: string): Batch | null {
+  batch(owner: string, limit: number): Batch | null {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_BATCH_EVENTS) throw new Error('Invalid batch limit');
     const state = this.state(owner);
     if (state === null || !state.enabled) return null;
-    const rows = this.db.prepare('SELECT e.body FROM queue q JOIN evidence e ON e.ref=q.ref WHERE q.owner=? AND q.processed=0 ORDER BY q.seq LIMIT ?').all(owner, MAX_BATCH_EVENTS);
+    const rows = this.db.prepare('SELECT e.body FROM queue q JOIN evidence e ON e.ref=q.ref WHERE q.owner=? AND q.processed=0 ORDER BY q.seq LIMIT ?').all(owner, limit);
     const evidence: Evidence[] = []; let chars = 0;
     for (const row of rows) {
       const e = JSON.parse(String(row.body)) as Evidence;

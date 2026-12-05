@@ -11,13 +11,10 @@ import { dirname, join } from 'node:path';
 import {
   CONFIG_DIR_NAME,
   type ExtensionContext,
-  type SessionEntry,
 } from '@earendil-works/pi-coding-agent';
-import { sessionSetting } from '@ponygirls/pi-settings';
 import { object, text } from './model.ts';
 import {
   mergedPreferences,
-  modelKey,
   parseModel,
   type EffectivePreferences,
   type StoredPreferences,
@@ -25,8 +22,6 @@ import {
 } from './preferences.ts';
 import type { SessionSettings } from './session-settings.ts';
 import type { WorkerModel } from './worker.ts';
-
-export const PROJECT_CONSENT_TYPE = 'historian.project-consent';
 
 export interface ProjectClock {
   token(): string;
@@ -48,6 +43,7 @@ export interface ProjectOverrides {
   enabled?: boolean;
   model?: WorkerModel;
   focus?: string;
+  upload?: boolean;
 }
 
 export interface ProjectDocument extends ProjectOverrides {
@@ -63,7 +59,8 @@ export interface ProjectSnapshot {
   document: ProjectDocument | null;
 }
 
-export type ProjectChange =
+/** A change of what capture depends on. */
+export type CaptureChange =
   | { key: 'enabled'; op: 'set'; value: boolean }
   | { key: 'model'; op: 'set'; value: WorkerModel }
   | { key: 'focus'; op: 'set'; value: string }
@@ -72,14 +69,25 @@ export type ProjectChange =
       op: 'inherit';
     };
 
-export interface ProjectConsent {
-  version: 1;
-  sessionId: string;
-  receiptId: string;
-  project: string;
-  target: string;
-  enabledGeneration: string;
-  model: WorkerModel;
+/** A change of the switch for Chronicle summary uploads. */
+export type UploadChange =
+  | { key: 'upload'; op: 'set'; value: boolean }
+  | { key: 'upload'; op: 'inherit' };
+
+export type ProjectChange = CaptureChange | UploadChange;
+
+export function isUploadChange(
+  change: ProjectChange,
+): change is UploadChange {
+  return change.key === 'upload';
+}
+
+const CHANGE_KEYS = ['enabled', 'model', 'focus', 'upload'] as const;
+
+/** The upload switch of a scope narrower than the global one. */
+export interface ScopedUpload {
+  enabled: boolean;
+  source: 'project' | 'session';
 }
 
 export interface ScopedConfiguration
@@ -91,11 +99,10 @@ export interface ScopedConfiguration
   modelSource: 'global' | 'project' | 'session';
   modelOrigin: ConfigurationSource;
   focusSource: ConfigurationSource;
+  /** The upload switch of the session, else of the trusted project; null where neither holds one and the global one decides. */
+  scopedUpload: ScopedUpload | null;
   projectSnapshot: ProjectSnapshot;
-  disclosureApproved: boolean;
-  configurationKey: string;
   boundaryKey: string;
-  snapshotToken: string;
 }
 
 function keys(
@@ -119,13 +126,13 @@ function token(value: unknown): string {
   return value;
 }
 
-export function nextProjectToken(clock: ProjectClock): string {
+function nextProjectToken(clock: ProjectClock): string {
   return token(clock.token());
 }
 
-function boolean(value: unknown): boolean {
+function boolean(value: unknown, name: 'enabled' | 'upload'): boolean {
   if (typeof value !== 'boolean') {
-    throw new Error('Historian enabled must be boolean');
+    throw new Error(`Historian ${name} must be boolean`);
   }
   return value;
 }
@@ -139,6 +146,7 @@ export function validateProjectDocument(
     'enabled',
     'model',
     'focus',
+    'upload',
     'enabledGeneration',
     'revision',
   ]);
@@ -152,7 +160,7 @@ export function validateProjectDocument(
     revision: token(value.revision),
   };
   if (Object.hasOwn(value, 'enabled')) {
-    result.enabled = boolean(value.enabled);
+    result.enabled = boolean(value.enabled, 'enabled');
   }
   if (Object.hasOwn(value, 'model')) {
     result.model = parseModel(value.model);
@@ -160,48 +168,48 @@ export function validateProjectDocument(
   if (Object.hasOwn(value, 'focus')) {
     result.focus = text(value.focus, 'focus', 4000);
   }
+  if (Object.hasOwn(value, 'upload')) {
+    result.upload = boolean(value.upload, 'upload');
+  }
   return result;
 }
 
 export function validateProjectChanges(
   raw: unknown,
 ): readonly ProjectChange[] {
-  if (!Array.isArray(raw) || raw.length > 3) {
+  if (!Array.isArray(raw) || raw.length > CHANGE_KEYS.length) {
     throw new Error('Invalid Historian project changes');
   }
 
   const seen = new Set<string>();
   return raw.map((item): ProjectChange => {
     const value = object(item);
-    if (
-      value.key !== 'enabled' &&
-      value.key !== 'model' &&
-      value.key !== 'focus'
-    ) {
+    const key = CHANGE_KEYS.find(known => known === value.key);
+    if (key === undefined) {
       throw new Error('Invalid Historian project field');
     }
-    if (seen.has(value.key)) {
+    if (seen.has(key)) {
       throw new Error('Duplicate Historian project field');
     }
-    seen.add(value.key);
+    seen.add(key);
 
     if (value.op === 'inherit') {
       keys(value, ['key', 'op']);
-      return { key: value.key, op: 'inherit' };
+      return { key, op: 'inherit' };
     }
     if (value.op !== 'set') {
       throw new Error('Invalid Historian project operation');
     }
     keys(value, ['key', 'op', 'value']);
 
-    if (value.key === 'enabled') {
+    if (key === 'enabled' || key === 'upload') {
       return {
-        key: 'enabled',
+        key,
         op: 'set',
-        value: boolean(value.value),
+        value: boolean(value.value, key),
       };
     }
-    if (value.key === 'model') {
+    if (key === 'model') {
       return {
         key: 'model',
         op: 'set',
@@ -229,6 +237,9 @@ export function projectOverrides(
   if (document?.focus !== undefined) {
     result.focus = document.focus;
   }
+  if (document?.upload !== undefined) {
+    result.upload = document.upload;
+  }
   return result;
 }
 
@@ -254,8 +265,10 @@ export function changedProject(
       after.enabled = change.value;
     } else if (change.key === 'model') {
       after.model = change.value;
-    } else {
+    } else if (change.key === 'focus') {
       after.focus = change.value;
+    } else {
+      after.upload = change.value;
     }
   }
 
@@ -367,64 +380,6 @@ export function readProject(
   return readProjectAt(projectLocation(ctx, project));
 }
 
-// Audit codec only. No configuration resolver or authorizer calls it.
-export function readProjectConsent(
-  entries: readonly SessionEntry[],
-  sessionId: string,
-): ProjectConsent | null {
-  return sessionSetting<ProjectConsent>(
-    entries,
-    sessionId,
-    PROJECT_CONSENT_TYPE,
-    raw => {
-      const value = object(raw);
-      keys(value, [
-        'version',
-        'sessionId',
-        'receiptId',
-        'project',
-        'target',
-        'enabledGeneration',
-        'model',
-      ]);
-      return {
-        version: 1,
-        sessionId,
-        receiptId: token(value.receiptId),
-        project: text(value.project, 'project identity', 4096),
-        target: text(value.target, 'project settings target', 4096),
-        enabledGeneration: token(value.enabledGeneration),
-        model: parseModel(value.model),
-      };
-    },
-  );
-}
-
-export function projectConsent(
-  sessionId: string,
-  snapshot: ProjectSnapshot,
-  model: WorkerModel,
-  clock: ProjectClock,
-): ProjectConsent {
-  if (
-    !snapshot.trusted ||
-    snapshot.document?.enabled !== true
-  ) {
-    throw new Error(
-      'Cannot record approval for inactive Historian project enablement',
-    );
-  }
-  return {
-    version: 1,
-    sessionId,
-    receiptId: nextProjectToken(clock),
-    project: snapshot.project,
-    target: snapshot.target,
-    enabledGeneration: snapshot.document.enabledGeneration,
-    model: parseModel(model),
-  };
-}
-
 export function scopedConfiguration(
   sessionId: string,
   session: SessionSettings,
@@ -481,20 +436,29 @@ export function scopedConfiguration(
   const focus =
     localFocus ?? project.focus ?? defaults.focus;
 
-  // Project authority is deliberately absent from this pure resolver.
-  const disclosureApproved =
-    enabledSource !== 'project' &&
-    model !== null &&
-    modelKey(legacy.approvedModel) === modelKey(model);
-
   const enabledGeneration =
     enabledSource === 'global'
       ? defaults.enabledGeneration
       : null;
 
+  const scopedUpload: ScopedUpload | null =
+    session.upload !== null
+      ? { enabled: session.upload, source: 'session' }
+      : project.upload !== undefined
+        ? { enabled: project.upload, source: 'project' }
+        : null;
+
   const revisions = session.revisions;
 
-  const configurationKey = JSON.stringify([
+  // What capture depends on. Of the project file that is its identity, its trust and, where the project decides
+  // enablement, the token of that enablement. The upload switch is no part of it: neither its value in any scope,
+  // nor the revision token that every write of the project file renews, nor the position of its session record.
+  const projectEnabledGeneration =
+    enabledSource === 'project' && projectSnapshot.document !== null
+      ? projectSnapshot.document.enabledGeneration
+      : null;
+
+  const boundaryKey = JSON.stringify([
     sessionId,
     enabled,
     enabledSource,
@@ -504,12 +468,9 @@ export function scopedConfiguration(
     modelOrigin,
     focus,
     focusSource,
-    disclosureApproved,
-    projectSnapshot,
+    [projectSnapshot.project, projectSnapshot.target, projectSnapshot.trusted],
+    projectEnabledGeneration,
     revisions,
-    enabledSource === 'project'
-      ? null
-      : legacy.approvedModel,
   ]);
 
   return {
@@ -522,16 +483,8 @@ export function scopedConfiguration(
     enabledGeneration,
     modelOrigin,
     focusSource,
+    scopedUpload,
     projectSnapshot,
-    disclosureApproved,
-    configurationKey,
-    boundaryKey: configurationKey,
-    snapshotToken: JSON.stringify([
-      sessionId,
-      defaults,
-      files,
-      projectSnapshot,
-      revisions,
-    ]),
+    boundaryKey,
   };
 }

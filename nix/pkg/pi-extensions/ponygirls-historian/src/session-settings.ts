@@ -1,10 +1,12 @@
 import type { CustomEntry } from '@earendil-works/pi-coding-agent';
 import { JournalTail, enabledSetting, findSessionSetting, type JournalSource } from '@ponygirls/pi-settings';
-import { CONSENT_TYPE, ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, sessionConsent, sessionFocus, sessionModel, type SessionPreferences } from './preferences.ts';
+import { ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, UPLOAD_TYPE, sessionFocus, sessionModel, type SessionPreferences } from './preferences.ts';
 
 /** The session's settings as its journal records them. */
 export interface SessionSettings extends SessionPreferences {
-  /** Position (index + 1) of the deciding record of each setting type that has one, sorted by type. */
+  /** The session's switch for Chronicle summary uploads; null where the journal records none or an explicit inherit. */
+  upload: boolean | null;
+  /** Position (index + 1) of the deciding record of each capture setting type that has one, sorted by type. The upload record has no part in it: it starts no capture boundary. */
   revisions: readonly [string, number][];
 }
 
@@ -54,9 +56,9 @@ export class SessionSettingsReader {
   private readonly enabled = new Setting(ENABLED_TYPE, enabledSetting);
   private readonly model = new Setting(MODEL_TYPE, sessionModel);
   private readonly focus = new Setting(FOCUS_TYPE, sessionFocus);
-  private readonly consent = new Setting(CONSENT_TYPE, sessionConsent);
+  private readonly upload = new Setting(UPLOAD_TYPE, enabledSetting);
   private readonly settings: ReadonlyMap<string, Setting<unknown>> = new Map(
-    [this.enabled, this.model, this.focus, this.consent].map((setting): [string, Setting<unknown>] => [setting.customType, setting]));
+    [this.enabled, this.model, this.focus, this.upload].map((setting): [string, Setting<unknown>] => [setting.customType, setting]));
   private length = 0;
 
   read(source: JournalSource): SessionSettings {
@@ -73,9 +75,9 @@ export class SessionSettingsReader {
       if (setting !== undefined) setting.record(entry, this.length, sessionId);
     }
     // A journal with several malformed records reports the fault of the type read first, in this order.
-    const enabled = this.enabled.decided(), model = this.model.decided(), focus = this.focus.decided(), consent = this.consent.decided();
-    const positions: [string, number][] = [[ENABLED_TYPE, enabled.position], [MODEL_TYPE, model.position], [FOCUS_TYPE, focus.position], [CONSENT_TYPE, consent.position]];
-    return { enabled: enabled.value, enabledRevision: enabled.position, model: model.value, focus: focus.value, consent: consent.value,
+    const enabled = this.enabled.decided(), model = this.model.decided(), focus = this.focus.decided(), upload = this.upload.decided();
+    const positions: [string, number][] = [[ENABLED_TYPE, enabled.position], [MODEL_TYPE, model.position], [FOCUS_TYPE, focus.position]];
+    return { enabled: enabled.value, enabledRevision: enabled.position, model: model.value, focus: focus.value, upload: upload.value,
       revisions: positions.filter(([, position]) => position > 0).sort(([left], [right]) => left.localeCompare(right)) };
   }
 }
