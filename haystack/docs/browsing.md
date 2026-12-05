@@ -154,10 +154,10 @@ npm run test:browser -w web
 
 `web/tests-browser/browse.mjs` checks real scrolling, global sort order,
 keyboard activation, URL reload, mobile overflow, stale in-flight requests,
-append retries, and tag-filter navigation. Set `HAYSTACK_BROWSER_CHECK='browse '`
-to run those checks alone through `web/tests-browser/run.mjs`. `HAYSTACK_FIREFOX`
-selects a Firefox executable explicitly instead of `HAYSTACK_CHROMIUM`; there
-is no automatic browser fallback. Use a runtime compatible with Playwright.
+append retries, and tag-filter navigation. For `web/tests-browser/run.mjs`,
+`HAYSTACK_FIREFOX` selects a Firefox executable explicitly instead of
+`HAYSTACK_CHROMIUM`; there is no automatic browser fallback. Use a runtime
+compatible with Playwright.
 The local HTTP fixture injects delayed and failed search responses; production
 server code has no fault-injection hooks.
 
