@@ -2,12 +2,18 @@
  * Search (U18; design 8.5, 8.8, 9.8; the rulings R37 to R48 in the model's comments of `SearchRequest`, `SearchHit`,
  * `SearchResult` and `SearchCapabilities`). One search of the page at a time, read under the workspace's authority:
  *
- * - Checks before sending, with the contract's fixed bounds (`Identity.limits` holds none for search): a query of 1 to
- *   2,048 UTF-16 units, not blank by JavaScript's `trim` (R37), without NUL; `limit` 1 to 50; `offset` from 0 and below
- *   the mode's remembered ranking window (R43); a sender that is an account id (R46). A refused search sends nothing.
+ * - A search is submitted as one query string (`query.ts`: search text and the terms `room:`, `sender:`, `kind:`,
+ *   `archived:`, `mode:`), compiled here to the description the request is built from (`searchOf`); the request's
+ *   members are those of the form this string replaced.
+ * - Checks before sending: the dialect's refusals (an unknown or repeated name, a value that is none of its term, among
+ *   them a sender that is no account id, R46, a malformed string), then the contract's fixed bounds (`Identity.limits`
+ *   holds none for search): a search text of 1 to 2,048 UTF-16 units, without NUL, not blank (R37), which a string of
+ *   terms alone is; `limit` 1 to 50; `offset` from 0 and below the mode's remembered ranking window (R43). A refused
+ *   search sends nothing.
  * - Modes come from `capabilities`, read at the first search, again after an `unavailable` and, when older than five
- *   minutes, before any search request (a page's too, whose ranking keeps its mode). Automatic asks for Hybrid when
- *   listed for the kind of message, else Lexical with the fallback notice; an explicit mode is never replaced.
+ *   minutes, before any search request (a page's too, whose ranking keeps its mode). Without a `mode:` term the mode is
+ *   automatic: Hybrid when listed for the kind of message, else Lexical with the fallback notice; an explicit mode is
+ *   never replaced.
  * - One retry rule (8.5, 10.3), by `Failure.code` and `Retry-After`, never by the text: an `unavailable` waits the
  *   stated time (the route's pause of the workspace, P5) and is retried once with the capabilities read again; an
  *   request that starts an automatic ranking, asked in another mode, is retried as Lexical when Lexical is offered (the
@@ -39,6 +45,7 @@ import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import type { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import { Aborted, ApiFailure, FAILURE_CODE, InvalidResponse, NetworkFailure } from "./api.ts";
+import { parseQuery, type QueryRefusal } from "./query.ts";
 import type { RequestOf, ResultOf } from "./wire.ts";
 
 /** The contract's fixed bounds of a search (the model's comment of `SearchRequest`; R37, R43). */
@@ -47,8 +54,6 @@ export const SEARCH_BOUNDS = Object.freeze({ queryUnits: 2_048, limitMin: 1, lim
 export const SEARCH_PAGE_LIMIT = 20;
 /** Capabilities older than this are read again before a search (design 10.3, as the extension does). */
 export const CAPABILITIES_MAX_AGE_MS = 300_000;
-/** An account id (R46): the syntax of the server's declared ids (`Syntax.UserId`), which the contract suite checks too. */
-export const ACCOUNT_ID = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 /** `SearchResult.countScope` (R42). */
 export const COUNT_SCOPE = Object.freeze({ exact: "ExactMatches", window: "CandidateWindow" });
 /**
@@ -58,12 +63,16 @@ export const COUNT_SCOPE = Object.freeze({ exact: "ExactMatches", window: "Candi
  */
 export const SEMANTIC_NOT_CONFIGURED = "semantic retrieval is not configured; lexical-only capability";
 
-/** The kind filter (Q207): All, Room messages (`direct: false`), Direct messages (`direct: true`). */
+/** The kind of message asked for (Q207): both (no `kind:` term), room messages (`kind:room`, `direct: false`), direct
+ * messages (`kind:direct`, `direct: true`). */
 export type SearchKind = "all" | "room" | "direct";
 export type ModeChoice = "automatic" | SearchMode;
 
-/** A search as the person submitted it. */
+/** A search as the person submitted it: the query string, and what it asks for. */
 export interface SearchSpec {
+  /** The query string as typed: what the field shows for this search. */
+  readonly source: string;
+  /** The search text, the request's `query`. */
   readonly query: string;
   readonly mode: ModeChoice;
   readonly kind: SearchKind;
@@ -76,10 +85,13 @@ export interface SearchSpec {
 
 /** Why the page refused to send a search. */
 export type SearchCheck =
+  /** The string is no query of the dialect. */
+  | QueryRefusal
   | { kind: "blank" }
+  /** Terms without search text: the server refuses a blank query (R37), and attributes alone are not searched. */
+  | { kind: "terms-only" }
   | { kind: "too-long"; units: number }
   | { kind: "nul" }
-  | { kind: "sender" }
   | { kind: "offset" }
   | { kind: "mode-not-offered"; mode: SearchMode }
   /** The capabilities list no mode for the kind asked for (`directModes` is empty when direct messages are not indexed). */
@@ -118,10 +130,10 @@ export interface SearchPage {
 }
 
 export interface SearchSnapshot {
-  /** Changes when the person starts a search afresh (the masthead's field, a room's "Search this room"): the form starts
-   * from `spec`, or from its defaults with the scope `scoped`. */
+  /** Changes when the person starts a search afresh (the masthead's field, a room's "Search this room"): the field's
+   * draft starts from the page's query string, or empty, or as the term of the room `origin` (`scoped`). */
   generation: number;
-  /** A fresh search page from a room's menu has the scope "This room". */
+  /** A fresh search page from a room's menu: its draft is that room's `room:` term. */
   scoped: boolean;
   /** The room the search was started from or the page shows: "This room: <room>" (choice 10). */
   origin: string | null;
@@ -168,13 +180,26 @@ export function offeredModes(capabilities: SearchCapabilities, kind: SearchKind)
   return kind === "direct" ? capabilities.directModes : capabilities.modes;
 }
 
-/** The checks before sending of a search's own members (R37, R46). */
-export function checkSpec(spec: SearchSpec): SearchCheck | null {
-  if (spec.query.trim() === "") return { kind: "blank" };
-  if (spec.query.length > SEARCH_BOUNDS.queryUnits) return { kind: "too-long", units: spec.query.length };
-  if (spec.query.includes("\u0000")) return { kind: "nul" };
-  if (spec.sender !== "" && !ACCOUNT_ID.test(spec.sender)) return { kind: "sender" };
-  return null;
+/** A query string compiled: the search it asks for, or the check that refused it. */
+export type Compiled = { readonly spec: SearchSpec; readonly check: null } | { readonly spec: null; readonly check: SearchCheck };
+
+/**
+ * The search a query string asks for, or why the page refuses it: the dialect's refusal (`query.ts`), else the
+ * contract's bounds of the search text (R37). Without a `mode:` term the mode is the page's to choose, without `room:`
+ * every room of which the account is a member is searched, without `kind:` both kinds of message, without `sender:`
+ * every sender; archived rooms only with `archived:true`.
+ */
+export function searchOf(source: string): Compiled {
+  const refuse = (check: SearchCheck): Compiled => ({ spec: null, check });
+  const parsed = parseQuery(source);
+  if (parsed.query === null) return refuse(parsed.refusal);
+  const { text, terms } = parsed.query;
+  // No text token: the search text is empty, R37's blank query (a text token is never blank).
+  if (text === "") return refuse({ kind: Object.values(terms).some((value) => value !== null) ? "terms-only" : "blank" });
+  if (text.length > SEARCH_BOUNDS.queryUnits) return refuse({ kind: "too-long", units: text.length });
+  if (text.includes("\u0000")) return refuse({ kind: "nul" });
+  return { spec: { source, query: text, mode: terms.mode ?? "automatic", kind: terms.direct === null ? "all" : terms.direct ? "direct" : "room",
+    sender: terms.sender ?? "", includeArchived: terms.archived === true, room: terms.room }, check: null };
 }
 
 /** The checks before sending that need the capabilities: an explicit mode they list for the kind, or for Automatic any
@@ -313,8 +338,8 @@ export class Search {
       page: page === null ? null : { ...page, privileged: this.deps.privileged(page.spec.room) }, capabilities: this.capabilities, opened: this.opened };
   }
 
-  /** A search afresh (choice 10): `origin` is the room "This room" offers; `scoped`: the scope starts as that room (a
-   * room's "Search this room"), else as every room of which the account is a member. What an earlier search showed goes. */
+  /** A search afresh (choice 10): `origin` is the room "This room" offers; `scoped`: the draft starts as that room's
+   * term (a room's "Search this room"), else empty. What an earlier search showed goes. */
   begin(origin: string | null, scoped: boolean): void {
     this.acts++;
     this.controller?.abort();
@@ -327,14 +352,14 @@ export class Search {
     this.update();
   }
 
-  /** The person pressed Enter (or changed a setting of a submitted search): the first page of `spec`. A submission the
-   * checks refuse sends nothing and changes nothing but the refusal shown: the page on screen and an answer in flight
-   * for it stay its own. */
-  submit(spec: SearchSpec): void { this.admit({ ...spec }, null); }
+  /** The person pressed Enter (or a scope button of a submitted search): the first page of the query string `source`. A
+   * submission the checks refuse sends nothing and changes nothing but the refusal shown: the page on screen and an
+   * answer in flight for it stay its own. */
+  submit(source: string): void { this.admit(source, null); }
 
   /** A search afresh with its first page (the masthead's field, choice 10): what an earlier search showed goes once
-   * `spec` passed every check; a refused one changes nothing but the refusal shown. */
-  submitAfresh(origin: string | null, spec: SearchSpec): void { this.admit({ ...spec }, { origin }); }
+   * `source` passed every check; a refused one changes nothing but the refusal shown. */
+  submitAfresh(origin: string | null, source: string): void { this.admit(source, { origin }); }
 
   /** Another page of the search shown, in the mode it started in (also while a page waits: "Previous page"). */
   goTo(offset: number): void {
@@ -405,12 +430,14 @@ export class Search {
     this.opened = null;
   }
 
-  /** A submission: the checks of its own members, then those that need the capabilities (read first when they are not
-   * fresh, the page on screen staying as it is meanwhile); only a submission that passed all of them replaces the page. */
-  private admit(spec: SearchSpec, afresh: { origin: string | null } | null): void {
+  /** A submission: the query string read and its own checks, then those that need the capabilities (read first when
+   * they are not fresh, the page on screen staying as it is meanwhile); only a submission that passed all of them
+   * replaces the page. */
+  private admit(source: string, afresh: { origin: string | null } | null): void {
     const act = ++this.acts;
-    const check = checkSpec(spec);
-    if (check !== null) { this.check = check; this.update(); return; }
+    const compiled = searchOf(source);
+    if (compiled.spec === null) { this.check = compiled.check; this.update(); return; }
+    const spec = compiled.spec;
     if (this.fresh()) { this.accept(spec, afresh, this.capabilities!); return; }
     // An earlier refusal is no longer the last submission's; the page on screen stays while the capabilities are read.
     if (this.check !== null) { this.check = null; this.update(); }
@@ -421,7 +448,7 @@ export class Search {
       if (error instanceof Aborted) {
         if (authority.current()) throw new Error("search invariant: a capabilities read aborted under its current authority");
         // A new authority while they were read: they are read under it.
-        this.admit(spec, afresh);
+        this.admit(source, afresh);
       } else if (error instanceof ApiFailure || error instanceof NetworkFailure || error instanceof InvalidResponse) {
         // No capabilities: the search starts and reads them itself, its page showing the failure as its own.
         this.accept(spec, afresh, null);
