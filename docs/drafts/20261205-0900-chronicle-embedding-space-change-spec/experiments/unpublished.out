@@ -1,0 +1,289 @@
+== K1. A published reference with the genuine input hash of its window that names a decision of another input (reference-names-another-input.sql)
+ window | input |  reference_names_window  |             first_version_takes              |            corrected_rule_takes            
+--------+-------+--------------------------+----------------------------------------------+--------------------------------------------
+      0 | x0    |                          | own row: "decision for x0 by r ref 2 P1"     | own row: "decision for x0 by r ref 2 P1"
+      1 | x1    | 1 of ref revision 1 P1   | reference: "decision for y1 by r ref 1 P1"   | nothing
+      2 | x2    | 2 of ref revision 1 P1   | reference: "decision for x2 by r ref 1 P1"   | reference: "decision for x2 by r ref 1 P1"
+      3 | x3    | 3 of ref revision 2 PX   | reference: "decision for x3 by r ref 2 PX"   | nothing
+      4 | x4    | 4 of other revision 1 P1 | reference: "decision for x4 by r other 1 P1" | nothing
+(5 rows)
+
+== K2. Before: the jobs of the heads
+ source  | rev | profile |  state   |        error        | attempts | its_run_continues 
+---------+-----+---------+----------+---------------------+----------+-------------------
+ app     |   2 | P1      | Running  |                     |        1 | 
+ cut     |   2 | P1      | Failed   | model-http          |        5 | 
+ mid     |   2 | P1      | Running  |                     |        1 | 
+ moved   |   3 | P1      | Queued   |                     |        0 | 
+ other   |   1 | P1      | Complete |                     |        1 | 
+ ref     |   2 | P1      | Complete |                     |        1 | 
+ ref     |   2 | PX      | Failed   | superseded-revision |        1 | 
+ retry   |   1 | P1      | Failed   | model-http          |        5 | 
+ v1      |   2 | P1      | Failed   | model-http          |        5 | 
+ v1 only |   1 | P1      | Complete |                     |        1 | 
+(10 rows)
+
+ id | profile | earlier_profiles | owners | jobs_ended | jobs_queued | failures_carried | runs_continued | chains_dropped 
+----+---------+------------------+--------+------------+-------------+------------------+----------------+----------------
+(0 rows)
+
+== the retargeting to P2 (retarget.sql)
+ sources_locked 
+----------------
+              9
+(1 row)
+
+ owners_retargeted | jobs_ended | failed_runs_closed | jobs_queued | failures_carried | runs_continued | chains_dropped | markers_dropped | changes_recorded 
+-------------------+------------+--------------------+-------------+------------------+----------------+----------------+-----------------+------------------
+                 1 |          3 |                  4 |           7 |                2 |              6 |              1 |               0 |                1
+(1 row)
+
+== after: each job that stands in the place of an unfinished or failed one continues the run that job had
+ source  | rev | profile |  state   |           error            | attempts |              its_run_continues               
+---------+-----+---------+----------+----------------------------+----------+----------------------------------------------
+ app     |   2 | P1      | Failed   | embedding-space-superseded |        1 | 
+ app     |   2 | P2      | Queued   |                            |        0 | P1 rev 2 (the run it began the fixture with)
+ cut     |   2 | P1      | Failed   | model-http                 |        5 | 
+ cut     |   2 | P2      | Failed   | model-http                 |        5 | P1 rev 2 (the run it began the fixture with)
+ mid     |   2 | P1      | Failed   | embedding-space-superseded |        1 | 
+ mid     |   2 | P2      | Queued   |                            |        0 | P1 rev 2 (the run it began the fixture with)
+ moved   |   3 | P1      | Failed   | embedding-space-superseded |        0 | 
+ moved   |   3 | P2      | Queued   |                            |        0 | P1 rev 3 (the run it began the fixture with)
+ other   |   1 | P1      | Complete |                            |        1 | 
+ other   |   1 | P2      | Queued   |                            |        0 | 
+ ref     |   2 | P1      | Complete |                            |        1 | 
+ ref     |   2 | P2      | Queued   |                            |        0 | 
+ ref     |   2 | PX      | Failed   | superseded-revision        |        1 | 
+ retry   |   1 | P1      | Failed   | model-http                 |        5 | 
+ retry   |   1 | P2      | Queued   |                            |        0 | P1 rev 1 (the run it began the fixture with)
+ v1      |   2 | P1      | Failed   | model-http                 |        5 | 
+ v1      |   2 | P2      | Failed   | model-http                 |        5 | P1 rev 2 (the run it began the fixture with)
+ v1 only |   1 | P1      | Complete |                            |        1 | 
+ v1 only |   1 | P2      | Queued   |                            |        0 | 
+(19 rows)
+
+ id | profile | earlier_profiles | owners | jobs_ended | jobs_queued | failures_carried | runs_continued | chains_dropped 
+----+---------+------------------+--------+------------+-------------+------------------+----------------+----------------
+  1 | P2      |                1 |      1 |          3 |           7 |                2 |              6 |              1
+(1 row)
+
+== what the job under P2 takes, window by window (decision-read.sql)
+-- the job of the head of 'ref' under P2
+ window | input | published_content |                         taken                          |           decision            
+--------+-------+-------------------+--------------------------------------------------------+-------------------------------
+      0 | x0    | t                 | published, version 0, own row of ref revision 2 P1     | decision for x0 by r ref 2 P1
+      1 | x1    | t                 | UNMATCHED: the job fails annotation-decision-unmatched | 
+      2 | x2    | t                 | published, version 0, reference of ref revision 1 P1   | decision for x2 by r ref 1 P1
+      3 | x3    | t                 | UNMATCHED: the job fails annotation-decision-unmatched | 
+      4 | x4    | t                 | UNMATCHED: the job fails annotation-decision-unmatched | 
+(5 rows)
+
+-- the job of the head of 'mid' under P2
+ window | input | published_content |                        taken                         |           decision            
+--------+-------+-------------------+------------------------------------------------------+-------------------------------
+      0 | m0    | f                 | the run it continues, reference of mid revision 1 P1 | decision for m0 by r mid 1 P1
+      1 | m1    | f                 | the run it continues, reference of mid revision 1 P1 | decision for m1 by r mid 1 P1
+      2 | m2    | f                 | the run it continues, own row of mid revision 2 P1   | decision for m2 by r mid 2 P1
+      3 | m3    | f                 | the run it continues, own row of mid revision 2 P1   | decision for m3 by r mid 2 P1
+      4 | m4    | f                 | nothing: the annotation model decides                | 
+(5 rows)
+
+-- the job of the head of 'app' under P2
+ window | input | published_content |                       taken                        |           decision            
+--------+-------+-------------------+----------------------------------------------------+-------------------------------
+      0 | a0    | t                 | published, version 0, own row of app revision 1 P1 | decision for a0 by r app 1 P1
+      1 | a1    | t                 | published, version 0, own row of app revision 1 P1 | decision for a1 by r app 1 P1
+      2 | a2    | f                 | the run it continues, own row of app revision 2 P1 | decision for a2 by r app 2 P1
+      3 | a3    | f                 | the run it continues, own row of app revision 2 P1 | decision for a3 by r app 2 P1
+      4 | a4    | f                 | nothing: the annotation model decides              | 
+(5 rows)
+
+-- two runs hold a decision for the input m3 of 'mid': what the lookup by content key alone would take first, and what the run that the job continues holds
+                decision_for_m3                 | first_by_content_key | held_by_the_run_that_the_job_continues 
+------------------------------------------------+----------------------+----------------------------------------
+ decision for m3 by the first run of j mid 2 P1 | t                    | f
+ decision for m3 by r mid 2 P1                  | f                    | t
+(2 rows)
+
+-- 'moved': the job that the start replaced had not run; the decisions are in the run of the job it superseded
+-- the job of the head of 'moved' under P2
+ window | input | published_content |                        taken                         |            decision             
+--------+-------+-------------------+------------------------------------------------------+---------------------------------
+      0 | h0    | t                 | published, version 0, own row of moved revision 1 P1 | decision for h0 by r moved 1 P1
+      1 | h1    | f                 | another run, content key of moved revision 2 P1      | decision for h1 by r moved 2 P1
+      2 | h2    | f                 | another run, content key of moved revision 2 P1      | decision for h2 by r moved 2 P1
+      3 | h3    | f                 | nothing: the annotation model decides                | 
+(4 rows)
+
+-- 'cut': the failure was carried; the walk is what the job takes after its owner's retry, which keeps the run.
+--   The published last window kept its input: the published decision is taken, not the one that the failed run made for the same input.
+--   The failed run's decision of window 2 was made for another passage than the published decision carries: it does not serve.
+-- the job of the head of 'cut' under P2
+ window |                    input                    | published_content |                       taken                        |           decision            
+--------+---------------------------------------------+-------------------+----------------------------------------------------+-------------------------------
+      0 | c0                                          | t                 | published, version 0, own row of cut revision 1 P1 | decision for c0 by r cut 1 P1
+      1 | c1                                          | t                 | published, version 0, own row of cut revision 1 P1 | decision for c1 by r cut 1 P1
+      2 | c2 after the published decision of window 1 | f                 | nothing: the annotation model decides              | 
+(3 rows)
+
+-- 'retry': published at its head; the run that the job continues decided both windows again. The published decisions are taken.
+-- the job of the head of 'retry' under P2
+ window | input | published_content |                        taken                         |            decision             
+--------+-------+-------------------+------------------------------------------------------+---------------------------------
+      0 | t0    | t                 | published, version 0, own row of retry revision 1 P1 | decision for t0 by r retry 1 P1
+      1 | t1    | t                 | published, version 0, own row of retry revision 1 P1 | decision for t1 by r retry 1 P1
+(2 rows)
+
+-- 'v1' and 'v1 only': the published decisions cannot be verified. The job fails at window 0, also where a run that it continues holds a decision for the same input.
+-- the job of the head of 'v1' under P2
+ window | input | published_content |                         taken                          |           decision           
+--------+-------+-------------------+--------------------------------------------------------+------------------------------
+      0 | v0    | t                 | UNMATCHED: the job fails annotation-decision-unmatched | 
+      1 | v1    | t                 | UNMATCHED: the job fails annotation-decision-unmatched | 
+      2 | v2    | f                 | the run it continues, own row of v1 revision 2 P1      | decision for v2 by r v1 2 P1
+(3 rows)
+
+-- the job of the head of 'v1 only' under P2
+ window | input | published_content |                         taken                          | decision 
+--------+-------+-------------------+--------------------------------------------------------+----------
+      0 | w0    | t                 | UNMATCHED: the job fails annotation-decision-unmatched | 
+      1 | w1    | t                 | UNMATCHED: the job fails annotation-decision-unmatched | 
+(2 rows)
+
+== a third space. The job of 'mid' under P2 had taken windows 0 to 2 (three references of its own run) when the service changed again
+-- what a release before U7 would find in the runs of the jobs that are not Complete: it reads a reference only where the named decision's content key is the key of the reading job's profile and the window's input (IndexCheckpoints.scala:107); otherwise it fails internal
+ source | job |  state  | window | named_decision_of | it_has_a_content_key | a_release_before_u7_reads_it 
+--------+-----+---------+--------+-------------------+----------------------+------------------------------
+ mid    | P2  | Running |      0 | P1                | t                    | f
+ mid    | P2  | Running |      1 | P1                | t                    | f
+ mid    | P2  | Running |      2 | P1                | f                    | f
+(3 rows)
+
+ sources_locked 
+----------------
+              9
+(1 row)
+
+ owners_retargeted | jobs_ended | failed_runs_closed | jobs_queued | failures_carried | runs_continued | chains_dropped | markers_dropped | changes_recorded 
+-------------------+------------+--------------------+-------------+------------------+----------------+----------------+-----------------+------------------
+                 1 |          7 |                  9 |           7 |                2 |              9 |              0 |               0 |                1
+(1 row)
+
+ source  | rev | profile |  state   |           error            | attempts |                                   its_run_continues                                    
+---------+-----+---------+----------+----------------------------+----------+----------------------------------------------------------------------------------------
+ app     |   2 | P1      | Failed   | embedding-space-superseded |        1 | 
+ app     |   2 | P2      | Failed   | embedding-space-superseded |        0 | 
+ app     |   2 | P3      | Queued   |                            |        0 | P2 rev 2 (a run made by a retargeting) <- P1 rev 2 (the run it began the fixture with)
+ cut     |   2 | P1      | Failed   | model-http                 |        5 | 
+ cut     |   2 | P2      | Failed   | model-http                 |        5 | 
+ cut     |   2 | P3      | Failed   | model-http                 |        5 | P2 rev 2 (a run made by a retargeting) <- P1 rev 2 (the run it began the fixture with)
+ mid     |   2 | P1      | Failed   | embedding-space-superseded |        1 | 
+ mid     |   2 | P2      | Failed   | embedding-space-superseded |        0 | 
+ mid     |   2 | P3      | Queued   |                            |        0 | P2 rev 2 (a run made by a retargeting) <- P1 rev 2 (the run it began the fixture with)
+ moved   |   3 | P1      | Failed   | embedding-space-superseded |        0 | 
+ moved   |   3 | P2      | Failed   | embedding-space-superseded |        0 | 
+ moved   |   3 | P3      | Queued   |                            |        0 | P2 rev 3 (a run made by a retargeting) <- P1 rev 3 (the run it began the fixture with)
+ other   |   1 | P1      | Complete |                            |        1 | 
+ other   |   1 | P2      | Failed   | embedding-space-superseded |        0 | 
+ other   |   1 | P3      | Queued   |                            |        0 | P2 rev 1 (a run made by a retargeting)
+ ref     |   2 | P1      | Complete |                            |        1 | 
+ ref     |   2 | P2      | Failed   | embedding-space-superseded |        0 | 
+ ref     |   2 | P3      | Queued   |                            |        0 | P2 rev 2 (a run made by a retargeting)
+ ref     |   2 | PX      | Failed   | superseded-revision        |        1 | 
+ retry   |   1 | P1      | Failed   | model-http                 |        5 | 
+ retry   |   1 | P2      | Failed   | embedding-space-superseded |        0 | 
+ retry   |   1 | P3      | Queued   |                            |        0 | P2 rev 1 (a run made by a retargeting) <- P1 rev 1 (the run it began the fixture with)
+ v1      |   2 | P1      | Failed   | model-http                 |        5 | 
+ v1      |   2 | P2      | Failed   | model-http                 |        5 | 
+ v1      |   2 | P3      | Failed   | model-http                 |        5 | P2 rev 2 (a run made by a retargeting) <- P1 rev 2 (the run it began the fixture with)
+ v1 only |   1 | P1      | Complete |                            |        1 | 
+ v1 only |   1 | P2      | Failed   | embedding-space-superseded |        0 | 
+ v1 only |   1 | P3      | Queued   |                            |        0 | P2 rev 1 (a run made by a retargeting)
+(28 rows)
+
+ id | profile | earlier_profiles | owners | jobs_ended | jobs_queued | failures_carried | runs_continued | chains_dropped 
+----+---------+------------------+--------+------------+-------------+------------------+----------------+----------------
+  1 | P2      |                1 |      1 |          3 |           7 |                2 |              6 |              1
+  2 | P3      |                1 |      1 |          7 |           7 |                2 |              9 |              0
+(2 rows)
+
+-- the job of the head of 'mid' under P3
+ window | input | published_content |                           taken                            |           decision            
+--------+-------+-------------------+------------------------------------------------------------+-------------------------------
+      0 | m0    | f                 | the run it continues, reference of mid revision 1 P1       | decision for m0 by r mid 1 P1
+      1 | m1    | f                 | the run it continues, reference of mid revision 1 P1       | decision for m1 by r mid 1 P1
+      2 | m2    | f                 | the run it continues, reference of mid revision 2 P1       | decision for m2 by r mid 2 P1
+      3 | m3    | f                 | the run it continues, 2 back, own row of mid revision 2 P1 | decision for m3 by r mid 2 P1
+      4 | m4    | f                 | nothing: the annotation model decides                      | 
+(5 rows)
+
+-- the job of the head of 'app' under P3
+ window | input | published_content |                           taken                            |           decision            
+--------+-------+-------------------+------------------------------------------------------------+-------------------------------
+      0 | a0    | t                 | published, version 0, own row of app revision 1 P1         | decision for a0 by r app 1 P1
+      1 | a1    | t                 | published, version 0, own row of app revision 1 P1         | decision for a1 by r app 1 P1
+      2 | a2    | f                 | the run it continues, 2 back, own row of app revision 2 P1 | decision for a2 by r app 2 P1
+      3 | a3    | f                 | the run it continues, 2 back, own row of app revision 2 P1 | decision for a3 by r app 2 P1
+      4 | a4    | f                 | nothing: the annotation model decides                      | 
+(5 rows)
+
+== the return to P1: the job of the head under P1 is written again with another run, which continues the run of the job under P3
+ sources_locked 
+----------------
+              9
+(1 row)
+
+ owners_retargeted | jobs_ended | failed_runs_closed | jobs_queued | failures_carried | runs_continued | chains_dropped | markers_dropped | changes_recorded 
+-------------------+------------+--------------------+-------------+------------------+----------------+----------------+-----------------+------------------
+                 1 |          7 |                 12 |           3 |                2 |              5 |              0 |               0 |                1
+(1 row)
+
+ source  | rev | profile |  state   |           error            | attempts |                                                        its_run_continues                                                         
+---------+-----+---------+----------+----------------------------+----------+----------------------------------------------------------------------------------------------------------------------------------
+ app     |   2 | P1      | Queued   |                            |        0 | P3 rev 2 (a run made by a retargeting) <- P2 rev 2 (a run made by a retargeting) <- P1 rev 2 (the run it began the fixture with)
+ app     |   2 | P2      | Failed   | embedding-space-superseded |        0 | 
+ app     |   2 | P3      | Failed   | embedding-space-superseded |        0 | 
+ cut     |   2 | P1      | Failed   | model-http                 |        5 | P3 rev 2 (a run made by a retargeting) <- P2 rev 2 (a run made by a retargeting) <- P1 rev 2 (the run it began the fixture with)
+ cut     |   2 | P2      | Failed   | model-http                 |        5 | 
+ cut     |   2 | P3      | Failed   | model-http                 |        5 | 
+ mid     |   2 | P1      | Queued   |                            |        0 | P3 rev 2 (a run made by a retargeting) <- P2 rev 2 (a run made by a retargeting) <- P1 rev 2 (the run it began the fixture with)
+ mid     |   2 | P2      | Failed   | embedding-space-superseded |        0 | 
+ mid     |   2 | P3      | Failed   | embedding-space-superseded |        0 | 
+ moved   |   3 | P1      | Queued   |                            |        0 | P3 rev 3 (a run made by a retargeting) <- P2 rev 3 (a run made by a retargeting) <- P1 rev 3 (the run it began the fixture with)
+ moved   |   3 | P2      | Failed   | embedding-space-superseded |        0 | 
+ moved   |   3 | P3      | Failed   | embedding-space-superseded |        0 | 
+ other   |   1 | P1      | Complete |                            |        1 | 
+ other   |   1 | P2      | Failed   | embedding-space-superseded |        0 | 
+ other   |   1 | P3      | Failed   | embedding-space-superseded |        0 | 
+ ref     |   2 | P1      | Complete |                            |        1 | 
+ ref     |   2 | P2      | Failed   | embedding-space-superseded |        0 | 
+ ref     |   2 | P3      | Failed   | embedding-space-superseded |        0 | 
+ ref     |   2 | PX      | Failed   | superseded-revision        |        1 | 
+ retry   |   1 | P1      | Failed   | model-http                 |        5 | 
+ retry   |   1 | P2      | Failed   | embedding-space-superseded |        0 | 
+ retry   |   1 | P3      | Failed   | embedding-space-superseded |        0 | 
+ v1      |   2 | P1      | Failed   | model-http                 |        5 | P3 rev 2 (a run made by a retargeting) <- P2 rev 2 (a run made by a retargeting) <- P1 rev 2 (the run it began the fixture with)
+ v1      |   2 | P2      | Failed   | model-http                 |        5 | 
+ v1      |   2 | P3      | Failed   | model-http                 |        5 | 
+ v1 only |   1 | P1      | Complete |                            |        1 | 
+ v1 only |   1 | P2      | Failed   | embedding-space-superseded |        0 | 
+ v1 only |   1 | P3      | Failed   | embedding-space-superseded |        0 | 
+(28 rows)
+
+ id | profile | earlier_profiles | owners | jobs_ended | jobs_queued | failures_carried | runs_continued | chains_dropped 
+----+---------+------------------+--------+------------+-------------+------------------+----------------+----------------
+  1 | P2      |                1 |      1 |          3 |           7 |                2 |              6 |              1
+  2 | P3      |                1 |      1 |          7 |           7 |                2 |              9 |              0
+  3 | P1      |                1 |      1 |          7 |           3 |                2 |              5 |              0
+(3 rows)
+
+-- the job of the head of 'mid' under P1
+ window | input | published_content |                            taken                             |           decision            
+--------+-------+-------------------+--------------------------------------------------------------+-------------------------------
+      0 | m0    | f                 | the run it continues, 2 back, reference of mid revision 1 P1 | decision for m0 by r mid 1 P1
+      1 | m1    | f                 | the run it continues, 2 back, reference of mid revision 1 P1 | decision for m1 by r mid 1 P1
+      2 | m2    | f                 | the run it continues, 2 back, reference of mid revision 2 P1 | decision for m2 by r mid 2 P1
+      3 | m3    | f                 | the run it continues, 3 back, own row of mid revision 2 P1   | decision for m3 by r mid 2 P1
+      4 | m4    | f                 | nothing: the annotation model decides                        | 
+(5 rows)
+

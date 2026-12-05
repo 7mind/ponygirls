@@ -45,3 +45,102 @@ What follows from them:
 While these were taken, another campaign's build of the word lists of migration 036 was running in the same
 container (a `psql` process with the application name `build036-build-1`, seen in the process list at 12:45; not
 touched). Each statement here ran for at most a few seconds and read none of the tables that build writes.
+
+## Third set: 2026-12-05 12:53 and 13:27 to 13:30 UTC (owner's answers Q443 and Q440)
+
+Read-only as the first two sets (`25`, `30`, `31`: one statement each through the same wrapper). The restart counts
+of the four containers were zero before (13:27:00) and after (13:30:24); no session and no process of the reading was
+left in the container.
+
+| File | What | Answer |
+|---|---|---|
+| `25-generation-sizes` (12:53) | the pieces of a generation's lineage version | 34,877 rows of `ch_generation_lineage`; median 576 pieces, 99th percentile 62,191, the largest 80,096; 621 above 35,000, none above 100,000 |
+| `30-activity` | the sessions of the database by application name and state (no statement's text is read) | the server's pooled connections idle; **three sessions `build036-build-2` to `-4` active**: another campaign's build of the word lists of migration 036 |
+| `31-migrations-and-relations` | the applied migrations, the relations the next reading needs, the indexes of `ch_search_chunks` | migrations to 33 (034 and 036 not applied: the running release is the one before them); `ch_search_words` exists (that build's), `ch_embedding_manifests` does not; `ch_search_hnsw_d768` valid, 10.8 GB |
+
+### `40-index-agreement`: the real vector index against itself under a wider scan (Q440)
+
+**What was run.** For 50 query vectors (the benchmark's 46 scored tuning queries of Chronicle's own, slice R, and
+4 of Haystack's tuning queries, slice T; the stock model's stored vectors; no held-out query), one read-only
+session each: the first pass of the unscoped semantic search **as local `main` builds it**
+(`PostgresSearch.statement`, mode Semantic, `LegPass.Index`, no scope, no filter, then `pageStatement`, limit 10),
+three times in one snapshot: with production's `hnsw.ef_search` = 200, with 400, and with 1,000 (the setting's
+maximum in pgvector 0.8.7; the question had named 2,000), every other setting as the server sets it
+(`hnsw.iterative_scan = strict_order`, `hnsw.max_scan_tuples = 200000`, `hnsw.scan_mem_multiplier = 4`). The
+answers were compared inside the database; one line of counts left it for each query
+(`out/40-index-agreement.tsv`: a row a reading; the columns are named in its first line). The script is
+`sql/40-index-agreement-reading.sql`, generated from the server's code by a throwaway test and run with the query's
+vector as a bind parameter; its preparation, its test on a fixture and the vectors are in the benchmark's private
+directory (`q440/`). The reader was the owner with the most published sessions. The session's isolation was
+REPEATABLE READ, as the server's read; a statement timeout of 20 s covered the six executions of a reading; each
+reading took about 2 s.
+
+**What it found.**
+
+| Compared | Sessions of the first ten in both answers | The same ten sessions | The same first session | Candidate pieces (of 1,000) in both |
+|---|---:|---:|---:|---:|
+| 200 (production) and 1,000 | 9.26 of 10 (least: 2) | 36 of 50 | 45 of 50 | mean 850, least 390 |
+| 200 and 400 | 9.42 (least: 3) | 40 of 50 | 47 of 50 | mean 939, least 668 |
+| 400 and 1,000 | 9.80 (least: 7) | 44 of 50 | 47 of 50 | mean 902, least 583 |
+
+Every leg returned its full 1,000 rows under every setting (no short leg; the second pass would not have run), and
+every answer had ten sessions; a window of 1,000 pieces held 456 sessions on average (109 to 789).
+
+**Against the benchmark's sample.** For the same 50 queries the sample's index (1.86 million pieces, one bulk build)
+gave, 200 against 1,000: 9.42 sessions in both, the same ten for 38 of 50, the same first session for 49 of 50
+(`benchmark-index-prefix.md`, from its saved answers). The real index (5.9 million pieces, built by single inserts
+over months, with the real statement's conditions) agrees with itself under a wider scan **no better than the
+sample's did**: the sample's finding is not an artefact of how the sample's index was built.
+
+**What it does not show.**
+- Not the distance from exact search: both answers are the index's. On the sample `ef_search = 1000` agreed with
+  exact search at 94 % and production's setting at 82 %; that the same holds for the real index is inferred, not
+  read (an exact ranking would read every stored vector).
+- **Not the cost of a wider scan.** The page statement took a median of 196 ms at 200, 86 ms at 400 and 68 ms at
+  1,000 (largest: 497, 127, 114 ms), but the three ran in that order in every reading, so the later ones found in
+  memory what the first had read; and the word-list build of `30-activity` was running. What can be said: with the
+  pages in memory an execution at 1,000 took at most 114 ms. A fair comparison of the settings' time belongs to
+  the benchmark of a change of the setting, on the sample; it was not taken here.
+- The statement is the one the next release runs; the release that was serving builds an earlier form of it (the
+  same index expression, order and limit). The first pass only; an unscoped search only; one reader; 50 queries;
+  the queries' vectors were the stored 2-byte copies.
+- The server prepares the statement through its driver and may reach a generic plan; the reading planned each
+  execution with its values.
+
+### `32`, `33`: the registered profiles and the jobs under them (13:42 to 13:43 UTC; owner's answer Q443)
+
+Two more statements of counts through the same wrapper (restart counts zero before and after).
+
+| File | What | Answer |
+|---|---|---|
+| `32-registered-profiles` | the profile registry | 4 profiles on **1 embedding space**; 4 annotation identities (policy and descriptor), **none with more than one space**; 1 profile is the target of every owner, the profile of every published session and of every search row; jobs exist under 5 profile ids |
+| `33-jobs-by-profile-kind` | jobs by the kind of their profile (the owners' target; registered and no owner's target; not registered), state, and whether at their source's head. The profiles are numbered in the order of their ids; no id is printed | the target: 12,704 `Complete` at the head (27,430 below), 41 `Failed` at the head (18,758 below), 5 `Queued`, 4 `Running`; three registered profiles that are no owner's target: 684 `Complete` and 1,024 `Failed` at the head together; one profile id that no row registers: 227 `Failed` jobs |
+
+What follows:
+
+- No second embedding space of any annotation identity is registered: by the specification of a change of the
+  embedding space (its section 3.2), installing that unit on this database is an ordinary release that can be rolled
+  back, and the one-way step is the first start under another manifest.
+- Of the 1,286 jobs `Failed` at their source's head (`22`, `23`), 41 are under the owners' target; the others are
+  of earlier annotation identities (the `obsolete-owner-target` and `explicit-rebuild-superseded` jobs of `23`),
+  whose sessions are published under the target.
+
+### `34` to `38`: can two chunks of one generation share an ordinal? (14:49 to 14:51 UTC; owner's answer Q443)
+
+Asked by the review of the unit that erases vectors of unserved pieces: a range's unit of that unit is bounded by
+1,250 consecutive ordinals, which is as many chunks only while a generation's ordinals are unique; the schema does
+not enforce it (`ch_chunks_order` is not unique). By the code every writer in the repository's history gives a
+generation's chunks distinct ordinals; the one statement that can leave equal ones is `001.sql`'s
+`ADD COLUMN … DEFAULT 0` on a table older than the repository, which would leave them at ordinal 0. Through the
+same wrapper; restart counts zero before and after; one session of ours at the end (the checking one).
+
+| File | What | Answer |
+|---|---|---|
+| `34-chunk-relations` | `ch_chunks` and its two `(generation, …)` indexes, from the catalogue | `ch_chunks_order` on `(generation, ordinal)`: **not unique**, 1.31 GB; `ch_chunks_generation_identity` on `(generation, id)`: unique, 1.29 GB; the table's main relation 22.1 GB (of the 130 GiB that reading `02` gives for the table with what is stored out of line), 2,675,732 of its 2,685,534 pages all-visible; about 18.9 million rows by the catalogue's estimate |
+| `35-equal-ordinals-plan` | the plan only of the count of `(generation, ordinal)` pairs held by more than one chunk | an index-only pass over all of `ch_chunks_order`, estimated cost 706,363 |
+| `36-equal-ordinals` | that count | **not obtained**: cancelled by its own 40 s statement timeout (`out/36-equal-ordinals.err`); not repeated |
+| `37-equal-ordinal-zero-plan` | the plan only of the narrower count: generations with more than one chunk at ordinal 0 | an index-only scan with the condition on both columns, estimated cost 26,671 |
+| `38-equal-ordinal-zero` | that count (7.1 s) | **30,502 generations have a chunk at ordinal 0; none has more than one** |
+
+What follows: the one known way to equal ordinals did not happen on this database. That no two chunks of a
+generation share any other ordinal rests on the writers' code, not on a reading.

@@ -1,0 +1,60 @@
+ sources | generations | jobs  | decisions | decision_references | published_later_versions 
+---------+-------------+-------+-----------+---------------------+--------------------------
+   12352 |       37897 | 59249 |    142689 |               11506 |                     2325
+(1 row)
+
+== before a change: today's third condition (refusal-today.sql; IndexProfiles.scala:92-94), reader a, seven runs
+Time: 68.873 ms Time: 70.838 ms Time: 67.227 ms Time: 115.270 ms Time: 195.352 ms Time: 145.492 ms Time: 66.794 ms 
+== before a change: the read of U7.R19 (refusal.sql), reader a
+ unknown_profile | embedded | pending | waiting 
+-----------------+----------+---------+---------
+ f               |    12352 |       0 |       0
+(1 row)
+
+Time: 51.546 ms Time: 86.819 ms Time: 64.008 ms Time: 53.078 ms Time: 56.947 ms Time: 52.816 ms Time: 51.690 ms 
+== the retargeting to profile 2 (retarget.sql), with its times and the write-ahead log it wrote
+Time: 0.046 ms
+Time: 2.718 ms
+ sources_locked 
+----------------
+          12352
+(1 row)
+
+Time: 12.507 ms
+ owners_retargeted | jobs_ended | failed_runs_closed | jobs_queued | failures_carried 
+-------------------+------------+--------------------+-------------+------------------
+                 3 |          0 |              16702 |       12352 |                0
+(1 row)
+
+Time: 540.435 ms
+Time: 0.814 ms
+ wal_written 
+-------------
+ 22 MB
+(1 row)
+
+== at the beginning of the change (every published source has its job queued): today's third condition, reader a
+Time: 4.249 ms Time: 3.543 ms Time: 3.098 ms Time: 4.054 ms Time: 3.001 ms Time: 4.173 ms Time: 3.511 ms 
+== at the beginning of the change: the read of U7.R19, reader a
+ unknown_profile | embedded | pending | waiting 
+-----------------+----------+---------+---------
+ f               |        0 |   12352 |       0
+(1 row)
+
+Time: 62.215 ms Time: 68.807 ms Time: 64.416 ms Time: 87.372 ms Time: 308.345 ms Time: 153.112 ms Time: 78.262 ms 
+== half way (mid-change.sql): the read of U7.R19, reader a (sees the sources of owners a and b)
+ unknown_profile | embedded | pending | waiting 
+-----------------+----------+---------+---------
+ f               |     6176 |    5867 |     309
+(1 row)
+
+Time: 61.288 ms Time: 63.291 ms Time: 62.750 ms Time: 62.451 ms Time: 62.705 ms Time: 72.007 ms Time: 63.330 ms 
+== half way: today's third condition, reader a
+Time: 3.922 ms Time: 3.669 ms Time: 3.424 ms Time: 3.260 ms Time: 3.335 ms Time: 3.382 ms Time: 3.239 ms 
+== half way: the read of U7.R19, reader c (owns no source and shares no group)
+ unknown_profile | embedded | pending | waiting 
+-----------------+----------+---------+---------
+ f               |        0 |       0 |       0
+(1 row)
+
+Time: 33.871 ms Time: 34.245 ms Time: 34.403 ms Time: 34.529 ms Time: 35.014 ms Time: 34.217 ms Time: 52.223 ms 
