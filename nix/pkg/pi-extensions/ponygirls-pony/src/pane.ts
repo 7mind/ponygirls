@@ -64,6 +64,9 @@ interface Geometry {
   hintRow: number;
   hintSpans: readonly (readonly Span[])[];
   hints: readonly Hint[];
+  /** The position of the row that was selected, and the actions the hints offered for it. */
+  selected: number;
+  actions: readonly PonyAction[];
 }
 
 /**
@@ -139,6 +142,17 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
     this.notice = refused === null ? null : { text: refused, state: "attention" };
   }
 
+  /**
+   * The actions a key of the selected row runs: those the frame on screen shows in its hints, as a click on a
+   * hint runs them. A reading may have changed the row's actions since that frame, and the key does what the
+   * user read. Where no frame shows the selected row (none was drawn yet, or the selection moved since), the
+   * row's own actions as last read: never those drawn for another row.
+   */
+  private offered(row: OverviewRow<Context>): readonly PonyAction[] {
+    const drawn = this.geometry;
+    return drawn !== null && drawn.selected === this.position ? drawn.actions : rowActions(row);
+  }
+
   private toggleAll(): void {
     this.expandAll = !this.expandAll;
   }
@@ -169,7 +183,7 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
     else if (matchesKey(data, Key.end)) this.select(this.rows.length - 1);
     else if (matchesKey(data, Key.tab)) this.toggleAll();
     else if (row !== null) {
-      const action = rowActions(row).find((candidate) => pressed(data, candidate.key));
+      const action = this.offered(row).find((candidate) => pressed(data, candidate.key));
       if (action !== undefined) this.run(action);
     }
     this.deps.requestRender();
@@ -228,12 +242,12 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
     return frameTitle(th, width, { title: TITLE, meta, right }, "none").line;
   }
 
-  private hints(): Hint[] {
-    const row = this.current();
-    if (row === null) return [{ hint: HINT.close, click: () => this.deps.close() }];
+  /** `actions`: those of the selected row, or null when there is no row. */
+  private hints(actions: readonly PonyAction[] | null): Hint[] {
+    if (actions === null) return [{ hint: HINT.close, click: () => this.deps.close() }];
     return [
       ...(this.rows.length > 1 ? [{ hint: HINT.select, click: null }] : []),
-      ...rowActions(row).map((action) => ({ hint: { key: action.key === PONY_ENTER ? KEY.enter : action.key, action: action.label }, click: () => this.run(action) })),
+      ...actions.map((action) => ({ hint: { key: action.key === PONY_ENTER ? KEY.enter : action.key, action: action.label }, click: () => this.run(action) })),
       { hint: { key: KEY.tab, action: this.expandAll ? "selected widget only" : "all widgets" }, click: () => this.toggleAll() },
       { hint: HINT.close, click: () => this.deps.close() },
     ];
@@ -282,7 +296,9 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
   private renderParts(width: number): PanelParts {
     const w = Math.max(1, Math.floor(width));
     const th = this.deps.theme;
-    const hints = this.hints();
+    const row = this.current();
+    const actions = row === null ? null : rowActions(row);
+    const hints = this.hints(actions);
     const drawn = keyHints(th, w, hints.map((item) => item.hint));
     const notice = this.notice === null ? [] : wrapTextWithAnsi(th.fg(stateColor(this.notice.state), this.notice.text), w);
     const footer = [frameRule(th, w), ...notice, ...drawn.lines];
@@ -299,7 +315,8 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
     // Measuring draws at the natural height: neither the window nor the pointer's map follow it.
     if (!this.isMeasuring) {
       this.first = first;
-      this.geometry = { top, blocks, bodyRows: body.length, footerRows: footer.length, hintRow: 1 + notice.length, hintSpans: drawn.spans, hints };
+      this.geometry = { top, blocks, bodyRows: body.length, footerRows: footer.length, hintRow: 1 + notice.length, hintSpans: drawn.spans, hints,
+        selected: this.position, actions: actions === null ? [] : actions };
     }
     return { header: [this.titleLine(w, windowed ? { first, last } : null)], body, footer };
   }

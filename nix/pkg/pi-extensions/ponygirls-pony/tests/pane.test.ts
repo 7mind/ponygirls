@@ -212,6 +212,44 @@ test("a row whose summary carries actions offers those in place of the entry's, 
   assert.deepEqual(s.ran.map((action) => action.command).slice(3), ["inbox settings"]);
 });
 
+// A reading installs the new rows and asks for a frame; a key can arrive before that frame is drawn. It does what
+// the hint on screen says, as a click on that hint does.
+test("a key runs the action that the last drawn frame showed, also when a reading has changed the row's actions since", (t) => {
+  const s = screen(t, DEFAULTS);
+  const status = { key: PONY_ENTER, label: "status", command: "inbox" };
+  s.board.summaries.inbox = { state: { text: "collected", state: "ok" }, facts: [], actions: [status, { key: "x", label: "exclude this project", command: "inbox exclude" }] };
+  t.mock.timers.tick(REFRESH_MS);
+  s.press(DOWN);
+  assert.equal(s.draw(WIDTH).at(-1), "↑↓ select  ⏎ status  x exclude this project  tab all widgets  esc close");
+
+  // Another session excluded the project: the reading holds the new action, the screen still the old hint.
+  s.board.summaries.inbox = { state: { text: "excluded", state: "ok" }, facts: [], actions: [{ key: PONY_ENTER, label: "pane", command: "inbox pane" }, { key: "x", label: "include this project", command: "inbox include" }] };
+  t.mock.timers.tick(REFRESH_MS);
+  s.press("x", ENTER);
+  assert.deepEqual(s.ran.map((action) => action.command), ["inbox exclude", "inbox"], "what the frame on screen offered");
+  // "x exclude this project" starts at column 21 of the drawn hint line: the click runs the same action as the key.
+  mouse(s, "click", 23, s.pane.render(WIDTH).length - 1);
+  assert.deepEqual(s.ran.map((action) => action.command), ["inbox exclude", "inbox", "inbox include"], "the click drew its own frame first");
+
+  s.ran.length = 0;
+  assert.equal(s.draw(WIDTH).at(-1), "↑↓ select  ⏎ pane  x include this project  tab all widgets  esc close");
+  s.press("x", ENTER);
+  assert.deepEqual(s.ran.map((action) => action.command), ["inbox include", "inbox pane"], "after the next frame, what that frame offers");
+});
+
+test("after the selection moved and before its frame is drawn, a key runs no action of the row that was drawn", (t) => {
+  const s = screen(t, DEFAULTS);
+  s.press(DOWN, DOWN);
+  assert.equal(s.draw(WIDTH).at(-2), "↑↓ select  ⏎ reports  s settings  h history  ? questions  tab all widgets");
+  // Cuckoo's frame is on screen; the selection moves to Inbox, which has neither a history nor questions.
+  s.press(UP, "h", "?");
+  assert.equal(s.ran.length, 0);
+  s.press(ENTER, "s");
+  assert.deepEqual(s.ran.map((action) => action.command), ["inbox", "inbox settings"], "the newly selected row's own actions");
+  s.press(UP, ENTER);
+  assert.deepEqual(s.ran.map((action) => action.command), ["inbox", "inbox settings", "agents"]);
+});
+
 test("a row whose summary can no longer be read falls back to the entry's own actions", (t) => {
   const s = screen(t, DEFAULTS);
   s.board.summaries.inbox = { state: { text: "automation on", state: "ok" }, facts: [], actions: [{ key: "p", label: "pause automation", command: "inbox pause" }] };

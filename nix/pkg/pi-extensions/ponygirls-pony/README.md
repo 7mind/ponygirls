@@ -34,7 +34,8 @@ holds the keys that open its panes and settings.
 - An extension may report, with its state, the actions that apply now. The
   hint line, the keys and the clicks then follow that report from one reading
   to the next: `p pause uploads` becomes `p resume uploads` once uploads are
-  paused.
+  paused. A key runs what the hint on screen says, also in the instant
+  between a reading that changed the actions and the frame that shows them.
 - `esc` closes the pane; `q` does too.
 - With the mouse (fullscreen mode, or regular mode with `regularMouse`): a
   click on a row selects it, a click on a hint does what the hint says.
