@@ -87,6 +87,11 @@ try {
   }
   if (cachedShell) await page.getByRole("alert").filter({ hasText: "Server unreachable" }).waitFor();
   assert.ok((await ctx.cookies(base)).find((value) => value.name === cookie.name).value === cookie.value, "failed refresh must retain the cookie");
+  // Chromium loads a failed page again by itself (1 s after the failure, then 5 s and 30 s later); such a load, answered
+  // by the restarted preview and shown while the page.goto below is under way, interrupts it. The tab therefore leaves
+  // the failed page before the preview is started again, and waits for Chromium's error page before it does: that page
+  // comes a moment after page.reload() failed and interrupts a page.goto sent before it.
+  if (!cachedShell) { await page.waitForURL("chrome-error://chromewebdata/"); await page.goto("about:blank"); }
   const second = await startPreview();
   const who = await ctx.request.get(`${base}/api/v1/whoami`);
   assert.equal(who.status(), 200, "restarting quick-ui.sh must accept the existing cookie");
