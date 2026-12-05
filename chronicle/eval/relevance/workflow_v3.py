@@ -511,10 +511,11 @@ def spans_query(sid, generation, revision):
 
 
 def checkpoints_query(sid, job, run_id):
+    # The run's accepted decisions. Its embedding parts are not asked for: the server removes them once the run has
+    # ended, after its switch or at a later maintenance pass, so a published run may hold some, all or none.
     return f"""SELECT /* workflow-v3:checkpoints:{sid} */ COALESCE(json_agg(row_to_json(q) ORDER BY stage),'[]') FROM (
-      SELECT stage,count(*) AS parts,count(DISTINCT window_ordinal) AS windows,min(window_ordinal) AS first,max(window_ordinal) AS last,
-        sum(CASE WHEN stage='Embedding' THEN jsonb_array_length(value::jsonb) ELSE 0 END) AS vectors
-      FROM ch_index_checkpoints WHERE job_id={literal(job)}::uuid AND run_id={literal(run_id)}::uuid GROUP BY stage) q;"""
+      SELECT stage,count(*) AS parts,count(DISTINCT window_ordinal) AS windows,min(window_ordinal) AS first,max(window_ordinal) AS last
+      FROM ch_index_checkpoints WHERE job_id={literal(job)}::uuid AND run_id={literal(run_id)}::uuid AND stage='Annotation' GROUP BY stage) q;"""
 
 
 def candidate_query(project, profile, space, dimensions, session_ids):
@@ -600,14 +601,7 @@ def verify_with_bridge(sql, manifest, fixture, fixture_sha, receipts, output, ru
         annotation = [c for c in checkpoints if c['stage'] == 'Annotation']
         require(len(annotation) == 1 and annotation[0]['windows'] == annotation[0]['parts'] == meta['totalWindows']
                 and annotation[0]['first'] == 0 and annotation[0]['last'] == meta['totalWindows']-1, 'accepted-annotation-checkpoints-mismatch')
-        embedding = [c for c in checkpoints if c['stage'] == 'Embedding']
-        require(all(c['stage'] in ('Annotation','Embedding') for c in checkpoints), 'unknown-accepted-checkpoint-stage')
-        if meta['pieceCount']:
-            require(len(embedding) == 1 and embedding[0]['vectors'] == meta['pieceCount']
-                    and embedding[0]['parts'] >= embedding[0]['windows'] > 0
-                    and 0 <= embedding[0]['first'] <= embedding[0]['last'] < meta['totalWindows'], 'accepted-embedding-checkpoints-mismatch')
-        else:
-            require(not embedding, 'unexpected-empty-publication-embedding-work')
+        require(all(c['stage'] == 'Annotation' for c in checkpoints), 'unknown-accepted-checkpoint-stage')
         view = {'revision':receipt.revision,'generationId':generation}
         args = {'sessionId':receipt.session_id,'revision':view['revision'],'generationId':generation,'offset':0,'limit':1}
         page = bridge.call('get_chunks',args,doc['principal'])

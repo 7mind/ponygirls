@@ -51,7 +51,7 @@ final class OwnerProfileSwitchHttpTest extends munit.FunSuite {
       }
       val production: Module=_root_.chronicle.plugins.ChroniclePlugin
       val module=production.overriddenBy(new ModuleDef {
-        make[Config].fromValue(qwen); make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO])); make[OwnerProfileSwitchGraph]
+        make[Config].fromValue(qwen); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(qwen)); make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO])); make[OwnerProfileSwitchGraph]
       })
       ChronicleInjector().produceGet[OwnerProfileSwitchGraph](module).use { graph => for {
         ws <- WebSocketBuilder2[IO]
