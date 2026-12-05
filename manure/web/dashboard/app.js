@@ -1008,6 +1008,9 @@ function expressionInput(input, list, change, compositionChange) {
       invalidateNavigation();
       return true;
     }
+    // Shows what the read brought, or its failure, in the step that judged the answer: between a judgement and a later
+    // step the address can change.
+    function settle() { pendingPage = null; pendingReset = false; renderList(); watchList(); }
     function search(mode) { return apiFetch(current.search(Object.assign({}, value, { mode: mode }), intent.limit)); }
     (value.mode === "catalogue" ? apiFetch(current.catalogue(cursor,value,intent.limit)) : search(sent).catch(function (error) {
       // A defaulted hybrid the server cannot run is re-run once lexically (not for a superseded read).
@@ -1039,6 +1042,7 @@ function expressionInput(input, list, change, compositionChange) {
         });
         summaries = Array.from(merged.values()); nextCursor = next;
       }
+      settle();
     }).catch(function (error) {
       if (stale()) { return; }
       listError = true;
@@ -1049,9 +1053,9 @@ function expressionInput(input, list, change, compositionChange) {
       notice("danger", reason !== null ? current.hybridUnavailable(reason) + ". The lexical search failed too (" + label + "); the applied query is unchanged. Retry when ready." :
         "The request failed (" + label + "). " + (rows > 0 ? "The loaded rows are kept." : "No alternate search was sent; the applied query is unchanged.") + " Retry when ready.", true,
         rows > 0 ? "More artifacts could not be loaded" : value.mode === "catalogue" ? "Artifacts could not be loaded" : "Retrieval failed");
+      settle();
     }).finally(function () {
       readBusy = false;
-      if (epoch === ctx.sessionEpoch && generation === listGeneration) { pendingPage = null; pendingReset = false; renderList(); watchList(); }
       pumpRead();
     });
   }

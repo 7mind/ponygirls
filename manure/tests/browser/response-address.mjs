@@ -23,6 +23,9 @@ const PAGED = "mode:catalogue gamma";
 const FURTHER_PAGE = "ListArtifacts after the first page";
 // More microtask turns than the dashboard takes from a completed body to its judgement of the answer (a dozen at most).
 const JUDGED_AFTER_TURNS = 200;
+// The microtask turns after a completed body at which a case changes the address, one by one. They reach past the turn
+// in which the dashboard paints a list, which the case asserts.
+const TURNS_TRIED = 8;
 const results = [];
 
 const check = async (name, run) => {
@@ -41,7 +44,8 @@ const check = async (name, run) => {
       // the address therefore reaches the dashboard after the address changed and before `hashchange`, as an answer
       // does that arrives in between.
       // sent: the requests sent; records: what the workspace showed after each change, with the address at that moment,
-      // and each `hashchange` before the dashboard handles it (this listener is added before the dashboard's).
+      // and each `hashchange` with what it showed then, before the dashboard handles it (this listener is added before
+      // the dashboard's).
       const state = window.__answers = { hold: null, failing: false, release: null, sent: [], records: [] };
       const shown = () => ({
         address: location.hash,
@@ -55,9 +59,10 @@ const check = async (name, run) => {
         filesStatus: document.querySelector("#files-status").textContent,
         progress: document.querySelector("#upload-received").textContent,
       });
+      state.shown = shown;
       state.watch = () => new MutationObserver(() => state.records.push(shown()))
         .observe(document.querySelector("#main"), { subtree: true, childList: true, characterData: true, attributes: true });
-      window.addEventListener("hashchange", () => state.records.push({ hashchange: location.hash }));
+      window.addEventListener("hashchange", () => state.records.push({ hashchange: location.hash, shown: shown() }));
       const original = window.fetch.bind(window);
       window.fetch = (url, options) => {
         let envelope = null;
@@ -184,6 +189,31 @@ const continues = async (page) => {
   assert.equal(await statusText(page), `All ${input.paged} artifacts loaded`);
   assert.equal(new Set(await names(page)).size, input.paged, "no duplicates");
 };
+
+await check("an answer is painted in the step that accepts it: an address that changes any number of microtasks after the body completed has no answer painted under it", async (page) => {
+  const next = address("artifacts", OTHER);
+  const outcomes = [];
+  for (let turns = 1; turns <= TURNS_TRIED; turns += 1) {
+    await hold(page, "ListArtifacts");
+    await apply(page, "mode:catalogue alpha");
+    await held(page);
+    // One task completes the held answer and, `turns` microtasks later, changes the address; what the list showed just
+    // before the change is kept, and the `hashchange` record has what it showed when the change was about to be handled.
+    await page.evaluate(([other, wait]) => {
+      let left = wait;
+      const turn = () => { left -= 1; if (left > 0) { queueMicrotask(turn); return; } window.__answers.before = window.__answers.shown().names.length; location.hash = other; };
+      window.__answers.release(); queueMicrotask(turn);
+    }, [next, turns]);
+    await settled(page, "hashchange", page.waitForFunction((hash) => window.__answers.records.some((record) => record.hashchange === hash), next));
+    const [before, after] = await page.evaluate((hash) => [window.__answers.before, window.__answers.records.find((record) => record.hashchange === hash).shown.names.length], next);
+    outcomes.push(before === 0 && after === 0 ? "refused" : before === ALPHA.length && after === ALPHA.length ? "painted before the change" : `turn ${turns}: ${before} artifacts before the change, ${after} after it`);
+    await listed(page, BETA);
+  }
+  // Refused up to some turn, painted under its own address from the next one on, and nothing between the two.
+  const painted = outcomes.indexOf("painted before the change");
+  assert.deepEqual(outcomes, outcomes.map((_outcome, index) => painted !== -1 && index >= painted ? "painted before the change" : "refused"));
+  assert.ok(painted > 0, `the turns tried reach from a refused answer to a painted one: ${JSON.stringify(outcomes)}`);
+});
 
 await check("a further page of one expression is not rendered under the address of another, and the rows before it are kept", async (page) => {
   await firstPage(page);
