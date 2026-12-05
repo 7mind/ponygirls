@@ -306,6 +306,7 @@ def read(arguments):
                 # A2, beside the rule's figure and never in its place: the primary measure without the queries whose
                 # folded text a training passage holds.
                 figures["primary_without_the_queries_a_training_passage_holds"] = subset(primary_lines, "ndcg", arm, benchmark_eval.BASELINE, clusters, lambda line: line["id"] not in held_by_a_passage)
+                figures["primary_of_the_queries_a_training_passage_holds"] = subset(primary_lines, "ndcg", arm, benchmark_eval.BASELINE, clusters, lambda line: line["id"] in held_by_a_passage)
             out["models"][model][str(width)] = figures
             if figures["whole_corpus"] is not None:
                 arms.append(arm)
