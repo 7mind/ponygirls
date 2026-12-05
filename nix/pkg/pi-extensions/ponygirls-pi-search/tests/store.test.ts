@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { IndexDirectoryNotPrivate, IndexVersionChanged, MAX_NAME_UNITS, SearchRefusal, openSearchIndex, type SearchIndex } from '../src/index.ts';
+import { IndexDirectoryNotNameable, IndexDirectoryNotPrivate, IndexVersionChanged, MAX_NAME_UNITS, SearchRefusal, openSearchIndex, type SearchIndex } from '../src/index.ts';
 import { DATABASE_FILE_NAME, INDEX_VERSIONS, openSearchIndexOfVersions, type IndexVersions } from '../src/search-index.ts';
 import { EVERYWHERE, places, withIndex } from './support.ts';
 
 const PAGE = { limit: 10, offset: 0 };
 const PRIVATE_MODE = 0o700;
+const OWNER_MAY_NOT_ENTER = 0o100;
 const PERMISSION_BITS = 0o777;
 
 const literalKeys = (index: SearchIndex, literal: string): string[] => {
@@ -198,6 +199,32 @@ test('a new directory is made for its owner alone, and the database is a file in
   assert.ok(readdirSync(directory).includes(DATABASE_FILE_NAME));
   assert.equal(holdsNote(directory), true);
 }));
+
+test('a new directory has mode 0700 under a umask that takes a bit from its owner', () => withDirectory((directory) => {
+  const before = process.umask(OWNER_MAY_NOT_ENTER);
+  try {
+    putNote(directory);
+    assert.equal(statSync(directory).mode & PERMISSION_BITS, PRIVATE_MODE);
+    assert.equal(holdsNote(directory), true);
+  } finally { process.umask(before); }
+}));
+
+// Linux takes any bytes but 0x00 and `/` as a file name; other systems refuse a name that is not valid UTF-8.
+if (process.platform === 'linux') {
+  test('a directory whose real path is not valid UTF-8 is refused before anything is opened', () => withBase((base) => {
+    const unnameable = Buffer.concat([Buffer.from(`${base}/not-utf8-`), Buffer.from([0xff])]);
+    mkdirSync(unnameable, PRIVATE_MODE);
+    try {
+      symlinkSync(unnameable, join(base, 'link'));
+      assert.throws(() => openSearchIndex({ directory: join(base, 'link') }), (error) => {
+        assert.ok(error instanceof IndexDirectoryNotNameable);
+        assert.equal(error.directory, join(base, 'link'));
+        return true;
+      });
+      assert.deepEqual(readdirSync(unnameable), []);
+    } finally { rmSync(unnameable, { recursive: true, force: true }); }
+  }));
+}
 
 test('a directory that its group or others can read, write or enter is refused and left as it was', () => withDirectory((directory) => {
   for (const mode of [0o755, 0o750, 0o710, 0o701, 0o702, 0o704, 0o770]) {
