@@ -426,59 +426,197 @@ of the index. **How many pages** a nearest set takes is as on ClickHouse ("The u
 the index filters the whole context itself, otherwise until 100 records pass or the ranking of at most 1 000 records
 ends.
 
-**Measured** once, on 2026-12-05 (commit `d214a6f8d` and a harness that is not committed): through the port
-(`storage.items.find` and `search`, so without HTTP and without the query embedding), an owned PostgreSQL 18.7 on
-this shared host at a load average of 67 to 130 on its 128 processors, synthetic records of three types in equal
-shares, one in twenty archived, with two or three chunks each (title, description, a tag on half of them: 2 500 and
-50 000 published chunks), synthetic vectors of four dimensions, `limit` 20. Milliseconds, the median of 25 rounds after 4 warm-up rounds;
-`deploy` is a word of three records in ten:
+**Measured** twice on 2026-12-05, by harnesses that are not committed: through the port (`storage.items.find` and
+`search`, so without HTTP and without the query embedding), an owned PostgreSQL 18.7 with pgvector 0.8.7 and
+`initdb`'s settings on this shared host of 128 processors, synthetic records of three types in equal shares, one in
+twenty archived, with two or three chunks each (title, description, a tag on half of them: 2 500 and 50 000 published
+chunks), `limit` 20. Milliseconds over 25 rounds after 4 warm-up rounds, every scenario once a round; `deploy` is a
+word of three records in ten.
 
-| Operation | Query | Order | 1 000 records | 20 000 records |
-|---|---|---|---|---|
-| `search` | `type:decision` | column | 2.3 | 12.9 |
-| `find` | `type:decision` | column | 2.4 | 13.4 |
-| `find`, evidence | `type:decision` | column | 2.6 | 13.5 |
-| `search` | `type:decision deploy` | column | 4.7 | 47.7 |
-| `find` | `mode:lexical type:decision deploy` | column | 5.0 | 49.3 |
-| `find`, evidence | `mode:lexical type:decision deploy` | column | 6.2 | 50.2 |
-| `find` | `mode:lexical type:decision deploy` | relevance | 6.0 | 68.5 |
-| `find` | `type:decision deploy` (hybrid) | relevance | 62 | 1 233 |
-| `find`, evidence | `type:decision deploy` (hybrid) | relevance | 66 | 1 180 |
-| `find` | `type:decision deploy` (hybrid) | column | 68 | 1 141 |
-| `find` | `mode:semantic type:decision deploy` | relevance | 61 | 1 155 |
-| `find` | `tag:ops deploy` (hybrid) | relevance | 213 | 291 |
-| `search` | `deploy` | column | 8.8 | 167 |
-| `find`, evidence | `mode:lexical deploy` | relevance | 13.9 | 184 |
-| `find`, evidence | `deploy` (hybrid) | relevance | 68 | 378 |
-| `find`, evidence | `(deploy type:decision) OR (release tag:nix)` (hybrid) | relevance | 295 | 1 510 |
-| `search` | the empty query | column | 3.1 | 24.2 |
-| `find`, evidence | the empty query | column | 3.6 | 23.2 |
+- *Four dimensions*, the first measurement (commit `d214a6f8d`, a load average of 67 to 130): the median. The titles'
+  vectors lay along one quarter circle and the descriptions' along another, and every tag had one vector. The same
+  scenarios and vectors run again on commit `cff132175` under a load of 31 to 43 gave medians 7 to 23 % lower but
+  for one.
+- *768 dimensions* (commit `cff132175`; load 32 to 40 at 1 000 records, and 19 to 100 at 20 000, where a burst of
+  other work fell into the rounds): the median and, in brackets, the 90th percentile. It is the dimension of the
+  deployed embedding profile (`docs/drafts/20261205-0030-embedding-models.md`, section 2.1). The same records and
+  scenarios. A chunk's vector is a random unit vector that is a function of its text, as a model's is: every title
+  and description has a vector of its own, and each of the two tags has one vector on all its records (5 000 each
+  at 20 000 records). A search text's vector is that function of the text. Published by one worker, a record at a
+  time, as a server publishes.
+
+| Operation | Query | Order | 4 dimensions: 1 000 records | 20 000 records | 768 dimensions: 1 000 records | 20 000 records |
+|---|---|---|---|---|---|---|
+| `search` | `type:decision` | column | 2.3 | 12.9 | 1.6 (2.0) | 14.7 (19.4) |
+| `find` | `type:decision` | column | 2.4 | 13.4 | 1.5 (1.9) | 14.5 (23.1) |
+| `find`, evidence | `type:decision` | column | 2.6 | 13.5 | 1.8 (2.2) | 13.8 (20.8) |
+| `search` | `type:decision deploy` | column | 4.7 | 47.7 | 3.4 (3.8) | 48.6 (79.7) |
+| `find` | `mode:lexical type:decision deploy` | column | 5.0 | 49.3 | 3.7 (4.1) | 48.1 (78.9) |
+| `find`, evidence | `mode:lexical type:decision deploy` | column | 6.2 | 50.2 | 4.7 (5.3) | 50.3 (83.3) |
+| `find` | `mode:lexical type:decision deploy` | relevance | 6.0 | 68.5 | 4.7 (5.1) | 63.5 (99.5) |
+| `find` | `type:decision deploy` (hybrid) | relevance | 62 | 1 233 | 72.8 (76.8) | 1 496 (2 478) |
+| `find`, evidence | `type:decision deploy` (hybrid) | relevance | 66 | 1 180 | 73.8 (78.4) | 1 473 (2 498) |
+| `find` | `type:decision deploy` (hybrid) | column | 68 | 1 141 | 72.0 (79.9) | 1 456 (2 298) |
+| `find` | `mode:semantic type:decision deploy` | relevance | 61 | 1 155 | 69.9 (75.1) | 1 412 (2 287) |
+| `find` | `tag:ops deploy` (hybrid) | relevance | 213 | 291 | 281 (294) | 2 653 (3 921) |
+| `search` | `deploy` | column | 8.8 | 167 | 7.2 (8.0) | 133 (214) |
+| `find`, evidence | `mode:lexical deploy` | relevance | 13.9 | 184 | 11.0 (13.4) | 164 (270) |
+| `find`, evidence | `deploy` (hybrid) | relevance | 68 | 378 | 80.2 (85.8) | 780 (1 188) |
+| `find`, evidence | `(deploy type:decision) OR (release tag:nix)` (hybrid) | relevance | 295 | 1 510 | 757 (799) | 3 921 (6 076) |
+| `search` | the empty query | column | 3.1 | 24.2 | 2.6 (3.0) | 28.3 (37.9) |
+| `find`, evidence | the empty query | column | 3.6 | 23.2 | 2.5 (3.1) | 29.8 (41.2) |
 
 What the figures show:
 
 - **The statements of `find` itself cost what `search` costs.** Attribute terms and a lexical query in column order
   are within 8 % of `search`; relevance order, which scores and counts the whole selection, took 68.5 ms against
   49.3 ms in column order for the same call (`mode:lexical type:decision deploy`, 20 000 records); evidence added at
-  most about 1 ms.
-- **A semantic or hybrid find costs the index's statements.** One pass with every statement timed by `auto_explain`
-  (instrumented, so slower than the table), `type:decision deploy` at 20 000 records: the index's bounded count 554 ms,
-  its semantic page by the exact scan 548 ms, the verdicts 0.45 ms, the page's statement 48.7 ms. At 1 000 records
-  the same four took 29, 31, 0.4 and 2.7 ms.
+  most about 1 ms. These statements read no vector, and the second measurement repeats them: within 9 % of `search`,
+  63.5 against 48.1 ms, at most about 2 ms.
+- **A semantic or hybrid find costs the index's statements, and those cost more with longer vectors.** One pass with
+  every statement timed by `auto_explain` (instrumented, so slower than the table), `type:decision deploy` at 20 000
+  records, where 16 001 chunks are in scope and the index scans exactly: with four dimensions the index's bounded
+  count 554 ms, its semantic page 548 ms, the verdicts 0.45 ms, the page's statement 48.7 ms (592, 511, 0.5 and
+  45 ms when run again beside the second measurement); with 768 dimensions 865, 671, 1.2 and 50 ms. At 1 000 records
+  the four took 29, 31, 0.4 and 2.7 ms with four dimensions and 39, 36, 0.6 and 3.6 ms with 768. Without the
+  attribute filter 48 000 chunks are in scope and the index scans approximately: with 768 dimensions the count,
+  which stops at 20 001, took 0.29 to 0.33 s and the page 0.30 to 0.47 s. The count tests `vector_dims(embedding)`
+  and so reads every vector it counts, which at this length is stored out of line: by a statement of its own, 0.26
+  to 0.32 s for the 50 000 chunks of 768 dimensions and 0.02 s for those of four.
 - **A context the index cannot filter multiplies them by its pages.** `tag:ops deploy` at 1 000 records read four
-  pages of the ranking, each with the index's two statements and the verdicts (213 ms against 62 ms). Two search
-  texts read the pages of both (295 ms at 1 000 records, 1.5 s at 20 000).
-- **Above the exact scan's bound the index answers approximately, and with fewer hits.** At 20 000 records a query
-  without an attribute filter has 50 000 published chunks in its scope, above the index's bound of 20 000 for the
-  exact scan, and the index's approximate scan (HNSW) returned 45 hits in the instrumented pass, a short page: the
-  nearest set of that search text held at most 45 records although 20 000 were published, and the find read one page
-  (291 ms for `tag:ops deploy`, less than with the attribute filter that keeps the scan exact). This is the behaviour of the
-  index's approximate scan over these vectors (`shared/retrieval-postgres/README.md`, "Worker and queries");
-  `../docs/query.md` §7.4 states it as a limit of a nearest set.
+  pages of the ranking, each with the index's two statements and the verdicts (213 ms against 62 ms with four
+  dimensions, 281 against 73 ms with 768); at 20 000 records with 768 dimensions it read four approximate pages in
+  2.7 s. Two search texts read the pages of both: 295 ms at 1 000 records and 1.5 s at 20 000 with four dimensions,
+  0.76 s (seven pages) and 3.9 s (five) with 768. The four-dimension figures of these two queries at 20 000 records
+  have one short approximate page where the 768-dimension run read four (the last point).
+- **From the sixth execution of the page's statement in one find, a page cost about seven times more, at 1 000
+  records with 768 dimensions.** Read from the plans of the instrumented passes of two stores: the first five
+  executions of the exact scan's statement in a find took 48 to 55 ms and every later one 336 to 409 ms. That was
+  the sixth execution in one find with 2 400 chunks in scope (its seventh page: the first, of a search text with an
+  index filter, is another statement and took 39 ms), and 2 of the 7 and 51 of the 56 in two finds with 3 335 (in
+  the second table below those two finds took 1.4 s and 21.6 s). Observed in the plans: the first five executions
+  were planned with the call's values and the later ones by a generic plan, in which the cast of the query vector
+  from its text, `$1::vector`, runs for every row of the scope (9 467 characters, 60 to 80 microseconds a row; by a
+  statement of its own over 5 000 chunks, 18 ms with a custom plan, 320 ms with the generic one, and 19 to 23 ms
+  with the generic one when the parameter is a `vector` or is cast once). Inferred from the code: the count of five
+  begins with every call because the engine resets a connection each time it is borrowed (`DISCARD ALL`,
+  `JdbcTransactionEngine`), which drops the prepared statements. At 20 000 records the generic plan was not met. In
+  the instrumented pass all 90 plans of the approximate scan's statement had the call's values (10 executions in one
+  find and 80 in another, 66 670 chunks in scope; the plans of the timed calls were not logged). The exact scan's
+  statement over 16 001 chunks was tried in psql only, prepared there from the server's log: it kept its values
+  through eight executions, and forced, its generic plan took 1.8 s against 0.7 s. Between 3 335 and 16 001 chunks
+  in scope nothing was looked at. The cast of four numbers costs nothing that shows. The statement is the index
+  adapter's (`shared/retrieval-postgres`); nothing was changed.
+- **Above the exact scan's bound the index answers approximately, and what it then returns depends on the vectors.**
+  A query whose scope holds more than 20 000 published chunks (`CandidatePolicy.exactScanChunks`) is answered by a
+  scan of the index's HNSW graph, which is asked for 4 000 rows. Established on 2026-12-05 (nothing of the index was
+  changed; `shared/retrieval-postgres/README.md`, "Worker and queries", names the mechanism):
+  - *The 45 hits of the first measurement, a short page where 20 000 records were published, were a property of its
+    vectors and not of their dimension.* Observed: the four-dimension harness run again gave 35 hits, `total` 35 and
+    none of the exact nearest 100 records. A copy of its vectors in a scratch table with the index's definition gave
+    38 rows of 4 000 whatever the scan's settings (`hnsw.iterative_scan` off or relaxed, `ef_search` 1 000,
+    `max_scan_tuples` and the scan's memory raised), and 33 with the same coordinates padded with zeros to 768
+    dimensions; 50 000 random directions of 4, 16, 64 and 768 dimensions gave 4 000 rows of 4 000. The harness's
+    titles lay 7.9e-5 rad apart on their quarter circle. In the half precision in which the index holds vectors,
+    281 consecutive titles (records 0 to 280) had one first coordinate, and the query was equally far from all of
+    them. Computed over the table with the index's distance: the 32 nearest rows of each of the nine titles looked
+    at among records 0 to 300 were titles of records 241 to 280; the first 600 titles chose their 32 nearest among
+    94 rows; and the 32 nearest of each of the 38 rows the scan returned (the titles of records 243 to 280) were all
+    among those 38. The half precision is not what it takes: an index over the same vectors in full precision, a
+    control, also stopped short, at 77 rows. Inferred from the computed distances and from pgvector's sources (the
+    graph itself was not read): rows this close together take the same few rows as their neighbours and those take
+    each other, a scan that arrives there reaches no others, and it ends when it can reach nothing more, whatever it
+    was asked for.
+  - *With distinct vectors of 768 dimensions every nearest set that was asked for came back full.* Observed in four
+    stores of 20 000 records with 40 300 or 41 000 published chunks, two published by one worker and two by 32 at
+    once, in which every chunk but one tag's has a vector of its own: each of 16 search texts of other directions got
+    100 hits and `total` 1 000, and every scan of them that was read gave 4 000 rows of 4 000 (all 16 in the stores
+    by one worker, 3 in each of the other two). Such a page held 18 to 38 of the exact nearest 100 records. These are
+    synthetic random directions, nearly equally far from each other; the share is no picture of a model's vectors,
+    and no vectors made by a model were tried.
+  - *Where many published chunks share one vector and the scope is above the bound, a nearest set can come back
+    short, or full and not the nearest.* A model gives equal texts equal vectors, and the projection makes each tag
+    of a record a chunk of its own (`ProjectionPolicy.project`), so a tag that many records carry is such a group.
+    Inferred from pgvector's sources (the graph was not read): ten rows of one vector share an element of the graph
+    and an element has 32 neighbours on the bottom layer, so from 321 rows on the neighbours of a group's elements
+    can all be the group's own, and a scan that arrives there returns the group's rows and ends. Observed on scratch
+    tables with the index's definition, a group of one vector among 1 000 other rows: 310 rows gave all 1 310, 320
+    gave 1 319 of the 1 320, 321 gave 321, the group alone, and 325 gave 1 324 of the 1 325. A group of 330 rows
+    among 100 others gave 330 in 19 of 20 builds of the same rows in the same order and all 430 in the other.
+    Inferred again, since the runs show the rows returned and not the graph: that the builds differ because
+    pgvector draws each element's level at random, so that a group above 320 rows closes in some builds and not in
+    others. In the nine builds that returned the group alone and in which the scan's other settings were tried,
+    none returned more.
+    Through `find`, in stores of 20 000 records published by one worker:
+    - one tag on 1 000 records, every other chunk distinct (41 000 published chunks, 39 000 of them in the default
+      scope): the scan for the tag's text gave 991 rows of 4 000, and the find's page of 100 was full and right.
+      After 950 of the 1 000 were archived (a second revision each, published by the worker), 36 150 of the 41 000
+      published chunks are in the default scope, still above the bound, and the same semantic find there returned
+      50 records and `total` 50, where 18 050 records are in scope and the nearest 100 are those 50 and 50 others;
+      with `archived:all` it returned 100. The scan gave the tag's 1 000 rows, the scope's filter removed 950, and
+      no other row came;
+    - the tag on 300 records instead: 4 000 rows of 4 000 for every text, the tag's included;
+    - the table's records with 768 dimensions, two tags of 5 000 rows each: a group this large fills the 4 000 rows,
+      so no page is short, and 1 of 16 texts of other directions got 100 hits at one distance, 0.939, where its
+      nearest 100 records lie at 0.861 to 0.899 (by that one distance, the records of one tag; which was not looked
+      up);
+    - the items of the second table below, three of whose five chunks are tags that 400 items, 2 857 or 2 858 items,
+      or all 20 000 carry (66 670 chunks in scope): the semantic find for the text of a tag on 400 records returned
+      100 records, every one scored 0.954185, so by a chunk that is not that tag's, where 267 records in scope have
+      a chunk at distance 0. Two of the 100 are among the exact nearest 100; the scan gave 1 444 rows of 4 000. The
+      hybrid find for the same text held all of the exact nearest 100 among its 365 rows, 2 of them with evidence of
+      meaning. And 7 of 20 texts of other directions were answered with records at one distance or far from their
+      nearest (0 to 2 of the exact nearest 100). `total` of the semantic finds was 100 each time, and nothing in the
+      answer tells the caller.
 
-Not measured: vectors of a model's dimensions;
-whether the approximate scan returns as few hits over a model's vectors; a query of eight search texts with ten
-pages each, the most a find reads; `find` through the route, with the query embeddings; concurrent requests; a store
-above 20 000 records.
+    Whether the order in which the rows reach the graph takes part is not established: the first of these stores
+    published by 32 workers at once gave 4 000 rows of 4 000 for the tag's text, where one worker's gave 991. That is
+    one store of each kind, and two builds of the same rows can differ, so the order is not shown to be the cause.
+    A server has one worker. `../docs/query.md` §7.4 states the short set and the full one that is not the nearest
+    as limits of a nearest set.
+
+**The query set of the ClickHouse measurement** ("The unified search" below) on PostgreSQL, the same day, commit and
+server: the same items, five chunks each (title, description, three tags), vectors of 768 dimensions made as above,
+published by one worker; 5 000 and 100 000 published chunks, one item in three archived. The median and 90th
+percentile of 20 calls in milliseconds (of 5 where noted), one call after another, after one call of each query that
+is not counted; load 34 to 41 at 1 000 items and 24 to 42 at 20 000 (beside each query in the raw output named
+below):
+
+| | 1 000 items: ms | Pages of the index | 20 000 items: ms | Pages of the index |
+|---|---|---|---|---|
+| `search`: `tag:t7 AND status:actual` by `modified-at` | 1.6 (2.5) | 0 | 15.1 (19.2) | 0 |
+| `search`: `word123` by `modified-at` | 5.7 (6.9) | 0 | 136 (157) | 0 |
+| `find`: `tag:t7 AND status:actual` | 1.5 (2.0) | 0 | 16.4 (21.3) | 0 |
+| `find`: `mode:lexical word123` | 7.1 (7.6) | 0 | 118 (124) | 0 |
+| `find`: `mode:lexical word123`, with evidence | 10.9 (12.2) | 0 | 120 (134) | 0 |
+| `find`: `mode:semantic word123`, with evidence | 101 (106) | 1 exact | 743 (808) | 1 approximate |
+| `find`: `word123` (hybrid) | 102 (106) | 1 exact | 810 (842) | 1 approximate |
+| `find`: `word123`, with evidence | 108 (118) | 1 exact | 822 (862) | 1 approximate |
+| `find`: `word123`, with evidence, 100 records | 108 (113) | 1 exact | 819 (878) | 1 approximate |
+| `find`: `word123 type:fact`, with evidence | 100 (109) | 1 exact | 1 732 (1 861) | 1 exact |
+| `find`: `word123 tag:t7`, with evidence | 1 362 (1 501) | 7 exact | 7 578 (7 911), 5 calls | 10 approximate |
+| `find`: `word123 OR word200`, with evidence | 212 (241) | 2 exact | 1 409 (1 539) | 2 approximate |
+| `find`: `tag:t7 (` eight words joined by `OR` `)`, with evidence | 21 609 (22 521), 5 calls | 56 exact | 55 887 (57 366), 5 calls | 80 approximate |
+
+- At 1 000 items 3 335 chunks are in scope and every page is an exact scan; from the sixth execution of its
+  statement in a find the generic plan answers, as said above: 2 of the 7 pages and 51 of the 56 in the instrumented
+  pass.
+- At 20 000 items 66 670 chunks are in scope and the pages are approximate: in the instrumented pass 0.15 to 0.6 s
+  for the page's statement (median 0.36 s) and 0.39 to 0.73 s for the bounded count before it (median 0.43 s).
+  `type:fact` leaves 16 670 chunks, within the bound, so its page is exact: 0.37 s there, after a bounded count of
+  1.6 s, which then counts to the end.
+- The find of eight search texts and a context the index cannot filter read 80 pages, the most a find reads, and
+  took 55.9 s (the median of five calls; 55.4 to 57.4 s).
+- What the approximate pages of this store return is the last case above: the timings are of finds whose pages may
+  hold one tag's records.
+
+Not measured: a model's own vectors (every vector here is synthetic, so how often a model's query vector arrives at
+a group of equal vectors is not known); the deployed service, from which nothing was read; at what size of scope
+between 3 335 and 16 001 chunks the server stops choosing the generic plan; `find` through the route, with the query
+embeddings; concurrent requests; a store above 20 000 records.
+
+Raw output with the load beside each figure, and the harnesses (not part of the suites):
+`.local/search-followups-20261205/evidence/S7/` of the main checkout (`tables.md`), outside git.
 
 ## Storage on ClickHouse
 
@@ -1001,10 +1139,69 @@ on the wire:
 - A semantic or hybrid find costs that and its pages. A page was not timed by itself: by the difference between
   the medians above and the lexical find's, over the pages read, it is about 110 to 160 ms here, at 1 000 published
   records of five chunks. The page is the index's statement, which grows with the index's rows
-  (`shared/retrieval-clickhouse/README.md`, "Measured"). A find at 20 000 published records was not measured: the
-  production worker took 545 ms a record to publish the 1 000, and at 20 000 the run was stopped by hand during the
-  publication, when its log stood at 2 500 of the worker's rounds (a round is one record's job).
+  (`shared/retrieval-clickhouse/README.md`, "Measured"). A find at 20 000 published records was not measured in
+  this run: the production worker took 545 ms a record to publish the 1 000, and at 20 000 the run was stopped by
+  hand during the publication, when its log stood at 2 500 of the worker's rounds (a round is one record's job).
+  The second measurement, below, has it.
 - A context the index cannot filter is what makes a find slow: seven pages where one would do, for each search text.
+
+**Measured again** on 2026-12-05 (commit `cff132175`), up to 20 000 published items: the same items, bounds and
+probe, a chunk's vector a random unit vector of 768 dimensions that is a function of its text. The store was
+published not by the worker but by the index's own calls (`claim`, `accept`, `publish`) for many jobs in one unit of
+the store: a median of 219 ms a record (172 to 297 ms over 19 batches of 1 000, and 417 ms in one during which the
+run logged a load of 173), where the worker took 556 ms on this commit. At 1 000 items a store so published answered
+this query set as the worker-published one did, by what the probe prints: the same numbers of rows, the same `total`,
+`more` and rows by meaning, the same statement counts, and answers 2 bytes a call apart in size; which rows came was
+not compared. The 1 000 are a run of their own (load 29 to 42); the 5 000 and the 20 000 are one store, written,
+projected and published 1 000 items at a time and asked at 5 000 (load 47 to 68) and at 20 000 (load 40 to 62); the
+load beside each query is in the raw output named below. At the port, a page of 20 records: the median and 90th
+percentile of 20 calls in milliseconds (of 5 where noted) after one call of each query that is not counted, the
+statements of a call and its pages of the index, and the median and 90th percentile of one page's statement at the
+client:
+
+| | 1 000 items: ms | Statements, pages | A page: ms | 5 000 items: ms | Statements, pages | A page: ms | 20 000 items: ms | Statements, pages | A page: ms |
+|---|---|---|---|---|---|---|---|---|---|
+| `search`: `tag:t7 AND status:actual` by `modified-at` | 64.6 (73.9) | 3 |  | 149 (196) | 3 |  | 547 (600) | 7 |  |
+| `search`: `word123` by `modified-at` | 88.0 (99.2) | 4 |  | 258 (329) | 4 |  | 947 (1 109) | 8 |  |
+| `find`: `tag:t7 AND status:actual` | 56.0 (61.9) | 3 |  | 135 (177) | 3 |  | 541 (637) | 7 |  |
+| `find`: `mode:lexical word123` | 84.0 (91.5) | 4 |  | 270 (380) | 4 |  | 934 (1 026) | 8 |  |
+| `find`: `mode:lexical word123`, with evidence | 92.0 (106) | 4 |  | 270 (366) | 4 |  | 1 040 (1 256) | 8 |  |
+| `find`: `mode:semantic word123`, with evidence | 208 (336) | 4, 1 | 146 (224) | 371 (471) | 4, 1 | 216 (302) | 1 295 (1 447) | 8, 1 | 681 (764) |
+| `find`: `word123` (hybrid) | 204 (267) | 5, 1 | 123 (152) | 502 (567) | 5, 1 | 231 (262) | 1 643 (1 790) | 9, 1 | 671 (715) |
+| `find`: `word123`, with evidence | 202 (247) | 5, 1 | 117 (148) | 521 (567) | 5, 1 | 226 (270) | 1 631 (1 797) | 9, 1 | 669 (736) |
+| `find`: `word123`, with evidence, 100 records | 204 (340) | 5, 1 | 124 (218) | 525 (732) | 5, 1 | 241 (325) | 1 647 (1 854) | 9, 1 | 659 (749) |
+| `find`: `word123 type:fact`, with evidence | 195 (204) | 5, 1 | 109 (119) | 451 (512) | 5, 1 | 178 (200) | 1 452 (1 647) | 9, 1 | 424 (507) |
+| `find`: `word123 tag:t7`, with evidence | 870 (951) | 11, 7 | 112 (124) | 2 867 (3 460) | 14, 10 | 244 (308) | 7 658 (8 448), 5 calls | 18, 10 | 654 (790) |
+| `find`: `word123 OR word200`, with evidence | 320 (364) | 6, 2 | 114 (127) | 833 (1 166) | 6, 2 | 226 (310) | 2 549 (2 871) | 10, 2 | 642 (738) |
+| `find`: `tag:t7 (` eight words joined by `OR` `)`, with evidence | 6 998 (7 939), 5 calls | 60, 56 | 116 (145) | 18 693 (20 777), 5 calls | 84, 80 | 221 (269) | 55 006 (56 709), 5 calls | 88, 80 | 652 (752) |
+
+- **Every call reads every current item**, so a find that reads no page grows with the store as `search` does: 56,
+  135 and 541 ms for attribute terms and 84, 270 and 934 ms for a word. At 20 000 items the items come in three
+  pages (7 or 8 statements where 3 or 4 did) and the answers of a call are 24 MB.
+- **A page of the index grows with the index's rows.** In the finds of one page its statement read, as the average
+  of a scenario's calls, about 14 670 rows and 20 MB at 5 000 published chunks, about 77 950 rows and 99 MB at
+  25 000, and about 261 900 rows and 379 MB at 100 000: 3.8 to 4.0 kB a published chunk (the index on ClickHouse
+  has no approximate scan). Where a find read ten pages for a search text, the average of its pages was lower:
+  73 040 rows and 98 MB at 25 000 chunks, 235 003 rows and 370 MB at 100 000 (`word123 tag:t7`). A page took 109 to
+  146 ms, 178 to 244 ms and 424 to 681 ms (the medians of the rows above; the server's own time is within 2 ms of
+  the client's).
+- **A context the index cannot filter.** The one measured, `tag:t7`, read seven pages for a search text at 1 000
+  items, where the ranking ends at its 667 records, and ten at 5 000 and at 20 000: 0.87, 2.9 and 7.7 s for one
+  search text, and 7.0, 18.7 and 55.0 s for eight. At 20 000 items each of the five finds of eight texts read 80
+  pages, the most a find reads, and took 52.9 to 56.7 s from call to answer at a load of 40 to 49, where a read
+  later than 60 s after the unit's opening read fails ("Limits" below). How old the snapshot was at a find's last
+  read was not measured. None failed in this run. On PostgreSQL the same find read its 80 pages in 55.9 s (the
+  median of five calls).
+- **The start-up projection** of each 1 000 items written took 24 to 71 s (median 34 s; 729 s for the 20 000), and
+  the publication of the 20 000 took 77 minutes.
+
+The same items and query set on PostgreSQL: the second table of "The unified search on PostgreSQL" above. Not
+measured: 20 000 items with vectors of four dimensions (one store of that size was taken, at the deployed
+dimension); a store published by the production worker beyond 1 000 items; a store above 20 000 items; the deployed
+service, from which nothing was read.
+
+Raw output with the load beside each query, and the probe (not part of the suites):
+`.local/search-followups-20261205/evidence/S7/` of the main checkout (`tables.md`, `ch/`), outside git.
 
 **Limits.**
 
@@ -1013,8 +1210,10 @@ on the wire:
   unit opened at is no older than that; a read that meets an expired snapshot fails `unit-too-long`, which the routes
   answer `503 unavailable`. So a find that still reads 60 s after its opening read fails, and fails again while it is
   that slow; one whose last statement passed the check just before the expiry ends after it, by as long as that
-  statement runs and the process then takes to answer. The find of eight search texts above, 56 pages, took 7.9 s
-  in all; how a page grows with the index was not measured.
+  statement runs and the process then takes to answer. The find of eight search texts above took 7.9 s in all for
+  its 56 pages at 1 000 published items. At 20 000 its 80 pages took 52.9 to 56.7 s from call to answer in five
+  calls (the second measurement); the snapshot's age at their last reads, which is what this bound is on, was not
+  measured.
 - **A page of a nearest set is one answer of the engine**, at most 64 MiB. It carries the text of each hit's chunk,
   a control character as six bytes, and beside it the hit's id, its provenance, its scores and the framing of its
   row. Measured for 100 records whose nearest chunk is control characters alone, short ids and pointers, the median
@@ -1092,7 +1291,7 @@ that prefix are of the first measurement, before a page was two ranges), outside
 The static executable (`nix build .#haystack.nativeArtifact`, `nix/pkg/services/native.nix`) holds this storage
 without a flag or reachability metadata of its own: the engine and the two adapters reach the server through the
 JDK's HTTP client, and nothing of them is found by reflection or read as a resource. The check
-`haystack-clickhouse-native` runs the transport suite against it on ClickHouse ("Tests"): the 42 cases of the
+`haystack-clickhouse-native` runs the transport suite against it on ClickHouse ("Tests"): the 46 cases of the
 PostgreSQL lane, none changed. What `ClickHouseMainTest` holds of a child JVM was observed of the executable by hand
 (probes, not suites), with the same lines and exit codes: `migrate` and a second `migrate`; requests answered `503`
 while the ClickHouse server is killed, and served again once it is back, the first write after one more `503`; a
@@ -1890,7 +2089,7 @@ nix build .#checks.x86_64-linux.haystack-clickhouse-provisioned-jvm    # the che
 ```
 
 **The native executable's lane** is the transport suite ("Executable acceptance runner" below), the same seven files
-and 42 cases as on PostgreSQL, none changed, against servers whose configuration selects ClickHouse, each on a
+and 46 cases as on PostgreSQL, none changed, against servers whose configuration selects ClickHouse, each on a
 database of its own on a ClickHouse server the runner owns; "The ClickHouse lane" there says how it is selected and
 what its fixture does.
 
@@ -2089,7 +2288,7 @@ installed, and a lane whose store cannot be had fails.
   whose URL the owner's marker file names (`$PONYGIRLS_OWNED_CLICKHOUSE_ROOT/.owned-test-only`) is accepted, and
   the fixture refuses before it creates or asks anything. Its test is `tests-current/clickhouse-lane-interlock.mjs`
   (every refusal, and that a refused server is sent nothing), which the runner runs before the suite. It is not a
-  case of the suite: both lanes count the same 42 cases.
+  case of the suite: both lanes count the same 46 cases.
 - **A server's store, to a case,** is its configuration's `database`: one case starts a second process on the first
   one's store by copying that member. On this lane the member of the fixture's configuration object is the
   `clickhouse` section; it is not written to the file.
