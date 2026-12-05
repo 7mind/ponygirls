@@ -3,7 +3,7 @@ import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { registerContextArchive } from "../index.ts";
 import { RECALL_TOOL } from "../src/archive.ts";
-import { apply, assistant, eventBus, LARGE_PAYLOAD_CHARS, manifests, MemoryPreferences, recentTurns, toolGroup } from "./fixtures.mjs";
+import { apply, assistant, eventBus, frozen, LARGE_PAYLOAD_CHARS, manifests, MemoryPreferences, recentTurns, toolGroup } from "./fixtures.mjs";
 import { hashesDuring, hashesIn, workIn } from "./work-count.mjs";
 
 /** One extension instance on a session manager, as pi binds it; context usage is far above the high watermark. */
@@ -26,8 +26,13 @@ function instance(manager) {
   const boundary = (name) => handlers.get(name)({ entries: [], outcome: "completed", context: { contextEntries: manager.buildSessionProjection().entries } }, ctx);
   return {
     context: () => handlers.get("context")({ messages: structuredClone(manager.buildSessionProjection().messages) }, ctx),
-    /** The messages a `context` event was given, as its handler left them. */
-    request: () => { const messages = structuredClone(manager.buildSessionProjection().messages); handlers.get("context")({ messages }, ctx); return messages; },
+    /** The two events of a request, on messages frozen with all they hold, and the messages the second event leaves of them. */
+    request: () => {
+      const messages = frozen(structuredClone(manager.buildSessionProjection().messages));
+      handlers.get("context")({ messages }, ctx);
+      const returned = handlers.get("context_with_system")({ messages }, ctx);
+      return returned === undefined ? messages : returned.messages;
+    },
     turnEnd: () => boundary("turn_end"), beforeSettle: () => boundary("agent_before_settle"),
     command: (args) => commands.get("context-archive").handler(args, ctx),
     recall: async (params) => (await tools.get(RECALL_TOOL).execute("call", params, undefined, undefined, ctx)).details,
@@ -102,12 +107,12 @@ test("what an extension instance verified is released when its session shuts dow
   assert.equal(hashesIn(extension.context).hashes, archived, "nothing is held any more, so everything would be verified again");
 });
 
-test("leaving stale thinking blocks out of a request adds no hash, serialisation or copy, and no second reading of the branch", () => {
+test("leaving stale thinking blocks out of a request adds no hash, serialisation or copy, and one reading of the branch while ON", async () => {
   const manager = SessionManager.inMemory();
   manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
   for (let i = 0; i < 4; i++) toolGroup(manager, `call-${i}`, 0);
   const extension = instance(manager);
-  /** The counted work of a `context` event, and the thinking blocks its request still holds. */
+  /** The counted work of a request's two events, and the thinking blocks the request still holds. */
   const work = () => {
     const { value, ...counted } = workIn(extension.request);
     return { ...counted, thoughts: value.reduce((n, message) => message.role === "assistant" ? n + message.content.filter((part) => part.type === "thinking").length : n, 0) };
@@ -123,5 +128,7 @@ test("leaving stale thinking blocks out of a request adds no hash, serialisation
   apply(manager, extension.turnEnd().entries);
   work(); // The new archives are verified here.
   assert.deepEqual(work(), { ...idle, thoughts: 0 }, "the pass made the blocks stale: they are gone, for the same counted work");
-  assert.equal(extension.branchReadsIn(extension.context), 1);
+  assert.deepEqual([extension.context, extension.request].map(extension.branchReadsIn), [1, 2], "one by each handler of the request");
+  await extension.command("off");
+  assert.equal(extension.branchReadsIn(extension.request), 1, "OFF: the second handler asks for nothing");
 });

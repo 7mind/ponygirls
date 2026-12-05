@@ -3,6 +3,8 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 const ANTHROPIC_API = "anthropic-messages";
 const THINKING = "thinking";
+const TEXT = "text";
+const TOOL_CALL = "toolCall";
 const DROP_REPORT = "anthropic_input_transformations";
 const THINKING_DROPPED = "thinking_dropped";
 /** A message of one of these roles continues a turn; a message of any other role begins one. */
@@ -27,8 +29,20 @@ function record(value: unknown): value is Record<string, unknown> {
 function isAnswer(message: unknown): message is Answer {
   return record(message) && message.role === "assistant";
 }
-function isThinking(item: unknown): boolean {
-  return record(item) && item.type === THINKING;
+/** A string with something other than white space. */
+function notBlank(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+/**
+ * Whether pi sends the item to the API as a thinking block: a redacted one, or one with a signature. An unsigned one
+ * goes out as visible text when it has text, and pi leaves a blank one out itself.
+ */
+function isSentThinking(item: unknown): boolean {
+  return record(item) && item.type === THINKING && (item.redacted === true || notBlank(item.thinkingSignature));
+}
+/** Whether pi sends the item whatever becomes of the thinking blocks beside it: a tool call, or text that is not blank. */
+function isSentBesides(item: unknown): boolean {
+  return record(item) && (item.type === TOOL_CALL || (item.type === TEXT && notBlank(item.text)));
 }
 /** Whether the API said with this answer that it dropped a thinking block of the request. */
 function reportsDrop(answer: Answer): boolean {
@@ -90,32 +104,38 @@ function sightings(branch: SessionEntry[], wanted: ReadonlySet<number>): Map<num
 }
 
 /**
- * Takes out of a request the thinking blocks the Anthropic API would drop from it (owner decision Q419): those of an
- * answer that carries the API's report of a dropped block, or after whose entry the branch holds a compaction, such
- * a report, or a context edit of a message entry before the answer. The turn in progress and the last answer keep
- * theirs. `messages` are pi's copies for the `context` handlers and are changed in place: given a list of other
- * message objects pi moves every mid-conversation system message to the front, which changes the conversation before
- * every thinking block. Returns the number of blocks removed.
+ * The request without the thinking blocks of its stale answers (owner decision Q419). An answer is stale when its
+ * entry carries the API's report of a dropped thinking block, or when after its entry the walked part of the branch
+ * holds an answer with such a report, a compaction, or a context edit of a message entry of that part that stands
+ * before the answer. The walked part begins at the entry the latest compaction keeps first. The rule goes by what
+ * the branch holds, not by the API's own check: a block written before a report may be one the API still accepts.
+ *
+ * Only an `anthropic-messages` answer of a finished turn is stripped, never the last answer, and only of what pi
+ * sends as a thinking block. An answer that would keep neither a tool call nor text is not touched: pi sends nothing
+ * of such an answer, and holds a system update that stands before it back until the next answer it sends.
+ *
+ * Nothing given is written to: a message of the request may be the session's own, frozen, or in the list twice. The
+ * result is `messages` itself when nothing is stripped. Otherwise it is another array, with a copy of the answer
+ * without those blocks at each stripped position and the very object of `messages` at every other.
  */
-export function stripStaleThinking(branch: SessionEntry[], messages: AgentMessage[]): number {
+export function stripStaleThinking(branch: SessionEntry[], messages: AgentMessage[]): AgentMessage[] {
   const turnStart = messages.findLastIndex((message) => !(record(message) && TURN_ROLES.has(message.role)));
   const lastAnswer = messages.findLastIndex(isAnswer);
-  /** The answers concerned that stand in a finished turn and have a block to lose. */
-  const candidates: Answer[] = [];
+  /** The answers concerned that stand in a finished turn, have a block to lose and keep something to send, each at its position. */
+  const candidates: { index: number; answer: Answer }[] = [];
   for (let index = 0; index < turnStart; index++) {
-    const message = messages[index];
-    if (index !== lastAnswer && isAnswer(message) && message.api === ANTHROPIC_API && typeof message.timestamp === "number" &&
-        Array.isArray(message.content) && message.content.some(isThinking)) candidates.push(message);
+    const answer = messages[index];
+    if (index !== lastAnswer && isAnswer(answer) && answer.api === ANTHROPIC_API && typeof answer.timestamp === "number" &&
+        Array.isArray(answer.content) && answer.content.some(isSentThinking) && answer.content.some(isSentBesides)) candidates.push({ index, answer });
   }
-  if (candidates.length === 0) return 0;
-  const found = sightings(branch, new Set(candidates.map((answer) => answer.timestamp)));
-  let removed = 0;
-  for (const answer of candidates) {
+  if (candidates.length === 0) return messages;
+  const found = sightings(branch, new Set(candidates.map(({ answer }) => answer.timestamp)));
+  let stripped = messages;
+  for (const { index, answer } of candidates) {
     const sighting = found.get(answer.timestamp);
     if (sighting === undefined || sighting === null || !sighting.stale) continue;
-    const kept = answer.content.filter((item) => !isThinking(item));
-    removed += answer.content.length - kept.length;
-    answer.content = kept;
+    if (stripped === messages) stripped = messages.slice();
+    stripped[index] = { ...answer, content: answer.content.filter((item) => !isSentThinking(item)) };
   }
-  return removed;
+  return stripped;
 }

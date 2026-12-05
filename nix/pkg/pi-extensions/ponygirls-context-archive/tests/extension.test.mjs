@@ -10,7 +10,7 @@ import { registerContextArchive, BADGE_KEY } from "../index.ts";
 import { DEFAULT_PREFERENCES, FilePreferenceStore } from "../src/preferences.ts";
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE, sessionOverrides } from "../src/session-settings.ts";
 import { ARCHIVE_TYPE, RECALL_TOOL } from "../src/archive.ts";
-import { apply, assistant, eventBus, MemoryPreferences, productionHistory } from "./fixtures.mjs";
+import { apply, assistant, eventBus, frozen, MemoryPreferences, productionHistory } from "./fixtures.mjs";
 
 function fixture(t, backend) {
   const dir = mkdtempSync(join(tmpdir(), "archive-controller-"));
@@ -521,7 +521,7 @@ test('argument completion handles nested defaults and whitespace without numeric
   for (const prefix of ['default thresholds ', 'thresholds 85 ', 'thresholds 85 40 ', 'status ', 'bogus ']) assert.equal(values(prefix), null, prefix);
 });
 
-test("a request loses its stale thinking blocks only while the archive is ON: OFF and a settings fault send them all", async (t) => {
+test("the handler of context_with_system returns a request without its stale thinking blocks only while the archive is ON, and aborts nothing", async (t) => {
   const f = fixture(t, "memory");
   const answer = (timestamp, ...content) => f.manager.appendMessage(assistant(content, { api: "anthropic-messages", timestamp }));
   f.manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
@@ -530,19 +530,28 @@ test("a request loses its stale thinking blocks only while the archive is ON: OF
   answer(4, { type: "thinking", thinking: "stale", thinkingSignature: "signature" }, { type: "text", text: "done" });
   f.manager.appendMessage({ role: "user", content: "second", timestamp: 5 });
   answer(6, { type: "text", text: "last" });
+  f.start();
+  const thoughts = (messages) => messages.reduce((n, message) => message.role === "assistant" ? n + message.content.filter((part) => part.type === "thinking").length : n, 0);
+  /**
+   * The two events of a request, on a transcript frozen with all it holds: what the `context` handler returned, and
+   * the thinking blocks of the list the `context_with_system` handler returned (none: it returned nothing).
+   */
+  const request = () => {
+    const messages = frozen(structuredClone(f.manager.buildSessionProjection().messages));
+    const restored = f.handlers.get("context")({ messages }, f.ctx);
+    const returned = f.handlers.get("context_with_system")({ messages }, f.ctx);
+    assert.equal(thoughts(messages), 1, "the transcript given keeps its block");
+    return { restored: restored !== undefined, stripped: returned === undefined ? "nothing returned" : thoughts(returned.messages) };
+  };
+  assert.deepEqual(request(), { restored: false, stripped: "nothing returned" }, "ON, and nothing is stale");
   // Another party's edit of an earlier message makes the block stale.
   f.manager.appendContextEdit(result, { content: [{ type: "text", text: "[replaced]" }] });
-  f.start();
-  /** What the handler returned for a `context` event, and the thinking blocks of the request it leaves. */
-  const request = () => {
-    const messages = structuredClone(f.manager.buildSessionProjection().messages);
-    const returned = f.handlers.get("context")({ messages }, f.ctx);
-    const sent = returned === undefined ? messages : returned.messages;
-    return { returned, thoughts: sent.reduce((n, message) => message.role === "assistant" ? n + message.content.filter((part) => part.type === "thinking").length : n, 0) };
-  };
-  assert.deepEqual(request(), { returned: undefined, thoughts: 0 }, "ON: pi's copies are changed in place, and no list is returned");
-  await f.command("off"); assert.equal(request().thoughts, 1, "OFF");
-  await f.command("on"); assert.equal(request().thoughts, 0);
-  f.preferences.failure = "defaults unreadable"; assert.equal(request().thoughts, 1, "a settings fault");
+  assert.deepEqual(request(), { restored: false, stripped: 0 }, "ON");
+  await f.command("off"); assert.deepEqual(request(), { restored: true, stripped: "nothing returned" }, "OFF");
+  await f.command("on"); assert.deepEqual(request(), { restored: false, stripped: 0 });
+  // What the handler throws is pi's to report: it aborts nothing and leaves the mode as it is.
+  assert.throws(() => f.handlers.get("context_with_system")({ messages: null }, f.ctx), TypeError);
+  assert.deepEqual([f.aborts(), request()], [0, { restored: false, stripped: 0 }]);
+  f.preferences.failure = "defaults unreadable"; assert.deepEqual(request(), { restored: true, stripped: "nothing returned" }, "a settings fault");
   assert.equal(f.aborts(), 0);
 });
