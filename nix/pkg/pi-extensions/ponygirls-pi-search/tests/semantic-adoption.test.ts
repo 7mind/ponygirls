@@ -9,9 +9,10 @@ import {
   type EmbeddingFailure, type EmbeddingManifest, type Page, type SearchIndex, type VectorSpace,
 } from '../src/index.ts';
 import { EVERYWHERE, places } from './support.ts';
+import { SteppingClock } from './graph-support.ts';
 import {
-  FIRST_MANIFEST, NEVER_ABORTED, SECOND_MANIFEST, SENTENCES, START_TIME, STOPPED, WHOLE, ActingClock, ScriptedService,
-  again, numberedText, putNumbered, putSentences, refusalOf, setting, stepsToTheEnd, wordsVector,
+  FIRST_MANIFEST, NEVER_ABORTED, SECOND_MANIFEST, SENTENCES, START_TIME, STOPPED, VECTOR_SPACES_STATEMENT, WHOLE, ActingClock, ScriptedService,
+  again, countingReads, numberedText, putNumbered, putSentences, refusalOf, setting, stepsToTheEnd, wordsVector,
 } from './semantic-support.ts';
 
 const TEN: Page = { limit: 10, offset: 0 };
@@ -162,6 +163,8 @@ test('a document that another connection commits between the look for chunks wit
         clock.now = () => ticking.now();
         const requests = service.documentRequests.length;
         const report = await second.step({ vectors: 1_000_000, milliseconds: 1_000_000 }, NEVER_ABORTED);
+        // A reading that this step did not come to commits nothing later either.
+        clock.now = () => 0;
         const held = vectorsBySpace(index);
         const lacking = index.counts().chunks - (held.get(SECOND_SPACE.id) ?? 0);
         // Whenever the step ends with a chunk that lacks its vector, the space before is whole and more is left.
@@ -202,6 +205,42 @@ test('vectors of a request that was out while another object adopted another man
   assert.deepEqual(vectorsBySpace(index), new Map([[SECOND_SPACE.id, 5]]));
   assert.equal(openVectors(index, FIRST_SPACE).counts(EVERYWHERE).withVector, 0);
   first.search.close();
+  second.close();
+}));
+
+test('the proof before a removal is begun only where there is another space to remove, and not once the budget of the step is spent', async () => withMemoryIndex(async (index) => {
+  const first = setting(index);
+  const { service, texts, clock } = first;
+  putNumbered(index, texts, 'series', 5);
+  // No other space: the first step that finds nothing to embed looks for one, and no later step looks again.
+  const looks = countingReads(index, VECTOR_SPACES_STATEMENT);
+  await stepsToTheEnd(first.search, WHOLE);
+  assert.equal(looks(), 1);
+  putNumbered(index, texts, 'later', 3);
+  await stepsToTheEnd(first.search, WHOLE);
+  for (let steps = 0; steps < 3; steps++) await first.search.step(WHOLE, NEVER_ABORTED);
+  assert.equal(looks(), 1);
+  first.search.close();
+
+  // Another manifest: there is a space to remove. On this clock a millisecond passes at every reading.
+  service.serving = SECOND_MANIFEST;
+  const second = openSemanticSearch({ index, service, texts, dependencies: { clock, graph: { clock: new SteppingClock(1) } } });
+  const generous = { vectors: 1_000_000, milliseconds: 1_000_000 };
+  await second.step(generous, NEVER_ABORTED);
+  await second.step(generous, NEVER_ABORTED);
+  assert.deepEqual(vectorsBySpace(index), new Map([[FIRST_SPACE.id, 8], [SECOND_SPACE.id, 8]]));
+  // A step that finds nothing to embed and has spent its budget by then begins no proof and removes nothing.
+  // (The test's own look at the spaces is counted too, so each count begins after it.)
+  let before = looks();
+  const spent = await second.step({ vectors: 1_000_000, milliseconds: 3 }, NEVER_ABORTED);
+  assert.deepEqual([spent.embedded, looks() - before], [0, 0]);
+  assert.deepEqual(vectorsBySpace(index), new Map([[FIRST_SPACE.id, 8], [SECOND_SPACE.id, 8]]));
+  // With budget left, the next step that finds nothing proves and removes; no step after it looks again.
+  before = looks();
+  await second.step(generous, NEVER_ABORTED);
+  for (let steps = 0; steps < 3; steps++) await second.step(generous, NEVER_ABORTED);
+  assert.equal(looks() - before, 1);
+  assert.deepEqual(vectorsBySpace(index), new Map([[SECOND_SPACE.id, 8]]));
   second.close();
 }));
 

@@ -12,7 +12,7 @@ import { VectorRefusal } from '../vectors/errors.ts';
 import { MIN_NEAREST, dropVectorSpace, openVectors, vectorSpaces, type ChunkRef, type ChunkVector, type VectorSpace, type Vectors } from '../vectors/vectors.ts';
 import { MAX_QUERY_UNITS, wordExpression } from '../word-tokens.ts';
 import { Adoptions } from './adoptions.ts';
-import { DocumentTexts, type TextSource, type UnavailableDocument } from './documents.ts';
+import { DocumentTexts, type TextSource } from './documents.ts';
 import { SemanticRefusal, type HoldReason, type SemanticRefusalReason } from './errors.ts';
 import { joinedByReciprocalRank, type JoinedHit, type LegHit } from './fusion.ts';
 import { BACKOFF_FIRST_MILLISECONDS, BACKOFF_MAX_MILLISECONDS, CHUNKS_PER_REQUEST, LEG_WINDOW, MISSING_PAGE_CHUNKS } from './settings.ts';
@@ -65,7 +65,9 @@ export interface StepReport {
   /** Whether the caller's signal, or the closing of this object, ended the step: before it began, or before what
    *  its request came to was kept. Nothing was changed then. */
   readonly cancelled: boolean;
-  /** Whether a further step has something to do, at once or from `nextAttemptAt` on. */
+  /** What this step saw. false: it found no chunk to embed and nothing for the graph to take in (or the object has
+   *  no service, or holds). It is no promise about a later moment: another process, or a later `put`, adds work
+   *  at any time, so a consumer goes on calling `step` at its own pace for as long as the object is open. */
   readonly more: boolean;
   /** The time before which a step makes no request to the service; null where one may be made now. */
   readonly nextAttemptAt: number | null;
@@ -110,12 +112,9 @@ interface Bound {
 }
 
 interface PlannedChunk { readonly chunk: ChunkRef; readonly text: string }
-/** The chunks of one request, and what the pass over the chunks without a vector found on its way to them. Nothing
- *  of it is recorded before the step knows that it was not cancelled. */
+/** The chunks of one request, and how far the pass over the chunks without a vector has come with them. */
 interface Planned {
   readonly chunks: readonly PlannedChunk[];
-  /** The documents that the pass found unavailable. */
-  readonly unavailable: readonly UnavailableDocument[];
   /** The last chunk the pass has dealt with; null where it dealt with none. */
   readonly position: ChunkRef | null;
   /** Whether the pass came to the last chunk without a vector. */
@@ -298,8 +297,6 @@ class IndexSemanticSearch implements SemanticSearch {
         const bound = this.#bound;
         const planned = this.planned(bound, work);
         if (planned.chunks.length === 0) {
-          // No request, so nothing can cancel what the pass found.
-          this.#documents.record(planned.unavailable);
           this.#cursor = planned.ended ? null : planned.position;
           passEnded = planned.ended;
         } else {
@@ -314,7 +311,10 @@ class IndexSemanticSearch implements SemanticSearch {
     if (bound === null) throw new Error('a step went on without an adopted manifest');
     const left = work.left();
     const lacking = left > 0 ? bound.graph.advance({ vectors: budget.vectors, milliseconds: left }) : this.graphLacks(bound);
-    const toEmbed = !(passEnded && this.nothingToEmbed(bound));
+    // What the step saw: whether its pass found a chunk to embed, or stopped before the last one.
+    let toEmbed = !passEnded;
+    // The proof that the adopted space lacks nothing is not begun once the budget is spent.
+    if (passEnded && !this.#othersRemoved && work.left() > 0) toEmbed = !this.otherSpacesRemoved(bound);
     return this.report(embedded, superseded, false, this.#hold === null && (toEmbed || lacking > 0));
   }
 
@@ -368,21 +368,18 @@ class IndexSemanticSearch implements SemanticSearch {
   /** The chunks of the next request: the first ones after the pass's place that have no vector and whose text is
    *  available, in the order of the store. Chunks of unavailable documents are passed over. The pass reads the
    *  store a page at a time and asks the source a document at a time, and begins neither once the budget is spent:
-   *  the next step goes on where this one stopped. It records nothing. */
+   *  the next step goes on where this one stopped. */
   private planned(bound: Bound, work: Work): Planned {
     const chunks: PlannedChunk[] = [];
-    const unavailable = new Map<string, UnavailableDocument>();
     let position = this.#cursor;
     let ended = false;
     pass: while (work.left() > 0) {
       const page = position === null ? bound.vectors.missing(MISSING_PAGE_CHUNKS) : bound.vectors.missingAfter(position, MISSING_PAGE_CHUNKS);
       for (const chunk of page) {
-        const passedOver = this.#documents.knownUnavailable(chunk) || unavailable.get(chunk.key)?.digest === chunk.digest;
-        if (!passedOver) {
+        if (!this.#documents.knownUnavailable(chunk)) {
           if (!this.#documents.atHand(chunk) && work.left() <= 0) break pass;
-          const read = this.#documents.read(chunk);
-          if (read.kind === 'text') chunks.push({ chunk, text: read.text });
-          else unavailable.set(chunk.key, { key: chunk.key, digest: chunk.digest, reason: read.reason });
+          const text = this.#documents.textOf(chunk);
+          if (text !== null) chunks.push({ chunk, text });
         }
         position = chunk;
         if (chunks.length === CHUNKS_PER_REQUEST) break pass;
@@ -392,7 +389,7 @@ class IndexSemanticSearch implements SemanticSearch {
         break;
       }
     }
-    return { chunks, unavailable: [...unavailable.values()], position, ended };
+    return { chunks, position, ended };
   }
 
   /** The one request of chunks of a step, and the storing of its vectors. One request holds as many of the chunks
@@ -408,12 +405,11 @@ class IndexSemanticSearch implements SemanticSearch {
       if (this.#hold !== null) return { kind: 'held' };
       const failure = error.reason;
       if (failure.kind === 'cancelled') return { kind: 'cancelled' };
-      this.#documents.record(planned.unavailable);
       if (failure.kind === 'input' && failure.index !== null) {
         // The client refuses this text before it sends anything: no later request can hold it either.
         const refused = planned.chunks[failure.index];
         if (refused === undefined) throw new Error('the embedding client refused a text that it was not given');
-        this.#documents.record([{ key: refused.chunk.key, digest: refused.chunk.digest, reason: 'refused' }]);
+        this.#documents.markUnavailable(refused.chunk, 'refused');
         return { kind: 'refused' };
       }
       if (failure.kind === 'stamp') {
@@ -431,7 +427,6 @@ class IndexSemanticSearch implements SemanticSearch {
     if (made.length < 1 || sent.length !== made.length) throw new Error('the bound embedder gave no vector, or more vectors than it was given texts');
     const stored = this.stored(bound, sent.map(({ chunk }, at) => ({ chunk, vector: made[at] as Float32Array })));
     if (stored === null) return { kind: 'held' };
-    this.#documents.record(planned.unavailable);
     this.requestSucceeded();
     // Where one request did not hold every chunk, the pass goes on after the last one it held. A pass that came
     // to the last chunk is over: the next one begins at the first chunk, and sees what was put meanwhile.
@@ -469,21 +464,21 @@ class IndexSemanticSearch implements SemanticSearch {
     });
   }
 
-  /** Whether, in one state of the store, every chunk without a vector in the adopted space belongs to a document
-   *  that is unavailable. Where that is so, the vectors of every other space are removed in the same transaction,
-   *  once: the adopted space lacks no chunk that can be embedded, and nothing was put between the look and the
-   *  removal. An object that the index has superseded removes nothing. */
-  private nothingToEmbed(bound: Bound): boolean {
+  /** Removes the vectors of every other space, once, and says whether the adopted space lacks no chunk that can
+   *  be embedded. Where there is another space, the proof and the removal are one transaction: every chunk without
+   *  a vector in the adopted space belongs to an unavailable document, and nothing is put between the look and the
+   *  removal. Where there is none, there is nothing to prove. An object that the index has superseded removes
+   *  nothing. */
+  private otherSpacesRemoved(bound: Bound): boolean {
     return this.#index.transaction(() => {
       if (this.supersededNow(bound)) return true;
-      const all = bound.vectors.counts(EVERYWHERE);
-      if (all.chunks - all.withVector !== this.unavailableChunks(bound)) return false;
-      if (!this.#othersRemoved) {
-        for (const other of vectorSpaces(this.#index)) {
-          if (other.space.id !== bound.adoption.space.id) dropVectorSpace(this.#index, other.space.id);
-        }
-        this.#othersRemoved = true;
+      const others = vectorSpaces(this.#index).filter((other) => other.space.id !== bound.adoption.space.id);
+      if (others.length > 0) {
+        const all = bound.vectors.counts(EVERYWHERE);
+        if (all.chunks - all.withVector !== this.unavailableChunks(bound)) return false;
+        for (const other of others) dropVectorSpace(this.#index, other.space.id);
       }
+      this.#othersRemoved = true;
       return true;
     });
   }
