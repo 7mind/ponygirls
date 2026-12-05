@@ -13,8 +13,9 @@ Sign in with your account username and password. Settings manages account API
 tokens through the shared account dialog; API tokens are not browser sessions.
 
 A query with search text (words or phrases beside its attribute terms) is
-answered in **relevance order** while no column is in force; a query without
-search text is ordered by Modified, newest first. Select a column heading to
+answered in **relevance order** while no column is in force. A query without
+search text is ordered by the column in force, or by Modified, newest first,
+while none is. Select a column heading to
 sort the **complete search result** by that column, then select it again to
 reverse direction. A column order is never relevance. Modified time defaults to
 newest first; revision is numeric. Other metadata is literal, case-sensitive
@@ -29,12 +30,11 @@ Modified, newest first. Under a relevance-ordered answer no column heading is
 marked.
 
 Results load in batches of 20 as the bottom of the table approaches. The header
-stays visible while scrolling. **Load more records** offers the same operation
-for keyboard users and browsers without IntersectionObserver. There are no page
-numbers or Next/Back controls. In relevance order the counter names all the
-records the query selects and how many are loaded ("41 records · 20 loaded");
-in column order it says what is loaded and whether more follow ("20 loaded ·
-more available"); at the end, "All N records loaded".
+stays visible while scrolling. There are no page numbers or Next/Back controls.
+In relevance order the counter names all the records the query selects and how
+many are loaded ("41 records · 20 loaded"); in column order it says what is
+loaded and whether more follow ("20 loaded · more available"); at the end, "All
+N records loaded".
 
 Changing the query or the order restarts the list. The query, the column and
 its direction live in the URL fragment (`#/<list>?q=&sort=&direction=`; without
@@ -49,9 +49,11 @@ reorder the rows under the reader. It shows **Records changed · Show** when
 records may have changed since it was read: a record changed, or the live
 connection came back after it was not live for a time. The replacement of a
 connection that stayed live, and the first connection after the page loads,
-announce nothing. If records move across an already-consumed cursor because of
-concurrent changes, a record can be missed or met twice until the list is
-searched again. Duplicate record keys are merged rather than displayed twice.
+announce nothing. A view that shows no answer because its search failed asks
+again at every live notification, whatever its query. If records move across an
+already-consumed cursor because of concurrent changes, a record can be missed
+or met twice until the list is searched again. Duplicate record keys are merged
+rather than displayed twice.
 
 A failed next-batch request preserves loaded rows and the continuation cursor.
 Automatic loading stops until **Retry loading records** is selected; failures
@@ -69,7 +71,10 @@ archived records are `archived:all`, the mode is `mode:`.
 Search text is searched by its words and by meaning (**hybrid**) unless the
 query says otherwise with one top-level term: `mode:lexical` (every word must
 occur), `mode:semantic` (the nearest in meaning) or `mode:hybrid`. The shortcut
-row inserts `mode:`, and the editor completes it and its three values. Above
+row inserts `mode:` (in a query that already has the term it selects its value
+instead), and the editor completes `mode:` and its three values. A filter
+shortcut never moves the term: in a query that has it, the shortcut's term is
+appended after the query. Above
 the results a line names the mode that answered, whether the query named it,
 and what it selects: "Mode hybrid (default) · records containing every word,
 and the 100 nearest in meaning", or "(chosen)" for a mode the query names. A
@@ -118,12 +123,16 @@ the list (`#/search?q=`); List opens Browse with the query of the cards.
 
 An excerpt is at most 240 characters, shown as plain text. A changed query is
 checked by the server before it is applied; an invalid one is not applied, and
-the list keeps the previous query's rows. A link of the earlier Search view
+the list keeps the previous query's rows. When the server refuses the applied
+query itself, on a first batch, a later one or a reload, its diagnostics are
+shown on the query and the results are cleared. A link of the earlier Search view
 (`#/search?q=&mode=&project=&archived=`) is rewritten once into one visible
 query: the old text in parentheses, then `project:`, `archived:all` and `mode:`
-as terms. The old text was web-search syntax; where the query language reads it
-otherwise or refuses it, the server's diagnostics say so. A link that cannot be
-composed runs nothing and says so.
+as terms. The old text was web-search syntax, and the query language can read
+it otherwise (`type:todo` is an attribute term, not two words): a link that
+carried a text shows a notice that it was made for the earlier Search and that
+its text is now read as a query; what the language refuses gets the server's
+diagnostics. A link that cannot be composed runs nothing and says so.
 
 ## Checks
 
