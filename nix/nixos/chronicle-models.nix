@@ -32,10 +32,11 @@ let
     readinessTimeoutSeconds = lib.mkOption { type = lib.types.ints.positive; default = 600; description = "How long the unit's readiness check waits for the server's health and served name. The requests it makes after them of a server that reports a manifest (the manifest, a probe embedding, the probe's text without dimensions where they are sent, and for another width) are outside this value: each blocking socket operation of such a request waits at most 60 seconds, a request as a whole has no bound of its own, and what bounds the start is the unit's start timeout, this value and 30 seconds."; };
   } // lib.optionalAttrs (role == "embedding") {
     manifest = {
-      name = lib.mkOption { type = lib.types.str; description = "The model's name for people, in the manifest the server reports. Everything else of the manifest is derived: the space from the Chronicle embedding profile and the generated revision, the details from the weights, the runtime (the image's reference; for the native backend the package's name and, where it has one, its version, never its store path), dtype and maxModelLength."; };
+      name = lib.mkOption { type = lib.types.str; description = "The model's name for people, in the manifest the server reports. Everything of the manifest but this block's options is derived: the space from the Chronicle embedding profile and the generated revision, the details from the weights, dtype and maxModelLength."; };
       nativeDimensions = lib.mkOption { type = lib.types.ints.positive; description = "The width the model computes. Fewer embedding dimensions than these make the server cut every vector to them and normalise it."; };
       matryoshka = lib.mkOption { type = lib.types.listOf lib.types.ints.positive; description = "The widths the model was trained to be cut to, each by keeping the leading components and normalising; empty for a model trained for none. Embedding dimensions other than the native ones must be one of them. The server is told the embedding dimensions as its one width, whatever this list holds; the unit's readiness check asks the started server for the first of these widths that is not the embedding dimensions (without one, for half the embedding dimensions and at least 1, so that a model of one dimension is asked for its own width), and once without dimensions where they are sent with a request. A vector of another width than the embedding dimensions in an answer, no answer and a redirect fail the start; a refusal, a vector of the embedding dimensions and an answer without a vector pass. This is a check by sample: what makes the server refuse other widths is that it is told its one width."; };
       pooling = lib.mkOption { type = lib.types.str; description = "The pooling of the model's vectors as the manifest states it, for example mean. It describes the model; it configures nothing."; };
+      runtime = lib.mkOption { type = lib.types.str; description = "The runtime as the manifest states it for people, for example vLLM 0.34.0. It describes the server; it configures nothing."; };
     };
   };
   definitions = role:
@@ -63,10 +64,8 @@ let
         inherit (cfg.embedding) dimensions sendDimensions queryPrefix documentPrefix;
         normalization = "cosine";
         details = {
-          inherit (model.manifest) name pooling nativeDimensions matryoshka;
+          inherit (model.manifest) name pooling runtime nativeDimensions matryoshka;
           weights = builtins.hashString "sha256" (builtins.toJSON weights);
-          # A text for people. The identity above keeps the native package's store path; the manifest never states it.
-          runtime = if container then model.image else lib.concatStringsSep " " (lib.filter (part: part != "") [ (lib.getName model.package) (lib.getVersion model.package) ]);
           inherit (model) dtype;
           maxInputTokens = model.maxModelLength;
         };
