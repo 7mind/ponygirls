@@ -2,6 +2,7 @@ package ponygirls.retrieval.clickhouse
 
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import ponygirls.auth.IndexingPolicy
@@ -64,7 +65,7 @@ final class ClickHouseIndexProbeSuite extends ServerSuite {
     })
   }
 
-  store.test("the server ends a statement of the probe that is not done at the probe's deadline, when the deadline has passed and not before, and the probe fails unit-too-long; over the wire as it is the same probe answers") { db =>
+  store.test("a timeout of the statement under the probe's bound is the probe's unit-too-long, shown on a stand-in statement: the server ends one that is not done at the bound, when the bound has passed and not before; over the wire as it is the same probe answers. How long the probe's own statement runs is measured, not asserted") { db =>
     val index = new ClickHouseRetrieval("probed", Some(profile), CandidatePolicy.candidatesPerLeg, None)
     val Short = 300.millis
     val slow = new Outlasting(db.wire(), "0.300")
@@ -105,20 +106,22 @@ final class ClickHouseIndexProbeSuite extends ServerSuite {
     })
   }
 
-  store.test("a probe needs an index with a profile and a deadline of whole milliseconds, at least one, else config; a deadline beyond what the engine lets a statement run is refused at the probe, before its statement is sent") { db =>
+  store.test("a probe needs an index with a profile and a deadline of at least a millisecond, else config; its deadline is sent in whole milliseconds, rounded down; a deadline beyond what the engine lets a statement run is refused at the probe, before its statement is sent") { db =>
     val index = new ClickHouseRetrieval("probed", Some(profile), CandidatePolicy.candidatesPerLeg, None)
     val wire = new RecordingWire(db.wire())
     run(over(db, index, wire).use { engine =>
-      List(Duration.Zero, 999.micros, 1500.micros).foreach(deadline => assertEquals(refusal(intercept[RetrievalError](index.probe(engine, IO.pure(At), deadline))), "config", deadline.toString))
+      List(Duration.Zero, 999.micros).foreach(deadline => assertEquals(refusal(intercept[RetrievalError](index.probe(engine, IO.pure(At), deadline))), "config", deadline.toString))
       val unprofiled = new ClickHouseRetrieval("probed", None, CandidatePolicy.candidatesPerLeg, None)
       assertEquals(refusal(intercept[RetrievalError](unprofiled.probe(engine, IO.pure(At), 1.second))), "config")
       for {
         unread <- engine.read(view => unprofiled.indexState(view, At)).attempt
+        sent <- List(1.milli + 1.nano, 1500.micros, 2999.micros).traverse(deadline => IO(wire.requests.size).flatMap(before => index.probe(engine, IO.pure(At), deadline).state.attempt *> IO(wire.requests.drop(before).last.query.filter(_._1 == Bound))))
         beyond <- index.probe(engine, IO.pure(At), ServerSuite.Statements.serverSeconds.seconds + 1.milli).state.attempt
       } yield {
         assertEquals(unread.left.map(refusal), Left("config"))
+        assertEquals(sent, List(List(Bound -> "0.001"), List(Bound -> "0.001"), List(Bound -> "0.002")))
         assert(beyond.left.exists(_.isInstanceOf[IllegalArgumentException]), beyond.toString)
-        assert(wire.requests.forall(request => !kinds(request).contains(Names.Source)), "no statement over the sources was sent")
+        assertEquals(wire.requests.count(request => kinds(request).contains(Names.Source)), sent.size, "no statement over the sources was sent but the three of the rounded deadlines")
       }
     })
   }

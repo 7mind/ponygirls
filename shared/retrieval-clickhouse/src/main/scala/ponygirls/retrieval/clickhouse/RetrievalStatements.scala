@@ -257,11 +257,11 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   }
 
   /** The state of the index for the models' readings (`MemoryRetrieval.indexState` states the numbers): of the
-    * sources that are eligible, target the index's profile, are not expired at `now` and, in an account-controlled
-    * index, are allowed by each owner, how many there are, how many have a publication of their head's version under
-    * the profile (in an account-controlled index one whose own owners each allow: what [[ranked]] serves), and of the
-    * rest how many have the job of their head queued with an attempt made, which is a job that a failed attempt
-    * returned. One row whatever the namespace holds.
+    * sources that are eligible, not expired at `now` and, in an account-controlled index, allowed by each owner,
+    * whatever profile they were last projected for, how many there are, how many have a publication of their
+    * head's version under the index's profile (in an account-controlled index one whose own owners each allow: what
+    * [[ranked]] serves), and of the rest how many have the job of their head under the profile queued with an
+    * attempt made, which is a job that a failed attempt returned. One row whatever the namespace holds.
     *
     * It reads the sources, the publications and the jobs of the namespace, each table once, and the accounts'
     * preferences in an account-controlled index: every version of those rows, as [[ranked]] reads the first two for
@@ -274,9 +274,9 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val text = s"""SELECT * FROM (${if (marked.isEmpty) "" else marked.mkString("WITH ", ",\n", "\n")}SELECT toUInt64(count()) AS sources, toUInt64(countIf(served)) AS embedded, toUInt64(countIf(NOT served AND returned)) AS failed FROM (
       |  SELECT (p.present = 1 AND p.version = s.version AND ${allowedOr("p.owners", "1")}) AS served, (j.present = 1 AND j.epoch = s.epoch) AS returned
       |  FROM (SELECT key, JSONExtractString(body, 'version') AS version, n2 AS epoch FROM sources
-      |    WHERE bitAnd(n1, ${SourceRow.Eligible}) = ${SourceRow.Eligible} AND JSONExtractString(body, 'target') = {profile:String} AND (s2 = '' OR s2 > {now:String}) AND ${allowedOr("a2", "1")}) AS s
+      |    WHERE bitAnd(n1, ${SourceRow.Eligible}) = ${SourceRow.Eligible} AND (s2 = '' OR s2 > {now:String}) AND ${allowedOr("a2", "1")}) AS s
       |  LEFT JOIN (SELECT key, 1 AS present, JSONExtractString(body, 'version') AS version, a2 AS owners FROM publications WHERE s2 = {profile:String}) AS p ON p.key = s.key
-      |  LEFT JOIN (SELECT key, 1 AS present, n2 AS epoch FROM jobs WHERE s2 = '${JobState.Queued.code}' AND JSONExtractInt(body, 'attempts') > 0) AS j ON j.key = s.key)) SETTINGS join_use_nulls = 0""".stripMargin
+      |  LEFT JOIN (SELECT key, 1 AS present, n2 AS epoch FROM jobs WHERE s1 = {profile:String} AND s2 = '${JobState.Queued.code}' AND JSONExtractInt(body, 'attempts') > 0) AS j ON j.key = s.key)) SETTINGS join_use_nulls = 0""".stripMargin
     val parameters = preferences.map(rows => "preference_skip" -> after(rows.prefix)).toList ++ List("profile" -> Parameter.Text(own), "now" -> Parameter.Text(now))
     (SnapshotQuery(text, List(SnapshotTable("sources", Names.Source, prefix), SnapshotTable("publications", Names.Publication, prefix), jobs) ++ preferenceTable.toList, parameters, within),
       record => (record.whole("sources"), record.whole("embedded"), record.whole("failed")))
