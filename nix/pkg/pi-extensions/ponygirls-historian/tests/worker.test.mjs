@@ -234,3 +234,11 @@ test('an input that leaves less than the answer\'s room of the context window is
   const roomy = await scriptedFixture(t, { contextWindow: MODEL_MAX_TOKENS - 2000 }, answered(1, EMPTY_ANSWER));
   assert.equal(await failureCode(roomy.run('high')), null); assert.equal(roomy.limits.length, 1);
 });
+
+test('a model whose own maximum is below the answer\'s room needs only that maximum of the context window', async t => {
+  const SMALL_MAX_TOKENS = 2048;
+  const small = await scriptedFixture(t, { contextWindow: ANSWER_ROOM_TOKENS, maxTokens: SMALL_MAX_TOKENS }, answered(1, EMPTY_ANSWER));
+  assert.equal(await failureCode(small.run('high')), null); assert.deepEqual(small.limits, [undefined]);
+  const tight = await scriptedFixture(t, { contextWindow: SMALL_MAX_TOKENS + 500, maxTokens: SMALL_MAX_TOKENS }, answered(1, EMPTY_ANSWER));
+  assert.equal(await failureCode(tight.run('high')), 'context-capacity'); assert.deepEqual(tight.limits, []);
+});
