@@ -10,7 +10,7 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { HistorianWorker } from '../src/worker.ts';
 import { WorkerFailure } from '../src/attempt.ts';
 import { HistorianController, STEADY_RETRY_MS } from '../src/controller.ts';
-import { DEFAULT_FOCUS, ENABLED_TYPE, PreferenceStore } from '../src/preferences.ts';
+import { DEFAULT_FOCUS, ENABLED_TYPE, FOCUS_TYPE, PreferenceStore } from '../src/preferences.ts';
 import { JournalStore } from '../src/store.ts';
 import { evidenceFromEntry } from '../src/evidence.ts';
 import { MAX_BATCH_EVENTS, MAX_PENDING_EVENTS } from '../src/model.ts';
@@ -21,7 +21,7 @@ function fixture(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const preferences = new PreferenceStore(join(dir, 'historian.json'));
   const model = { provider: 'fixture', id: 'scripted', thinking: 'off' };
-  const defaults = { enabled: true, model, approvedModel: model, focus: DEFAULT_FOCUS };
+  const defaults = { enabled: true, model, focus: DEFAULT_FOCUS };
   preferences.write(defaults);
   const entries = [], header = {};
   const ctx = { cwd: dir, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getHeader: () => header, getEntryCount: () => entries.length, getEntries: () => entries },
@@ -53,9 +53,9 @@ test('recovered failures remain visible after a successful retry and controller 
   assert.equal(calls, 2, 'restart must not reprocess consumed evidence');
 });
 
-test('managed journal root routes new storage without moving old journals or granting model approval', async t => {
+test('managed journal root routes new storage without moving old journals; switched on, the managed model is used without a further step', async t => {
   const { make, preferences, dir, defaults } = fixture(t);
-  preferences.write({ ...defaults, enabled: false, model: null, approvedModel: null });
+  preferences.write({ ...defaults, enabled: false, model: null });
   const first = make(); const oldDirectory = first.directory;
   first.journal(); await first.dispose();
   const managedRoot = join(dir, 'custom-journals');
@@ -63,12 +63,13 @@ test('managed journal root routes new storage without moving old journals or gra
   const second = make(); t.after(() => second.dispose());
   assert.equal(second.directory, join(managedRoot, 'projects', oldDirectory.split('/').at(-1)));
   assert.match(second.status(), /Historian OFF/);
-  assert.deepEqual(second.effective().model, defaults.model); assert.equal(second.effective().approvedModel, null);
+  assert.deepEqual(second.effective().model, defaults.model);
   second.journal();
   assert.equal(existsSync(join(oldDirectory, 'journal.sqlite')), true);
   assert.equal(existsSync(join(second.directory, 'journal.sqlite')), true);
   preferences.update(() => ({ enabled: true })); await second.reconcile();
-  assert.match(second.status(), /disclosure not approved/);
+  const on = second.statusSnapshot();
+  assert.deepEqual([on.enabled, on.enabledSource, on.model, on.capturing, on.error], [true, 'global', defaults.model, true, null]);
 });
 
 test('failed attempt reconciliation closes the unadopted journal and releases ownership', async t => {
@@ -146,37 +147,41 @@ test('an observed invalid-preference interval is not backfilled when the same ON
   assert.equal(sent.length, 0, 'recovery must establish a fresh capture boundary'); assert.match(controller.status(), /pending events: 0/);
 });
 
-for (const interval of ['fault', 'trust']) test(`project ${interval} restoration requires fresh approval and never backfills the interval`, async t => {
-  const { make, entries, ctx, dir } = fixture(t); let trusted = true; const sent = [];
-  ctx.isProjectTrusted = () => trusted;
+for (const interval of ['fault', 'trust']) test(`after a project ${interval} interval a project ON resumes by itself at a fresh boundary and never backfills the interval`, async t => {
+  const { make, entries, ctx, dir, preferences, defaults } = fixture(t); let trusted = true; const sent = [];
+  ctx.isProjectTrusted = () => trusted; preferences.write({ ...defaults, enabled: false });
   t.mock.method(HistorianWorker.prototype, 'run', async batch => {
     sent.push(batch); return { proposals: [], metrics: { responseChars: 2, usage: null }, meta: { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null } };
   });
   const controller = make(); t.after(() => controller.dispose());
-  const enable = () => controller.applyProjectSettings([{ key: 'enabled', op: 'set', value: true }], new AbortController().signal, async () => true);
-  await enable(); assert.equal(controller.effective().disclosureApproved, true);
+  await controller.applyProjectSettings([{ key: 'enabled', op: 'set', value: true }], new AbortController().signal);
+  assert.deepEqual([controller.effective().enabled, controller.effective().enabledSource], [true, 'project']);
   const path = join(dir, '.pi', 'historian.json'); const bytes = readFileSync(path, 'utf8');
+  const said = id => entries.push({ type: 'message', id, parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'SYNTHETIC_INTERVAL', timestamp: 1 } });
   if (interval === 'fault') writeFileSync(path, '{'); else trusted = false;
-  entries.push({ type: 'message', id: 'unapproved-interval', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'SYNTHETIC_UNAPPROVED_INTERVAL', timestamp: 1 } });
-  await controller.reconcile();
+  said('before-the-interval-is-observed'); await controller.reconcile();
+  const during = controller.statusSnapshot();
+  if (interval === 'fault') assert.equal(during.kind, 'fault'); else assert.deepEqual([during.enabled, during.enabledSource], [false, 'global']);
+  said('while-the-interval-is-observed');
   if (interval === 'fault') writeFileSync(path, bytes); else trusted = true;
-  await controller.reconcile();
-  assert.equal(controller.effective().disclosureApproved, false); assert.equal(sent.length, 0);
-  await enable(); assert.equal(sent.length, 0);
-  entries.push({ type: 'message', id: 'approved-future', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'SYNTHETIC_APPROVED_FUTURE', timestamp: 1 } });
   await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
-  assert.equal(sent.length, 1); assert.match(JSON.stringify(sent), /SYNTHETIC_APPROVED_FUTURE/);
-  assert.doesNotMatch(JSON.stringify(sent), /SYNTHETIC_UNAPPROVED_INTERVAL/);
+  const resumed = controller.statusSnapshot();
+  assert.deepEqual([resumed.enabled, resumed.enabledSource, resumed.capturing, resumed.pendingEvents, resumed.error], [true, 'project', true, 0, null]);
+  assert.equal(sent.length, 0);
+  entries.push({ type: 'message', id: 'future', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'SYNTHETIC_FUTURE', timestamp: 1 } });
+  await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, 1); assert.match(JSON.stringify(sent), /SYNTHETIC_FUTURE/);
+  assert.doesNotMatch(JSON.stringify(sent), /SYNTHETIC_INTERVAL/);
 });
 
 test('project OFF rejects a late admitted result and keeps its pending evidence', async t => {
   const { make, entries, ctx } = fixture(t); ctx.isProjectTrusted = () => true; let finish; let calls = 0;
   t.mock.method(HistorianWorker.prototype, 'run', () => { calls++; return new Promise(resolve => { finish = resolve; }); });
   const controller = make(); t.after(() => controller.dispose()); const signal = new AbortController().signal;
-  await controller.applyProjectSettings([{ key: 'enabled', op: 'set', value: true }], signal, async () => true);
+  await controller.applyProjectSettings([{ key: 'enabled', op: 'set', value: true }], signal);
   entries.push({ type: 'message', id: 'approved-pending', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic approved work', timestamp: 1 } });
   await controller.reconcile(); assert.equal(calls, 1);
-  await controller.applyProjectSettings([{ key: 'enabled', op: 'set', value: false }], signal, async () => assert.fail('OFF must not prompt'));
+  await controller.applyProjectSettings([{ key: 'enabled', op: 'set', value: false }], signal);
   finish({ proposals: [], metrics: { responseChars: 2, usage: null }, meta: { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null } });
   await new Promise(resolve => setImmediate(resolve));
   assert.match(controller.status(), /pending events: 1/); assert.match(controller.status(), /Last commit this runtime: none/);
@@ -416,7 +421,7 @@ test('real scripted provider drains the full 10000-event capacity and captures o
     } });
   } });
   const model = { provider: 'historian-fixture', id: 'journal', thinking: 'off' };
-  preferences.write({ ...defaults, model, approvedModel: model }); ctx.modelRegistry = new ModelRegistry(runtime);
+  preferences.write({ ...defaults, model }); ctx.modelRegistry = new ModelRegistry(runtime);
   const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
   const store = new JournalStore(join(controller.directory, 'journal.sqlite'), dir); t.after(() => store.close());
   const retained = Array.from({ length: MAX_PENDING_EVENTS }, (_, n) => evidenceFromEntry('root', 'root', { type: 'message', id: `stress-${n}`, parentId: null,
@@ -515,9 +520,9 @@ test('what was said while off and then left behind by tree navigation is not cap
   assert.deepEqual({ captureStart, sent }, { captureStart: 2, sent: [next] });
 });
 
-// Regression: a pass that found nothing to record skipped the authorized section. An interval without approval
-// that only that section could observe then left no boundary, and what was said in it was admitted afterwards.
-test('a message appended while the approval was withdrawn during a paused pass is not admitted once the approval is back', async t => {
+// Regression: a pass that found nothing to record skipped the authorized section. An interval of another
+// configuration that only that section could observe then left no boundary, and what was said in it was admitted afterwards.
+test('a message appended while the configuration was another one during a paused pass is not admitted once the configuration is back', async t => {
   const { make, preferences, defaults, events, dir, ctx } = fixture(t); const admitted = [];
   t.mock.method(HistorianWorker.prototype, 'run', async batch => { admitted.push(...batch.evidence.map(evidence => evidence.entryId)); return scripted; });
   const manager = SessionManager.inMemory(dir); ctx.sessionManager = manager;
@@ -531,15 +536,15 @@ test('a message appended while the approval was withdrawn during a paused pass i
   const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
   pausing = true; const paused = controller.reconcile();
   assert.equal(typeof release, 'function', 'the pass waits for its feed');
-  preferences.update(() => ({ approvedModel: null }));
-  user('Said without approval');
-  // One turn of the microtask queue runs the rest of the pass; the approval returns before anything else reads it.
+  preferences.update(() => ({ focus: 'Another focus' }));
+  user('Said under the other configuration');
+  // One turn of the microtask queue runs the rest of the pass; the configuration returns before anything else reads it.
   pausing = false; release(page); await Promise.resolve();
-  preferences.update(() => ({ approvedModel: defaults.approvedModel }));
+  preferences.update(() => ({ focus: defaults.focus }));
   await paused; await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(admitted, []);
-  const approved = user('Said with approval'); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(admitted, [approved]);
+  const later = user('Said after the configuration is back'); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(admitted, [later]);
 });
 
 const NO_METRICS = { responseChars: null, usage: null };
@@ -744,4 +749,82 @@ test('after a receipt that cannot be finished the session attempts nothing more 
   await restarted.reconcile(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls, 2, 'a restarted session reopens the journal and attempts again');
   assert.equal(restarted.statusSnapshot().error, PROVIDER_ERROR);
+});
+
+for (const scope of ['global', 'session', 'project']) test(`${scope} ON with a configured model captures and journals; nothing else is asked or recorded`, async t => {
+  const { make, entries, ctx, preferences, defaults } = fixture(t); const sent = [];
+  ctx.isProjectTrusted = () => true; preferences.write({ ...defaults, enabled: false });
+  t.mock.method(HistorianWorker.prototype, 'run', async (batch, _recent, model) => { sent.push({ ids: batch.evidence.map(evidence => evidence.entryId), model }); return scripted; });
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  assert.deepEqual([controller.statusSnapshot().enabled, controller.badge()], [false, null]);
+  await controller.applyScopedSettings(scope, [{ key: 'enabled', op: 'set', value: true }], new AbortController().signal, controller.settingsSnapshot().targets[scope]);
+  entries.push(userEntry('said-while-on')); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  const status = controller.statusSnapshot();
+  assert.deepEqual([status.enabled, status.enabledSource, status.capturing, status.error, controller.badge()], [true, scope, true, null, 'idle']);
+  assert.deepEqual(sent, [{ ids: ['said-while-on'], model: defaults.model }]);
+  assert.deepEqual(entries.filter(entry => entry.type === 'custom').map(entry => entry.customType), scope === 'session' ? [ENABLED_TYPE] : []);
+});
+
+for (const origin of ['applied in this session', 'written by another session']) test(`a changed model (${origin}) is used at the next attempt without a further step`, async t => {
+  const { make, entries, preferences, defaults } = fixture(t); const models = [];
+  t.mock.method(HistorianWorker.prototype, 'run', async (_batch, _recent, model) => { models.push(model); return scripted; });
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  entries.push(userEntry('first')); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  const changed = { provider: 'fixture', id: 'another', thinking: 'high' };
+  if (origin === 'applied in this session') await controller.applyScopedSettings('global', [{ key: 'model', op: 'set', value: changed }], new AbortController().signal, controller.settingsSnapshot().targets.global);
+  else { preferences.update(() => ({ model: changed })); await controller.reconcile(); }
+  entries.push(userEntry('second')); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(models, [defaults.model, changed]);
+  assert.deepEqual([controller.statusSnapshot().model, controller.statusSnapshot().error], [changed, null]);
+});
+
+const OTHER_MODEL = { provider: 'fixture', id: 'approved-earlier', thinking: 'low' };
+for (const [name, document] of Object.entries({
+  'version 1 without an approved model': model => ({ version: 1, enabled: true, enabledGeneration: 3, model, focus: DEFAULT_FOCUS, approvedModel: null }),
+  'version 1 with another approved model': model => ({ version: 1, enabled: true, enabledGeneration: 3, model, focus: DEFAULT_FOCUS, approvedModel: OTHER_MODEL }),
+  'version 2 without an approved model': model => ({ version: 2, enabled: true, enabledGeneration: 3, model, approvedModel: null }),
+  'version 2 with another approved model': model => ({ version: 2, enabled: true, enabledGeneration: 3, model, approvedModel: OTHER_MODEL }),
+})) test(`settings of an earlier build (${name}) and a journal with its consent records, malformed ones too, are read; they decide nothing and none is written`, async t => {
+  const { make, entries, preferences, defaults } = fixture(t); const sent = [];
+  writeFileSync(preferences.path, JSON.stringify(document(defaults.model)));
+  const record = (customType, data) => entries.push({ type: 'custom', id: `legacy-${entries.length}`, parentId: null, timestamp: new Date().toISOString(), customType, data });
+  record('historian.consent', { version: 1, sessionId: 'root', model: OTHER_MODEL });
+  record('historian.consent', { version: 1, sessionId: 'root', model: null });
+  record('historian.consent', { version: 1, sessionId: 'root' });
+  record('historian.consent', 'text');
+  record('historian.project-consent', { version: 1, sessionId: 'root', receiptId: 'no-token', model: OTHER_MODEL });
+  record('historian.project-consent', []);
+  const recorded = entries.length;
+  t.mock.method(HistorianWorker.prototype, 'run', async (batch, _recent, model) => { sent.push({ ids: batch.evidence.map(evidence => evidence.entryId), model }); return scripted; });
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  entries.push(userEntry('said-while-on')); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  const status = controller.statusSnapshot();
+  assert.deepEqual([status.kind, status.enabled, status.enabledSource, status.capturing, status.error], ['ready', true, 'global', true, null]);
+  assert.deepEqual(sent, [{ ids: ['said-while-on'], model: defaults.model }]);
+  await controller.applyScopedSettings('session', [{ key: 'focus', op: 'set', value: 'Session focus' }, { key: 'enabled', op: 'set', value: true }], new AbortController().signal, controller.settingsSnapshot().targets.session);
+  await controller.applyScopedSettings('global', [{ key: 'focus', op: 'set', value: 'Global focus' }], new AbortController().signal, controller.settingsSnapshot().targets.global);
+  assert.deepEqual(entries.slice(recorded + 1).map(entry => entry.customType), [FOCUS_TYPE, ENABLED_TYPE]);
+  assert.deepEqual(JSON.parse(readFileSync(preferences.path, 'utf8')), { version: 2, enabled: true, model: defaults.model, focus: 'Global focus', enabledGeneration: 3, approvedModel: null });
+});
+
+test('ON without a configured model is refused at Apply in every scope; found on without a model, the controller reports it as its error', async t => {
+  const { make, entries, ctx, preferences, defaults, dir } = fixture(t); let calls = 0;
+  ctx.isProjectTrusted = () => true; preferences.write({ ...defaults, enabled: false, model: null });
+  t.mock.method(HistorianWorker.prototype, 'run', async () => { calls++; return scripted; });
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  const on = [{ key: 'enabled', op: 'set', value: true }], signal = new AbortController().signal;
+  for (const scope of ['global', 'session']) {
+    await assert.rejects(controller.applyScopedSettings(scope, on, signal, controller.settingsSnapshot().targets[scope]), /^Error: Configure a Historian model before enabling$/);
+  }
+  await assert.rejects(controller.applyScopedSettings('project', on, signal, controller.settingsSnapshot().targets.project), /^Error: Configure a Historian model before requesting project ON$/);
+  assert.deepEqual([preferences.read().enabled, entries.length, existsSync(join(dir, '.pi', 'historian.json'))], [false, 0, false]);
+  assert.deepEqual([controller.statusSnapshot().enabled, controller.statusSnapshot().error, controller.badge()], [false, null, null]);
+  preferences.update(() => ({ enabled: true }));
+  entries.push(userEntry('said-without-a-model')); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  const status = controller.statusSnapshot();
+  assert.deepEqual([status.enabled, status.model, status.capturing, status.error, controller.badge(), calls],
+    [true, null, false, 'Configure /historian model PROVIDER MODEL THINKING before enabling', 'attention', 0]);
+  preferences.update(() => ({ model: defaults.model })); await controller.reconcile();
+  entries.push(userEntry('said-with-a-model')); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([controller.statusSnapshot().capturing, controller.statusSnapshot().error, controller.badge(), calls], [true, null, 'idle', 1]);
 });

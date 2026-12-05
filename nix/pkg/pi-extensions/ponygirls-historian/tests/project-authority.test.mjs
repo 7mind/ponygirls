@@ -15,9 +15,7 @@ import {
   PreferenceStore,
 } from '../src/preferences.ts';
 import {
-  PROJECT_CONSENT_TYPE,
   changedProject,
-  projectConsent,
   readProject,
 } from '../src/project-config.ts';
 import {
@@ -54,7 +52,6 @@ function fixture(t) {
   const entries = [];
   const header = {};
   let trusted = true;
-  let auditHook = () => {};
   const pi = {
     appendEntry(customType, data) {
       entries.push({
@@ -65,7 +62,6 @@ function fixture(t) {
         customType,
         data,
       });
-      if (customType === PROJECT_CONSENT_TYPE) auditHook();
     },
   };
 
@@ -77,7 +73,6 @@ function fixture(t) {
     preferences.write({
       enabled: false,
       model: a,
-      approvedModel: a,
       focus: DEFAULT_FOCUS,
     });
     const ctx = {
@@ -106,116 +101,69 @@ function fixture(t) {
     pi,
     runtime,
     setTrusted: value => { trusted = value; },
-    setAuditHook: value => { auditHook = value; },
   };
 }
 
-test('project file and matching native receipt cannot mint live authority', async t => {
-  const f = fixture(t);
-  const r = f.runtime('agent-a');
-  const requested = changedProject(
-    readProject(r.ctx, f.directory),
-    [setEnabled(true)],
-    clock,
-  );
-  writeDocument(requested);
+const enabledState = config => [config.enabled, config.enabledSource];
 
-  f.pi.appendEntry(
-    PROJECT_CONSENT_TYPE,
-    projectConsent('same-root', requested, a, clock),
-  );
-
-  let config = r.owner.read(r.ctx, null);
-  assert.equal(config.enabled, true);
-  assert.equal(config.enabledSource, 'project');
-  assert.equal(config.disclosureApproved, false);
-
-  const declined = await r.owner.apply(
-    r.ctx,
-    [setEnabled(true)],
-    new AbortController().signal,
-    async () => false,
-  );
-  assert.equal(declined.status, 'cancelled');
-  assert.equal(
-    r.owner.read(r.ctx, null).disclosureApproved,
-    false,
-  );
-
-  await r.owner.apply(
-    r.ctx,
-    [setEnabled(true)],
-    new AbortController().signal,
-    async () => true,
-  );
-  config = r.owner.read(r.ctx, null);
-  assert.equal(config.disclosureApproved, true);
-});
-
-test('OFF followed by replay of old document/token cannot reuse old receipt', async t => {
+test('project ON in a trusted project file is effective as it is read; the file of an untrusted project does not count', t => {
   const f = fixture(t);
   const r = f.runtime('agent-a');
   const signal = new AbortController().signal;
-
-  await r.owner.apply(
-    r.ctx,
+  writeDocument(changedProject(
+    readProject(r.ctx, f.directory),
     [setEnabled(true)],
-    signal,
-    async () => true,
-  );
-  const on = readProject(r.ctx, f.directory);
-  const oldBytes = readFileSync(on.target, 'utf8');
-  const oldReceipt = f.entries.at(-1).data;
-  assert.equal(
-    oldReceipt.enabledGeneration,
-    on.document.enabledGeneration,
+    clock,
+  ));
+
+  const config = r.owner.read(r.ctx, null);
+  assert.deepEqual(enabledState(config), [true, 'project']);
+  assert.deepEqual(config.model, a);
+
+  f.setTrusted(false);
+  const untrusted = r.owner.read(r.ctx, null);
+  assert.deepEqual(enabledState(untrusted), [false, 'global']);
+  assert.equal(untrusted.projectSnapshot.document, null);
+  assert.throws(
+    () => r.owner.apply(r.ctx, [setEnabled(false)], signal),
+    /require a trusted project/,
   );
 
-  await r.owner.apply(
-    r.ctx,
-    [setEnabled(false)],
-    signal,
-    async () => assert.fail('OFF must not request approval'),
-  );
-  assert.equal(
-    r.owner.read(r.ctx, null).disclosureApproved,
-    false,
-  );
-
-  writeFileSync(on.target, oldBytes);
-  const replayed = r.owner.read(r.ctx, null);
-  assert.equal(replayed.enabled, true);
-  assert.equal(
-    replayed.projectSnapshot.document.enabledGeneration,
-    oldReceipt.enabledGeneration,
-  );
-  assert.equal(replayed.disclosureApproved, false);
+  f.setTrusted(true);
+  const regained = r.owner.read(r.ctx, null);
+  assert.deepEqual(enabledState(regained), [true, 'project']);
+  assert.equal(regained.boundaryKey, config.boundaryKey);
+  assert.notEqual(untrusted.boundaryKey, config.boundaryKey);
+  assert.equal(f.entries.length, 0);
 });
 
-test('a stale owner cannot read or retain live project authority', async t => {
-  const f = fixture(t); const r = f.runtime('agent-a');
-  await r.owner.apply(r.ctx, [setEnabled(true)], new AbortController().signal, async () => true);
+test('a stale owner can neither read nor apply', t => {
+  const f = fixture(t); const r = f.runtime('agent-a'); const signal = new AbortController().signal;
+  assert.deepEqual(r.owner.apply(r.ctx, [setEnabled(true)], signal), { status: 'applied' });
+  const target = r.owner.settingsSnapshot(r.ctx).targets.session;
   r.setCurrent(false);
   assert.throws(() => r.owner.read(r.ctx, null), /stale/);
-  r.setCurrent(true); assert.equal(r.owner.read(r.ctx, null).disclosureApproved, false);
+  assert.throws(() => r.owner.apply(r.ctx, [setEnabled(false)], signal), /stale/);
+  assert.throws(() => r.owner.applyScoped(r.ctx, 'session', [setEnabled(false)], signal, target), /stale/);
+  r.setCurrent(true);
+  assert.deepEqual(enabledState(r.owner.read(r.ctx, null)), [true, 'project']);
+  assert.equal(f.entries.length, 0);
 });
 
-test('new runtime with same SID and receipt starts unapproved', async t => {
+test('a new runtime reads the applied project ON as it is; a disposed owner reads nothing', t => {
   const f = fixture(t);
   const r = f.runtime('agent-a');
 
-  await r.owner.apply(
-    r.ctx,
-    [setEnabled(true)],
-    new AbortController().signal,
-    async () => true,
+  assert.deepEqual(
+    r.owner.apply(r.ctx, [setEnabled(true)], new AbortController().signal),
+    { status: 'applied' },
   );
-  assert.equal(
-    r.owner.read(r.ctx, null).disclosureApproved,
-    true,
+  assert.deepEqual(
+    r.owner.apply(r.ctx, [setEnabled(true)], new AbortController().signal),
+    { status: 'unchanged' },
   );
-  const receiptCount = f.entries.length;
   r.owner.dispose();
+  assert.throws(() => r.owner.read(r.ctx, null), /stale/);
 
   const replacement = new ProjectSettings(
     f.pi,
@@ -224,22 +172,15 @@ test('new runtime with same SID and receipt starts unapproved', async t => {
     candidate => candidate === r.ctx,
     clock,
   );
-  const config = replacement.read(r.ctx, null);
-  assert.equal(config.enabled, true);
-  assert.equal(config.disclosureApproved, false);
-  assert.equal(f.entries.length, receiptCount);
+  assert.deepEqual(enabledState(replacement.read(r.ctx, null)), [true, 'project']);
+  assert.equal(f.entries.length, 0);
 });
 
-test('observed read fault permanently revokes that live grant', async t => {
+test('a project file that cannot be read fails the read; restored, the project ON is read again', t => {
   const f = fixture(t);
   const r = f.runtime('agent-a');
 
-  await r.owner.apply(
-    r.ctx,
-    [setEnabled(true)],
-    new AbortController().signal,
-    async () => true,
-  );
+  r.owner.apply(r.ctx, [setEnabled(true)], new AbortController().signal);
   const project = readProject(r.ctx, f.directory);
   const bytes = readFileSync(project.target, 'utf8');
 
@@ -250,168 +191,58 @@ test('observed read fault permanently revokes that live grant', async t => {
   );
 
   writeFileSync(project.target, bytes);
-  assert.equal(
-    r.owner.read(r.ctx, null).disclosureApproved,
-    false,
-  );
+  assert.deepEqual(enabledState(r.owner.read(r.ctx, null)), [true, 'project']);
 });
 
-test('observed trust/source round-trip cannot resurrect the grant', async t => {
-  const f = fixture(t);
-  const r = f.runtime('agent-a');
-
-  await r.owner.apply(
-    r.ctx,
-    [setEnabled(true)],
-    new AbortController().signal,
-    async () => true,
-  );
-
-  f.setTrusted(false);
-  assert.equal(
-    r.owner.read(r.ctx, null).enabledSource,
-    'global',
-  );
-
-  f.setTrusted(true);
-  const restored = r.owner.read(r.ctx, null);
-  assert.equal(restored.enabledSource, 'project');
-  assert.equal(restored.disclosureApproved, false);
-});
-
-test('focus/configuration change revokes project grant without issuing approval', async t => {
+test('the boundary key follows the configuration alone: a changed project setting changes it, the old bytes restore it', t => {
   const f = fixture(t);
   const r = f.runtime('agent-a');
   const signal = new AbortController().signal;
 
-  await r.owner.apply(
-    r.ctx,
-    [setEnabled(true)],
-    signal,
-    async () => true,
-  );
-  const receiptCount = f.entries.length;
+  r.owner.apply(r.ctx, [setEnabled(true)], signal);
+  const on = r.owner.read(r.ctx, null);
   const project = readProject(r.ctx, f.directory);
   const oldBytes = readFileSync(project.target, 'utf8');
 
-  await r.owner.apply(
-    r.ctx,
-    [{ key: 'focus', op: 'set', value: 'Changed focus' }],
-    signal,
-    async () => assert.fail('focus must not mint approval'),
+  assert.deepEqual(
+    r.owner.apply(r.ctx, [{ key: 'focus', op: 'set', value: 'Changed focus' }], signal),
+    { status: 'applied' },
   );
-  assert.equal(f.entries.length, receiptCount);
-  assert.equal(
-    r.owner.read(r.ctx, null).disclosureApproved,
-    false,
-  );
+  const changed = r.owner.read(r.ctx, null);
+  assert.equal(changed.focus, 'Changed focus');
+  assert.notEqual(changed.boundaryKey, on.boundaryKey);
 
   writeFileSync(project.target, oldBytes);
-  assert.equal(
-    r.owner.read(r.ctx, null).disclosureApproved,
-    false,
-  );
-});
-
-for (const interval of ['fault', 'trust']) test(`observed ${interval} during audit cannot reuse pre-interval confirmation`, async t => {
-  const f = fixture(t); const r = f.runtime('agent-a');
-  f.setAuditHook(() => {
-    if (interval === 'trust') {
-      f.setTrusted(false); r.owner.read(r.ctx, null); f.setTrusted(true);
-    } else {
-      const target = readProject(r.ctx, f.directory).target; const bytes = readFileSync(target, 'utf8');
-      writeFileSync(target, '{'); assert.throws(() => r.owner.read(r.ctx, null)); writeFileSync(target, bytes);
-    }
-  });
-  await assert.rejects(r.owner.apply(r.ctx, [setEnabled(true)], new AbortController().signal, async () => true), /changed.*approval/);
-  assert.equal(r.owner.read(r.ctx, null).disclosureApproved, false);
-});
-
-for (const stage of ['before-write', 'after-write']) test(`token callback cancellation ${stage} prevents subsequent effects`, async t => {
-  const f = fixture(t); const r = f.runtime('agent-a'); const abort = new AbortController(); let armed = false;
-  const owner = new ProjectSettings(f.pi, r.preferences, f.directory, candidate => candidate === r.ctx, {
-    token() {
-      if (armed && (stage === 'before-write' || readProject(r.ctx, f.directory).document?.enabled === true)) { armed = false; abort.abort(); }
-      return randomUUID();
-    },
-  });
-  await assert.rejects(owner.apply(r.ctx, [setEnabled(true)], abort.signal, async () => { armed = true; return true; }), /cancelled/);
-  if (stage === 'before-write') assert.equal(readProject(r.ctx, f.directory).document, null);
+  assert.equal(r.owner.read(r.ctx, null).boundaryKey, on.boundaryKey);
   assert.equal(f.entries.length, 0);
-  const config = owner.read(r.ctx, null);
-  if (stage === 'before-write') { assert.equal(config.enabled, false); assert.equal(config.enabledSource, 'global'); }
-  else { assert.equal(config.enabledSource, 'project'); assert.equal(config.disclosureApproved, false); }
 });
 
-for (const change of ['trust', 'cwd']) test(`token callback ${change} drift cannot mutate the prepared project target`, async t => {
+test('cancellation in a token callback prevents the project write', t => {
+  const f = fixture(t); const r = f.runtime('agent-a'); const abort = new AbortController();
+  const owner = new ProjectSettings(f.pi, r.preferences, f.directory, candidate => candidate === r.ctx, {
+    token() { abort.abort(); return randomUUID(); },
+  });
+  assert.throws(() => owner.apply(r.ctx, [setEnabled(true)], abort.signal), /cancelled/);
+  assert.equal(readProject(r.ctx, f.directory).document, null);
+  assert.equal(f.entries.length, 0);
+  assert.deepEqual(enabledState(owner.read(r.ctx, null)), [false, 'global']);
+});
+
+for (const change of ['trust', 'cwd']) test(`token callback ${change} drift cannot mutate the prepared project target`, t => {
   const f = fixture(t); const r = f.runtime('agent-a'); const target = readProject(r.ctx, f.directory).target;
-  const other = join(f.directory, 'other'); mkdirSync(other); let armed = false;
+  const other = join(f.directory, 'other'); mkdirSync(other); let armed = true;
   const owner = new ProjectSettings(f.pi, r.preferences, f.directory, candidate => candidate === r.ctx, {
     token() {
       if (armed) { armed = false; if (change === 'trust') f.setTrusted(false); else r.ctx.cwd = other; }
       return randomUUID();
     },
   });
-  await assert.rejects(owner.apply(r.ctx, [setEnabled(true)], new AbortController().signal, async () => { armed = true; return true; }), /changed|trust/);
+  assert.throws(() => owner.apply(r.ctx, [setEnabled(true)], new AbortController().signal), /changed|trust/);
+  assert.equal(armed, false);
   assert.throws(() => readFileSync(target), { code: 'ENOENT' }); assert.equal(f.entries.length, 0);
 });
 
-test('audit callback cancellation cannot mint a live grant', async t => {
-  const f = fixture(t); const r = f.runtime('agent-a'); const abort = new AbortController();
-  f.setAuditHook(() => abort.abort());
-  await assert.rejects(r.owner.apply(r.ctx, [setEnabled(true)], abort.signal, async () => true), /cancelled/);
-  assert.equal(r.owner.read(r.ctx, null).disclosureApproved, false);
-});
-
-test('grant is absent during native audit callbacks', async t => {
-  const f = fixture(t);
-  const r = f.runtime('agent-a');
-  let observed = null;
-
-  f.setAuditHook(() => {
-    observed = r.owner.read(r.ctx, null).disclosureApproved;
-  });
-
-  await r.owner.apply(
-    r.ctx,
-    [setEnabled(true)],
-    new AbortController().signal,
-    async () => true,
-  );
-
-  assert.equal(observed, false);
-  assert.equal(
-    r.owner.read(r.ctx, null).disclosureApproved,
-    true,
-  );
-});
-
-test('confirmation revalidates displayed model without holding locks over await', async t => {
-  const f = fixture(t);
-  const r = f.runtime('agent-a');
-
-  await assert.rejects(
-    r.owner.apply(
-      r.ctx,
-      [setEnabled(true)],
-      new AbortController().signal,
-      async prompt => {
-        assert.match(prompt, /fixture-a\/a/);
-        r.preferences.update(() => ({ model: b }));
-        return true;
-      },
-    ),
-    /changed during confirmation/,
-  );
-
-  assert.equal(f.entries.length, 0);
-  assert.equal(
-    readProject(r.ctx, f.directory).document,
-    null,
-  );
-});
-
-test('different agentDirs contend on the same project-target lock', async t => {
+test('different agentDirs contend on the same project-target lock', t => {
   const f = fixture(t);
   const first = f.runtime('agent-a');
   const second = f.runtime('agent-b');
@@ -422,89 +253,109 @@ test('different agentDirs contend on the same project-target lock', async t => {
     second.preferences.path,
   );
 
-  await first.owner.apply(
+  first.owner.apply(
     first.ctx,
     [setEnabled(true)],
     signal,
-    async () => true,
   );
 
-  let attempted;
   first.owner.withSnapshot(first.ctx, () => {
-    attempted = second.owner.apply(
-      second.ctx,
-      [setEnabled(false)],
-      signal,
-      async () => assert.fail('OFF must not prompt'),
+    assert.throws(
+      () => second.owner.apply(
+        second.ctx,
+        [setEnabled(false)],
+        signal,
+      ),
+      /Historian project settings lock timed out after 5000ms/,
     );
   });
 
-  await assert.rejects(attempted, /Historian project settings lock timed out after 5000ms/);
   assert.equal(
     readProject(first.ctx, f.directory).document.enabled,
     true,
   );
 
-  await second.owner.apply(
+  second.owner.apply(
     second.ctx,
     [setEnabled(false)],
     signal,
-    async () => assert.fail('OFF must not prompt'),
   );
 
   assert.equal(
     first.owner.read(first.ctx, null).enabled,
     false,
   );
-  assert.equal(
-    first.owner.read(first.ctx, null).disclosureApproved,
-    false,
-  );
 });
 
-test('mixed session ON confirms the staged model and preserves native readers', async t => {
-  const f = fixture(t); const r = f.runtime('agent-a'); const snapshot = r.owner.settingsSnapshot(r.ctx); let confirmed = false;
-  await r.owner.applyScoped(r.ctx, 'session', [{ key: 'model', op: 'set', value: b }, { key: 'focus', op: 'set', value: 'Staged focus' }, setEnabled(true)],
-    new AbortController().signal, snapshot.targets.session, async prompt => { confirmed = true; assert.match(prompt, /fixture-b\/b/); assert.equal(f.entries.length, 0); return true; });
-  assert.equal(confirmed, true); const config = r.owner.read(r.ctx, null);
-  assert.deepEqual(config.model, b); assert.equal(config.focus, 'Staged focus'); assert.equal(config.enabled, true);
-  assert.equal(config.enabledSource, 'session'); assert.equal(config.disclosureApproved, true);
-  assert.deepEqual(f.entries.find(entry => entry.customType === 'historian.consent').data.model, b);
+test('mixed session ON applies the staged model, focus and enablement as they were asked, in that order', t => {
+  const f = fixture(t); const r = f.runtime('agent-a'); const snapshot = r.owner.settingsSnapshot(r.ctx);
+  r.owner.applyScoped(r.ctx, 'session', [setEnabled(true), { key: 'model', op: 'set', value: b }, { key: 'focus', op: 'set', value: 'Staged focus' }],
+    new AbortController().signal, snapshot.targets.session);
+  const config = r.owner.read(r.ctx, null);
+  assert.deepEqual(config.model, b); assert.equal(config.focus, 'Staged focus');
+  assert.deepEqual(enabledState(config), [true, 'session']);
+  assert.deepEqual(f.entries.map(entry => [entry.customType, entry.data]), [
+    ['historian.model', { version: 1, sessionId: 'same-root', model: b }],
+    ['historian.focus', { version: 1, sessionId: 'same-root', focus: 'Staged focus' }],
+    ['historian.enabled', { version: 1, sessionId: 'same-root', enabled: true }],
+  ]);
 });
 
-test('mixed global inheritance approves the managed candidate without materializing it', async t => {
+test('mixed global inheritance enables with the managed model without materializing it', t => {
   const f = fixture(t); const r = f.runtime('agent-a');
   writeFileSync(join(dirname(r.preferences.path), 'historian-defaults.json'), JSON.stringify({ version: 1, journalRoot: null, model: b }));
   const snapshot = r.owner.settingsSnapshot(r.ctx);
-  await r.owner.applyScoped(r.ctx, 'global', [{ key: 'model', op: 'inherit' }, { key: 'focus', op: 'inherit' }, setEnabled(true)],
-    new AbortController().signal, snapshot.targets.global, async prompt => { assert.match(prompt, /fixture-b\/b/); return true; });
+  r.owner.applyScoped(r.ctx, 'global', [{ key: 'model', op: 'inherit' }, { key: 'focus', op: 'inherit' }, setEnabled(true)],
+    new AbortController().signal, snapshot.targets.global);
   assert.deepEqual(r.preferences.readOverrides(), { enabled: true }); const defaults = r.preferences.read();
-  assert.deepEqual(defaults.model, b); assert.deepEqual(defaults.approvedModel, b); assert.equal(defaults.focus, DEFAULT_FOCUS);
+  assert.deepEqual(defaults.model, b); assert.equal(defaults.focus, DEFAULT_FOCUS);
+  assert.deepEqual(enabledState(r.owner.read(r.ctx, null)), [true, 'global']);
+  assert.equal(f.entries.length, 0);
 });
 
-test('declined mixed global apply leaves original bytes unchanged', async t => {
-  const f = fixture(t); const r = f.runtime('agent-a'); const original = readFileSync(r.preferences.path, 'utf8'); const snapshot = r.owner.settingsSnapshot(r.ctx);
-  await assert.rejects(r.owner.applyScoped(r.ctx, 'global', [{ key: 'model', op: 'set', value: b }, { key: 'focus', op: 'set', value: 'Not committed' }, setEnabled(true)],
-    new AbortController().signal, snapshot.targets.global, async () => false), /approval cancelled/);
+for (const scope of ['global', 'session', 'project']) test(`${scope} ON without a configured model is refused and writes nothing`, t => {
+  const f = fixture(t); const r = f.runtime('agent-a');
+  r.preferences.update(() => ({ model: null }));
+  const original = readFileSync(r.preferences.path, 'utf8'); const snapshot = r.owner.settingsSnapshot(r.ctx);
+  assert.throws(() => r.owner.applyScoped(r.ctx, scope, [{ key: 'focus', op: 'set', value: 'Not written' }, setEnabled(true)],
+    new AbortController().signal, snapshot.targets[scope]),
+  scope === 'project' ? /^Error: Configure a Historian model before requesting project ON$/ : /^Error: Configure a Historian model before enabling$/);
   assert.equal(readFileSync(r.preferences.path, 'utf8'), original);
+  assert.equal(readProject(r.ctx, f.directory).document, null);
+  assert.equal(f.entries.length, 0);
 });
 
-for (const cancelledAfter of ['historian.model', 'historian.consent']) test(`session cancellation after ${cancelledAfter} prevents later native writes`, async t => {
+for (const interruption of ['cancellation', 'a retired owner']) test(`${interruption} after historian.model prevents later native writes of a session apply`, t => {
   const f = fixture(t); const r = f.runtime('agent-a'); const abort = new AbortController(); const append = f.pi.appendEntry;
-  t.mock.method(f.pi, 'appendEntry', (type, data) => { append(type, data); if (type === cancelledAfter) abort.abort(); });
+  t.mock.method(f.pi, 'appendEntry', (type, data) => {
+    append(type, data);
+    if (type !== 'historian.model') return;
+    if (interruption === 'cancellation') abort.abort(); else r.setCurrent(false);
+  });
   const snapshot = r.owner.settingsSnapshot(r.ctx);
-  await assert.rejects(r.owner.applyScoped(r.ctx, 'session', [{ key: 'model', op: 'set', value: b }, setEnabled(true)],
-    abort.signal, snapshot.targets.session, async () => true), /abort|cancel/i);
-  assert.equal(f.entries.some(entry => entry.customType === 'historian.model'), true);
-  assert.equal(f.entries.some(entry => entry.customType === 'historian.consent'), cancelledAfter === 'historian.consent');
-  assert.equal(f.entries.some(entry => entry.customType === 'historian.enabled'), false);
+  assert.throws(() => r.owner.applyScoped(r.ctx, 'session', [{ key: 'model', op: 'set', value: b }, setEnabled(true)],
+    abort.signal, snapshot.targets.session), interruption === 'cancellation' ? /cancelled/ : /stale/);
+  assert.deepEqual(f.entries.map(entry => entry.customType), ['historian.model']);
 });
 
-test('set-null model is rejected rather than silently interpreted as inheritance', async t => {
+test('set-null model is rejected rather than silently interpreted as inheritance', t => {
   const f = fixture(t); const r = f.runtime('agent-a'); const original = readFileSync(r.preferences.path, 'utf8'); const snapshot = r.owner.settingsSnapshot(r.ctx);
-  await assert.rejects(r.owner.applyScoped(r.ctx, 'global', [{ key: 'model', op: 'set', value: null }], new AbortController().signal,
-    snapshot.targets.global, async () => assert.fail('invalid input must not confirm')), /use inherit/);
+  assert.throws(() => r.owner.applyScoped(r.ctx, 'global', [{ key: 'model', op: 'set', value: null }], new AbortController().signal,
+    snapshot.targets.global), /use inherit/);
   assert.equal(readFileSync(r.preferences.path, 'utf8'), original);
+});
+
+test('an apply is pinned to the target it was opened for', t => {
+  const f = fixture(t); const r = f.runtime('agent-a'); const signal = new AbortController().signal;
+  const original = readFileSync(r.preferences.path, 'utf8');
+  for (const scope of ['global', 'session', 'project']) {
+    assert.throws(() => r.owner.applyScoped(r.ctx, scope, [setEnabled(true)], signal, 'another target'), new RegExp(`Historian ${scope} settings target changed`));
+  }
+  const target = r.owner.settingsSnapshot(r.ctx).targets.project;
+  f.setTrusted(false);
+  assert.throws(() => r.owner.applyScoped(r.ctx, 'project', [setEnabled(true)], signal, target), /Historian project settings require trust/);
+  assert.equal(readFileSync(r.preferences.path, 'utf8'), original);
+  assert.equal(f.entries.length, 0);
 });
 
 test('unknown trust is an error, not untrusted fallback', t => {

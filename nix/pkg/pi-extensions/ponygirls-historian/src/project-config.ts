@@ -11,13 +11,10 @@ import { dirname, join } from 'node:path';
 import {
   CONFIG_DIR_NAME,
   type ExtensionContext,
-  type SessionEntry,
 } from '@earendil-works/pi-coding-agent';
-import { sessionSetting } from '@ponygirls/pi-settings';
 import { object, text } from './model.ts';
 import {
   mergedPreferences,
-  modelKey,
   parseModel,
   type EffectivePreferences,
   type StoredPreferences,
@@ -25,8 +22,6 @@ import {
 } from './preferences.ts';
 import type { SessionSettings } from './session-settings.ts';
 import type { WorkerModel } from './worker.ts';
-
-export const PROJECT_CONSENT_TYPE = 'historian.project-consent';
 
 export interface ProjectClock {
   token(): string;
@@ -72,16 +67,6 @@ export type ProjectChange =
       op: 'inherit';
     };
 
-export interface ProjectConsent {
-  version: 1;
-  sessionId: string;
-  receiptId: string;
-  project: string;
-  target: string;
-  enabledGeneration: string;
-  model: WorkerModel;
-}
-
 export interface ScopedConfiguration
   extends Omit<
     EffectivePreferences,
@@ -92,10 +77,7 @@ export interface ScopedConfiguration
   modelOrigin: ConfigurationSource;
   focusSource: ConfigurationSource;
   projectSnapshot: ProjectSnapshot;
-  disclosureApproved: boolean;
-  configurationKey: string;
   boundaryKey: string;
-  snapshotToken: string;
 }
 
 function keys(
@@ -119,7 +101,7 @@ function token(value: unknown): string {
   return value;
 }
 
-export function nextProjectToken(clock: ProjectClock): string {
+function nextProjectToken(clock: ProjectClock): string {
   return token(clock.token());
 }
 
@@ -367,64 +349,6 @@ export function readProject(
   return readProjectAt(projectLocation(ctx, project));
 }
 
-// Audit codec only. No configuration resolver or authorizer calls it.
-export function readProjectConsent(
-  entries: readonly SessionEntry[],
-  sessionId: string,
-): ProjectConsent | null {
-  return sessionSetting<ProjectConsent>(
-    entries,
-    sessionId,
-    PROJECT_CONSENT_TYPE,
-    raw => {
-      const value = object(raw);
-      keys(value, [
-        'version',
-        'sessionId',
-        'receiptId',
-        'project',
-        'target',
-        'enabledGeneration',
-        'model',
-      ]);
-      return {
-        version: 1,
-        sessionId,
-        receiptId: token(value.receiptId),
-        project: text(value.project, 'project identity', 4096),
-        target: text(value.target, 'project settings target', 4096),
-        enabledGeneration: token(value.enabledGeneration),
-        model: parseModel(value.model),
-      };
-    },
-  );
-}
-
-export function projectConsent(
-  sessionId: string,
-  snapshot: ProjectSnapshot,
-  model: WorkerModel,
-  clock: ProjectClock,
-): ProjectConsent {
-  if (
-    !snapshot.trusted ||
-    snapshot.document?.enabled !== true
-  ) {
-    throw new Error(
-      'Cannot record approval for inactive Historian project enablement',
-    );
-  }
-  return {
-    version: 1,
-    sessionId,
-    receiptId: nextProjectToken(clock),
-    project: snapshot.project,
-    target: snapshot.target,
-    enabledGeneration: snapshot.document.enabledGeneration,
-    model: parseModel(model),
-  };
-}
-
 export function scopedConfiguration(
   sessionId: string,
   session: SessionSettings,
@@ -481,12 +405,6 @@ export function scopedConfiguration(
   const focus =
     localFocus ?? project.focus ?? defaults.focus;
 
-  // Project authority is deliberately absent from this pure resolver.
-  const disclosureApproved =
-    enabledSource !== 'project' &&
-    model !== null &&
-    modelKey(legacy.approvedModel) === modelKey(model);
-
   const enabledGeneration =
     enabledSource === 'global'
       ? defaults.enabledGeneration
@@ -494,7 +412,7 @@ export function scopedConfiguration(
 
   const revisions = session.revisions;
 
-  const configurationKey = JSON.stringify([
+  const boundaryKey = JSON.stringify([
     sessionId,
     enabled,
     enabledSource,
@@ -504,12 +422,8 @@ export function scopedConfiguration(
     modelOrigin,
     focus,
     focusSource,
-    disclosureApproved,
     projectSnapshot,
     revisions,
-    enabledSource === 'project'
-      ? null
-      : legacy.approvedModel,
   ]);
 
   return {
@@ -523,15 +437,6 @@ export function scopedConfiguration(
     modelOrigin,
     focusSource,
     projectSnapshot,
-    disclosureApproved,
-    configurationKey,
-    boundaryKey: configurationKey,
-    snapshotToken: JSON.stringify([
-      sessionId,
-      defaults,
-      files,
-      projectSnapshot,
-      revisions,
-    ]),
+    boundaryKey,
   };
 }
