@@ -547,9 +547,11 @@ in
         writes only version, endpoint, tokenFile and collectorNamespace, never
         enablement, a token fingerprint or a bearer secret. Runtime validates the
         full destination; a writable global historian-chronicle.json completely
-        overrides this fallback. No project-controlled upload configuration is read.
-        This does not enable capture or upload: /historian chronicle on switches
-        uploads on and binds them to the token the file holds at that moment.
+        overrides this fallback. A destination is never read from a project: a
+        trusted project's .pi/historian.json can only switch uploads on or off.
+        This does not enable capture or upload: /historian chronicle on, or the
+        upload switch of /historian settings in any scope, switches uploads on
+        and binds them to the token the file holds at that moment.
       '';
     };
 
