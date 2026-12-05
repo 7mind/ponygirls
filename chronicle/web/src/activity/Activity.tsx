@@ -67,7 +67,7 @@ function OwnerActivity({ connection, stats, user, actions, routing }: ActivityPr
   const params = routing.route.params;
   const fromUrl = section === 'collectors' ? collectorsParams({ ...collectors, ...collectorsFromParams(params) }).toString() : section === 'jobs' ? jobsParams({ ...jobs, ...jobsFromParams(params) }).toString() : '';
   const fromState = section === 'collectors' ? collectorsParams(collectors).toString() : section === 'jobs' ? jobsParams(jobs).toString() : '';
-  useRouteSync('activity', routing.active, `${section}?${fromUrl}`, `${section}?${fromState}`, () => {
+  useRouteSync('activity', routing.active, 'state-wins', `${section}?${fromUrl}`, `${section}?${fromState}`, () => {
     if (section === 'collectors') { const applied = collectorsFromParams(params); setCollectors(value => ({ ...applied, expanded: value.submitted === applied.submitted ? value.expanded : null })); setCollectorDraft(applied.submitted); }
     if (section === 'jobs') { const applied = jobsFromParams(params); setJobs(value => ({ ...applied, expanded: value.submitted === applied.submitted && value.scope === applied.scope ? value.expanded : null })); setJobDraft(applied.submitted); }
   }, () => routing.router.navigate(activityRoute(section, sectionParams(section, cache)), 'replace'));
