@@ -166,13 +166,14 @@ entries wait in the order of their arrivals.
 The entry also says more of its `work` than `write` does, whose `work` blocks on nothing but its view. A `work` of
 `writeHolding` may also do its adapter's work that belongs inside the unit (files it writes, hashes or removes) and
 enter an exclusion of the adapter's process, provided that nothing which holds that exclusion waits for a unit of
-this engine that may write (Manure's lease of its payload root: of the shared kind its entry waits for nothing but
-the lease's close; of the exclusive kind for the body of another unit, which may be one that only reads and makes its
-statements inside). All of it is part of the unit: it counts in the unit's duration from the opening read, so a unit
-that has written and whose `work` returns after it fails `unit-too-long` with nothing of it existing; and it holds
-the writers' queue as the unit's statements do, so no other unit that may write runs in the process meanwhile and one
-that waits behind it for the queue's time fails `admission-timeout`. `work` must end: nothing interrupts it, and
-closing the engine waits for it. `HoldingSuite` holds the entry.
+this engine that may write (Manure's lease of its payload root: of the shared kind its entry waits for nothing, and
+once the lease's close has begun it is refused at once; of the exclusive kind it waits for the body of another unit,
+which may be one that only reads and makes its statements inside). All of it is part of the unit: it counts in the
+unit's duration from the opening read, so a unit that has written and whose `work` returns after it fails
+`unit-too-long` with nothing of it existing; and it holds the writers' queue as the unit's statements do, so no other
+unit that may write runs in the process meanwhile and one that waits behind it for the queue's time fails
+`admission-timeout`. `work` must end: nothing interrupts it, and closing the engine waits for it. `HoldingSuite` holds
+the entry.
 
 A unit fails with what its `work` threw (it is passed on; such a unit commits nothing), or with a failure of one of
 three types. The four classes every storage port names are `ponygirls.storage.StorageFailure`s, with the guarantee of
