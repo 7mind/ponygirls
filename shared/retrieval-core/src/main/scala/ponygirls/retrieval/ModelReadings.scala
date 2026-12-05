@@ -1,5 +1,8 @@
 package ponygirls.retrieval
 
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+
 /** The model a call asks. */
 enum ModelRole(val code: String) {
   case Embedding extends ModelRole("embedding")
@@ -67,6 +70,9 @@ enum CallMeasure(val code: String,val kind: SeriesKind) {
   case UsageCalls extends CallMeasure("usage_calls",SeriesKind.Counter)
   /** The most calls that held a running slot at one moment of the minute. */
   case InFlightMax extends CallMeasure("in_flight_max",SeriesKind.ProcessGauge)
+  /** The calls that ended in the minute: completed, cancelled and failed together. It is a gauge, so that a point
+    * of several minutes and an hour's row hold the busiest minute's calls, where the counters hold the sum. */
+  case EndedMax extends CallMeasure("ended_max",SeriesKind.ProcessGauge)
   /** From admission to the running slot, of every call that got one. */
   case Wait extends CallMeasure("wait",SeriesKind.Histogram)
   /** From the running slot to the end, of completed calls. */
@@ -105,6 +111,13 @@ object Series {
   def call(pair: ModelPair,measure: CallMeasure): Option[Series] = calls.get((pair,measure))
   /** The failed calls of a pair under one name. */
   def failed(pair: ModelPair,failure: FailureName): Series = failures((pair,failure))
+  private val AllPurposes = "all"
+  private val ofRoles: Map[ModelRole,Series] = ModelRole.values.map(role =>
+    role -> new Series(List(role.code,AllPurposes,CallMeasure.EndedMax.code).mkString(Separator),CallMeasure.EndedMax.kind)).toMap
+  /** The calls of a role that ended in the minute, whatever they were for: what [[CallMeasure.EndedMax]] is for a
+    * pair. It is a series of its own because the busiest minute of a role's calls is the highest of the minutes'
+    * sums, which the pairs' highest minutes do not give: they need not be the same minute. No purpose is `all`. */
+  def ended(role: ModelRole): Series = ofRoles(role)
   /** The sources the index is to hold under the profile of the manifest in use. */
   val IndexSources: Series = new Series("index/sources",SeriesKind.StoreGauge)
   /** Those of them whose head is published under it. */
@@ -116,11 +129,11 @@ object Series {
   /** Written by every recording process for every minute it writes; its value: the seconds its readings cover. */
   val RecorderMinute: Series = new Series("recorder/minute",SeriesKind.Presence)
   val index: List[Series] = List(IndexSources,IndexEmbedded,IndexPending,IndexFailed)
-  /** Every series, in a fixed order: of each pair its measures and then its failures, the index's four, the
-    * recorder's one. */
+  /** Every series, in a fixed order: of each pair its measures and then its failures, of each role its ended
+    * calls, the index's four, the recorder's one. */
   val all: List[Series] = ModelPair.values.toList.flatMap { pair =>
     CallMeasure.of(pair.role).map(measure => calls((pair,measure)))++FailureName.values.toList.map(failure => failures((pair,failure)))
-  }++index:+RecorderMinute
+  }++ModelRole.values.toList.map(ofRoles)++index:+RecorderMinute
   private val byName: Map[String,Series] = all.map(series => series.name -> series).toMap
   private val places: Map[Series,Int] = all.zipWithIndex.toMap
   /** The series of a stored name; None for every other text. */
@@ -208,6 +221,22 @@ final case class IndexState(sources: Long,embedded: Long,pending: Long,failed: L
     Reading.of(Series.IndexPending,pending),Reading.of(Series.IndexFailed,failed))
 }
 
+/** One adoption of a manifest, as a manifest ledger gives it ([[AdoptedManifest]]): the manifest's id and the time of
+  * the adoption. A manifest that was adopted, replaced and adopted anew has two adoptions, of two keys. */
+final case class AdoptionKey(manifestId: String,adoptedAt: Instant) {
+  /** Whether the key is one a ledger gives: an id of 64 lowercase hexadecimal digits ([[EmbeddingManifest.id]]) and a
+    * time of whole microseconds from [[ManifestLedger.FirstTime]] to [[ManifestLedger.LastTime]]. */
+  def wellFormed: Boolean = manifestId.matches(AdoptionKey.Id) && !adoptedAt.isBefore(ManifestLedger.FirstTime) && !adoptedAt.isAfter(ManifestLedger.LastTime) &&
+    adoptedAt.truncatedTo(ChronoUnit.MICROS)==adoptedAt
+}
+object AdoptionKey {
+  private val Id = "[0-9a-f]{64}"
+  def of(adopted: AdoptedManifest): AdoptionKey = AdoptionKey(adopted.manifest.id,adopted.adoptedAt)
+}
+/** What an index held under an adoption when a process last wrote a reading of it under that adoption: the state,
+  * and the minute it was read in. */
+final case class AdoptionReading(adoption: AdoptionKey,minute: Long,index: IndexState)
+
 /** The calls of [[ModelReadings]] that write nothing: what a unit of work that only reads may make of the stored
   * readings of one namespace. [[ModelReadings]]' Scaladoc is the contract of both calls.
   *
@@ -226,6 +255,10 @@ trait ModelHistory {
     * minutes and seconds added. An hour that was not settled has no row and gives nothing. `invalid` as [[read]],
     * with the hours of those minutes for bounds. */
   def readHours(from: Long,until: Long,step: Int): List[Point]
+  /** The last reading of the index under each adoption of `of` that has one ([[ModelReadings.recordIndex]]), in
+    * the order they were asked; an adoption nothing was written under has none. `invalid` for a key that is not
+    * well formed ([[AdoptionKey.wellFormed]]), a key given twice and more than [[ModelReadings.MaxAdoptions]] keys. */
+  def lastIndex(of: List[AdoptionKey]): List[AdoptionReading]
 }
 
 /** The stored readings of the models of one namespace, inside one unit of work of its caller and whatever stores
@@ -253,10 +286,16 @@ trait ModelHistory {
   * minute is stored and read as a minute; the hour's row stays as it was made. What is lost is precision of a
   * history, never anything a service works with.
   *
+  * '''Adoptions.''' Beside the minutes and the hours the readings keep, for each adoption of a manifest a process
+  * ran under ([[AdoptionKey]]), the last reading of the index that was written under it: what the index held under
+  * that model when the service last read it, which stays when the model is replaced. It is one row an adoption,
+  * never expired and never settled into an hour: it is kept for as long as the ledger has the adoption.
+  *
   * '''What is stored is checked at every read.''' A row whose series is none of the set, whose numbers are outside
   * 0 to [[ModelReadings.MaxValue]] (an hour's row: outside a `Long` that is not negative), or whose shape is not its
-  * kind's is a fault: the call that reads it ([[ModelHistory.read]], [[ModelHistory.readHours]], [[settle]]) fails
-  * with an `IllegalStateException` ("retrieval invariant"), and the row is neither left out nor read as zero. */
+  * kind's is a fault: the call that reads it ([[ModelHistory.read]], [[ModelHistory.readHours]],
+  * [[ModelHistory.lastIndex]], [[settle]]) fails with an `IllegalStateException` ("retrieval invariant"), and the
+  * row is neither left out nor read as zero. */
 trait ModelReadings extends ModelHistory {
   /** Stores what `writer` read in `minute`, all or none. Refused before anything is read or written: `invalid` for
     * a writer that is not 22 characters of base64url, a minute outside [[ModelReadings.FirstMinute]] to
@@ -265,6 +304,14 @@ trait ModelReadings extends ModelHistory {
     * nothing is added or changed, and a caller that could not learn the outcome of its unit takes `conflict` for
     * "it is stored". Minutes arrive in any order. */
   def record(writer: String,minute: Long,readings: List[Reading]): Unit
+  /** Keeps `index`, read in `minute`, as the last reading of the index under `adoption`, unless a reading of that
+    * minute or of a later one is kept under it: then nothing changes. So of the readings written under one adoption
+    * the one of the latest minute is kept, in whatever order they were written and by however many processes; of
+    * two of one minute, the one written first. A writer calls it in the unit of work that records the minute.
+    * `invalid` for a key that is not well formed ([[AdoptionKey.wellFormed]]), a minute outside
+    * [[ModelReadings.FirstMinute]] to [[ModelReadings.LastMinute]] and a state outside its bounds
+    * ([[IndexState.wellFormed]]). */
+  def recordIndex(adoption: AdoptionKey,minute: Long,index: IndexState): Unit
   /** Makes the rows of `hour` (the minutes `hour · 60` to `hour · 60 + 59`) from the stored minutes of every
     * writer, as "Hours" says. An hour that has rows is left as it is, whatever was recorded since: the first
     * settling stands, and a second call changes nothing. An hour without a stored minute gets no row, and a later
@@ -275,11 +322,12 @@ trait ModelReadings extends ModelHistory {
     * the call is made again. Once a call has answered false, no call answers from a minute before `before` that
     * was recorded before it: neither [[ModelHistory.read]] nor [[settle]]. A call that answers true has forgotten
     * a bounded part, whole minutes of it, and the rest is still read. Whether the store frees what it forgot is the
-    * store's, and so is what it answers of a minute before `before` that is recorded afterwards. Hours and other
-    * namespaces are not touched. `invalid` for a `before` outside the minutes' bounds. */
+    * store's, and so is what it answers of a minute before `before` that is recorded afterwards. Hours, the
+    * adoptions' readings and other namespaces are not touched. `invalid` for a `before` outside the minutes'
+    * bounds. */
   def expireMinutes(before: Long): Boolean
-  /** [[expireMinutes]] for the rows of hours before the hour `before` and [[ModelHistory.readHours]]. Minutes and
-    * other namespaces are not touched. */
+  /** [[expireMinutes]] for the rows of hours before the hour `before` and [[ModelHistory.readHours]]. Minutes, the
+    * adoptions' readings and other namespaces are not touched. */
   def expireHours(before: Long): Boolean
 }
 object ModelReadings {
@@ -295,6 +343,8 @@ object ModelReadings {
   val LastHour: Long = LastMinute/MinutesAnHour
   /** The most points of one read. */
   val MaxPoints = 288
+  /** The most adoptions of one read of their readings. */
+  val MaxAdoptions = 64
   /** The form of a writer's id. */
   private val Writer = "[A-Za-z0-9_-]{22}"
   def isWriter(text: String): Boolean = text.matches(Writer)
@@ -305,6 +355,18 @@ object ModelReadings {
     RetrievalChecks(readings.nonEmpty,"invalid","a minute of model readings without a reading")
     RetrievalChecks(readings.map(_.series).distinct.size==readings.size,"invalid","a series given twice in a minute of model readings")
     RetrievalChecks(readings.forall(_.wellFormed),"invalid","a model reading that is not of its series' kind or outside its bounds")
+  }
+  /** What every implementation refuses of a reading of the index under an adoption, in this order, as `invalid`. */
+  def checkIndex(adoption: AdoptionKey,minute: Long,index: IndexState): Unit = {
+    RetrievalChecks(adoption.wellFormed,"invalid","an adoption of model readings is no key of a ledger's adoption")
+    RetrievalChecks(minute>=FirstMinute && minute<=LastMinute,"invalid","a minute of model readings outside its bounds")
+    RetrievalChecks(index.wellFormed,"invalid","a state of the index outside its bounds")
+  }
+  /** What every implementation refuses of a read of the adoptions' readings, as `invalid`. */
+  def checkAdoptions(of: List[AdoptionKey]): Unit = {
+    RetrievalChecks(of.size<=MaxAdoptions,"invalid","too many adoptions in one read of model readings")
+    RetrievalChecks(of.forall(_.wellFormed),"invalid","an adoption of model readings is no key of a ledger's adoption")
+    RetrievalChecks(of.distinct.size==of.size,"invalid","an adoption given twice in a read of model readings")
   }
   /** What every implementation refuses of a range of `first` to `last`, as `invalid`: the points it has otherwise. */
   def checkRange(from: Long,until: Long,step: Int,first: Long,last: Long): Int = {

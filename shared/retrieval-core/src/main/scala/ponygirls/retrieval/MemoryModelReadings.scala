@@ -48,6 +48,17 @@ final class MemoryModelReadings(val namespace: String,rows: MemoryModelReadings.
         joined(held.hours.range(start,start+step).values.toList).map((series,aggregate) => Point(start,series,aggregate))
       }
     }
+    def recordIndex(adoption: AdoptionKey,minute: Long,index: IndexState): Unit = {
+      ModelReadings.checkIndex(adoption,minute,index)
+      if(!held.adoptions.get(adoption).exists(_._1>=minute)) held=held.copy(adoptions=held.adoptions.updated(adoption,(minute,index)))
+    }
+    def lastIndex(of: List[AdoptionKey]): List[AdoptionReading] = {
+      ModelReadings.checkAdoptions(of)
+      of.flatMap(adoption => held.adoptions.get(adoption).map { (minute,index) =>
+        if(minute<ModelReadings.FirstMinute || minute>ModelReadings.LastMinute || !index.wellFormed) fault("a stored reading of the index under an adoption is outside its bounds")
+        AdoptionReading(adoption,minute,index)
+      })
+    }
     def settle(hour: Long): Unit = {
       RetrievalChecks(hour>=ModelReadings.FirstHour && hour<=ModelReadings.LastHour,"invalid","an hour of model readings outside its bounds")
       if(!held.hours.contains(hour)) {
@@ -76,9 +87,11 @@ final class MemoryModelReadings(val namespace: String,rows: MemoryModelReadings.
   }
 }
 object MemoryModelReadings {
-  /** What one namespace holds: of each minute what each writer read, and of each settled hour its row. */
-  private[retrieval] final case class Held(minutes: SortedMap[Long,Map[String,List[Reading]]],hours: SortedMap[Long,List[(Series,Aggregate)]])
-  private val nothing=Held(SortedMap.empty,SortedMap.empty)
+  /** What one namespace holds: of each minute what each writer read, of each settled hour its row, and of each
+    * adoption the minute and the state of the last reading of the index under it. */
+  private[retrieval] final case class Held(minutes: SortedMap[Long,Map[String,List[Reading]]],hours: SortedMap[Long,List[(Series,Aggregate)]],
+    adoptions: Map[AdoptionKey,(Long,IndexState)])
+  private val nothing=Held(SortedMap.empty,SortedMap.empty,Map.empty)
   private def fault(detail: String): Nothing = throw new IllegalStateException("retrieval invariant: "+detail)
   private def added(one: Long,other: Long): Long = try Math.addExact(one,other) catch { case _: ArithmeticException => fault("model readings add up beyond a Long") }
   /** Two histograms' counts, place by place, without the zeros at their end. */
@@ -147,6 +160,11 @@ object MemoryModelReadings {
       val held=namespaces.getOrElse(namespace,nothing)
       val written=held.minutes.getOrElse(minute,Map.empty)
       namespaces=namespaces.updated(namespace,held.copy(minutes=held.minutes.updated(minute,written.updated(writer,reading::written.getOrElse(writer,Nil)))))
+    }
+    /** Puts a reading of the index under an adoption into the rows as it is, with no check, likewise. */
+    private[retrieval] def plantIndex(namespace: String,adoption: AdoptionKey,minute: Long,index: IndexState): Unit = synchronized {
+      val held=namespaces.getOrElse(namespace,nothing)
+      namespaces=namespaces.updated(namespace,held.copy(adoptions=held.adoptions.updated(adoption,(minute,index))))
     }
   }
 }

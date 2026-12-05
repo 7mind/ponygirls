@@ -27,7 +27,9 @@ object IndexProbe {
   * once, beside its other loops.
   *
   * `writer`: this process's id among the writers of the store (`config` unless it is one,
-  * [[ModelReadings.isWriter]]; [[ModelReadingsWriter.drawWriter]] draws one). `probe`: the index's state. `clock`:
+  * [[ModelReadings.isWriter]]; [[ModelReadingsWriter.drawWriter]] draws one). `adoption`: the adoption of the manifest
+  * this process is bound to, as its ledger gave it at the start (`config` unless it is such a key,
+  * [[AdoptionKey.wellFormed]]); None for a service without an embedding block. `probe`: the index's state. `clock`:
   * the wall clock, which names the minutes. `sleep`: how the loop waits (in production `IO.sleep`). `report`: the
   * service's log, told one line for each thing that went wrong: fixed texts, numbers and codes. A code is the
   * store's own for a failure of the store ([[ModelReadingsStore.failureCode]]), the code of a [[RetrievalError]],
@@ -43,6 +45,11 @@ object IndexProbe {
   *    forwards the minutes passed over have no row: a gap.
   *  - '''The probe.''' One that fails, answers numbers outside their bounds or takes longer than
   *    [[ModelReadingsWriter.ProbeDeadline]] gives the minute no `index/` reading, never a zero, and a line.
+  *  - '''The adoption.''' A minute that has a reading of the index keeps it, in the same unit of work, as the last
+  *    reading of the index under `adoption` ([[ModelReadings.recordIndex]]): what the index held under that model
+  *    stays when the model is replaced. A process whose binding is unverified, or holds because its service reports
+  *    another manifest, writes under the adoption of its bound manifest all the same: the index it reads is the one
+  *    built with it. Without an adoption nothing is kept so.
   *  - '''The write.''' A minute that the store could not take waits, at most
   *    [[ModelReadingsWriter.MaxBacklogMinutes]] of them, and is written again in the passes that follow, the oldest
   *    first; a newer one beyond the bound drops the oldest, which is counted and told, and is a gap. `conflict` for
@@ -64,10 +71,11 @@ object IndexProbe {
   * and writes that: a minute that waits is never dropped for the minute in progress while the store takes it.
   * [[ModelReadingsWriter.StopDeadline]] bounds what the stop writes so, and what is not written by then is lost;
   * a process that is killed loses what its memory held. */
-final class ModelReadingsWriter(recorder: ModelRecorder,store: ModelReadingsStore,writer: String,probe: IndexProbe,clock: IO[Instant],
-  sleep: FiniteDuration => IO[Unit],report: String => IO[Unit]) {
+final class ModelReadingsWriter(recorder: ModelRecorder,store: ModelReadingsStore,writer: String,adoption: Option[AdoptionKey],probe: IndexProbe,
+  clock: IO[Instant],sleep: FiniteDuration => IO[Unit],report: String => IO[Unit]) {
   import ModelReadingsWriter.*
   RetrievalChecks(ModelReadings.isWriter(writer),"config","a writer of model readings is 22 characters of base64url")
+  RetrievalChecks(adoption.forall(_.wellFormed),"config","the adoption of a writer of model readings is no key of a ledger's adoption")
 
   /** A line of the log, which cannot fail the loop. */
   private def told(line: String): IO[Unit] = IO.defer(report(line)).handleError(_ => ())
@@ -81,33 +89,38 @@ final class ModelReadingsWriter(recorder: ModelRecorder,store: ModelReadingsStor
   private def within[A](deadline: FiniteDuration)(effect: IO[A]): IO[Option[Either[Throwable,A]]] =
     effect.attempt.start.bracket(running => IO.race(running.joinWithNever,sleep(deadline)).map(_.left.toOption))(running => running.cancel.start.void)
 
-  /** The index's readings of a minute: none where the probe gives none, failed, or was late. */
-  private def probed: IO[List[Reading]] = within(ProbeDeadline)(IO.defer(probe.state)).flatMap {
-    case Some(Right(Some(state))) if state.wellFormed => IO.pure(state.readings)
-    case Some(Right(Some(_))) => told(s"$Lines index probe failed code=$OutOfBounds").as(Nil)
-    case Some(Right(None)) => IO.pure(Nil)
-    case Some(Left(error)) => told(s"$Lines index probe failed code=${code(error)}").as(Nil)
-    case None => told(s"$Lines index probe late").as(Nil)
+  /** The index's state of a minute: none where the probe gives none, failed, or was late. */
+  private def probed: IO[Option[IndexState]] = within(ProbeDeadline)(IO.defer(probe.state)).flatMap {
+    case Some(Right(Some(state))) if state.wellFormed => IO.pure(Some(state))
+    case Some(Right(Some(_))) => told(s"$Lines index probe failed code=$OutOfBounds").as(None)
+    case Some(Right(None)) => IO.pure(None)
+    case Some(Left(error)) => told(s"$Lines index probe failed code=${code(error)}").as(None)
+    case None => told(s"$Lines index probe late").as(None)
   }
   /** Takes what the recorder holds as the readings of `minute`, unless the writer wrote that minute or a later one:
     * then nothing is taken. A minute beyond the backlog's bound drops the oldest that waits. What was taken waits
-    * from that moment on, so a loop that is cancelled while it asks `index` has lost nothing; the index's readings
-    * join the minute when they are there. */
-  private def taken(state: Ref[IO,State],minute: Long,index: IO[List[Reading]]): IO[Unit] = state.get.flatMap { before =>
+    * from that moment on, so a loop that is cancelled while it asks `index` has lost nothing; the index's state
+    * joins the minute when it is there. */
+  private def taken(state: Ref[IO,State],minute: Long,index: IO[Option[IndexState]]): IO[Unit] = state.get.flatMap { before =>
     if(minute<ModelReadings.FirstMinute || minute>ModelReadings.LastMinute) told(s"$Lines the clock is outside the minutes that are kept")
     else if(before.last.exists(_>=minute)) IO.unit
     else for {
       dropped <- IO.uncancelable(_ => IO(recorder.drain()).flatMap { drained =>
         state.modify { held =>
-          val waiting=held.backlog:+Pending(minute,Reading.of(Series.RecorderMinute,drained.seconds)::drained.readings,attempted=false)
+          val waiting=held.backlog:+Pending(minute,Reading.of(Series.RecorderMinute,drained.seconds)::drained.readings,None,attempted=false)
           val over=(waiting.size-MaxBacklogMinutes).max(0)
           (held.copy(last=Some(minute),backlog=waiting.drop(over),dropped=held.dropped+over),if(over>0) Some(held.dropped+over) else None)
         }
       })
       _ <- dropped.traverse_(total => told(s"$Lines minute dropped waiting=$MaxBacklogMinutes dropped=$total"))
       indexed <- index
-      _ <- state.update(held => held.copy(backlog=held.backlog.map(waiting => if(waiting.minute==minute) waiting.copy(readings=waiting.readings:::indexed) else waiting)))
+      _ <- state.update(held => held.copy(backlog=held.backlog.map(waiting => if(waiting.minute==minute) waiting.copy(index=indexed) else waiting)))
     } yield ()
+  }
+  /** A minute's unit of work: its readings, those of the index among them, and the index's state under the adoption. */
+  private def unit(pending: Pending)(readings: ModelReadings): Unit = {
+    readings.record(writer,pending.minute,pending.readings:::pending.index.toList.flatMap(_.readings))
+    for(under <- adoption; index <- pending.index) readings.recordIndex(under,pending.minute,index)
   }
   /** Writes the minutes that wait, the oldest first, each in one unit of work, until one fails by the store. */
   private def written(state: Ref[IO,State]): IO[Unit] = state.get.map(_.backlog.headOption).flatMap {
@@ -115,7 +128,7 @@ final class ModelReadingsWriter(recorder: ModelRecorder,store: ModelReadingsStor
     case Some(pending) =>
       val gone=state.update(held => held.copy(backlog=held.backlog.filterNot(_.minute==pending.minute)))
       state.update(held => held.copy(backlog=held.backlog.map(waiting => if(waiting.minute==pending.minute) waiting.copy(attempted=true) else waiting))) *>
-        store.unit(_.record(writer,pending.minute,pending.readings)).attempt.flatMap {
+        store.unit(unit(pending)).attempt.flatMap {
           case Right(()) => gone *> written(state)
           // A unit whose outcome the store did not tell was made again: the minute is stored.
           case Left(RetrievalError(Conflict,_,_)) if pending.attempted => gone *> written(state)
@@ -175,7 +188,7 @@ final class ModelReadingsWriter(recorder: ModelRecorder,store: ModelReadingsStor
     * minute in progress drops none of it while the store takes it; then the minute in progress is taken and
     * written. */
   private def stopped(state: Ref[IO,State]): IO[Unit] =
-    within(StopDeadline)(guarded(written(state) *> clock.flatMap(now => taken(state,minuteOf(now),IO.pure(Nil))) *> written(state))).void
+    within(StopDeadline)(guarded(written(state) *> clock.flatMap(now => taken(state,minuteOf(now),IO.pure(None))) *> written(state))).void
 
   /** The loop. It never ends by itself and nothing a store or a probe does fails it. */
   def run: IO[Nothing] = Ref.of[IO,State](State(None,Vector.empty,0L,None,None,0L)).flatMap { state =>
@@ -210,8 +223,9 @@ object ModelReadingsWriter {
   private val SecondsADay = SecondsAnHour*HoursADay
   private val WriterBytes = 16
 
-  /** A minute that waits for the store; `attempted`: a unit that records it was begun. */
-  private final case class Pending(minute: Long,readings: List[Reading],attempted: Boolean)
+  /** A minute that waits for the store. `readings`: those of the calls and the presence. `index`: the index's state
+    * of the minute, where the probe gave one. `attempted`: a unit that records it was begun. */
+  private final case class Pending(minute: Long,readings: List[Reading],index: Option[IndexState],attempted: Boolean)
   /** What the loop keeps between its passes. `last`: the last minute it took readings for. `backlog`: the minutes
     * that wait, the oldest first. `dropped`: the minutes it dropped. `settleNext`: the hour it settles next.
     * `expiredDay`: the day whose expiry it finished. `faults`: the recorder's faults it has told. */

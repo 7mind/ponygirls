@@ -46,7 +46,8 @@ final case class Drained(seconds: Long,readings: List[Reading])
   *
   * '''What a call is counted as.''' It ends once: completed, cancelled, or failed under the name of its code
   * ([[FailureName.of]]: a code outside the ten is `other`, and no code is ever kept as it came). The sizes and the
-  * tokens are those of completed calls. The wait is observed when a call gets its running slot, of every call that
+  * tokens are those of completed calls. The calls that ended in a minute, whichever way, are its `ended_max`, of
+  * each pair and of each role's pairs together ([[Series.ended]]). The wait is observed when a call gets its running slot, of every call that
   * was told `queued` before; the request's time when a call that held a slot completes; the total, from `queued` to
   * the end, when a call that was told `queued` completes. A failed or cancelled call has neither a request time nor
   * a total: its time is its deadline's or its failure's, not the model's. In flight are the calls between `started`
@@ -185,7 +186,7 @@ final class ModelRecorder(clock: MonotonicNanos) {
     val now=clock.read()
     val elapsed=now-drainedAt.getAndSet(now)
     val seconds=if(elapsed>=0) (elapsed+NanosASecond/2)/NanosASecond else { faulted.incrementAndGet(); 0L }
-    val readings=ModelPair.values.toList.flatMap { pair =>
+    val pairs=ModelPair.values.toList.map { pair =>
       val held=cells(pair)
       def taken(cell: Int): Long = held.getAndSet(cell,0L)
       def histogram(series: Series,total: Int,counts: Int): Option[Reading] = {
@@ -196,18 +197,23 @@ final class ModelRecorder(clock: MonotonicNanos) {
         if(observations==0L) { if(micros!=0L) { held.accumulateAndGet(total,micros,Saturating); () }; None }
         else Some(Reading(series,observations,micros,places.reverse.dropWhile(_==0L).reverse))
       }
-      val counted=counters.flatMap((measure,cell) => Series.call(pair,measure).map(_ -> taken(cell)))++
-        FailureName.values.toList.map(failure => Series.failed(pair,failure) -> taken(Failures+failure.ordinal))
+      val counted=counters.flatMap((measure,cell) => Series.call(pair,measure).map(series => (measure,series,taken(cell))))
+      val failed=FailureName.values.toList.map(failure => Series.failed(pair,failure) -> taken(Failures+failure.ordinal))
+      // The calls that ended since the drain before: completed, cancelled and failed together.
+      val ended=(counted.collect { case (CallMeasure.Completed | CallMeasure.Cancelled,_,number) => number }++failed.map(_._2)).foldLeft(0L)(Saturating.applyAsLong)
       val level=flying(pair).get
       val peak=peaks(pair).getAndSet(level)
       // A call that got its slot between the two lines above is in flight now: the next minute begins with it.
       peaks(pair).accumulateAndGet(flying(pair).get,Math.max)
-      val gauges=Series.call(pair,CallMeasure.InFlightMax).map(_ -> peak).toList
-      (counted++gauges).collect { case (series,number) if number!=0L => Reading.of(series,number) }++
+      val gauges=Series.call(pair,CallMeasure.InFlightMax).map(_ -> peak).toList++Series.call(pair,CallMeasure.EndedMax).map(_ -> ended)
+      (pair.role,ended,(counted.map((_,series,number) => series -> number)++failed++gauges).collect { case (series,number) if number!=0L => Reading.of(series,number) }++
         Series.call(pair,CallMeasure.Wait).flatMap(histogram(_,WaitTotal,WaitCounts))++
         Series.call(pair,CallMeasure.Request).flatMap(histogram(_,RequestTotal,RequestCounts))++
-        Series.call(pair,CallMeasure.Total).flatMap(histogram(_,TotalTotal,TotalCounts))
+        Series.call(pair,CallMeasure.Total).flatMap(histogram(_,TotalTotal,TotalCounts)))
     }
+    // Of each role, the calls of its pairs that ended since the drain before, together.
+    val roles=ModelRole.values.toList.map(role => Reading.of(Series.ended(role),pairs.collect { case (`role`,ended,_) => ended }.foldLeft(0L)(Saturating.applyAsLong))).filter(_.value!=0L)
+    val readings=pairs.flatMap(_._3)++roles
     val (kept,left)=readings.partition(_.wellFormed)
     faulted.addAndGet(left.size.toLong)
     Drained(seconds,kept)
