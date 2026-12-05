@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
 import haystack.storage.{ItemRepository,CommitSuccess}
-import haystack.query.{Search,SearchInput,SearchResult}
+import haystack.query.{FindInput,FindPage,Search,SearchInput,SearchResult}
 import java.time.Instant
 
 /** The item operations of the routes and of the MCP tools over the items' port. A failure of the store is raised as
@@ -28,6 +28,7 @@ final class ItemService(repo: ItemRepository, changed: (String,Long) => IO[Unit]
     _ <- if (result.replayed) IO.unit else changed(key,result.revision).handleErrorWith(_ => IO.unit)
   } yield result
   def search(input: SearchInput): IO[SearchResult] = repo.search(input)
+  def find(input: FindInput): IO[FindPage] = repo.find(input)
   def complete(fragment: String): IO[Vector[String]] = repo.complete(fragment)
   def values(field: String):IO[Vector[String]]=repo.observedValues(field)
 }
