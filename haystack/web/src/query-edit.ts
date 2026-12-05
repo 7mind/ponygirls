@@ -319,9 +319,10 @@ export function hasConjunct(query: string, term: string): boolean {
 
 /**
  * `query` without its terms `from` to `to` (exclusive) and one separator beside them: every other term keeps the
- * separator it had, and none appears where there was none. The separator after the removed terms goes when another one
- * stands before them or they begin the expression, the one before them when they end it; where they touched one of
- * their two neighbours, the only separator stays between the two.
+ * separator it had, and none appears where there was none. The separator after the removed terms goes with them when
+ * they had one on both sides or began the expression, the one before them when they ended it; where they touched one
+ * of their two neighbours, the only separator stays between the two. White space outside the first and the last term
+ * separates nothing and stays.
  */
 function withoutTerms(query: string, terms: readonly Term[], from: number, to: number): string {
   const start = terms[from]!.start, end = terms[to - 1]!.end;
