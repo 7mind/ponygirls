@@ -1,6 +1,6 @@
 // Renders the harness to PNG for a person to look at beside the confirmed mockups: each page of the mockups at
-// 1440 px under the mockups' shot name (<page>-1440.png), and three of them at 390 px (<page>-390.png) and in the dark
-// theme (<page>-dark-1440.png). Whole pages. No gate of a check: what a picture shows that the suite cannot is
+// 1440 px under the mockups' shot name (<page>-1440.png), four of them at 390 px (<page>-390.png) and in the dark
+// theme (<page>-dark-1440.png), and the page of the annotation model with its second purpose chosen. Whole pages. No gate of a check: what a picture shows that the suite cannot is
 // distances, colours and line patterns (README, "The comparison with the mockups").
 //   nix develop .#chronicle --command node shared/models-web/dev/capture.mjs <outDir> [name-prefix…]
 import { mkdir } from 'node:fs/promises';
@@ -15,15 +15,16 @@ if (!process.env.PLAYWRIGHT_BROWSERS_PATH) throw new Error('Use the pinned Chrom
 
 const WIDE = { width: 1440, height: 900 }, PHONE = { width: 390, height: 844 };
 const READY_TIMEOUT_MS = 10_000;
-// The states also rendered narrow and dark: a model change with its notice and two cards, the hold, and a declared
-// identity with a mark in the charts and an open "Data".
-const ALSO = ['chronicle-models-change', 'haystack-models-held', 'manure-models'];
+// The states also rendered narrow and dark: a model change with its notice and two cards, the hold, a declared
+// identity with a mark in the charts and an open "Data", and the calls to the annotation model.
+const ALSO = ['chronicle-models-change', 'haystack-models-held', 'manure-models', 'chronicle-models-annotation'];
 
 const [directory, ...prefixes] = process.argv.slice(2);
 if (directory === undefined) throw new Error('usage: node shared/models-web/dev/capture.mjs <outDir> [name-prefix…]');
 const shots = [
   ...MOCK_PAGES.map(name => ({ file: `${name}-${WIDE.width}`, scenario: name, size: WIDE, theme: 'light' })),
-  ...ALSO.flatMap(name => [{ file: `${name}-${PHONE.width}`, scenario: name, size: PHONE, theme: 'light' }, { file: `${name}-dark-${WIDE.width}`, scenario: name, size: WIDE, theme: 'dark' }])
+  ...ALSO.flatMap(name => [{ file: `${name}-${PHONE.width}`, scenario: name, size: PHONE, theme: 'light' }, { file: `${name}-dark-${WIDE.width}`, scenario: name, size: WIDE, theme: 'dark' }]),
+  { file: `chronicle-models-annotation-mcp-test-${WIDE.width}`, scenario: 'state-annotation-mcp-test', size: WIDE, theme: 'light' }
 ].filter(shot => prefixes.length === 0 || prefixes.some(prefix => shot.file.startsWith(prefix)));
 if (shots.length === 0) throw new Error(`No capture is named like ${prefixes.join(', ')}`);
 

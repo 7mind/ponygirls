@@ -2,7 +2,7 @@ package ponygirls.retrieval.postgres
 
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.*
-import ponygirls.runtime.{JdbcFailure,RuntimeFailure}
+import ponygirls.runtime.{JdbcFailure,RuntimeFailure,ServerTimeout}
 import ponygirls.storage.StorageFailure
 import cats.effect.IO
 import io.circe.Json
@@ -11,6 +11,7 @@ import java.sql.{Connection,PreparedStatement,ResultSet}
 import java.time.{Instant,OffsetDateTime,ZoneOffset}
 import java.time.temporal.ChronoUnit
 import java.util.{Base64,UUID}
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 
 private[postgres] object Jdbc {
@@ -450,6 +451,59 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       scoped(s" AND EXISTS(SELECT 1 FROM pony_retrieval_generations g WHERE g.namespace=s.namespace AND g.id=s.published AND g.profile=? AND ${allowed("g.owner_keys")}$pin)",List[Value](p.id)++pinArgs)
     }
   }
+  /** The state of the index at `now`, for the models' readings: [[MemoryRetrieval.indexState]] states the four
+    * numbers, and this is the same call on PostgreSQL, in the caller's transaction. It is no call of the port. One
+    * statement, which reads one state of the tables and writes nothing: the sources that are eligible and not
+    * expired at `now`, whatever profile they were last projected for, each with the publication of its head's
+    * version under the profile (the join a semantic query's `pending` reads) and with the job of its head under the
+    * profile.
+    *
+    * In an account-controlled index the accounts' preferences are asked once for each distinct set of owners among
+    * those sources and their publications, not once for each source (`IndexingPreferenceSql.allowsAllSql`, as every
+    * query and claim asks it): a source counts when its owners' set is allowed, and is embedded when its
+    * publication's is. So the statement costs a read of the namespace's sources with their publications and jobs,
+    * and beside it a look into the preferences for each distinct set of owners: as many as the sets that occur,
+    * which can be more than the accounts (three accounts own sources together in up to seven sets) and are at most
+    * the sources and their publications. `config` for an index without a profile, and in autocommit. */
+  def indexState(c: Connection,now: Instant): IndexState = {
+    transaction(c)
+    val p=profile.getOrElse(throw RetrievalError("config",IndexState.NoProfile))
+    // Each source the index is to hold but for its owners: whether a publication of its head's version under the
+    // profile exists, and whether the job of its head was returned by a failed attempt.
+    val held="""SELECT s.owner_keys,g.id IS NOT NULL AS published,g.owner_keys AS publication_keys,coalesce(j.state='Queued' AND j.attempts>0,false) AS returned
+        FROM pony_retrieval_sources s
+        LEFT JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published AND g.version=s.version AND g.profile=?
+        LEFT JOIN pony_retrieval_jobs j ON j.namespace=s.namespace AND j.source_id=s.id AND j.epoch=s.epoch AND j.profile=?
+        WHERE s.namespace=? AND s.eligible AND (s.expires_at IS NULL OR s.expires_at>?)"""
+    val counted="SELECT count(*),count(*) FILTER (WHERE x.embedded),count(*) FILTER (WHERE NOT x.embedded AND x.returned)"
+    val statement=if(!controlsIndexing) s"$counted FROM (SELECT h.published AS embedded,h.returned FROM ($held) h) x"
+      else s"""WITH held AS MATERIALIZED ($held),
+        allowing AS MATERIALIZED (SELECT k.keys FROM (SELECT owner_keys AS keys FROM held UNION SELECT publication_keys FROM held WHERE published) k WHERE ${allowed("k.keys")})
+        $counted FROM (SELECT (h.published AND p.keys IS NOT NULL) AS embedded,h.returned
+          FROM held h JOIN allowing a ON a.keys=h.owner_keys LEFT JOIN allowing p ON p.keys=h.publication_keys) x"""
+    val (sources,embedded,failed)=one(c,statement,p.id,p.id,ns,EpochSeconds.fromInstant(now).value)(r => (r.getLong(1),r.getLong(2),r.getLong(3))).get
+    IndexState(sources,embedded,sources-embedded-failed,failed)
+  }
+  /** The index's probe for a writer loop of the models' readings: each `state` is [[indexState]] at the instant `clock`
+    * gives, in one transaction of `transactions` that only reads. Before the statement the transaction's statement
+    * timeout is tightened to `deadline` and never loosened ([[ServerTimeout.tightenTransaction]]): PostgreSQL cancels
+    * a statement that has run for `deadline`, and the probe fails as `transactions` fails for a cancelled statement.
+    * The bound counts from the statement's start, after `transactions` gave a connection, and a wait for a lock is
+    * within it: a probe that its caller gave up can hold its connection for up to `deadline` after that. A mounting service gives the
+    * loop's own wait (`ModelReadingsWriter.ProbeDeadline`). It answers numbers or fails, never None. `config` for an
+    * index without a profile (a service without an embedding block gives `IndexProbe.none`) and for a deadline
+    * below a millisecond. */
+  def probe(transactions: RetrievalTransactions,clock: IO[Instant],deadline: FiniteDuration): IndexProbe = {
+    RetrievalChecks(profile.nonEmpty,"config",IndexState.NoProfile)
+    RetrievalChecks(deadline.toMillis>=PostgresRetrieval.MinProbeDeadlineMillis,"config","the probe of an index needs a deadline of at least a millisecond")
+    val index=this
+    new IndexProbe {
+      def state: IO[Option[IndexState]] = clock.flatMap(now => transactions.transaction { c =>
+        exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),deadline.toMillis)
+        Some(index.indexState(c,now))
+      })
+    }
+  }
   /** The index inside the caller's transaction as the backend-neutral unit of work: each call is the method of the same
     * name on `c`. The caller owns the transaction: nothing here begins or ends it. */
   def on(c: Connection): RetrievalUnit = new UnitView(this,c)
@@ -478,6 +532,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
 }
 object PostgresRetrieval {
+  private val MinProbeDeadlineMillis = 1L
   /** The adapter's schema on `c`, without an index and without a profile: the statements [[PostgresRetrieval.initialize]]
     * brings the tables up to date with, and no other mechanism. Under the adapter's advisory lock, which lasts until the
     * transaction ends, it applies each migration that the ledger `pony_retrieval_migrations` does not hold, in their

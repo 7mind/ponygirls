@@ -2,6 +2,8 @@ package chronicle
 
 import java.sql.{DriverManager,SQLException}
 import java.util.UUID
+import java.util.concurrent.{Callable,Executors,Future,TimeUnit}
+import scala.concurrent.duration.*
 import scala.util.Using
 
 /** Migration 024 on PostgreSQL: the revision layout check, the immutability of committed epoch rows and S1's candidate index
@@ -125,6 +127,111 @@ final class EpochSchemaTest extends munit.FunSuite {
       db.initialize(0L)
       assertEquals(state(),("valid",1))
     } finally if(state()._1!="valid") { operator(s"DROP INDEX CONCURRENTLY IF EXISTS ${Database.candidateIndex}"); db.initialize() }
+  }}
+
+  /** The candidate index in the schema where the connections of `db` make their relations: whether it is valid, and
+    * none where that schema has none. */
+  private def own(db: Database): Option[Boolean] = db.transaction(c => Sql.one(c,"SELECT i.indisvalid FROM pg_index i JOIN pg_class r ON r.oid=i.indexrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()",Database.candidateIndex)(_.getBoolean(1)))
+  /** The relation the name `relation` resolves to along the search path of the connections of `db`, with its schema. */
+  private def resolved(db: Database,relation: String): Option[String] = db.transaction(c => Sql.one(c,"SELECT n.nspname||'.'||r.relname FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.oid=to_regclass(?)",relation)(_.getString(1)))
+  /** The bytes of the main relation of `table`, named with its schema. */
+  private def bytes(db: Database,table: String): Long = db.transaction(c => Sql.one(c,"SELECT pg_relation_size(?::regclass)",table)(_.getLong(1)).get)
+
+  test("the candidate index's gate looks where the start builds: an own table above the threshold without its index refuses the start, naming its size, although the search path has another archive's valid index of the name behind it") { database { (config,db) =>
+    assertEquals((own(db),bytes(db,"public.ch_archive_fragments")),(Some(true),0L),"the other archive: its index valid, its table empty")
+    Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (schema,scoped) =>
+      scoped.initialize()
+      val (session,_)=seed(scoped)
+      scoped.transaction { c =>
+        Sql.exec(c,"INSERT INTO ch_archive_fragments(session_id,revision,ordinal,value) VALUES(?,1,0,'metadata fragment')",session)
+        Sql.exec(c,s"DROP INDEX $schema.${Database.candidateIndex}"); ()
+      }
+      val size=bytes(scoped,s"$schema.ch_archive_fragments")
+      assert(size>0)
+      assertEquals((own(scoped),resolved(scoped,Database.candidateIndex)),(None,Some(s"public.${Database.candidateIndex}")),"the name resolves to the other archive's index along the path")
+      val error=intercept[DomainError](scoped.initialize(0L))
+      assertEquals(error.code,"migration-required")
+      assert(error.detail.contains(s"ch_archive_fragments has $size bytes") && error.detail.contains(Database.candidateIndexBuild),error.detail)
+      assertEquals(own(scoped),None,"the refused start built nothing")
+    }
+  }}
+
+  test("the candidate index's gate looks where the start builds: a fresh schema of its own starts and gets its index, although the other archive behind it on the search path has a table above the threshold without its index") { database { (config,db) =>
+    val (session,_)=seed(db)
+    db.transaction { c =>
+      Sql.exec(c,"INSERT INTO ch_archive_fragments(session_id,revision,ordinal,value) VALUES(?,1,0,'metadata fragment')",session)
+      Sql.exec(c,s"DROP INDEX ${Database.candidateIndex}"); ()
+    }
+    try {
+      assert(bytes(db,"public.ch_archive_fragments")>0)
+      Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (_,scoped) =>
+        assertEquals(resolved(scoped,"ch_archive_fragments"),Some("public.ch_archive_fragments"),"the name resolves to the other archive's table along the path")
+        scoped.initialize(0L)
+        assertEquals(own(scoped),Some(true))
+      }
+      assertEquals(own(db),None,"the other archive's table got no index")
+    } finally db.initialize()
+  }}
+
+  /** An operator's transaction drops the candidate index of an archive above the threshold and commits while the last
+    * phase of a start of `starting` waits for the table: the start is refused and builds none. By the order of locks:
+    * the first phase asks the gate and then waits in migration 001 for `ch_jobs`, which the case holds; the drop is
+    * made there, in a transaction that stays open and so holds the table exclusively; `ch_jobs` is released; the
+    * start's next wait for the table is its last phase's (the first phase takes nothing of the table after its ask,
+    * and the backfill of this archive reads only its revisions), which the case sees after the first phase's commit;
+    * then the drop commits. `db` is the suite's database of the same archive, whose connections the case uses. */
+  private def droppedUnderTheLastPhase(db: Database,starting: Database): Unit = {
+    val (session,_)=seed(db)
+    db.transaction { c =>
+      Sql.exec(c,"INSERT INTO ch_archive_fragments(session_id,revision,ordinal,value) VALUES(?,1,0,'metadata fragment')",session)
+      // What the first phase writes and commits: 024 records its version again.
+      Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=24"); ()
+    }
+    def relation(): Option[Long] = db.transaction(c => Sql.one(c,"SELECT r.oid::bigint FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()",Database.candidateIndex)(_.getLong(1)))
+    def firstPhaseCommitted(): Boolean = db.transaction(c => Sql.one(c,"SELECT EXISTS(SELECT 1 FROM ch_schema_migrations WHERE version=24)")(_.getBoolean(1)).get)
+    val before=relation()
+    assertEquals((own(db),before.nonEmpty),(Some(true),true))
+    val pool=Executors.newSingleThreadExecutor()
+    try {
+      /** Whether a backend waits for a lock on `table`, once the start has ended or one does. */
+      def waits(start: Future[?],table: String): Boolean = {
+        def waiting: Boolean = db.transaction(c => Sql.one(c,"SELECT EXISTS(SELECT 1 FROM pg_locks WHERE relation=?::regclass AND NOT granted)",table)(_.getBoolean(1)).get)
+        val guard=Deadline.now+2.minutes
+        var blocked=false
+        while(!start.isDone && !blocked && guard.hasTimeLeft()) blocked=waiting
+        blocked
+      }
+      val start=db.transaction { operator =>
+        val start=db.transaction { held =>
+          Sql.exec(held,"LOCK TABLE ch_jobs IN ACCESS EXCLUSIVE MODE")
+          val start=pool.submit(new Callable[Either[DomainError,Unit]] { def call(): Either[DomainError,Unit] = try Right(starting.initialize(0L)) catch { case refused: DomainError => Left(refused) } })
+          assert(waits(start,"ch_jobs"),"the start did not wait for ch_jobs")
+          Sql.exec(operator,s"DROP INDEX ${Database.candidateIndex}")
+          start
+        }
+        assert(waits(start,"ch_archive_fragments"),"the start did not wait for ch_archive_fragments")
+        assert(firstPhaseCommitted(),"the start waits for the table in its first phase")
+        start
+      }
+      // The drop has committed, and the start goes on.
+      val refused=start.get().left.toOption.getOrElse(fail(s"the start built the index inside its transaction, above the threshold: relation $before before, ${relation()} after"))
+      assertEquals(refused.code,"migration-required")
+      assert(refused.detail.contains(s"more than the 0 a start builds index ${Database.candidateIndex} on") && refused.detail.contains(Database.candidateIndexBuild),refused.detail)
+      assertEquals(relation(),None,"the refused start built nothing")
+    } finally { pool.shutdownNow(); assert(pool.awaitTermination(30,TimeUnit.SECONDS)); db.initialize() }
+  }
+
+  test("the candidate index's last ask is under the table's lock: an index whose drop commits while the start's last phase waits for the table refuses the start, which builds none") { database { (config,db) =>
+    droppedUnderTheLastPhase(db,db)
+  }}
+
+  test("the last phase reads what is committed when it asks, whatever the default level: the same drop refuses a start whose connections default to REPEATABLE READ") { database { (config,db) =>
+    // The fixture's database, whose connections have the default (a production URL has no parameters; a role's or a
+    // database's default_transaction_isolation gives the same there).
+    Using.resource(Fixtures.database(config.copy(jdbcUrl=config.jdbcUrl+"?options=-c%20default_transaction_isolation=repeatable%5C%20read"),IndexProfileCatalog.current(config))) { repeatable =>
+      assertEquals(repeatable.transaction(c => Sql.one(c,"SHOW transaction_isolation")(_.getString(1))),Some("repeatable read"))
+      droppedUnderTheLastPhase(db,repeatable)
+    }
   }}
 
   test("a restart re-runs 013 and then 024 over existing revisions: the revision guard keeps the epoch columns, the layout check is added once and validated, no indexing row changes") { database { (config,db) =>

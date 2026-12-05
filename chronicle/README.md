@@ -94,6 +94,18 @@ On demand, not part of full verification; run them when you change what they gua
   [`scripts/test-ann-budget.sh`](scripts/test-ann-budget.sh), whose header has the invocation; run it when the semantic
   legs, their budgets or their second pass change;
 - the CUDA embedding runtime: [`docs/cuda-validation.md`](docs/cuda-validation.md) (`scripts/test-cuda.sh`);
+- two embedding runtimes on 303 public texts (each started twice through the launcher; the vectors between the starts
+  and between the runtimes, and the ten nearest for the queries of the changed runtime against the documents of the
+  one before), with a verdict on whether the changed runtime meets the check's two bounds (a smallest cosine of at
+  least 0.9999, the same ten for at least 270 of the 303 queries). The one upgrade measured on the benchmark of the
+  services' own search, vLLM 0.32.0 to 0.34.0, gave 0.999913 and 280; a runtime that does not meet the bounds owes
+  that benchmark's comparison. The check refuses a reference that is the changed runtime's own program file (by its
+  real path, a link to it included). It cannot tell two different files that start one build apart, and then shows
+  what two starts of one runtime show, a smallest cosine of 1.000000 and the same ten for all 303. Giving the pin
+  before the change as the reference is the caller's to do; the check does not establish it:
+  [`scripts/compare-embedding-runtimes.py`](scripts/compare-embedding-runtimes.py), whose header has the
+  invocation; run it on a GPU when the pin of the embedding runtime (`nix/pkg/chronicle/embedding-runtime.nix`,
+  `embedding-wheels.json`) changes;
 - the relevance workflow's controlled real-server and live-provider legs: [`eval/relevance/README.md`](eval/relevance/README.md).
 
 ### Controlled search relevance experiments

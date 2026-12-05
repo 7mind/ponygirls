@@ -487,7 +487,7 @@ class ContainerTests(unittest.TestCase):
         vllm = json.loads(Path(emitted_embedding_config["vllmConfig"]).read_text())
         self.assertEqual((document["model"], document["details"]["dtype"], document["details"]["maxInputTokens"]), (vllm["served-model-name"], vllm["dtype"], vllm["max-model-len"]))
         self.assertEqual(document["details"]["weights"], runtime.identity(emitted_embedding_config["weights"]))
-        self.assertTrue(document["revision"].startswith(emitted_embedding_config["weights"]["revision"] + ":chronicle-vllm-profile-v1:"))
+        self.assertTrue(document["revision"].startswith(emitted_embedding_config["weights"]["revision"] + ":chronicle-embedding-profile-v2:"))
         self.assertEqual((document["details"]["name"], document["details"]["pooling"], document["details"]["nativeDimensions"], document["details"]["matryoshka"]),
                          ("Example embedding model", "mean", 2048, [2048, 1024]))
         arguments, environment = runtime.manifest_launch(emitted_embedding_config, emitted_embedding_config["weights"])

@@ -27,8 +27,8 @@ is counted in the minute in which it ended. Role and purpose are one of four pai
 | `…/cancelled` | counter | all | calls their caller cancelled |
 | `…/failed/<name>` | counter | all | failed calls, by one of the eleven names of 1.2 |
 | `…/texts`, `…/bytes` | counter | embedding | inputs of completed calls, and their bytes as UTF-8 with the prefix |
-| `…/input_tokens`, `…/usage_calls` | counter | all | tokens the provider reported for completed calls; the calls that reported |
-| `…/output_tokens` | counter | annotation | completion tokens, reported likewise |
+| `…/input_tokens`, `…/usage_calls` | counter | all | tokens the provider reported for completed calls; the completed calls that reported their tokens (prompt and completion): a call that reported one of the two is counted as one that reported none |
+| `…/output_tokens` | counter | annotation | completion tokens of the calls that reported their tokens |
 | `…/in_flight_max` | gauge of a process | all | the most calls that held a running slot at one moment of the minute (from `started` to `left`, 2.2) |
 | `…/ended_max` | gauge of a process | all | the calls that ended in the minute, whichever way; a point of several minutes and an hour's row hold the busiest minute's |
 | `<role>/all/ended_max` | gauge of a process | – (one a role) | the same for the role's pairs together: the busiest minute of a role is the highest of the minutes' sums, which the pairs' highest minutes do not give |
@@ -79,26 +79,38 @@ Four numbers of one statement, of whole sources (Haystack's records, Manure's ar
 Chronicle's sessions). `sources`: those the index is to hold under the profile of the manifest in use. `embedded`:
 those whose head is published under it. `failed` and `pending` divide the rest by the job's last attempt.
 
-- **Shared index, PostgreSQL** (Haystack, Manure, Blabber). No job is ever failed for good **[C]**
-  (`PostgresRetrieval.scala:540-543`, `RetrievalUnit.scala:242`): `failed` is "returned by a failed attempt and
-  waiting for its retry".
+- **Shared index** (Haystack, Manure, Blabber; built in unit VP, as the paragraph below settles it). No job is
+  ever failed for good **[C]** (`PostgresRetrieval.scala:540-543`, `RetrievalUnit.scala:242`): `failed` is
+  "returned by a failed attempt and waiting for its retry". `sources` are the records the index is to hold:
+  eligible, not expired at the probe's instant and, under account control, allowed by each owner of the head,
+  whatever model they were last prepared for (ruled after the unit's review; the first form also asked for the
+  profile's target). `sources − embedded` is the `pending` that a semantic query at that instant reports to a
+  reader who may see every record. A record whose owner has indexing off, an expired one and
+  one that is not eligible are in none of the four numbers; one that was projected for another profile has no job
+  under this one and is `pending` unless its head is published under this profile. `embedded` reads a publication as that query does (of the head's version, under the profile, its own
+  owners allowing); of the rest, `failed` are those whose job of the head under this profile is queued with an
+  attempt made, and `pending` the others.
+- **PostgreSQL**: one statement, the sources with their publication and their job:
   ```sql
-  SELECT count(*), count(*) FILTER (WHERE g.id IS NOT NULL),
-    count(*) FILTER (WHERE g.id IS NULL AND j.state='Queued' AND j.attempts>0),
-    count(*) FILTER (WHERE g.id IS NULL AND NOT coalesce(j.state='Queued' AND j.attempts>0,false))
-  FROM pony_retrieval_sources s LEFT JOIN pony_retrieval_generations g
-    ON g.namespace=s.namespace AND g.id=s.published AND g.version=s.version AND g.profile=?
-  LEFT JOIN pony_retrieval_jobs j ON j.namespace=s.namespace AND j.source_id=s.id AND j.epoch=s.epoch
-  WHERE s.namespace=? AND s.eligible AND s.target_profile=?
+  SELECT count(*), count(*) FILTER (WHERE x.embedded), count(*) FILTER (WHERE NOT x.embedded AND x.returned)
+  FROM (SELECT g.id IS NOT NULL AS embedded, coalesce(j.state='Queued' AND j.attempts>0,false) AS returned
+    FROM pony_retrieval_sources s LEFT JOIN pony_retrieval_generations g
+      ON g.namespace=s.namespace AND g.id=s.published AND g.version=s.version AND g.profile=?
+    LEFT JOIN pony_retrieval_jobs j ON j.namespace=s.namespace AND j.source_id=s.id AND j.epoch=s.epoch AND j.profile=?
+    WHERE s.namespace=? AND s.eligible AND (s.expires_at IS NULL OR s.expires_at>?)) x
   ```
-  It is the join of the `pending` count that every semantic query already runs (`:392-393`), without a scope.
-  110 ms for 100,000 sources **[M]**: affordable each minute (Haystack held 278 records in its semantic window,
-  design 2.4).
-- **Shared index, ClickHouse.** One `select` at a unit's snapshot over the namespace's rows of `retrieval.source`,
-  left-joined to `retrieval.publication` (`s2` = the profile) and `retrieval.job` (`s2` = the state, `attempts` in
-  the body) **[C]** (`RetrievalRows.scala:22-27,156-158,257-258`). It costs a read of every version of those rows
-  under the namespace's prefix, which the `scoped` step of every semantic query costs too
-  (`RetrievalStatements.scala:232-237`). Not measured (section 10).
+  It is the join of the `pending` count that every semantic query already runs (`:392-393`), without a scope. In
+  an account-controlled index those rows are a CTE, the accounts' preferences are asked once for each distinct set
+  of owners among them (`IndexingPreferenceSql.allowsAllSql`, as every query and claim asks it) and the sets that
+  are allowed are joined back: asked once for each source, as the first form of the statement did, it took 6.5 s
+  for 100,000 sources. Its cost follows the distinct sets of owners, which can be more than the accounts.
+  Measured (9.3): 0.24 s without account control and 0.65 s with it and a thousand owners, at a load of 50.
+- **ClickHouse**: one `select` at a read unit's snapshot over the namespace's rows of `retrieval.source`,
+  left-joined to `retrieval.publication` (`s2` = the profile) and to the queued jobs of `retrieval.job` under the
+  profile that have an attempt (`s1` = the profile, `s2` = the state, `attempts` in the body) **[C]** (`RetrievalRows.scala`), with the accounts'
+  preferences as the statement of a semantic query reads them. It reads every version of those rows under the
+  namespace's prefix, as the `scoped` step of every semantic query without id prefixes reads the first two.
+  Measured (9.3): 0.39 s for 100,000 sources at a load of 47, 600,000 rows read.
 - **Chronicle**, its own statement over `ch_sources`, `ch_generations`, `ch_index_profiles`, `ch_owner_targets`
   and, by its unique index, `ch_jobs` (the job of the head revision under the owner's target):
   ```sql
@@ -121,6 +133,29 @@ those whose head is published under it. `failed` and `pending` divide the rest b
 - The four series are of whole sources in the port for every service; what a service counts as a source is its
   probe's, which is the mounting unit's (the coordinator after Q428: Chronicle will count the pieces it embeds,
   which the mockups call passages).
+
+**The shared index's probe (unit VP), settled before its code and built so.** *Where it lives*: beside each store, not in the
+port: `RetrievalReads` has four doubles in Haystack's test tree (`FindKernelTest.scala:55`, `NearestTest.scala:17`,
+`PostgresFindTest.scala:55,76`), so a call added to the port reaches outside `shared/`. What "published under the
+profile at the source's head" means stays the port's (`RetrievalReads.search` states it for `pending`). The probe
+is a call of each store's class, `indexState` (ruled: one name, the `IndexState` of an instant; the `IndexProbe`
+over it is `IndexProbe.memory`, `PostgresRetrieval.probe`, `ClickHouseRetrieval.probe`), and one suite that the
+three run holds it to the port: where every source targets
+the profile, a semantic query whose scope holds them all counts as `pending` what the probe leaves between
+`sources` and `embedded` (after the review, in every state of a namespace: the condition on the target, which
+this paragraph first had, left out the records that were last projected for another profile, among them those search counts as not yet
+embedded). *What a source is to it*: the three services' indexes are account-controlled and
+Blabber's messages expire; a source whose owners do not all allow indexing, or whose expiry has passed, is never
+claimed (`PostgresRetrieval.scala:259`), and counted by eligibility alone it would be `pending` for
+ever. So
+`sources` are the eligible heads that are not expired at the probe's time and, under account control, allowed by
+each owner; the probe takes a clock. *What bounds it*: one
+read-only unit of one statement, which the store ends when it has run for the deadline the probe is made with
+(the loop's `ProbeDeadline`): PostgreSQL's statement timeout, tightened for the transaction, which counts from the
+statement's start after a connection was got; ClickHouse's bound of a `select`, in whole milliseconds, after the
+unit's opening read. Neither is a bound of a whole probe (each store's README says what a probe the loop gave
+up can still hold).
+*None*: `IndexProbe.none` is the mounting unit's; a store's probe needs a profile, and answers numbers or fails.
 
 ## 2. Where it is measured
 
@@ -185,8 +220,8 @@ trait EmbeddingTelemetry { def call(purpose: EmbeddingPurpose): IO[EmbeddingCall
   change of part B outside `shared/`. The services pass `EmbeddingTelemetry.noop` and compile unchanged.
 - `ModelRecorder` (shared, final) is what the services will pass. `recorder.embedding` is its `EmbeddingTelemetry`.
   For the annotation role it has an entry of its own, typed for that role, `recorder.annotation(purpose):
-  IO[AnnotationCall]`, with the same three marks and the closed end `AnnotationCallEnd` (`Completed(inputTokens,
-  outputTokens)`, `Cancelled`, `Failed(code)`): an annotation call has no texts to state, an embedding call no
+  IO[AnnotationCall]`, with the same three marks and the closed end `AnnotationCallEnd` (`Completed(usage)`, the
+  prompt's and the completion's tokens together or none; `Cancelled`, `Failed(code)`): an annotation call has no texts to state, an embedding call no
   completion, and neither can be written for the other. Chronicle calls both (2.4).
 
 ### 2.3 The shared client (`EmbeddingClient.guarded`, `ModelHttp.scala:156-182`)
@@ -545,7 +580,7 @@ README state the answer member by member; this section keeps what was decided an
   answer, a vector, a failure's detail, a writer id. **Not in version 1** (the view's A1, A4): during a hold, the
   times of the last check and of the last match; a time since which the annotation model is in use.
 - **Example answers** (the view's A7): `shared/model-http/src/test/resources/models-answer-examples.json` holds
-  the exact answers of twenty-one named cases; a case of the plane's suite builds each on each store and compares it
+  the exact answers of twenty-two named cases; a case of the plane's suite builds each on each store and compares it
   byte for byte in canonical printing. The names are a contract with the view's unit.
 
 ## 6. What each service must do (V3 to V6), and what this unit holds
@@ -621,7 +656,7 @@ settling 11 minutes after an hour's end, the two deadlines of 5 s, minutes kept 
 | the bound of an answer (5) | `ModelsPlaneBoundsTest` | every series at the greatest number, two processes, every minute of a day: within `MaxAnswerBytes`, also with every number at nineteen digits |
 | one state (4; after the review of step B2) | `PostgresModelReadingsContractTest` | another writer's minute is committed while a range is being read, and while an hour is being settled (a connection of the test tree that runs the commit when the store's first statement over the range is closed): the read's histogram is of the state before, and the hours are read after the settling |
 | no busiest row without an ended call (5; after the review) | `ModelsPlaneContract`, each store | a stored `ended_max` of 0 alone, of the purposes together, and beside a purpose without the series: null in every range; beside a minute in which calls ended, that minute |
-| the example answers (5) | `ModelsPlaneContract`, each store | each of the twenty-one named answers, byte for byte against the file; the file's names and form |
+| the example answers (5) | `ModelsPlaneContract`, each store | each of the twenty-two named answers, byte for byte against the file; the file's names and form |
 
 ## 8. Open, for the coordinator
 
@@ -758,9 +793,42 @@ than the correction changed, so the 24-hour read is not shown to be slower or fa
 both runs, by 23 to 58 ms (in the database 139 ms before, 150 ms after): the rows of the counts now come with the
 empty columns of the other part.
 
+### 9.3 The shared index's probe (unit VP)
+
+A namespace of **100,000 sources** on each store: nine of ten published at their head under the profile; of the
+others one in twenty returned by a failed attempt, one in twenty running, the rest queued; one source in fifty
+expired at the probe's instant; a thousand owners, a source each in turn, one owner in ten with indexing off. Both
+stores told the same numbers: 98,000 sources, 88,000 embedded, 9,500 pending and 500 failed without account
+control; 88,000, 78,000, 9,500 and 500 with it. Seven runs each (on PostgreSQL of the statement in an open
+transaction, on ClickHouse of the whole probe with its opening read), the median with the least and the most; load
+average 37 to 65, so the times are of the order to expect on a busy host **[M]**.
+
+| Store | Without account control | Account-controlled | What it reads |
+|---|---|---|---|
+| PostgreSQL 18.7 (rows written by SQL; 256 MB of shared buffers, no parallel workers) | 207 ms (179 to 241) | 589 ms (580 to 736) | sequential scans of the three tables (9,611 buffers), two hash joins; with account control the rows are kept as a CTE, 980 distinct sets of owners are asked of the preferences (37 µs each) and joined back |
+| ClickHouse 26.10 (rows written as the index writes them, with the versions a projection, a claim, an acceptance and a publication leave) | 358 ms (324 to 534) | 376 ms (326 to 423) | an opening read and one statement: 599,821 rows of `control` (599,922 with the preferences), 173 MB as the server counts them |
+
+**Measured again after the review's correction** (the sources are counted whatever profile they were last
+projected for; a job decides where it is of the profile), on namespaces filled the same way, where both forms do
+the same work, twice. At a load average of about 50, as the first measurement had: PostgreSQL 236 ms (199 to 318)
+without account control and 652 ms (607 to 928) with it, where the earlier statement took 207 ms and 589 ms;
+ClickHouse 387 ms (337 to 478) and 382 ms (347 to 615), where it took 358 ms and 376 ms; the same rows read and
+the same four numbers. At a load of 92 to 125: PostgreSQL 366 ms and 1,231 ms, ClickHouse 449 ms and 578 ms. Both
+are a tenth slower in these runs, which is within what the runs differ by.
+
+Two bounds were found. On PostgreSQL
+the account-controlled probe costs with the distinct sets of owners: with as many owners as sources (100,000, a
+source each) it took **5.1 s** in both measurements (4.6 to 6.0), which is beyond the loop's deadline, where the same sources of a
+thousand owners took 0.6 s; a probe that runs out is a gap in the chart and a line in the log each minute, never
+a number. The cost follows the distinct sets of owners, which can be more than the accounts. The review's other
+statement (the service's preferences read once and joined to the unnested sets) gave equal counts and fewer
+buffer reads with mixed times, and was not taken. And
+the deadline is kept by the server: made with a deadline of 50 ms and of 10 ms, the ClickHouse probe of this
+namespace failed `unit-too-long` after 115 ms and 27 ms.
+
 ## 10. Not established
 
-- Nothing was run on ClickHouse: the cost of its probe, of its minute's unit and of its reads, the bytes a row
+- On ClickHouse only the index's probe was run (9.3). Of a readings' store there: the cost of its minute's unit and of its reads, the bytes a row
   takes in a part, and that its server adds arrays of unequal length element by element (the read would use
   `sumForEach`) are unmeasured.
 - The real sizes: Chronicle's tables are wider than the scratch ones; Manure's and Blabber's numbers of sources
@@ -801,5 +869,7 @@ decided or changed one. "B1" and "B2": the step of part B that builds it.
 - **From the view's design** (unit V2, seven points): `ended_max`, a series a pair, and `range.busiest`; `embedding.rebuilding`, an input of the plane; `marks` are the adoptions that replaced another; the shapes of `from`, `until`, the last point and `earlierTruncated`; two things named as not given in version 1; the example answers in one file that both suites read; nothing else of the view changes the answer (B2).
 - **`busiest` of `all`**: two more series, one a role (`embedding/all/ended_max`, `annotation/all/ended_max`), written by the recorder as the sum of the role's pairs of the minute, because a highest value of sums cannot be derived from the pairs' highest values (B2).
 - **Confirmed of step B1**: the recorder's entry for annotation calls with a closed end of its own; two expiries; the reads as a separate `ModelHistory`; `SettleLateness` 11 minutes, `StopDeadline` 5 s, `ExpiryStepsAPass` 20.
-- **After the review of step B2** (second family; six findings, two corrected in code, three in texts, one the coordinator's own): a read and a settling each see one state of the store, a range in one statement (9.2); `busiest` is null unless a row has a value above 0; `record`'s "all or none" is of a writer's calls made one after another, and no store arbitrates two calls of one writer that run at once; every text of a manifest is given to every reader as the service states it, and whoever writes a manifest puts nothing private into it; `MaxAnswerBytes` bounds the numbers of an answer and its manifests' texts, and the annotation model's texts add their own length; the read's deadline is of each statement, not of an answer; the examples keep their public model names. Two examples were added for the view's unit: `summary/no-embedding-annotation` and `summary/adopted-none`.
+- **A completed annotation call's usage is both numbers or nothing** (after the review of the view's annotation page): `AnnotationCallEnd.Completed(usage: Option[TokenUsage])`, so a call is in `usage_calls` exactly when its input and its output tokens are in the sums; a caller whose provider reported one of the two passes none. The counters of one call are still added one after another, so a call that ends while a drain runs can have them in two minutes.
+- **The shared index's probe (unit VP)**: beside each store and not in the port, because the port has doubles in Haystack's test tree; one call on each store's class, `indexState`, which answers `IndexState` for an instant (in the store's unit of work), and the `IndexProbe` over it (`IndexProbe.memory`, `PostgresRetrieval.probe`, `ClickHouseRetrieval.probe`); `sources` are the records the index is to hold (eligible, not expired at the probe's instant, allowed by each owner under account control, whatever model they were last prepared for: amended after the unit's review, which found that a record last projected for another profile is not absent), so `sources − embedded` is a semantic query's `pending` for a reader of every record, and not every record of a service is a source; the clock is a parameter without a default; the store ends the probe's statement at the deadline the probe is made with; a store's probe needs an index with a profile and answers numbers or fails.
+- **After the review of step B2** (second family; six findings, two corrected in code, three in texts, one the coordinator's own): a read and a settling each see one state of the store, a range in one statement (9.2); `busiest` is null unless a row has a value above 0; `record`'s "all or none" is of a writer's calls made one after another, and no store arbitrates two calls of one writer that run at once; every text of a manifest is given to every reader as the service states it, and whoever writes a manifest puts nothing private into it; `MaxAnswerBytes` bounds the numbers of an answer and its manifests' texts, and the annotation model's texts add their own length; the read's deadline is of each statement, not of an answer; the examples keep their public model names. Two examples were added for the view's unit: `summary/no-embedding-annotation` and `summary/adopted-none`; and a third for its page of the annotation model, `history/24h-annotation-usage-partial` (completed calls that reported no tokens).
 - **After the reviews of step B1**: the mark `left`; the recorder's numbers saturate; the stop writes what waits first; no hour is settled while a minute of it waits in the loop; the probe is asked inside the loop's guard; the two cases of a call's deadline hold in every schedule.
