@@ -6,9 +6,9 @@ import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.{RetrievalError, RetrievalReads, UnavailableReason}
 import java.sql.{Connection, ResultSet}
 
-/** One page of the unified search (`ItemRepository.find`) on the connection of one transaction. Closed templates only,
-  * as [[PostgresSearch]]: the query's literals, the keys and contributions of the nearest sets and the position of a
-  * cursor are bound values.
+/** One page of the unified search (`ItemRepository.find`) on the connection of one transaction that reads one state.
+  * Closed templates only, as [[PostgresSearch]]: the query's literals, the keys and contributions of the nearest sets
+  * and the position of a cursor are bound values.
   *
   * '''Statements.''' For each search text, where the mode reads nearest sets: the index's own statements for each
   * page of its ranking (`Nearest.read` over the index's reads on this connection), and one statement that says of
@@ -16,8 +16,9 @@ import java.sql.{Connection, ResultSet}
   * the page: the nearest sets are joined to the items as bound arrays, a search text is true by its words, by its
   * join or by either, and everything else of the query is compiled as the item search compiles it. In relevance order
   * that statement scores, counts and orders the whole selection and returns the summaries of one page of it; in a
-  * column order it is the item search's statement over that selection. With evidence, one more statement reads the
-  * stored texts of the page's records that matched by their words; no other statement reads a document. */
+  * column order it is the item search's statement over that selection. With evidence, one more statement reads, of
+  * the page's records only, the beginning of each description and the stored texts of those that matched by their
+  * words; no other statement reads a description or a stored text. */
 private[storage] object PostgresFind {
   /** A piece of a statement with the values of its placeholders, in the order of its text. */
   private final case class Part(sql: String, values: Vector[Any])
@@ -38,7 +39,7 @@ private[storage] object PostgresFind {
   private def wordsColumn(text: Int): String = s"lex_$text"
   private def nearestAlias(text: Int): String = s"n_$text"
   /** One code point more than an excerpt has code units: enough to say whether the description goes on. */
-  private val DescriptionColumn = s"left(i.document->>'description',${Evidence.Chars + 1}) AS description"
+  private val DescriptionBeginning = s"left(i.document->>'description',${Evidence.Chars + 1})"
 
   /** The levels at which every statement of a transaction reads the state its first one saw. */
   private val SnapshotLevels = Set(Connection.TRANSACTION_REPEATABLE_READ, Connection.TRANSACTION_SERIALIZABLE)
@@ -96,7 +97,6 @@ private[storage] object PostgresFind {
     }
     val selection = sql"FROM items i LEFT JOIN item_search s USING(project_id,item_id)$joins$words WHERE ${tree(plan.tree)}"
     def flags(of: String): Part = Part.text(if (input.lexical) texts.map(text => s",$of.${wordsColumn(text)}").mkString else "")
-    val described = Part.text(if (input.evidence) "," + DescriptionColumn else "")
     val summary = Part.text(PostgresSearch.summaryColumns)
     val limit = Part.bound(input.limit + 1)
     input.order match {
@@ -106,7 +106,7 @@ private[storage] object PostgresFind {
         val (following, order) = PostgresSearch.keyset(sort, input.after.collect { case FindPosition.Column(at) => at }, context)
         val after = following.fold(Part.text(""))(filter => Part(s" AND ($filter)", context.values.result()))
         val matched = flags("m")
-        sql"SELECT $summary$matched$described $selection$after ORDER BY ${Part.text(order)} LIMIT $limit"
+        sql"SELECT $summary$matched $selection$after ORDER BY ${Part.text(order)} LIMIT $limit"
       case FindOrder.Relevance =>
         val byWords = Part.bound(Score.text(Score.contribution(Score.LexicalRank)))
         val score = Part.join(texts.flatMap { text =>
@@ -124,7 +124,7 @@ private[storage] object PostgresFind {
         val matched = flags("m")
         val matchedOfPage = flags("page")
         sql"""WITH selected AS MATERIALIZED(SELECT i.project_id,i.item_id,i.modified_at$matched,$score AS score $selection)
-          SELECT counted.total,page.score$matchedOfPage,$summary$described
+          SELECT counted.total,page.score$matchedOfPage,$summary
           FROM (SELECT count(*) AS total FROM selected) counted
           LEFT JOIN LATERAL(SELECT * FROM selected$after ORDER BY $order LIMIT $limit) page ON true
           LEFT JOIN items i ON i.project_id=page.project_id AND i.item_id=page.item_id
@@ -132,17 +132,20 @@ private[storage] object PostgresFind {
     }
   }
 
-  /** The stored texts of the current revisions of `keys`. */
-  private def documents(c: Connection, keys: Vector[ItemKey]): Map[ItemKey, String] =
-    if (keys.isEmpty) Map.empty
-    else Sql.rows(c, "SELECT i.project_id,i.item_id,i.document_text FROM items i JOIN unnest(?::text[],?::text[]) AS k(project_id,item_id) ON k.project_id=i.project_id AND k.item_id=i.item_id",
-      Seq(Sql.TextArray(keys.map(_.project)), Sql.TextArray(keys.map(_.item))))(r => ItemKey(r.getString(1), r.getString(2)) -> r.getString(3)).toMap
-
-  /** A row of the page's statement: the summary, the score in relevance order, the first search text the record
-    * matches by its words, and the beginning of the description where evidence is asked for. */
-  private final case class Found(summary: SearchSummary, score: Option[BigDecimal], byWords: Option[Int], description: Option[String]) {
+  /** A row of the page's statement: the summary, the score in relevance order, and the first search text the record
+    * matches by its words. */
+  private final case class Found(summary: SearchSummary, score: Option[BigDecimal], byWords: Option[Int]) {
     def key: ItemKey = ItemKey(summary.project, summary.item)
   }
+  /** What evidence shows of a record beside its hit: the beginning of its description and, for one that matched by
+    * its words, its stored text. */
+  private final case class Shown(description: String, document: Option[String])
+  private def shown(c: Connection, rows: Vector[Found]): Map[ItemKey, Shown] =
+    if (rows.isEmpty) Map.empty
+    else Sql.rows(c, s"SELECT i.project_id,i.item_id,$DescriptionBeginning,CASE WHEN k.by_words THEN i.document_text END FROM items i JOIN unnest(?::text[],?::text[],?::boolean[]) AS k(project_id,item_id,by_words) ON k.project_id=i.project_id AND k.item_id=i.item_id",
+      Seq(Sql.TextArray(rows.map(_.key.project)), Sql.TextArray(rows.map(_.key.item)), Sql.TextArray(rows.map(_.byWords.nonEmpty.toString)))) { r =>
+        ItemKey(r.getString(1), r.getString(2)) -> Shown(r.getString(3), Option(r.getString(4)))
+      }.toMap
 
   /** `c`: the connection of a transaction at one snapshot; any other is refused before anything is read. `index`: the
     * reads of the index the items are projected into, on `c`; none for a repository that projects into none. `policy`:
@@ -155,21 +158,18 @@ private[storage] object PostgresFind {
     val statement = page(input, sets, policy)
     val scored = input.order == FindOrder.Relevance
     def found(r: ResultSet): Found = Found(PostgresSearch.summary(r), Option.when(scored)(BigDecimal(r.getBigDecimal("score"))),
-      if (input.lexical) plan.texts.map(_.number).find(text => r.getBoolean(wordsColumn(text))) else None,
-      Option.when(input.evidence)(r.getString("description")))
+      if (input.lexical) plan.texts.map(_.number).find(text => r.getBoolean(wordsColumn(text))) else None)
     val (rows, total) = if (scored) {
       val read = Sql.rows(c, statement.sql, statement.values)(r => r.getLong("total") -> Option.when(r.getString("project_id") != null)(found(r)))
       (read.flatMap(_._2), Some(read.head._1))
     } else (Sql.rows(c, statement.sql, statement.values)(found), None)
-    val shown = rows.take(input.limit)
-    val texts = if (input.evidence) documents(c, shown.filter(_.byWords.nonEmpty).map(_.key)) else Map.empty[ItemKey, String]
-    FindPage(shown.map { row =>
-      val entries = if (!input.evidence) Vector.empty[Evidence] else {
-        val byWords = row.byWords.map(text => Evidence.words(DocumentCodec.decodeStored(texts(row.key)), row.summary.revision, plan.texts(text)))
-        val byMeaning = members.iterator.flatMap(_.get(row.key)).nextOption().map(Evidence.meaning)
-        byWords.toVector ++ byMeaning
-      }
-      FindRow(row.summary, row.score, row.description.map(Evidence.description), entries)
+    val onPage = rows.take(input.limit)
+    val evidence = Option.when(input.evidence)(shown(c, onPage))
+    FindPage(onPage.map { row =>
+      val record = evidence.map(_(row.key))
+      val byWords = for (of <- record; text <- row.byWords) yield Evidence.words(DocumentCodec.decodeStored(of.document.get), row.summary.revision, plan.texts(text))
+      val byMeaning = record.flatMap(_ => members.iterator.flatMap(_.get(row.key)).nextOption()).map(Evidence.meaning)
+      FindRow(row.summary, row.score, record.map(of => Evidence.description(of.description)), byWords.toVector ++ byMeaning)
     }, rows.length > input.limit, total, sets.map(_.pending).maxOption.getOrElse(0L))
   }
 }
