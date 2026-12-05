@@ -221,3 +221,18 @@ test("Chronicle has its place between Historian and Compaction, in their group",
   assert.ok(PONY_ORDER.historian < PONY_ORDER.chronicle && PONY_ORDER.chronicle < PONY_ORDER.compaction);
   assert.equal(Math.floor(PONY_ORDER.chronicle / PONY_GROUP_SPAN), Math.floor(PONY_ORDER.historian / PONY_GROUP_SPAN));
 });
+
+// `map` and `flatMap` skip the empty slots of an array: unchecked, a hole would pass as a list of fewer items.
+test("a list with a hole is malformed: an entry with such actions is refused, and so is a summary with such actions or facts", () => {
+  const status = { key: PONY_ENTER, label: "status", command: "chronicle" };
+  const pause = { key: "p", label: "pause uploads", command: "chronicle pause" };
+  const holed = [status, , pause];
+  const state = { text: "on", state: "ok" };
+  assert.throws(() => checkPonyEntry<Context>({ ...entry("chronicle", 225), actions: Array(1) }), /Pony entry "chronicle": actions\[0\] is missing/);
+  assert.throws(() => checkPonyEntry<Context>({ ...entry("chronicle", 225), actions: holed }), /Pony entry "chronicle": actions\[1\] is missing/);
+  assert.throws(() => checkPonySummary({ state, facts: [], actions: Array(1) }), /summary\.actions\[0\] is missing/);
+  assert.throws(() => checkPonySummary({ state, facts: [], actions: holed }), /summary\.actions\[1\] is missing/);
+  assert.throws(() => checkPonySummary({ state, facts: Array(2) }), /summary\.facts\[0\] is missing/);
+  assert.throws(() => checkPonySummary({ state, facts: [[{ label: "Queue", value: Array(1) }]] }), /summary\.facts\[0\]\[0\]\.value\[0\] is missing/);
+  assert.deepEqual(checkPonySummary({ state, facts: [], actions: [status, pause] }).actions, [status, pause]);
+});
