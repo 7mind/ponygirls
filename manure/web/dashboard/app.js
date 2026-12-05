@@ -122,6 +122,8 @@ function expressionInput(input, list, change, compositionChange) {
   var listError = false;
   var observer = null;
   var view = null;
+  // The navigation entry marked last (null: none, as before the first marking and on an account page).
+  var markedNav = null;
   // Where the catalogue was left (rows stay cached): restored on return, keyed by the applied query.
   var listPlace = null;
   var detailFromList = false;
@@ -306,7 +308,24 @@ function expressionInput(input, list, change, compositionChange) {
       if (link.dataset.nav === current) { link.setAttribute("aria-current", "page"); }
       else { link.removeAttribute("aria-current"); }
     });
+    // The strip follows the current entry, not the address: a marking that keeps the entry (an expression applied, an
+    // artifact opened from its list) leaves the strip where the reader scrolled it.
+    if (current !== markedNav) { markedNav = current; showCurrentNav(); }
   }
+  // The navigation is a strip that scrolls sideways where it does not fit (components.css): scrolls the strip, and only the
+  // strip, as far as it takes for its current entry to stand inside the part that shows (scrollIntoView scrolls the
+  // document as well, wherever the reader can scroll it sideways).
+  function showCurrentNav() {
+    var strip = $("main-nav"), entry = strip.querySelector('[aria-current="page"]');
+    if (entry === null) { return; }
+    var shownFrom = strip.getBoundingClientRect().left + strip.clientLeft, box = entry.getBoundingClientRect();
+    // How far the entry starts before the shown part (negative) and ends beyond it (positive), in the whole pixels of a scroll offset.
+    var before = Math.floor(box.left - shownFrom), beyond = Math.ceil(box.right - shownFrom - strip.clientWidth);
+    // An entry wider than the strip shows its start.
+    strip.scrollLeft += Math.min(before, Math.max(beyond, 0));
+  }
+  // The same when the strip's own box changes: a window that becomes narrow (a phone turned) makes it scroll without any marking.
+  new ResizeObserver(showCurrentNav).observe($("main-nav"));
   // Each navigation entry (and the brand, for the catalogue) returns to the expression last applied in its own view, not
   // to an empty one; the presentation switch leads to the other view with the applied expression.
   function updateListLinks() {
