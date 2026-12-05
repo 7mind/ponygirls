@@ -142,7 +142,8 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
   recorded floor (`shared/clickhouse-runtime/README.md`, "Every read checks the floor"): one statement more after
   each statement over declared tables and after each read of staged rows, here and wherever this README counts
   the index's own statements; a read of keys or of a range of keys carries the check in itself. And a unit that
-  records a stage, as `putAll` and `put` do for a head's chunks, reads the engine's own row once, the stage floor
+  records a stage whose age passes, as `putAll` and `put` do for a head's chunks, reads the engine's own row,
+  the stage floor
   of its head ("The stage floor" there; `ClickHouseProjectedAgainSuite` has that read after the unit's first
   staged `INSERT`). **A poll that finds nothing due** sends the opening read and the statement (with the engine's
   read of the floor after it, three statements on the wire), and no block: it takes no slot of the log. The same

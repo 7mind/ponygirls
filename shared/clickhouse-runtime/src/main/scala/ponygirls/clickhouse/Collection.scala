@@ -657,7 +657,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     *
     * This choice decides what is useful, never what is safe. Chosen too late, rows that nothing names stay longer.
     * Chosen too early for a writer whose staging horizon is longer than this pass's, that writer is refused a stage
-    * it would have recorded ([[StageTooOld]]), and stages its rows again. A writer that had recorded the stage at
+    * it would have recorded ([[StageTooOld]]). A writer that had recorded the stage at
     * a head below the pass's slot, and whose block the server publishes late, is refused nothing where it records:
     * its block finds its slot taken and is dropped while that slot's token is retained, and what its caller is told
     * depends on what resolved the call: `conflict-with-writer` where the block was acknowledged and a read of the

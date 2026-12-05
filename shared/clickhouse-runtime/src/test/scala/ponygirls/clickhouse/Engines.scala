@@ -19,7 +19,7 @@ object Engines {
   /** The same over a given wire and time. */
   def over(db: TestDatabase, units: UnitLimits, wire: Wire, pace: Pace): Resource[IO, ClickHouseEngine] =
     ClickHouseEngine.over(wire, config(db, units), pace).evalTap(_.createTables(Nil))
-  /** An engine whose `control` has a deduplication window of `window` blocks, over a given wire: for the cases in
+  /** An engine whose `control` has a deduplication window of `window` entries, over a given wire: for the cases in
     * which a slot's token leaves the window (`ClickHouseEngine.over`; production's window is no configuration). */
   def narrow(db: TestDatabase, units: UnitLimits, wire: Wire, window: Int): Resource[IO, ClickHouseEngine] =
     ClickHouseEngine.over(wire, config(db, units), Pace.system, window).evalTap(_.createTables(Nil))
