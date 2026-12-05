@@ -114,6 +114,12 @@ identity of what the operation serves comes from, in one of two ways, and never 
   id (`X-Embedding-Space`). The manifest URL has the scheme, host and port of the
   operation URL, since the operation's credential is sent to it.
 
+**From the Nix modules.** The option `retrieval.embedding` of `smind.services.haystack` (NixOS) and of
+`smind.hm.services.agentic.haystack` (Home Manager) takes either kind: the seven options of the space, or
+`manifestUrl` with the seven left unset. The modules refuse both at once and neither at evaluation and render only
+the keys of the block's kind. A changed identity of either kind is adopted at the server's next start, and every
+item is embedded again ("The embedding identity").
+
 Chunk bytes plus document prefix must fit maxInputBytes: of a declared prefix this is
 checked where the configuration is read, of a reported one at the start that learns it,
 with the same fault. No provider is invoked

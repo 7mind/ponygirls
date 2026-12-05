@@ -831,7 +831,11 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   readiness unit. Migrations depend on database/setup readiness, not model services.
   `passwords.NAME` can derive `credentials/NAME.pbkdf2` from an explicit runtime
   password and nonsecret revision file. Annotation/embedding endpoints, users,
-  tokens and any model/GPU services remain consumer choices. `serverDependencies`
+  tokens and any model/GPU services remain consumer choices; `settings.embedding`
+  is the server's own block, which declares its embedding identity or names
+  the embedding server's manifest (`manifestUrl`), as
+  [Chronicle's operations guide](chronicle/docs/operations.md) describes under
+  "The embedding identity". `serverDependencies`
   joins separately managed user units with restart propagation. The generated
   `config.lib.ponygirls.chronicleServer.{proxyHttpConfig,proxyLocations}` fragments
   can be included by an independently configured nginx listener.
