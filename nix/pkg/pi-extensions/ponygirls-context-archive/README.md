@@ -194,6 +194,9 @@ accept some of them; the model then no longer sees that older reasoning.
 
 No message of the request or of the session is changed: the request gets
 copies of the stripped answers, with their text and tool calls as they are.
+An answer that another handler has made something other than plain data
+(another prototype, or an own property that is not enumerable or is keyed by a
+symbol) keeps its blocks: a copy might not hold all of it.
 
 - It applies only while the archive is ON: `/context-archive off` sends every
   thinking block again, and so does a settings fault.
