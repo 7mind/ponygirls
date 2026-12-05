@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Embeds one table of texts of a run with one model and keeps the vectors as 2-byte floats:
 <data-dir>/runs/<run>/vectors/<model>/<table>.f16.npy, one row per line of the table, in the table's order,
-normalised, at the model's full width. Narrower arms are cut from these vectors at ranking time.
+normalised, at the model's full width. Narrower arms are cut from these vectors at ranking time. `--store f32`
+keeps 4-byte floats instead (<table>.f32.npy): what the model returned, for the comparison of the two forms.
 
 The text goes through the model's tokenizer and its transformer, then the pooling the model's own configuration
 names (mean over the tokens, or the last token) in 4-byte floats, then normalisation. The model's multimodal
@@ -33,6 +34,7 @@ import benchmark_eval
 import store
 
 BLOCK = 8192
+STORED = {"f16": numpy.float16, "f32": numpy.float32}
 # The most tokens (longest text of the batch times the batch's size) one forward pass holds.
 BATCH_TOKENS = {"gemma": 96000, "reference": 24000}
 SELF_CHECK = ["How does the indexing worker renew its lease?", "def cut(vector, width):\n    return vector[:width]",
@@ -56,9 +58,9 @@ def table_texts(path, shard, shards):
     return texts, index + 1
 
 
-def shard_paths(directory, table, shard, shards):
+def shard_paths(directory, table, shard, shards, form):
     stem = os.path.join(directory, "%s.shard-%d-of-%d" % (table, shard, shards))
-    return stem + ".f16.npy", stem + ".progress.json"
+    return stem + ".%s.npy" % form, stem + ".%s.progress.json" % form
 
 
 class Encoder:
@@ -131,12 +133,12 @@ def embed(arguments, directory, table_path):
     print("self-check: lowest cosine with sentence-transformers %.6f" % agreement, flush=True)
     if agreement < SELF_CHECK_MIN_COSINE:
         raise SystemExit("refused: this path and sentence-transformers disagree")
-    vectors_path, progress_path = shard_paths(directory, arguments.table, arguments.shard, arguments.shards)
+    vectors_path, progress_path = shard_paths(directory, arguments.table, arguments.shard, arguments.shards, arguments.store)
     progress = store.read_json(progress_path) if os.path.exists(progress_path) else None
     if progress is not None and (progress["texts"], progress["width"], progress["model_path"]) != (len(texts), width, arguments.model_path):
         raise SystemExit("refused: the shard's earlier progress is of another table or model")
     if progress is None:
-        vectors = numpy.lib.format.open_memmap(vectors_path, mode="w+", dtype=numpy.float16, shape=(len(texts), width))
+        vectors = numpy.lib.format.open_memmap(vectors_path, mode="w+", dtype=STORED[arguments.store], shape=(len(texts), width))
         progress = {"texts": len(texts), "table_lines": total, "width": width, "model_path": arguments.model_path, "blocks_done": 0,
                     "complete": False, "seconds": 0.0, "longest_tokens": 0, "self_check_cosine": agreement}
     else:
@@ -145,7 +147,7 @@ def embed(arguments, directory, table_path):
     for number, block in enumerate(blocks):
         if number < progress["blocks_done"]:
             continue
-        vectors[block] = encoder.encode([prompt + texts[index] for index in block]).numpy().astype(numpy.float16)
+        vectors[block] = encoder.encode([prompt + texts[index] for index in block]).numpy().astype(STORED[arguments.store])
         vectors.flush()
         progress.update({"blocks_done": number + 1, "seconds": progress["seconds"] + time.monotonic() - started,
                          "longest_tokens": max(progress["longest_tokens"], encoder.longest)})
@@ -159,15 +161,15 @@ def embed(arguments, directory, table_path):
 def merge(arguments, directory):
     parts = []
     for shard in range(arguments.shards):
-        vectors_path, progress_path = shard_paths(directory, arguments.table, shard, arguments.shards)
+        vectors_path, progress_path = shard_paths(directory, arguments.table, shard, arguments.shards, arguments.store)
         if not os.path.exists(progress_path) or not store.read_json(progress_path)["complete"]:
             raise SystemExit("refused: shard %d is not complete" % shard)
         parts.append((numpy.load(vectors_path, mmap_mode="r"), store.read_json(progress_path)))
     total, width = parts[0][1]["table_lines"], parts[0][1]["width"]
     if sum(len(part) for part, _ in parts) != total or any(progress["width"] != width for _, progress in parts):
         raise SystemExit("refused: the shards do not make up the table")
-    path = os.path.join(directory, arguments.table + ".f16.npy")
-    merged = numpy.lib.format.open_memmap(path + ".tmp", mode="w+", dtype=numpy.float16, shape=(total, width))
+    path = os.path.join(directory, arguments.table + ".%s.npy" % arguments.store)
+    merged = numpy.lib.format.open_memmap(path + ".tmp", mode="w+", dtype=STORED[arguments.store], shape=(total, width))
     for shard, (part, _) in enumerate(parts):
         merged[shard::arguments.shards] = part
     merged.flush()
@@ -175,16 +177,16 @@ def merge(arguments, directory):
     os.replace(path + ".tmp", path)
     check = numpy.load(path, mmap_mode="r")
     norms = numpy.linalg.norm(numpy.asarray(check[:: max(1, total // 20000)], dtype=numpy.float32), axis=1)
-    record = {"table": arguments.table, "model_path": arguments.model_path, "family": arguments.family, "kind": arguments.kind, "rows": total,
+    record = {"table": arguments.table, "stored_as": arguments.store, "model_path": arguments.model_path, "family": arguments.family, "kind": arguments.kind, "rows": total,
               "width": width, "shards": arguments.shards, "gpu_seconds": round(sum(progress["seconds"] for _, progress in parts), 1),
               "longest_tokens": max(progress["longest_tokens"] for _, progress in parts),
               "self_check_cosine_min": min(progress["self_check_cosine"] for _, progress in parts),
               "norm_min": float(norms.min()), "norm_max": float(norms.max()), "bytes": os.path.getsize(path)}
     if not (0.99 < record["norm_min"] and record["norm_max"] < 1.01):
         raise SystemExit("refused: merged vectors are not normalised (a shard read back wrong?)")
-    store.write_json(os.path.join(directory, arguments.table + ".json"), record)
+    store.write_json(os.path.join(directory, arguments.table + (".json" if arguments.store == "f16" else ".%s.json" % arguments.store)), record)
     for shard in range(arguments.shards):
-        for stale in shard_paths(directory, arguments.table, shard, arguments.shards):
+        for stale in shard_paths(directory, arguments.table, shard, arguments.shards, arguments.store):
             os.remove(stale)
     print(json.dumps(record))
 
@@ -200,6 +202,7 @@ def main():
     parser.add_argument("--kind", required=True, choices=["document", "query"])
     parser.add_argument("--shards", required=True, type=int)
     parser.add_argument("--shard", required=True, type=int, help="the shard to embed; -1 with --merge")
+    parser.add_argument("--store", required=True, choices=sorted(STORED))
     parser.add_argument("--merge", action="store_true")
     arguments = parser.parse_args()
     run = os.path.join(store.require_data_dir(arguments.data_dir), "runs", arguments.run)

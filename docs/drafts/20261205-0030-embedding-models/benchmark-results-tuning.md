@@ -272,9 +272,9 @@ in the tables above); difference, interval and number of queries:
 - T's queries were asked of Haystack and are run on Chronicle's corpus; Haystack's queries are longer (median 111
   bytes over the dataset) than Chronicle's own (25 bytes). T is not a confirmation of R. On nDCG@10 T's difference
   lies inside R's interval for eg2-512 (R +0.32, T −1.06: the signs differ), and with the same sign for
-  eg2-128>768, student-768 and student-512. They differ for eg2-256 and eg2-128>256 (R about +2, T about −4.4), for student-256 and student-128 (R +7.7 and
-  +8.2; T +0.8 and −2.6), and in size for eg2-128 (R −6.7, T −13.3) and the reference (R +23.0, T +12.3): for these
-  T's difference lies outside R's interval.
+  eg2-128>768, student-768 and student-512. They differ for eg2-256 and eg2-128>256 (R about +2, T about −4.4), for
+  student-256 and student-128 (R +7.7 and +8.2; T +0.8 and −2.6), and in size for eg2-128 (R −6.7, T −13.3) and the
+  reference (R +23.0, T +12.3): for these T's difference lies outside R's interval.
 - The corpus is a sample of 3,953 of about 12,400 sessions. What the differences between arms are on the full
   archive, this run does not show.
 - The student and the reference keep 41 to 51 % and 25 to 37 % of the stock model's top 10 on Chronicle's slices.
