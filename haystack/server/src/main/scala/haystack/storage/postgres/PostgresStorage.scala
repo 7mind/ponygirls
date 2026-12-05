@@ -2,10 +2,10 @@ package haystack.storage.postgres
 
 import cats.effect.IO
 import haystack.retrieval.ProjectionPolicy
-import haystack.storage.{ExportView, HaystackStorage, PieceBounds, Retirement, StoreExport, StoreRetirement, StoreStanding}
-import ponygirls.auth.{AccountStorage, ConnectionTransactions, IdentityHistory, IndexingPolicy, IndexingService, SharedAccountStorage}
-import ponygirls.retrieval.{CandidatePolicy, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions, SemanticScan}
+import haystack.storage.{ExportView, HaystackStorage, IndexManifests, PieceBounds, Retirement, StoreExport, StoreRetirement, StoreStanding}
+import ponygirls.auth.{AccountStorage, ConnectionTransactions, IdentityHistory, IndexingPolicy, IndexingPreferenceSql, IndexingService, SharedAccountStorage}
+import ponygirls.retrieval.{AdoptedManifest, CandidatePolicy, ManifestLedger, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresRetrieval, RetrievalTransactions, SemanticScan}
 import ponygirls.runtime.JdbcDatabase
 import java.sql.Connection
 import scala.util.Using
@@ -32,7 +32,7 @@ private final class HaystackIdentityHistory(c:Connection,fingerprints:IdentityHi
   * `retrieval`: the index of the database that commits project into under `policy`. `indexing`: the policy that binds
   * the free-text atoms of the item search to the accounts' preferences; none leaves them unbound. */
 final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, retrieval: PostgresRetrieval, indexing: Option[IndexingPolicy])
-    extends HaystackStorage with StoreExport with StoreRetirement {
+    extends HaystackStorage with StoreExport with StoreRetirement with IndexManifests {
   private def units(transactions: JdbcDatabase): RetrievalStore = retrieval.units(new RetrievalTransactions {
     def transaction[A](run: Connection => A): IO[A] = transactions.transaction(run)
   })
@@ -44,6 +44,23 @@ final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, re
   def migrate(activityProjectId: String): IO[Unit] = Migrations.initialize(database, activityProjectId)
   /** The migrations of the index, then every item in key order, each in a transaction of its own under the item's lock. */
   def initializeProjection: IO[Unit] = items.initializeProjection()
+  /** The manifests adopted for the index's namespace are the rows of the adapter's own ledger table
+    * (`PostgresManifestLedger`). One transaction, on the request admission of the pool: it brings the adapter's
+    * tables up to date (`PostgresRetrieval.migrate`, which the start of the index finds done) and reads the last
+    * adoption; it creates the preferences' table first, as the start of the account-controlled index does, so that
+    * every transaction takes the preferences' lock before the adapter's. */
+  def saved: IO[Option[AdoptedManifest]] = database.transaction { c =>
+    IndexingPreferenceSql.initialize(c)
+    PostgresRetrieval.migrate(c)
+    PostgresStorage.manifests.on(c).current
+  }
+  /** The unit is the transaction that initializes the index (its migrations, the profile's row, its vector index).
+    * It begins under the schema lock with the check `migrate` made of the store's ledger, so a store that was
+    * retired while the start asked its embedding service is refused here as a fresh start refuses it, and a
+    * retirement that comes later waits until the transaction has ended. `record` is given the ledger on that
+    * transaction's connection after the index is initialized, under the adapter's lock, which makes starts run one
+    * after another, and under the ledger's own once it adopts. */
+  def openIndex(record: ManifestLedger => Unit): IO[IO[Unit]] = items.openProjection(c => record(PostgresStorage.manifests.on(c)))
   /** One transaction of `database` that only reads, at one snapshot, for as long as `work` runs ([[PostgresExport]]):
     * it holds one connection of the pool and changes nothing, neither a row nor the layout. */
   def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] = PostgresExport.open(database, bounds, items.decodeOutcome)(work)
@@ -58,6 +75,8 @@ object PostgresStorage {
     * tables, with the adaptive semantic scan, and the item search bound to the same preferences. */
   def apply(database: JdbcDatabase, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): PostgresStorage =
     new PostgresStorage(database, policy, new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)), Some(indexing))
+  /** The ledger of the manifests adopted for Haystack's index: the adapter's own table, the index's namespace. */
+  private val manifests = new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, HaystackStorage.IndexNamespace)
   /** The shared account tables in Haystack's transactions, with Haystack's retained identities. Reuses the
     * application's connection admission and transaction owner. */
   def accounts(database: JdbcDatabase): AccountStorage =

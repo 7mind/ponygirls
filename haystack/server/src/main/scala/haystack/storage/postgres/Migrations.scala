@@ -92,6 +92,19 @@ object Migrations {
     }
   }
   private def recorded(c: Connection): Set[String] = Sql.rows(c,"SELECT version FROM schema_migrations")(_.getString(1)).toSet
+  /** What a start refuses a database for: its ledger holds a row that is none of this binary's migrations (it was
+    * retired, or another build laid it out). */
+  private def refuseUnknown(c: Connection, applied: Set[String]): Unit = if (!applied.subsetOf(versions.toSet)) throw refusal(c,applied -- versions)
+  /** A start's check of the ledger made again, in the transaction `c` in which a server opens its index: the database
+    * is still a server's to write, or the transaction is refused with what [[initialize]] refuses such a database
+    * with. It takes the schema lock, which [[retire]] and [[restore]] take and which lasts until the transaction
+    * ends: a retirement has committed before the lock was given and is read here, or it waits until the index is
+    * open. The ledger is read as it is after the lock was given (READ COMMITTED, the level of the services' units).
+    * After [[initialize]], whose tables it reads. */
+  private[postgres] def serverOwned(c: Connection): Unit = {
+    Sql.lock(c,"haystack/migrate/",Vector("schema"))
+    refuseUnknown(c,recorded(c))
+  }
   /** Retires the database for `retirement.successor`: the one row, in one transaction under the schema lock a start
     * takes, so that a start has read the ledger before it or is refused by it. A database that holds the same row
     * is left as it is; one that is retired otherwise, or is not laid out as this binary reads it, is refused, and
@@ -137,7 +150,7 @@ object Migrations {
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
     val exists = Sql.rows(c,"SELECT to_regclass('schema_migrations') IS NOT NULL")(_.getBoolean(1)).head
     val applied = if (exists) Sql.rows(c,"SELECT version FROM schema_migrations")(_.getString(1)).toSet else Set.empty[String]
-    if (!applied.subsetOf(versions.toSet)) throw refusal(c,applied -- versions)
+    refuseUnknown(c,applied)
     versions.filterNot(applied).foreach { version =>
       val resource = Option(getClass.getResourceAsStream("/" + version + ".sql")).getOrElse(throw Fault("config","missing migration resource"))
       val sql = try new String(resource.readAllBytes(),StandardCharsets.UTF_8) finally resource.close()
