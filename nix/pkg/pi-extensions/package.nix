@@ -1,7 +1,7 @@
 # The ponygirls pi extensions as one tree, so each extension resolves the
 # shared libraries through ./node_modules and pi lists the
 # extensions by their own names instead of store-path hashes.
-{ lib, runCommand, runCommandCC, stdenv, typescript, ponygirls-pi-ui, ponygirls-pi-settings }:
+{ lib, runCommand, runCommandCC, stdenv, typescript, ponygirls-pi-ui, ponygirls-pi-settings, ponygirls-pi-search }:
 let
   chronicleApi = import ./chronicle-api.nix { inherit runCommand typescript; };
   blabberApi = import ./blabber-api.nix { inherit runCommand typescript; };
@@ -9,7 +9,7 @@ in
 (if stdenv.hostPlatform.isDarwin then runCommandCC else runCommand) "ponygirls-pi-extensions" {
   src = lib.cleanSourceWith {
     src = ./.;
-    filter = path: _type: !(lib.hasSuffix "/node_modules" path) && !(builtins.elem (baseNameOf path) [ "ponygirls-pi-ui" "ponygirls-pi-settings" ]);
+    filter = path: _type: !(lib.hasSuffix "/node_modules" path) && !(builtins.elem (baseNameOf path) [ "ponygirls-pi-ui" "ponygirls-pi-settings" "ponygirls-pi-search" ]);
   };
 } ''
   cp -r $src $out
@@ -20,6 +20,7 @@ in
   mkdir -p $out/node_modules/@ponygirls
   ln -s ${ponygirls-pi-ui} $out/node_modules/@ponygirls/pi-ui
   ln -s ${ponygirls-pi-settings} $out/node_modules/@ponygirls/pi-settings
+  ln -s ${ponygirls-pi-search} $out/node_modules/@ponygirls/pi-search
   ln -s ${chronicleApi} $out/node_modules/@ponygirls/chronicle-api
   ln -s ${blabberApi} $out/node_modules/@ponygirls/blabber-api
 ''
