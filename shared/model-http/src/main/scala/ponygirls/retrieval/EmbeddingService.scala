@@ -89,8 +89,9 @@ trait ManifestLedgerStore {
 enum ManifestEvent {
   /** At start: the service reports the manifest adopted last. */
   case Kept(id: String)
-  /** At start: `manifest` is adopted in place of the manifest of id `replaced` (None: the first adoption). Everything
-    * the index holds is embedded again by the service's projection at start. */
+  /** At start: `manifest` is adopted in place of the manifest of id `replaced` (None: the first adoption). What the
+    * index holds under another embedding space is embedded again by the service's projection at start; a first
+    * adoption of the space the index was built under already (a service that declared it before) embeds nothing. */
   case Adopted(replaced: Option[String],manifest: EmbeddingManifest)
   /** At start, or while running: the service could not be asked (`code`); the manifest of `id` stays bound. */
   case Unverified(id: String,code: String)
@@ -101,7 +102,7 @@ enum ManifestEvent {
   case Restored(id: String)
   def line: String = this match {
     case Kept(id) => s"embedding manifest kept id=$id"
-    case Adopted(replaced,manifest) => s"embedding manifest adopted id=${manifest.id} model=${manifest.space.model} revision=${manifest.space.revision} dimensions=${manifest.space.dimensions} replaced=${replaced.getOrElse("none")}: everything is embedded again"
+    case Adopted(replaced,manifest) => s"embedding manifest adopted id=${manifest.id} model=${manifest.space.model} revision=${manifest.space.revision} dimensions=${manifest.space.dimensions} replaced=${replaced.getOrElse("none")}: what the index holds under another embedding space is embedded again"
     case Unverified(id,code) => s"embedding manifest unverified id=$id code=$code: the saved manifest stays bound"
     case Changed(bound,reported) => s"embedding service reports another manifest bound=$bound reported=${reported.id} model=${reported.space.model} revision=${reported.space.revision} dimensions=${reported.space.dimensions}: embedding is held; restart to adopt"
     case Restored(id) => s"embedding manifest verified again id=$id"
@@ -113,7 +114,8 @@ enum Adoption {
   /** The service reports the saved manifest: nothing changes. */
   case Kept(manifest: EmbeddingManifest)
   /** The service reports a manifest of another id than the saved one, or nothing was saved: it is adopted, and what
-    * the index holds is embedded again. */
+    * the index holds under another embedding space is embedded again (the index decides that by the profile each
+    * source targets, not this decision). */
   case Adopted(manifest: EmbeddingManifest,replaced: Option[EmbeddingManifest])
   /** The service could not be asked and a manifest is saved: the start goes on with it, unverified. */
   case Unverified(manifest: EmbeddingManifest,code: String)
