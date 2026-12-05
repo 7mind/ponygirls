@@ -511,11 +511,11 @@ its place.
   mockups").
 - The answer's final shape: read from V1's README and example answers at commits `fdd56b75f` and `ea8f78e41` of
   `agent/em-v1`, and since then from the campaign's line: the file of example answers exists once, with the plane
-  (21 cases), and the harness and the check read it there.
-- "Model: Annotation" (O2) is built as the mockups' `chronicle-models-annotation.html` draws it. The plane's example
-  answers have no history in which annotation calls completed without reporting their tokens
-  (`history/24h-annotation-usage-partial` is asked of its author): that state is held by unit cases on the mockup's
-  data, edited, and has no browser scenario yet.
+  (22 cases), and the harness and the check read it there.
+- "Model: Annotation" (O2) is built as the mockups' `chronicle-models-annotation.html` draws it. The state in which
+  annotation calls completed without reporting their tokens is held by unit cases on the mockup's data, edited, and
+  by the scenario `state-annotation-usage-partial` on the plane's own example
+  `history/24h-annotation-usage-partial`, whose browser case takes every expected figure from the example file.
 - What Haystack, Manure and Blabber answer to a semantic search while a change is worked off, and whether the hold's
   "Word search continues" holds for each. How Blabber's account page scrolls over a room page. Whether a host
   re-renders the parent of the routed outlet in a way that drops `data-models-open` (not tried).
@@ -581,5 +581,8 @@ The coordinator's, of 2026-12-05 (`unit-V2-partB.md` of the campaign, and its me
   wide as their content and a header wraps (the mockups' one open table has equal columns). The annotation model's
   Throughput table is headed "Calls", "Reported", "Tokens", "Per second". The audit opens every "Data" of every
   scenario at the three widths.
+- **With the plane's example of partly reported tokens** (`history/24h-annotation-usage-partial`, the scenario owed
+  since the review). At 390 px its audit found the legend's sentence "… of the calls that reported their tokens" wider
+  than the card (a legend item did not wrap): an item now wraps where the card is narrower than it.
 - **The author's own choices** marked "(mine; …)" stand, with two notes: an age is counted against the answer's `at`
   and changes when an answer arrives; the selected range is not in the address.
