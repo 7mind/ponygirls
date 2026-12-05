@@ -8,6 +8,10 @@
 --   psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/build-036-search-words.sql
 --   psql -X -q -v ON_ERROR_STOP=1 -c 'SET ROLE <owner>' -f chronicle/scripts/build-036-search-words.sql    (an admin session)
 --   psql -X -q -v ON_ERROR_STOP=1 -v from=<uuid> -v until=<uuid> -f …    (only the lists of the search rows with from < id < until)
+-- Only so, with -f in a session of its own: a failure then ends the session and with it the start lock of step 2. Run
+-- from an open interactive session (\i), a failure in step 2 returns to the prompt with the lock still held, and a
+-- second run in that session takes it a second time and gives it back once: it stays held through the batches and
+-- until that session ends, and every start of a release fails at its lock timeout meanwhile.
 -- It works in the schema where its session makes relations (current_schema()), as a start does.
 --
 -- Steps. (1) A preflight that reads only and creates nothing: the range, the role, the server (PostgreSQL 18, Unicode
