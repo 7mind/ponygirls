@@ -315,16 +315,30 @@ export function useRouteState<T>(slot: RouteSlot<T>, key: string): [T, Dispatch<
  * the state; a state change rewrites the fragment (replace). In-app links to a view carry its retained parameters
  * (App's masthead), so they change nothing. The last fragment seen is kept in the owner's route cache: a view
  * remounted after a reconnect does not re-apply a fragment its state has since dropped. Drafts are not parameters.
+ *
+ * `hiddenChange` says which side wins when the view's state changed while the view was hidden and the view is then shown
+ * at the address it saw last (see HiddenStateChange).
  */
 const SEEN_FRAGMENT = routeSlot<string | null>('route-sync', () => null);
-export function useRouteSync(view: View, active: boolean, fromUrl: string, fromState: string, applyUrl: () => void, writeUrl: () => void): void {
+/**
+ * What a view's state that changed while the view was hidden means when the view is shown again.
+ * - `state-wins`: the changed state is kept and written to the address the view saw last. Search needs this: a denial or
+ *   an invalidation clears its submission while it is hidden, and Back to its address must not run the search again
+ *   (search-serp.mjs, "the session page publishes its denied reads: a denial of the pin a result shows clears Search; …").
+ * - `address-wins`: the baseline follows the state while the view is hidden, so on becoming the shown view any address
+ *   that differs from the state is an arrival and is applied. Archive needs this: it applies its own typed text when its
+ *   pause ends, also while hidden, and a link or a history entry that names the expression it had before must show that
+ *   expression, not be rewritten to the text applied meanwhile.
+ */
+export type HiddenStateChange = 'state-wins' | 'address-wins';
+export function useRouteSync(view: View, active: boolean, hiddenChange: HiddenStateChange, fromUrl: string, fromState: string, applyUrl: () => void, writeUrl: () => void): void {
   const cache = useContext(RouteStateContext);
   if (cache === null) throw new Error('useRouteSync requires a RouteStateContext provider');
   useEffect(() => {
-    if (!active) return;
+    if (!active) { if (hiddenChange === 'address-wins') cache.write(SEEN_FRAGMENT, view, fromState); return; }
     const changed = fromUrl !== cache.read(SEEN_FRAGMENT, view);
     cache.write(SEEN_FRAGMENT, view, fromUrl);
     if (fromUrl === fromState) return;
     if (changed) applyUrl(); else writeUrl();
-  }, [cache, view, active, fromUrl, fromState]);
+  }, [cache, view, active, hiddenChange, fromUrl, fromState]);
 }

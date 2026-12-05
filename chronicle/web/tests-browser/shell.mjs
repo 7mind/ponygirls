@@ -277,6 +277,40 @@ try {
     await archive.getByRole('button', { name: 'Sort by Conversation', exact: true }).click(); await page.waitForFunction(expected => location.hash === expected, DESCENDING);
     await page.goBack(); await page.waitForFunction(expected => location.hash === expected, searchAt(D)); assert.deepEqual(await current(page), ['Search'], 'the switch opens a history entry');
     assert.deepEqual(await presentationLinks(search), { List: [DESCENDING, null], Cards: [searchAt(D), 'true'] }, 'List follows an order Archive took while Search was hidden');
+
+    // Archive's state changes while it is hidden (its pause ends); "List" then names the address Archive saw last.
+    const E = 'tag:"tag-2"', F = 'tag:"tag-3"', descendingAt = expression => `#/archive?${expressionParam(expression)}&rel=0&sort=Title`, DESCENDING_ORDER = [api.ArchiveSort.Title, api.SortDirection.Desc, false];
+    const archiveSettled = () => archive.locator('table[data-list="archive"][aria-busy="false"]').waitFor();
+    for (const [typed, leave] of [[E, () => presentationLink(archive, 'Cards').click()], [F, () => navLink(page, 'Search').click()]]) {
+      await presentationLink(search, 'List').click(); await archive.waitFor(); await archiveSettled();
+      assert.equal(await hash(page), descendingAt(D)); assert.equal(await queryInput(archive).inputValue(), D);
+      const readsOfD = archiveReadsOf(D);
+      await queryInput(archive).fill(typed); await archiveStatus.filter({ hasText: 'Waiting for typing to pause…' }).waitFor();
+      await leave(); await search.waitFor();
+      await advanceClock(page, ARCHIVE_DEBOUNCE_MS); await fixture.waitUntil(() => archiveReadsOf(typed) === 1, 'the hidden Archive did not apply its text when its pause ended'); await quiesce(page);
+      await submitSearch(page, D); await page.waitForFunction(expected => location.hash === expected, searchAt(D));
+      assert.deepEqual(await presentationLinks(search), { List: [descendingAt(D), null], Cards: [searchAt(D), 'true'] });
+      await presentationLink(search, 'List').click(); await archive.waitFor();
+      await fixture.waitUntil(() => archiveReadsOf(D) === readsOfD + 1, `Archive did not take the expression "List" names after applying ${typed} while hidden`); await archiveSettled();
+      await advanceClock(page, ARCHIVE_DEBOUNCE_MS); await quiesce(page);
+      assert.equal(await hash(page), descendingAt(D), 'the address stays the one "List" named'); assert.equal(await queryInput(archive).inputValue(), D, 'Archive\'s field agrees with it');
+      assert.deepEqual(lastArchive(), [D, ...DESCENDING_ORDER], 'and so do its rows'); assert.equal(archiveReadsOf(D), readsOfD + 1, 'with one read'); assert.equal(archiveReadsOf(typed), 1);
+      await navLink(page, 'Search').click(); await search.waitFor();
+    }
+
+    // Back to the Archive entry that was left within the pause: the entry's expression, not the text applied while hidden.
+    const G = 'tag:"tag-0"';
+    await presentationLink(search, 'List').click(); await archive.waitFor(); await archiveSettled();
+    const readsBeforeBack = archiveReadsOf(D);
+    await queryInput(archive).fill(G); await archiveStatus.filter({ hasText: 'Waiting for typing to pause…' }).waitFor();
+    await navLink(page, 'Search').click(); await search.waitFor();
+    await advanceClock(page, ARCHIVE_DEBOUNCE_MS); await fixture.waitUntil(() => archiveReadsOf(G) === 1, 'the hidden Archive did not apply its text when its pause ended'); await quiesce(page);
+    assert.equal(await hash(page), searchAt(D));
+    await page.goBack(); await archive.waitFor();
+    await fixture.waitUntil(() => archiveReadsOf(D) === readsBeforeBack + 1, 'Back did not return Archive to the entry\'s expression'); await archiveSettled();
+    await advanceClock(page, ARCHIVE_DEBOUNCE_MS); await quiesce(page);
+    assert.equal(await hash(page), descendingAt(D), 'Back keeps the entry\'s address'); assert.equal(await queryInput(archive).inputValue(), D, 'Archive\'s field agrees with it');
+    assert.deepEqual(lastArchive(), [D, ...DESCENDING_ORDER], 'and so do its rows'); assert.equal(archiveReadsOf(D), readsBeforeBack + 1); assert.equal(archiveReadsOf(G), 1, 'the text typed before leaving is not applied again');
   });
 
   await run('presentation switch without an applied expression: List from a Search without a submission clears Archive\'s expression and keeps its order; Cards from an unfiltered Archive shows Search\'s intro and drops a search with an expression retained there, and keeps a blank submission', { width: 1440, height: 900 }, fixture => { fixture.archiveRowCount = 30; }, async ({ page, fixture }) => {

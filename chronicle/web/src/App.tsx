@@ -143,7 +143,7 @@ interface ViewRouting { readonly active: boolean; readonly route: Route; readonl
 function ArchiveView({ routing, ...props }: { connection: ChronicleConnection; requests: ArchiveReadLane; stats: ManagerStats; user: UserInfo; routing: ViewRouting; withdrawn: (sessionId: string) => void }) {
   const [archive, setArchive] = useRouteState(ARCHIVE_STATE, ARCHIVE_INSTANCE), [draft, setDraft] = useRouteState(ARCHIVE_DRAFT, ARCHIVE_INSTANCE);
   const fromUrl = archiveParams({ ...archive, ...archiveFromParams(routing.route.params) }).toString(), fromState = archiveParams(archive).toString();
-  useRouteSync('archive', routing.active && routing.route.view === 'archive', fromUrl, fromState, () => {
+  useRouteSync('archive', routing.active && routing.route.view === 'archive', 'address-wins', fromUrl, fromState, () => {
     const applied = archiveFromParams(routing.route.params);
     props.requests.invalidate(); setArchive(value => ({ ...value, ...applied, selection: null })); setDraft(applied.submitted);
   }, () => routing.router.navigate(viewRouteWith('archive', archiveParams(archive)), 'replace'));
@@ -160,7 +160,7 @@ function useSearchPresentation(submitted: string | null): PresentationLinks {
 function SearchView({ routing, ...props }: { connection: ChronicleConnection; stats: ManagerStats; user: UserInfo; routing: ViewRouting }) {
   const [submitted, setSubmitted] = useRouteState(SEARCH_SUBMITTED, SEARCH_INSTANCE), [draft, setDraft] = useRouteState(SEARCH_DRAFT, SEARCH_INSTANCE);
   const query = routing.route.params.get(EXPRESSION_PARAM), presentation = useSearchPresentation(submitted);
-  useRouteSync('search', routing.active, searchParams(query).toString(), searchParams(submitted).toString(), () => { setSubmitted(query); setDraft(query ?? ''); },
+  useRouteSync('search', routing.active, 'state-wins', searchParams(query).toString(), searchParams(submitted).toString(), () => { setSubmitted(query); setDraft(query ?? ''); },
     () => routing.router.navigate(viewRouteWith('search', searchParams(submitted)), 'replace'));
   return <Search key={JSON.stringify([props.user.id, props.stats.generation, props.stats.activeId])} {...props} query={{ draft, setDraft, submitted, setSubmitted }} presentation={presentation}/>;
 }
