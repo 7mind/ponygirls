@@ -78,6 +78,19 @@ class Shares(unittest.TestCase):
         self.assertEqual((both["clusters"], both["clustered_low"], both["clustered_high"]), (10, clustered["low"], clustered["high"]))
 
 
+class Subsets(unittest.TestCase):
+    def test_a_subset_is_compared_over_its_queries_with_a_value(self):
+        lines = [{"id": "q%d" % index, "slice": "R" if index < 3 else "T", "ndcg": {"arm": 0.5 + index / 10, "eg2-768": None if index == 5 else 0.5}} for index in range(6)]
+        clusters = {"q%d" % index: "c%d" % (index // 2) for index in range(6)}
+        whole = rule.subset(lines, "ndcg", "arm", "eg2-768", clusters, lambda line: True)
+        self.assertEqual((whole["queries"], whole["clusters"]), (5, 3))
+        self.assertAlmostEqual(whole["difference"], 0.2)
+        only_t = rule.subset(lines, "ndcg", "arm", "eg2-768", clusters, lambda line: line["slice"] == "T")
+        self.assertEqual((only_t["queries"], only_t["clusters"]), (2, 2))
+        self.assertAlmostEqual(only_t["difference"], 0.35)
+        self.assertIsNone(rule.subset(lines, "ndcg", "arm", "eg2-768", clusters, lambda line: False))
+
+
 class Audit(unittest.TestCase):
     def test_a_query_s_length_class(self):
         import student_audit
