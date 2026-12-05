@@ -336,6 +336,9 @@ enum StorePart {
   /** The raw files: the raw store's port (ContractStore.raws), a revision's files whole and in byte windows to a
     * browser session (A6). */
   case Raw
+  /** The archive index: `browse`, `sourceSearch`, the lookup by a producer's session id and the ranking's name
+    * (A4b-2). The search index is built before it (A4b-1), so a case that reads both names both. */
+  case Archive
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the

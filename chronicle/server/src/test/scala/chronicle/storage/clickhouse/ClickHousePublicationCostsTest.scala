@@ -64,12 +64,16 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
   private val clock = ClickHouseFixture.Clock
   /** A unit that records the stages of the part staged before it. */
   private val recording = reads ++ List("key of engine.floor", "block", "read-back")
+  /** The record of a part of pieces that have tags: it reads the staged generation's counts of the tags it changes. */
+  private val counting = reads ++ List("several reads", "key of engine.floor", "block", "read-back")
+  /** The switch of a generation that has pieces: the runs of pieces its scope row names, by a statement of the storage's. */
+  private val switching = reads ++ List("statement: runs of pieces", floor, "block", "read-back")
   private def rowsOf(fixture: ClickHouseFixture, slot: Long): Long = fixture.db.rows(s"SELECT count() AS rows FROM control WHERE seq = $slot AND kind != 'commit'").head.whole("rows")
   private def median(times: Seq[Long]): (Long, Long) = { val sorted = times.sorted; (sorted(sorted.size / 2), sorted((sorted.size * 9) / 10)) }
   /** A claimed job of a new source of `owner`. */
   private def claimed(storage: ClickHouseStorage, owner: String = "a"): Claim = { storage.ingest(owner, Fixtures.snapshot()); owned(storage, owner).getOrElse(fail("a job is claimed")) }
 
-  test("what a publication costs: a root of one part in each phase is four units and five staged INSERTs, 25 statements; a switch's block is 12 row versions, whatever the generation holds; publicationParent is a unit that only reads, of two statements where nothing is published; a page of chunks, of passages and of a passage's spans is one statement each after the view, and the engine's floor after each statement of the storage's own; a retirement and a sweep without work write nothing") { ClickHouseFixture { fixture =>
+  test("what a publication costs: a root of one part in each phase is four units and five staged INSERTs, 28 statements; a switch's block is 14 row versions and two for each tag of the generation's pieces; publicationParent is a unit that only reads, of two statements where nothing is published; a page of chunks, of passages and of a passage's spans is one statement each after the view, and the engine's floor after each statement of the storage's own; a retirement and a sweep without work write nothing") { ClickHouseFixture { fixture =>
     val (engine, wire) = fixture.recorded()
     val seam = new RecordedUnits(wire)
     val storage = fixture.storage(engine, config, fixture.limits, seam); storage.start(declared(), _ => ())
@@ -89,15 +93,17 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     // Three passages of four pieces: one part of the passages, one of the pieces.
     seam.units.clear()
     val staged = List(clock, "staged ch_passages", "staged ch_spans", "staged ch_context")
-    cost("publishProblems, a root of 3 passages and 12 pieces", unit ++ staged ++ recording ++ List(clock, "staged ch_pieces", "staged ch_vectors_3") ++ recording ++ unit, blocks = 4, rows = 12) {
+    cost("publishProblems, a root of 3 passages and 12 pieces", unit ++ staged ++ recording ++ List(clock, "staged ch_pieces", "staged ch_vectors_3") ++ counting ++ switching, blocks = 4, rows = 22) {
       assert(storage.publishProblems(claim, new SyntheticRows(claim, 3, 4, 3)))
     }
     val made = seam.units.asScala.toList
-    assertEquals(made.map(of => of._1 -> of._2), List(Units.PublishStart -> unit, Units.PublishPassages -> recording, Units.PublishPieces -> recording, Units.PublishSwitch -> unit))
+    assertEquals(made.map(of => of._1 -> of._2), List(Units.PublishStart -> unit, Units.PublishPassages -> recording, Units.PublishPieces -> counting, Units.PublishSwitch -> switching))
     println(s"chronicle-clickhouse time: the units of that publication: ${made.map(of => s"${of._1} ${of._3} ms").mkString(", ")} (load $load)")
-    // The blocks of its units: the staged generation; three recorded parts, the generation's row and the staged generation; one part and the staged generation; the switch.
+    // The blocks of its units: the staged generation; three recorded parts, the generation's row and the staged generation; one part, the staged generation and its
+    // changes of the counts of the pieces' four tags; the switch: its 12 rows, the scope row and the tags' row, and for each of the four tags its lineage's count
+    // put and the staged change deleted.
     val last = slots(fixture)
-    assertEquals((last - 3 to last).map(rowsOf(fixture, _)).toList, List(1L, 5L, 2L, 12L))
+    assertEquals((last - 3 to last).map(rowsOf(fixture, _)).toList, List(1L, 5L, 6L, 22L))
     cost("retire, nothing to retire", List("opening read", "range of ch.retire"))(storage.retire(claim))
     cost("sweepStaged, nothing staged", List("opening read", "range of ch.sgen", "opening read", "range of ch.retire"))(storage.maintenance.sweepStaged.unsafeRunSync())
     cost("the maintenance's retire, nothing to retire", List("opening read", "range of ch.retire"))(storage.maintenance.retire.unsafeRunSync())
@@ -116,7 +122,7 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     println(s"chronicle-clickhouse cost: $statements statements in all")
   }}
 
-  test("what an incremental version, a retirement and a sweep cost: the version's switch reads its lineage's latest version and its open segments by a statement each, seven statements in all with the engine's floor after the statement over the segments; a retirement and a sweep are units of four statements for each bounded part, and the sweep's first unit deletes the staged generation") { ClickHouseFixture { fixture =>
+  test("what an incremental version, a retirement and a sweep cost: the version's switch reads its lineage's latest version, its open segments, its tag counts and the runs of pieces the version holds by a statement each, ten statements in all with the engine's floor after each statement of the storage's own; a retirement and a sweep are units of four statements for each bounded part, and the sweep's first unit deletes the staged generation") { ClickHouseFixture { fixture =>
     val (engine, wire) = fixture.recorded()
     val seam = new RecordedUnits(wire)
     val storage = fixture.storage(engine, config, fixture.limits, seam); storage.start(declared(), _ => ())
@@ -129,8 +135,10 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     seam.units.clear()
     storage.ingest("a", request(long(260), Some(source), 1)); drain(storage)
     val switch = units(Units.PublishSwitch)
-    assertEquals(switch.map(_._1), List(reads ++ List("range of ch.lver", "statement: open segments", floor, "block", "read-back")))
-    assertEquals((units(Units.PublishStart).map(_._1), units(Units.PublishPassages).map(_._1).distinct, units(Units.PublishPieces).map(_._1).distinct), (List(unit), List(recording), List(recording)))
+    assertEquals(switch.map(_._1), List(reads ++ List("range of ch.lver", "statement: open segments", floor, "range of ch.ltag", "statement: runs of pieces", floor, "block", "read-back")))
+    // A part of a version's pieces reads the tags of the parent's pieces that its own replace, then the staged counts it changes.
+    assertEquals((units(Units.PublishStart).map(_._1), units(Units.PublishPassages).map(_._1).distinct, units(Units.PublishPieces).map(_._1).distinct),
+      (List(unit), List(recording), List(reads ++ List("statement: tags of pieces", floor, "several reads", "key of engine.floor", "block", "read-back"))))
     println(s"chronicle-clickhouse cost: an incremental version (110 messages appended to 150): start ${units(Units.PublishStart).size} unit, ${units(Units.PublishPassages).size} of passages, " +
       s"${units(Units.PublishPieces).size} of pieces, switch ${switch.head._1.size} statements and ${rowsOf(fixture, slots(fixture) - 0)} row versions in the last block written")
     println(s"chronicle-clickhouse time: an incremental version's switch ${switch.head._2} ms; its other units ${(units(Units.PublishStart) ++ units(Units.PublishPassages) ++ units(Units.PublishPieces)).map(_._2).mkString(", ")} ms (load $load)")
@@ -139,7 +147,7 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     assert(worker(new ForwardingArchive(storage) { override def retire(claim: Claim): Unit = () }).once.unsafeRunSync())
     seam.units.clear()
     val (retired, milliseconds) = timed(sent(wire)(storage.maintenance.retire.unsafeRunSync()))
-    assertEquals(retired, List("opening read", "range of ch.retire", "opening read", "key of ch.retire", "key of ch.src", "statement: parts that name vectors", floor, "block", "read-back"))
+    assertEquals(retired, List("opening read", "range of ch.retire", "opening read", "key of ch.retire", "several reads", "statement: parts that name vectors", floor, "block", "read-back"))
     println(s"chronicle-clickhouse cost: the maintenance's retire, one replaced lineage of ${units(Units.Retire).size} unit: ${retired.size}: ${retired.mkString(", ")}; $milliseconds ms (load $load)")
     // A staged generation whose job ended: the sweep's unit, and the unit that removes its recorded parts.
     val stopped = storage.ingest("b", request(dense(70)))
@@ -182,7 +190,7 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     println(f"chronicle-clickhouse rate: publications beside 4 workers that renew: ${median(beside)._1} ms each, ${runs * 1000.0 / elapsed}%.1f publications and ${renewed.get * 1000.0 / elapsed}%.1f renewals a second (load $from to $load)")
   }}
 
-  test("a large generation: a root of 1 000 passages and 10 000 pieces of 1 024 dimensions is published in parts of at most 500 rows or 8 MiB, each a unit of five statements after its staged INSERTs and the engine's read of the clock before them, four where it staged nothing; no block of it holds more than the switch's 12 row versions; its last pages are read as its first") { ClickHouseFixture { fixture =>
+  test("a large generation: a root of 1 000 passages and 10 000 pieces of 1 024 dimensions is published in parts of at most 500 rows or 8 MiB, each a unit of five statements after its staged INSERTs and the engine's read of the clock before them (six for a part of pieces, which reads the tag counts it changes), four where it staged nothing; no block of it holds more than the switch's 30 row versions; its last pages are read as its first") { ClickHouseFixture { fixture =>
     val wide = config.copy(embedding = config.embedding.copy(dimensions = 1024))
     val (engine, wire) = fixture.recorded()
     val seam = new RecordedUnits(wire)
@@ -203,7 +211,8 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     // A part that staged rows is the engine's one read of the clock, its INSERTs and a unit that records its stages; a
     // unit before which nothing was staged (the start, the passages' last step, the switch) is the four statements.
     val stagings = sentNow.count(_ == clock)
-    assertEquals((sentNow.count(_ == "staged ch_vectors_1024"), made.count(_._2 == recording), made.count(_._2 == unit), blocks.max, blocks.last), (pieces, stagings, made.size - stagings, 12L, 12L))
+    assertEquals((sentNow.count(_ == "staged ch_vectors_1024"), made.count(of => of._2 == recording || of._2 == counting), made.count(_._2 == unit), made.count(_._2 == switching), blocks.max, blocks.last),
+      (pieces, stagings, made.size - stagings - 1, 1, 30L, 30L))
     // A part of pieces is cut at 8 MiB by the port's measure of a piece, which counts 24 bytes for each of its vector's numbers.
     assert(pieces >= 20 && made.count(_._1 == Units.PublishPieces) >= pieces && made.count(_._1 == Units.PublishPieces) <= pieces + 1, s"$pieces parts of pieces")
     val (page, reading) = timed(storage.pageChunks("c", claim.sessionId, 9900, 100, None))

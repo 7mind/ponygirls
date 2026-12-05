@@ -107,9 +107,9 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val profile = declared().profiles.preferred.profile
     // One slot, one block, and exactly these rows.
     assertEquals(slots(fixture), before + 1)
-    assertEquals(fixture.db.rows(s"SELECT count() AS rows, uniqExact(_block_number) AS blocks FROM control WHERE seq = ${before + 1}").map(row => (row.whole("rows"), row.whole("blocks"))), Vector((12L, 1L)))
+    assertEquals(fixture.db.rows(s"SELECT count() AS rows, uniqExact(_block_number) AS blocks FROM control WHERE seq = ${before + 1}").map(row => (row.whole("rows"), row.whole("blocks"))), Vector((13L, 1L)))
     assertEquals(block(fixture, before + 1), Map(
-      "ch.source" -> List(s"a/${stored.key}"), "ch.src" -> List(id.toString), "ch.rev" -> List(s"$id/0000000001"), "ch.seg" -> List(s"$id/${head.epoch}/0000000000"),
+      "ch.source" -> List(s"a/${stored.key}"), "ch.producer" -> List(s"a/${Wire.hash(request.source.producerSessionId)}/$id"), "ch.src" -> List(id.toString), "ch.rev" -> List(s"$id/0000000001"), "ch.seg" -> List(s"$id/${head.epoch}/0000000000"),
       "ch.srcby" -> List(s"a/$id"), "ch.receipt" -> List(s"$id/${request.requestId}"), "ch.job" -> List(receipt.jobId.toString), "ch.jobkey" -> List(s"$id/0000000001/$profile"),
       "ch.jobq" -> List(receipt.jobId.toString), "ch.jobby" -> List(s"a/${receipt.jobId}"), "ch.jobsrc" -> List(s"$id/${receipt.jobId}")))
     assertEquals(stored, StoredSource(id, "a", Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source))), 1, head.epoch, None, tombstone = false))
@@ -356,7 +356,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     assert(refusal.isInstanceOf[ponygirls.storage.StorageFailure] && StoreUnits.refused(refusal), refusal.toString)
     assertEquals((StorageFailure.classOf(refusal), StorageFailure.code(refusal)), (Some(StorageFailureClass.ConflictWithWriter), Some("conflict-with-writer")))
     val left = state(fixture)
-    assertEquals(left.keySet.filter((kind, key) => !before._1.contains(kind -> key)).map(_._1), Set("ch.source", "ch.src", "ch.rev", "ch.seg", "ch.srcby", "ch.receipt", "ch.job", "ch.jobkey", "ch.jobq", "ch.jobby", "ch.jobsrc"))
+    assertEquals(left.keySet.filter((kind, key) => !before._1.contains(kind -> key)).map(_._1), Set("ch.source", "ch.producer", "ch.src", "ch.rev", "ch.seg", "ch.srcby", "ch.receipt", "ch.job", "ch.jobkey", "ch.jobq", "ch.jobby", "ch.jobsrc"))
     val fresh = left.keySet -- before._1.keySet
     assert(!fresh.exists((kind, key) => Set("ch.source", "ch.srcby", "ch.jobby")(kind) && key.startsWith("a/")), "no new row is owner a's")
     assertEquals(fresh.collect { case ("ch.src", key) => key }, Set(foreign.sessionId.toString), "the one new source is the other writer's")

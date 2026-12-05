@@ -172,7 +172,9 @@ server, on the shared engine (`shared/clickhouse-runtime`; owner decisions Q252,
 ingest and the reads of a session, A2, jobs (claims in both orders, the operations of a claim, the failure
 records and holds, the annotation ledger and the accepted work of a run), and A3, publications: a generation staged
 in parts and made the source's published one by one unit, incremental versions of a lineage, the passages and chunks
-a view reads, retirement, and the upkeep of what publications leave. **No configuration selects it and `Main`
+a view reads, retirement, and the upkeep of what publications leave; and the first part of A4b, search: the rows a
+published generation contributes to it, the lexical rule and the port `SearchIndex` under a scope of sessions (the
+archive index is the second part, A4b-2). **No configuration selects it and `Main`
 does not name it**: PostgreSQL is the
 only store a deployment can run on until the design's slice A7. Its code names no PostgreSQL class, `java.sql` type
 or SQL of PostgreSQL.
@@ -190,7 +192,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 
 **What exists.**
 
-- `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (50: the design's
+- `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (51: the design's
   section 2.2 and `ch.lver`, the versions of a lineage), each with its key's components, what its body and its typed columns hold, what it replaces in
   PostgreSQL and which slice fills it. All begin with `ch.`; the shared account adapter's `account.` and the
   retrieval adapter's `retrieval.` are not Chronicle's. A key's components are joined by `/` and written so that no
@@ -202,7 +204,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   the engine takes whatever they are: a start refuses a user or a profile beyond it (`config`), and a port asked
   for a longer id answers as for an id that names nothing. The other values of a request are in no key: a source's
   id, a request id and a job's id are UUIDs; a message's id (256 characters at the most) and a raw file's path (not
-  bounded) are staged values and a field of a body. `ChronicleKinds.LayoutVersion` is 5: since 3 a revision's row
+  bounded) are staged values and a field of a body. `ChronicleKinds.LayoutVersion` is 6: since 3 a revision's row
   holds its extent in typed columns; since 4 the rows of a job and of its work are as slice A2 writes them (a job's
   retry epoch and optional claim-order values, what `ch.jobq` and `ch.jobby` hold, the run in the keys of `ch.att`
   and `ch.partial`, the checkpoint in the key of `ch.ckhash`); since 5 the rows of a publication are as slice A3
@@ -213,15 +215,19 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   suites). A store of layout 4 holds users, sources, revisions, jobs and accepted work, which this
   code would read as they are, no generation, and those three staged tables without the columns, which a start does
   not add (its statements leave an existing table as it is). No ClickHouse store of Chronicle exists outside the
-  suites (nothing selects the store), so no upgrade is built: a start refuses a store of layout 2, 3 or 4,
-  `migration-required`, as it refuses any other layout, and writes nothing.
+  suites (nothing selects the store), so no upgrade is built: a start refuses a store of layout 2, 3, 4 or 5,
+  `migration-required`, as it refuses any other layout, and writes nothing. Since 6 (slice A4b-1) a switch writes
+  the scope row and the tags' row of a search (`ch.pub`, `ch.pubtag`), the two kinds that count the pieces of a tag
+  are keyed by a digest of the tag (`ch.ltag`, `ch.gcount`; `ch.gtag` is gone), an ingest writes a source under its
+  producer's session id (`ch.producer`), and the pieces' column `words` holds the words of the lexical rule: a
+  store of layout 5 has none of these rows and other words.
 - `ChronicleTables`: the staged tables of the design's 2.3 (`ch_messages`, `ch_raw`, `ch_records`, `ch_fragments`,
   `ch_passages`, `ch_spans`, `ch_context`, `ch_pieces`, `ch_values`, and `ch_vectors_<d>` for each dimension of a
   declared embedding space). A start creates them; an ingest stages rows of the first four; `ch_values` takes the
   values of accepted work and of a window's kept parts, as text cut into rows of a mebibyte of characters; a
   publication's parts stage the closed passages (with a passage's id), their final spans (with the passage's id and
-  ordinal and the span's), the Context spans, the pieces (the chunk, the fold of its text, summary and tags under
-  the text index, what its row costs a read, its passage and its source's position) and, under a stage of their
+  ordinal and the span's), the Context spans, the pieces (the chunk, the words of its text, summary and tags under
+  the text index, by the lexical rule `words`, joined by single spaces; what its row costs a read, its passage and its source's position) and, under a stage of their
   own, the pieces' vectors; each table's Scaladoc says which column of which kind names its stages.
 - The rows these slices write, with their codecs (`ChronicleRows`):
 
@@ -254,6 +260,11 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   | `ch.lseg` | `<lineage>/<kind of row>/<since>/<lo major>/<lo>` | none | a range of an origin's rows that the versions from `n1` to below `n2` hold (`n2` the largest number: the latest version holds it), `s1` the origin, `a1` the range |
   | `ch.lver` | `<lineage>/<version>` | the job of the run that published it | `s1` run, `s2` generation, `n1` version |
   | `ch.retire` | `<source>/<what>/<generation or lineage>` | what is left to remove in bounded units: `staged`, the recorded parts of a staged generation that was deleted; `lineage`, the names of the vectors' stages of a lineage that a root's switch replaced | |
+  | `ch.pub` | `<owner>/<source>` | none: the scope row of a search, one for each published source, written by the switch (also for a generation without pieces) | `s1` the published generation, `s2` its profile, `n1` the microsecond of the published revision's start (the least number: none that a filter places), `n2` its revision, `a1` whether the generation is in a current format, whether it is retired, what the revision's description costs a read, lineage, version, and the revision's project and branch, each with whether it has one; `a2` the runs of pieces the generation holds: the pieces' stage, the vectors' stage and the range of ordinals of each |
+  | `ch.pubtag` | `<owner>/<source>` | none: the tags of what the source has published, written with `ch.pub` | `a1` the tags, the published generation's first (its lineage's tag set) and then the published revision's metadata tags that are not among them, each once and as stored; `a2` the fold of each; `n1` how many of the leading ones are the generation's |
+  | `ch.ltag` | `<lineage>/<SHA-256 of the tag>` | none: how many pieces of the lineage's latest version carry the tag; folded by the switch, deleted at 0 and with a replaced lineage's retirement | `s1` the tag, `n1` the count |
+  | `ch.gcount` | `<generation>/<SHA-256 of the tag>` | none: a staged generation's change of its lineage's count, put by the record of a part of pieces for the pieces the part adds; deleted by the switch that folds it, by discarded embedding parts and with a deleted staged generation | `s1` the tag, `n1` the change |
+  | `ch.producer` | `<owner>/<SHA-256 of the producer's session id>/<source>` | none: the sources that carry a producer's session id, put with a source's first revision | `s1` the id, `s2` the subagent id, `n1` whether it has one |
 
   What a unit reads to keep each of the jobs' kinds correct (the design's M7), beside the claim's authority below:
 
@@ -420,8 +431,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     keystroke of a field: for the fields of the job list and of the collectors that is A4c's to replace by a
     statement on the server. In the archive: of the heads
     of the reader's own sources, each head revision's owner, project, branch, producer, model, recorded yolo
-    profile, tags and latest time (the tags of a published generation come with the search's rows of a
-    publication, slice A4b: publications are on this store since A3 and write no tag row; what is
+    profile, tags and latest time, and for the tag fields the tags of the published generation of each of those
+    sources while the owner's indexing is on, selected, bounded and ordered by one statement of the server over
+    the tags' rows (`ch.pubtag`; slice A4b-1), with PostgreSQL's refusal `unavailable` while a publication of the
+    reader's corpus is not in a current format and its last step, the indexing epoch read again (what is
     shared, with groups, slice A5). Of Activity's collectors: the ids of the reader's reported collectors and of the
     collectors its heads are under, and the times its reports were received, in microseconds. Of Activity's jobs, in
     a scope and under a collector: each job's collector, profile and last failure's code, and of its own revision's
@@ -434,9 +447,9 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     class of PostgreSQL's cancelled statement. The engine's reads of the same unit (the reader's row, the
     collectors' range, the revisions' rows by key, and its `floor` after each page) have no bound of their own and
     keep the engine's bound of every statement, 20 seconds, after which the read fails `Unavailable`, as the source's two statements of Find and of
-    the context do ("What is not built"). Of `ExpressionHintsContract`'s eleven cases seven run on
-    this store; one waits for the tags of a published generation (A4b: `StorePart.Search`) and three for sharing or
-    a purge (A5).
+    the context do ("What is not built"). Of `ExpressionHintsContract`'s eleven cases eight run on
+    this store, the union of a head's tags with its published generation's among them since slice A4b-1; three
+    wait for sharing or a purge (A5).
   - **`ClaimedMessages`** (`StagedMessages`): what a claim reads of its revision's messages, each read a unit of its
     own, with `StoredMessages`' batches and bounds; `stale-claim` once the revision's segments are gone. A claim hands
     it out, with the binding id of the revision's row.
@@ -528,7 +541,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     repeat's part and belong to nothing, so no staged row is ever compared with another. A passage's row is staged
     when it closes; while it is open the staged generation's row keeps its id and ordinal, by which the spans that
     later steps release of it are placed. This store has no last phase: a piece is found by a search when a
-    published generation holds it (search is A4b), and a job's resume hint names nothing.
+    published generation holds it (the scope row that the switch writes names its runs of pieces: "`SearchIndex`"
+    below), and a job's resume hint names nothing.
 
     **A unit writes only on the staged generation as its call holds it.** The engine orders units; a part is formed
     and staged between two of them, where it orders nothing. So every unit of a publication that writes for a part
@@ -610,11 +624,55 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   Of `SessionArchive` and `SessionReads` no member is left that raises `NotBuilt` (`UnbuiltPorts` holds none since
   the slices A3 and A4a met); the two counts of imperative accounts of `ArchiveLifecycle` do, until slice A5.
 
-**What an operation costs** (statements on the engine's wire, each row held by one of the eight suites that
+  - **`SearchIndex`** (`SearchPorts`, `SearchStatements`; slice A4b-1): `search` in its three modes, `facets` and
+    `tags`, each under a `SessionScope`. A read is one unit that only reads, and the port's last step, a second
+    unit that reads the indexing epoch again.
+    - *The corpus* is the reader's own published sources while the reader is an enabled user and its indexing is on
+      (sharing and an owner's choice come with A5). It is read from the scope rows, `ch.pub` under the owner's
+      prefix, **inside the statement that ranks, counts or lists**, once, into arrays of the statement (a common
+      table expression would be read again by each reference): the sources that pass the filter and the scope,
+      each with its view and its runs of pieces. So the filter (project and branch exactly, the bounds of the
+      start as the microseconds of `SearchPolicy.microsecond`, every tag among the session's tags in `ch.pubtag`)
+      and the scope stand before every limit and every count. The staged tables are read through the stages those
+      runs name, in the same statement, each within its run's range of ordinals: a repeat's copies and the rows a
+      later version replaced lie outside it.
+    - *What a switch writes for it.* The record of a part of pieces counts the tags of the pieces the part adds
+      (`ch.gcount`; a version less the parent's pieces they replace, read in the record's unit); the switch folds
+      the counts into its lineage's (`ch.ltag`) and writes the scope row and the tags' row, also for a generation
+      without pieces, whose session is in the corpus and is a hit of no text. A switch that fails leaves none of
+      them. The removals are bounded units: discarded embedding parts and a deleted staged generation lose their
+      counts with their recorded parts, a replaced lineage with its vectors' names.
+    - *The lexical language is `words`* (`chronicle.SearchWords`, which is also the in-memory reference's): a word
+      is a longest run of letters and digits of the port's fold; a piece matches a text when it holds every word
+      of the text, and scores the number of its words that are words of the text; the empty text matches every
+      piece, a text without a word none. The match is asked of the engine's text index over the stored words
+      (`hasAllTokens`), the score is computed from the stored words. `ClickHouseSearchTest` holds the store equal
+      to the reference over generated texts (capital sigma, dotted capital I, sharp s, digits of other scripts,
+      combining marks).
+    - *A semantic leg is exact* (owner decision Q261): the cosine distance of every vector of the corpus's runs,
+      the nearest 1,000 pieces, under a scope too, so no read fails for a leg that came short. A hybrid search adds
+      the 1,000 pieces that match the text best and scores a candidate the reciprocal of 60 plus its rank by
+      distance plus, where it matches, the reciprocal of 60 plus its rank by lexical score.
+    - *A scope* is resolved by one statement before the ranking one: the ids that are sources of the reader
+      (`ch.srcby`, by their keys) and the sources that carry a producer's session id (`ch.producer`, under the
+      id's prefix), published or not, at most 1,001 rows; more than 1,000 sessions are refused `invalid`
+      (`SessionScopePolicy`), never cut, and nothing is charged for it.
+    - *Charges and refusals* are the port's, in its order: the page's references; each hit's view, charged and
+      then refused as a session read refuses it (`indexed-view-retired`, `unavailable` for an old format); the
+      hits' rows from stored costs (a revision's description from the scope row, a piece's from `ch_pieces`),
+      before a revision's row or a chunk is fetched. `facets` and `tags` are one statement each; a publication of
+      the corpus that is not in a current format (and not retired) fails them `unavailable`, which the same
+      statement tells; their at most 300 and 100 values are measured in the process before one is returned.
+      Every statement of the storage's own in an admitted read is ended after 5 seconds (`DeadlineExceeded`); the
+      reads by key that the engine makes for it (the reader's row, the rows of the page's sources, the revisions)
+      run under the engine's bound of a statement, 20 seconds in production, and fail `Unavailable`.
+
+**What an operation costs** (statements on the engine's wire, each row held by one of the nine suites that
 "Tests." below names for it: `ClickHouseStartTest`, `ClickHouseIngestTest`, `ClickHouseSessionReadsTest`,
 `ClickHouseFindTest`, `ClickHouseJobCostsTest` for a claim and the operations of a claimed job,
 `ClickHousePublicationCostsTest` for a publication, a retirement, a sweep and the reads of a generation,
-`ClickHouseCollectorsTest` and `ClickHouseActivityTest`; a unit
+`ClickHouseCollectorsTest`, `ClickHouseActivityTest` and `ClickHouseSearchCostsTest` for the reads of the search
+index; a unit
 that only reads is its opening read and its reads, a unit that writes adds
 its block and the block's read-back when it put a row). Three statements are the engine's own beside the
 storage's: `clock`, its one read of the server's clock for the stages of a staging call outside a unit; the read of
@@ -622,7 +680,8 @@ the engine's row by a unit that records a stage (the stage floor of its head); a
 each statement of the storage's own and each staged read, which holds the recorded floor of collection against
 the unit's head (the engine's README, "Collection"). The times are of one run each on the suites' owned server, on
 a shared host whose 1-minute load was 75 for the ingests, 44 for the reads and 56 for the claims and the operations
-of a claimed job: they show the order and no more.
+of a claimed job: they show the order and no more. The reads of the search index have a table of their own under
+this one, with the rows the server read for them at two sizes of an owner.
 
 | Operation | Units | Statements | Time |
 |---|---|---|---|
@@ -631,7 +690,7 @@ of a claimed job: they show the order and no more.
 | `start`, laid out, the declaration as the store holds it | 1, writing nothing | the 12 and the engine's read of what collection recorded (15 in all: the definitions were read at this engine's first start), then 2: the opening read, the reads; no block | |
 | `start`, laid out, a user changed | 1, writing | the 12 and that read, then 4 (17 in all) | |
 | a user enabled or disabled (the building block of the account plane's projection; a test hook today) | 1, writing | 4: the opening read, the user and the counter in one statement, the block, its read-back; 2 when the user is as asked | |
-| `ingest`, a source's first revision (one message) | 1 reading, 1 writing | 13: 2 (the opening read; the owner, its target and the source key in one statement); the clock, once, and 5 staged `INSERT`s (messages, raw, records, fragments, metadata fragments); 5 (the opening read, one statement for the owner, the source, the receipt, the head's description and the source's jobs, the engine's row, the block of 11 rows, its read-back) | 197 ms |
+| `ingest`, a source's first revision (one message) | 1 reading, 1 writing | 13: 2 (the opening read; the owner, its target and the source key in one statement); the clock, once, and 5 staged `INSERT`s (messages, raw, records, fragments, metadata fragments); 5 (the opening read, one statement for the owner, the source, the receipt, the head's description and the source's jobs, the engine's row, the block of 12 rows, its read-back; 11 rows before the search's: the twelfth is the source under its producer's session id, `ch.producer`) | 197 ms |
 | `ingest`, a revision that extends its head | 1 reading, 1 writing | 13: 3 (a second statement for the source's rows), the clock and 4 staged `INSERT`s (the metadata fragments are the head's), 5; the block is 14 rows where it ends the head's Queued job | 178 ms |
 | `ingest`, a revision that replaces its head, with other metadata | 1 reading, 1 writing | 14: 3, the clock and 5, 5 | 180 ms |
 | `ingest`, 10 000 messages and 4 MiB of raw in a request of 8 MiB (the example configuration's bounds) | 1 reading, 1 writing | 14: 2, the clock and 6 staged `INSERT`s (the messages in two), 5 | 940 ms |
@@ -663,15 +722,63 @@ of a claimed job: they show the order and no more.
 | `ExpressionHintStore.read`: the archive's values of a field; the job list's or the collectors'; no field | 1, reading | 5: the opening read, the reader's row, a page of its heads and `floor` after it, their revisions' rows by key; 8, an Activity read's; 2 without a field | 42 ms; 74 ms; 13 ms (load 32) |
 | a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 28: 3 × 2, 2 × 4, and for each of the 2 values the clock, its staged `INSERT` and a unit of 5; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
 | `publicationParent`: nothing published; a published root without a cut; a parent | 1, reading | 2: the opening read, the source's key; 3 with the generation's key; 5 with one statement for the extents of the two revisions and `floor` after it | 25 ms; 28 ms (load 27) |
-| `publishProblems`, a root of one part in each phase (3 passages, 12 pieces) | 4, writing | 25: the start's unit of 4 (the authority, the job's staged generations and the security epoch in one statement; a block of 1 row); the engine's `clock` and 3 staged `INSERT`s (passages, spans, Context spans) and the record's unit of 5 (the engine's row where the unit records the part's stages; a block of 5 rows: three recorded parts, the generation's row, the staged generation); the `clock` and 2 staged `INSERT`s (pieces, vectors) and a unit of 5 (2 rows); the switch's unit of 4, a block of 12 rows whatever the generation holds (four segments, the version, the generation, the source, the staged generation deleted, the job under its four keys) | 443 ms; its units 76, 94, 64 and 58 ms (load 27) |
-| a part of a publication | 1, writing | the engine's `clock`, once, and its staged `INSERT`s (3 of a part of the passages that has rows of each kind, 2 of a part of pieces), then a unit of 5 (the engine's row where the unit records the part's stages); a part is at most 500 rows or 8 MiB by the port's measure (`PublicationRules`) | 64 to 94 ms the unit (load 27) |
-| the switch of an incremental version | 1, writing | 7: the opening read, the authority with the staged generation and the generation's row, the lineage's latest version (a range of one row), the open segments its ranges meet (one statement) and `floor` after it, the block, its read-back; 18 rows for an append to a root (4 segments closed, their parts and its own ranges put) | 86 ms (load 25) |
-| `publishProblems`, a root of 1 000 passages and 10 000 pieces of 1 024 dimensions | 41, writing | 322: 82 staged `INSERT`s, the engine's `clock` before those of each of the 38 parts that stage rows, 38 units of 5 (the engine's row where a unit records its part's stages) and 3 units of 4 (the start, the passages' last step, which stages nothing, and the switch); 7 parts of the passages, 32 of the pieces, which the 8 MiB cut at 322 pieces; no block above 12 rows | 7.3 s, of which the units 2.6 s (45 to 65 ms each) and the staged `INSERT`s 4.7 s (load 27 to 36) |
-| `retire`, the maintenance's `retire`: nothing to retire; a replaced lineage of one part | 1, reading; and 1, writing, for each 500 recorded parts | 2: the opening read, the entries; 9 with a unit of 7 (the entry, the source, the parts that name vectors and `floor` after them, the block, its read-back) | 22 ms; 78 ms (load 27; 25) |
-| `sweepStaged`: nothing staged; one staged generation whose job ended | 2, reading; and 2, writing | 4: the staged generations, then the entries; 14: the staged generations and their jobs (3), the unit that deletes the staged generation (4: it reads the staged generation, its job and the security epoch again), the entries (2), the unit that deletes its recorded parts (5) | 40 ms; 171 ms (load 27; 24) |
+| `publishProblems`, a root of one part in each phase (3 passages, 12 pieces) | 4, writing | 28: the start's unit of 4 (the authority, the job's staged generations and the security epoch in one statement; a block of 1 row); the engine's `clock` and 3 staged `INSERT`s (passages, spans, Context spans) and the record's unit of 5 (the engine's row where the unit records the part's stages; a block of 5 rows: three recorded parts, the generation's row, the staged generation); the `clock` and 2 staged `INSERT`s (pieces, vectors) and a unit of 6 (one statement more: the staged generation's counts of the tags the part changes; 6 rows: the part, the staged generation and a change of the count of each of the pieces' four tags); the switch's unit of 6 (the runs of pieces the generation holds, by a statement of the storage's, and `floor` after it), a block of 14 rows and two for each tag of the generation's pieces, 22 here (four segments, the version, the generation, the source, the staged generation deleted, the job under its four keys; the scope row and the tags' row of the search; each tag's count of the lineage put and its staged change deleted) | 406 ms at the median of 12 runs, p90 439 ms; its units 53, 66, 80 and 102 ms (load 70; before the search's rows, slice A3: 25 statements, a switch's block of 12 rows; 443 ms and 76, 94, 64 and 58 ms at a load of 27) |
+| a part of a publication | 1, writing | the engine's `clock`, once, and its staged `INSERT`s (3 of a part of the passages that has rows of each kind, 2 of a part of pieces), then a unit of 5 (the engine's row where the unit records the part's stages), 6 for a part of pieces that have tags (the staged generation's counts of the tags it changes, in one statement) and 8 for such a part of a version (before it the tags of the parent's pieces that its own replace, by a statement of the storage's, and `floor`); a part is at most 500 rows or 8 MiB by the port's measure (`PublicationRules`) | 64 to 94 ms the unit (load 27) |
+| the switch of an incremental version | 1, writing | 10: the opening read, the authority with the staged generation, the generation's row and the staged changes of tag counts, the lineage's latest version (a range of one row), the open segments its ranges meet (one statement) and `floor` after it, the lineage's tag counts (a range), the runs of pieces the version holds (one statement) and `floor` after it, the block, its read-back; 26 rows for an append to a root (4 segments closed, their parts and its own ranges put; the scope row, the tags' row, the changed counts) | 199 ms (load 72; before the search's rows: 7 statements, 18 rows, 86 ms at a load of 25) |
+| `publishProblems`, a root of 1 000 passages and 10 000 pieces of 1 024 dimensions | 41, writing | 356: 82 staged `INSERT`s, the engine's `clock` before those of each of the 38 parts that stage rows, 6 units of 5 (the parts of the passages that stage rows; the engine's row where a unit records its part's stages), 32 units of 6 (the parts of the pieces, each with the staged counts of its tags), 2 units of 4 (the start and the passages' last step, which stages nothing) and the switch's of 6; 7 parts of the passages, 32 of the pieces, which the 8 MiB cut at 322 pieces; no block above the switch's 30 rows (14 and two for each of the pieces' 8 tags) | 7.8 s, of which the units 3.3 s (passages 70 ms, pieces 79 ms at the median, the switch 95 ms) and the staged `INSERT`s 4.6 s (load 65 to 69; before the search's rows: 322 statements, no block above 12 rows, 7.3 s at a load of 27 to 36) |
+| `retire`, the maintenance's `retire`: nothing to retire; a replaced lineage of one part | 1, reading; and 1, writing, for each 500 recorded parts | 2: the opening read, the entries; 9 with a unit of 7 (the entry; the source and a range of the replaced lineage's tag counts, in one statement; the parts that name vectors and `floor` after them; the block, its read-back: a unit removes at most 500 names and counts together) | 37 ms; 141 ms (load 65; 72) |
+| `sweepStaged`: nothing staged; one staged generation whose job ended | 2, reading; and 2, writing | 4: the staged generations, then the entries; 14: the staged generations and their jobs (3), the unit that deletes the staged generation (4: it reads the staged generation, its job and the security epoch again), the entries (2), the unit that deletes its recorded parts and its staged changes of tag counts (5) | 80 ms; 202 ms (load 65; 73) |
+| `SearchIndex.search`, in each of its three modes: a page with hits; no hit | 2, reading | 9: the opening read; the reader's row and the indexing epoch in one statement (for a semantic or a hybrid search also the reader's target and one row of its sources); the statement that ranks, counts and cuts the page (the corpus from the scope rows and, of the staged tables, the runs they name) and `floor` after it; the rows of the page's sources in one statement (each hit's view, charged and refused before a row is fetched); the revisions' rows in one; the chunks of the page's hits by a statement of the storage's and `floor`; the last step's opening read. 5 without a hit: nothing is fetched. Four of the nine are the engine's own, which a change of its protocol moves: the opening read of each of the two units and `floor` after each of the two statements of the storage's; each of the three reads by key is one statement of the engine's for what the storage asks | 196 to 413 ms: the table below |
+| `SearchIndex.search` under a scope | 2, reading | 11, and 7 without a hit: before the ranking, the scope's sessions by one statement of the storage's (the ids' keys under `ch.srcby`, the producers' prefixes under `ch.producer`; at most 1 001 rows) and `floor` | 159 to 281 ms: below |
+| `SearchIndex.facets`; `SearchIndex.tags` | 2, reading | 5 each: the opening read, the reader's row and the indexing epoch, the one statement that counts or lists and `floor`, the last step's opening read; 7 under a scope. Where a refusal of the corpus as a whole comes before that of a malformed scope or filter, the corpus is asked first by a statement of the storage's ("facts of the corpus"): 4 statements, then the refusal | 78 to 83 ms; 64 to 66 ms: below |
+| `ExpressionHintStore.read`, a tag field of the archive | 2, reading | the read of a field above and, after the reader's row and before the page of its heads, one statement of the storage's over the tags' rows (the published generations' tags by the fold of the prefix, bounded and ordered by the server) with `floor` after it; the read ends with the last step's opening read | |
 | `pageChunks`, a page of the published generation; admitted | 2, reading | 8: the opening read, the source, the generation's key, then the extent of the view's revision and the chunks, each followed by `floor`, and the last step; 10 (the costs first, and `floor` after them) | 148 ms; 192 ms (load 27) |
 | `passages`; `passageSpans` | 2, reading | 8 (the passages in the chunks' place); 10 (the passage by its id, then its spans, `floor` after each) | 165 ms; 164 ms (load 27) |
 | `readSession` of the default view, a generation published | 2, reading | 7: the opening read, the source, the generation's key, the revision's key, the chunks and `floor` after them, the last step | 116 ms (load 27) |
+
+**The reads of the search index at two sizes of an owner** (`ClickHouseSearchCostsTest`, which pins the statements
+of each read in a case of its own and prints these: an owner of 100 published sessions of 20 pieces each, 2 000
+pieces, and then of 400, 8 000 pieces; a piece of twelve words of a vocabulary of 300, two tags of 50 and a vector of
+1 024 dimensions; a page of 20 hits; five reads each, the median; one run on the suites' owned server, at a 1-minute
+load of 42 to 44). "Rows" are what the server says it read for a statement (`read_rows`): at these sizes a table is
+one granule or a few, so a statement reads every row of each table it names, whatever its scope or filter leaves of
+them; what a larger owner's statement reads is not shown here. "In all" is of the read's statements together, the
+engine's own among them, with the bytes of their answers.
+
+| Read | Statements | At 2 000 pieces: the statement that ranks or counts; in all; the read | At 8 000 pieces |
+|---|---|---|---|
+| `search`, lexical, two words | 9 | 4 648 rows in 95 ms; 11 004 rows, 2 978 bytes; 259 ms | 18 671 rows in 100 ms; 46 177 rows, 17 481 bytes; 238 ms |
+| `search`, lexical, the empty text (every session is a hit) | 9 | 4 768 rows in 71 ms; 11 119 rows, 42 311 bytes; 204 ms | 18 691 rows in 80 ms; 45 194 rows, 42 313 bytes; 196 ms |
+| `search`, lexical, one word, a tag and a project | 9 | 5 451 rows in 97 ms; 11 807 rows, 5 044 bytes; 203 ms | 22 417 rows in 99 ms; 49 923 rows, 36 131 bytes; 201 ms |
+| `search`, lexical, two words, under a scope of 10 sessions | 7 (the read measured found no hit; 11 with one) | the scope 820 rows in 19 ms, then 2 729 rows in 85 ms; 5 527 rows, 1 137 bytes; 159 ms | the scope 3 228 rows in 15 ms, then 11 212 rows in 86 ms; 24 284 rows, 1 139 bytes; 171 ms |
+| `search`, semantic | 9 | 4 729 rows in 102 ms; 11 888 rows, 42 998 bytes; 229 ms | 19 212 rows in 144 ms; 46 879 rows, 42 989 bytes; 269 ms |
+| `search`, semantic, under a scope of 10 sessions | 11 | the scope 1 623 rows in 29 ms, then 4 710 rows in 108 ms; 13 493 rows, 22 599 bytes; 269 ms | the scope 6 454 rows in 27 ms, then 19 133 rows in 121 ms; 53 255 rows, 22 613 bytes; 281 ms |
+| `search`, hybrid, two words | 9 | 10 672 rows in 261 ms; 17 851 rows, 43 000 bytes; 413 ms | 43 195 rows in 270 ms; 70 862 rows, 43 042 bytes; 385 ms |
+| `facets`, a project | 5 | 1 626 rows in 45 ms; 3 603 rows, 1 232 bytes; 83 ms | 6 457 rows in 45 ms; 16 300 rows, 1 289 bytes; 78 ms |
+| `tags`, a page | 5 | 1 624 rows in 30 ms; 3 601 rows, 672 bytes; 64 ms | 6 455 rows in 32 ms; 16 298 rows, 685 bytes; 66 ms |
+
+**What the rows of the search cost a writer** (the rows of the first table; `ClickHouseIngestTest` and
+`ClickHousePublicationCostsTest` pin them). The ingest of a source's first revision puts one row more, the source
+under its producer's session id (`ch.producer`: a block of 11 rows, now 12), and no statement more. The record of a
+part of pieces reads the staged counts of the tags it changes and puts a row version for each (a unit of 5
+statements, now 6, and one more for each 256 tags beyond the first 256); for a version it first reads the tags of
+the parent's pieces at its ordinals by a statement of the storage's (8). A root's switch computes the runs of pieces
+its generation holds by a statement of the storage's (a unit of 4 statements, now 6) and puts the scope row, the
+tags' row and, for each tag of the generation, its count of the lineage and the deletion of its staged change (12
+row versions, now 14 and two a tag). A version's switch also reads its lineage's counts, a range (7 statements, now
+10; 18 rows for the append to a root that the suite measures, now 26: the scope row, the tags' row and the counts
+that changed). So a root of 3 passages and 12 pieces is 28 statements
+where it was 25, and one of 10 000 pieces 356 where it was 322. A retirement's unit is 7 statements as before (the
+source's row and a range of the replaced lineage's counts are one statement) and a sweep 14.
+
+**For the owner's questions on what a read scans** (the design's Q-C6 to Q-C8, which are not asked yet: these are
+the figures to ask them with, of the two sizes above and of no larger one; nothing is decided here).
+
+| Question | What is built | At 2 000 pieces | At 8 000 pieces | What the figures do not show |
+|---|---|---|---|---|
+| Q-C6, the semantic leg at Chronicle's size | The design's (a): the exact scan, the cosine distance of every vector of the corpus's runs in the statement that ranks; no vector index and no bound on a scope's vectors | the statement 102 ms (4 729 rows read), the read 229 ms; under a scope of 10 sessions 108 ms and 269 ms; a hybrid search 261 ms and 413 ms | 144 ms (19 212 rows), 269 ms; under the scope 121 ms and 281 ms; hybrid 270 ms and 385 ms | An owner beyond 8 000 pieces (by these two sizes 7 ms for each 1 000 pieces more: some 0.45 s at 50 000 if that held, which the design's estimate is too); a reader whose groups reach other owners (A5); real vectors; what a scope spares, since at these sizes a statement under a scope reads the whole table as one without it does |
+| Q-C7, a source's owner | Nothing changes an owner. This slice adds three rows that are keyed under the owner, beside the staged pieces and vectors the design names: the scope row, the tags' row and the row under the producer's session id (`ch.pub`, `ch.pubtag`, `ch.producer`) | no figure: not a scan | | What a change of owner would cost: those three rows written again and the source's pieces and vectors staged again |
+| Q-C8, the literal search at an archive's size | Not this slice's: the archive's text operands are the archive index's (A4b-2) and Find's scan is slice A4a's ("What Find and the context answer" below). What is built here is the lexical leg by words, which asks the text index of the stored words and scans no text | the statement 95 ms for two words (4 648 rows read), 71 ms for the empty text; the read 259 ms and 204 ms | 100 ms (18 671 rows), 80 ms; 238 ms and 196 ms | Anything of a literal's scan; how the text index prunes at a size where the pieces are many granules |
 
 **What Find and the context answer** (`ClickHouseFindTest`: the bytes of the answers, and the server's own count
 of what a statement read, `read_bytes` of its summary). In a session of 300 messages of 1.1 KiB a page of Find is
@@ -740,30 +847,57 @@ for 5 seconds: 13.2 a second from one worker, 15.4 from 4, 19.4 from 8, 19.8 fro
 one at a time, and more workers add nothing but what the one's own pauses left. An idle lane's poll is no unit of
 that queue. These are times of a shared host under load; they show the order and no more.
 
-**Publications in that queue** (`ClickHousePublicationCostsTest`; the rows of the table above from `publicationParent`
-on are one run each at a load of 38 to 43). A small root, 12 one after another: 346 ms at the median (436 at the
-90th percentile), of which 204 ms are its four units in the writers' queue (start 54, the passages' record 47, the
-pieces' 51, the switch 52) and the rest its five staged `INSERT`s, which wait for no unit. So one queue carries
-some 5 such publications a second by its units alone, and one worker makes 2.9 a second. Beside four workers that
-each renew a claim without a pause, the same publications took 511 ms each: 1.9 publications and 8.3 renewals a
-second together, 16 units a second in all, where the queue carried 25 renewals alone (above). A job of the
-workload the design assumes (its 4.2: 5 units of a publication a job, 0.2 to 0.8 jobs a second) is 1 to 4 units a
-second of publications.
+**Publications in that queue** (`ClickHousePublicationCostsTest`, "how long publications take, and what one writers'
+queue carries of them beside renewals". Every measured figure of this paragraph is of one run of that case with the rows of
+the search index: the tree 56a0e7542 of slice A4b-1, on the storage engine of that slice's base 6081211b2, on the
+suites' owned server, at a 1-minute load of 69 to 74. Each row of the table above states its own load.) A small root,
+12 one after another: 406 ms at the median (439 at the 90th percentile), of which 301 ms are its four units in the
+writers' queue (start 53, the passages' record 66, the pieces' 80, the switch 102) and the rest its five staged
+`INSERT`s, which wait for no unit. So one queue carries some 3.3 such publications a second by its units alone, and
+one worker makes 2.5 a second. Beside four workers that each renew a claim without a pause, the same publications
+took 909 ms each: 1.0 publications and 10.4 renewals a second together, some 14 units a second in all. A job of the workload the design
+assumes (its 4.2: 5 units of a publication a job, 0.2 to 0.8 jobs a second) is 1 to 4 units a second of publications.
 
-**No unit of a publication is near a bound of the engine** (a unit: 60 s, 1 048 448 rows, 256 MiB; a row 512 MiB as
-it travels). The start's block is the staged generation, the security epoch and, for each other staged generation
-of the job, three rows; it reads at most 64 of them and fails beyond. A part's record is at most 5 rows: three recorded parts, the
-generation's row and the staged generation. Of these only two grow: the generation's row holds the cut, and the
+**No unit of a publication is near a bound of the engine, but the switch of a generation of very many tags** (a
+unit: 60 s, 1 048 448 rows, 256 MiB by the engine's measure, which is 512 bytes and its text for a row version; a
+row 512 MiB as it travels). The start's block is the staged generation, the security epoch and, for each other staged generation
+of the job, three rows; it reads at most 64 of them and fails beyond. A part's record is at most 5 rows (three recorded parts, the
+generation's row and the staged generation) and, for a part of pieces, a row version for each tag whose count the
+part changes: at most 16 tags a piece and 500 pieces a part, so 8 000 row versions of 630 to 890 bytes, 7 MB at
+the most. Of the five only two grow: the generation's row holds the cut, and the
 staged generation the windows before the parent's cut that it wrote again, each some 9 bytes for a window that the
 open passage spans (a megabyte at 100 000 such windows, where a session's 2 000 000 messages are 31 250 windows of
-64). A root's switch is 12 rows whatever it publishes (the largest generation above: 12). A version's switch is 8
-rows, its own ranges (one for each window it wrote again that no other adjoins, and four more), and for each open
+64). A root's switch is 14 rows, the scope row and the tags' row of the search among them, and two row versions
+for each distinct tag of its generation: the tag's count of the lineage put and its staged change deleted (the
+largest generation above: 30 rows, with eight tags). The scope row holds the generation's runs of pieces, at most
+16 384 (`StorageLimits.lineageSegments` again: a switch of more is refused `unit-too-large`, state
+`published-runs`, before it puts the row). A version's switch is 10
+rows, two for each tag whose count its parts changed, its own ranges (one for each window it wrote again that no other adjoins, and four more), and for each open
 segment of its lineage that they meet the segment closed and at most two parts of it put again: bounded at 16 384
 segments (`StorageLimits.lineageSegments`), so some 50 000 rows of about 700 bytes by the engine's measure beside
 its own ranges, a sixth of a block's bytes and a twentieth of its rows; a switch that would meet more is refused
 `unit-too-large` before it has put a row (`ClickHousePublicationCostsTest`, under a bound of 3). The staged rows of
 a part are outside every unit: at most 500 rows or 8 MiB a part by the port's measure, which counts 24 bytes for
 each number of a piece's vector.
+
+**A generation's tags have no bound of this store's own** (the integrator's ruling 4 for slice A4b-1; nothing is
+built for it). What bounds them before they reach the store: a passage has at most 16 tags, each of 1 to 64 scalar
+values, so at most 256 bytes (`ProblemPassages.maximumTags` and `tagScalars`: the form a model's annotation is
+held to, `ProblemPassages.scala:479-484`, and the publication's validation of each passage that closes,
+`ProblemsPublication.scala:122-123`), and a revision's metadata at most 32 tags of 128 UTF-16 units
+(`UploadValidation.scala:44`). How many passages a generation has is bounded by nothing but its revision's size, so
+neither is the number of its distinct tags. The first bound of the engine that they meet is the bytes of the block
+of the switch: a tag of b bytes costs that block 1 274 + 3b bytes by the engine's measure (622 for its staged change
+deleted, 620 + b for its count put, 2b + 32 for the tag and its fold in the tags' row), so a root's switch takes
+some 206 000 distinct tags of 8 bytes and 131 000 of 256: a generation of 8 200 to 12 900 passages whose tags are
+all different. The block's rows would take 524 000 tags, and the tags' row as it travels far more; the parts'
+records stay small (above), and the reads of a search unfold the tags' row on the server and answer a page. A
+switch beyond the bound fails with the engine's `unit-too-large` (Chronicle's class `UnitTooLarge`) where its block
+is measured, before anything of it is sent: nothing of the switch exists, the parts stay recorded with their
+changes of the counts, and made again it fails again; `SessionArchive`'s Scaladoc names "the generation's tags"
+among what a store that bounds a unit has to keep within its bounds (`Core.scala:404-406`), and this store does
+not yet. `ClickHouseSearchTest` holds the failure and what it leaves, with 320 tags and a writer whose block holds
+300 000 bytes, and that the same rows are then published by a writer whose block holds them.
 
 Of the statements above, the opening read, the block, its read-back, the one statement of several reads, and a
 key or a range read by itself are the engine's own: a change of the engine's protocol (a statement more in every
@@ -869,12 +1003,7 @@ indexing choice (A5), so every owner's indexing is the configuration's default i
 under a configuration whose default is off, and a Running job is shown parked only then or with another indexing
 epoch than 0; the owner's retry, bulk retry and rebuild (A5), so a job's retry epoch stays 0, no job is bulk work
 for a rebuild, and a rebuild's run would still take another run's accepted work by reference; a publication's
-resume hint, which this store never has (it has no last phase: the port's sentence). Of publications: the tag
-counts of a lineage and the row of a search's scope (`ch.ltag`, `ch.gcount`, `ch.gtag`, `ch.pub`) are not written.
-No port reads them before search, and they are work of the search's slice (A4b), which is more than reads: it
-changes a part's record (the tags of the pieces a part adds) and the switch (the fold of the counts, the scope
-row), raises the layout number and moves the pinned costs of a publication; the hints' union of a head's tags with
-its published generation's waits for the same rows (`StorePart.Search`). In the reuse of accepted work the second
+resume hint, which this store never has (it has no last phase: the port's sentence). In the reuse of accepted work the second
 precedence, of a checkpoint that the published lineage's root took by reference, is not built (PostgreSQL prefers
 it; this store keeps no row by which a reference is found from the checkpoint it names). Only a run that accepts
 work of its own while a candidate exists can show the difference, which here a rebuild's run alone does: it is a
@@ -900,8 +1029,8 @@ threads, 2 s a GiB read by one) a session of more than 2.5 to 10 GiB of folded t
 Find, and the harness's session of 8 GiB and 2,000,000 messages takes 4 to 8 s. No session of that size was
 measured here. PostgreSQL turns to its epoch's trigram candidates after 1 s of scanning; here the index is the
 design's 5.3, which waits for the owner's answer to Q-C8;
-the archive index and search (A4b: the head's description, `ch.srcby`,
-holds no sort key yet); the credential store (sessions, tokens, groups, imperative accounts and the two counts of
+the archive index (A4b-2: `browse`, `sourceSearch`, the lookup by a producer's session id; the head's description,
+`ch.srcby`, holds no sort key yet; the search index is built, "`SearchIndex`" above); the credential store (sessions, tokens, groups, imperative accounts and the two counts of
 them, an owner's indexing choice), sharing and the owner's mutations (A5), so a source is read by its owner alone,
 every owner's indexing is the configuration's default and nothing purges a source; uploads and raw files (A6), so no
 ingest is refused `upload-busy` and a revision's raw is read by the suites' fixture alone; the configuration that
@@ -931,7 +1060,9 @@ claims of "T11 (25 Nov restart),
 flag off" had to be made within the 300 s of the leases they gave, and since the owner's decision Q387 that case
 gives its own bound on this leg (20 minutes) as the lease. The waits of "T5 worker run" for its worker, two minutes
 each in the case, are that case's bound on this leg (10 minutes) since slice H14-4: they took 56 to 67 s and 84 to
-108 s beside the other groups, 46 and 81 s in the exclusive group. The servers of the groups that have ended stay,
+108 s beside the other groups, 46 and 81 s in the exclusive group; with the rows of the search index (slice A4b-1),
+which make a publication a tenth longer in statements, 69 and 136 s in one run of the case alone at a load of 50 to
+149, and the case 167 s in the lane, in the exclusive group at a load of 32 to 137. The servers of the groups that have ended stay,
 idle, beside it (where the group runs first, the five others are fresh and as idle): by the lane's own samples the
 six servers together use 2.2 to 2.4 processors and 2.7 to 3.3 GiB
 then, of which that suite's server takes about 1.4 processors and 0.5 to 1.1 GiB (what it takes in the serial lane),
@@ -940,7 +1071,9 @@ so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that
 1-minute load of 17 to 55 and 1,653 s at 22 to 222: the five groups side by side 751 to 870 s, then that suite alone
 763 to 772 s), against 48 minutes serially (2,890 s at a load of 21 to 354); with that suite beside the other groups
 16 to 19 minutes (986, 1,074 and 1,132 s at loads of 23 to 56, 20 to 84 and 41 to 109), where a lane with the group
-took 27 minutes in the same hours (1,603 s at 21 to 102). Every run of the fixture lasts as long
+took 27 minutes in the same hours (1,603 s at 21 to 102). With the three suites of the search index (slice A4b-1:
+49 suites and 496 cases then, 498 since the first review) the lane took 31 minutes on a busy host (1,863 s at a load of 32 to 137: the five groups side
+by side 813 s, then that suite alone 1,048 s). Every run of the fixture lasts as long
 as the lane, so the fixture's bound of an hour on a command bounds the lane, as it did the serial one. Every server
 is removed when the lane ends, whatever ends it: the suites, a server or sbt that does not start, a signal to the
 script (SIGTERM, SIGINT, SIGHUP, SIGQUIT), the fixture's bound. A signal that the script inherited as ignored ends
@@ -957,11 +1090,12 @@ says how, and what it cannot guarantee).
 The contract suites take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
 accounts, uploads, search, Find, the context of a message, the raw files) and is a case of the backends that have them. This store
-has the content, the jobs, the publications, Find and the context of a message, so the contracts of the first table
+has the content, the jobs, the publications, the search index (since slice A4b-1), Find and the context of a message, so
+the contracts of the first table
 have a leg here, which runs their cases of those parts with the assertions of the other two legs. A registration
 that waits needs the account plane (A5: sharing, an owner's indexing choice, a purge, a retry, a rebuild), uploads
-(A6) or the search's rows of a published generation (A4b: one, the hints' union of a head's tags with its published
-generation's). A
+(A6) or the archive index (A4b-2, `StorePart.Archive`: one, `SearchIndexContract`'s case of a scope's bound, which waits
+for accounts as well; `ClickHouseSearchTest` holds the bound on this store until then). A
 row's numbers need not add up: a registration that is written over several values is several cases, and a PostgreSQL
 leg may have cases of its own. A number written as a sum is of a contract that has two legs on that store.
 
@@ -983,7 +1117,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClaimOrderRerunContract` | 5 | 6 | 3 | 2: Accounts 2 |
 | `ClaimRuleContract` | 6 | 6 | 4 | 2: Accounts 2 |
 | `CollectorProgressContract` | 2 | 3 | 2 | none |
-| `ExpressionHintsContract` | 11 | 12 | 7 | 4: Accounts 3, Search 1 |
+| `ExpressionHintsContract` | 11 | 12 | 8 | 3: Accounts 3 |
 | `IndexCheckpointsContract` | 6 | 6 | 5 | 1: Accounts 1 |
 | `JobHoldsContract` | 34 | 34 | 31 | 3: Accounts 3 |
 | `MessageContextContract` | 15 | 16 | 13 | 2: Accounts 2 |
@@ -991,6 +1125,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ProviderCoolDownContract` | 9 | 9 | 9 | none |
 | `ProviderHoldContract` | 52 | 57 | 46 | 5: Accounts 5 |
 | `PublicationContract` | 16 | 16 | 5 | 5: Accounts 5 |
+| `SearchIndexContract` | 44 | 44 | 26 | 12: Accounts 12, Archive 1 |
 | `SessionMessageSearchContract` | 15 | 20 | 12 | 3: Accounts 3 |
 | `SessionReadsBoundaryContract` | 2 | 2 | 2 | none |
 | `SessionReadsContract` | 33 | 34 | 22 | 11: Accounts 11 |
@@ -1011,13 +1146,15 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHouseKindsTest` | 12 |
 | `ClickHousePublicationCostsTest` | 5 |
 | `ClickHousePublicationTest` | 25 |
+| `ClickHouseSearchCostsTest` | 2 |
+| `ClickHouseSearchTest` | 9 |
 | `ClickHouseSessionReadsTest` | 13 |
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The ClickHouse lane: 46 suites, 460 cases: 33 legs of 31 contracts with 329 cases, and 13 suites of the storage alone with 131.
-The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications. Registrations that wait, by part (one that waits for two counts for each): Accounts 90, Search 1, Uploads 4.
-Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchIndexContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
+The ClickHouse lane: 49 suites, 498 cases: 34 legs of 32 contracts with 356 cases, and 15 suites of the storage alone with 142.
+The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 102, Archive 1, Uploads 4.
+Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
 over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
@@ -1029,7 +1166,10 @@ A case of a publication's last phase (a fault of its search entries, the resume 
 publication between its last part and its switch by such a fault, and the case of a claim that is no longer current,
 whose second half stops a publication so and which waits for accounts as well) is a case of the stores whose
 publications have that phase (`StoreAdapter.lastPhase`); this store has none, and holds what the two cases of a stop
-hold by a stop at the switch (`ClickHousePublicationTest`). A case's bound on this leg is 5 minutes; five cases have
+hold by a stop at the switch (`ClickHousePublicationTest`). Three of the five cases of `SearchMaintenanceContract` are
+registered so as well (they assert search entries of what is not published, or stop a publication in its search
+entries): the cases of a maintenance pass, of the worker's retirement after its switch and of a purge. That contract
+has no leg here yet: each of its cases reads the archive index (A4b-2). A case's bound on this leg is 5 minutes; five cases have
 a declared bound of their own there, each stated beside it with its measurement (owner decision Q328): the two cases
 of the restart's queue of `ClaimOrderLargeContract`, 20 and 15 minutes, its case "T5 worker run", 10, the case of
 `ClaimOrderLargeContinuationContract`, 15, and the case of `PublicationContract` of a repeat after a failed part of
@@ -1093,14 +1233,23 @@ What only this store has, by suite:
   reads, and the 5 seconds of a hint's own statements with the bound that every statement of a hint travels with; a
   registered profile that this deployment does not execute; the ranks of the claim-order reads in the store's own
   order of owners, against real claims; what the reads cost.
+- `ClickHouseSearchTest`: the store's lexical rule against the port's reference of it over generated texts, words
+  that the fold and a plain lower-casing cut differently among them; a lineage's tag counts after an uninterrupted
+  root, a repeated part, discarded embedding parts and a version, each against the pieces the published generation
+  holds; a switch that fails, which leaves nothing for a search; the retirement that removes a replaced lineage's
+  counts, by the worker's call and by the maintenance's, in bounded units; a generation of more tags than a block of
+  the engine takes, refused at its switch; the bound of a scope at 1,000 and 1,001 sessions, also for a reader whose
+  indexing is off; the tag catalog's pages under a lower bound of the start.
+- `ClickHouseSearchCostsTest`: the statements of each read of the search index, pinned, and each read at two sizes
+  of an owner, with the rows the server read for it.
 
-Eight of them hold the rows of the cost table above, each pinning the statements of its rows in their order:
+Nine of them hold the rows of the cost table above, each pinning the statements of its rows in their order:
 `ClickHouseStartTest` (`security`, `indexing`, `start`), `ClickHouseIngestTest` (`ingest`),
 `ClickHouseSessionReadsTest` (the reads of a session and `statuses`), `ClickHouseFindTest`
 (`searchSessionMessages`, `readMessageContext`), `ClickHouseJobCostsTest` (a claim and the operations of a claimed
 job), `ClickHousePublicationCostsTest` (a publication, a version's switch, a retirement, a sweep and the reads of a
-generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`) and `ClickHouseActivityTest` (`ActivityIndex`,
-`ExpressionHintStore`).
+generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`), `ClickHouseActivityTest` (`ActivityIndex`,
+`ExpressionHintStore`) and `ClickHouseSearchCostsTest` (`SearchIndex`, and the hints' published tags).
 
 ## Durability and authorization
 
