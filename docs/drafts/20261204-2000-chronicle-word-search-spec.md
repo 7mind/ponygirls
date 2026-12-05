@@ -675,16 +675,17 @@ and write-ahead log of the same order while it runs. Metadata lists: 12,094 head
 release. The read-only pass over every search row (the triggers' domain, R68, and the span shape of R59): 9.3 minutes
 in six sessions; a block read cost 0.43 ms that day, not the 2.6 ms of the night's measurement above. The batches: 68
 minutes in six sessions over ranges, 30,295 batches, with the script as it then was. Its `NOT EXISTS` ran as a merge
-anti-join that read every list below the batch (0.17 s and 0.5 µs a list below, a batch) until, at an estimated
-363,000 remaining rows of a range, the planner changed to a nested loop; from there a session listed about 1,300 rows
-a second. Unit U2c has given the lists the batch's bounds (R34); the corrected script has not run at that size. A
-batch held its row locks 0.1 to 0.2 s whatever its length. Steps 4 to 6: under 8 minutes, about 7 of them the index
-(1.9 GB; one parallel worker, `maintenance_work_mem` 1 GB); steps 1 to 4, the 12,709 heads' metadata lists among them,
-took under 20 s. Write-ahead log from before the pass to the end: 55 GB in 103 minutes with the service's own (about
-1.2 GB in the pass's 15 minutes), 5.6 million page images; three checkpoints were started by its volume
-(`max_wal_size` 16 GB). Disk: 19.6 GB (the table 3.1 GB and 13.8 GB out of line with 0.2 GB of index, its primary key
-0.3 GB, the word index 1.9 GB). At none of the monitor's polls, 24 s apart, did a session of the service wait behind
-the rebuild; no deadlock, no restart, no reclaim of cached pages (memory 149 to 203 GB of 275).
+anti-join that read every list below the batch (0.17 s and 0.5 µs a list below, a batch) until, between an estimated
+424,000 and 363,000 remaining rows of a range (the plans were read at steps), the planner changed to a nested loop;
+from there a session listed about 1,300 rows a second. Unit U2c has given the lists the batch's bounds (R34); the
+corrected script has not run at that size. A batch held its row locks 0.1 to 0.2 s whatever its length. Steps 4 to 6:
+under 8 minutes, about 7 of them the index (1.9 GB; one parallel worker, `maintenance_work_mem` 1 GB); steps 1 to 4,
+the 12,709 heads' metadata lists among them, took under 20 s. Write-ahead log from before the pass to the end: 55 GB
+in 103 minutes with the service's own (about 1.2 GB in the pass's 15 minutes), 5.6 million page images; three
+checkpoints were started by its volume (`max_wal_size` 16 GB). Disk: 19.6 GB (the table 3.1 GB and 13.8 GB out of line
+with 0.2 GB of index, its primary key 0.3 GB, the word index 1.9 GB). At none of the monitor's polls, 24 s apart, did
+a session of the service wait behind the rebuild; no deadlock, no restart, no reclaim of cached pages (memory 149 to
+203 GB of 275).
 
 **R71. The script runs as the tables' owner, and checks it.** Before any object the preflight compares `current_user`
 with the owner of `ch_search_chunks` and of `ch_revision_info` (`pg_class.relowner`). When it is another role the
@@ -775,8 +776,9 @@ took 034.
 `PostgresArchiveIndex.compile`, used by `browse` and `sourceSearch` **[C `ArchiveIndex.scala:313-388`]**.
 
 **R40. Modes.** `mode:lexical`: unchanged, statement and result (the `g`, `e` and `l` parts, the fragment tables, the
-literal positions). `mode:semantic`: unchanged. Hybrid (the default): the semantic part unchanged; the lexical part is
-R41 to R45 and names neither `ch_archive_fragments` nor `ch_epoch_fragments`.
+literal positions). `mode:semantic`: unchanged but for the test of R73. Hybrid (the default): the semantic part
+unchanged but for that test; the lexical part is R41 to R45 and names neither `ch_archive_fragments` nor
+`ch_epoch_fragments`.
 
 **R41. The query of an operand.** With `W = WordRule.words(operand).mkString(" ")` and `P =
 WordRule.parts(operand).mkString(" ")`, bound as text:
@@ -874,9 +876,59 @@ the bitmap of a frequent word exact.
 **[C `ArchiveIndex.scala:292`]**. It carries `i.words AS metadata_words` only when the statement has a text operand in
 hybrid mode that has a word. Every other statement reads neither the metadata lists nor `ch_search_words` and has the
 text it has without this campaign: the list page of the Archive view (no text operand; every open tab polls it), a
-statement of fields only, `mode:lexical`, `mode:semantic`, and the count of the visible pieces (`visibleCount`). A
-hybrid statement whose text operands have no word reads neither list as well, but its text changes: such an operand
-has no lexical part at all (R9, R41, O5 (a)), so the statement names no fragment table either (R40).
+statement of fields only, `mode:lexical`, `mode:semantic` (but for its semantic part's test since unit U6, R73), and
+the count of the visible pieces (`visibleCount`). A hybrid statement whose text operands have no word reads neither
+list as well, but its text changes: such an operand has no lexical part at all (R9, R41, O5 (a)), so the statement
+names no fragment table either (R40).
+
+**R73. A semantic part tests a candidate's session without reading the corpus again** (unit U6, the owner's decision
+Q81; section 14). The index pass of `a<i>` keeps a search row `ch` that the vector index returns when `CASE WHEN
+ch.session_id IN (SELECT c.id FROM corpus c WHERE c.indexing_allowed AND (<restrictions>)) THEN <keyed> END` holds.
+`<keyed>` is `GenerationRows.publishedPiece("ch")`: `(SELECT true FROM ch_sources ks WHERE ks.id=ch.session_id AND
+(ks.published=ch.generation OR (SELECT true FROM ch_generations p WHERE p.id=ks.published AND
+ks.published<>ch.generation AND <piece>)) OFFSET 0)`, where `<piece>` is `GenerationRows.piece` for `ks.published`
+with p's lineage and version (the segments' probe). Until this unit the pass asked `(SELECT true FROM corpus c WHERE
+c.id=ch.session_id AND <published> AND (<restrictions>) OFFSET 0)`, which PostgreSQL evaluates for every row the index
+returns as a scan of the whole materialized corpus: as many rows as the reader has sessions.
+- *The same rows.* The corpus has one row a session. For a row with `indexing_allowed` its `published`, `lineage` and
+  `lineage_version` are those of the generation that `ch_sources.published` names, or NULL when there is none, and
+  then no search row is a piece in either form. A row of the published generation needs no look at the generation's
+  row: that row exists, because a search row's generation references `ch_generations` (migration 002), where
+  `ch_sources.published` references nothing. The membership is never NULL **[C: the independent reader's answers 1, 2
+  and 9]**. **[O `SemanticLegCorpusTest`, "specified: a semantic leg's index pass keeps the rows its previous text
+  kept": the previous text stands in the test as history; three readers, ten expressions, indexing on and off. M
+  production, the coordinator's derived text: both forms side by side in one snapshot, 1,000 rows each, equal ids and
+  distances in order, 485 of them through the segments' probe]**
+- *The order is fixed.* Between conditions joined by AND the planner chooses the order by estimated cost, and it put
+  the lookups by key before the membership: every row the index returned then paid them, rows of sessions that the
+  reader may not read included **[O the author's measurement on an owned cluster,
+  `…/campaign/evidence-u6/05-forms-measured.log`: 61,000 lookups for 1,000 kept rows, 520 to 545 ms against 181 to 217
+  ms]**. The CASE evaluates the membership first and the lookup only for a row of a session of the set. Nothing inside
+  a CASE is pulled up into a join, so the scan of the vector index with its order and its limit stays the access path.
+  The set does not depend on the row: PostgreSQL reads it from the corpus once and hashes it.
+- *The generation's row only for a row of another origin,* under an explicit `ks.published<>ch.generation` (a one-time
+  filter in the plan), as `GenerationRows.publishedInfo` reads for the MCP search. `GenerationLineageTest`'s bound for
+  the archive's statement is with it "the corpus's two reads and one for each row of another origin"; it was "the
+  corpus's two reads" (changed by ruling: U6-B of section 14).
+- *Cost.* A candidate costs a probe of the hash table and, for a row of the reader's sessions, a lookup by key: 0.07
+  to 0.20 s a part on production for a reader with 12,800 sessions, where the previous text took 2.2 to 3.0 s, 2.1 to
+  2.9 s of it the scans of the corpus **[M, the coordinator's derived text; the product's statement is measured after
+  the landing]**. *Known limit:* the set is hashed while its estimated size fits the hash memory
+  (`subplan_is_hashable`: the planner's estimate of the set's rows × 40 bytes within `work_mem` ×
+  `hash_mem_multiplier`: about 210,000 rows at a `work_mem` of 4 MB, 840,000 at the 16 MB that a search with a word
+  part sets at least, 3.4 million at the 64 MB of production's role) **[C the author's reading of PostgreSQL 18.7,
+  `subselect.c`]**. Beyond that the corpus is scanned for every candidate again: with the hash refused, 4.7 to 7 ms a
+  candidate at 20,000 sessions, against 17 to 21 ms for the previous text **[O the same log]**. The restrictions are
+  then evaluated for every corpus row for every candidate, where the previous text compared the session first; with a
+  restriction that is costly to evaluate this can exceed the measured figure **[C the reader's note; not measured]**.
+  Nothing is specified for such a reader.
+- *Unchanged:* the exact pass of a part, the corpus, the count of the visible pieces, the second pass, the order of
+  the statement's arguments (the restrictions keep their place between the two vector arguments), and R40 to R52.
+- *Tests.* `SemanticLegCorpusTest` (PostgreSQL): "specified: a semantic leg reads the corpus once, not once for every
+  candidate" (the executed plan: the scan of the vector index with its order; the corpus scan inside the part has one
+  loop, where the previous text had one for every row the index returned, 1,400 on the fixture; `ch_sources` by key
+  only for rows of sessions of the set; `ch_generations` only for rows of another origin), and the case of the same
+  rows. `GenerationLineageTest`: the bound as changed.
 
 *Tests.*
 - `ArchiveWordSearchTest` (PostgreSQL): R7's table and R8's examples through `browse` in hybrid mode with a vector that
@@ -1215,6 +1267,94 @@ takes the same rewritten text, so that it stays the oracle of the same rule.
 is cut into words at every character that is not a letter or a digit (gateway_deploy.py is the phrase gateway deploy
 py); passages are indexed by the same cut and by the parts of camel-case names."
 
+**R74. A text that matches very many pieces** (unit U7; the owner's decisions Q82 and Q83; section 14). R65's
+statements rank every piece whose list matches: they read its list, compute its score and decide the reader's access,
+piece by piece, and a single word in 1.5 million pieces ran into the statement deadline that way. Two numbers bound
+the ranking: `SearchPolicy.rankedPieces` = 200,000 and `SearchPolicy.rankedSessionPieces` = 8 (the owner's, Q83). The
+adapter has them as `LexicalRanking`, bound in the plugin (`LexicalRanking.production`); a test gives it others.
+- *Lexical mode with a text.* While the text matches at most 200,000 pieces that the search can return (the reader's,
+  after the filter, inside the scope), every one of them is ranked and the result is the one R65's statement gives:
+  hits, scores, order and `total`. Above that every session with a matching piece is still a hit, `total` is still the
+  exact number of those sessions (`ExactMatches`, no `rankingLimit`), and a session's score and chunk are the best of
+  its first 8 matching pieces, "first" in the order the tie-break has within a session (the chunk's place in its
+  session, then its id). A session with at most 8 matching pieces is scored as ever.
+- *Hybrid with a text.* Above 200,000 matching pieces of a compatible profile the lexical leg takes its best
+  `candidatesPerLeg` pieces among each session's first 8 matching pieces. The semantic leg, the union, the rerank,
+  `total`, `countScope` and `rankingLimit` are as in R65.
+- *Unchanged:* the empty query, semantic mode, facets and tags, `searchLegacy` (the suites' oracle ranks every piece),
+  the API model, `MemorySearch` and the ClickHouse store: from which of a session's pieces a score is taken is a
+  store's own, as a score is, and no fixture of the contract suite has 200,000 matching pieces.
+
+**R75. One count chooses between two statements.** Before the page statement of a search with a text in lexical or
+hybrid mode, `PostgresSearch.bound` counts the word lists that hold the text's words together, up to one past 200,000
+and no further: `SELECT CASE WHEN bound.tree<>'T' THEN (SELECT count(*) FROM (SELECT 1 FROM ch_search_words ch WHERE
+ch.words @@ regexp_replace(bound.tree,'<(-|[0-9]+)>','&','g')::tsquery LIMIT ?) m) END FROM (SELECT
+querytree(websearch_to_tsquery('english',?)) AS tree) bound`. `querytree` gives the query without its negated parts,
+and each phrase operator is read as AND, so the count is an upper bound of the matching pieces that the index answers
+without reading a list (a phrase's own query has every list that holds its words read, to compare the words' places).
+The replacement works on the tree's text and cannot meet a lexeme: the bound text is R62's, whose words are of letters
+and digits alone. A text without an indexable part (a negation only) has the tree `T`, may match any list and is not
+counted.
+- *At most 200,000 lists:* R65's statement, byte for byte as before this unit. The count applies no authorization, no
+  filter and no scope (a scope has no index on the lists): it decides which statement runs and never what a search
+  returns, and every matching piece of every reader is among the lists counted.
+- *More, or no count:* the statement for many matches. `corpus` is the reader's sessions as the facets have them
+  (readable, the owner's indexing on, a published generation, the filter, the scope). `matched` is the list rows of
+  those sessions that match the text and are pieces of the session's published generation (`GenerationRows.piece`; in
+  hybrid of a compatible profile), taken without their lists. `picked` is all of them while they are at most 200,000,
+  else the first 8 of each session (`row_number()` over the session in the tie-break's order). Only the picked pieces'
+  lists are read, by key, and ranked; from there the statement is R65's. So a phrase or a negation whose words stand
+  together in more than 200,000 lists while at most 200,000 pieces match has every piece ranked, by this statement.
+- *The reader's access* is decided once a session here and once a piece in R65's statement. They admit the same
+  pieces: the access test of a piece reads the metadata of the piece's own revision where the piece is the published
+  generation's own row, and the corpus that of the generation's revision, which is the same revision in every row a
+  publication writes **[C `PassageStorage.scala:328`: the author and the independent reader; M production 2026-12-05:
+  of 6,136,487 list rows none has a revision other than its generation's]**.
+- *Once a search.* The count is taken in the read's transaction when the first pass has built R65's statement, so that
+  what a search refuses before it reads is refused first, and its choice holds for both passes of a hybrid search. It
+  is not charged to the read budget, as the count of the visible set is not.
+
+**R76. The cost, as measured on production's lists** (2026-12-05; the product's two statements at `e0fe68337` with
+production's parameters, read-only; the reader who owns all 12,818 sessions of the corpus; lexical mode; section 14).
+- *The count:* 23 to 37 ms for a text whose words stand together in 1,670 to 7,140 lists (searches of about 100 and
+  240 ms), and 0.5 to 0.7 s when it stops at the bound. It reads no list; PostgreSQL reads the table's row of every
+  counted match for its visibility.
+- *The statement for many matches:* 4.0 s for a word in 0.48 million pieces, 9.0 to 11.0 s for one in 1.51 million,
+  and 16.4 to 18.5 s for words in 2.4 to 4.5 million (the most frequent of 46 words tried stands in 78 % of all
+  lists). The time is linear in the matching pieces: their rows are read, joined to the corpus and sorted to number
+  each session's pieces (for 4.5 million: 3.1 s, 4.5 s and 5.3 s, the sort on disk with 292 MB), and then about 96,000
+  lists are ranked (3.4 s).
+- *Known limits, recorded by the owner's decision Q84 and not corrected here.* The deadline of 30 s is about 1.6 to
+  1.8 times away in matching pieces for the most frequent words, and the archive grew by 4.7 % a day on the afternoon
+  of the measurement: the rule answers every word tried today, and not for good. A phrase of frequent words that
+  matches few pieces is slower than before this unit, by the count and by a second read of the matched lists (`error
+  message`, 71,117 matching pieces: 0.7 s and 7.7 s against 5.6 s). The extra grows with the matching pieces up to the
+  number; near 200,000 it was not measured, and the one measured pair, read linearly, gives 6 to 7 s. A phrase that
+  needed more than about 20 s can therefore now run into the deadline, and one that needed a few seconds into the 5 s
+  of an admitted read (the dashboard's MCP tester). A search for a negated word alone reads every list, as before. A
+  design with durable headroom is a later proposal to the owner.
+- Hybrid mode's statement for many matches was not measured on production before the landing.
+
+**R77. Texts.** `CONTRACT.md`: the paragraph on lexical search and the one on Hybrid's lexical candidates each have a
+sentence of R74 with the two numbers, "counted inside the scope where the search has one". The tool description of
+`search_sessions`: "A lexical query that matches more than 200000 passages still finds and counts every matching
+session but ranks each session by its first 8 matching passages; hybrid's lexical leg then takes its candidates among
+each session's first 8 matching passages: add a word to rank by all."
+
+*Tests of R74 to R77.* `SearchManyMatchesTest` (PostgreSQL, 14 cases, small numbers given to the adapter): a session
+is scored by its first matching pieces, the first by place whatever the ids; at the number every piece is ranked and
+one more it is not; a reader who may read few of many matching pieces has every one ranked; Hybrid's leg takes its
+candidates from the first matching pieces, the best of them by rank when more are picked than it takes, and no piece
+of an incompatible profile; the lists of pieces that are not picked are not ranked (the executed plan); one count that
+stops one past the number chooses the statement, once a search, and a search within the number sends R65's statement
+unchanged; the count reads a phrase as its words together and negated parts not at all, touches no lexeme and holds
+every list the text matches; a phrase above the count's bound that matches no more than the number, and a text of a
+negation only, are answered as before; the statement for many matches returns what R65's returns while it ranks every
+piece. `GenerationLineageTest` and `IndexedSearchTest`: that last property over a lineage (held pieces of an earlier
+origin, superseded, staged and retired pieces, an unpublished head, another owner's pieces) and over 12,000 sessions
+of three owners, with and without a filter, in lexical and in hybrid mode. `TimingDefaultsTest`: the product's numbers
+as wired. `McpSearchGuidanceTest`: R77.
+
 *Tests.* `WordRuleTest`: `websearch` on fixed values (R62). `WordRulePostgresTest`, "specified: the rewritten query
 keeps the query's operators": the property of R63 over generated texts, and the precedence cases as fixed values.
 `SearchRulesPostgresTest` and `IndexedSearchTest`: their lexical cases with the new rule; new cases "specified: a
@@ -1249,6 +1389,10 @@ coordinator runs `scripts/verify chronicle` on the tree that lands: the unit's c
 | U3 archive default | hybrid by words, evidence, the port's wording, the web texts | sections 7, 9, 10; U1, U2 on `main` | `ArchiveIndex.scala`, `ArchiveSearch.scala`; `CONTRACT.md` items 1 to 6; `web/README.md` (one phrase); `web/src/Search.tsx`, `Archive.tsx`, `ExpressionEditor.tsx` (the strings of section 10), `web/src/search-source.ts` and `web/tests/archive-search-source.test.ts` (R61), `tests/archive-search-word-place.json` with its entry in `nix/pkg/chronicle/source.nix`, `web/tests-browser/search-serp.mjs`; tests `ArchiveWordSearchTest` (new: the matches of R7 to R9, the guard, the statement texts of R40 and R69, the plan case of R22), `ArchiveIndexContract`, `MemorySearch`, `MemorySearchRulesTest`, `ArchiveIndexTest`, `ArchiveSearchTest`, `ArchiveRelevanceTest`, `ArchiveLiteralWitnessTest` | `Search.scala`, `Mcp.scala`, migrations, `shared/`, the API model | hybrid on the lists; the named ranking | as listed (PostgreSQL; contract on both stores; browser) | `test.sh backend web browser` |
 | U4 MCP search | the MCP search on the lists | section 11; U1, U2 on `main` | `Search.scala`, `Mcp.scala` (one description); `CONTRACT.md` items 7 and 8, `README.md` (one sentence); `scripts/ann-budget.py:271`, `scripts/upload-bounds.py` (the oracle, below); tests `SearchRulesPostgresTest`, `IndexedSearchTest`, `SearchIndexTest` (PostgreSQL cases), `McpSearchGuidanceTest`, `WordRulePostgresTest` (the R63 case), `GenerationLineageTest` (the `hidden` fixture and the search assertions of the visibility case) | `ArchiveIndex.scala`, `ArchiveSearch.scala`, the web, `shared/` | nothing reads `document` or `ch_search_fts` any more | as listed | `test.sh backend`; `test-ann-budget.sh` on demand (below) |
 | U5 clean-up | R24 | U3, U4 on `main`; the gate O6 | a migration of the next free number (drop `ch_search_fts`, the two columns nullable); `PassageStorage.scala` (`writePieces`, `writeSearchRows`: no `document`); `scripts/upload-bounds.py` (`PIECE_FIELDS`, below); `docs/operations.md` | everything else | — | `SearchWordsStorageTest` (no `document` written; the index gone); a start on a database of U4's release | `test.sh backend` |
+
+**Units added after this plan** (each in section 14): U2b (step 2 of the script under the start lock), U2c (a batch of
+the script reads only the lists of its range), U6 (R73) and U7 (R74 to R77). The owner ordered the last two after the
+measurement on production (decisions Q81 and Q82), and both precede the deployment. U5 keeps its gate.
 
 **Fixtures and harness scripts that write rows by SQL [C, read, not run].** From U2 on the trigger gives every inserted
 search row the list of its chunk JSON, and fails the insert when that JSON is outside the domain (R68). From U3
@@ -1349,13 +1493,15 @@ The trigger design keeps this campaign out of `PassageStorage.scala` and `Archiv
 - **Haystack, Manure, `shared/`, the API model:** not changed.
 - **Ranking quality** of the word part (a constant per operand, as today) and of the MCP search's new scores: not
   evaluated; the repository's relevance evaluation was not run.
-- **A bound on the cost of a frequent word or phrase** (R50): none is specified; the search fails `deadline` rather
-  than answer in part.
+- **A bound on the cost of a frequent word or phrase in the archive's statement** (R50): none is specified; the search
+  fails `deadline` rather than answer in part. The MCP search has R74: it answers every word, within the limits of
+  R76.
 - **Two costs this specification did not state** were measured on production after the rebuild (section 14, "Measured
-  on production"): the semantic part of the archive statement, as it was before this work, scans the reader's whole
-  corpus for each of its 1,000 candidates an operand; and the MCP search ranks every matching piece, at a higher cost
-  a piece on the lists than on the old column, so that one very frequent word runs into the statement bound. Neither
-  is corrected here; both were put to the owner (decisions Q81, Q82).
+  on production"): the semantic part of the archive statement scanned the reader's whole corpus for each of its 1,000
+  candidates an operand, and the MCP search ranked every matching piece, so that one very frequent word ran into the
+  statement deadline. The owner had both corrected before the deployment (decisions Q81 to Q84): R73, and R74 to R77.
+  What stays: R73's limit for a reader whose sessions do not fit the hash memory, and R76's limits (the margin to the
+  deadline for the most frequent words, phrases of frequent words, a negation alone).
 - **Not verified by this unit:** that the existing suites pass with the two triggers in place (section 12,
   "Fixtures": read, not run); the trigger of R53 (written here, not run; the trigger of R20 and all five functions
   were run); every statement of section 7 against the real schema (the experiments used tables of the same shape, not
@@ -1587,3 +1733,72 @@ most 20,000 pieces or under a scope. Not measured: the embedding call, concurren
 prepared statement at this size, a cold cache (the lists and their index are not in the deployment's warm-up; a
 frequent word reads the list row of every match, 273,011 blocks for `subagent`), result quality. Both costs were put
 to the owner as decisions Q81 (the semantic part's test) and Q82 (the MCP search's frequent word).
+
+**After the measurement: a semantic part tests a candidate without reading the corpus again (U6, 2026-12-05).** The
+owner had the semantic part's test corrected before the deployment (decision Q81). The coordinator's brief prescribed
+two tests joined by AND. The unit's author measured on an owned cluster that the planner then evaluates the lookups by
+key before the membership, and found that an existing plan assertion fails with every form that reads the generation
+by key inside the part; the coordinator ruled the form of R73 and the changed assertion while the unit was built
+(`…/campaign/review-u6/RULINGS-1.md`). An independent reader passed the unit with nothing blocking
+(`…/campaign/review-u6/REVIEW-1.md`). Its tests killed all 11 mutations of a list fixed before its code existed (three
+of them added with the rulings): six by a result, one of these only through an existing suite
+(`SemanticLegBudgetTest`; in the unit's own suite that mutant fails the assertion on the form of the statement's
+text), four by a plan assertion alone, as the list foresaw for the three that change no result and for the return of
+the previous text, and one by an error of the statement in two named cases. The texts below are the coordinator's and
+were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U6-A | The form: `CASE WHEN <membership> THEN <keyed test> END` with a bare `IN`; the published generation's row only for a row of another origin, under an explicit `<>`. The brief's two wrapped subqueries joined by AND are withdrawn | R73 | the author's measurement (`…/campaign/evidence-u6/05-forms-measured.log`); ruling 1 |
+| U6-B | `GenerationLineageTest.scala:520-521`: the archive statement reads `ch_generations` at most twice for the corpus and once for each row of another origin (it was: twice); the comment says so | R73 | ruling 2; the independent reader's answer 11 |
+| U6-C | For a row of the published generation the equal results rest on a foreign key (`ch_search_chunks.generation`, migration 002); `ch_sources.published` has none | R73 | ruling 1; the reader's answer 9 |
+| U6-D | Known limit, not corrected: a membership set that does not fit the hash memory is scanned for every candidate, with the restrictions evaluated for every corpus row | R73 | the author's answer; the reader's note |
+| U6-E | Argued and not held by a fixture: a session whose `published` names no generation, a tombstoned source with search rows, a source without an owner target | R73, "The same rows" | the reader's note |
+| U6-F | The on-demand check `test-ann-budget.sh` failed once on the unit's commit, in the MCP semantic search, which the unit does not touch, and passed twice afterwards (on the base, and on the unit's commit again). Its criterion for that search stood at 16, 19 and 18 of 20 with a threshold of 18, where two runs of the night before gave 20. On the landing tree of the two units it passed with 20, 19 and 19. Reported, not explained: `…/campaign/evidence-u6/ann-budget-RUNS.md` | section 13 | the author's run; the coordinator's controls |
+
+**After the measurement: the MCP search answers a text that matches very many pieces (U7, 2026-12-05).** The owner
+held the deployment for this unit (decision Q82) and chose its behaviour from a measured proposal (Q83): every query
+is answered, and above 200,000 matching pieces a session is scored by its first 8. Two statements of the coordinator
+to the owner were wrong and are corrected in R76: the count that chooses the statement does not cost "about a
+millisecond", and the deadline is not "about three times this archive" away but 1.6 to 1.8 times for the most frequent
+words. On the corrected numbers the owner decided to land the unit as built and to have durable headroom proposed
+apart (Q84). While the unit was built the coordinator ruled twice (`…/campaign/review-u7/RULINGS-1.md`): the brief's
+count would have read every candidate's list of a phrase, and the numbers enter through a binding of the plugin. An
+independent reader passed the unit and, after one correction round (two texts, two cases), its corrections
+(`…/campaign/review-u7/REVIEW-1.md`, `CHECK-2-result.md`). Its tests killed all 14 mutations of a first list, fixed
+before its code existed but for two entries added with the rulings, and 6 of the 8 of a second list (U7-G says why
+there are two); the two survivors were missing tests and not defects, corrections 1 added a case for each, and a
+second run killed both. The texts below are the coordinator's and were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U7-A | The count is an upper bound that reads no list (the query's tree, phrases as AND; a tree `T` is not counted). The brief's count with the text's own query is withdrawn | R75 | the author's question; ruling 2 |
+| U7-B | The numbers are a constructor value of the adapter (`LexicalRanking`), bound in `ChroniclePlugin.scala` and asserted as wired defaults | R74 | ruling 1 |
+| U7-C | The brief's "must not get slower … about a millisecond" is read so: a search whose words stand together in at most 200,000 lists runs R65's statement after a count that reads no list; that count costs 11 to 42 ms for a rare word | R75, R76 | ruling 2; the measurement on production |
+| U7-D | The author's departures from the brief, accepted: the picked pieces' lists are looked up by key and not carried along (smaller temporary files; 9.0 s against 8.3 s in the coordinator's prototypes); the scope stands in `corpus` only; the count is taken after R65's statement is built | R75 | the author's report; the reader ("none changes a result or a refusal") |
+| U7-E | The tool description said of hybrid what holds only of lexical mode ("finds and counts every matching session"), and the contract's sentences left out the scope; both corrected | R77 | the reader's recorded finding; corrections 1 |
+| U7-F | Two cases added after the run of deliberate faults: a piece of an incompatible profile is no candidate of Hybrid's lexical leg in the statement for many matches; above the number the leg takes the best of the picked pieces by rank | R74 | the two survivors of the first run; corrections 1 |
+| U7-G | By an error of the coordinator's filing the author read the first list of deliberate faults (14 entries) after his cases were written, and added one case afterwards (the order of a session's pieces, with fixed ids). A second list of eight entries that he had not seen was run with it; rulings are filed apart since | section 12 | the author's disclosure; `…/campaign/review-u7/mutation-report-1.md` |
+| U7-H | Known limits, recorded by the owner's decision Q84 and not corrected: R76 | R76, section 13 | the measurement on production |
+
+**Measured on production for U6 and U7 (2026-12-05, 17:08 to 18:31 UTC).** Read-only, through the guarded wrapper,
+each statement planned without execution first; the reader who owns every session. For U6 the statements are the
+coordinator's derivations of the extracted two-word statement with the part's test in the form of R73; for U7 they are
+the product's own at `e0fe68337`, lexical mode (`…/campaign/review-u6/production-prototype.md`,
+`…/campaign/review-u7/production-product-statements.md`, `production-count.md`).
+
+| Statement | Time | Of it |
+|---|---|---|
+| Search view, `lense subagent`, the semantic parts as R73 | 4.1 s, 3.2 s (before: 7.2 s) | semantic parts 0.10 to 0.20 s each (before: 2.2 to 2.3 s) |
+| One semantic part, the previous text and R73's side by side in one snapshot | 2.9 s and 0.07 s | 1,000 rows each, equal ids and distances in order; 485 through the segments' probe |
+| MCP, the count of R75 | 23 to 37 ms; 0.5 to 0.7 s when it stops at the bound | no list read; 1,934 to 136,632 blocks of the table |
+| MCP lexical, `subagent` (0.48 million matching pieces, 12,590 sessions) | 4.0 s | 38,295 lists ranked |
+| MCP lexical, `error` (1.51 million, 12,149 sessions) | 11.0 s, 9.0 s (before: cancelled at 30 s) | 92,091 lists ranked |
+| MCP lexical, `file` (2.40 million) | 18.5 s | 5.0 s of it waiting for 87,393 blocks |
+| MCP lexical, `run` (3.65 million) | 16.9 s | |
+| MCP lexical, `test` (4.51 million, 78 % of all lists) | 16.4 s | rows 3.1 s; join and piece test 4.5 s; sort 4.6 s (292 MB on disk); numbering 0.7 s; 96,433 lists ranked 3.4 s. With `work_mem` 1 GB: 18.0 s |
+| MCP lexical, the phrase `error message` (71,117 pieces, all ranked) | 0.7 s and 7.7 s (before: 5.6 s) | 236,791 rows removed by the recheck in both |
+
+The archive grew from 6,063,534 to 6,135,361 indexed pieces between 12:33 and 18:31 UTC that day (12,000 an hour). Not
+measured before the landing: the product's own archive statement with R73, hybrid mode's statement for many matches,
+generic plans of a prepared statement, a cold cache, concurrent load.
