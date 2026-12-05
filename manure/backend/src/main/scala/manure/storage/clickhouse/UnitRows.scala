@@ -13,14 +13,17 @@ import scala.collection.mutable
   * own kinds are asked for here: the rows of the accounts and of the index are their adapters', which read and write
   * them through the unit's view, and a row that another writes is never held here.
   *
-  * '''The fence''' ([[RootFence]]). In a unit that may write, the unit's first use is judged: the two rows of
-  * `manure.root` are read at the unit's head and compared with what the start accepted. They ride with the unit's
-  * first read of the store's own rows, in its one statement, and are judged before anything of it is answered; where
-  * the first use is another (a range or a statement by itself, a write, the accounts, the unit's view for an
-  * adapter), they are read by a statement of their own before it. A unit whose work uses nothing of it reads
-  * neither row, and can have written nothing. A refused unit is refused for good: every later call of it fails the
-  * same way, and [[verify]] raises the refusal when the work has returned, so a work that kept it to itself commits
-  * nothing. A unit that only reads is not fenced.
+  * '''The fence''' ([[RootFence]]). Every unit that may write is judged: the two rows of `manure.root` are read at
+  * the unit's head and compared with what the start accepted. The unit's first use is judged: the two rows ride with
+  * the unit's first read of the store's own rows, in its one statement, and are judged before anything of it is
+  * answered; where the first use is another (a range or a statement by itself, a write, the accounts, the unit's
+  * view for an adapter), they are read by a statement of their own before it. Where the rows of that first read
+  * measure more than one call may be answered, the two rows of the fence are read first, by themselves, and judged
+  * before any other row is read. A unit whose work has returned without a use that judged it (it used nothing of
+  * the unit, or only the unit's head and clock, which cost no statement) is judged then, by one statement, before
+  * its block and before its answer ([[verify]]). A refused unit is refused for good: every later call of it fails
+  * the same way, and [[verify]] raises the refusal when the work has returned, so a work that kept it to itself
+  * commits nothing and is answered the refusal. A unit that only reads is not fenced.
   *
   * Used by the one thread that runs the unit's work.
   */
@@ -32,14 +35,21 @@ private[clickhouse] final class UnitRows private (reads: ReadView,writes: Option
   private def invariant(what: String): Nothing = throw new IllegalStateException("store invariant: " + what)
   private def own(kind: String): Unit = if !kind.startsWith(ManureKinds.Prefix) then invariant("a row of another adapter's kind asked of the store's own rows")
 
-  /** One statement: the keys and the ranges as the engine reads them, kept. */
-  private def one(asked: Vector[(String,String)],ranged: Vector[KeyRange]): Vector[Vector[Row]] =
-    val found =
-      if asked.size == 1 && ranged.isEmpty then Found(Vector(reads.get(asked.head._1,asked.head._2)),Vector.empty)
-      else try reads.getAll(asked,ranged) catch case _: AnswerTooLarge => Found(asked.map((kind,key) => reads.get(kind,key)),ranged.map(reads.range))
+  /** What a statement found is the unit's from now on: the row of each key, or that it has none, and the rows of
+    * each range. */
+  private def keep(asked: Vector[(String,String)],found: Found): Vector[Vector[Row]] =
     asked.zip(found.rows).foreach((key,row) => known(key) = row)
     found.ranges.foreach(_.foreach(row => known((row.kind,row.key)) = Some(row)))
     found.ranges
+  /** The keys and the ranges one by one, a statement each: where their rows measure more than one call is answered. */
+  private def single(asked: Vector[(String,String)],ranged: Vector[KeyRange]): Vector[Vector[Row]] =
+    keep(asked,Found(asked.map((kind,key) => reads.get(kind,key)),ranged.map(reads.range)))
+  /** One statement: the keys and the ranges as the engine reads them, kept. */
+  private def one(asked: Vector[(String,String)],ranged: Vector[KeyRange]): Vector[Vector[Row]] =
+    if asked.size == 1 && ranged.isEmpty then single(asked,ranged)
+    else try keep(asked,reads.getAll(asked,ranged)) catch case _: AnswerTooLarge => single(asked,ranged)
+  /** The fence's two rows by a statement of their own, judged. */
+  private def alone(): Unit = { one(RootFence.Keys,Vector.empty); judge() }
   /** The two rows of the fence, which the unit holds, against what the start accepted. */
   private def judge(): Unit = fence.foreach { (fence,accepted) =>
     unjudged = false
@@ -62,8 +72,16 @@ private[clickhouse] final class UnitRows private (reads: ReadView,writes: Option
     if unjudged then
       // The fence's two rows ride with the unit's first read and are judged before a further statement is made.
       val (first,later) = unknown.filterNot(RootFence.Keys.contains).splitAt(ReadLimits.MaxKeys - RootFence.Keys.size)
-      val found = one(RootFence.Keys ++ first,ranges)
-      judge()
+      val found =
+        try
+          val found = keep(RootFence.Keys ++ first,reads.getAll(RootFence.Keys ++ first,ranges))
+          judge()
+          found
+        catch case _: AnswerTooLarge =>
+          // The rows measure more than one call is answered. The fence's two first, and judged: no other row is
+          // read for a unit that the fence refuses, whatever becomes of the reads after it.
+          alone()
+          single(first,ranges)
       later.grouped(ReadLimits.MaxKeys).foreach(one(_,Vector.empty))
       found
     else if unknown.isEmpty && ranges.isEmpty then Vector.empty
@@ -77,11 +95,13 @@ private[clickhouse] final class UnitRows private (reads: ReadView,writes: Option
     * @throws StoreRefusal `root-binding-changed` where the fence refuses the unit, and from then on */
   def use(): Unit =
     refused.foreach(throw _)
-    if unjudged then
-      one(RootFence.Keys,Vector.empty)
-      judge()
-  /** Raises the fence's refusal of this unit, where its work kept it to itself: such a unit does not commit. */
-  def verify(): Unit = refused.foreach(throw _)
+    if unjudged then alone()
+  /** The end of the work of a unit that may write, before its block and before its answer. It raises the fence's
+    * refusal of this unit where its work kept it to itself: such a unit does not commit, and its caller is answered
+    * the refusal and not what the work returned. And a unit that no use has judged is judged now, by one statement
+    * for the fence's two rows: every unit that may write is judged, also one whose work used nothing of it.
+    * @throws StoreRefusal `root-binding-changed` where the fence refuses the unit, or has refused it */
+  def verify(): Unit = use()
 
   def get(kind: String,key: String): Option[Row] = { read(Vector(kind -> key),Vector.empty); known((kind,key)) }
   /** The rows of `keys`, each at the place of its key. */
