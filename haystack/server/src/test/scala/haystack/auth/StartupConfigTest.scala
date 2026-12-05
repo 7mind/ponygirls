@@ -2,7 +2,7 @@ package haystack.auth
 
 import cats.effect.{ExitCode, IO}
 import cats.effect.unsafe.implicits.global
-import haystack.{ClickHouseConfig, Config, Main, StoreConfig}
+import haystack.{ClickHouseConfig, Config, EmbeddingConfig, EmbeddingStart, Main, StoreConfig}
 import haystack.domain.Fault
 import haystack.storage.TestSupport
 import io.circe.Json
@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.sql.DriverManager
 import ponygirls.auth.IndexingPolicy
+import ponygirls.retrieval.{EmbeddingSpace, EmbeddingTransport, HttpEmbeddingService, RetrievalError}
 import ponygirls.runtime.{CredentialFile, JdbcPoolSizing}
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -272,7 +273,7 @@ class StartupConfigTest extends munit.FunSuite {
     val stores = Vector("postgresql" -> valid(dir), "clickhouse" -> onClickHouse(valid(dir), unreachable(dir)))
     stores.foreach { (store, json) =>
       val path = file(dir, set(json, "retrieval/embedding", embedding))
-      assertEquals(Config.load(path).retrieval.embedding.map(_.space.dimensions), Some(3), store)
+      assertEquals(Config.load(path).retrieval.embedding.collect { case EmbeddingConfig.Declared(endpoint) => endpoint.space.dimensions }, Some(3), store)
       assertEquals(captured("check-config", path.toString), (ExitCode.Success, "", ""), store)
     }
     Vector("operationUrl" -> Json.fromString("not a url"), "operationUrl" -> Json.fromString("ftp://127.0.0.1/v1/embeddings"), "operationUrl" -> Json.fromString("http://user@127.0.0.1:1/v1/embeddings"),
@@ -286,6 +287,91 @@ class StartupConfigTest extends munit.FunSuite {
       }
     }
   } }
+  /** The members of an embedding block that say how the operation is reached and bounded: those of both kinds. Nothing
+    * listens at the URL. */
+  private def reaching(dir: Path): Vector[(String, Json)] = Vector("operationUrl" -> Json.fromString("http://127.0.0.1:1/v1/embeddings"),
+    "credentialFile" -> Json.fromString(write(dir, "embedding.credential", "")), "deadlineMs" -> Json.fromInt(1000), "maxResponseBytes" -> Json.fromInt(65536), "maxBatch" -> Json.fromInt(16),
+    "maxInputBytes" -> Json.fromInt(8192), "maxRequestBytes" -> Json.fromInt(262144))
+  /** The members that state the identity of a declared embedding service; their texts are found in no line. */
+  private val stating: Vector[(String, Json)] = Vector("model" -> Json.fromString("CANARY-MODEL"), "revision" -> Json.fromString("CANARY-REVISION"), "dimensions" -> Json.fromInt(3),
+    "sendDimensions" -> Json.False, "queryPrefix" -> Json.fromString("CANARY-QUERY-PREFIX"), "documentPrefix" -> Json.fromString("CANARY-DOCUMENT-PREFIX"), "normalization" -> Json.fromString("cosine"))
+  private val ManifestUrl = "http://127.0.0.1:1/v1/embeddings/CANARY-MANIFEST"
+  private val reporting: (String, Json) = "manifestUrl" -> Json.fromString(ManifestUrl)
+  private def embedded(dir: Path, members: Vector[(String, Json)]): Path = file(dir, set(valid(dir), "retrieval/embedding", Json.fromFields(members)))
+  /** The start's line for a refusal of the configuration by the shared embedding code, under its code. */
+  private def refusedBy(code: String): String = s"haystack failure stage=config code=$code error=RetrievalError message=\"$code\"\n"
+  private val KindRefused = "haystack failure stage=config code=config error=Fault message=\"retrieval.embedding has either manifestUrl or all of model, revision, dimensions, sendDimensions, " +
+    "queryPrefix, documentPrefix, normalization: never both and never neither\"\n"
+  test("an embedding block is of one of two kinds: declared, which states every member of the embedding space, and reported, which states manifestUrl and none of them; both load, the bounds of the operation being the same members in each") { directory { dir =>
+    val transport = EmbeddingTransport("http://127.0.0.1:1/v1/embeddings", dir.resolve("embedding.credential").toString, 1.second, 65536, 16, 8192, 262144)
+    val declared = embedded(dir, reaching(dir) ++ stating)
+    assertEquals(Config.load(declared).retrieval.embedding,
+      Some(EmbeddingConfig.Declared(transport.endpoint(EmbeddingSpace("CANARY-MODEL", "CANARY-REVISION", 3, false, "CANARY-QUERY-PREFIX", "CANARY-DOCUMENT-PREFIX", "cosine")))))
+    val reported = embedded(dir, reaching(dir) :+ reporting)
+    assertEquals(Config.load(reported).retrieval.embedding, Some(EmbeddingConfig.Reported(transport, ManifestUrl)))
+    Vector(declared, reported).foreach(path => assertEquals(captured("check-config", path.toString), (ExitCode.Success, "", "")))
+    assertEquals(Config.IdentityKeys, stating.map(_._1))
+  } }
+  test("an embedding block that states manifestUrl beside any member of the embedding space, or neither, is refused where the configuration is read, by a line that names the keys and no value; a declared block that lacks a member is an invalid configuration as before") { directory { dir =>
+    val mixed = stating.map(member => reaching(dir) :+ reporting :+ member) :+ (reaching(dir) ++ stating :+ reporting) :+ (reaching(dir) :+ reporting :+ ("model" -> Json.Null))
+    (mixed :+ reaching(dir)).foreach { members =>
+      val path = embedded(dir, members)
+      assertEquals(intercept[Fault](Config.load(path)).message, Config.EmbeddingKindRefused)
+      Vector("check-config", "migrate", "serve").foreach(command => assertEquals(captured(command, path.toString), (ExitCode.Error, KindRefused, ""), s"$command ${members.map(_._1)}"))
+    }
+    assert(!KindRefused.contains("CANARY"))
+    stating.foreach { (lacking, _) =>
+      assertEquals(captured("check-config", embedded(dir, reaching(dir) ++ stating.filterNot(_._1 == lacking)).toString), (ExitCode.Error, ConfigFault, ""), lacking)
+    }
+    assertEquals(captured("check-config", embedded(dir, reaching(dir) :+ ("manifestUrl" -> Json.Null)).toString), (ExitCode.Error, ConfigFault, ""))
+  } }
+  test("a reported block is refused where the configuration is read, at check-config, migrate and serve, with the shared embedding code's own code and no value: a manifest URL that is no full HTTP URL or of another origin than the operation's, and bounds of the operation outside their own; a batch size beyond maxBatch is an invalid configuration as for a declared block") { directory { dir =>
+    Vector("manifestUrl" -> Json.fromString("not a url"), "manifestUrl" -> Json.fromString("ftp://127.0.0.1:1/CANARY-MANIFEST"), "manifestUrl" -> Json.fromString("http://127.0.0.1:2/v1/embeddings/CANARY-MANIFEST"),
+      "manifestUrl" -> Json.fromString("https://127.0.0.1:1/v1/embeddings/CANARY-MANIFEST"), "manifestUrl" -> Json.fromString("http://localhost:1/v1/embeddings/CANARY-MANIFEST"),
+      "operationUrl" -> Json.fromString("http://user@127.0.0.1:1/v1/embeddings"), "credentialFile" -> Json.fromString(""), "maxInputBytes" -> Json.fromInt(0), "maxBatch" -> Json.fromInt(1025)).foreach { member =>
+      val path = embedded(dir, (reaching(dir) :+ reporting).filterNot(_._1 == member._1) :+ member)
+      assertEquals(intercept[RetrievalError](Config.load(path)).code, "config", member._2.noSpaces)
+      Vector("check-config", "migrate", "serve").foreach(command => assertEquals(captured(command, path.toString), (ExitCode.Error, refusedBy("config"), ""), s"$command ${member._1} ${member._2.noSpaces}"))
+    }
+    // The fixture's batch size is 16.
+    assertEquals(captured("check-config", embedded(dir, (reaching(dir) :+ reporting).filterNot(_._1 == "maxBatch") :+ ("maxBatch" -> Json.fromInt(15))).toString), (ExitCode.Error, ConfigFault, ""))
+    assertEquals(captured("check-config", embedded(dir, (reaching(dir) ++ stating).filterNot(_._1 == "maxBatch") :+ ("maxBatch" -> Json.fromInt(15))).toString), (ExitCode.Error, ConfigFault, ""))
+  } }
+  test("the configuration refuses exactly the pairs of an operation URL and a manifest URL that the embedding service refuses where it is constructed, with its code: the two are of one origin, which is a scheme, a host and a port, the scheme's own where the URL names none") { directory { dir =>
+    val operations = Vector("http://embedding.test/v1/embeddings", "http://embedding.test:8000/v1/embeddings", "https://embedding.test/v1/embeddings", "http://[::1]:8000/v1/embeddings")
+    val manifests = Vector("http://embedding.test/manifest", "http://embedding.test:80/manifest", "http://EMBEDDING.test/manifest?of=embeddings", "http://embedding.test:8000/manifest",
+      "http://embedding.test:443/manifest", "https://embedding.test/manifest", "https://embedding.test:443/manifest", "https://embedding.test:8000/manifest", "http://other.test/manifest",
+      "http://[::1]:8000/manifest", "http://[::1]/manifest", "http://embedding.test/manifest#fragment", "http://user@embedding.test/manifest", "//embedding.test/manifest", "/manifest", "")
+    def code(verdict: Either[Throwable, Unit]): Either[String, Unit] = verdict.left.map { case refused: RetrievalError => refused.code; case other => other.toString }
+    val verdicts = for (operation <- operations; manifest <- manifests) yield {
+      val members = reaching(dir).filterNot(_._1 == "operationUrl") :+ ("operationUrl" -> Json.fromString(operation)) :+ ("manifestUrl" -> Json.fromString(manifest))
+      val read = code(scala.util.Try { Config.load(embedded(dir, members)); () }.toEither)
+      val transport = EmbeddingTransport(operation, dir.resolve("embedding.credential").toString, 1.second, 65536, 16, 8192, 262144)
+      val constructed = code(HttpEmbeddingService.reported(transport, manifest, HttpEmbeddingService.WatchInterval, HttpEmbeddingService.ManifestDeadline, _ => IO.unit, IO.realTimeInstant).use_.attempt.unsafeRunSync())
+      assertEquals(read, constructed, s"$operation $manifest")
+      read
+    }
+    // Every refusal is the configuration's, and the pairs of one origin are accepted: three of the first operation
+    // (no port, the scheme's port, the host in another case), one of the second, two of the third, one of the fourth.
+    assertEquals(verdicts.distinct.toSet, Set[Either[String, Unit]](Right(()), Left("config")))
+    assertEquals(verdicts.count(_.isRight), 7)
+  } }
+  test("a declared identity outside a manifest's bounds is refused where the configuration is read, with the shared code model-identity: a model or a revision beyond 512 characters, a prefix beyond 1024, a character of U+007F to U+009F; at the bounds it loads") { directory { dir =>
+    def declaring(member: (String, Json)): Path = embedded(dir, reaching(dir) ++ stating.filterNot(_._1 == member._1) :+ member)
+    // A prefix of 1 024 characters is part of every input: the input bound of these blocks leaves it room.
+    def roomy(member: (String, Json)): Path = embedded(dir, reaching(dir).filterNot(_._1 == "maxInputBytes") ++ stating.filterNot(_._1 == member._1) :+ member :+ ("maxInputBytes" -> Json.fromInt(16384)))
+    Vector("model" -> Json.fromString("m" * 512), "revision" -> Json.fromString("r" * 512)).foreach(member => assertEquals(captured("check-config", declaring(member).toString), (ExitCode.Success, "", ""), member._1))
+    Vector("queryPrefix" -> Json.fromString("q" * 1024), "documentPrefix" -> Json.fromString("d" * 1024)).foreach(member => assertEquals(captured("check-config", roomy(member).toString), (ExitCode.Success, "", ""), member._1))
+    Vector(declaring("model" -> Json.fromString("m" * 513)), declaring("revision" -> Json.fromString("r" * 513)), roomy("queryPrefix" -> Json.fromString("q" * 1025)),
+      roomy("documentPrefix" -> Json.fromString("d" * 1025)), declaring("model" -> Json.fromString("controlled\u007fmodel")), declaring("documentPrefix" -> Json.fromString("doc\u0085: "))).foreach { path =>
+      assertEquals(intercept[RetrievalError](Config.load(path)).code, "model-identity")
+      Vector("check-config", "migrate", "serve").foreach(command => assertEquals(captured(command, path.toString), (ExitCode.Error, refusedBy("model-identity"), ""), command))
+    }
+  } }
+  test("a server asks a reported identity with the shared production timing: a watch every 30 seconds, a manifest within 10") {
+    assertEquals(EmbeddingStart.Timing.production, EmbeddingStart.Timing(HttpEmbeddingService.WatchInterval, HttpEmbeddingService.ManifestDeadline))
+    assertEquals(EmbeddingStart.Timing.production, EmbeddingStart.Timing(30.seconds, 10.seconds))
+  }
   test("serve on an occupied listen port, or a listen host it cannot resolve, prints the bind stage's line once") { directory { dir => freshDatabase { url =>
     Using.resource(new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) { occupied =>
       val port = occupied.getLocalPort
