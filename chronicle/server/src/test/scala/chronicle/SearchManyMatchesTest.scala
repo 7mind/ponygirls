@@ -106,11 +106,11 @@ final class SearchManyMatchesTest extends munit.FunSuite {
   }
   /** A published session of `owner` (a source of its own, `namespace`) with a piece for each text, in their order,
     * each with the generated `tags` and the vector `vector` gives its place. */
-  private def session(store: PostgresStore,owner: String,namespace: String,texts: List[String],metadata: Metadata=plain,tags: List[String]=Nil,vector: Int => List[Double]=_ => east): UUID = {
+  private def session(store: PostgresStore,owner: String,namespace: String,texts: List[String],metadata: Metadata=plain,tags: List[String]=Nil,vector: Int => List[Double]=_ => east,piece: Int => UUID=_ => UUID.randomUUID()): UUID = {
     val id=store.archive.ingest(owner,request(namespace,metadata)).sessionId
     val claim=store.archive.claim(Set(store.config.profile),ClaimScope.Owner(owner),300).get
     assertEquals(claim.sessionId,id)
-    store.storePublication(claim,texts.zipWithIndex.map((text,place) => IndexedChunk(Chunk(UUID.randomUUID(),id,text,"synthetic",tags,Nil,0.0),vector(place))))
+    store.storePublication(claim,texts.zipWithIndex.map((text,place) => IndexedChunk(Chunk(piece(place),id,text,"synthetic",tags,Nil,0.0),vector(place))))
     id
   }
   private def lexical(text: String,filter: SearchFilter=unfiltered): SearchQuery = SearchQuery(text,SearchMode.Lexical,filter,100,0)
@@ -167,6 +167,15 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     val page=searches.index(LexicalRanking(6,2,6)).search("a",q.copy(limit=2,offset=1),None)
     assertEquals((page.hits,page.total),(ranked.hits.slice(1,3),4))
     assert(sent.exists(_.contains(RankedSearches.manyMatches)),sent.mkString("\n"))
+  }}
+
+  test("specified: a session's first matching pieces are the first by their place in the session, whatever their ids") { database { (store,searches) =>
+    // The ids of the pieces in the reverse order of their places, as GenerationLineageTest sets ids against places.
+    val reversed=session(store,"a","many-reversed",List(holding(1,"first"),holding(2,"second"),holding(3,"third")),piece=place => new UUID(0L,3L-place))
+    session(store,"a","many-other",List(holding(1,"other")))
+    val ranked=searches.index(LexicalRanking(3,2,3)).search("a",lexical(word),None)
+    assertEquals((pieces(ranked)(reversed),ranked.hits.find(_.session.id==reversed).map(_.chunks.head.id)),(holding(2,"second"),Some(new UUID(0L,2L))))
+    assertEquals(pieces(searches.product.search("a",lexical(word),None))(reversed),holding(3,"third"))
   }}
 
   test("specified: at the number of pieces a search ranks, every piece is ranked; one more and it is not") { database { (store,searches) =>
