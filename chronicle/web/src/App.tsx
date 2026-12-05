@@ -143,10 +143,11 @@ function showCurrentEntry(strip: HTMLElement): void {
   // An entry wider than the strip shows its start.
   strip.scrollLeft += Math.min(before, Math.max(beyond, 0));
 }
-function MainNavigation({ current, attention }: { current: NavView | null; attention: string | null }) {
+function MainNavigation({ current, attention, route }: { current: NavView | null; attention: string | null; route: Route }) {
   const strip = useRef<HTMLElement>(null), dot = attention !== null;
-  // The navigation is a strip that scrolls sideways where it does not fit (components.css). The dot beside Activity moves the entries behind it.
-  useLayoutEffect(() => showCurrentEntry(strip.current!), [current, dot]);
+  // The navigation is a strip that scrolls sideways where it does not fit (components.css): after every navigation (the router's
+  // route, also one that keeps `current`), and when the dot beside Activity moves the entries behind it. What the reader scrolls in between stays.
+  useLayoutEffect(() => showCurrentEntry(strip.current!), [route, current, dot]);
   return <nav ref={strip} className="nav" aria-label="Main navigation">{NAV_ITEMS.map(item => <NavLink key={item.view} view={item.view} label={item.label} current={current === item.view} attention={item.view === 'activity' ? attention : null}/>)}</nav>;
 }
 function Brand() {
@@ -331,7 +332,7 @@ export function App({ connection, theme }: { connection: ChronicleConnection; th
   }
   return <RouteStateContext.Provider value={scope.cache}><div className="app-shell" onFocusCapture={dismissPopoverOnExternalFocus}><a className="skip-link" href={`#${MAIN_CONTENT_ID}`} onClick={skipToContent}>Skip to content</a>
     <header className="masthead"><Brand/>
-      {user && <MainNavigation current={accountShown ? null : current} attention={attentionText}/>}
+      {user && <MainNavigation current={accountShown ? null : current} attention={attentionText} route={route}/>}
       <div className="masthead-end">{stats.terminal !== 'unauthorized' && <ConnectionHealth connection={connection} stats={stats}/>}<ThemeControl controller={theme}/>{user && <UserMenu user={user} admin={admin}/>}</div></header>
     <div id={MAIN_CONTENT_ID} className="app-views" tabIndex={-1}><div className="global-mutation-notices"><MutationNotice actions={actions}/><ReindexProgress progress={rebuild}/></div>
       {identity.error && stats.terminal !== 'unauthorized' && <div className="page shell-notice"><div className="notice notice-danger" role="alert">{identity.error}</div></div>}

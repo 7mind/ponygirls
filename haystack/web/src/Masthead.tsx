@@ -78,7 +78,8 @@ function UserMenu({ identity }: { identity: Identity }) {
   </div>;
 }
 
-export interface NavState { active: Origin | null; inbox: { count: number; more: boolean } | null }
+/** `route` is the key of the route shown: it changes with every navigation, also one that keeps `active`. */
+export interface NavState { active: Origin | null; inbox: { count: number; more: boolean } | null; route: string }
 /** Browse, then ranked Search next to it, then the other presets. */
 const NAV_ORDER: readonly Origin[] = ["browse", "search", "inbox", "upstream", "skills", "archive"];
 
@@ -95,8 +96,9 @@ function showCurrentEntry(strip: HTMLElement): void {
 
 export function Masthead({ identity, nav }: { identity: Identity; nav: NavState }) {
   const strip = useRef<HTMLElement>(null);
-  // The navigation is a strip that scrolls sideways where it does not fit (components.css). The count beside Inbox moves the entries behind it.
-  useLayoutEffect(() => showCurrentEntry(strip.current!), [nav.active, nav.inbox?.count, nav.inbox?.more]);
+  // The navigation is a strip that scrolls sideways where it does not fit (components.css): after every navigation, and when the
+  // count beside Inbox moves the entries behind it. What the reader scrolls in between stays.
+  useLayoutEffect(() => showCurrentEntry(strip.current!), [nav.route, nav.active, nav.inbox?.count, nav.inbox?.more]);
   return <header className="masthead">
     <Brand />
     <nav ref={strip} className="nav" aria-label="Main navigation">{NAV_ORDER.map((origin) => {
