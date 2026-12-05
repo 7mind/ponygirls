@@ -25,6 +25,8 @@ Use generated classes **and codecs**, not interface casts or custom legacy JSON:
 | `POST /api/v1/get` | `GetRequest(key,revision?)` → `Item` |
 | `POST /api/v1/put` | `PutRequest` → `PutResult` |
 | `POST /api/v1/search` | `SearchRequest` → `SearchResult(items,cursor?)` |
+| `POST /api/v1/find` | `FindRequest(query,limit,cursor?,sort,preferRelevance,evidence)` → `FindResult` |
+| `POST /api/v1/find-analyze` | `QueryRequest(query,caret)` → `AnalyzeResult(valid,spans)` |
 | `POST /api/v1/history` | `HistoryRequest(key)` → `HistoryResult(revisions)` |
 | `POST /api/v1/query/analyze` | `QueryRequest(query,caret)` → `AnalyzeResult(valid,spans)` |
 | `POST /api/v1/complete` | `QueryRequest` → `CompletionResult(suggestions)` |
@@ -90,6 +92,15 @@ suggestions using grammar plus bounded current metadata/IDs, never histories or
 models. Quoted insertions preserve colons, spaces, controls and non-BMP identity.
 These are bounded suggestions, not exhaustive facets or counts.
 
+The service has three read operations over records: the exact browse above
+(`search`), content retrieval (`retrieve`, below) and the unified search
+(`find`, "Unified search" below), which evaluates the browse language and
+matches its search text by words, by meaning or by either. `find` and
+`find-analyze` are additive: `search`, `retrieve`, `capabilities`,
+`query/analyze` and `complete` answer as they did before the two existed, the
+CLI and the MCP tools call neither, and the types of the two were added to
+`haystack.api` 1.0.0 without a change of an existing type.
+
 Content retrieval is distinct from exact browse. `RetrieveRequest` explicitly
 selects Lexical/Semantic/Hybrid, raw project filter, includeArchived, offset and
 limit; the route serves exactly that mode and never substitutes another.
@@ -153,11 +164,91 @@ version): a client built before `pending`/`RetrievalCapabilities` rejects the
 retrieve response with its strict decoder, and the current CLI rejects an older
 server's response; upgrade clients with the server.
 
+### Unified search
+
+`POST /api/v1/find` evaluates one query string of the unified language
+([`query.md`](query.md) §7: the browse language and the directive
+`mode:lexical|semantic|hybrid`). It is authenticated and admitted as `search`
+is (bearer or session cookie), and the identity is checked once more before
+delivery. `FindRequest`:
+
+- `query`: the query text. `limit`: 1 to 100. `cursor`: null, or the cursor of
+  the page before, of a request with the same `query`, `limit`, `sort` and
+  `preferRelevance`.
+- `sort`: the column order, `SearchSort(field,direction)` with the fields and
+  directions of `search`.
+- `preferRelevance`: the answer is in relevance order when the query has search
+  text, and in the column order when it has none or the member is false.
+- `evidence`: whether each record carries the beginning of its description and
+  the places it was found at.
+
+`FindResult`:
+
+- `records`: at most `limit` `FindRecord(summary,score?,description?,evidence)`,
+  in the answer's order. `summary` is the `Summary` of `search`. `score` is
+  present in a relevance-ordered answer: a decimal as text with exactly 30
+  fractional digits. When the request asked for evidence, `description`
+  (`FindDescription(text,cut)`) is present and `evidence` holds the record's
+  entries, at most two `FindEvidence(kind,field,pointer,revision,excerpt,cutBefore,cutAfter,marks)`
+  with `kind` `Words` or `Meaning` and `marks` as half-open UTF-16 ranges of
+  `excerpt`; otherwise `description` is absent and `evidence` empty.
+- `cursor`: present exactly when records follow the page.
+- `mode`: the mode that answered, absent for a query without search text.
+  `defaulted`: the query has search text and no directive, so the server chose
+  the mode. `fallbackReason`: present when a defaulted answer is lexical because
+  hybrid could not be served: one of the two fixed messages above.
+- `relevanceOrdered`: whether the answer is in relevance order. `total`: present
+  exactly then, the number of records the query selects. `nearestPerText`:
+  present exactly when the mode is semantic or hybrid, how many records a
+  nearest set holds (100). `pending`: as `RetrieveResult.pending`, the largest
+  count over the query's search texts; `"0"` when the mode is lexical or absent.
+
+`total` and `pending` are i64 (JSON decimal strings); an absent optional is JSON
+null; `mode` and `kind` are the enums' names.
+
+The server chooses the mode of a query with search text and no directive:
+hybrid where it offers it, otherwise lexical, and lexical too when a query
+embedding of such a first page fails; the answer says so (`defaulted`,
+`fallbackReason`). A mode that a directive or a cursor names is served or
+refused with the 503 and the fixed messages above, never replaced. A query
+without search text, and one in lexical mode, calls no model.
+
+| Status | `code` | When |
+|---|---|---|
+| 200 | | `FindResult` |
+| 400 | `invalid-query` | a diagnostic of the language or of the directive, or a semantic or hybrid query beyond 8 search texts or 2048 UTF-16 code units in one; with spans |
+| 400 | `invalid-cursor` | a cursor that is malformed, of `search`, or of another request or mode |
+| 400 | `bad-envelope` | a body that is no `FindRequest`; `limit` outside 1 to 100; an invalid `sort`; a URL query parameter |
+| 503 | `unavailable` | one of the two fixed messages, for a mode a directive or a cursor names |
+
+Credentials, origin, version, rate limit and body size are answered as on every
+route (401, 403, 400 `version-mismatch`, 429, 413), and a failure of the store
+as for `search`. The decisions are made in this order and the first refusal is
+the answer: `limit` and `sort`, the query, the cursor, the bounds of a semantic
+or hybrid query, whether the named mode is offered, the query embeddings, the
+store.
+
+A hybrid answer with evidence, as the native executable gave it in the transport
+suite (`harbour` without a directive, `limit` 1; the first of three records, found
+by its words and as the nearest):
+
+```json
+{"records":[{"summary":{"key":"near:one","project":"near","item":"one","revision":1,"title":"harbour pilot","docType":"fact","status":"actual","importance":"low","humanAttention":"cleared","tags":[],"modifiedAt":"2026-12-05T05:53:53.063971Z","modifiedBy":"bot"},"score":"0.032786885245901639344262295082","description":{"text":"d","cut":false},"evidence":[{"kind":"Words","field":"title","pointer":"/title","revision":1,"excerpt":"harbour pilot","cutBefore":false,"cutAfter":false,"marks":[{"start":0,"end":7}]},{"kind":"Meaning","field":"title","pointer":"/title","revision":1,"excerpt":"harbour pilot","cutBefore":false,"cutAfter":false,"marks":[]}]}],"cursor":"WyJoYXlzdGFjay1maW5kLXYxIiwiOGFlNTkwYTA4MTkyNDc1YmQwZjRmZTBmZTU5ZWZlMTA2NDhjOTA3NWNmNjUyNTRmYWI4ZjBmOTMyNjA4YTFlYSIsImh5YnJpZCIsIiIsInJlbGV2YW5jZSIsIm5lYXIiLCJvbmUiLCIwLjAzMjc4Njg4NTI0NTkwMTYzOTM0NDI2MjI5NTA4MiIsIjIwMjYtMTItMDVUMDU6NTM6NTMuMDYzOTcxWiJd","mode":"Hybrid","defaulted":true,"fallbackReason":null,"relevanceOrdered":true,"total":"3","nearestPerText":100,"pending":"0"}
+```
+
+`POST /api/v1/find-analyze` takes `QueryRequest` (`caret` is not used) and
+answers `AnalyzeResult`: the diagnostics of the unified language for the query,
+`valid` when there is none. It is authenticated as `query/analyze`, reads no
+store and calls no model, and does not report the bounds of a semantic or
+hybrid query. `query/analyze` and `complete` do not know the directive.
+
+The access log's `route` label of the two routes is `find` and `find-analyze`.
+
 ## Live/current browser state
 
 Generated `LiveFrame.kind` is `ping | pong | changed` with optional fields. Ping
 requires bounded nonce and finite clientTs; pong echoes them with serverTs.
-Changed carries canonical key/revision. Session slots are scoped to the actual upgraded stream; invalid/non-upgrade handshakes never reserve capacity and carry no-store. Initial credential validation admits only bounded body reading: all authenticated body routes revalidate the exact captured identity/transport after the read and before dispatch. The result of a handler that waited (`get`, `put`, `search`, `retrieve`, `history`, `complete`, `values`, an MCP call) is delivered only after one more check of that identity; `whoami`, `capabilities` and `query/analyze` cannot wait, so the check that admitted the request, or its body, is the one before delivery.
+Changed carries canonical key/revision. Session slots are scoped to the actual upgraded stream; invalid/non-upgrade handshakes never reserve capacity and carry no-store. Initial credential validation admits only bounded body reading: all authenticated body routes revalidate the exact captured identity/transport after the read and before dispatch. The result of a handler that waited (`get`, `put`, `search`, `find`, `retrieve`, `history`, `complete`, `values`, an MCP call) is delivered only after one more check of that identity; `whoami`, `capabilities`, `query/analyze` and `find-analyze` cannot wait, so the check that admitted the request, or its body, is the one before delivery.
 
 Only fresh committed writes publish;
 replay/terminal failure does not. Application frame cap1024bytes, transport safety

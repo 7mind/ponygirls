@@ -77,6 +77,14 @@ retrieval is `POST /api/v1/retrieve` using generated `RetrieveRequest`;
 lexical-only; requesting semantic/hybrid is typed unavailable (503, fixed reason
 message). The HTTP route never substitutes a mode; the MCP `retrieve` tool and the
 CLI default to hybrid when offered and fall back visibly (see `../docs/api.md`).
+The third read operation is the unified search, `POST /api/v1/find` using generated
+`FindRequest` (`../docs/query.md` §7, `../docs/api.md` "Unified search"): the browse
+language with the directive `mode:`, whose search texts match by words, by meaning
+or by either. For a query with search text and no directive the server itself
+chooses hybrid when it offers it and otherwise answers lexically and says why; a
+mode the query names is served or typed unavailable as above. It asks the embedding
+endpoint for one query vector for each distinct search text, and for none when the
+query has no search text or its mode is lexical.
 `includeMetadata` explicitly approves title/description/tags.
 `approvedFieldPrefixes` are RFC6901 pointers rooted at fields; `[]` approves no
 field leaves, `[""]` deliberately approves all string leaves. Do not approve
@@ -151,7 +159,7 @@ database, a connection or SQL. `haystack.storage.HaystackStorage` is the storage
 
 | Member | Port | Content |
 |---|---|---|
-| `items` | `haystack.storage.ItemRepository` | items, revisions and recorded writes; a commit and its index projection are one unit of work; the free-text atoms of `search` follow the accounts' indexing preferences |
+| `items` | `haystack.storage.ItemRepository` | items, revisions and recorded writes; a commit and its index projection are one unit of work; the free-text atoms of `search` follow the accounts' indexing preferences; `find`, one page of the unified search, reads the items and the index of the same store in one unit that only reads |
 | `accounts` | `ponygirls.auth.AccountStorage` (`shared/service-auth`) | sessions, issued tokens, the declared directory's fingerprints, imperative accounts and indexing preferences; its transactions also see the identities the items name, as retained names |
 | `index`, `background` | `ponygirls.retrieval.RetrievalStore` (`shared/model-http`) | the account-controlled index of namespace `haystack`, for queries and for the indexing worker (capacity of its own where the backend has one) |
 | `migrate`, `initializeProjection` | | start-up: the store's layout and its activity project; then every current item projected under the corpus policy and profile, and publications without owners attributed |
@@ -230,10 +238,15 @@ Suites that state behaviour of the service are written once, as an abstract clas
 class: the item
 repository, the application service and the browse grammar (`RepositoryContract`, `ServiceContract`,
 `SearchRepositoryContractTest`, `ReviewedQueryContract`, on the bare repositories), the storage itself
-(`StorageContract`), retrieval (`RetrievalCorpusContract`, `IndexingPreferencesContract`, `PointerDomainContract`) and
+(`StorageContract`), retrieval (`RetrievalCorpusContract`, `IndexingPreferencesContract`, `PointerDomainContract`),
+the unified search through the port (`FindContract`, over records the production worker published with scripted
+vectors) and
 the HTTP surface (`AccountHttpContract`, `HttpAuthenticationCountContract`, `HttpAuthorityLifetimeContract`,
 `LoginAttemptsHttpContract`, `QueryRequestHttpContract`, `StaticAssetsHttpContract`, `RetrievalSurfaceContract`,
-`StoreFailureHttpContract`). `FailingStorage` (`src/test/scala/haystack/storage/FailingStorage.scala`) wraps any
+`FindHttpContract`, `StoreFailureHttpContract`). What the unified search decides without a store is held by suites
+of `haystack.query` that need none: the language (`FindLanguageTest`), the search texts, their contexts and filters
+(`FindPlanTest`), the scores and the relevance order (`FindScoreTest`), the cursors (`FindCursorTest`), the reading of
+a nearest set (`NearestTest`), the evidence (`FindEvidenceTest`) and the kernel's refusals (`FindKernelTest`). `FailingStorage` (`src/test/scala/haystack/storage/FailingStorage.scala`) wraps any
 storage, or with `FailingItems` any item repository, and makes the next call of a chosen operation fail with a chosen
 failure, refused or after its commit: `StoreFailureHttpContract` and a case of `ServiceContract` state with it what the
 routes, the account service and the item service do for each class of the stores' vocabulary and for today's
@@ -252,6 +265,86 @@ needs a store; `ClickHouseMainTest` starts it on ClickHouse; `RefusedProjectionS
 ClickHouse, on a store whose index refuses start-up's projection ("A start that the index refuses"). What a commit
 and start-up project of one revision is held by `StorageContract` on the three stores, also for generated documents
 (`GeneratedDocuments`), and by `GeneratedProjectionTest` without a store.
+
+### The unified search on PostgreSQL
+
+`find` (`ItemRepository.find`, the route `POST /api/v1/find`) is one transaction of `PostgresItemRepository.find`
+whose first statement is `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`: every statement after it
+reads the state that statement saw, so the nearest sets, the selection, the order, `total`, `pending` and the
+evidence of an answer are of one state, and nothing is asked again at delivery. `PostgresFind`, which has the
+statements, refuses a connection that is in no such transaction (`PostgresFindTest`, case X1). The values of a query,
+the keys and contributions of the nearest sets and a cursor's position are bound values of closed templates. Its
+statements:
+
+- for a semantic or hybrid answer, for each page of 100 hits of each search text: the index's own statements on the
+  same connection (`PostgresRetrieval.reads(c)`: a bounded count that decides between the exact and the approximate
+  scan, then the semantic page), and one statement that says of the page's records whether the store holds the
+  revision of each hit and whether the record's current revision passes the search text's context;
+- one statement for the page. The nearest sets are joined to the items as bound arrays; a search text is true by
+  its words, by its join or by either; everything else of the query is compiled as `PostgresSearch` compiles it for
+  `search`. In relevance order it scores, counts and orders the whole selection and returns one page of summaries; in
+  a column order it is the statement of `search` over that selection;
+- with evidence, one statement over the page's records only: the beginning of each description, and the stored text
+  of those that matched by their words. No other statement reads a description or a stored text.
+
+A query without search text and a lexical one run the page's statement (and the evidence's) alone and call no member
+of the index. **How many pages** a nearest set takes is as on ClickHouse ("The unified search" below): one where
+the index filters the whole context itself, otherwise until 100 records pass or the ranking of at most 1 000 records
+ends.
+
+**Measured** once, on 2026-12-05 (commit `d214a6f8d` and a harness that is not committed): through the port
+(`storage.items.find` and `search`, so without HTTP and without the query embedding), an owned PostgreSQL 18.7 on
+this shared host at a load average of 67 to 130 on its 128 processors, synthetic records of three types in equal
+shares, one in twenty archived, with two or three chunks each (title, description, a tag on half of them: 2 500 and
+50 000 published chunks), synthetic vectors of four dimensions, `limit` 20. Milliseconds, the median of 25 rounds after 4 warm-up rounds;
+`deploy` is a word of three records in ten:
+
+| Operation | Query | Order | 1 000 records | 20 000 records |
+|---|---|---|---|---|
+| `search` | `type:decision` | column | 2.3 | 12.9 |
+| `find` | `type:decision` | column | 2.4 | 13.4 |
+| `find`, evidence | `type:decision` | column | 2.6 | 13.5 |
+| `search` | `type:decision deploy` | column | 4.7 | 47.7 |
+| `find` | `mode:lexical type:decision deploy` | column | 5.0 | 49.3 |
+| `find`, evidence | `mode:lexical type:decision deploy` | column | 6.2 | 50.2 |
+| `find` | `mode:lexical type:decision deploy` | relevance | 6.0 | 68.5 |
+| `find` | `type:decision deploy` (hybrid) | relevance | 62 | 1 233 |
+| `find`, evidence | `type:decision deploy` (hybrid) | relevance | 66 | 1 180 |
+| `find` | `type:decision deploy` (hybrid) | column | 68 | 1 141 |
+| `find` | `mode:semantic type:decision deploy` | relevance | 61 | 1 155 |
+| `find` | `tag:ops deploy` (hybrid) | relevance | 213 | 291 |
+| `search` | `deploy` | column | 8.8 | 167 |
+| `find`, evidence | `mode:lexical deploy` | relevance | 13.9 | 184 |
+| `find`, evidence | `deploy` (hybrid) | relevance | 68 | 378 |
+| `find`, evidence | `(deploy type:decision) OR (release tag:nix)` (hybrid) | relevance | 295 | 1 510 |
+| `search` | the empty query | column | 3.1 | 24.2 |
+| `find`, evidence | the empty query | column | 3.6 | 23.2 |
+
+What the figures show:
+
+- **The statements of `find` itself cost what `search` costs.** Attribute terms and a lexical query in column order
+  are within 8 % of `search`; relevance order, which scores and counts the whole selection, took 10 to
+  45 % more than the column statement at 20 000 records (184 against 167 ms, 68.5 against 47.7 ms); evidence added
+  at most about 1 ms.
+- **A semantic or hybrid find costs the index's statements.** One pass with every statement timed by `auto_explain`
+  (instrumented, so slower than the table), `type:decision deploy` at 20 000 records: the index's bounded count 554 ms,
+  its semantic page by the exact scan 548 ms, the verdicts 0.45 ms, the page's statement 48.7 ms. At 1 000 records
+  the same four took 29, 31, 0.4 and 2.7 ms.
+- **A context the index cannot filter multiplies them by its pages.** `tag:ops deploy` at 1 000 records read four
+  pages of the ranking, each with the index's two statements and the verdicts (213 ms against 62 ms). Two search
+  texts read the pages of both (295 ms at 1 000 records, 1.5 s at 20 000).
+- **Above the exact scan's bound the index answers approximately, and with fewer hits.** At 20 000 records a query
+  without an attribute filter has 50 000 published chunks in its scope, above the index's bound of 20 000 for the
+  exact scan, and the index's approximate scan (HNSW) returned 45 hits in the instrumented pass, a short page: the
+  nearest set of that search text held at most 45 records although 20 000 were published, and the find read one page
+  (291 ms for `tag:ops deploy`, less than with the attribute filter that keeps the scan exact). This is the behaviour of the
+  index's approximate scan over these vectors (`shared/retrieval-postgres/README.md`, "Worker and queries");
+  `../docs/query.md` §7.4 states it as a limit of a nearest set.
+
+Not measured: vectors of a model's dimensions, with which the index's two statements cost more than with four;
+whether the approximate scan returns as few hits over a model's vectors; a query of eight search texts with ten
+pages each, the most a find reads; `find` through the route, with the query embeddings; concurrent requests; a store
+above 20 000 records.
 
 ## Storage on ClickHouse
 
