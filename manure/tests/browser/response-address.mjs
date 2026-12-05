@@ -28,7 +28,9 @@ const JUDGED_AFTER_TURNS = 200;
 const TURNS_TRIED = 8;
 const results = [];
 
-const check = async (name, run) => {
+// hybridOffered: the capabilities the page receives say that the server offers hybrid search. This fixture's server has
+// no provider: it refuses a hybrid request, which is what a defaulted hybrid is run again lexically for.
+const scenario = async (name, hybridOffered, run) => {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   try {
     // Content is on other origins. A case that finds the tab sent there must still be able to say so: the request is
@@ -39,7 +41,7 @@ const check = async (name, run) => {
     page.on("pageerror", (error) => problems.push("pageerror: " + error.message));
     page.on("console", (message) => { if (/Content Security Policy/i.test(message.text())) problems.push("console: " + message.text()); });
     page.on("dialog", (dialog) => { problems.push("native dialog: " + dialog.type()); dialog.dismiss().catch(() => {}); });
-    await page.addInitScript((further) => {
+    await page.addInitScript(([further, offerHybrid]) => {
       // hold: the request whose next answer is held (null: none): a command, or FURTHER_PAGE for a list's page after
       // its first, which "ListArtifacts" does not name. The request is sent and answered, and the dashboard is handed
       // the answer at once (failing: a controlled failure in its place); reading its body, the last thing the dashboard
@@ -87,6 +89,13 @@ const check = async (name, run) => {
         if (command === null) return original(url, options);
         const kind = command.ListArtifacts && command.ListArtifacts.query.cursor != null ? further : Object.keys(command)[0];
         state.sent.push(kind);
+        if (kind === "GetCapabilities" && offerHybrid) {
+          return original(url, options).then(async (answer) => {
+            const body = JSON.parse(await answer.text());
+            body.result.CapabilityInfo.capabilities.searchModes = ["Lexical", "Hybrid"];
+            return new Response(JSON.stringify(body), { status: answer.status, headers: { "Content-Type": "application/json" } });
+          });
+        }
         const failure = () => new Response(JSON.stringify({ requestId: envelope.requestId, result: { Error: { failure: { code: "Unavailable", message: "controlled fixture", retryAfterSeconds: 1 } } } }),
           { status: 503, headers: { "Content-Type": "application/json" } });
         if (state.fault !== null && state.fault.request === kind) {
@@ -105,7 +114,7 @@ const check = async (name, run) => {
           return held;
         });
       };
-    }, FURTHER_PAGE);
+    }, [FURTHER_PAGE, hybridOffered]);
     await page.goto(input.base + "/", { waitUntil: "domcontentloaded" });
     await page.locator("[data-account-login] input[name=login]").fill(input.login);
     await page.locator("[data-account-login] input[name=password]").fill(input.loginPassword);
@@ -120,6 +129,7 @@ const check = async (name, run) => {
     results.push({ name, ok: false, error: error.message.split("\n").slice(0, 8).join(" ") });
   } finally { await context.close(); }
 };
+const check = (name, run) => scenario(name, false, run);
 // Waits name what they waited for and what the page showed instead.
 const settled = async (page, what, wait) => {
   try { await wait; }
@@ -596,13 +606,37 @@ await check("an answer that arrives while an account page is open is there on re
     await hold(page, command);
     await apply(page, expression);
     await held(page);
+    const requests = await sent(page, command);
     await openAccountPage(page);
     await page.evaluate(() => window.__answers.release());
     await page.goBack();
     await idleList(page, view);
-    onReturn.push(`#/${view} ${expression}: ${await statusText(page)}, ${(await names(page)).length} artifacts`);
+    onReturn.push(`#/${view} ${expression}: ${await statusText(page)}, ${(await names(page)).length} artifacts, ${await sent(page, command) - requests} further requests`);
   }
-  assert.deepEqual(onReturn, variants.map(([view, expression, _command, status]) => `#/${view} ${expression}: ${status}, ${ALPHA.length} artifacts`));
+  // The answer that arrived under the account page is the one shown: nothing was requested again.
+  assert.deepEqual(onReturn, variants.map(([view, expression, _command, status]) => `#/${view} ${expression}: ${status}, ${ALPHA.length} artifacts, 0 further requests`));
+});
+
+await scenario("a defaulted hybrid that the server refuses is run again lexically, but not for a read whose list was left", true, async (page) => {
+  const refused = "Hybrid search is not available on this server: semantic retrieval is not configured; showing lexical results";
+  // Under its own address the refusal is followed by the lexical request, whose answer is shown with the notice.
+  await hold(page, "Search");
+  await apply(page, "alpha");
+  await held(page);
+  let searches = await sent(page, "Search");
+  await page.evaluate(() => window.__answers.release());
+  await listed(page, ALPHA);
+  assert.deepEqual([await statusText(page), await page.locator("#list-notice-text").textContent(), await sent(page, "Search") - searches], [`${ALPHA.length} hits · lexical`, refused, 1]);
+  // Released in the task that names another expression, the refusal is followed by nothing.
+  await hold(page, "Search");
+  await apply(page, "beta");
+  await held(page);
+  searches = await sent(page, "Search");
+  const next = address("artifacts", PAGED);
+  await releaseAt(page, next);
+  await settled(page, "the other list", page.waitForFunction((count) => document.querySelectorAll("#artifact-list > tr").length === count && / loaded/.test(document.querySelector("#list-status").textContent), PAGE));
+  assert.equal(await sent(page, "Search") - searches, 0, "no lexical request was made for the list that was left");
+  assert.deepEqual(await renderedUnder(page, next, (record) => record.notice !== null || record.names.some((name) => BETA.includes(name)), "the refusal or the lexical answer of beta"), []);
 });
 
 await browser.close();
