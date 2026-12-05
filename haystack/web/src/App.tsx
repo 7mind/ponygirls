@@ -258,13 +258,14 @@ function Workspace({ identity, modelsView, notice, onAuthLost }: { identity: Ide
     document.addEventListener("models:route", onRoute);
     return () => document.removeEventListener("models:route", onRoute);
   }, []);
-  const models = useRef(modelsView);
-  models.current = modelsView;
+  const models = useRef(false);
+  models.current = modelsView === true;
 
   const sync = useCallback(() => {
     if (isAccountHash(location.hash)) return;
-    // A models fragment is the Models module's unless the server is known to have no Models view.
-    if (models.current !== false && isModelsHash(location.hash)) return;
+    // A models fragment is the Models module's on a server that has the view; on any other it is read as every
+    // unknown fragment is.
+    if (models.current && isModelsHash(location.hash)) return;
     const previous = current.current;
     let route = currentRoute();
     if (route.name === "item" && !route.known) {
@@ -286,8 +287,6 @@ function Workspace({ identity, modelsView, notice, onAuthLost }: { identity: Ide
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, [sync]);
-  // The server has no Models view: a models fragment the page stands on is now read as any unknown fragment.
-  useEffect(() => { if (modelsView === false) sync(); }, [modelsView, sync]);
 
   // Lists are full-bleed on the surface; document-like record and edit pages sit on the canvas (spec §2.2 Layout).
   const onCanvas = view.route.name === "item";

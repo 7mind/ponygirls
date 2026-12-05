@@ -5,7 +5,7 @@ import {
 // Fragment routes (spec §5): #/<preset>?q=&sort=&direction=, #/search?q=, #/item/<key>,
 // #/item/<key>/edit. Fragments starting with #account belong to the shared account module and are never routes here.
 // Fragments starting with #models belong to the shared Models module on a server that has a Models view: the workspace
-// then leaves them alone (App.tsx). On a server without the view such a fragment is read here as any unknown one.
+// then leaves them alone (App.tsx). On any other server such a fragment is read here as every unknown one is.
 export type Route =
   | { readonly name: "list"; readonly preset: Preset; readonly hash: string; readonly state: BrowseState }
   /** `earlierText`: the address was a link of the earlier Search view with a text, which is now read as a query. */
