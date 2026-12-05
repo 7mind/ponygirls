@@ -12,7 +12,7 @@ import java.sql.{Connection,ResultSet}
   */
 private[storage] object PostgresSearch {
   private val authorKeys=s"ARRAY[${IndexingPreferenceSql.ownerKeySql("i.created_by")},${IndexingPreferenceSql.ownerKeySql("i.modified_by")}]"
-  private final class Context(indexingPolicy:Option[IndexingPolicy]) {
+  private[postgres] final class Context(indexingPolicy:Option[IndexingPolicy]) {
     val values=Vector.newBuilder[Any]
     def bind(value:Any):String={values+=value;"?"}
     private lazy val contentAllowed=indexingPolicy.map(p=>IndexingPreferenceSql.allowsAllSql(IndexingService.Haystack,p.defaultEnabled,authorKeys))
@@ -24,7 +24,7 @@ private[storage] object PostgresSearch {
     case _=>throw Fault("bad-envelope","invalid comparison")
   }
   private def path(pointer:String):Sql.TextArray=Sql.TextArray(if(pointer.isEmpty)Vector.empty else pointer.drop(1).split("/",-1).toVector.map(_.replace("~1","/").replace("~0","~")))
-  private def node(ast:AstNode,c:Context):String=ast match{
+  private[postgres] def node(ast:AstNode,c:Context):String=ast match{
     case AstNode.And(xs)=>xs.map(node(_,c)).mkString("("," AND ",")")
     case AstNode.Or(xs)=>xs.map(node(_,c)).mkString("("," OR ",")")
     case AstNode.Not(x)=>s"(NOT ${node(x,c)})"
@@ -69,11 +69,36 @@ private[storage] object PostgresSearch {
       case Predicate.Tag(value,_)=>s"jsonb_exists(COALESCE(i.document->'tags','[]'::jsonb),${c.bind(value)})"
     }
   }
-  private def primary(sort:SearchSort):(String,String)=sort.field match{
+  private[postgres] def primary(sort:SearchSort):(String,String)=sort.field match{
     case "key"|"project"=>("i.project_id COLLATE \"C\"","::text COLLATE \"C\"")
     case "title"|"type"|"status"|"importance"|"human-attention"=>(s"(i.document->>'${sort.field}') COLLATE \"C\"","::text COLLATE \"C\"")
     case "modified-at"=>("i.modified_at","::timestamptz")
     case "revision"=>("i.revision","::bigint")
+  }
+  /** The keyset of a column order over `items i`: the filter that keeps the rows after `after`, where there is one,
+    * and the order, the sort field and then the key. */
+  private[postgres] def keyset(sort:SearchSort,after:Option[SearchPosition],ctx:Context):(Option[String],String)={
+    val direction=if(sort.direction=="asc")"ASC" else "DESC"
+    val cmp=if(direction=="ASC")">" else "<"
+    val key="(i.project_id COLLATE \"C\",i.item_id COLLATE \"C\")"
+    val (expression,cast)=primary(sort)
+    val following=after.map { position=>
+      if(sort.field=="key")s"$key $cmp (${ctx.bind(position.project)}::text COLLATE \"C\",${ctx.bind(position.item)}::text COLLATE \"C\")"
+      else{
+        val first=ctx.bind(position.value)+cast;val equal=ctx.bind(position.value)+cast
+        val project=ctx.bind(position.project);val item=ctx.bind(position.item)
+        s"(($expression $cmp $first) OR ($expression=$equal AND $key > ($project::text COLLATE \"C\",$item::text COLLATE \"C\")))"
+      }
+    }
+    val keyDirection=if(sort.field=="key")direction else "ASC"
+    val order=if(sort.field=="key")s"i.project_id COLLATE \"C\" $keyDirection,i.item_id COLLATE \"C\" $keyDirection" else s"$expression $direction,i.project_id COLLATE \"C\" ASC,i.item_id COLLATE \"C\" ASC"
+    (following,order)
+  }
+  /** The columns of a summary, of `items i`, as `summary` reads them. */
+  private[postgres] val summaryColumns="i.project_id,i.item_id,i.revision,i.document->>'title' AS title,i.document->>'type' AS doc_type,i.document->>'status' AS status,i.document->>'importance' AS importance,i.document->>'human-attention' AS attention,COALESCE(i.document->'tags','[]'::jsonb)::text AS tags,i.modified_at,i.modified_by"
+  private[postgres] def summary(r:ResultSet):SearchSummary={
+    val tags=io.circe.parser.parse(r.getString("tags")).flatMap(_.as[Vector[String]]).fold(_=>throw Fault("unavailable","invalid stored tags"),identity)
+    SearchSummary(r.getString("project_id"),r.getString("item_id"),r.getLong("revision"),r.getString("title"),r.getString("doc_type"),r.getString("status"),r.getString("importance"),r.getString("attention"),tags,r.getTimestamp("modified_at").toInstant,r.getString("modified_by"))
   }
   final case class Plan(sql:String,params:Vector[Any],fingerprint:String)
   def compile(input:SearchInput,indexingPolicy:Option[IndexingPolicy]=None):Plan={
@@ -83,31 +108,16 @@ private[storage] object PostgresSearch {
     val after=input.cursor.map(Search.decodeCursor(_,fp,input.sort));val ctx=new Context(indexingPolicy)
     val filters=Vector.newBuilder[String];filters+=node(ast,ctx)
     input.project.foreach(project=>filters+=s"i.project_id=${ctx.bind(project)}")
-    val direction=if(input.sort.direction=="asc")"ASC" else "DESC"
-    val cmp=if(direction=="ASC")">" else "<"
-    val key="(i.project_id COLLATE \"C\",i.item_id COLLATE \"C\")"
-    val (expression,cast)=primary(input.sort)
-    after.foreach { position=>
-      if(input.sort.field=="key")filters+=s"$key $cmp (${ctx.bind(position.project)}::text COLLATE \"C\",${ctx.bind(position.item)}::text COLLATE \"C\")"
-      else{
-        val first=ctx.bind(position.value)+cast;val equal=ctx.bind(position.value)+cast
-        val project=ctx.bind(position.project);val item=ctx.bind(position.item)
-        filters+=s"(($expression $cmp $first) OR ($expression=$equal AND $key > ($project::text COLLATE \"C\",$item::text COLLATE \"C\")))"
-      }
-    }
-    val keyDirection=if(input.sort.field=="key")direction else "ASC"
-    val order=if(input.sort.field=="key")s"i.project_id COLLATE \"C\" $keyDirection,i.item_id COLLATE \"C\" $keyDirection" else s"$expression $direction,i.project_id COLLATE \"C\" ASC,i.item_id COLLATE \"C\" ASC"
+    val (following,order)=keyset(input.sort,after,ctx)
+    following.foreach(filters+=_)
     val limit=ctx.bind(input.limit+1)
-    val sql=s"""SELECT i.project_id,i.item_id,i.revision,i.document->>'title' AS title,i.document->>'type' AS doc_type,i.document->>'status' AS status,i.document->>'importance' AS importance,i.document->>'human-attention' AS attention,COALESCE(i.document->'tags','[]'::jsonb)::text AS tags,i.modified_at,i.modified_by
+    val sql=s"""SELECT $summaryColumns
       FROM items i LEFT JOIN item_search s USING(project_id,item_id) WHERE ${filters.result().map(s=>s"($s)").mkString(" AND ")} ORDER BY $order LIMIT $limit"""
     Plan(sql,ctx.values.result(),fp)
   }
   def search(connection:Connection,input:SearchInput,indexingPolicy:Option[IndexingPolicy]):SearchResult={
     val plan=compile(input,indexingPolicy)
-    val rows=Sql.rows(connection,plan.sql,plan.params) { r=>
-      val tags=io.circe.parser.parse(r.getString("tags")).flatMap(_.as[Vector[String]]).fold(_=>throw Fault("unavailable","invalid stored tags"),identity)
-      SearchSummary(r.getString("project_id"),r.getString("item_id"),r.getLong("revision"),r.getString("title"),r.getString("doc_type"),r.getString("status"),r.getString("importance"),r.getString("attention"),tags,r.getTimestamp("modified_at").toInstant,r.getString("modified_by"))
-    }
+    val rows=Sql.rows(connection,plan.sql,plan.params)(summary)
     val page=rows.take(input.limit)
     SearchResult(page,if(rows.size>input.limit)Some(Search.encodeCursor(plan.fingerprint,Search.searchPosition(page.last,input.sort)))else None)
   }
