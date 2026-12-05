@@ -366,18 +366,26 @@ arm64. The Linux one needs only the C and C++ runtime libraries and loads in the
 this host unchanged **[M]**: 20,000 vectors were inserted, searched, saved (34 MB in 24 ms at 768 dimensions) and
 opened again memory-mapped (`view`, 3 ms, the same answers). The Nix package takes the published archive by its
 hash; a build from source (the pinned nixpkgs has the C++23 compiler it wants) is the alternative if a prebuilt
-binary is not wanted in the flake.
+binary is not wanted in the flake. It is the flake package `usearch-node` since unit S0 (merge `5f4b86a08`); what
+that unit established about the interface by reading the addon's sources and by trial is in
+[usearch-addon-facts.md](20261205-1815-local-search-engine/usearch-addon-facts.md), and the points below marked
+**[S0]** come from it.
 
 **What the published JavaScript interface has, and has not** (read in its type declarations):
 
 - `Index` with `add`, `search(vector, k, threads)`, `remove`, `contains`, `save`, `load`, `view`; keys are 64-bit
-  integers; storage as 2-byte floats (`f16`) among others; the three graph parameters are given when an index
-  object is made.
+  integers; storage as 2-byte floats (`f16`) among others. Connectivity is fixed when an index is created and is
+  read from the file afterwards; the two expansion values are those of the object that opens the file, and the
+  search effort of an open index cannot be changed **[S0]**.
 - **No filter in a search.** A scope (the archive: what is archived on the current branch) cannot be given to the
   graph walk. The engine asks for more results than wanted and drops those outside the scope, asking again for
   more while too few are left; a scope that is the whole corpus, the common case, needs none of it.
 - No exact mode on an index. `exactSearch` takes the vectors as an array and was slower than the plain JavaScript
-  scan here (50 ms against 20 ms for 20,000 vectors of 768 dimensions).
+  scan here (50 ms against 20 ms for 20,000 vectors of 768 dimensions). It also reads a typed-array view from the
+  start of its buffer, so a `subarray` gives wrong results **[S0]**: the engine does not use it.
+- **Insertion is on one thread.** With more threads the addon leaves vectors unreachable by any search while
+  `size()` and `contains` still report them: of 20,000, 7 at two threads and 34 to 51 at sixteen; none on one
+  thread **[S0]**. One thread costs about 2 ms a vector at the settings below on the busy host.
 
 **Settings, from 4.3** (chosen above the usual ones, since a tool call can wait 10 ms). Connectivity 32, 256 candidates at insertion, search effort 1,024, 2-byte floats: 98.0 % of
 the exact ten nearest at 100,000 vectors of 768 dimensions in 8 ms, 98.7 % at 128 dimensions in 2 ms; at 10,000
@@ -392,9 +400,9 @@ vector must not exist only in a file that is written outside the database's tran
   its index in memory, saves it under the next generation's name (to a temporary name, then renamed), and then
   records that generation and the chunks it holds in SQLite. A file whose generation the database does not name is
   an orphan and is deleted; a database whose named file is missing or fails to open builds the index again from
-  the table (minutes for the largest session on one thread **[I]**: 0.9 ms a vector was measured at lighter
-  settings than those chosen above).
-- Readers open the named file with `view`. One process writes an index at a time (the archive: the session's own
+  the table (three to four minutes for the largest session **[I]**, from 2 ms a vector).
+- Readers open the named file with `view`; a view keeps answering from its file after another was renamed over
+  the path, and it refuses `add` and `remove` **[S0]**. One process writes an index at a time (the archive: the session's own
   process; Historian: the session that holds the index database's write lock adds what is new and saves, the
   others read).
 - The price is the vectors twice: 154 MB and 181 MB for the largest session at 768 dimensions, 9 MB and 10 MB for
@@ -615,9 +623,8 @@ this responsibility).
 - The approximate libraries from Node: 4.3 called them from Python. Their cores are the same; what a Node binding
   adds per call is not measured. Other graph parameters than those of 4.3, and other index families (IVF, DiskANN),
   were not run.
-- USearch from Node beyond the first trial of 4.5: insertion in batches and on several threads, whether an index
-  opened with `view` takes its search effort from the object or from the file, the addon on macOS, and its memory
-  in a session that also holds a 1.5 GB journal.
+- USearch from Node on macOS and on arm64 (only x86_64-linux was built and tried), what its facts file lists as
+  not established, and its memory in a session that also holds a 1.5 GB journal.
 - The embedding service's speed without the other load on the host, and with chunks as they really are.
 - FTS5's contentless tables under deletion (`contentless_delete`); the design appends only.
 - The word rule in JavaScript against the JDK's tables: both use Unicode properties, of versions that may differ.
