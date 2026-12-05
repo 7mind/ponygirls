@@ -558,7 +558,7 @@ function paced(t, run) {
   return { controller, entries: f.entries, notices, pass };
 }
 
-for (const code of ['output-truncated', 'output-limit', 'deadline', 'context-capacity']) test(`a batch whose answer does not fit (${code}) is halved at once and is no failure in a row; each commit doubles the limit`, async t => {
+for (const code of ['output-truncated', 'output-limit', 'context-capacity']) test(`a batch whose answer does not fit (${code}) is halved at once and is no failure in a row; each commit doubles the limit`, async t => {
   const sizes = [];
   const { controller, entries, notices, pass } = paced(t, async batch => {
     sizes.push(batch.evidence.length);
@@ -667,4 +667,17 @@ test('an attempt whose receipt cannot be finished schedules no retry', async t =
   assert.deepEqual({ calls, failures: status.failures, nextAttemptInMs: status.nextAttemptInMs, error: status.error },
     { calls: 1, failures: 1, nextAttemptInMs: null, error: 'Synthetic receipt storage failure' });
   assert.match(controller.status(), /; failed attempts in a row: 1\n/);
+});
+
+test('a request that runs into the deadline is a failure in a row and keeps the batch limit, however many events the batch holds', async t => {
+  const sizes = [];
+  const { controller, entries, notices, pass } = paced(t, async batch => { sizes.push(batch.evidence.length); throw new WorkerFailure('deadline', NO_METRICS); });
+  await pass(0);
+  for (let n = 0; n < 10; n++) entries.push(userEntry(`event-${n}`));
+  await pass(0);
+  const status = controller.statusSnapshot(), message = 'Historian request deadline exceeded; provider drain is separate';
+  assert.deepEqual({ sizes, failures: status.failures, nextAttemptInMs: status.nextAttemptInMs, error: status.error, notices },
+    { sizes: [10], failures: 1, nextAttemptInMs: 10000, error: message, notices: [`Historian: ${message}`] });
+  assert.doesNotMatch(controller.status(), /Batch limit/);
+  await pass(9999); assert.deepEqual(sizes, [10]); await pass(1); assert.deepEqual(sizes, [10, 10]);
 });

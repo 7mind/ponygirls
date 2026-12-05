@@ -31,7 +31,7 @@ const RETRY_BASE_MS = 10000;
 const QUICK_RETRIES = 2;
 export const STEADY_RETRY_MS = 600000;
 /** With more than one event in the batch, these failures mean that the batch does not fit: the next one is smaller. */
-const OVERSIZED_BATCH_FAILURES: ReadonlySet<FailureCode> = new Set(['output-truncated', 'output-limit', 'deadline', 'context-capacity']);
+const OVERSIZED_BATCH_FAILURES: ReadonlySet<FailureCode> = new Set(['output-truncated', 'output-limit', 'context-capacity']);
 const UPLOAD_SETTINGS_UNAVAILABLE = 'upload-settings-unavailable';
 const UPLOAD_STORAGE_UNAVAILABLE = 'upload-storage-unavailable';
 const UPLOADER_LOCK_UNAVAILABLE = 'uploader-lock-unavailable';
