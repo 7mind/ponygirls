@@ -94,7 +94,7 @@
           ponygirls-pi-search = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
           usearch-node = pkgs.callPackage ./nix/pkg/usearch-node/package.nix { };
           ponygirls-pi-extensions = pkgs.callPackage ./nix/pkg/pi-extensions/package.nix {
-            inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings;
+            inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings ponygirls-pi-search;
           };
           pi-search-hub = pkgs.callPackage ./nix/pkg/pi-search-hub/package.nix {
             inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-ui;
@@ -501,6 +501,7 @@
             cd context-archive
             mkdir -p node_modules/@ponygirls
             ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-search} node_modules/@ponygirls/pi-search
             ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
             mkdir -p node_modules/@earendil-works
             ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
@@ -945,6 +946,7 @@
           shared-clickhouse-modules = import ./nix/tests/shared-clickhouse-modules.nix { inherit pkgs nixpkgs inputs; };
           chronicle-modules = import ./nix/tests/chronicle-modules.nix { inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle; };
           chronicle-hm-server = import ./nix/tests/chronicle-hm-server.nix { inherit pkgs; chronicleModule = self.homeManagerModules.chronicleServer; };
+          embedding-server-hm-eval = import ./nix/tests/embedding-server-hm-eval.nix { inherit pkgs; embeddingServerModule = self.homeManagerModules.embeddingServer; };
           agentic-services-hm-eval = import ./nix/tests/agentic-services-hm-eval.nix { inherit pkgs inputs; agenticServicesModule = self.homeManagerModules.agenticServicesServer; };
           chronicle-models = import ./nix/tests/chronicle-models.nix { inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle; };
           manure-direct-jni = pkgs.callPackage ./nix/pkg/manure/direct-jni.nix { };
@@ -1075,6 +1077,7 @@
         homeManagerModules.chronicle = import ./nix/hm/chronicle.nix;
         homeManagerModules.chronicleServer = import ./nix/hm/chronicle-server.nix { mkChroniclePackage = self.lib.mkChroniclePackage; };
         homeManagerModules.agenticServicesServer = import ./nix/hm/agentic-services-server.nix { inherit inputs; };
+        homeManagerModules.embeddingServer = import ./nix/hm/embedding-server.nix;
         homeManagerModules.haystack = import ./nix/hm/haystack.nix;
         homeManagerModules.manure = import ./nix/hm/manure.nix;
         homeManagerModules.service-postgres = import ./nix/hm/service-postgres.nix;

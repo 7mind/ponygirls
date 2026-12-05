@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { registerContextArchive } from "../index.ts";
+import { registerContextArchiveWith } from "../index.ts";
 import { RECALL_TOOL } from "../src/archive.ts";
+import { SYSTEM_SEARCH_PORTS } from "../src/search.ts";
 import { apply, assistant, eventBus, frozen, LARGE_PAYLOAD_CHARS, manifests, MemoryPreferences, recentTurns, toolGroup } from "./fixtures.mjs";
 import { hashesDuring, hashesIn, workIn } from "./work-count.mjs";
 
@@ -17,7 +18,9 @@ function instance(manager) {
   };
   const ctx = { cwd: "/fixture", isProjectTrusted: () => false, hasUI: false, sessionManager: manager, mode: "rpc", model: { contextWindow: 80000 }, signal: undefined,
     getContextUsage: () => ({ tokens: 79000, contextWindow: 80000 }), abort() {}, ui: { notify() {}, setWidget() {} } };
-  registerContextArchive(pi, new MemoryPreferences());
+  // The clock stands still: the slice in which a boundary indexes archives ends with the branch, never with the
+  // time, so what a boundary hashes can be counted.
+  registerContextArchiveWith(pi, new MemoryPreferences(), { ...SYSTEM_SEARCH_PORTS, now: () => 0 });
   handlers.get("session_start")({}, ctx);
   // Pi walks from the leaf to the root for every branch it is asked for.
   let branchReads = 0;
@@ -53,11 +56,12 @@ function archivedSession() {
   return { manager, archived: archived.length };
 }
 
-test("events hash each archived original once per extension instance, and one more per new archive", async () => {
+test("events hash each archived original once per extension instance to verify it and once to index it, and one more per new archive", async () => {
   const { manager, archived } = archivedSession();
   const extension = instance(manager);
   assert.equal(hashesIn(extension.context).hashes, archived, "the first event verifies every original");
-  assert.deepEqual([extension.context, extension.turnEnd, extension.beforeSettle, extension.context].map((event) => hashesIn(event).hashes), [0, 0, 0, 0]);
+  assert.deepEqual([extension.context, extension.turnEnd, extension.beforeSettle, extension.context].map((event) => hashesIn(event).hashes), [0, archived, 0, 0],
+    "the first boundary puts every original into the search index and hashes what it puts; a request's events hash nothing");
 
   manager.appendMessage({ role: "user", content: "more", timestamp: 3 });
   toolGroup(manager, "late-call", 0);
@@ -88,7 +92,7 @@ test("whatever hands an original out hashes it at that moment, every time", asyn
   await extension.command("off");
   assert.equal(hashesIn(extension.context).hashes, archived, "a request with every original put back");
   const restoration = hashesIn(extension.turnEnd);
-  assert.deepEqual([restoration.hashes, restoration.value.entries.length], [archived, archived], "a native restoration of each");
+  assert.deepEqual([restoration.hashes, restoration.value.entries.length], [2 * archived, archived], "a native restoration of each, and at this instance's first boundary each put into the search index");
   apply(manager, restoration.value.entries);
   assert.deepEqual([extension.context, extension.turnEnd, extension.context].map((event) => hashesIn(event).hashes), [0, 0, 0], "nothing left to restore");
 });
