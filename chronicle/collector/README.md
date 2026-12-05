@@ -78,6 +78,8 @@ Commands:
   (none)              run as a daemon, scanning every poll interval
   --once              scan and upload once, then exit (1 on failure or leftovers)
   --status            show the last scan, the queue and diagnostics
+  --summary PATH      show whether the daemon runs, the controls, the queue and
+                      whether PATH is excluded; changes nothing
   --pause             stop collecting; queued uploads are kept
   --resume            continue collecting
   --exclude PATH      stop collecting from a directory
@@ -102,8 +104,8 @@ Options:
 Output and exit status:
 
 - The daemon and `--once` print one JSON result line per scan; the journal consumes them. They do not take `--json`. Its `paused` names a state that holds every upload back without counting a failure — `server-upload-unsupported` (see [Part uploads](#part-uploads)) or `collection-paused` (`--pause`) — and is null otherwise. Such a state is also told on stderr, in text: one line when it begins (`chronicle-collector: <code>: <the --status or --pause sentence>`), again at most once an hour while it lasts (`<code> since <time>: …`), and one when it ends (`Uploads are no longer paused: <code> ended (since <time>).`). The lines name the server endpoint, never a path, token or session.
-- Every other command answers in text. `--json` selects the machine-readable form instead: the status snapshot for `--status`, `--retry` and `--drop`, the control state `{"paused":…,"exclusions":[…]}` for `--pause`, `--resume`, `--exclude`, `--unexclude` and `--exclusions`, and the tombstone report for `--clear-policy-tombstones` (see [Durability and operations](#durability-and-operations)).
-- With a disabled configuration `--status`, `--exclusions`, `--retry`, `--drop` and `--clear-policy-tombstones` print `Chronicle collector: disabled`, or `{"enabled":false}` with `--json`; the daemon and `--once` always print `{"enabled":false}`; `--pause`, `--resume`, `--exclude`, `--unexclude` and `--clear-policy-tombstones --apply` fail with `collector-disabled`.
+- Every other command answers in text. `--json` selects the machine-readable form instead: the status snapshot for `--status`, `--retry` and `--drop`, the summary object for `--summary` (see [Durable live controls](#durable-live-controls)), the control state `{"paused":…,"exclusions":[…]}` for `--pause`, `--resume`, `--exclude`, `--unexclude` and `--exclusions`, and the tombstone report for `--clear-policy-tombstones` (see [Durability and operations](#durability-and-operations)).
+- With a disabled configuration `--status`, `--summary`, `--exclusions`, `--retry`, `--drop` and `--clear-policy-tombstones` print `Chronicle collector: disabled`, or `{"enabled":false}` with `--json`; the daemon and `--once` always print `{"enabled":false}`; `--pause`, `--resume`, `--exclude`, `--unexclude` and `--clear-policy-tombstones --apply` fail with `collector-disabled`.
 - A usage error (unknown argument, missing or malformed value, relative `--config`, two commands, `--json` with the daemon or `--once`, `--apply` without `--clear-policy-tombstones`) exits 2 before the configuration is read. Stderr names the argument, then points at the help:
 
   ```text
@@ -112,7 +114,7 @@ Output and exit status:
   ```
 
 - A runtime failure exits 1 with `{"code":"…"}` on stderr, for example `{"code":"config-read-failed"}` or `{"code":"collector-already-running"}`.
-- `{"code":"spool-busy"}`: a statement waited 10 seconds for the state database while another process kept it locked. The daemon and the commands hold the database for short transactions, and each waits for the other's instead of failing; a control command, `--once` or the daemon that ends on a database held longer than that prints this code. Repeat the command: a change is one transaction, applied whole or not at all, and applying it twice does no harm; `--status` shows the state. The daemon is started again by the Home Manager unit, and what it had queued stays queued.
+- `{"code":"spool-busy"}`: a statement waited 10 seconds (of `--summary`: 2 seconds) for the state database while another process kept it locked. The daemon and the commands hold the database for short transactions, and each waits for the other's instead of failing; a control command, `--once` or the daemon that ends on a database held longer than that prints this code. Repeat the command: a change is one transaction, applied whole or not at all, and applying it twice does no harm; `--status` shows the state. The daemon is started again by the Home Manager unit, and what it had queued stays queued.
 
 ## Discovery and identity
 
@@ -155,6 +157,7 @@ chronicle-collector --exclude .           # invoking shell's cwd, recursively: E
 chronicle-collector --exclusions          # durable list, one path per line, or: No excluded directories.
 chronicle-collector --unexclude /absolute/project   # No longer excluded: /absolute/project.
 chronicle-collector --status              # controls + historical scan + held count
+chronicle-collector --summary .           # daemon, controls, queue counts, whether the cwd is excluded; read-only
 ```
 
 These operations share the configured private spool; they survive CLI/daemon restarts
@@ -216,6 +219,37 @@ policy** (once resumed); dynamic controls do not exempt them. There is no remote
 archive deletion, historical content erasure, new remote pause protocol or daemon
 health signal. Local JSON status adds `controls` and `heldRequests`; saved scan
 counters remain historical, while held IDs are recomputed from current controls.
+
+### `--summary PATH`
+
+`--summary PATH` is the short reading for a program that polls the collector, such as a status pane: whether the daemon lock is held, the controls, the queue in numbers and whether `PATH` is excluded. `PATH` is resolved as for `--exclude` and need not exist. An argument that begins with `--` is not taken as `PATH`: unless `--help` or `-h` is on the command line, which prints the help as always, that is a usage error. `./--name` names a directory of that name. Without `--json` it prints a few lines of text. With `--json` it prints one line, an object in which every field is always present (shown here on several lines):
+
+```json
+{
+  "daemon": "stopped",
+  "controls": { "paused": false, "exclusions": ["/absolute/work"] },
+  "path": { "path": "/absolute/project", "excludedBy": null, "excludedByConfiguration": false },
+  "uploadProtocol": "parts",
+  "server": { "endpoint": "https://chronicle.example", "probe": { "outcome": "supported", "code": null, "at": 1796494205932 } },
+  "lastRun": { "at": 1796494205932, "counters": { "enabled": true, "discovered": 2, "scanned": 1, "scannedBytes": 220, "waiting": 0, "excluded": 0, "unchanged": 1, "enqueued": 1, "uploaded": 0, "uploadFailures": 1, "quarantined": 0, "pending": 1, "stopped": 0, "conflicts": 0, "deferred": 0, "replacements": 0, "paused": null } },
+  "queue": { "pending": 1, "stopped": 0, "conflicts": 0, "held": 0 },
+  "diagnostics": 1,
+  "reporting": { "acceptedAt": null, "error": "report-failed", "cause": "http:404" }
+}
+```
+
+- `daemon` is `running` when the command's one read of the lock database is refused: a process holds the daemon lock of the state directory, or is taking it at that moment (a daemon that is starting and waits for a reader of the lock database to finish is reported as `running`). It is `stopped` when that read succeeds or there is no lock file. An enabled daemon takes the lock when it starts and holds it as long as it lives. `--once`, `--retry` and `--drop` hold it while they run, so `running` during one of them is not a daemon. `running` does not say that scans or uploads succeed; `lastRun`, `queue`, `server.probe` and `reporting` say that.
+- `controls` is the control state that `--pause --json` prints.
+- `path.path` is the resolved `PATH`. `path.excludedBy` is the stored dynamic exclusion that covers it or what it links to now, an exclusion of `PATH` itself included (the first such entry of `controls.exclusions`), or null. `--unexclude PATH` removes an exclusion of `PATH` itself and answers `Still excluded` only when another one above it remains; that one is then `excludedBy`. `path.excludedByConfiguration` is true when the configuration's `exclusions.projects` cover `PATH` as a scan compares them with a working directory that a session records (a prefix of whole path components, symlinks not resolved); by that comparison a scan leaves a session out. `exclusions.paths` is not part of it: it names where transcript files are not read, not which projects' sessions are collected.
+- `uploadProtocol` and `server` are those of `--status --json`.
+- `lastRun` is the start time and the counters of the last saved scan as they were saved, without the per-root coverage, or null.
+- `queue` counts queued whole payloads and part uploads together by status. `held` is the number of `heldRequests` in `--status --json`; a held entry is counted under its status too.
+- `diagnostics` is the number in the `Diagnostics:` line of `--status`.
+- `reporting.acceptedAt` is the time of the last accepted progress report, or null. `error` and `cause` are the code and the class of a failed report after it: an accepted report clears both, so they are null when the latest report was accepted or none was attempted (a report that fails before any request, for example for a missing token, is recorded as a failure). `cause` is also null in a state saved before causes were recorded.
+
+When the configuration file does not exist, it answers `Chronicle collector: not configured (no configuration file at PATH)`, or `{"configured":false}` with `--json`, and exits 0; a configuration file that exists and cannot be read or parsed is `config-read-failed` as for every command, and the other commands keep that error for an absent file too. With a disabled configuration it answers as `--status` does. An endpoint that the other commands refuse (URL credentials, a query, a fragment, plain HTTP that is not allowed, another path) is refused with the same error code, before anything is printed. Without an initialised spool (no state directory, no spool file, or a spool without a namespace) it answers `No collector state yet.`, or `{"initialized":false}` with `--json`, and exits 0.
+
+`--summary` is read-only: it opens the spool read-only, creates, initialises, chmods and writes no file or directory, reads no transcript, credential file or token, runs no git and uses no network. It does not take the daemon lock. It reads once through the lock database without waiting: a process that holds the daemon lock, or is taking it, refuses that read, and a refused read is `running`. Any other failure of the read is an error, not `stopped`. The read holds the lock database for its instant; a daemon, `--once`, `--retry` or `--drop` that starts in that instant waits up to 250 ms for the read to end, and fails with `collector-already-running` only if the reader has not released the lock database by then. It reads the queued entries (a queued whole payload is read whole), the diagnostics, the controls and the saved scan, probe and reporting records. It does not read the per-file passes, the dropped requests or the refusals that `--status` lists: its cost grows with the queue and the diagnostics, not with the number of collected sources. Each statement waits at most 2 seconds for a lock of the spool, then the command fails with `spool-busy`. When a writer was killed after part of a transaction had reached the spool file, the spool needs a rollback that a read-only open cannot do: the command fails with `collector-failed` until the daemon or a command that writes has opened the spool.
 
 ## Fidelity, privacy and metadata
 
@@ -298,7 +332,7 @@ The rebuilt revision is uploaded by the next scan — through `/api/ingest` with
 
 ## Durability and operations
 
-The private state directory is mode 0700, SQLite databases mode 0600. SQLite FULL synchronous transactions persist namespace, observations, source heads, exact pending encoded payload/digest, expected revision, request UUID and retry state before uploading. A separate SQLite exclusive daemon lock is automatically released on process death; there are no stale PID files. `--status` is read-only with respect to collection and does not need the daemon lock.
+The private state directory is mode 0700, SQLite databases mode 0600. SQLite FULL synchronous transactions persist namespace, observations, source heads, exact pending encoded payload/digest, expected revision, request UUID and retry state before uploading. A separate SQLite exclusive daemon lock is automatically released on process death; there are no stale PID files. The daemon, `--once`, `--retry` and `--drop` wait up to 250 ms for it: `--summary` holds the lock database for the instant of one read, and a start in that instant waits for it; the start succeeds if the reader releases the lock database within the 250 ms and fails otherwise. Against a collector that holds the lock they fail with `collector-already-running` after that wait. `--status` is read-only with respect to collection and does not need the daemon lock.
 
 SIGTERM and SIGINT use normal OS termination without waiting for an active scan, progress report or upload. Durable pending work and the daemon lock recover on restart; an upload interrupted before its local ACK is retried with the same request ID and bytes, even if the server already committed it. Shutdown does not increment retry attempts or claim that the cycle completed. No final network report is attempted; saved counters and remote progress may remain incomplete or stale.
 
@@ -309,7 +343,7 @@ node dist/collector/src/cli.js --config /absolute/collector.json --retry REQUEST
 node dist/collector/src/cli.js --config /absolute/collector.json --drop REQUEST_UUID
 ```
 
-Both print the resulting status, as `--status` does: text by default, the snapshot with `--json`. Both take the daemon lock, so stop the daemon first; otherwise they fail with `collector-already-running`. Retry resets the finite attempt budget but retains the payload, request ID and expected revision. It does not resolve an actual CAS conflict. One exception: a queued whole payload built by a release before the Unicode normalization (version 2) that holds an unpaired surrogate — the server refuses it every time and never committed it — is removed instead (reason `retry-rebuild`, the source **not** tombstoned), and the next scan rebuilds it from the file; `--retry` then prints `Rebuilding <id> from its file at the next scan: …` before the status. A `parts` upload entry keeps no payload: `--retry` resets its attempts, and the next cycle recovers its server state and regenerates its parts. Drop deletes local pending bytes and creates a persistent **local source tombstone**, preventing automatic requeue; it does not delete the server's archive. A changed privacy/discovery/destination policy discards all older pending payloads, which are never sent afterwards, but does not tombstone their sources: the scan of the same cycle reads them again under the new policy and queues new requests from their acknowledged heads. If a discarded upload had already committed despite a lost acknowledgement, the new request conflicts and stays visible as a conflict until `--drop`. Status lists every dropped or discarded request with its reason (`operator-drop`, `privacy-or-destination-changed`). There is no automatic tombstone removal, remote purge, stale-head merge or receipt reconstruction after discarding bytes; resolve those cases explicitly with the server operator rather than editing a CAS expectation blindly. `secure_delete` is enabled, but this is not a forensic-erasure guarantee for filesystem backups or old storage blocks.
+Both print the resulting status, as `--status` does: text by default, the snapshot with `--json`. Both take the daemon lock, so stop the daemon first; otherwise they fail with `collector-already-running` after the lock's wait of 250 ms. Retry resets the finite attempt budget but retains the payload, request ID and expected revision. It does not resolve an actual CAS conflict. One exception: a queued whole payload built by a release before the Unicode normalization (version 2) that holds an unpaired surrogate — the server refuses it every time and never committed it — is removed instead (reason `retry-rebuild`, the source **not** tombstoned), and the next scan rebuilds it from the file; `--retry` then prints `Rebuilding <id> from its file at the next scan: …` before the status. A `parts` upload entry keeps no payload: `--retry` resets its attempts, and the next cycle recovers its server state and regenerates its parts. Drop deletes local pending bytes and creates a persistent **local source tombstone**, preventing automatic requeue; it does not delete the server's archive. A changed privacy/discovery/destination policy discards all older pending payloads, which are never sent afterwards, but does not tombstone their sources: the scan of the same cycle reads them again under the new policy and queues new requests from their acknowledged heads. If a discarded upload had already committed despite a lost acknowledgement, the new request conflicts and stays visible as a conflict until `--drop`. Status lists every dropped or discarded request with its reason (`operator-drop`, `privacy-or-destination-changed`). There is no automatic tombstone removal, remote purge, stale-head merge or receipt reconstruction after discarding bytes; resolve those cases explicitly with the server operator rather than editing a CAS expectation blindly. `secure_delete` is enabled, but this is not a forensic-erasure guarantee for filesystem backups or old storage blocks.
 
 Earlier releases also tombstoned the sources of the payloads a policy change discarded. `--clear-policy-tombstones` lists those tombstones without changing anything; with `--apply` it clears them, and the next scan reads, redacts and uploads those sources under the current policy, from their last acknowledged revision:
 

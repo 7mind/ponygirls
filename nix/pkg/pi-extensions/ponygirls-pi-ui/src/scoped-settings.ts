@@ -320,10 +320,18 @@ export class ScopedSettingsPanel extends PanelLayout {
     }
 
     if (selectedScope !== undefined) {
+      // A field that names its own storage target for this scope replaces
+      // the scope's line while its row is selected.
+      const fieldTarget = selectedRow === undefined
+        ? undefined
+        : selectedRow.target;
+
       details.push({
-        text: selectedScope.scope === 'session'
-          ? 'Applies to this session only.'
-          : `Saved to ${plainText(selectedScope.target)}`,
+        text: fieldTarget !== undefined
+          ? `Saved to ${plainText(fieldTarget)}`
+          : selectedScope.scope === 'session'
+            ? 'Applies to this session only.'
+            : `Saved to ${plainText(selectedScope.target)}`,
         color: 'dim',
       });
 
