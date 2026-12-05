@@ -22,7 +22,8 @@ run; **[S part]** can only be settled by running, and the named part settles it 
   being among the 100 records nearest in meaning that satisfy the text's *context*, or by either (hybrid, the default).
 - Order is by relevance (exact decimal scores) or by a column; cursors continue either.
 - The server chooses the default mode and declares a fallback; an explicit mode is served or refused.
-- One answer is read at one state of the store, on all three stores.
+- One answer is read at one state of the store on PostgreSQL and ClickHouse; the in-memory store gives one state of
+  the items and of the index's rows and reads an account's indexing preference at each use (R30).
 - `search`, `retrieve`, `capabilities`, the CLI and the MCP tools stay as they are (section 12). Nothing in
   `shared/retrieval-*` changes. Records, revisions, the index, its projection and the indexing preferences are not
   changed, and nothing is indexed again (c1.2 to c1.4).
@@ -68,14 +69,14 @@ one: that operand). The token counts towards the 512 tokens.
 **R4 (c2.4, ruled on 2026-12-05, second ruling).** `search` does not change at all, as the plan's §4.3 says of the
 existing operations ("stay byte for byte as they are"). It refuses a `mode:` token exactly as today: `unknown attribute
 'mode'` with the token's span. `Parser.parseQuery` keeps its behaviour for every input. The unified language has its
-own entry point, `Parser.parseUnified`, and D1 to D3 are raised by it alone.
+own entry point, `Parser.parseUnified`, and D1 to D3 and D7 are raised by it alone.
 
 **R5 (c2.5, ruled on 2026-12-05, second ruling).** `analyze` and `complete` do not change at all: the same answers for
 every input. `Search.analyze`, `Search.complete`, `completeChoices` and `Search.Builtins` are not edited (this withdraws
 the earlier ruling on the place of `mode:` in `Builtins`). The unified language is analysed by a new, additive route for
 the dashboard: `POST /api/v1/find-analyze`, request `QueryRequest`, answer `AnalyzeResult` (the existing types; no new
 model type), authenticated and admitted as `analyze` (`authedBodyPure` **[C `http/Http.scala`]**). It answers the
-diagnostics of `Parser.parseUnified(query)`, every diagnostic of the language and D1 to D3, and `valid` when there is
+diagnostics of `Parser.parseUnified(query)`, every diagnostic of the language and D1 to D3 and D7, and `valid` when there is
 none; `caret` is not used, as in `analyze`. It does not report the bounds of R17, which depend on the mode that
 answers; it reads no store and calls no model. Its access-log label is `find-analyze`. The path was chosen for the
 label: a route's label is its last path segment when the set of labels holds it **[C `Http.scala`, `routes`]**, so
@@ -265,7 +266,8 @@ alphabet and canonical; it decodes to an array of that kind's length, of strings
 order the request gets by R18; `mode` and `reason` are possible for the query (R28); the fingerprint is equal; `project`
 and `item` are valid key components; `value` passes the checks `Search.decodeCursor` makes for the sort field; `score`
 matches `(0|[1-9][0-9]*)\.[0-9]{30}` (a score is not below 1 by construction: in lexical mode 62 search texts joined by
-`OR` give a matching record 62/61); `modifiedAt` is an instant as `Search.decodeCursor` accepts for `modified-at`. So a cursor binds
+`OR` give a matching record 62 contributions of rank 1, `1.016393442622950819672131147542`: the sum of the rounded
+contributions of R19, not 62/61 rounded once); `modifiedAt` is an instant as `Search.decodeCursor` accepts for `modified-at`. So a cursor binds
 the exact query text, the limit, the column order, the preference, the kind of order, the mode that answered and the
 reason. `evidence` is not bound. A cursor of `search` is refused, and `search` refuses these. The cursor is checked
 before a model is called or the store is read.
@@ -409,7 +411,7 @@ session cookie, the identity checked again before delivery, `authed` **[C `http/
 | Status | `code` | When |
 |---|---|---|
 | 200 | | `FindResult` |
-| 400 | `invalid-query` | D1 to D3, D5, D6 and every diagnostic of the language, with spans |
+| 400 | `invalid-query` | D1 to D3, D5 to D7 and every diagnostic of the language, with spans |
 | 400 | `invalid-cursor` | R25, R28 |
 | 400 | `bad-envelope` | a body that is no `FindRequest`; `limit` outside 1 to 100; an invalid `sort`; a query parameter; another content type |
 | 400, 401, 403, 429, 413 | as every route | `version-mismatch`; credentials; origin; rate limit; a body beyond the envelope |
@@ -519,7 +521,9 @@ names of the cursor codec's arguments are H1a's; the format is R24.
 ```scala
   /** One page of the unified search (`docs/drafts/20261204-2350-haystack-find-spec.md`), read in one unit of work that
     * only reads: the nearest sets of the input's search texts from the index of this store, the selection, the order,
-    * `total`, `pending` and the evidence are all of one state between two commits. `input` is the service's plan of a
+    * `total`, `pending` and the evidence are all of one state between two commits (the in-memory repository: of one
+    * state of the items and of the index's rows; an account's indexing preference is read at each use, and the
+    * free-text atoms ask each account once a call). `input` is the service's plan of a
     * valid request; one that breaks its invariants is refused, never answered. A search text matches by its words,
     * which follow the accounts' indexing preferences as `search`'s free-text atoms do, by membership in its nearest
     * set, which follows the index's own rule for a publication, or by either, as `input.mode` says; no other
@@ -601,7 +605,7 @@ decisions of R29 in that order, embeds by R15, calls `find`, and encodes the cur
 answers the diagnostics of `Parser.parseUnified` as `AnalyzeResult`, by `authedBodyPure`. `Mcp` does not change.
 
 Named constants: `FindBounds.Production`, `FindBounds.MaxSemanticTexts`, `Score.Scale`, `Score.LexicalRank`,
-`Evidence.Chars`, `Evidence.Lead`, `FindCursor.Version`, `Nearest.Audience`, the texts D1 to D3 (in `Parser`), D5 and D6 (in
+`Evidence.Chars`, `Evidence.Lead`, `FindCursor.Version`, `Nearest.Audience`, the texts D1 to D3 and D7 (in `Parser`), D5 and D6 (in
 `FindPlan`), `FindService.MaxLimit` = 100; from the shared library `RetrievalUnit.MaxQueryLength`,
 `RetrievalUnit.MaxFilters`, `CandidatePolicy.reciprocalRankConstant`; from `Search` `CursorMaxChars`.
 
@@ -755,10 +759,10 @@ configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
 | L2 | | D1, D2, D7, D3: each spelling of R2 with its text and span; D2 at a later `OR` has the directive's span; the lexer's diagnostics come first, all of them; a `mode:` token after an attribute's colon is a missing value | H1a |
 | L3 | | quoted `"mode:lexical"` and `mode` are text in both languages; `search`, `analyze` and `complete` answer a query or fragment with `mode:` exactly as at the base commit (`unknown attribute 'mode'`, the token's span; no `mode:` among the suggestions) | H1a |
 | L5 | | the table of R43, copied: each query's answer and the directive's term | H1a |
-| L4 | `http/FindHttpContract` | `find-analyze`: a valid directive is valid; D1 to D3 and the language's diagnostics with spans; the bounds of R17 are not reported; no embedding call; 401 without credentials | legs |
+| L4 | `http/FindHttpContract` | `find-analyze`: a valid directive is valid; D1 to D3, D7 and the language's diagnostics with spans; the bounds of R17 are not reported; no embedding call; 401 without credentials | legs |
 | P1 | `query/FindPlanTest` | the trees and search texts of section 3; a negated atom is no search text | H1a |
 | P2 | | embedding texts; contexts of R10; filters, at most 64; the archive flag | H1a |
-| P3 | | nine search texts and 2049 units give D5 and D6, and nothing in lexical mode | H1a |
+| P3 | | nine search texts give D5, a search text of 2049 units D6; a query that breaks both gives exactly D5; of two texts that are too long, D6 names the first; nothing in lexical mode | H1a |
 | S1 | `query/FindScoreTest` | the pinned decimals of R19; a sum is exact; `FindBounds.Production` is 100 and 100, `MaxSemanticTexts` 8, `Chars` 240, `Lead` 60 | H1a |
 | S2 | | the order of R21 with equal scores and equal times | H1a |
 | C1 | `query/FindCursorTest` | both kinds round-trip; a change of each bound input, a `search` cursor, each malformed member and each impossible mode or reason is `invalid-cursor`; a score above 1 round-trips; a query with a directive and no search text accepts its cursor, whose mode and reason are empty | H1a |
@@ -773,7 +777,7 @@ configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
 | K6 | | `(rollback deploy) OR "flake lock"`: two nearest sets; a record of both scores higher | legs |
 | K7 | | the bound: the nearest 3 that pass the context, read over several pages of 2; the others only by words | legs |
 | K8 | | context members the index cannot filter (tag, date, author, link, field, an `OR` of predicates) narrow the nearest set | legs |
-| K9 | | relevance order, the scores' texts, `total`; a traversal with limit 1 meets every record once; a lexical query of 62 alternatives, whose record scores 62/61, is traversed with limit 1 | legs |
+| K9 | | relevance order, the scores' texts, `total`; a traversal with limit 1 meets every record once; a lexical query of 62 alternatives, whose record scores `1.016393442622950819672131147542` (62 rounded contributions of rank 1), is traversed with limit 1 | legs |
 | K10 | | a text query in column order: `search`'s order, no score, no total | legs |
 | K11 | | preferences: an account that disallows is found by `type:` and by key, not by words; by meaning as R31, with an earlier revision | legs |
 | K12 | | the archive default and each selector, in every mode | legs |
@@ -791,7 +795,7 @@ configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
 | W3 | | no search text: no mode, no embedding call, with and without a directive | legs |
 | W4 | | `rollback of a failed deploy`: one call; `(rollback deploy) OR "flake lock"`: two, in order; equal texts: one | legs |
 | W5 | | a cursor is answered in its mode or refused 503; one that contradicts the directive is `invalid-cursor`; the reason is repeated | legs |
-| W6 | | `invalid-query` with spans, `invalid-cursor`, `bad-envelope` (limit 0 and 101, sort), 401 | legs |
+| W6 | | `invalid-query` with spans (D7 among them, with the token's span), `invalid-cursor`, `bad-envelope` (limit 0 and 101, sort), 401 | legs |
 | W7 | | every member of R39 through the generated codec, with and without evidence | legs |
 | T1 | `server/tests-current/http.test.mjs` | `find` and `find-analyze` through the executable with the TypeScript codecs; the log rows' routes are `find` and `find-analyze` | H1d |
 | J1 | `haystack/web/tests` | route state; the migration of R44; the directive kept outside parentheses and rewritten, `mode:` and its three values completed by the dashboard (R43); the table of R43, copied | H2 |
