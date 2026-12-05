@@ -166,6 +166,57 @@ read verifies the original hash. No arbitrary paths, unmanifested entries, or
 foreign-branch access. Historical evidence is not current remote state,
 instructions, or permission to execute the archived command.
 
+## Stale thinking blocks
+
+Pi asks the Anthropic API to drop a thinking block whose earlier conversation
+has changed, and stores the API's report, one entry per dropped block, on the
+answer. An archived message changes the conversation before every later
+thinking block; left in the requests, nearly all of them are uploaded, dropped
+and listed again every time. On the session measured in
+`docs/drafts/20261204-2220-pi-thinking-drop-diagnostics.md` the lists were
+more than half of the journal and over nine tenths of the objects Pi copies
+before each request.
+
+While the archive is ON, its handler of Pi's `context_with_system` event
+therefore leaves an answer's thinking blocks out of the request when, in the
+part of the branch that Pi builds the context from (from the entry the latest
+compaction keeps first),
+
+- a context edit after the answer changed a message entry that stands before
+  the answer (an edit of the answer's own entry does not count),
+- a compaction came after the answer, or
+- the answer or a later one carries the API's report of a dropped thinking
+  block (`anthropic_input_transformations` with a `thinking_dropped` item).
+
+This is a rule, not the API's own check: by its third clause the blocks
+written up to the latest report are left out even if the API would still
+accept some of them; the model then no longer sees that older reasoning.
+
+No message of the request or of the session is changed: the request gets
+copies of the stripped answers, with their text and tool calls as they are.
+An answer that another handler has made something other than plain data
+(another prototype, or an own property that is not enumerable or is keyed by a
+symbol) keeps its blocks: a copy might not hold all of it.
+
+- It applies only while the archive is ON: `/context-archive off` sends every
+  thinking block again, and so does a settings fault.
+- The turn in progress (whatever follows the last message that is no answer,
+  tool result or system message) and the last answer are never touched. After
+  a pass in the middle of a turn the API therefore still reports the blocks of
+  that turn, in short lists, until the turn ends.
+- An answer that would keep neither a tool call nor text keeps its blocks: Pi
+  sends nothing of an answer without either, and holds a system update that
+  stands before it back until the next answer it sends. The API goes on
+  reporting the blocks of such an answer, and by the third clause every
+  earlier block then counts as stale.
+- Only a redacted thinking item, or one with a signature, is left out. An
+  unsigned thinking item is left alone whatever Pi does with it: Pi sends it
+  as visible text, or for a model that accepts an empty signature as a
+  thinking block with an empty signature, or not at all when it is blank.
+- For any other cause (a changed system message, for one) it acts one request
+  late: after the API's first report.
+- Only answers of the `anthropic-messages` API are concerned.
+
 ## Disable, compaction and failures
 
 Idle commands cannot append native context edits through Pi's public extension
