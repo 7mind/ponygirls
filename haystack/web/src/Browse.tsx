@@ -446,7 +446,7 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
     if (change === "reload") void refresh();
     else if (change === "announce") setChanged(true);
   }, [live.version, run]);
-  useEffect(() => () => { sequence.current++; }, []);
+  useEffect(() => () => { sequence.current++; validation.current++; }, []);
 
   const blocked = failure !== null && failure.load === "append";
   useEffect(() => {
