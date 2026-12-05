@@ -483,7 +483,7 @@ try {
     }
   });
 
-  await check("a refused cursor: the loaded rows stay under the failure, which offers Search again and not the same page, in the list, on its route shown again, in the cards of a query that names its mode and after a reload of the loaded rows; Search again asks for the first page once, without a cursor", async () => {
+  await check("a refused cursor: the loaded rows stay under the failure, which offers Search again and not the same page, in the list, on its route shown again, in the cards of a query that names its mode and after a reload of the loaded rows, where Show, which would repeat the reload, is not offered either; Search again asks for the first page once, without a cursor", async () => {
     const said = (what, loaded, paused) => new RegExp(`^The ${what} could not be loaded\\.\\s+Search failed: invalid cursor\\. The ${loaded} records above are kept\\.${paused ? "\\s+Automatic loading is paused\\." : ""}\\s+Search again$`);
     const failed = (page) => shown(page).getByRole("alert").filter({ hasText: "could not be loaded" });
     const offered = (page) => failed(page).getByRole("button").allInnerTexts();
@@ -557,10 +557,16 @@ try {
       assert.match(await failed(page).innerText(), said("changed records", loaded + PAGE, false));
       assert.deepEqual(await offered(page), ["Search again"]);
       assert.deepEqual(requests.slice(before), [first("harbour", { limit }), first("harbour", { limit, cursor: String(limit) })]);
+      // Show would reload the same rows and send that cursor again: it is not offered while the refusal stands, nor is it after another change.
+      assert.equal(await pill(page).count(), 0, "Show is not offered after the cursor of its reload was refused");
+      await live.change();
+      assert.equal(await pill(page).count(), 0, "nor when another record changes");
+      assert.equal(requests.length, before + 2, "the refused cursor was sent once");
       await failed(page).getByRole("button", { name: "Search again", exact: true }).click();
       await settled(page, PAGE);
       assert.deepEqual(requests.at(-1), first("harbour"), "the first page, with the limit of a first page");
       assert.equal(requests.length, before + 3);
+      assert.equal(await pill(page).count(), 0, "the rows are those of the new answer: nothing is announced");
       await done();
     }
   });

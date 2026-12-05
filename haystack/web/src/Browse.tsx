@@ -581,6 +581,8 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
   const line = answer === null ? null : modeLine(answer);
   const headerSort = shownSort(order, answer);
   const lexically = failure !== null && failure.refusal !== null ? lexicalQuery() : null;
+  // Show would repeat the reload, and with it the page that cannot be asked again: it is not offered while that failure stands.
+  const reloadRefused = failure !== null && failure.load === "refresh" && failure.restart;
   const noun = cards ? "results" : "records";
   const confirmed = confirmation !== null && active && !busy && !changed && rejected === null && confirmation.visit === visit.current
     && confirmation.action === actions && confirmation.load === settledLoad.current;
@@ -683,7 +685,7 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
         <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={() => retry("first")}>Retry</button><ConnectionDetailsButton /></div>
       </div></div>
     </div>}
-    {changed && <div className="update-pill" role="status"><button type="button" onClick={() => void refresh()}><UiIcon name="arrow-up" />Records changed · Show</button></div>}
+    {changed && !reloadRefused && <div className="update-pill" role="status"><button type="button" onClick={() => void refresh()}><UiIcon name="arrow-up" />Records changed · Show</button></div>}
     {/* Success is a toast (spec §1.8), as on the record page: the counter is not shown on phones. */}
     <div className="toasts" role="status" aria-live="polite">
       {confirmed && <div className="toast"><UiIcon name="check" /><span>No changes</span>
