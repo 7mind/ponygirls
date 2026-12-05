@@ -199,16 +199,19 @@ An answer that another handler has made something other than plain data
 symbol) keeps its blocks: a copy might not hold all of it.
 
 - It applies only while the archive is ON: `/context-archive off` sends every
-  thinking block again, and so does a settings fault.
+  thinking block again, and so does a settings fault. The handler acts on the
+  branch that the `context` handler of the same request read while ON, and
+  on nothing else.
 - The turn in progress (whatever follows the last message that is no answer,
   tool result or system message) and the last answer are never touched. After
   a pass in the middle of a turn the API therefore still reports the blocks of
   that turn, in short lists, until the turn ends.
-- An answer that would keep neither a tool call nor text keeps its blocks: Pi
-  sends nothing of an answer without either, and holds a system update that
-  stands before it back until the next answer it sends. The API goes on
-  reporting the blocks of such an answer, and by the third clause every
-  earlier block then counts as stale.
+- An answer that would keep neither a tool call nor text keeps its blocks:
+  unless an unsigned thinking item with text remains, Pi sends nothing of an
+  answer without either, and then holds a system update that stands before it
+  back until the next answer it sends. The API goes on reporting the blocks
+  of such an answer, and by the third clause every earlier block then counts
+  as stale.
 - Only a redacted thinking item, or one with a signature, is left out. An
   unsigned thinking item is left alone whatever Pi does with it: Pi sends it
   as visible text, or for a model that accepts an empty signature as a

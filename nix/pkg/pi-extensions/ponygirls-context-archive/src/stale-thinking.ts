@@ -119,8 +119,9 @@ function sightings(branch: SessionEntry[], wanted: ReadonlySet<number>): Map<num
  * the branch holds, not by the API's own check: a block written before a report may be one the API still accepts.
  *
  * Only an `anthropic-messages` answer of a finished turn is stripped, never the last answer, and only of its thinking
- * items that are redacted or signed. An answer that would keep neither a tool call nor text is not touched: pi sends
- * nothing of such an answer, and holds a system update that stands before it back until the next answer it sends.
+ * items that are redacted or signed. An answer that would keep neither a tool call nor text is not touched: unless an
+ * unsigned thinking item with text remains, pi sends nothing of such an answer, and then holds a system update that
+ * stands before it back until the next answer it sends.
  *
  * Nothing given is written to: a message of the request may be the session's own, frozen, or in the list twice. The
  * result is `messages` itself when nothing is stripped. Otherwise it is another array, with a copy of the answer
