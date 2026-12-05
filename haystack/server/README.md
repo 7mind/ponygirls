@@ -532,11 +532,11 @@ What the figures show:
       so no page is short, and 1 of 16 texts of other directions got 100 hits at one distance, 0.939, where its
       nearest 100 records lie at 0.861 to 0.899: one tag's records;
     - the items of the second table below, three of whose five chunks are tags that 400, 2 857 or all 20 000 items
-      carry: the semantic find for the text of a tag that 400 records carry returned 100
-      records none of which carries it (every hit at distance 0.954, with 267 records at distance 0 in scope; the
-      scan gave 1 444 rows of 4 000, another tag's), and 7 of 20 texts of other directions were answered with one
-      group's records or with records far from their nearest (0 to 2 of the exact nearest 100). `total` was 100 each
-      time, and nothing in the answer tells the caller.
+      carry: the semantic find for the text of a tag that 400 records carry returned 100 records none of which
+      carries it (every hit at distance 0.954, with 267 records at distance 0 in scope; the scan gave 1 444 rows of
+      4 000, another tag's), and 7 of 20 texts of other directions were answered with one group's records or with
+      records far from their nearest (0 to 2 of the exact nearest 100). `total` was 100 each time, and nothing in
+      the answer tells the caller.
 
     The order in which the rows reach the graph takes part: the first of these stores published by 32 workers at
     once gave 4 000 rows of 4 000 for the tag's text, where one worker's gave 991 (one store of each kind; why was
