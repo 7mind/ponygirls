@@ -96,10 +96,10 @@ function showCurrentEntry(strip: HTMLElement): void {
 
 export function Masthead({ identity, nav }: { identity: Identity; nav: NavState }) {
   const strip = useRef<HTMLElement>(null);
-  // The navigation is a strip that scrolls sideways where it does not fit (components.css): after every navigation, and when the
-  // count beside Inbox moves the entries behind it. What the reader scrolls in between stays.
+  // Where the navigation does not fit it is a strip that scrolls sideways (components.css). Its current entry is brought into view
+  // after every navigation and when the count beside Inbox moves the entries behind it; what the reader scrolls in between stays.
   useLayoutEffect(() => showCurrentEntry(strip.current!), [nav.route, nav.active, nav.inbox?.count, nav.inbox?.more]);
-  // And when the strip's own box changes: a window that becomes narrow (a phone turned) makes the strip scroll without a navigation.
+  // Also when the strip's own box changes: a window that becomes narrow (a phone turned) makes the strip scroll without a navigation.
   useLayoutEffect(() => {
     const shown = strip.current!, resized = new ResizeObserver(() => showCurrentEntry(shown));
     resized.observe(shown);
