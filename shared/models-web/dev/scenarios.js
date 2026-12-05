@@ -17,7 +17,7 @@ const page = (name, spec) => [name, { held: [], menu: false, outlet: true, steps
 const state = (name, spec) => [`state-${name}`, { held: [], menu: false, outlet: true, steps: async () => {}, ready: CHARTS_DRAWN, history: { '24h': example('history/24h') }, ...spec }];
 const STEADY = example('summary/verified');
 
-export const MOCK_PAGES = ['chronicle-models', 'chronicle-models-change', 'haystack-models', 'haystack-models-held', 'manure-models', 'blabber-models-empty'];
+export const MOCK_PAGES = ['chronicle-models', 'chronicle-models-change', 'haystack-models', 'haystack-models-held', 'manure-models', 'blabber-models-empty', 'chronicle-models-annotation'];
 
 export const SCENARIOS = new Map([
   page('chronicle-models', { app: 'chronicle', history: { '24h': mock('chronicle-models') } }),
@@ -26,7 +26,10 @@ export const SCENARIOS = new Map([
   page('haystack-models-held', { app: 'haystack', history: { '1h': mock('haystack-models-held') }, held: ['history/24h'], steps: d => d.choose('Range', '1 h') }),
   page('manure-models', { app: 'manure', history: { '7d': mock('manure-models') }, held: ['history/24h'], steps: async d => { await d.choose('Range', '7 d'); await d.openData('latency'); }, ready: '[data-chart-data="latency"] table tbody tr' }),
   page('blabber-models-empty', { app: 'blabber', history: {}, ready: '[data-role="embedding"][data-state="not-configured"]' }),
+  page('chronicle-models-annotation', { app: 'chronicle', history: { '24h': mock('chronicle-models-annotation') }, steps: d => d.choose('Model', 'Annotation') }),
 
+  // The mockups' page 7 with the second purpose chosen: no page draws it; for a capture and the audit.
+  state('annotation-mcp-test', { app: 'chronicle', summary: mock('chronicle-models-annotation'), history: { '24h': mock('chronicle-models-annotation') }, steps: async d => { await d.choose('Model', 'Annotation'); await d.choose('Calls', 'MCP test'); } }),
   state('no-embedding', { app: 'haystack', summary: example('summary/no-embedding'), history: {}, ready: '[data-state="not-configured"]' }),
   state('no-embedding-annotation', { app: 'chronicle', summary: example('summary/no-embedding-annotation'), history: {}, ready: '[data-role="annotation"]' }),
   state('declared', { app: 'manure', summary: example('summary/declared') }),

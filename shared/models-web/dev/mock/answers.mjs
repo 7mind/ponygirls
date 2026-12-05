@@ -8,6 +8,8 @@ const KIND_NAMES = { timeout: 'model-timeout', transport: 'model-transport', htt
 // The pages draw a role's calls together. An answer has the two purposes beside their sum: a fixed share of every
 // count is the queries', the rest the documents'; a purpose's times are the sum's.
 const QUERY_SHARE = 0.04;
+// The page of the annotation model draws that role's calls together; of every count a fixed share is the MCP test's.
+const MCP_TEST_SHARE = 0.06;
 const WAIT_MICROS = { p50: 600, p95: 2400, p99: 2500 };
 const TOKENS_PER_TEXT = 38, BYTES_PER_TEXT = 610;
 
@@ -66,6 +68,50 @@ function entry(role, purpose, counts, times, rangeTimes, busiest, inFlightMax) {
     }
   };
 }
+// One entry of `calls` of the annotation role: tokens where an embedding entry has texts and bytes. Every completed
+// call reported its tokens (`usageCalls`).
+function annotationEntry(purpose, counts, times, rangeTimes, busiest, inFlightMax) {
+  const { completed, failed, tokensIn, tokensOut } = counts, points = completed.length;
+  const zeros = Array.from({ length: points }, () => 0);
+  const histogram = pick => ({ count: completed, ...Object.fromEntries(['p50', 'p95', 'p99'].map(key => [key, completed.map((count, index) => (count === 0 || times[key][index] === null ? null : pick(key, times[key][index])))])) });
+  const rangeHistogram = pick => ({ count: total(completed), ...Object.fromEntries(['p50', 'p95', 'p99'].map(key => [key, total(completed) === 0 ? null : pick(key, rangeTimes[key])])) });
+  const waited = key => WAIT_MICROS[key], asked = (key, value) => Math.max(0, value - WAIT_MICROS[key]), whole = (_, value) => value;
+  const pair = purpose !== 'all';
+  return {
+    role: 'annotation', purpose, completed, cancelled: zeros,
+    failed: Object.fromEntries(Object.entries(failed).filter(([, values]) => total(values) > 0)),
+    inputTokens: tokensIn, outputTokens: tokensOut, usageCalls: completed,
+    ...(pair ? { inFlightMax: completed.map(count => (count === 0 ? 0 : Math.min(inFlightMax, count))) } : {}),
+    wait: histogram(waited), request: histogram(asked), total: histogram(whole),
+    range: {
+      completed: total(completed), cancelled: 0,
+      failed: Object.fromEntries(Object.entries(failed).map(([name, values]) => [name, total(values)]).filter(([, value]) => value > 0)),
+      inputTokens: total(tokensIn), outputTokens: total(tokensOut), usageCalls: total(completed),
+      ...(pair ? { inFlightMax } : {}),
+      wait: rangeHistogram(waited), request: rangeHistogram(asked), total: rangeHistogram(whole), busiest
+    }
+  };
+}
+// The annotation role's three entries from the page's series: the two purposes and their sum.
+function annotationEntries(page, busiest, inFlight) {
+  const { series, facts } = page;
+  const failed = Object.fromEntries(Object.entries(series.fail).map(([kind, values]) => [KIND_NAMES[kind], values]));
+  const completed = series.calls.map((calls, index) => calls - total(Object.values(failed).map(values => values[index])));
+  if (completed.some(value => value < 0)) throw new Error('A point has more failed calls than calls');
+  const times = Object.fromEntries(['p50', 'p95', 'p99'].map(key => [key, series[key].map(micros)]));
+  const weighted = key => Math.round(total(series[key].map((value, index) => value * series.calls[index])) / Math.max(1, total(series.calls)));
+  const rangeTimes = { p50: micros(facts.median), p95: micros(facts.high), p99: micros(weighted('p99')) };
+  const part = values => values.map(value => Math.round(value * MCP_TEST_SHARE));
+  const all = { completed, failed, tokensIn: series.tokensIn, tokensOut: series.tokensOut };
+  const test = { completed: part(completed), failed: Object.fromEntries(Object.entries(failed).map(([name, values]) => [name, part(values)])), tokensIn: part(series.tokensIn), tokensOut: part(series.tokensOut) };
+  const main = { completed: rest(completed, test.completed), failed: Object.fromEntries(Object.entries(failed).map(([name, values]) => [name, rest(values, test.failed[name])])), tokensIn: rest(series.tokensIn, test.tokensIn), tokensOut: rest(series.tokensOut, test.tokensOut) };
+  const share = fraction => ({ ...busiest, calls: Math.max(1, Math.round(busiest.calls * fraction)) });
+  return [
+    annotationEntry('annotation', main, times, rangeTimes, share(1 - MCP_TEST_SHARE), inFlight.annotation),
+    annotationEntry('mcp-test', test, times, rangeTimes, share(MCP_TEST_SHARE), inFlight.mcpTest),
+    annotationEntry('all', all, times, rangeTimes, busiest, null)
+  ];
+}
 // The counts and times of a page's series: the sum of the role.
 function summed(page) {
   const { series, facts } = page, points = series.calls.length;
@@ -110,11 +156,12 @@ const adopted = (value, source, at) => ({ id: value.id, source, at });
 const earlier = (value, source, from, until, embedded) => ({ manifest: value, source, from, until, embedded, at: before(until, 60) });
 
 /**
- * The six pages: `name` (the mockups' file without its ending), the dashboard, the selection its view is drawn with
+ * The seven pages: `name` (the mockups' file without its ending), the dashboard, the selection its view is drawn with
  * and the answers. `pages` is what series.py printed.
  */
 export function mockAnswers({ pages }) {
   const chronicle = pages['chronicle-models'], change = pages['chronicle-models-change'], haystack = pages['haystack-models'], held = pages['haystack-models-held'], manure = pages['manure-models'];
+  const annotation = pages['chronicle-models-annotation'];
   const SOURCES = 5_812_443, CHANGE_AT = '2026-12-04T22:00:00Z', RATE_PER_MINUTE = 1880, EMBEDDED_AGAIN = 1_801_857;
   const minuteBusiest = facts => ({ calls: facts.busiestCalls, from: facts.busiestFrom, seconds: 60 });
   const older = earlier(MANIFESTS.v32at768, 'reported', '2026-10-02T08:15:00Z', '2026-11-18T09:42:00Z', 5_204_118);
@@ -164,6 +211,17 @@ export function mockAnswers({ pages }) {
       // Of a long range the answer knows the hour that held the busiest minute (the page names a minute of it).
       history: { '7d': history('7d', manure, pairs(manure, { calls: 16, from: '2026-12-02T10:00:00Z', seconds: 3600 }, { documents: 4, queries: 1 }), indexSeries(manure.series.back, 18_264, 2), [{ at: '2026-12-02T10:00:00Z', id: MANIFESTS.v33at768.id }]) }
     },
-    { name: 'blabber-models-empty', app: 'blabber', selection: null, open: [], summary: summary(null, null, null), history: {} }
+    { name: 'blabber-models-empty', app: 'blabber', selection: null, open: [], summary: summary(null, null, null), history: {} },
+    // Page 1 with "Annotation" chosen in "Model": the summary, the embedding calls and the index are page 1's; the
+    // annotation role's entries are this page's series.
+    {
+      name: 'chronicle-models-annotation', app: 'chronicle', selection: { range: '24h', role: 'annotation', purpose: 'all' }, open: [],
+      summary: summary({ manifest: MANIFESTS.v33at256, source: 'reported', identity: { state: 'verified', at: before(AT, 12) }, adopted: adopted(MANIFESTS.v33at256, 'reported', '2026-11-18T09:42:00Z'), earlier: [older] },
+        { minute: INDEX_MINUTE, sources: SOURCES, embedded: 5_812_440, pending: 0, failed: 3 }, ANNOTATION),
+      history: {
+        '24h': history('24h', chronicle, [...pairs(chronicle, minuteBusiest(chronicle.facts), { documents: 8, queries: 1 }), ...annotationEntries(annotation, minuteBusiest(annotation.facts), { annotation: 4, mcpTest: 1 })],
+          indexSeries(chronicle.series.back, SOURCES, 3), [])
+      }
+    }
   ];
 }

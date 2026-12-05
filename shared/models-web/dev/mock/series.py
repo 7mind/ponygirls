@@ -55,6 +55,13 @@ def main(path):
     found = facts(build, data, 60, start)
     found["texts"] = round(sum(data["thr"]) * 3600)
     pages["manure-models"] = {"series": series(data), "facts": found}
+    # build_chronicle_annotation: the calls to the annotation model, with the tokens of each point.
+    data = build.annotation_series()
+    start = now - timedelta(hours=24)
+    found = facts(build, data, 5, start)
+    found["busiestCalls"] = round(data["calls"][found["busiestIndex"]] / 5 * 1.3)
+    found["busiestFrom"] = iso(build.busiest(data, 5, start)[1] + timedelta(minutes=2))
+    pages["chronicle-models-annotation"] = {"series": {**series(data), "tokensIn": data["tokens_in"], "tokensOut": data["tokens_out"]}, "facts": found}
     json.dump({"now": iso(now), "kinds": [key for key, _ in build.KINDS], "pages": pages}, sys.stdout)
 
 if __name__ == "__main__":

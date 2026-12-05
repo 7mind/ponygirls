@@ -33,8 +33,15 @@ const DIFFERENT_ON_PURPOSE = [
     apply: items => text(items, 'legend', 'HTTP 5xx', 'HTTP error')
   },
   {
-    name: 'annotation-not-available', what: 'the choice "Annotation" of the control "Model" is there and disabled until its page is confirmed',
-    apply(items) { let count = 0; items.forEach((item, index) => { if (item.kind === 'choice:false' && item.text === 'Annotation' && items[index - 1].text === 'Embedding') { item.kind = 'choice:false:disabled'; count++; } }); return count; }
+    name: 'tokens-per-call', what: 'the mockups divide the tokens by all calls of the range, failed ones too; an answer\'s tokens are what the provider reported for completed calls, so the average is over the calls that reported them (`usageCalls`)',
+    apply(items, page) {
+      const average = page.tokensPerCall;
+      return average === null ? 0 : text(items, 'tile-note', 'input and output · 8,853 per call on average', `input and output · ${average.toLocaleString('en-US')} per call on average`);
+    }
+  },
+  {
+    name: 'per-completed-call', what: 'an average names what it divides by, "per completed call on average": the tile beside it counts every call that ended, while texts and tokens are of completed calls',
+    apply(items) { let count = 0; for (const item of items) if (item.kind === 'tile-note' && item.text.endsWith(' per call on average')) { item.text = item.text.replace(/ per call on average$/, ' per completed call on average'); count++; } return count; }
   },
   {
     name: 'hold-identity', what: 'version 1 of the answer has no time of the last check and of the last match during a hold: the card\'s row reads "another model since <time>"',
@@ -96,10 +103,11 @@ function largestValues(name, data) {
   if (page === undefined) return {};
   const { series } = page, most = values => values.reduce((top, value) => (value === null ? top : Math.max(top, value)), 0);
   const stacked = series.calls.map((_, index) => data.kinds.reduce((sum, kind) => sum + series.fail[kind][index], 0));
-  const unit = { 'chronicle-models': 'Passages', 'chronicle-models-change': 'Passages', 'haystack-models': 'Records', 'haystack-models-held': 'Records', 'manure-models': 'Artifacts' }[name];
+  const unit = { 'chronicle-models': 'Passages', 'chronicle-models-change': 'Passages', 'haystack-models': 'Records', 'haystack-models-held': 'Records', 'manure-models': 'Artifacts', 'chronicle-models-annotation': 'Passages' }[name];
   return {
     'Latency in milliseconds: median, 95th and 99th percentile of each point. The same figures are in the table Data below.': { value: most(series.p99), whole: false },
     'Throughput in texts per second. The same figures are in the table Data below.': { value: most(series.thr), whole: false },
+    'Throughput in tokens per second, input and output together. The same figures are in the table Data below.': { value: most(series.thr), whole: false },
     'Failed calls of each point, stacked by kind. The same figures are in the table Data below.': { value: most(stacked), whole: true },
     [`${unit} waiting to be embedded. The same figures are in the table Data below.`]: { value: most(series.back.map(Math.round)), whole: true }
   };
@@ -124,7 +132,10 @@ async function expectations(buildPath, { data, pages }) {
       const all = page.selection !== null && page.selection.purpose === 'all';
       for (const item of items) if (item.kind === 'tile-note') item.all = all;
       const purposeful = [];
-      for (const difference of DIFFERENT_ON_PURPOSE) { const count = difference.apply(items, { largest: largestValues(page.name, data) }); if (count > 0) purposeful.push({ name: difference.name, what: difference.what, items: count }); }
+      // What the differences are worked out from: each chart's largest value, and the average the answer gives the tile "Tokens".
+      const drawn = page.selection !== null && page.selection.role === 'annotation' ? page.history[page.selection.range].calls.find(entry => entry.role === 'annotation' && entry.purpose === page.selection.purpose) : null;
+      const known = { largest: largestValues(page.name, data), tokensPerCall: drawn === null ? null : Math.round((drawn.range.inputTokens + drawn.range.outputTokens) / drawn.range.usageCalls) };
+      for (const difference of DIFFERENT_ON_PURPOSE) { const count = difference.apply(items, known); if (count > 0) purposeful.push({ name: difference.name, what: difference.what, items: count }); }
       for (const item of items) delete item.all;
       writeFileSync(join(HERE, `${page.name}.expected.json`), `${JSON.stringify({ page: page.name, viewport: VIEWPORT, purposeful, items, distances })}\n`);
       summary.push(`${page.name}: ${items.length} items, ${distances.length} distances, ${purposeful.map(entry => `${entry.name} ${entry.items}`).join(', ') || 'no difference on purpose'}`);

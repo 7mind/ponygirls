@@ -30,7 +30,8 @@ const ICONS = {
   info: [CIRCLE_9, 'M12 11v6M12 7.5v.1'],
   copy: ['M11 9h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z', 'M5 15V6a2 2 0 0 1 2-2h8']
 };
-const MODEL_CHOICES = [{ key: 'embedding', label: 'Embedding', unavailable: null }, { key: 'annotation', label: 'Annotation', unavailable: 'Not available yet' }];
+// The roles of the control "Model", which is shown where the summary has an annotation model.
+const MODEL_CHOICES = [{ key: 'embedding', label: 'Embedding' }, { key: 'annotation', label: 'Annotation' }];
 const FAILURE_TEXT = {
   summary: { unavailable: 'The models’ state is unavailable right now.', failed: 'The models’ state could not be read.' },
   history: { unavailable: 'The history is unavailable right now.', failed: 'The history could not be read.' }
@@ -103,7 +104,7 @@ export function installModelsUI(environment) {
   }
   function segmented(label, choices, chosen, choose) {
     return h('div', {}, h('span', { 'aria-hidden': 'true' }, label), h('div', { class: 'segmented', role: 'group', 'aria-label': label },
-      ...choices.map(choice => h('button', { type: 'button', 'aria-pressed': String(choice.key === chosen), disabled: choice.unavailable !== null, title: choice.unavailable, 'data-models-key': `choice:${label}:${choice.key}`, onclick: () => choose(choice.key) }, choice.label))));
+      ...choices.map(choice => h('button', { type: 'button', 'aria-pressed': String(choice.key === chosen), 'data-models-key': `choice:${label}:${choice.key}`, onclick: () => choose(choice.key) }, choice.label))));
   }
 
   // ------------------------------------------------------------------------------------------
@@ -222,8 +223,10 @@ export function installModelsUI(environment) {
         if (described.roles.includes('embedding')) children.push(performancePart.node);
       } else if (failure === null) children.push(h('p', { class: 'models-status', role: 'status' }, 'Reading the models…'));
       view.replaceChildren(...children);
-      // The controls follow the roles the summary has (the control "Model" is there with an annotation model).
+      // The controls follow the roles the summary has (the control "Model" is there with an annotation model). A
+      // summary without the annotation model while its calls are shown returns the selection to the embedding model.
       const roles = described === null || hidden ? '' : described.roles.join(' ');
+      if (roles !== '' && selection.role === 'annotation' && !described.roles.includes('annotation')) { selection.role = 'embedding'; selection.purpose = 'all'; }
       if (roles !== state.roles) { state.roles = roles; if (roles !== '') performancePart.render(); }
       if (key !== null) { const again = view.querySelector(`[data-models-key="${key}"]`); if (again !== null) again.focus(); }
     }
@@ -341,9 +344,9 @@ export function installModelsUI(environment) {
         const roles = state.described === null ? [] : state.described.roles;
         const key = document.activeElement !== null && toolbar.contains(document.activeElement) ? document.activeElement.getAttribute('data-models-key') : null;
         toolbar.replaceChildren(
-          segmented('Range', RANGES.map(range => ({ key: range, label: RANGE_LABELS[range], unavailable: null })), selection.range, chooseRange),
-          segmented('Calls', PURPOSES[selection.role].map(choice => ({ key: choice.purpose, label: choice.label, unavailable: null })), selection.purpose, choosePurpose),
-          ...(roles.includes('annotation') ? [segmented('Model', MODEL_CHOICES, selection.role, () => {})] : []));
+          segmented('Range', RANGES.map(range => ({ key: range, label: RANGE_LABELS[range] })), selection.range, chooseRange),
+          segmented('Calls', PURPOSES[selection.role].map(choice => ({ key: choice.purpose, label: choice.label })), selection.purpose, choosePurpose),
+          ...(roles.includes('annotation') ? [segmented('Model', MODEL_CHOICES, selection.role, chooseRole)] : []));
         if (key !== null) { const again = toolbar.querySelector(`[data-models-key="${key}"]`); if (again !== null) again.focus(); }
       }
       function render() {
@@ -376,6 +379,12 @@ export function installModelsUI(environment) {
       historyRefresher.restart();
       if (state.summary !== null) describe();
       activity();
+    }
+    // The calls of the other model, of the answer the view has: its purposes are others, so "Calls" returns to All.
+    function chooseRole(role) {
+      if (role === selection.role) return;
+      selection.role = role; selection.purpose = 'all';
+      performancePart.render();
     }
     function choosePurpose(purpose) {
       if (purpose === selection.purpose) return;
@@ -477,9 +486,11 @@ export function installModelsUI(environment) {
     appText(app);
     if (mode === 'embedded') { current = { outlet, mode, parent: null, view: createView(outlet, mode, app) }; return; }
     const parent = outlet.parentElement;
+    // The host's place is read before anything of the layout is changed: with the host's main out of the layout the
+    // document is as high as the window, and the offset read then is 0.
+    if (savedScroll === null) savedScroll = window.scrollY;
     parent.setAttribute(OPEN_MARK, '');
     outlet.hidden = false;
-    if (savedScroll === null) savedScroll = window.scrollY;
     window.scrollTo(0, 0);
     current = { outlet, mode, parent, view: createView(outlet, mode, app) };
     document.dispatchEvent(new window.CustomEvent(ROUTE_EVENT, { detail: { open: true } }));

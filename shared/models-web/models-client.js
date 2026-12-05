@@ -73,6 +73,7 @@ export const TEXT = Object.freeze({
   noFailures: 'No failures in this range.',
   notRecorded: 'Nothing was recorded in this range.',
   indexNotRead: 'The index was not read in this range.',
+  noUsage: 'No call reported its tokens in this range.',
   dataNote: 'The same figures are in the table Data below.'
 });
 
@@ -113,7 +114,11 @@ export const isAbort = (cause, signal) => signal.aborted && cause instanceof Err
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isText = value => typeof value === 'string';
 const isNonEmptyText = value => typeof value === 'string' && value.length > 0;
-const isCount = value => Number.isSafeInteger(value) && value >= 0;
+// A count is a whole number of zero or more as a browser reads it. One beyond 2^53 - 1 (a sum of a long range, or a
+// provider's faulty report) is the nearest number a browser holds: shown as that, not refused.
+// The server's numbers are of 64 bits: nothing it counts is beyond 2^63, and two counts never add up beyond a number.
+const MAX_COUNT = 2 ** 63;
+const isCount = value => Number.isInteger(value) && value >= 0 && value <= MAX_COUNT;
 const isCountOrNull = value => value === null || isCount(value);
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 const isInstant = value => typeof value === 'string' && INSTANT.test(value) && !Number.isNaN(Date.parse(value));
@@ -175,8 +180,12 @@ function checkSummary(value) {
   need(index === null || (isObject(index) && isInstant(index.minute) && ['sources', 'embedded', 'pending', 'failed'].every(member => isCount(index[member]))), 'index');
   return value;
 }
-function checkEntry(entry, where, { points, busiestSeconds }) {
-  const series = (value, name) => need(Array.isArray(value) && value.length === points && value.every(isCountOrNull), `${where}.${name}`);
+function checkEntry(entry, where, { points, busiestSeconds }, covered) {
+  // A count of a point is what was recorded: a number where the point was recorded (0 where nothing was counted) and
+  // null exactly in a gap. So nothing that shows a recorded point meets a null of a count. A percentile is another
+  // matter: it is null without an observation, also in a recorded point.
+  const series = (value, name) => need(Array.isArray(value) && value.length === points && value.every((item, index) => (covered[index] === 0 ? item === null : isCount(item))), `${where}.${name}`);
+  const percentiles = (value, name) => need(Array.isArray(value) && value.length === points && value.every(isCountOrNull), `${where}.${name}`);
   need(isObject(entry) && ROLES.includes(entry.role), `${where}.role`);
   need(PURPOSES[entry.role].some(choice => choice.purpose === entry.purpose), `${where}.purpose`);
   const range = entry.range;
@@ -185,13 +194,15 @@ function checkEntry(entry, where, { points, busiestSeconds }) {
   need(isObject(entry.failed) && isObject(range.failed), `${where}.failed`);
   for (const [name, values] of Object.entries(entry.failed)) { need(FAILURE_NAMES.includes(name), `${where}.failed.${name}`); series(values, `failed.${name}`); }
   for (const [name, count] of Object.entries(range.failed)) need(FAILURE_NAMES.includes(name) && isCount(count), `${where}.range.failed.${name}`);
-  const sized = entry.role === 'embedding' ? ['texts'] : ['inputTokens', 'outputTokens'];
+  // An embedding entry is read for its texts. An annotation entry is read for the tokens its completed calls reported
+  // (input, output) and for how many of them reported (`usageCalls`).
+  const sized = entry.role === 'embedding' ? ['texts'] : ['inputTokens', 'outputTokens', 'usageCalls'];
   for (const member of sized) { series(entry[member], member); need(isCount(range[member]), `${where}.range.${member}`); }
   need(range.inFlightMax === undefined || isCount(range.inFlightMax), `${where}.range.inFlightMax`);
   for (const histogram of HISTOGRAMS) {
     need(isObject(entry[histogram]) && isObject(range[histogram]), `${where}.${histogram}`);
     series(entry[histogram].count, `${histogram}.count`); need(isCount(range[histogram].count), `${where}.range.${histogram}.count`);
-    for (const percentile of PERCENTILES) { series(entry[histogram][percentile], `${histogram}.${percentile}`); need(isCountOrNull(range[histogram][percentile]), `${where}.range.${histogram}.${percentile}`); }
+    for (const percentile of PERCENTILES) { percentiles(entry[histogram][percentile], `${histogram}.${percentile}`); need(isCountOrNull(range[histogram][percentile]), `${where}.range.${histogram}.${percentile}`); }
   }
   // Null where no call ended in the range; else the calls of one minute, at least one, placed in the range's unit.
   const busiest = range.busiest;
@@ -207,7 +218,7 @@ function checkHistory(value, asked) {
   need(Array.isArray(value.covered) && value.covered.length === points && value.covered.every(isCount), 'covered');
   need(isInstant(value.from) && isInstant(value.until) && Date.parse(value.until) - Date.parse(value.from) === points * stepSeconds * MS_PER_SECOND, 'from, until');
   need(Array.isArray(value.calls), 'calls');
-  value.calls.forEach((entry, index) => checkEntry(entry, `calls[${index}]`, shape));
+  value.calls.forEach((entry, index) => checkEntry(entry, `calls[${index}]`, shape, value.covered));
   need(isObject(value.index), 'index');
   for (const member of ['sources', 'embedded', 'pending', 'pendingMax', 'failed']) need(Array.isArray(value.index[member]) && value.index[member].length === points && value.index[member].every(isCountOrNull), `index.${member}`);
   need(Array.isArray(value.marks) && value.marks.every(mark => isObject(mark) && isInstant(mark.at) && isNonEmptyText(mark.id)), 'marks');
@@ -248,6 +259,10 @@ const MS_PER_MINUTE = MS_PER_SECOND * SECONDS_PER_MINUTE, MS_PER_HOUR = MS_PER_M
 const MICROS_PER_MILLI = 1000, MILLION = 1_000_000;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const WHOLE = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const ONE_DECIMAL = new Intl.NumberFormat('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+// A sum of tokens as a tile shows it: whole below a million; from there in millions with one decimal ("136.1", "M"),
+// since a number of nine digits does not fit a tile.
+const tokenSum = count => (count < MILLION ? { value: formatCount(count), unit: null } : { value: ONE_DECIMAL.format(count / MILLION), unit: 'M' });
 const DASH = '–';
 const two = value => String(value).padStart(2, '0');
 
@@ -485,8 +500,8 @@ function changeNotice(embedding, index, rateHistory, words, ages, at) {
       pace = `${shown} ${shown === '1' ? words.one : words.unit} per minute ${over}${left}`;
     }
     progress = {
-      line: [strong(formatCount(index.embedded)), ' of ', strong(formatCount(index.sources)), ` ${words.unit} embedded again · ${percent} %`], pace,
-      bar: { label: `${formatCount(index.embedded)} of ${formatCount(index.sources)} ${words.unit} embedded again, ${percent} per cent`, share, done: 'bar-again' }
+      line: [strong(formatCount(index.embedded)), ' of ', strong(formatCount(index.sources)), ` ${index.sources === 1 ? words.one : words.unit} embedded again · ${percent} %`], pace,
+      bar: { label: `${formatCount(index.embedded)} of ${formatCount(index.sources)} ${index.sources === 1 ? words.one : words.unit} embedded again, ${percent} per cent`, share, done: 'bar-again' }
     };
   }
   const after = words.change === null ? [] : [[words.change]];
@@ -496,16 +511,17 @@ function indexPart(embedding, index, rateHistory, words, ages, at) {
   const notice = embedding.rebuilding === true ? changeNotice(embedding, index, rateHistory, words, ages, at) : null;
   if (index === null) return { notice, missing: 'The index has not been read yet.', figures: null, bar: null };
   const phrase = embedding.identity.state === 'changed' ? 'embedded with the model the index was built with' : 'embedded with this model';
+  const unitOf = count => (count === 1 ? words.one : words.unit);
   return {
     notice, missing: null,
     figures: [
-      { status: 'ok', count: formatCount(index.embedded), text: ` ${words.unit} ${phrase}` },
+      { status: 'ok', count: formatCount(index.embedded), text: ` ${unitOf(index.embedded)} ${phrase}` },
       { status: index.pending > 0 ? 'neutral' : 'idle', count: formatCount(index.pending), text: ' waiting' },
       { status: index.failed > 0 ? 'danger' : 'idle', count: formatCount(index.failed), text: ' failed' },
-      { status: 'total', count: null, text: `of ${formatCount(index.sources)} ${words.unit}` }
+      { status: 'total', count: null, text: `of ${formatCount(index.sources)} ${unitOf(index.sources)}` }
     ],
     bar: notice !== null ? null : {
-      label: `${formatCount(index.embedded)} of ${formatCount(index.sources)} ${words.unit} embedded, ${formatCount(index.pending)} waiting, ${formatCount(index.failed)} failed`,
+      label: `${formatCount(index.embedded)} of ${formatCount(index.sources)} ${unitOf(index.sources)} embedded, ${formatCount(index.pending)} waiting, ${formatCount(index.failed)} failed`,
       share: index.sources === 0 ? 0 : Math.min(1, index.embedded / index.sources), done: 'bar-done'
     }
   };
@@ -565,6 +581,7 @@ export function entryOf(history, role, purpose) {
   return purpose === 'all' && entries.length === 1 ? entries[0] : null;
 }
 function tile(label, value, unit, note) { return { label, value, unit, note }; }
+const callWord = count => (count === 1 ? 'call' : 'calls');
 function tilesOf(entry, role, purpose, history) {
   const choice = PURPOSES[role].find(item => item.purpose === purpose);
   // `busiest.calls` is the calls of one minute. A range read from hours knows only the hour that held that minute.
@@ -572,22 +589,39 @@ function tilesOf(entry, role, purpose, history) {
   const busiestWhen = busiest => (busiest.seconds === SECONDS_PER_MINUTE ? `${formatDay(Date.parse(busiest.from))} UTC` : `in the ${stepWords(busiest.seconds)} from ${formatDay(Date.parse(busiest.from))} UTC`);
   const sizeLabel = role === 'embedding' ? 'Texts' : 'Tokens';
   const calls = entry === null ? 0 : entry.range.completed + entry.range.cancelled + rangeFailed(entry.range);
-  if (calls === 0) {
-    const nothing = history.covered.every(minutes => minutes === 0), none = nothing ? 'nothing recorded' : 'no calls';
-    return [tile('Calls', nothing ? DASH : '0', null, choice.note), tile(sizeLabel, nothing ? DASH : '0', null, nothing ? none : 'nothing was sent'), tile('Median', DASH, null, none), tile('95th percentile', DASH, null, none),
-      tile('Failed', DASH, null, none), tile(BUSIEST, DASH, null, none)];
+  const nothing = history.covered.every(minutes => minutes === 0);
+  // What was sent, of completed calls: texts, or the tokens the provider reported. The figure is decided by what was
+  // counted of it, never by the count of completed calls: a call that ends while the recorder is drained can have its
+  // numbers in two minutes, so a range's edge can hold texts or tokens without the call. An average names what it
+  // divides by: the completed calls, or, where not every completed call reported its tokens, the calls that did.
+  function sizeTile() {
+    const completed = entry === null ? 0 : entry.range.completed;
+    const sent = entry === null ? 0 : role === 'embedding' ? entry.range.texts : entry.range.inputTokens + entry.range.outputTokens;
+    const reporting = entry === null ? 0 : role === 'embedding' ? completed : entry.range.usageCalls;
+    if (sent > 0 || reporting > 0) {
+      if (role === 'embedding') return tile(sizeLabel, formatCount(sent), null, completed === 0 ? 'of calls completed before the range' : `${(sent / completed).toFixed(1)} per completed call on average`);
+      const shown = tokenSum(sent);
+      const average = reporting === 0 ? '' : ` · ${formatCount(sent / reporting)} per ${reporting === completed ? 'completed' : 'reporting'} call on average`;
+      return tile(sizeLabel, shown.value, shown.unit, `input and output${average}`);
+    }
+    if (calls === 0) return tile(sizeLabel, nothing ? DASH : '0', null, nothing ? 'nothing recorded' : 'nothing was sent');
+    return tile(sizeLabel, DASH, null, completed === 0 ? 'no completed calls' : 'no call reported its tokens');
   }
-  const range = entry.range, failed = rangeFailed(range), size = role === 'embedding' ? range.texts : range.inputTokens + range.outputTokens;
+  if (calls === 0) {
+    const none = nothing ? 'nothing recorded' : 'no calls';
+    return [tile('Calls', nothing ? DASH : '0', null, choice.note), sizeTile(), tile('Median', DASH, null, none), tile('95th percentile', DASH, null, none), tile('Failed', DASH, null, none), tile(BUSIEST, DASH, null, none)];
+  }
+  const range = entry.range, failed = rangeFailed(range);
   const percentile = micros => (micros === null ? tile('', DASH, null, 'no completed calls') : tile('', formatMillis(micros), 'ms', 'per call, over the range'));
   const busiest = range.busiest;
   return [
     tile('Calls', formatCount(calls), null, choice.note),
-    tile(sizeLabel, formatCount(size), null, range.completed === 0 ? 'nothing was sent' : `${(size / range.completed).toFixed(1)} per call on average`),
+    sizeTile(),
     { ...percentile(range.total.p50), label: 'Median' },
     { ...percentile(range.total.p95), label: '95th percentile' },
-    tile('Failed', formatShare(failed, calls), '%', `${formatCount(failed)} of ${formatCount(calls)} calls`),
+    tile('Failed', formatShare(failed, calls), '%', `${formatCount(failed)} of ${formatCount(calls)} ${callWord(calls)}`),
     busiest === null ? tile(BUSIEST, DASH, null, 'not known')
-      : tile(BUSIEST, formatCount(busiest.calls), 'calls', `${busiestWhen(busiest)}${range.inFlightMax === undefined ? '' : ` · at most ${formatCount(range.inFlightMax)} in flight`}`)
+      : tile(BUSIEST, formatCount(busiest.calls), callWord(busiest.calls), `${busiestWhen(busiest)}${range.inFlightMax === undefined ? '' : ` · at most ${formatCount(range.inFlightMax)} in flight`}`)
   ];
 }
 
@@ -632,15 +666,32 @@ export function describeHistory(history, selection, app) {
     series: latencySeries, legend: [['p50', 'Median'], ['p95', '95th percentile'], ['p99', '99th percentile']].map(([key, label]) => ({ sample: `line-${key}`, label })),
     table: table('Latency', ['Calls', 'Median, ms', '95th, ms', '99th, ms'], index => [formatCount(ended(index)), ...PERCENTILES.map(key => (entry === null || entry.total[key][index] === null ? null : formatMillis(entry.total[key][index])))])
   };
-  const sized = entry === null ? null : role === 'embedding' ? entry.texts : entry.inputTokens.map((value, index) => (value === null || entry.outputTokens[index] === null ? null : value + entry.outputTokens[index]));
+  // What a point sent: its texts, or the tokens its calls reported, wherever any were counted in it. A point in which
+  // calls completed, none reported and no token is there has no number of tokens (not known is not zero); a point
+  // without a completed call and without a token sent none.
+  const tokensAt = index => {
+    const input = entry.inputTokens[index], output = entry.outputTokens[index];
+    if (input === null || output === null) return null;
+    return input + output > 0 || entry.usageCalls[index] > 0 || entry.completed[index] === 0 ? input + output : null;
+  };
+  const sized = entry === null ? null : role === 'embedding' ? entry.texts : entry.inputTokens.map((_, index) => tokensAt(index));
+  const anySent = entry !== null && (role === 'embedding' ? entry.range.texts > 0 : entry.range.inputTokens + entry.range.outputTokens > 0 || entry.range.usageCalls > 0);
+  const noTokens = anySent ? null : noCompleted !== null ? noCompleted : role === 'annotation' ? TEXT.noUsage : null;
+  // Where not every completed call reported its tokens the chart says whose its tokens are.
+  const partly = role === 'annotation' && entry !== null && entry.range.usageCalls < entry.range.completed;
   const rate = index => (sized === null || state[index] !== 'recorded' || sized[index] === null ? null : sized[index] / (history.covered[index] * SECONDS_PER_MINUTE));
   const size = role === 'embedding' ? { many: 'texts', title: 'Texts', legend: 'Texts sent to the model', label: 'Throughput in texts per second.' }
-    : { many: 'tokens', title: 'Tokens', legend: 'Input and output tokens', label: 'Throughput in tokens per second, input and output together.' };
+    : { many: 'tokens', title: 'Tokens', legend: partly ? 'Input and output tokens of the calls that reported their tokens' : 'Input and output tokens', label: 'Throughput in tokens per second, input and output together.' };
+  // An annotation row has the calls that reported their tokens beside the calls that ended: its tokens are theirs.
+  // The annotation model's table has a column more than the embedding model's, in the same half of the page: its
+  // headers are short, and the legend says whose tokens they are.
+  const reportedColumn = role === 'annotation' ? ['Reported'] : [];
+  const reportedCell = index => (role === 'annotation' ? [formatCount(entry === null ? 0 : entry.usageCalls[index])] : []);
   const throughput = {
-    ...base, id: 'throughput', title: 'Throughput', unit: `${size.many} per second`, kind: 'area', whole: false, empty: noCompleted,
-    label: noCompleted === null ? `${size.label} ${TEXT.dataNote}` : `Throughput: ${lower(noCompleted)}`,
+    ...base, id: 'throughput', title: 'Throughput', unit: `${size.many} per second`, kind: 'area', whole: false, empty: noTokens,
+    label: noTokens === null ? `${size.label} ${TEXT.dataNote}` : `Throughput: ${lower(noTokens)}`,
     series: [{ key: 'main', label: size.legend, values: Array.from({ length: points }, (_, index) => rate(index)) }], legend: [{ sample: 'area', label: size.legend }],
-    table: table('Throughput', ['Calls', size.title, `${size.title} per second`], index => [formatCount(ended(index)), sized === null || sized[index] === null ? null : formatCount(sized[index]), rate(index) === null ? null : formatRate(rate(index))])
+    table: table('Throughput', ['Calls', ...reportedColumn, size.title, role === 'annotation' ? 'Per second' : `${size.title} per second`], index => [formatCount(ended(index)), ...reportedCell(index), sized === null || sized[index] === null ? null : formatCount(sized[index]), rate(index) === null ? null : formatRate(rate(index))])
   };
   const kindValues = kind => Array.from({ length: points }, (_, index) => (entry === null || state[index] !== 'recorded' ? 0 : sum(kind.names.filter(name => Object.hasOwn(entry.failed, name)).map(name => entry.failed[name][index]))));
   const stacks = FAILURE_KINDS.map(kind => ({ key: kind.key, label: kind.label, always: kind.always, values: kindValues(kind) })).filter(stack => stack.always || sum(stack.values) > 0);

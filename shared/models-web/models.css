@@ -142,8 +142,12 @@
 .chart-data > summary::before { content: "▸"; color: var(--text-faint); }
 .chart-data[open] > summary::before { content: "▾"; }
 .chart-data > summary > span { margin-left: auto; color: var(--text-muted); font-size: var(--text-xs); }
-.chart-data .table th { border-top: 1px solid var(--border); border-radius: 0; }
-.chart-data .table td { height: var(--control-h); }
+/* A table "Data" has a column for each series of its chart (nine where calls failed in every way) in a card of half the
+   page. Its columns are as wide as their content, a header wraps to a second line where the card is narrow, and
+   nothing of it is cut by an ellipsis. */
+.chart-data .table { table-layout: auto; }
+.chart-data .table th { border-top: 1px solid var(--border); border-radius: 0; overflow: visible; white-space: normal; text-overflow: clip; }
+.chart-data .table td { height: var(--control-h); overflow: visible; text-overflow: clip; }
 .chart-data .data-note { color: var(--text-muted); }
 /* What is read while nothing can be shown: the first answer, another range, a failure. */
 .models-status { color: var(--text-muted); font-size: var(--text-sm); }
@@ -180,4 +184,3 @@
   .models .table td[data-label]::before { content: attr(data-label) / ''; display: block; color: var(--text-muted); font-size: var(--text-xs); }
   .models .table tbody tr:hover td { background: none; }
 }
-.models-toolbar .segmented > button:disabled { color: var(--text-faint); cursor: not-allowed; }
