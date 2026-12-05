@@ -823,5 +823,5 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
   test("every reason of the storage's own refusal has its code, which is its whole message") {
     assertEquals(Reason.values.toList.map(reason => reason -> StoreRefusal(reason).getMessage),List(Reason.NotLaidOut -> "store-not-laid-out",Reason.OtherLayout -> "store-layout-unknown",
       Reason.ReceiptExists -> "receipt-exists",Reason.ReceiptTooLarge -> "receipt-too-large",Reason.ReceiptAbsent -> "receipt-absent",Reason.IdentityInvalid -> "store-identity-invalid",
-      Reason.PartlyThere -> "store-partly-there"))
+      Reason.PartlyThere -> "store-partly-there",Reason.RootBindingChanged -> "root-binding-changed"))
   }
