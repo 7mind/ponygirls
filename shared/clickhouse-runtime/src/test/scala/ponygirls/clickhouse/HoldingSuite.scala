@@ -3,7 +3,9 @@ package ponygirls.clickhouse
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import ponygirls.runtime.RuntimeFailure
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 /** What a suite needs to order its steps around [[ClickHouseEngine.writeHolding]], for the suites of this module and of
@@ -31,14 +33,38 @@ object Holding {
 }
 
 /** `writeHolding` against the owned server: what a caller is answered, the one queue it shares with `write`, and what
-  * becomes of a caller that is cancelled while its unit waits, while it arrived, while its `work` runs and while its
-  * block is on its way. No case is decided by time: a unit is kept inside its `work` by a latch and its block inside
-  * a proxy, and a case goes on when the engine holds the cancelled caller ([[Holding.await]]). */
+  * becomes of a caller that is cancelled while its unit waits, while it arrived, while its `work` runs, while its
+  * block is on its way and while its commit is in doubt. No case is decided by time: a unit is kept inside its `work`
+  * by a latch and its block inside a proxy or the wire, a case goes on when the engine holds the cancelled caller
+  * ([[Holding.await]]) or when a caller has told that its unit arrived, and the deadline of a unit is met on a clock
+  * that the engine's pauses move ([[ManualPace]]). A wait for the other side has the guard of the suites (20 s),
+  * which fails a case whose other side never comes and decides none that passes. */
 final class HoldingSuite extends ServerSuite {
   import Engines.{row, await}
 
   private def units(db: TestDatabase): Long = db.rows("SELECT count() AS units FROM control WHERE kind = 'commit' AND void = 0").head.whole("units")
   private def bodies(db: TestDatabase): Vector[String] = db.rows("SELECT body FROM control WHERE kind = 'item' ORDER BY key").map(_.text("body"))
+
+  /** The real wire with a switch. Once [[lose]] was called, the next block into `control` waits here until `gate`
+    * opens and is then lost on its way: it is not sent, and no answer comes. From then on every statement is lost so,
+    * at once, until [[heal]]: a store that answers nothing, for as long as the case says. */
+  private final class Lossy(inner: Wire) extends Wire {
+    val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
+    private val armed = new AtomicBoolean(false)
+    @volatile private var down = false
+    def lose(): Unit = armed.set(true)
+    def heal(): Unit = down = false
+    def losing: Boolean = down
+    def send(request: WireRequest): WireAnswer = {
+      if (request.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow") && armed.compareAndSet(true, false)) {
+        down = true
+        parked.countDown()
+        await(gate)
+      }
+      if (down) throw WireLost(WireLost.Reason.Connection)
+      inner.send(request)
+    }
+  }
 
   store.test("a unit that holds its caller answers as a unit of write does: the result of its work after the commit, what its work threw with nothing committed, and the queue's refusals of a unit that did not start") { db =>
     val config = Engines.config(db, Engines.Units)
@@ -104,11 +130,19 @@ final class HoldingSuite extends ServerSuite {
     val (inside, release) = (new CountDownLatch(1), new CountDownLatch(1))
     val ran = new CopyOnWriteArrayList[String]
     run(ClickHouseEngine.resource(narrow).evalTap(_.createTables(Nil)).use { engine =>
-      for {
+      (for {
         holder <- Holding.arriving(engine) { _ => inside.countDown(); await(release); ran.add("holder") }
         _ <- IO.blocking(await(inside))
-        waiting <- List("first", "second").traverse(name => engine.writeHolding { unit => ran.add("withdrawn " + name); unit.put(row("item", name, "never")) }.start)
-        _ <- IO.blocking(while (engine.waiting < 2) Thread.onSpinWait())
+        // Each caller tells when its unit has arrived in the queue, and the case goes on then, or when the caller
+        // has ended instead: a caller that failed before its unit arrived ends this wait as well.
+        waiting <- List("first", "second").traverse { name =>
+          for {
+            arrived <- IO.deferred[Unit]
+            caller <- Holding.unit(engine, arrived.complete(()).void) { unit => ran.add("withdrawn " + name); unit.put(row("item", name, "never")) }.start
+            _ <- IO.race(arrived.get, caller.join)
+          } yield caller
+        }
+        queued <- IO((engine.waiting, engine.holding))
         // The holder is still inside its work: these cancellations end while it is, and so wait for no unit.
         _ <- waiting.traverse_(_.cancel)
         withdrawn <- waiting.traverse(_.join)
@@ -121,11 +155,13 @@ final class HoldingSuite extends ServerSuite {
         _ <- IO(release.countDown()) *> holder *> later.sequence
         stored <- IO.blocking((units(db), bodies(db)))
       } yield {
+        assertEquals(queued, (2, 0), "the two units did not wait in the queue while the holder was inside its work")
         assert(withdrawn.forall(_.isCanceled) && arrived.isCanceled, (withdrawn, arrived))
         assertEquals((left, after), ((0, 0), (0, 0)), "a withdrawn unit holds a place of the queue, or its caller is held")
         assertEquals(ran.asScala.toList, List("holder", "third", "fourth"))
         assertEquals(stored, (0L, Vector.empty[String]))
-      }
+      // A case that failed lets the holder go: nothing stays inside a work behind it.
+      }).guarantee(IO(release.countDown()))
     })
   }
 
@@ -226,5 +262,51 @@ final class HoldingSuite extends ServerSuite {
         assertEquals(after, (0, Vector("sent")))
       }
     }.guarantee(IO.blocking(proxy.close())))
+  }
+
+  // The second half of the answer to a cancelled caller that the entry's sentence gives: "for a commit in doubt at the
+  // unit's deadline, where the answer is outcome-unknown". The case above holds a caller to a commit that the server
+  // acknowledges; it does not tell a caller held to its unit's ANSWER from one held until the writer has resolved the
+  // slot, which for a commit in doubt comes later, and without a bound (the first review's missing-behavior-cases).
+  store.test("a caller cancelled after its unit's block was sent is held to the unit's answer and no longer: where the commit stays in doubt it is let go at the unit's deadline, when the unit is answered outcome-unknown, while the writer still resolves the slot and the next unit waits behind it") { db =>
+    val pace = new ManualPace
+    val wire = new Lossy(db.wire())
+    val events = new CopyOnWriteArrayList[String]
+    val opened = new AtomicLong(0)
+    val bound = Engines.Units.duration
+    run(Engines.over(db, Engines.Units, wire, pace).use { engine =>
+      (for {
+        // The engine's first unit, which registers its writer: the unit of the case is like every unit after it.
+        _ <- engine.write(_.put(row("item", "base", "before")))
+        _ <- IO(wire.lose())
+        arrived <- IO.deferred[Unit]
+        caller <- Holding.unit(engine, arrived.complete(()).void) { unit => opened.set(pace.nanos()); unit.put(row("item", "a", "in doubt")); events.add("the work ended") }
+          .onCancel(IO(events.add(s"the caller was let go, at or after the unit's deadline: ${pace.nanos() - opened.get >= bound.toNanos}")).void).start
+        _ <- IO.race(arrived.get, caller.join) *> IO.blocking(await(wire.parked))
+        next <- Holding.arriving(engine) { unit => events.add("the next unit ran"); unit.get("item", "a").map(_.body) }
+        cancelling <- caller.cancel.start
+        _ <- IO.blocking(Holding.await(engine, 1))
+        held <- IO((events.asScala.toList, pace.nanos() - opened.get))
+        // The block is lost on its way, and so is every statement after it: the commit is in doubt and stays so. The
+        // writer's pauses between its attempts move the engine's clock, each by its length, to the unit's deadline.
+        _ <- IO(wire.gate.countDown())
+        _ <- cancelling.joinWithNever.timeoutTo(20.seconds, IO.raiseError(new AssertionError("the cancelled caller was not let go while its commit was in doubt")))
+        outcome <- caller.join
+        doubt <- IO((events.asScala.toList, engine.holding, engine.waiting, wire.losing))
+        // The store answers again: the writer resolves the slot, and the unit behind it runs on what it left.
+        _ <- IO(wire.heal())
+        seen <- next
+        after <- IO.blocking((units(db), bodies(db)))
+      } yield {
+        assertEquals(held, (List("the work ended"), 0L), "the caller was let go, or the engine's clock moved, while the block waited on its way")
+        assert(outcome.isCanceled, outcome)
+        assertEquals(doubt, (List("the work ended", "the caller was let go, at or after the unit's deadline: true"), 0, 1, true),
+          "the caller was not let go at its unit's answer, or the next unit ran while the commit was in doubt")
+        assertEquals(bound, 60.seconds)
+        // The repeat of the block landed once the store answered: a unit answered outcome-unknown is whole or absent.
+        assertEquals((seen, after), (Option("in doubt"), (2L, Vector("in doubt", "before"))))
+      // A case that failed opens the wire again: the writer is not left inside it, and the engine closes.
+      }).guarantee(IO { wire.gate.countDown(); wire.heal() })
+    })
   }
 }
