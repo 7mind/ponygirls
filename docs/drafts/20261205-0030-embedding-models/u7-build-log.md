@@ -382,9 +382,10 @@ Each by `sbt testOnly` on one PostgreSQL cluster that the run made and removed, 
 
 Author's task run `650f7851`, 2026-12-05. Before the slice, in commits of their own: the merge of the campaign's
 line (`2273261ef`, no conflict; it brings unit G1's start gates and the specification's amendments B3 to B6) and the
-form of `requireSearchIndex` after G1 (`cf34cd081`). The slice is `6b15b40b1` and the commit that holds this
-section. With it group 2 is whole: a job that a start queued takes the published decisions and no longer asks the
-annotation model for them. Runs: at the end of this section.
+form of `requireSearchIndex` after G1 (`cf34cd081`). The slice is `6b15b40b1`, `5ed4f60bb` (this section, a case's
+assertion and a comment), the correction `f61e61acc` after the backend run, and the commit that completes this
+section. With it a job that a start queued takes the published decisions and no longer asks the annotation model
+for them. Runs: at the end of this section.
 
 ### Before the slice: the gate of the vector index after unit G1 (`cf34cd081`)
 
@@ -411,12 +412,14 @@ annotation model for them. Runs: at the end of this section.
 
 - **The worker** (`main/.../Models.scala`). `indexWindows` reads `archive.publishedContent(claim)` once an attempt,
   after the first progress report and before the first window (the unit `publishedContent`), and gives each window's
-  flag to `Windows.decision(key,window,state,index,published)`. `Windows.decided` is the read of a decision (the unit
-  `windowDecision`): `Accepted` and `Reused` are decoded, `Undecided` runs the annotation, and `Unmatched(compared)`
-  logs U7.R13's line (`window decision unmatched jobId=… fence=… windowOrdinal=… totalWindows=… publishedGeneration=…
-  governingVersion=… stored=… verified=… contentKey=…`, level warn) and fails the window through the existing
-  `failed(…,"annotation",0)`: stage Annotation, no reservation, no request. `Windows.work` is now the read of an
-  embedding part alone (`windowWork`); `checkpointed` is the checkpoint write that `accepted` and `decision` share.
+  flag to `Windows.decision(key,window,state,index,published)`. `Windows.work(key,found)` decodes what a read
+  found, as before, and is given the read: `ownPart(key)` for an embedding part (the unit `windowWork`) and
+  `decided(key,index,published)` for a decision (the unit `windowDecision`). `decided` answers `Accepted` and
+  `Reused` as `work` takes them and `Undecided` as nothing; for `Unmatched(compared)` it logs U7.R13's line (`window
+  decision unmatched jobId=… fence=… windowOrdinal=… totalWindows=… publishedGeneration=… governingVersion=… stored=…
+  verified=… contentKey=…`, level warn) and fails the window through the existing `failed(…,"annotation",0)`: stage
+  Annotation, no reservation, no request. (The slice's first form had lifted the local `decoded` out of `work`; the
+  correction `f61e61acc` put it back: see the runs.)
 - **The value's function** (`main/.../IndexCheckpoints.scala`): `PublishedContent.covers(window)`, whether a window
   is of published content. `UnmatchedDecision.code` is `annotation-decision-unmatched`; the enums `Held` and
   `Matched` carry the words of the line (`word`).
@@ -454,8 +457,11 @@ Test tree:
    `StoreFailureTest` could not keep `WindowWork -> None` in its list of bounded repeats: the entry became
    `WindowDecision -> None` and `PublishedContent -> None`. No expected value changed. D10's "no assertion changes"
    holds for the values and not for which operation is refused.
-3. **`Windows.work` keeps a case for `WindowWork.Reused`**, which no store answers for an embedding part. It decodes
-   as before; the count of reused decisions is `decided`'s.
+3. **`Windows.work` is the code it was, with what its read found as a parameter.** Its local `decoded` must stay
+   a local def of `work`: the `window failed` line names where a fault was raised (`origin=`), a case of
+   `AnnotationContinuationContract`'s PostgreSQL legs pins `chronicle.Worker.decoded$1$$anonfun$2` for an accepted
+   embedding part that does not decode, and no requirement of the unit changes that line. Whoever moves code of
+   `Windows` runs those two suites.
 4. **The line's level is warn**, and it is one line more than the two that D14 names: all three appear, in the
    order unmatched, `window failed`, `job failed`. The `window failed` line says `reason=unknown`, as it does for
    every failure that `failureDetails` does not name; that function was not touched.
@@ -499,6 +505,8 @@ Test tree:
 - U7.R26, the measurement (D16).
 - The specification's sentences that this section names for the coordinator: U7.R7 ("the start reads": twice),
   U7.R29 (the type of a parameter's cast is no member of `StoredVector`).
+- The runs of the group's end on its final head (`test.sh backend`, the native build, the acceptance, one heap
+  run): another author's, after the corrections of the review of group 2 are merged (the runs below say why).
 - `test.sh clickhouse` was not run: the slice changes no file of that store; its legs of `StoreFailureContract`
   and `WindowReuseContract` compile the changed contract files and define no case that the slice touches (their
   cases need publications). Group 3 runs it.
@@ -538,3 +546,80 @@ outputs in the author's scratch directory (`/tmp/em-u7-s5.awb5Ah`).
   five suites that were run: in the memory leg the two cases that the first two must fail; in the PostgreSQL leg ten;
   `FailureRecordTest`'s two; the case of U7.R16 in `VectorRetentionTest` and in
   `IncrementalPublicationDifferentialTest`.
+- The three runs of the slice's end, on the coordinator's word, one after another (the 1-minute load at the start
+  and at the end of each is given).
+  - **D6's measurement** (`measure-index-heap.sh 25:768 145:768`) on the native server built from `6b15b40b1`
+    (`nix build .#chronicle.nativeArtifact`, 166 s): exit 0, 18 of 18 assertions ok, 577 s, load 11.4 and 22.5. Its
+    figures and its second run: the next heading.
+  - **The native indexing-recovery acceptance** (`chronicle/tests/indexing-recovery.test.ts`) against the same
+    artifact: exit 0, 1 of 1 passed, 18.9 s, load 26.6 and 28.2.
+  - **`test.sh backend` on `5ed4f60bb`: failed.** 253 suites, 2,808 cases, 2 failed, none ignored, 508 s, load 22.9
+    and 28.8. The two are one existing case that the slice did not touch, in `AnnotationContinuationTest` and in
+    `ClaimOrderAnnotationContinuationTest` ("SWITCH off: the warnings of the whole-window path's other failures are
+    the pool tip's, origin included"), and not by a time bound. The `window failed` line of an accepted embedding
+    part that does not decode read `origin=chronicle.Worker.chronicle$Worker$Windows$$_$decoded$$anonfun$2`, where
+    the case pins `origin=chronicle.Worker.decoded$1$$anonfun$2`. Cause: the slice had lifted the local `decoded`
+    out of `Windows.work`. Correction `f61e61acc`: the case as it is, the code back (point 3 above).
+- After the correction (`f61e61acc`), in two runs: the two suites that had failed (34 cases each, none failed), their
+  memory legs, and the suites of the slice as listed above but for the two legs of `IndexCheckpointsContract`: 25
+  suites, 546 cases, none failed. **No `test.sh backend` has passed on the slice's head**: the one run failed as
+  said, and the 251 other suites of that run were not run again after the correction.
+- **Not made by this author, by the coordinator's word:** a second `test.sh backend`, a native build of the
+  corrected head, and the acceptance on it. The group's head is not final: the corrections after the review of
+  group 2 are made by another author on `agent/em-u7-g2c`, from `5ed4f60bb`, and those runs with one heap run are
+  made once on the merged head. **The artifact that was measured and accepted is that of `6b15b40b1`**: the head
+  differs from it in main sources by one sentence of a comment (`IndexCheckpoints.scala`, in `5ed4f60bb`) and by the
+  restored local `decoded` (`Models.scala`, `f61e61acc`).
+
+### D6: the heap measurement, and what a job of another space holds in memory
+
+**The rule, as the coordinator amended it** on 2026-12-05, after the first run's figures had been seen and before
+the second run was made. D6's sentence ("more retained memory than the record: stop") has no tolerance, and one run
+of a head cannot tell a difference from the spread between two runs. What D6 guards is retention by window (a key
+that keeps its input, held beyond its window). It is judged by two things: the fitted growth a window on the
+session with the most windows; and whether the head's peak exceeds group 1's by more than two runs of one binary
+differ from each other. For the second the measurement is made once more on the same artifact, unchanged, when the
+1-minute load is below 50. The condition holds if the larger session's growth a window is none in both runs and the
+25 MB session's peak in the two runs differs by about as much as it differs from group 1's. A second run that reads
+higher again by a megabyte or more on both sessions is a finding. No third run either way.
+
+Both runs of this slice are on the artifact of `6b15b40b1`; each: exit 0, 18 of 18 assertions ok, no probe answer
+slower than 1 s. The first: 22:23 to 22:33 UTC, 577 s, load 11.4 at its start and 22.5 at its end. The second: 23:04
+to 23:17 UTC, 798 s, load 48.7 at its start and 169.8 at its end (another session's work began during its larger
+session, whose job took 556 s where the first run's took 388 s).
+
+| Run | Session | Windows | Pieces | Peak live in job | Fitted growth a window | A piece | Job heap / E | Probe, max |
+|---|---|---|---|---|---|---|---|---|
+| group 1, `81db94dae` | 25 MB, 768 d | 131 | 8,191 | 21.75 MiB | −0.001 MiB | −16 B | 0.083 | not in its report |
+| S5, first | 25 MB, 768 d | 131 | 8,191 | 22.75 MiB | +0.0063 MiB (16 points) | +106 B | 0.089 | 153 ms |
+| S5, second | 25 MB, 768 d | 131 | 8,191 | 21.25 MiB | −0.0038 MiB (16 points) | −64 B | 0.075 | 155 ms |
+| group 1, `81db94dae` | 145 MB, 768 d | 738 | 46,544 | 27.7 MiB | −0.0004 MiB | −7 B | 0.02 | not in its report |
+| S5, first | 145 MB, 768 d | 738 | 46,544 | 26.63 MiB | −0.0 MiB (90 points) | −1 B | 0.02 | 483 ms |
+| S5, second | 145 MB, 768 d | 738 | 46,544 | 28.41 MiB | −0.0002 MiB (91 points) | −3 B | 0.021 | 400 ms |
+
+By the rule: the larger session's fitted growth a window is none in both runs. The 25 MB session's peak differs
+between the two runs of the one binary by 1.50 MiB (22.75 and 21.25), and the first run's differs from group 1's by
+1.00 MiB (the second run's by −0.50 MiB): the spread of the measurement is larger than the difference that was
+seen. On the larger session the two runs differ by 1.78 MiB and stand 1.07 MiB below and 0.71 MiB above group 1's.
+The second run does not read higher by a megabyte or more on both sessions (−0.50 MiB and +0.71 MiB against group
+1's), so by the rule there is no finding. The measurement that counts for the group is the one on its final head.
+
+**What a job of another space holds beyond an ordinary job**, from the code (the script indexes new sessions and
+runs no such job). Compared with a job that publishes a root of the same windows:
+
+- for the attempt, one `PublishedContent`: a generation's id and two numbers;
+- inside the unit of each window's read (`PostgresArchive.windowDecision`, one transaction) and gone when it
+  returns: the rows of the published generation's chain, one small record a version of the lineage up to the
+  published one, read again for each window (`PublishedDecisions.chain`); one stored decision at a time for each
+  source that is asked (the governing version's row, or the row that its reference names; for a window beyond the
+  publication each run that the job continues in turn); then the candidates of the content hash, whose rows the
+  JDBC driver holds together while they are tried in their order, where the lookup of the release before fetched
+  one row (`byContent` has no `LIMIT`; the reviewer of group 2 found this, and its correction is not this slice's);
+- one more serialisation of the window's input for each input hash that is computed again: one for a row of the
+  holding run's own, two for a reference, one for each other registered profile of the annotation identity where
+  the content hash is asked, and at the publication one for each reference that is read by the second way of
+  U7.R12;
+- the key's input (D6) is the value that the loop builds for the window anyway, not a copy.
+
+Nothing of this grows with the windows or the pieces of the job. The chain's rows grow with the versions of the
+published lineage, which is the number of appends that were published incrementally.
