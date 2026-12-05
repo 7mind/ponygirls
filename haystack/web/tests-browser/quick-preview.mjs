@@ -15,6 +15,8 @@ const haystackRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 let port;
 let stateDir;
 let stateOwnership;
+// quick-ui.sh runs its PostgreSQL on the port this far above its own and refuses to start unless it can listen on both.
+const PREVIEW_POSTGRES_PORT_OFFSET = 100;
 for (;;) {
   const socket = http.createServer();
   await new Promise((resolve) => socket.listen(0, "127.0.0.1", resolve));
@@ -22,6 +24,8 @@ for (;;) {
   await new Promise((resolve) => socket.close(resolve));
   const candidateState = path.resolve(haystackRoot, "..", "debug", "haystack-ui", String(candidate));
   if (candidate >= 65436) continue;
+  const companion = http.createServer();
+  if (!await new Promise((resolve) => { companion.once("error", () => resolve(false)); companion.listen(candidate + PREVIEW_POSTGRES_PORT_OFFSET, "127.0.0.1", () => companion.close(() => resolve(true))); })) continue;
   try {
     stateOwnership = await reservePreviewState(candidateState, path.resolve(haystackRoot, ".."));
     port = candidate; stateDir = candidateState; break;
