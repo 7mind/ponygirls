@@ -118,8 +118,11 @@ test("J1: an old Search link migrates once into a visible query: the old text in
     assert.equal(isLegacyHash(old(params), SEARCH_VIEW), true);
   }
   // The old text was web-search syntax. It is never rewritten: what the unified language refuses gets the server's diagnostics.
-  assert.equal(readViewState(old({ q: "mode:lexical harbour", mode: "semantic" }), SEARCH_VIEW).query, "(mode:lexical harbour) mode:semantic");
   assert.equal(readViewState(old({ q: "migration -draft", mode: "lexical" }), SEARCH_VIEW).query, "(migration -draft) mode:lexical");
+  // R43: a text in which the query language reads a directive is never put into parentheses; the terms stand after it.
+  assert.equal(readViewState(old({ q: "mode:lexical needle", project: "p" }), SEARCH_VIEW).query, "mode:lexical needle project:p");
+  assert.equal(readViewState(old({ q: "needle", mode: "lexical", project: "p" }), SEARCH_VIEW).query, "(needle) project:p mode:lexical", "the link of the earlier Search: the mode was a parameter");
+  assert.equal(readViewState(old({ q: "mode:lexical harbour", mode: "semantic" }), SEARCH_VIEW).query, "mode:lexical harbour mode:semantic", "two directives: the server refuses it");
 });
 
 // R44: the old text was web-search syntax and is never run in another meaning silently.

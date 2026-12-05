@@ -831,7 +831,7 @@ try {
     await done();
   });
 
-  await check("an old Search link becomes one visible query, once: the old text in parentheses, project, archived and the mode as terms; one that cannot be composed runs nothing and says so", async () => {
+  await check("an old Search link becomes one visible query, once: the old text in parentheses, project, archived and the mode as terms, and a text that holds a directive as it is, the terms after it; one that cannot be composed runs nothing and says so", async () => {
     const migrated = "(harbour notes) project:ops archived:all mode:semantic";
     {
       const chosen = "mode:lexical harbour";
@@ -900,6 +900,19 @@ try {
       await asked(requests, first("type:fact"));
       await showing(page, "type:fact");
       assert.equal(await told.count(), 0, "a query the reader applies is the reader's own");
+      await done();
+    }
+    {
+      // A text in which the query language reads a directive is never put into parentheses (R43): the terms stand after it.
+      const migrated = "mode:lexical needle project:p";
+      const { page, requests, done } = await open("#/search?q=mode%3Alexical+needle&project=p",
+        { find: () => ({ ...HYBRID, mode: "Lexical", defaulted: false, nearestPerText: undefined, total: 1, cursor: undefined, records: [found(0, [WORDS], true)] }) });
+      await settled(page, 1);
+      assert.equal(await input(page).inputValue(), migrated);
+      assert.equal(hash(page), searchHash(migrated));
+      assert.deepEqual(requests, [first(migrated)], "the directive is at the top level of what is asked");
+      assert.equal(await modeLine(page).innerText(), "Mode lexical (chosen) · records containing every word");
+      assert.equal(await notice(page, "earlier-search").count(), 1);
       await done();
     }
     {
