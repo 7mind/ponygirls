@@ -163,4 +163,39 @@ class ReindexCohortTest extends munit.FunSuite {
     assertEquals((retirement,preserved),(Some("indexed-view-retired"),true),"retirement is required once, never consent to discard future ordinary history")
     assertEquals(status(db,id),ReindexStatusResult(id,config.profile,1,0,1,0,0))
   }}
+
+  test("a rebuild that a start under another embedding space interrupts (U7.R6): its unfinished member reports superseded and its published one complete; its plan from before the start is refused, conflict, by the process that started and by the earlier one; the publication of a session's new job retires no earlier generation's payload") { PostgresAdapter.database(Fixtures.config()) { store =>
+    val (config,db,archive)=(store.config,store.db,store.postgres); val next=EmbeddingSpaceCases.space(config,"space-2")
+    val service=new PostgresOwnerReindex(db)
+    def publish(process: SessionArchive,claim: Claim): Unit = assert(process.publishProblems(claim,publication(claim,false)))
+    def next1(process: SessionArchive,profile: String): Claim = process.claim(Set(profile),ClaimScope.Owner("a"),300).getOrElse(fail("no job of a to claim"))
+    // Two published sessions of the owner, and a rebuild of which one member publishes before the start.
+    val sessions=List.fill(2) { val receipt=archive.ingest("a",Fixtures.snapshot()); publish(archive,next1(archive,config.profile)); receipt.sessionId }
+    val earlier=sessions.map(session => session -> archive.session("a",session).view).toMap
+    val id=UUID.randomUUID(); val plan=service.preview("a")
+    assertEquals(service("a",id,plan.targetProfile,plan.selectionHash,true).queued,2L)
+    val member=next1(archive,config.profile); publish(archive,member)
+    val unreached=sessions.filterNot(_==member.sessionId).head
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,2,1,0,0,1))
+    def retired(generation: UUID): (Boolean,Int) = db.transaction { c =>
+      (Sql.one(c,"SELECT retired FROM ch_generations WHERE id=?",generation)(_.getBoolean(1)).get,Sql.one(c,"SELECT count(*) FROM ch_generation_retirements WHERE generation=? AND payload",generation)(_.getInt(1)).get)
+    }
+    assertEquals(retired(earlier(member.sessionId).generationId.get)._1,true,"the member's publication retired its session's earlier generation, as the rebuild intends")
+    // A plan of another rebuild, which the owner has not confirmed when the start comes.
+    val pending=service.preview("a")
+
+    val changed=store.under(next)
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,2,1,1,0,0),"the member that the start ended is superseded")
+    List[OwnerReindex](service,changed.reindex).foreach { process =>
+      assertEquals(intercept[DomainError](process("a",UUID.randomUUID(),pending.targetProfile,pending.selectionHash,true)).code,"conflict")
+    }
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,2,1,1,0,0))
+    // The session's new job is no member: its publication under the other space fulfils no intent of the rebuild.
+    val again=List.fill(2)(next1(changed.archive,next.profile))
+    assertEquals(again.map(_.sessionId).toSet,sessions.toSet)
+    again.foreach(publish(changed.archive,_))
+    assertEquals(retired(earlier(unreached).generationId.get),(false,0))
+    assert(archive.pageChunks("a",unreached,0,100,Some(earlier(unreached))).chunks.nonEmpty,"the earlier generation's payload is read by its pin")
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,2,1,1,0,0))
+  }}
 }

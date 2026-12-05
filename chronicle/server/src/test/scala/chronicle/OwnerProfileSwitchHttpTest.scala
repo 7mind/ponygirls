@@ -172,6 +172,30 @@ final class OwnerProfileSwitchHttpTest extends munit.FunSuite {
     assertEquals(snapshot(db,List("ch_owner_targets","ch_jobs","ch_mutations")),committed)
   }}
 
+  test("a switch's selection from before a start that retargets the owner cannot be applied afterwards (U7.R6): while the owner targets the other embedding space it is refused unavailable, and after a return to the earlier space, where the owner targets the earlier profile again at a later epoch, it is refused conflict") { fixture() { (browser,g,old) =>
+    val db=g.db
+    val mimo=browser.config.copy(annotation=browser.config.annotation.copy(model="synthetic-mimo")); val moved=EmbeddingSpaceCases.space(mimo,"another-space")
+    assertEquals(mimo.profile,old.db.profiles.preferred.profile)
+    def started(config: Config): Unit = scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(_.initialize())
+    val pending=browser.preview(browser.a)
+    assertEquals((pending.status,pending.string("currentProfile"),pending.string("targetProfile")),(Status.Ok,mimo.profile,browser.config.profile))
+    val before=target(db,"a")
+    // A start of the owner's annotation identity under another embedding space moves the owner's target.
+    started(moved)
+    assertEquals(target(db,"a"),OwnerTarget(moved.profile,before.epoch+1))
+    assertEquals(browser.apply(browser.a,pending.string("actor"),payload(pending,UUID.randomUUID())).code,"unavailable")
+    // The return: the owner targets the earlier profile again, two epochs on.
+    started(mimo)
+    assertEquals(target(db,"a"),OwnerTarget(mimo.profile,before.epoch+2))
+    val refused=browser.apply(browser.a,pending.string("actor"),payload(pending,UUID.randomUUID()))
+    assertEquals((refused.status,refused.code),(Status.Conflict,"conflict"))
+    assertEquals((target(db,"a"),rows(db,"ch_mutations")),(OwnerTarget(mimo.profile,before.epoch+2),Nil))
+    // A selection made now is applied.
+    val fresh=browser.preview(browser.a)
+    assertEquals(browser.apply(browser.a,fresh.string("actor"),payload(fresh,UUID.randomUUID())).status,Status.Ok)
+    assertEquals(target(db,"a"),OwnerTarget(browser.config.profile,before.epoch+3))
+  }}
+
   test("the HTTP account boundary, locked actor, live browser, bounded JSON and explicit confirmation are mandatory") { fixture() { (browser,g,_) =>
     val good=browser.preview(browser.a); val body=payload(good,UUID.randomUUID()); val actor=good.string("actor")
     val host=browser.host; val origin="Origin"->browser.origin; val contentType="Content-Type"->"application/json"

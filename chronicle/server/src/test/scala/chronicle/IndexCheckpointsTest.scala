@@ -109,12 +109,9 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
   // A case of the stores with publications: the others register no second space that acts.
   for(second <- List(false,true))
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)(s"a reference read with a key that carries no content hash: ${if(second) "where a second embedding space of the claim's annotation identity is registered, it answers the named decision only when that was accepted for the key's input, and is an internal fault otherwise" else "where no second embedding space is registered, it answers the named decision whatever input that was accepted for, as before"}") { withFixture { f =>
-    // A store that was started under another embedding space of its annotation identity and then under its own again
-    // has both spaces registered.
-    if(second) {
-      f.lifecycle.start(f.declaration(f.config.copy(embedding=f.config.embedding.copy(revision="another-space"))),_ => ())
-      f.lifecycle.start(f.declaration(f.config),_ => ())
-    }
+    // A second embedding space of the store's annotation identity is registered, and no owner's target moves: a start
+    // under that space would retarget every owner (U7.R1), and the case is of the read alone.
+    if(second) f.register(f.config.copy(embedding=f.config.embedding.copy(revision="another-space")))
     val (input,another)=(Json.fromString("the window's input"),Json.fromString("another input"))
     def decision(of: Claim,window: Int,input: Json): CheckpointKey = IndexCheckpoints.key(of,IndexingStage.Annotation,window,0,ProblemPassages.identity,input)
     def content(window: Int): Option[String] = Some(IndexCheckpoints.hash(Json.arr(Json.fromString("one content"),Json.fromInt(window))))

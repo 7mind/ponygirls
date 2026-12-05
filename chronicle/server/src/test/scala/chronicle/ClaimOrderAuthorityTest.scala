@@ -133,4 +133,35 @@ final class ClaimOrderAuthorityTest extends munit.FunSuite {
       assertEquals((row(db,j).state,row(db,j).attempts,row(db,j).fence),("Running",1,1L),"A's claim stands as A wrote it")
     } finally laneA.close()
   }}
+
+  test("U7.R3: a purge that holds its source when a start under another embedding space asks is complete before the start retargets: the start waits for it, and then writes no job, no continued run and no count for the purged session") { database { (c,db,a) =>
+    val next=EmbeddingSpaceCases.space(c,"space-2")
+    val purged=a.ingest("a",Fixtures.snapshot()); val live=a.ingest("a",Fixtures.snapshot())
+    def targets(): List[String] = db.transaction(x => Sql.rows(x,"SELECT to_jsonb(t)::text FROM ch_owner_targets t ORDER BY t.owner")(_.getString(1)))
+    def records(): Int = db.transaction(x => Sql.one(x,"SELECT count(*) FROM ch_embedding_space_changes")(_.getInt(1)).get)
+    val before=targets()
+    val holder=other(c); val process=other(next)
+    try withPool(2) { pool =>
+      val held=new CountDownLatch(1); val release=new CountDownLatch(1)
+      // The owner's purge, statement for statement (Auth, Operation.Purge): the source's row first, then what hangs on
+      // it. Held before its commit.
+      val purging=async(pool)(holder.transaction { h =>
+        assertEquals(Sql.exec(h,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND owner='a'",purged.sessionId),1)
+        Sql.exec(h,"DELETE FROM ch_chunks WHERE generation IN(SELECT id FROM ch_generations WHERE session_id=?)",purged.sessionId); Sql.exec(h,"DELETE FROM ch_generations WHERE session_id=?",purged.sessionId)
+        Sql.exec(h,"DELETE FROM ch_jobs WHERE session_id=?",purged.sessionId); Sql.exec(h,"DELETE FROM ch_revisions WHERE session_id=?",purged.sessionId)
+        held.countDown(); awaited(release,"the purge was never let go")
+      })
+      awaited(held,"the purge never held its source")
+      val starting=async(pool)(process.initialize())
+      assert(reachesLockWait(db,starting),"the start waits for the purge")
+      assertEquals((targets(),records()),(before,0),"a start that waits has retargeted nobody")
+      release.countDown(); purging.get
+      starting.get(2,TimeUnit.MINUTES)
+    } finally { holder.close(); process.close() }
+    assertEquals(db.transaction(x => Sql.rows(x,"SELECT DISTINCT profile FROM ch_owner_targets")(_.getString(1))),List(next.profile))
+    assertEquals(db.transaction(x => Sql.one(x,"SELECT count(*) FROM ch_jobs WHERE session_id=?",purged.sessionId)(_.getInt(1))),Some(0),"the purged session has no job")
+    assertEquals(db.transaction(x => Sql.rows(x,"SELECT j.profile FROM ch_jobs j WHERE j.session_id=? ORDER BY j.profile",live.sessionId)(_.getString(1))),List(c.profile,next.profile).sorted)
+    assertEquals(db.transaction(x => Sql.rows(x,"SELECT ended_job FROM ch_run_continuations")(_.getObject(1,classOf[UUID]))),List(live.jobId))
+    assertEquals(db.transaction(x => Sql.rows(x,"SELECT owners,jobs_ended,jobs_queued,failures_carried,runs_continued FROM ch_embedding_space_changes")(r => (r.getInt(1),r.getInt(2),r.getInt(3),r.getInt(4),r.getInt(5)))),List((3,1,1,0,1)))
+  }}
 }

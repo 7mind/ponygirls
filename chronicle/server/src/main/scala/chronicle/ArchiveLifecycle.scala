@@ -93,7 +93,27 @@ final case class ClaimOrderReseed(rows: Int,bulk: Int) {
   *    that an issued token has;
   *  - the browser sessions of every disabled user and every session past its end are deleted;
   *  - every user without an owner target gets the declaration's preferred profile as its target, at epoch 0. A target
-  *    that exists is not changed.
+  *    that exists is not changed, but by the next point;
+  *  - the owners of another embedding space are retargeted
+  *    (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R1 to U7.R6, U7.R30). An owner whose
+  *    target is a registered profile of the preferred profile's policy and descriptor on another embedding space gets
+  *    the preferred profile as its target, at its next epoch: a claim taken under the earlier target writes nothing
+  *    afterwards. An owner whose target is of another policy or descriptor, or is no registered profile, keeps it.
+  *    Of the live sources of the retargeted owners: every unfinished job of another profile than the preferred one
+  *    ends Failed `embedding-space-superseded` under a new fence, without a lease and a failure stage, with another
+  *    run, and its partial answers are removed; every job of another profile that is Failed at its source's head gets
+  *    another run and is otherwise unchanged; Complete jobs and jobs Failed below their source's head stay as they
+  *    are. A source whose head has a job under its owner's earlier target, and that is not published under the
+  *    preferred profile at its head, gets the job of that head under the preferred profile, a job that exists
+  *    written again under a new fence with another run. In the place of an unfinished job: Queued, no attempt
+  *    charged, waiting since when that job waited and in its class. In the place of a Complete or a Failed one,
+  *    where the head revision is published under a registered profile of the preferred profile's policy and
+  *    descriptor: Queued, no attempt charged, bulk work that waits from the phase's time. In the place of a Failed
+  *    one where it is not: Failed, with that job's error, failure stage and attempts, for its owner to retry. In the
+  *    place of a Complete one where it is not: none. The run of a job written in the place of an unfinished or a
+  *    Failed one continues the run which that job had, and the store keeps which. The store records the
+  *    retargeting with its time and counts; with no owner to retarget nothing of this is written. A store without
+  *    publications retargets nobody.
   * '''The later phases''' are each backend's own, for what an earlier release left in the store (PostgreSQL: the
   * projection of the revisions stored without one, or under another lexical version, written batch by batch; then
   * the index of the head's literal-search candidates). On a store that this release wrote they find nothing to do and

@@ -214,6 +214,23 @@ final class StagedGenerationTest extends munit.FunSuite {
     assertEquals(archive.pageChunks("b",failed.sessionId,0,1,None).total,pieces)
   }}
 
+  test("the staged generation of a job that a start under another embedding space ended is deleted by the maintenance pass; the start itself writes nothing of it (U7.R6)") { database { (config,db,archive) =>
+    val ended=archive.ingest("a",request(text))
+    stopped(db,"ch_chunks")(assert(worker(archive,config,new Ring).once.unsafeRunSync()))
+    val List((abandoned,"Pieces",500,0))=staged(db): @unchecked
+    val next=EmbeddingSpaceCases.space(config,"space-2")
+    scala.util.Using.resource(new Database(next,IndexProfileCatalog.current(next)))(_.initialize())
+    assertEquals(db.transaction(c => Sql.one(c,"SELECT error FROM ch_jobs WHERE id=?",ended.jobId)(_.getString(1))),Some("embedding-space-superseded"))
+    assertEquals(staged(db),List((abandoned,"Pieces",500,0)),"the start writes nothing of a staged generation")
+    maintenancePass(db)
+    assertEquals(staged(db),Nil)
+    db.transaction { c =>
+      List("ch_generations WHERE id=?","ch_chunks WHERE generation=?","ch_problem_passages WHERE generation=?","ch_problem_spans WHERE generation=?","ch_generation_tags WHERE generation=?").foreach { rows =>
+        assertEquals(Sql.one(c,s"SELECT count(*) FROM $rows",abandoned)(_.getInt(1)),Some(0),rows)
+      }
+    }
+  }}
+
   test("a lease that ends inside the switch rolls the whole switch back: the previous publication, the staged generation, no retirement; the job's run resumes and publishes") { database { (config,db,archive) =>
     val vectors=new Ring
     val first=archive.ingest("a",request(text)); assert(worker(archive,config,vectors).once.unsafeRunSync())

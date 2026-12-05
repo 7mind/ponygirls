@@ -1,18 +1,23 @@
 package chronicle
 
 import chronicle.api.*
-import java.sql.{DriverManager,SQLException}
+import java.sql.{Connection,DriverManager,SQLException}
 import java.util.UUID
+import ponygirls.retrieval.{AdoptedManifest,Adoption,EmbeddingManifest,ManifestEvent,ManifestSource}
+import scala.collection.mutable.ListBuffer
 import scala.util.Using
 
-/** What only PostgreSQL has of a start that changes the embedding space
-  * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md): the vector index of the configured
-  * dimensions, which a start builds itself only over search rows within a bound and otherwise refuses to start
-  * without, naming the operator's build (U7.R7); and the two tables of migration 040 (U7.R31). On the suite's
-  * database, by `PostgresLifecycle.start`: of the fixture's configuration, and of a second process whose
-  * configuration states another embedding space of the same annotation identity, of a width that no other suite
-  * configures, so that the vector index of that width is this suite's alone. */
-final class EmbeddingSpaceStartPostgresTest extends munit.FunSuite {
+/** A start that changes the embedding space on PostgreSQL
+  * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md): the cases of the contract, and what only
+  * PostgreSQL has. The vector index of the configured dimensions, which a start builds itself only over search rows
+  * within a bound and otherwise refuses to start without, naming the operator's build (U7.R7); the two tables of
+  * migration 040 (U7.R31); the retargeting under each decision of a start, in the start's first transaction and in
+  * no other, and the line that a start tells of the latest record (U7.R2, U7.R8); a tombstone, whose jobs are not
+  * written (U7.R4). On the suite's database, by `PostgresLifecycle.start`: of the fixture's configuration, and of a
+  * second process whose configuration states another embedding space of the same annotation identity (for the
+  * index's cases of a width that no other suite configures, so that the vector index of that width is this suite's
+  * alone). */
+final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(PostgresAdapter) {
   import IdentityCases.{ledger,registered,targets}
   private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
   private val width=7
@@ -181,5 +186,173 @@ final class EmbeddingSpaceStartPostgresTest extends munit.FunSuite {
     assertEquals(continuing.toSet,Set(purged.jobId,kept.jobId))
     store.purge(purged.sessionId)
     assertEquals(continuing,List(kept.jobId))
+  }}
+
+  test("a purge of a session leaves no row that a start's retargeting wrote for its jobs, and the rows of other sessions' jobs stay") { database { store =>
+    val purged=store.archive.ingest("a",Fixtures.snapshot()); val kept=store.archive.ingest("a",Fixtures.snapshot())
+    // Each unfinished job gets a job under the other space's profile, whose run continues its run (U7.R30).
+    val changed=store.under(EmbeddingSpaceCases.space(store.config,"space-2"))
+    def continued: Set[UUID] = changed.continuations.values.map(_._1).toSet
+    assertEquals(continued,Set(purged.jobId,kept.jobId))
+    changed.purge(purged.sessionId)
+    assertEquals(continued,Set(kept.jobId))
+    assertEquals(changed.continuations.keySet.map(_._1),EmbeddingSpaceCases.jobs(changed,kept.sessionId).values.toSet-kept.jobId)
+  }}
+
+  /** The start of a process of `config` on the suite's database, on a pool of its own, built under what `decided`
+    * makes of the adoption saved last; `lines` receives what it tells of the ledger and of a change of the embedding
+    * space, also of a start that then fails. */
+  private def starting(config: Config,decided: Option[AdoptedManifest] => EmbeddingResolution,lines: ListBuffer[String]): Unit = {
+    val catalog=IndexProfileCatalog.current(config)
+    Using.resource(new Database(config,catalog)) { db =>
+      new PostgresLifecycle(db,config,decided(db.transaction(EmbeddingLedger.saved)),line => { lines+=line; () }).start(ArchiveDeclaration.of(config,catalog),_ => ())
+    }
+  }
+  /** The SQLSTATE with which PostgreSQL ends a statement at a trigger's `RAISE EXCEPTION`: what the failure of the
+    * store carries of a start that a case's trigger ended (the runtime keeps no text of the database's error). */
+  private val raised=Some("P0001")
+  /** What a start of a process of `config` told, its identity declared. */
+  private def told(config: Config): List[String] = { val lines=ListBuffer.empty[String]; starting(config,EmbeddingResolution.declared(config,_),lines); lines.toList }
+  private def stated(config: Config): EmbeddingManifest = EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding),None)
+  /** What a start that fails in its first transaction must leave as it was, row by row. */
+  private def rows(db: Database): Map[String,List[String]] = db.transaction { c =>
+    def all(sql: String): List[String] = Sql.rows(c,sql)(_.getString(1))
+    Map(
+      "ledger" -> all("SELECT to_jsonb(m)::text FROM ch_embedding_manifests m ORDER BY m.ordinal"),
+      "spaces" -> all("SELECT to_jsonb(s)::text FROM ch_embedding_spaces s ORDER BY s.id"),
+      "profiles" -> all("SELECT to_jsonb(p)::text FROM ch_index_profiles p ORDER BY p.profile"),
+      "targets" -> all("SELECT to_jsonb(t)::text FROM ch_owner_targets t ORDER BY t.owner"),
+      "jobs" -> all("SELECT to_jsonb(j)::text FROM ch_jobs j ORDER BY j.id"),
+      "partial answers" -> all("SELECT to_jsonb(p)::text FROM ch_annotation_partials p ORDER BY 1"),
+      "chain markers" -> all("SELECT to_jsonb(m)::text FROM ch_annotation_active_chains m ORDER BY 1"),
+      "continued runs" -> all("SELECT to_jsonb(r)::text FROM ch_run_continuations r ORDER BY 1"),
+      "records" -> all("SELECT to_jsonb(r)::text FROM ch_embedding_space_changes r ORDER BY r.id"))
+  }
+  /** A database with what a start of another space acts on: a published session, a waiting one, and one whose job
+    * runs with an unfinished annotation chain. */
+  private def archive(store: PostgresStore): Unit = {
+    store.archive.ingest("a",Fixtures.snapshot()); assert(ArchiveStateFixtures.switched(store,ArchiveStateFixtures.claim(store,"a")))
+    store.archive.ingest("a",Fixtures.snapshot())
+    store.archive.ingest("b",Fixtures.snapshot()); EmbeddingSpaceCases.chain(store,ArchiveStateFixtures.claim(store,"b"))
+  }
+  /** The numbers of the record of a start of another space over [[archive]]. */
+  private def changed(db: Database,config: Config): String = EmbeddingSpaceCases.changeLine(db,config,1,3,2,3,0,2,1)
+
+  for((name,decided,event) <- List[(String,Config => Option[AdoptedManifest] => EmbeddingResolution,Config => ManifestEvent)](
+    ("keeps",config => EmbeddingResolution.declared(config,_),config => ManifestEvent.Kept(space(config))),
+    ("cannot verify",_ => saved => EmbeddingResolution(saved,Adoption.decide(saved,Left("model-transport")),ManifestSource.Reported),config => ManifestEvent.Unverified(space(config),"model-transport"))))
+  test(s"U7.R2: a start that $name its manifest retargets the owners that an earlier adoption left on a profile of another embedding space") { database { store =>
+    val next=EmbeddingSpaceCases.space(store.config,"space-2")
+    archive(store)
+    // As a release that adopts a manifest and retargets nobody left the database: the manifest of the other space is
+    // the ledger's current one, its profile is registered, and every owner targets the earlier profile.
+    store.register(next)
+    store.db.transaction(c => EmbeddingLedger.record(c,EmbeddingResolution.declared(next,EmbeddingLedger.saved(c))))
+    assertEquals(ledger(store.db).map(_._1).takeRight(2),List(space(store.config),space(next)))
+    val before=rows(store.db)
+    assertEquals(before("records"),Nil)
+    val lines=ListBuffer.empty[String]
+    starting(next,decided(next),lines)
+    assertEquals(lines.toList,List(event(next).line,changed(store.db,next)))
+    assertEquals(rows(store.db)("ledger"),before("ledger"),"the start adopted nothing")
+    assertEquals(store.queue.owners.values.map(owner => (owner.profile,owner.targetEpoch)).toList,List.fill(3)((next.profile,1L)))
+    assertEquals(store.spaceChanges.size,1)
+  }}
+
+  test("U7.R2: a start that fails inside its first transaction, after the statements of the retargeting, leaves the ledger, the registered spaces and profiles, the targets, the jobs, the partial answers, the runs that runs continue and the records as they were; the start made again adopts and retargets") { database { store =>
+    val next=EmbeddingSpaceCases.space(store.config,"space-2")
+    archive(store)
+    val before=rows(store.db)
+    assert(List("ledger","spaces","profiles","targets","jobs","partial answers","chain markers").forall(before(_).nonEmpty),before.toString)
+    // The commit of the transaction that records a retargeting fails: a deferred constraint trigger of the fixture.
+    store.db.transaction { c =>
+      Sql.exec(c,"CREATE FUNCTION embedding_space_test_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'planted failure at the commit of a retargeting'; END $$")
+      Sql.exec(c,"CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON ch_embedding_space_changes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION embedding_space_test_fail_commit()")
+    }
+    val lines=ListBuffer.empty[String]
+    val failure=try intercept[StorageFailure](starting(next,EmbeddingResolution.declared(next,_),lines)) finally store.db.transaction { c =>
+      Sql.exec(c,"DROP TRIGGER fail_commit ON ch_embedding_space_changes"); Sql.exec(c,"DROP FUNCTION embedding_space_test_fail_commit()")
+    }
+    assertEquals(failure.state,raised,"the trigger ended the start at its commit")
+    assertEquals(lines.toList,Nil)
+    val after=rows(store.db)
+    before.keys.toList.sorted.foreach(part => assertEquals(after(part),before(part),part))
+    assertEquals(told(next),List(ManifestEvent.Adopted(Some(space(store.config)),stated(next)).line,changed(store.db,next)))
+    assertEquals(store.queue.owners.values.map(_.profile).toList,List.fill(3)(next.profile))
+  }}
+
+  test("U7.R8: a start on a database without a record tells no line of a change; the start that retargets stores the record with its time and its numbers and tells its line after the adoption's; a later start that retargets nothing tells that record again; U6's second line counts only the owners that the start does not move") { database { store =>
+    val first=store.config; val next=EmbeddingSpaceCases.space(first,"space-2"); val other=EmbeddingSpaceCases.annotated(first,"another-annotation-model")
+    assertEquals(told(first),List(ManifestEvent.Kept(space(first)).line))
+    archive(store)
+    // b's target is of another annotation identity and c's is not registered: the start moves neither.
+    store.register(other); store.retarget("b",other.profile); store.retarget("c","a-profile-that-is-not-registered")
+    val earlier=store.now
+    val lines=told(next)
+    val record=store.spaceChanges match { case List(only) => only; case found => fail(s"one retargeting was to be recorded: $found") }
+    assert(!record.at.isBefore(earlier) && !record.at.isAfter(store.now),s"the time of the start's first transaction: ${record.at}")
+    // Of the fixture's archive, a's sessions alone: the published one gets a bulk job, the waiting one's job is ended
+    // and continued. b's running job is not the start's to end.
+    assertEquals(record,EmbeddingSpaceChange.Record(record.at,next.profile,space(next),1,1,1,2,0,1,0))
+    val line=s"embedding space last changed: at=${record.at} profile=${next.profile} space=${space(next)} earlierProfiles=1 owners=1 jobsEnded=1 jobsQueued=2 failuresCarried=0 runsContinued=1 chainsDropped=0"
+    assertEquals(lines,List(ManifestEvent.Adopted(Some(space(first)),stated(next)).line,EmbeddingLedger.Settled.strandedLine(2),line))
+    assertEquals(told(next),List(ManifestEvent.Kept(space(next)).line,line))
+    assertEquals(store.spaceChanges,List(record))
+  }}
+
+  test("U7.R8: a start that retargets and then fails in its last phase tells nothing and leaves the retargeting done; the next start retargets nothing and tells the record that the failed start left") { database { store =>
+    val next=EmbeddingSpaceCases.space(store.config,"space-2")
+    archive(store)
+    // The last phase runs migration 017, which records itself on a database that has not recorded it: that insert fails.
+    store.db.transaction { c =>
+      Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=17")
+      Sql.exec(c,"CREATE FUNCTION embedding_space_test_fail_last_phase() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'planted failure in the last phase of a start'; END $$")
+      Sql.exec(c,"CREATE TRIGGER fail_last_phase BEFORE INSERT ON ch_schema_migrations FOR EACH ROW WHEN (NEW.version=17) EXECUTE FUNCTION embedding_space_test_fail_last_phase()")
+    }
+    try {
+      val lines=ListBuffer.empty[String]
+      val failure=try intercept[StorageFailure](starting(next,EmbeddingResolution.declared(next,_),lines)) finally store.db.transaction { c =>
+        Sql.exec(c,"DROP TRIGGER fail_last_phase ON ch_schema_migrations"); Sql.exec(c,"DROP FUNCTION embedding_space_test_fail_last_phase()")
+      }
+      assertEquals(failure.state,raised,"the trigger ended the start in its last phase")
+      assertEquals(lines.toList,Nil,"a start that failed tells nothing")
+      // Its first transaction took effect whole: the adoption, the targets, the jobs, the record.
+      assertEquals(ledger(store.db).map(_._1).takeRight(2),List(space(store.config),space(next)))
+      assertEquals(store.queue.owners.values.map(_.profile).toList,List.fill(3)(next.profile))
+      val left=rows(store.db)
+      assertEquals(left("records").size,1)
+      assertEquals(told(next),List(ManifestEvent.Kept(space(next)).line,changed(store.db,next)))
+      val after=rows(store.db)
+      left.keys.toList.sorted.foreach(part => assertEquals(after(part),left(part),part))
+    } finally store.db.initialize()
+    assertEquals(store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_schema_migrations WHERE version=17")(_.getInt(1))),Some(1))
+  }}
+
+  test("U7.R4: the jobs of a tombstone are not written: none of them is ended or given another run, its head gets no job, and the record does not count it") { database { store =>
+    val next=EmbeddingSpaceCases.space(store.config,"space-2")
+    val live=store.archive.ingest("a",Fixtures.snapshot())
+    val waiting=store.archive.ingest("b",Fixtures.snapshot())
+    val failed=store.archive.ingest("c",Fixtures.snapshot()); EmbeddingSpaceCases.failed(store,"c",failed.jobId,"model-http")
+    // Two sources as a purge marks its source first (Auth, Operation.Purge), their jobs still there: a state that
+    // only a fixture leaves, since the purge deletes the jobs in the same transaction.
+    store.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id IN(?,?)",waiting.sessionId,failed.sessionId),2))
+    val before=List(waiting,failed).map(receipt => EmbeddingSpaceCases.kept(store,receipt.jobId))
+    val changed=store.under(next)
+    assertEquals(List(waiting,failed).map(receipt => EmbeddingSpaceCases.kept(changed,receipt.jobId)),before)
+    assertEquals(List(live,waiting,failed).map(receipt => EmbeddingSpaceCases.jobs(changed,receipt.sessionId).keySet),
+      List(Set((1,store.config.profile),(1,next.profile)),Set((1,store.config.profile)),Set((1,store.config.profile))))
+    assertEquals(changed.spaceChanges.map(record => (record.owners,record.jobsEnded,record.jobsQueued,record.failuresCarried,record.runsContinued)),List((3,1,1,0,1)))
+    assertEquals(changed.continuations.values.map(_._1).toSet,Set(live.jobId))
+  }}
+
+  test("the retargeting is refused on a connection of another isolation level than READ COMMITTED, before anything is read or locked: its last statement must read what the units that held its rows committed") { database { store =>
+    val next=EmbeddingSpaceCases.space(store.config,"space-2")
+    store.register(next)
+    val before=rows(store.db)
+    List(Connection.TRANSACTION_REPEATABLE_READ,Connection.TRANSACTION_SERIALIZABLE).foreach { level =>
+      val refused=intercept[DomainError](store.db.transaction { c => c.setTransactionIsolation(level); EmbeddingSpaceChange.retarget(c,next.profile) })
+      assertEquals((refused.code,refused.detail),("internal","the owners of another embedding space are retargeted in a read-committed transaction"),level.toString)
+      assertEquals(rows(store.db),before,level.toString)
+    }
   }}
 }

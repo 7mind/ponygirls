@@ -141,8 +141,8 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     val before=fingerprint(db,"a"); a.fail(old,"stale-aba"); assertEquals(fingerprint(db,"a"),before)
     assert(a.publish(back,Nil)); assert(new PostgresOwnerReindex(db).completed("a"))
   }}
-  // PostgreSQL-only: what a start keeps and seeds (slice F4).
-  test("Effectual GoodCommunication: restart retains owner targets and seeds only genuinely new owners to preferred") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
+  // PostgreSQL-only: what a start keeps, seeds and moves (slice F4; a change of the embedding space, U7.R1).
+  test("Effectual GoodCommunication: a restart under the same configuration, and a start under another annotation identity, retain owner targets and seed only genuinely new owners to preferred; a start under another embedding space of the owners' annotation identity moves their targets to its profile") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     a.ingest("a",Fixtures.snapshot()); applyPlan(db,"a")
     val before=fingerprint(db,"a")++fingerprint(db,"b")
     db.initialize(); assertEquals(fingerprint(db,"a")++fingerprint(db,"b"),before)
@@ -151,6 +151,16 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     scala.util.Using.resource(new Database(next,catalog))(_.initialize())
     assertEquals(db.transaction(x => Sql.one(x,"SELECT profile FROM ch_owner_targets WHERE owner=?",owner)(_.getString(1)).get),catalog.preferred.profile)
     scala.util.Using.resource(new Database(c,catalog))(_.initialize())
+    def started(config: Config): Unit = scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(_.initialize())
+    def targets(): List[(String,String,Long)] = db.transaction(x => Sql.rows(x,"SELECT owner,profile,epoch FROM ch_owner_targets WHERE owner IN('a','b') ORDER BY owner")(r => (r.getString(1),r.getString(2),r.getLong(3))))
+    // Another annotation identity: the owners keep their target, with everything of theirs.
+    val retained=targets()
+    started(EmbeddingSpaceCases.annotated(c,"another-annotation-model"))
+    assertEquals(fingerprint(db,"a")++fingerprint(db,"b"),before)
+    // Another embedding space of their annotation identity: each target is that deployment's profile, one epoch on.
+    val moved=EmbeddingSpaceCases.space(c,"another-embedding-space")
+    started(moved)
+    assertEquals(targets(),retained.map((owner,_,epoch) => (owner,moved.profile,epoch+1)))
   }}
   // PostgreSQL-only: search, the archive index and Activity (slice F8).
   test("Blackbox GoodCommunication: independent current publications remain semantically readable through every retained search wire leg") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>

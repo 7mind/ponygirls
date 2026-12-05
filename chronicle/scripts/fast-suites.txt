@@ -31,6 +31,7 @@ chronicle.DummyIndexCheckpointsTest
 chronicle.DummyPassageWorkerTest
 chronicle.DummyRebuildRetirementTest
 chronicle.DummyRunAuthorizationTest
+chronicle.EmbeddingSpaceStartDummyTest
 chronicle.ExpressionHintContextTest
 chronicle.ExpressionHintsDummyTest
 chronicle.FailureRecordTest
