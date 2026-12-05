@@ -44,6 +44,13 @@ private[retrieval] trait Backend {
   def choose(policy: IndexingPolicy,owner: String,choice: IndexingChoice): Unit
   /** Lets every lease taken so far in the namespace run out. */
   def endLeases(namespace: String): Unit
+  /** The probe of the index that `index` gives over the rows of `namespace` with this profile and policy: its store's
+    * own ([[IndexProbe.memory]], `PostgresRetrieval.probe`, `ClickHouseRetrieval.probe`), at the instants of `clock`,
+    * its statement ended by the store at `deadline` where the store has a statement to end. */
+  def probe(namespace: String,profile: Option[RetrievalProfile],policy: Option[IndexingPolicy],clock: IO[Instant],deadline: FiniteDuration): IndexProbe
+  /** What the backend holds of the namespace, as one value: two answers are equal exactly while nothing of the
+    * namespace was written between them. */
+  def held(namespace: String): AnyRef
 }
 /** The in-memory index: rows of its own for each backend, preferences kept as the account library keeps them, and the
   * system clock moved ahead by what a case lets pass. */
@@ -53,11 +60,17 @@ private[retrieval] final class MemoryBackend extends Backend {
   private var preferences=Map.empty[String,IndexingPreference]
   private def now(): Instant = synchronized(Instant.now().plus(ahead))
   private def preference(owner: String): IndexingPreference = synchronized(preferences.getOrElse(owner,IndexingPreference.inherited))
-  def index(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): RetrievalStore =
-    RetrievalStore.memory(new MemoryRetrieval(namespace,profile,candidatesPerLeg,policy.map { applied => new IndexingAllowance {
+  private def memory(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): MemoryRetrieval =
+    new MemoryRetrieval(namespace,profile,candidatesPerLeg,policy.map { applied => new IndexingAllowance {
       def allows(owner: String): Boolean = preference(owner).enabled(applied)
       def epoch(owner: String): Long = preference(owner).epoch
-    } },rows,() => now()))
+    } },rows,() => now())
+  def index(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): RetrievalStore =
+    RetrievalStore.memory(memory(namespace,profile,candidatesPerLeg,policy))
+  /** Nothing bounds the in-memory probe: `deadline` has nothing to end. */
+  def probe(namespace: String,profile: Option[RetrievalProfile],policy: Option[IndexingPolicy],clock: IO[Instant],deadline: FiniteDuration): IndexProbe =
+    IndexProbe.memory(memory(namespace,profile,CandidatePolicy.candidatesPerLeg,policy),clock)
+  def held(namespace: String): AnyRef = rows.held(namespace)
   /** As `IndexingPreferenceSql` changes a row: the epoch advances when the effective setting changes. */
   def choose(policy: IndexingPolicy,owner: String,choice: IndexingChoice): Unit = synchronized {
     val before=preference(owner); val requested=before.copy(choice=choice)
@@ -208,6 +221,10 @@ private[retrieval] final class IndexFixture(val backend: Backend,val profile: Op
   def open(profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): IndexUnderTest = new IndexUnderTest(backend.index(namespace,profile,candidatesPerLeg,policy))
   val index: IndexUnderTest = open(profile,candidatesPerLeg,None)
   def endLeases(): Unit = backend.endLeases(namespace)
+  /** The probe of the namespace's index under `profile` and `policy` ([[Backend.probe]]). */
+  def probe(profile: Option[RetrievalProfile],policy: Option[IndexingPolicy],clock: IO[Instant],deadline: FiniteDuration): IndexProbe = backend.probe(namespace,profile,policy,clock,deadline)
+  /** What the backend holds of the namespace ([[Backend.held]]). */
+  def held: AnyRef = backend.held(namespace)
   /** Another namespace of the same backend. */
   def beside(profile: Option[RetrievalProfile]): IndexFixture = new IndexFixture(backend,profile,candidatesPerLeg)
 }

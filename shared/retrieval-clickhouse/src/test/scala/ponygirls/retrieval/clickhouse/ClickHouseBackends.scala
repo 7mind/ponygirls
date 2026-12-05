@@ -4,7 +4,8 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
-import ponygirls.retrieval.{RetrievalProfile, RetrievalStore}
+import java.time.Instant
+import ponygirls.retrieval.{CandidatePolicy, IndexProbe, RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.contract.{Backend, BackendSuite}
 import scala.concurrent.duration.*
 
@@ -49,6 +50,11 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   def index(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, policy: Option[IndexingPolicy]): RetrievalStore =
     adapter(namespace, profile, candidatesPerLeg, policy).units(engine)
   def choose(policy: IndexingPolicy, owner: String, choice: IndexingChoice): Unit = engine.write(TestPreferences.choose(_, policy, owner, choice)).unsafeRunSync()
+  def probe(namespace: String, profile: Option[RetrievalProfile], policy: Option[IndexingPolicy], clock: IO[Instant], deadline: FiniteDuration): IndexProbe =
+    adapter(namespace, profile, CandidatePolicy.candidatesPerLeg, policy).probe(engine, clock, deadline)
+  /** The head of the log and, at that state, every live row of the index's kinds under the namespace's keys: a unit
+    * that wrote anything took a slot, and one that wrote a row of the namespace changed a row here. */
+  def held(namespace: String): AnyRef = read(view => (view.head, ClickHouseRetrieval.Kinds.map(kind => ClickHouseBackend.all(view, kind, Names.base64(namespace) + "/"))))
   /** A commit that sets the lease of every running job of the namespace into the past of the server's clock: the
     * job's row and its row of the queue, as every writer of a job's row writes them. */
   def endLeases(namespace: String): Unit = engine.write { view =>

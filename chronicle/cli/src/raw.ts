@@ -70,7 +70,7 @@ function selected(value: RawManifest, file: number | null): RawFileInfo {
 export function withSentence(error: CliError, sentence: string): CliError {
   if (sentence === '') return error;
   const message = `${error.message}${/[.!?…]$/.test(error.message) ? '' : '.'} ${sentence}`;
-  return error instanceof RemoteError ? new RemoteError(error.code, message, error.remoteCode) : new CliError(error.code, message);
+  return error instanceof RemoteError ? new RemoteError(error.code, message, error.remoteCode, error.remoteMessage) : new CliError(error.code, message);
 }
 interface Sink { write(chunk: Uint8Array): Promise<void>; abandon(): Promise<void>; readonly failure: (received: number, total: number) => string }
 class FileSink implements Sink {
@@ -119,7 +119,7 @@ class StdoutSink implements Sink {
   async abandon(): Promise<void> {}
 }
 /** A 503 with a Retry-After in seconds: the range may be requested again after them. */
-class Busy extends RemoteError { constructor(error: RemoteError, readonly seconds: number) { super(error.code, error.message, error.remoteCode); } }
+class Busy extends RemoteError { constructor(error: RemoteError, readonly seconds: number) { super(error.code, error.message, error.remoteCode, error.remoteMessage); } }
 /** `work`, or the signal's reason once it aborts: a sink that stops taking bytes (a stdout consumer that keeps the pipe open
   * but stops reading) cannot hold a range beyond its deadline. */
 function within<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {

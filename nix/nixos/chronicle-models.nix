@@ -27,14 +27,14 @@ let
       unit = "chronicle-model-${role}";
       root = "/var/lib/${unit}";
       weights = shared.weights model;
-      profileIdentity = shared.profileIdentity {
+      # The annotation role's revision holds its runtime; the embedding role's holds none (shared.profileLabels).
+      profileIdentity = shared.profileIdentity.${role} ({
         inherit weights;
-        runtime = if model.backend == "container" then model.image else toString model.package;
         inherit (model) dtype enforceEager maxModelLength trustRemoteCode tensorParallelSize;
         runner = shared.runners.${role};
         defaultChatTemplateKwargs = lib.optionalAttrs (role == "annotation") { enable_thinking = false; };
         embeddingProfile = if role == "embedding" then shared.space cfg.embedding else null;
-      };
+      } // lib.optionalAttrs (role == "annotation") { runtime = if model.backend == "container" then model.image else toString model.package; });
       managedEndpoint = "http://127.0.0.1:${toString model.port}/v1/${if role == "annotation" then "chat/completions" else "embeddings"}";
       managedRevision = shared.generatedRevision profileIdentity;
       manifestDocument = pkgs.writeText "${unit}-manifest.json" (builtins.toJSON (shared.manifestDocument {
@@ -43,7 +43,6 @@ let
         space = cfg.embedding;
         details = model.manifest;
         inherit weights;
-        inherit (profileIdentity) runtime;
         inherit (model) dtype;
         maxInputTokens = model.maxModelLength;
       }));
