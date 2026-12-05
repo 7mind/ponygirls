@@ -139,7 +139,8 @@ object EmbeddingIdentity {
     EmbeddingTransport(access.endpoint,access.credentialFile,access.timeoutSeconds.seconds,access.maxResponseBytes,OpenAIEmbedder.maxBatch,OpenAIEmbedder.maxInputBytes,OpenAIEmbedder.maxRequestBytes)
   /** The embedding service of a reported block, for the life of the resource. Its acquisition refuses, `config`, a
     * transport outside its bounds and a manifest URL that is no full HTTP URL of the embedding operation's origin
-    * (`HttpEmbeddingService.reported`). `events` is told every transition of a binding. */
+    * (`HttpEmbeddingService.reported`), as [[ConfigFile.parse]] did where the block was read. `events` is told every
+    * transition of a binding. */
   def service(block: EmbeddingBlock.Reported,watch: Watch,events: ManifestEvent => IO[Unit]): Resource[IO,EmbeddingService] =
     HttpEmbeddingService.reported(transport(block.reached),block.manifestUrl,watch.interval,watch.manifestDeadline,events,IO.realTimeInstant).adaptError(failure)
   private val failure: PartialFunction[Throwable,Throwable] = { case error: RetrievalError => DomainError(error.code,error.detail) }

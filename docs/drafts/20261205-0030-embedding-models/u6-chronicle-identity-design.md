@@ -31,8 +31,9 @@ refuses it), which does not leave `ConfigFile.parse`; `resolved` runs the whole 
 A stage `identity` of `Main` between `database-wait` and `wiring` (`Main.identified`), for `serve`, `serve-standby`,
 `migrate` and `reseed-claim-order`:
 
-1. `config`: `ConfigFile.read`. A reported block's `HttpEmbeddingService.reported` is acquired here for the life of
-   the process; the acquisition refuses its transport and a manifest URL of another origin.
+1. `config`: `ConfigFile.read`, which refuses a reported block that its service would refuse
+   (`HttpEmbeddingService.check`: a transport outside its bounds, a manifest URL of another origin). The block's
+   `HttpEmbeddingService.reported` is then acquired here for the life of the process.
 2. `database-wait`.
 3. `identity` (`EmbeddingIdentity.resolve`), for a reported block: the saved adoption is read in one transaction on a
    pool of its own (one connection, closed before the graph opens the service pool): none when
