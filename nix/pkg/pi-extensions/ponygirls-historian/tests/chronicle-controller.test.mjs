@@ -2,14 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HistorianController } from '../src/controller.ts';
 import { HistorianWorker } from '../src/worker.ts';
 import { PreferenceStore, DEFAULT_FOCUS } from '../src/preferences.ts';
 import { ChroniclePreferences } from '../src/chronicle-preferences.ts';
-import { JournalStore } from '../src/store.ts';
+import { JournalStore, acquireSessionLock } from '../src/store.ts';
+import { digest } from '../src/evidence.ts';
 import extension from '../index.ts';
 
 async function fixture(t) {
@@ -17,13 +18,15 @@ async function fixture(t) {
   const preferences = new PreferenceStore(join(directory, 'historian.json'));
   const model = { provider: 'fixture', id: 'scripted', thinking: 'off' };
   preferences.write({ enabled: true, model, approvedModel: model, focus: DEFAULT_FOCUS });
-  const entries = [], header = {}, received = [], notices = [];
+  const entries = [], header = {}, received = [], notices = [], statuses = [];
   const ctx = { cwd: directory, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getHeader: () => header, getEntryCount: () => entries.length, getEntries: () => entries }, modelRegistry: {}, ui: { notify(value) { notices.push(value); } } };
   const pi = { events: { emit() {} }, appendEntry() {} };
   const controller = new HistorianController(pi, preferences, ctx, () => {});
   const server = createServer(async (req, res) => {
     let payload = ''; for await (const chunk of req) payload += chunk;
     const parsed = JSON.parse(payload); received.push(parsed);
+    const status = statuses.shift();
+    if (status !== undefined) { res.statusCode = status; res.end(); return; }
     res.end(JSON.stringify({ requestId: parsed.requestId, revision: parsed.expectedRevision + 1, sessionId: '00000000-0000-4000-8000-000000000001', jobId: '00000000-0000-4000-8000-000000000002' }));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -40,7 +43,12 @@ async function fixture(t) {
     await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
     assert.match(controller.status(), /pending events: 0/);
   }
-  return { controller, preferences, token, received, publish, directory, notices };
+  /** A controller of another Pi session of the same project and agent directory. */
+  const session = id => {
+    const other = new HistorianController(pi, preferences, { ...ctx, sessionManager: { getSessionId: () => id, getHeader: () => ({}), getEntryCount: () => 0, getEntries: () => [] } }, () => {});
+    t.after(() => other.dispose()); return other;
+  };
+  return { controller, preferences, token, received, publish, directory, notices, statuses, session };
 }
 async function eventually(check) {
   const deadline = performance.now() + 3000;
@@ -138,4 +146,86 @@ test('ordinary Historian capture ON does not enable Chronicle upload or read an 
   assert.equal(controller.chronicleConfiguration().enabled, false);
   assert.match(controller.chronicleStatus(), /Chronicle upload: OFF/);
   assert.equal(received.length, 0); assert.match(controller.journal(), /Summary revision 1/);
+});
+
+test('an uploader lock held by another session is not an upload error; the summary is delivered once the lock is free', async t => {
+  const { controller, publish, received } = await fixture(t);
+  await controller.enableChronicle(true, null);
+  const release = acquireSessionLock(controller.directory, 'chronicle-uploader'); t.after(release);
+  await publish('queued'); await controller.reconcile();
+  assert.match(controller.chronicleStatus(), /Chronicle delivery: idle; pending: 1;/);
+  assert.match(controller.chronicleStatus(), /Chronicle error: none/);
+  assert.equal(controller.statusSnapshot().chronicle.error, null);
+  assert.notEqual(controller.badge(), 'attention');
+  assert.equal(received.length, 0, 'the holder of the lock delivers, not this session');
+  release(); await controller.reconcile();
+  await eventually(() => controller.chronicleStatus().includes('acknowledged: 1'));
+  assert.equal(received.length, 1); assert.match(controller.chronicleStatus(), /Chronicle error: none/);
+});
+
+test('the error of a failed delivery ends when another session of the project delivers the summary', async t => {
+  const { controller, publish, received, statuses, session } = await fixture(t);
+  await controller.enableChronicle(true, null);
+  statuses.push(503); await publish('queued'); await controller.reconcile();
+  await eventually(() => controller.chronicleStatus().includes('Chronicle error: http-503'));
+  assert.equal(controller.badge(), 'attention');
+  const other = session('other'); await other.reconcile();
+  await eventually(() => other.chronicleStatus().includes('acknowledged: 1'));
+  assert.equal(received.length, 2);
+  await controller.reconcile();
+  assert.match(controller.chronicleStatus(), /Chronicle delivery: idle; pending: 0; stopped: 0; acknowledged: 1;/);
+  assert.match(controller.chronicleStatus(), /Chronicle error: none/);
+  assert.equal(controller.statusSnapshot().chronicle.error, null);
+  assert.notEqual(controller.badge(), 'attention');
+});
+
+test('the error of a failed delivery ends when uploads are switched off; the queued summary keeps its own error', async t => {
+  const { controller, publish, statuses, directory, received } = await fixture(t);
+  await controller.enableChronicle(true, null);
+  statuses.push(503); await publish('queued'); await controller.reconcile();
+  await eventually(() => controller.chronicleStatus().includes('Chronicle error: http-503'));
+  await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(received.length, 1, 'the wait after a failed delivery holds while the summary is still queued');
+  assert.equal(controller.badge(), 'attention');
+  new ChroniclePreferences(join(directory, 'historian-chronicle.json')).update(current => ({ ...current, enabled: false }));
+  await controller.reconcile();
+  assert.match(controller.chronicleStatus(), /Chronicle upload: OFF/);
+  assert.notEqual(controller.badge(), 'attention');
+  assert.match(controller.chronicleStatus(), /pending: 1;.*\nChronicle error: http-503\n/, 'the store still reports the error of the summary that waits');
+});
+
+test('unreadable upload settings are an upload error only until they can be read again', async t => {
+  const { controller, directory } = await fixture(t);
+  await controller.enableChronicle(true, null);
+  const path = join(directory, 'historian-chronicle.json'), saved = readFileSync(path, 'utf8');
+  writeFileSync(path, '{'); await controller.reconcile();
+  assert.equal(controller.badge(), 'attention');
+  writeFileSync(path, saved); await controller.reconcile();
+  assert.match(controller.chronicleStatus(), /Chronicle error: none/);
+  assert.notEqual(controller.badge(), 'attention');
+});
+
+test('a journal store that fails inside the upload pass is reported as storage, not as settings', async t => {
+  const { controller, publish, received } = await fixture(t);
+  await controller.enableChronicle(true, null); await publish('queued');
+  const failing = t.mock.method(JournalStore.prototype, 'nextChronicle', () => { throw new Error('Synthetic storage failure'); });
+  await controller.reconcile();
+  assert.match(controller.chronicleStatus(), /Chronicle error: upload-storage-unavailable/);
+  assert.equal(controller.badge(), 'attention'); assert.equal(received.length, 0);
+  failing.mock.restore(); await controller.reconcile();
+  await eventually(() => controller.chronicleStatus().includes('acknowledged: 1'));
+  assert.match(controller.chronicleStatus(), /Chronicle error: none/);
+});
+
+test('an uploader lock that cannot be taken for another reason than its holder is reported as a lock failure', async t => {
+  const { controller, publish, received } = await fixture(t);
+  await controller.enableChronicle(true, null);
+  const lock = join(controller.directory, `session-${digest('chronicle-uploader')}.lock.sqlite`);
+  mkdirSync(controller.directory, { recursive: true }); writeFileSync(lock, 'not a SQLite database', { mode: 0o600 });
+  await publish('queued'); await controller.reconcile();
+  assert.match(controller.chronicleStatus(), /Chronicle error: uploader-lock-unavailable/);
+  assert.equal(controller.badge(), 'attention'); assert.equal(received.length, 0);
+  unlinkSync(lock); await controller.reconcile();
+  await eventually(() => controller.chronicleStatus().includes('acknowledged: 1'));
+  assert.match(controller.chronicleStatus(), /Chronicle error: none/);
 });

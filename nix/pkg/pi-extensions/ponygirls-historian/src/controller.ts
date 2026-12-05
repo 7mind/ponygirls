@@ -13,12 +13,12 @@ import { journalOf, type ScopedSettingsScope } from '@ponygirls/pi-settings';
 import type { HistorianSettingsSnapshot } from './scoped-values.ts';
 import { ProjectSettings, type ConfirmDisclosure, type ProjectApplyResult } from './project-settings.ts';
 import { ConfigurationFence, type ConfigurationObservation } from './configuration-fence.ts';
-import { acquireSessionLock, JournalStore } from './store.ts';
+import { acquireSessionLock, JournalStore, LockHeld } from './store.ts';
 import { JournalEntries } from './journal-entries.ts';
 import { HistorianWorker, OBJECTIVE_VERSION } from './worker.ts';
 import { WorkerFailure, type AttemptFinish, type AttemptSummary } from './attempt.ts';
 import { ChroniclePreferences, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
-import { chronicleTarget, type ChronicleStatus } from './chronicle-model.ts';
+import { chronicleTarget, type ChronicleBinding, type ChronicleStatus } from './chronicle-model.ts';
 import { approvedChronicleBinding, configuredChronicleBinding, resolveChronicleBinding, deliverChronicle, HttpChronicleTransport, CHRONICLE_TIMEOUT_MS } from './chronicle-upload.ts';
 
 export const RECONCILE_INTERVAL_MS = 10000;
@@ -27,6 +27,9 @@ const PAGE_RECORDS = 128;
 const RECENT_EPISODES = 12;
 const MAX_RETRIES = 3;
 const RETRY_BASE_MS = 10000;
+const UPLOAD_SETTINGS_UNAVAILABLE = 'upload-settings-unavailable';
+const UPLOAD_STORAGE_UNAVAILABLE = 'upload-storage-unavailable';
+const UPLOADER_LOCK_UNAVAILABLE = 'uploader-lock-unavailable';
 
 /** Summary uploads as the status pane shows them; `queue` is null while no journal is open. */
 export type HistorianChronicleStatus =
@@ -265,7 +268,7 @@ export class HistorianController {
                   });
                 } catch (error) {
                   if (uploadObserved) throw error;
-                  this.uploadError = 'upload-settings-unavailable';
+                  this.uploadError = UPLOAD_SETTINGS_UNAVAILABLE;
                   store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id });
                   if (result.proposals.length > 0) this.ctx.ui.notify('Historian summaries saved locally; Chronicle upload settings unavailable, so these revisions were not queued (no backfill).', 'error');
                 }
@@ -329,37 +332,49 @@ export class HistorianController {
     await this.reconcile();
   }
   private reconcileChronicle(): void {
+    let binding: ChronicleBinding;
     try {
       const settings = this.chroniclePreferences.read();
-      if (!settings.enabled) { this.uploadRequest?.abort(); this.uploadTarget = null; return; }
-      const binding = approvedChronicleBinding(settings), target = chronicleTarget(binding);
-      if (target !== this.uploadTarget) { this.uploadRequest?.abort(); this.uploadTarget = target; }
-      if (this.uploading !== null || performance.now() < this.uploadRetryAt || (!existsSync(join(this.directory, 'journal.sqlite')) && this.store === null)) return;
-      const store = this.open();
-      if (store.nextChronicle(binding) === null) return;
-      let release: () => void;
-      try { release = acquireSessionLock(this.directory, 'chronicle-uploader'); }
-      catch { this.uploadError = 'uploader-unavailable-or-owned'; return; }
-      const request = new AbortController(); this.uploadRequest = request;
-      this.uploading = deliverChronicle(store, binding, new HttpChronicleTransport(CHRONICLE_TIMEOUT_MS), request.signal, (expected, admit) => {
-        let authorized = false;
-        this.chroniclePreferences.withSnapshot(current => {
-          if (this.disposed || request.signal.aborted || !current.enabled || JSON.stringify(approvedChronicleBinding(current)) !== JSON.stringify(expected)) return;
-          admit(); authorized = true;
-        });
-        return authorized;
-      })
-        .then(result => {
-          this.uploadError = result.error;
-          this.uploadRetryAt = result.state === 'failed' ? performance.now() + RETRY_BASE_MS : 0;
-          if (result.state === 'acknowledged') this.schedule(0);
-        }).catch(() => { this.uploadError = 'upload-storage-unavailable'; this.uploadRetryAt = performance.now() + RETRY_BASE_MS; })
-        .finally(() => {
-          release(); this.uploading = null;
-          if (this.uploadRequest === request) this.uploadRequest = null;
-          if (!this.disposed) { this.changed(); this.schedule(RECONCILE_INTERVAL_MS); }
-        });
-    } catch { this.uploadRequest?.abort(); this.uploadError = 'upload-settings-unavailable'; }
+      if (this.uploadError === UPLOAD_SETTINGS_UNAVAILABLE) this.uploadError = null;
+      if (!settings.enabled) { this.uploadRequest?.abort(); this.uploadTarget = null; this.uploadError = null; return; }
+      binding = approvedChronicleBinding(settings);
+    } catch { this.uploadRequest?.abort(); this.uploadError = UPLOAD_SETTINGS_UNAVAILABLE; return; }
+    const target = chronicleTarget(binding);
+    if (target !== this.uploadTarget) { this.uploadRequest?.abort(); this.uploadTarget = target; }
+    if (this.uploading !== null) return;
+    if (!existsSync(join(this.directory, 'journal.sqlite')) && this.store === null) { this.uploadError = null; return; }
+    let store: JournalStore;
+    try {
+      store = this.open();
+      // Another session of the project may have delivered what failed here.
+      if (store.nextChronicle(binding) === null) { this.uploadError = null; return; }
+    } catch { this.uploadError = UPLOAD_STORAGE_UNAVAILABLE; return; }
+    if (performance.now() < this.uploadRetryAt) return;
+    let release: () => void;
+    try { release = acquireSessionLock(this.directory, 'chronicle-uploader'); }
+    catch (error) {
+      // The sessions of a project share one queue; the holder of the lock delivers and this session waits for its next pass.
+      this.uploadError = error instanceof LockHeld ? null : UPLOADER_LOCK_UNAVAILABLE; return;
+    }
+    const request = new AbortController(); this.uploadRequest = request;
+    this.uploading = deliverChronicle(store, binding, new HttpChronicleTransport(CHRONICLE_TIMEOUT_MS), request.signal, (expected, admit) => {
+      let authorized = false;
+      this.chroniclePreferences.withSnapshot(current => {
+        if (this.disposed || request.signal.aborted || !current.enabled || JSON.stringify(approvedChronicleBinding(current)) !== JSON.stringify(expected)) return;
+        admit(); authorized = true;
+      });
+      return authorized;
+    })
+      .then(result => {
+        this.uploadError = result.error;
+        this.uploadRetryAt = result.state === 'failed' ? performance.now() + RETRY_BASE_MS : 0;
+        if (result.state === 'acknowledged') this.schedule(0);
+      }).catch(() => { this.uploadError = UPLOAD_STORAGE_UNAVAILABLE; this.uploadRetryAt = performance.now() + RETRY_BASE_MS; })
+      .finally(() => {
+        release(); this.uploading = null;
+        if (this.uploadRequest === request) this.uploadRequest = null;
+        if (!this.disposed) { this.changed(); this.schedule(RECONCILE_INTERVAL_MS); }
+      });
   }
   chronicleStatus(): string {
     try {
