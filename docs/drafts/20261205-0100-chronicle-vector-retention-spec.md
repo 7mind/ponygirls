@@ -1074,8 +1074,8 @@ start that waits for that table and holds none of the others, and a unit that wa
 for them: the cycles of 2.4 are those of the statements before the rule, no more and no fewer. Run on the statements
 as shipped **[X** unit E2, `r18/experiments/units-start-beside.txt` of its evidence**]**: a range's unit beside a
 start held after migration 001 waited for `ch_chunks`, holding its range's table alone, and went on when the start
-had committed; a generation's unit there was in the cycle that 2.4 describes, and PostgreSQL ended one of the two. The
-script's statement keeps its own `FROM` first for the same reason (E2.R11, E2.R12).
+had committed; a generation's unit there was in the cycle that 2.4 describes, and PostgreSQL ended one of the two. A
+transaction of the script's apply asks for `ch_chunks` before its statement for the same reason (E2.R11, E2.R12).
 *Tests:* `VectorRetentionTest`: "the first state of the review: of a replaced generation's chunks that another
 source's published generation holds through an open piece segment, the unit of the generation's retirement changes
 nothing; it retires the other chunks of its batch, the retirement stays queued, and each pass that runs the unit
@@ -1311,8 +1311,9 @@ generation through `ch_lineage_segments_origin`. They wrote no log: no record of
 `ch_generations` or `ch_lineage_segments`. On production's own rows a unit of a large generation is estimated at 73
 to 77 MB: the search rows' heap is denser on the measurement cluster, and its word lists are half of production's
 size. The script's default `batch_rows` stays 2,500 (E2.R11): its statements take a generation's chunks in the order
-in which they lie, and a statement of 2,500 chunks of production's sizes wrote 39 to 46 MB in 0.3 s. Of narrow rows
-spread over the table a statement wrote 35 to 62 MB: the page of each row and the page that takes its new version.
+in which they lie, and a statement of 2,500 chunks of production's sizes wrote 34 to 50 MB, in 0.2 to 0.5 s in a
+generation of up to 50,000 chunks and in up to 1.7 s in one of 100,000 (E2.R11). Of narrow rows spread over the
+table a statement wrote 35 to 62 MB: the page of each row and the page that takes its new version.
 *Tests:* `VectorRetentionTest`: "a unit clears at most `vectorRowsPerStatement` chunks" (a generation of one more
 than the bound needs two units) and a case that asserts the production value.
 
@@ -1388,28 +1389,61 @@ the repository's operator scripts (`scripts/down-027-window-reuse.sql:9-12` for 
   E2.R8, 17.5 million chunks, the statement took 86 s, and 100 s in the form measured before it, which named
   `holding` before the counts; the session sets `statement_timeout` to 0 for it. Outcome `preflight-complete`.
 - **Apply**: the generations in the order of their ids from `from_generation`; of each, its clearable chunks in the
-  order of their ordinals, `batch_rows` a statement, each statement its own transaction. A statement selects its
-  chunks `FOR NO KEY UPDATE … SKIP LOCKED` and sets their `embedding` to NULL; it writes nothing else. It continues
-  after the last chunk of the statement before it (`(ordinal, id)`); a generation is finished by a statement that
-  finds fewer chunks than `batch_rows`. What a statement reads is PostgreSQL's choice, and it was not the same for
-  two forms of this statement. As PostgreSQL 18 plans the statement below on the cluster of E2.R8, it reads its
-  generation's chunks through `ch_chunks_order` from the cursor's ordinal on, in the order of their ordinals, and
-  the limit ends that read once `batch_rows` clearable chunks are found. A generation's first statement has no
-  cursor: it begins at the generation's first chunk and reads the chunks that an earlier run cleared before it
-  finds its own. So a generation's chunks are read once by its statements, and once more by the count of what it
-  has left (statements of 2,500 chunks of a generation of 17,432 narrow chunks spread over the table: 0.12 to
-  0.17 s). With the fourth clause as a join at the statement's top, PostgreSQL read all that the generation had left
-  after the cursor at every statement and sorted it (0.2 to 0.7 s a statement of that generation). The cursor is
-  what lets a statement begin where the one before it ended, in either plan. It also decides a chunk: one that a
+  order of their ordinals, `batch_rows` a statement, each statement in a transaction of its own. That transaction
+  begins with `LOCK TABLE ch_chunks IN ROW EXCLUSIVE MODE`, the mode of its update, so that it asks for `ch_chunks`
+  before any other table (E2.R12); the transaction that counts what a generation has left begins with the same in
+  `ACCESS SHARE`. A statement selects its chunks `FOR NO KEY UPDATE … SKIP LOCKED` and sets their `embedding` to
+  NULL; it writes nothing else. It continues after the last chunk of the statement before it (`(ordinal, id)`); a
+  generation is finished by a statement that finds fewer chunks than `batch_rows`.
+- **What a statement reads** is PostgreSQL's choice, and it decided the form of the statement. As PostgreSQL 18 plans
+  the statement below on the cluster of E2.R8, it reads its generation's chunks from the cursor on in one of two
+  ways, by its estimate of how many are left: through `ch_chunks_order` in the order of their ordinals, where the
+  limit ends the read once `batch_rows` clearable chunks are found; or all that the generation has left after the
+  cursor, which it then sorts. In both it looks up the search row of each chunk that has a vector by its key. A
+  generation's first statement has no cursor and begins at the generation's first chunk, with the chunks that an
+  earlier run cleared. A statement that finds nothing has read all that its generation had left, and the count of
+  what a generation has left reads the generation once more. So the time of a statement is bounded by the size of
+  its generation, not by `batch_rows` alone: up to 1.7 s at 100,000 chunks (the table below).
+  With `holding` inside the fourth clause, the statement's own `FROM` came first, and PostgreSQL read the generation
+  through `ch_chunks_order` from the cursor's ordinal on and stopped at the limit (0.12 to 0.17 s a statement of a
+  generation of 17,432 chunks). But it estimated the cost of that clause for every chunk of the generation, although
+  it evaluates the CTE once. For a generation of 50,000 chunks that estimate was so large that one sequential read
+  of `ch_search_chunks` was less than the 1% within which PostgreSQL takes two plans to cost the same, and of such
+  plans it takes the one that starts cheaper: it read the search rows from the first row for each chunk (estimated
+  cost 31,784,530, against 31,569,650 with the index). A statement of 2,500 chunks had not ended after 6.5 minutes on
+  one processor, nor one of 5 chunks after 30 s **[X** unit E2, `r18/measurement/README.md` of its evidence**]**.
+  Production has 621 lineage versions above 35,000 pieces, the largest of 80,096, and none above 100,000 **[X** the
+  coordinator's reading of production, counts only, 2026-12-05 12:53 UTC**]**. So `holding` stands at the head of the
+  statement, where its cost is estimated once.
+  The cursor is what lets a statement begin where the one before it ended. It also decides a chunk: one that a
   statement passed over while it was locked is not taken by a later statement of the same run, though its lock has
   gone by then; the run counts it in `passed_over` and ends `incomplete`.
-  The script waits `pause_seconds` each time it has cleared `batch_rows` rows since its last wait, counted across
-  generations, after a commit and holding no lock. A wait after every statement would be a wait after nearly every
-  generation: most generations hold fewer clearable chunks than one statement takes (4.6).
-  The loop is one statement of the session, so the session sets `statement_timeout` to 0, as the word-search build
-  does **[C]**. For each statement it
-  raises a notice `UNSERVED.batch|<n>|generation=<id>|rows=<r>|wal_bytes=<w>|ms=<t>` (`wal_bytes` from
-  `pg_current_wal_lsn()` before and after), which psql shows as it comes.
+- **The bound of a transaction.** A transaction of the loop that locks `ch_chunks`, a statement's or a count's, runs
+  under a `transaction_timeout` of 60 s, which the loop sets for that transaction alone, before its `LOCK`
+  (`set_config('transaction_timeout', '60s', true)`, as `SET LOCAL` does). The loop is one statement of the session
+  and has no statement timeout, and a transaction of it that does not end keeps its lock on `ch_chunks`, behind
+  which the first transaction of every starting process waits (2.4): what the plan above would have done to a
+  deployment. On PostgreSQL 18.7 **[X** unit E2, `r18/experiments/transaction-timeout.txt` of its evidence**]** the
+  bound counts from the moment the transaction sets it and is gone at its commit, so the waits between statements,
+  which lie in the transaction after, are not counted: three transactions of 1.2 s under a bound of 2 s, each
+  followed by a wait of 3 s, all committed. A transaction that takes longer is ended, whether it waits or computes,
+  and PostgreSQL ends it by ending the session (`FATAL: terminating connection due to transaction timeout`; psql
+  exits 2): its rows are unchanged, the transactions before it stay committed, and the run prints no totals. Set for
+  the session instead, the bound ended the wait after a statement. A request for a table that waits longer than
+  `lock_timeout` ends before the bound, as an error (psql exits 3). The session sets its own `transaction_timeout`
+  to 0, so that no bound of its role reaches the preflight's statement or the waits. A run that was ended so is made
+  again, with `from_generation` the generation of its last `UNSERVED.batch` line (E2.R15). On the script as shipped,
+  with a statement held open by a trigger of the experiment, the session was ended at 60.0 s and the chunks had
+  their vectors **[X** `r18/experiments/script-transaction-bound.txt`**]**. PostgreSQL has the setting from version
+  17 on; production runs 18.7 (`20261205-0030-embedding-models/production-readings/out/01-server.tsv`).
+- **The waits and the notices.** The script waits `pause_seconds` each time it has cleared `batch_rows` rows since
+  its last wait, counted across generations, after a commit and holding no lock. A wait after every statement would
+  be a wait after nearly every generation: most generations hold fewer clearable chunks than one statement takes
+  (4.6). The loop is one statement of the session, so the session sets `statement_timeout` to 0, as the word-search
+  build does **[C]**. For each statement it raises a notice
+  `UNSERVED.batch|<n>|generation=<id>|rows=<r>|wal_bytes=<w>|ms=<t>` (`wal_bytes` from `pg_current_wal_lsn()` before
+  and after; the time from before the transaction's request for `ch_chunks` to after its commit), which psql shows
+  as it comes.
 - It ends with the totals `UNSERVED.cleared`, `UNSERVED.batches`, `UNSERVED.passed_over` (the clearable chunks left
   in the generations it went through, counted after each), `UNSERVED.wal_bytes`, `UNSERVED.seconds`, and one of:
   `cleared` (it reached the last generation and passed over nothing), `incomplete` (it passed over rows: run it
@@ -1430,40 +1464,70 @@ The statement, as the script composes and executes it: `$1` the generation, `($2
 statement before it (NULL for a generation's first statement), `$4` `batch_rows`:
 
 ```sql
-WITH batch AS MATERIALIZED (
+WITH holding AS MATERIALIZED (
+  SELECT m.origin, m.lo, m.hi FROM ch_sources s JOIN ch_generations p ON p.id = s.published
+    JOIN ch_lineage_segments m ON m.lineage = p.lineage AND m.kind = 'piece' AND m.since <= p.lineage_version
+      AND (m.until IS NULL OR m.until > p.lineage_version)
+  WHERE m.origin = $1
+  UNION ALL SELECT s.published, -2147483648, 2147483648 FROM ch_sources s WHERE s.published = $1),
+batch AS MATERIALIZED (
   SELECT ch.ctid, ch.ordinal, ch.id FROM ch_chunks ch
   WHERE ch.generation = $1 AND ($2::integer IS NULL OR (ch.ordinal, ch.id) > ($2, $3))
     AND ch.generation IS NOT NULL AND ch.embedding IS NOT NULL
     AND NOT EXISTS(SELECT 1 FROM ch_search_chunks sc WHERE sc.id = ch.id)
     AND NOT EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation = ch.generation)
-    AND NOT EXISTS(WITH holding AS MATERIALIZED (
-        SELECT m.origin, m.lo, m.hi FROM ch_sources s JOIN ch_generations p ON p.id = s.published
-          JOIN ch_lineage_segments m ON m.lineage = p.lineage AND m.kind = 'piece' AND m.since <= p.lineage_version
-            AND (m.until IS NULL OR m.until > p.lineage_version)
-        WHERE m.origin = $1
-        UNION ALL SELECT s.published, -2147483648, 2147483648 FROM ch_sources s WHERE s.published = $1)
-      SELECT 1 FROM holding h WHERE h.origin = ch.generation AND ch.ordinal >= h.lo AND ch.ordinal < h.hi)
+    AND NOT EXISTS(SELECT 1 FROM holding h WHERE h.origin = ch.generation AND ch.ordinal >= h.lo AND ch.ordinal < h.hi)
   ORDER BY ch.ordinal, ch.id LIMIT $4 FOR NO KEY UPDATE OF ch SKIP LOCKED),
 cleared AS (UPDATE ch_chunks ch SET embedding = NULL FROM batch b WHERE ch.ctid = b.ctid RETURNING 1)
 SELECT (SELECT count(*) FROM batch), (SELECT count(*) FROM cleared), b.ordinal, b.id FROM batch b
 ORDER BY b.ordinal DESC, b.id DESC LIMIT 1
 ```
 
+Its transaction, as the loop runs it (`bound` is `'60s'`):
+
+```
+PERFORM set_config('transaction_timeout', bound, true);
+LOCK TABLE ch_chunks IN ROW EXCLUSIVE MODE;
+EXECUTE <the statement> INTO … USING <the generation>, <the last chunk's ordinal and id>, batch_rows;
+COMMIT;
+```
+
 The four conditions after the cursor are "clearable" (E2.R10). The script writes their parts once, for this
 statement, for the count of what a generation has left, and for the preflight. `holding` is what the published
-generations hold of the statement's generation. It is a CTE of the fourth clause's subquery and not of the
-statement, for two reasons. The statement's own `FROM` is read first, so the statement asks for `ch_chunks` before
-any other table, which E2.R12 rests on: with `holding` at its head it would ask for `ch_sources` first, and beside a
-start that holds `ch_chunks` and has yet to ask for `ch_sources` that is a cycle of table locks (2.4). And
-PostgreSQL 18 evaluates the materialized CTE once a statement and reads its rows for each chunk (in the plan the CTE
-has one loop and its scan one a chunk); written as a derived table in the clause, the same rows were computed again
-for every chunk. The preflight has `holding` of every generation as a CTE of its statement, after the CTE that
+generations hold of the statement's generation: a CTE at the head of the statement and of the count, which
+PostgreSQL evaluates once a statement (in the plan it has one loop) and whose cost it estimates once. A statement
+that begins with `holding` asks for `ch_sources`, `ch_generations` and `ch_lineage_segments` before `ch_chunks`, and
+beside a start that holds `ch_chunks` and has yet to ask for one of them that is a cycle of table locks (2.4). So
+the transaction asks for `ch_chunks` itself, before the statement (E2.R12). The two other forms that were tried keep
+the statement's own `FROM` first and fail otherwise: as a derived table in the clause the rows of `holding` were
+computed again for every chunk, and as a CTE inside the clause they were computed once and their cost estimated for
+every chunk (above). The preflight has `holding` of every generation as a CTE of its statement, after the CTE that
 counts over `ch_chunks`, and joins it to the chunks by their generation.
+
+*The statement's time by the size of its generation* **[X** unit E2, `r18/measurement/README.md` of its evidence, "By
+the size of a generation"**]**, on the cluster of E2.R8, generations of chunks of production's stored sizes, the
+script as an operator runs it, `batch_rows` 2,500:
+
+| A generation of | every chunk clearable: each statement | of each 20 chunks 3 clearable, 13 served and 4 cleared: each statement | nothing left to clear: the one statement |
+|---|---|---|---|
+| 7,500 chunks | 0.29 to 0.43 s | 0.11 s (its 1,125 chunks) | 0.03 to 0.04 s |
+| 17,432 | 0.17 to 0.32 s | 0.24 s | 0.04 to 0.07 s |
+| 50,000 | 0.20 to 0.53 s | 0.28 to 0.46 s | 0.26 to 0.27 s |
+| 100,000 | 0.22 to 1.68 s; 28.6 s for the 40 of them | 0.30 to 0.68 s | 0.26 to 0.60 s |
+
+At 100,000 chunks the generation's first statement, explained with its execution, read 2,529 chunks through
+`ch_chunks_order` and stopped (0.14 to 0.23 s; 13,488 chunks and 0.24 to 0.50 s where 3 of 20 are clearable; all
+100,000 and 0.22 to 0.25 s where none is). A statement after the 5,000th chunk read the 95,000 chunks after its cursor and
+sorted them (0.9 s), one after the 50,000th the 50,000 left (0.5 s), one after the 97,500th the last 2,500 in their
+order (0.16 s). The count of what such a generation has left took 0.5 to 1.1 s. A statement of 2,500 chunks wrote 34
+to 50 MB of write-ahead log (a checkpoint before each run, none between its statements). No statement came near the
+bound of 60 s.
 
 The first value of the result is the number of chunks the statement found, by which the loop ends a generation; the
 second the number it cleared. The first version of this specification gave the statement without `holding` (its
 fourth clause began at the source of the chunk's own generation: E2.R18), with a cursor that a generation's first
-statement could not leave open, and without the count of the chunks found.
+statement could not leave open, without the count of the chunks found, and without the transaction's first two
+statements.
 
 *Tests:* new suite `ClearUnservedVectorsTest` (PostgreSQL, running the script as the other script suites do):
 "the preflight changes nothing and its counts are the oracle's"; "it refuses a column that is not nullable, an
@@ -1477,14 +1541,22 @@ were; "a chunk whose row another transaction holds locked is passed over, the ou
 run clears it"; "runs of `max_batches` 1 with `from_generation` clear together what one run clears"; "a second run
 after `cleared` changes nothing"; "a statement clears at most `batch_rows` chunks"; "a chunk that a statement passed
 over while it was locked is not taken again by the later statements of the run, though its lock is released
-meanwhile"; "a chunk without a generation is never cleared and never counted as to clear"; and the cases of E2.R18.
+meanwhile"; "a chunk without a generation is never cleared and never counted as to clear"; "every statement of an
+apply runs in a transaction that has a bound of its own, a transaction_timeout of 60 s" (a statement trigger of the
+case writes down the setting of the transaction in which a statement's update runs; that PostgreSQL ends a
+transaction at its bound is the experiment above, since 60 s is no time for a case); and the cases of E2.R18.
 
 **E2.R12. The script beside the serving release.** It never waits for a row lock while it holds one (`SKIP
-LOCKED`), so it is in no cycle of row locks with a statement of the server. Its batch statement is a transaction of
-its own and asks for `ch_chunks` first: beside a start it waited holding no table, and went on when the start had
-committed (2.4; run again on the script as shipped, with the rule of E2.R18 in its statement, `r18/experiments/`
-of unit E2's evidence). It sets `lock_timeout` to 5 s, so that it does not wait long behind a statement that locks the
-whole table; it holds no lock while it pauses. What it can meet **[I from C]**:
+LOCKED`), so it is in no cycle of row locks with a statement of the server. Each transaction of its apply that reads
+or clears chunks asks for `ch_chunks` first, by the `LOCK TABLE` with which it begins (E2.R11), and the preflight's
+statement names `ch_chunks` first: beside a start it waits holding no table, and goes on when the start has
+committed (2.4). The suite holds that order for a statement's transaction and for a count's, read from `pg_locks`
+while each waits behind another session; the experiment of 2.4 was run again on the script as shipped
+(`r18/experiments/` of unit E2's evidence). A statement that has `ch_chunks` then asks for the table once more, for
+the lock of the rows it selects, and PostgreSQL grants that request beside a session that waits for the table
+exclusively, as a start does, because the transaction already holds the table **[X** the third case below**]**. It
+sets `lock_timeout` to 5 s, so that it does not wait long behind a statement that locks the whole table; it holds no
+lock while it pauses. What it can meet **[I from C]**:
 
 | The server's statement | Why the script neither harms it nor waits for it |
 |---|---|
@@ -1498,7 +1570,13 @@ A chunk that the script passed over because another transaction held it, and tha
 rollback, stays clearable (P4) and keeps its vector. The script counts it in `passed_over`, ends `incomplete`, and
 the next run clears it. That answer holds with the statement's final form **[X** `k2-script-passed-over.txt`**]**.
 *Tests:* `ClearUnservedVectorsTest`: "a publication stopped between P2 and P3 is left whole by a run of the script,
-and resumed it publishes; a later run clears nothing of it"; the locked-row case of E2.R11.
+and resumed it publishes; a later run clears nothing of it"; the locked-row case of E2.R11; "a statement's
+transaction asks for ch_chunks before any other table: while another session holds that table exclusively it waits
+and holds no table of the service, and when the other session commits it goes on and clears"; "while another
+session holds ch_chunks exclusively for longer than the script's lock_timeout, an apply ends with that error at its
+first transaction's request for the table and has changed nothing"; "a statement that has ch_chunks goes on beside
+a session that waits for the table exclusively, as a start does, and the count of what a generation has left asks
+for ch_chunks first as well: behind that session it waits and holds no table of the service".
 
 **E2.R13. When it is run.** After the release of E2 has started on the database (E2.R1), and after that release
 serves, so that no unit of an earlier release leaves a row behind the script. It may be run again at any time; after
@@ -1551,7 +1629,9 @@ first application" (`:526-549`) and with a reference to it: the units join that 
 meet a start, as before this release, with what each of the two leaves when it is ended.
 It says what the warning line of E2.R18 means and what an operator does when it appears, that the script leaves
 chunks without a generation and that their count is reported to the owner (E2.R11), and that the script's apply
-comes after the removal of E1 has ended (5.1: the counting script's `removable` is 0).
+comes after the removal of E1 has ended (5.1: the counting script's `removable` is 0). It says which lock a
+transaction of the apply takes first and for how long it may hold it (60 s), what an operator sees when PostgreSQL
+ends one at that bound, and how the run is made again (E2.R11).
 The on-demand upload harness bounds the "chunk updates and deletes" of an incremental publication by the pieces it
 wrote (`scripts/upload-bounds.py:2059`); with E2 the updates are the parent's pieces that the version superseded,
 and the unit restates that bound. The harness is on demand (`README.md:88-91`); the unit's report says whether it
@@ -1845,7 +1925,9 @@ forms, and that among the server's own writers no state and no interleaving eras
 reproduced two states that the schema admits and no writer of the tree produces, in which the unit as built erased
 such vectors. The coordinator took both and ruled one rule for every erasure. The same round writes into section 4
 what the unit had built otherwise than this specification said, as its report named it and the coordinator accepted
-it. The list is M1 to M7.
+it. The list is M1 to M7. M8 and M9 are of the same round, later: the unit measured the script once more before its
+report, on a generation of 50,000 chunks, and a statement did not end. The coordinator ruled the form of M8, a case
+for the order of its tables, a measurement at the sizes of production's generations, and the bound of M9.
 
 | | What was wrong or open | What changed |
 |---|---|---|
@@ -1856,6 +1938,8 @@ it. The list is M1 to M7.
 | M5 | E2.R11 had the preflight's counts as one statement each, did not name the refusal of a variable outside its domain, gave the statement with a cursor that a generation's first statement cannot leave open and without the count by which the loop ends a generation, and said that a generation's rows are read once | the preflight is one statement of one snapshot, and E2.R11 says what it reads; `refused-invalid-variable`; the statement as the script executes it; what PostgreSQL reads at each statement and what the cursor gives, with a case for the second |
 | M6 | E2.R17 said of a call that comes back to a retirement only that it writes no row | the page images of the first walk after a unit are measured and stated |
 | M7 | The operations text did not put E1's gate before the script's apply | E2.R15: the apply comes after E1's removal has ended; with the warning line of E2.R18 and the chunks without a generation |
+| M8 | The correction of M1 had put `holding` inside the fourth clause of the script's statement, so that the statement named `ch_chunks` first. PostgreSQL estimated that clause for every chunk, and for a generation of 50,000 chunks it chose to read the search rows from the first row for each chunk: a statement had not ended after 6.5 minutes. No suite shows it: a case's generations are small | `holding` stands at the head of the statement and of the count, and each transaction of the apply begins with `LOCK TABLE ch_chunks`, which keeps the order of E2.R12 (E2.R11, E2.R12). Three cases read that order from `pg_locks`. The statements are measured at 7,500 to 100,000 chunks, in three states of a generation |
+| M9 | A transaction of the apply had no bound: its loop has no statement timeout, and a transaction that does not end keeps a lock on `ch_chunks`, behind which every starting process waits | E2.R11: a `transaction_timeout` of 60 s for each transaction of the loop that locks `ch_chunks`, set for that transaction alone. By experiment on PostgreSQL 18.7 it counts from there and not across the waits, and it ends the run with that transaction rolled back. One case reads the setting; E2.R15 carries it into the operations text |
 
 E2.R18 has the next free number and stands at the head of 4.4, before the statements that carry it. The warning line
 needs the process's log where the units run: `PostgresMaintenance` has it from E1, and `PostgresArchive` is given it
