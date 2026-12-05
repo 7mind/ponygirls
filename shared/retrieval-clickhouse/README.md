@@ -790,8 +790,9 @@ over the accounts' preferences in an account-controlled index. The sources count
 owner-allowed heads whatever profile they were last projected for; a job decides only where it is of the index's
 profile. Neither call is of the port.
 
-`deadline` is the statement's own bound (`SnapshotQuery.within`), sent in whole milliseconds, rounded down; below
-one it is `config`. The server ends a statement that has run that long and the probe fails `unit-too-long`. The
+`deadline` is the statement's own bound (`SnapshotQuery.within`), sent in whole milliseconds: it is
+`config` unless it is at least a millisecond and whole milliseconds to the microsecond, and what it has below a
+microsecond is dropped. The server ends a statement that has run that long and the probe fails `unit-too-long`. The
 bound is of that statement: the unit's opening read comes first, under the engine's bound of every statement, so a
 probe that its caller gave up can keep the server working for that read and then for up to `deadline`.
 

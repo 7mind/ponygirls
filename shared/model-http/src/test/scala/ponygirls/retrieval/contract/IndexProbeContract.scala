@@ -18,7 +18,8 @@ import scala.concurrent.duration.*
   * of every source of the cases, archived sources included and without a filter.
   *
   * '''Instants.''' Every instant a case gives to a claim, a failure or a probe is the fixture's clock's; none is the
-  * wall clock's. A lease is the store's own clock's, and no case lets one run out. */
+  * wall clock's. A lease is no instant of a case: each store counts it on its own clock, thirty seconds here, and
+  * a case's lines after a claim are taken to run within them. */
 abstract class IndexProbeContract extends BackendSuite {
   import ControlledFixtures.*
   /** Another profile of the same dimensions: what a restart with another embedding space gives an index. */
