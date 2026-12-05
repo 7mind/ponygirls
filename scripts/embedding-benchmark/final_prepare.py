@@ -5,7 +5,10 @@ run, of the checkpoint that was chosen, as it was scored when it was chosen, ove
 choice has read.
 
     queries   refuses without the recorded choice, and unless the scan it reads was made for the window's end and
-              after it. From that scan's calls (scan_transcripts.py into a directory of its own, --until the
+              began after it (a file read before the end can lack calls made before the end). Everything it takes
+              from transcripts it takes from that scan's outputs, the campaign's family among it (the scan's own
+              list of the files its outputs were made from): a transcript that is removed after the scan changes
+              nothing. From that scan's calls (scan_transcripts.py into a directory of its own, --until the
               window's end): the campaign's calls are removed, then queries of equal text are made one (the
               benchmark's rule); a query is of the cohort `held-out` (first asked before the benchmark's limit, and
               held out by the benchmark's split) or `later` (first asked in the window); a query whose folded
@@ -131,6 +134,24 @@ def synthetic_drop(text, texts_of):
     return None
 
 
+def required_lines(path):
+    """The values of a JSON-lines file that must exist: the final test reads no table as empty because it is not
+    there (store.read_lines answers an empty list for a missing file)."""
+    if not os.path.isfile(path):
+        raise SystemExit("refused: %s is not there" % path)
+    return store.read_lines(path)
+
+
+def scan_gate(record, end, end_ms):
+    """Refuses the scan of a record unless it is complete, was made with the window's end as its limit, began after
+    that instant and ended after it. A scan that began before the end can have read a file before a call made
+    before the end was written to it."""
+    if not record.get("complete") or benchmark_data.instant_ms(record["until"]) != end_ms or benchmark_data.instant_ms(record["written_at"]) < end_ms:
+        raise SystemExit("refused: the scan must be complete, made after the window's end (%s) and with that instant as its limit" % end)
+    if "began_at" not in record or benchmark_data.instant_ms(record["began_at"]) < end_ms:
+        raise SystemExit("refused: the scan began before the window's end (%s), or does not say when it began" % end)
+
+
 def recorded_choice(student):
     """The recorded choice; refused when there is none or when no checkpoint was chosen."""
     path = os.path.join(student, "choice.json")
@@ -157,22 +178,20 @@ def known_texts(data, student, train):
 
 def queries(arguments):
     import prepare_run
-    import scan_transcripts
     import student_runs
     data, student = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir)
     recorded_choice(student)
     scan = os.path.join(store.require_data_dir(arguments.scan_dir), "transcripts")
     record = store.read_json(os.path.join(scan, "record.json"))
-    if not record["complete"] or benchmark_data.instant_ms(record["until"]) != WINDOW_END_MS or benchmark_data.instant_ms(record["written_at"]) < WINDOW_END_MS:
-        raise SystemExit("refused: the scan must be complete, made after the window's end (%s) and with that instant as its limit" % WINDOW_END)
+    scan_gate(record, WINDOW_END, WINDOW_END_MS)
     run = os.path.join(student, "runs", arguments.run)
     if os.path.exists(os.path.join(run, "queries", "record.json")):
         raise SystemExit("refused: the final run's queries are laid out; they are laid out once")
-    by_path = {}
-    for line in store.read_lines(os.path.join(scan, "files.jsonl")):
-        if line.get("format") == scan_transcripts.STATE_FORMAT and os.path.exists(line["path"]):
-            by_path[line["path"]] = line
-    family_of = student_data.family_components(student_data.scanned_sessions(list(by_path.values())))
+    # The families are those of the scan: of the files its outputs were made from, as the scan itself listed them.
+    scanned = required_lines(os.path.join(scan, "scanned-files.jsonl"))
+    if len(scanned) != record["files_in_outputs"] or len({line["path"] for line in scanned}) != len(scanned):
+        raise SystemExit("refused: the scan's list of files is not the one its record counts")
+    family_of = student_data.family_components(student_data.scanned_sessions(scanned))
     if arguments.campaign_session not in family_of:
         raise SystemExit("refused: the campaign's session is not in the scan")
     campaign = {session for session, family in family_of.items() if family == family_of[arguments.campaign_session]}

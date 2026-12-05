@@ -264,7 +264,8 @@ class QueriesOnDisk(unittest.TestCase):
                 handle.write("{}\n")
             files.append({"format": 2, "path": path, "size": 3, "mtime_ns": 1, "kind": kind, "family_directory": family, "session_id": session_id, "parent_session": None,
                           "last_ms": self.IN, "changed_while_read": False})
-        store.write_lines(os.path.join(self.scan, "transcripts", "files.jsonl"), files)
+        store.write_lines(os.path.join(self.scan, "transcripts", "scanned-files.jsonl"), files)
+        self.transcript_of = {line["session_id"]: line["path"] for line in files}
         store.write_lines(os.path.join(self.scan, "transcripts", "sessions.jsonl"), [{"id": "p%d" % place, "last_ms": 2000 + place, "families": ["old-root"]} for place in range(24)])
         calls = [("haystack", "held one", self.BEFORE, "root-a", "root-a"), ("chronicle", "held by the campaign", self.BEFORE, "camp-sub", "camp-root"),
                  ("chronicle", "a later one", self.IN, "root-b", "root-b"), ("haystack", "a later one", self.IN + 1, "root-a", "root-a"),
@@ -273,16 +274,39 @@ class QueriesOnDisk(unittest.TestCase):
         store.write_lines(os.path.join(self.scan, "transcripts", "calls.jsonl"), [
             {"service": service, "query": text, "mode": "hybrid", "asked_at_ms": at, "asked_in": asked_in, "asked_in_family": family, "other_arguments": {}}
             for service, text, at, asked_in, family in calls])
-        self.record = {"complete": True, "until": final_prepare.WINDOW_END, "written_at": "2026-12-08T01:10:00Z"}
+        self.record = {"complete": True, "until": final_prepare.WINDOW_END, "began_at": "2026-12-08T01:05:00Z", "written_at": "2026-12-08T01:10:00Z", "files_in_outputs": 4}
         store.write_json(os.path.join(self.scan, "transcripts", "record.json"), self.record)
 
     def tearDown(self):
         self.temporary.cleanup()
 
-    def lay_out(self):
+    def lay_out(self, campaign_session="camp-sub"):
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            final_prepare.queries(argparse.Namespace(data_dir=self.data, student_dir=self.student, scan_dir=self.scan, campaign_session="camp-sub", train="train", run="final"))
+            final_prepare.queries(argparse.Namespace(data_dir=self.data, student_dir=self.student, scan_dir=self.scan, campaign_session=campaign_session, train="train", run="final"))
         return json.loads(out.getvalue())
+
+    def test_a_campaign_transcript_removed_after_the_scan_changes_nothing(self):
+        # The reviewer's sequence (C2): the scan saw the campaign's sub-agent; its transcript is gone when the queries
+        # are laid out. Its call, the only one of a held-out query, must still leave with the campaign.
+        os.remove(self.transcript_of["camp-sub"])
+        out = self.lay_out(campaign_session="camp-root")
+        self.assertEqual(out["sessions_of_the_campaign"], 2)
+        self.assertEqual(out["counts"]["calls_of_the_campaign_removed"], 2)
+        self.assertEqual(out["counts"]["queries"]["held-out"], {"chronicle": 0, "haystack": 1})
+        self.assertEqual([query["text"] for query in store.read_lines(os.path.join(self.student, "runs", "final", "queries", "R.jsonl"))], ["a later one"])
+
+    def test_a_scan_begun_before_the_window_s_end_is_refused_though_it_ended_after(self):
+        # A file read before the end can lack calls made before the end (C2).
+        store.write_json(os.path.join(self.scan, "transcripts", "record.json"), dict(self.record, began_at="2026-12-08T00:59:59Z"))
+        with self.assertRaises(SystemExit) as refusal:
+            self.lay_out()
+        self.assertIn("began", str(refusal.exception))
+
+    def test_a_scan_without_the_files_its_outputs_were_made_from_is_refused(self):
+        os.remove(os.path.join(self.scan, "transcripts", "scanned-files.jsonl"))
+        with self.assertRaises(SystemExit) as refusal:
+            self.lay_out()
+        self.assertIn("scanned-files.jsonl", str(refusal.exception))
 
     def test_the_queries_are_laid_out_by_cohort_without_the_campaign_s_and_without_known_texts(self):
         out = self.lay_out()
@@ -317,6 +341,10 @@ class QueriesOnDisk(unittest.TestCase):
             with self.assertRaises(SystemExit) as refusal:
                 self.lay_out()
             self.assertIn("the scan must be complete", str(refusal.exception))
+        store.write_json(os.path.join(self.scan, "transcripts", "record.json"), dict(self.record, files_in_outputs=5))
+        with self.assertRaises(SystemExit) as refusal:
+            self.lay_out()
+        self.assertIn("list of files", str(refusal.exception))
         store.write_json(os.path.join(self.scan, "transcripts", "record.json"), self.record)
         os.remove(os.path.join(self.student, "choice.json"))
         with self.assertRaises(SystemExit) as refusal:
