@@ -72,7 +72,7 @@ final class StagedGenerationTest extends munit.FunSuite {
   /** Runs one pass of the maintenance loop: answers its first wait and returns once it waits again. */
   private def maintenancePass(db: Database): Unit = (for {
     sleeps <- Queue.unbounded[IO,Deferred[IO,Unit]]
-    _ <- EpochMaintenance.resource(new PostgresMaintenance(db),logstage.IzLogger(),EpochMaintenance.interval,_ => Deferred[IO,Unit].flatMap(gate => sleeps.offer(gate) *> gate.get)).use { _ =>
+    _ <- EpochMaintenance.resource(new PostgresMaintenance(db,logstage.IzLogger()),logstage.IzLogger(),EpochMaintenance.interval,_ => Deferred[IO,Unit].flatMap(gate => sleeps.offer(gate) *> gate.get)).use { _ =>
       sleeps.take.timeout(10.seconds).flatMap(gate => gate.complete(()) *> sleeps.take.timeout(60.seconds))
     }
   } yield ()).unsafeRunSync()
@@ -242,18 +242,21 @@ final class StagedGenerationTest extends munit.FunSuite {
     val List((generation,"Pieces",`pieces`,500))=staged(db): @unchecked
     val regrouped=config.copy(indexing=config.indexing.copy(embeddingBatchSize=8))
     var shifted=0
+    // What the embedding model returned under the current grouping, a call a part: the run's accepted embedding parts,
+    // which are removed once it has switched.
+    val returned=scala.collection.mutable.ListBuffer.empty[List[List[Double]]]
     val other=new Embedder {
-      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO(text.map { _ => shifted+=1; List(1.0,0.2*math.cos(shifted*0.41),0.2*math.sin(shifted*0.41)) })
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO { val vectors=text.map { _ => shifted+=1; List(1.0,0.2*math.cos(shifted*0.41),0.2*math.sin(shifted*0.41)) }; returned+=vectors; vectors }
       def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker queried embedding"))
     }
     assert(worker(archive,regrouped,other).once.unsafeRunSync())
     assertEquals(archive.session("a",receipt.sessionId).view.generationId,Some(generation))
     assertEquals(shifted,pieces,"the window was embedded again under the new grouping")
-    // The oracle: the job's accepted embedding parts under the current grouping, in piece order.
+    // The oracle: the embedding parts accepted under the current grouping, in piece order.
     db.transaction { c =>
-      val parts=Sql.rows(c,"SELECT part,value FROM ch_index_checkpoints WHERE job_id=? AND stage='Embedding' ORDER BY window_ordinal,part",receipt.jobId)(r => (r.getInt(1),CheckpointJson.vectors(Sql.json(r,"value"))))
-      assertEquals(parts.map(_._1),(0 until pieces/8).toList)
-      val accepted=parts.flatMap(_._2).map(_.mkString("[",",","]"))
+      assertEquals(returned.toList.map(_.size),List.fill(pieces/8)(8))
+      assertEquals(Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints WHERE job_id=? AND stage='Embedding'",receipt.jobId)(_.getInt(1)),Some(0),"the published run's embedding parts are removed after its switch")
+      val accepted=returned.toList.flatten.map(_.mkString("[",",","]"))
       def stored(table: String): List[String] = Sql.rows(c,s"SELECT t.embedding::text FROM $table t JOIN ch_chunks ch ON ch.id=t.id WHERE ch.generation=? ORDER BY ch.ordinal",generation)(_.getString(1))
       assertEquals(stored("ch_chunks").size,pieces); assertEquals(stored("ch_search_chunks").size,pieces)
       val expected=accepted.map(v => Sql.one(c,"SELECT ?::vector::text",v)(_.getString(1)).get)

@@ -1,0 +1,4 @@
+read_at_utc	head_job_state	published_at_head	sessions
+2026-12-05 12:44:54.963947	Complete	t	12691
+2026-12-05 12:44:54.963947	Failed	f	8
+(2 rows)

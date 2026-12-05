@@ -1,5 +1,16 @@
+From a59a14a054f3507cdc41dfc52209a07cd44c40d0 Mon Sep 17 00:00:00 2001
+From: Pi patch replay <pi-replay@localhost>
+Date: Sat, 5 Dec 2026 00:30:20 +0000
+Subject: [PATCH] Rebase session-leaf-path.patch
+
+---
+ .../coding-agent/src/core/session-manager.ts  |  57 ++-
+ .../test/session-manager/leaf-path.test.ts    | 470 ++++++++++++++++++
+ 2 files changed, 523 insertions(+), 4 deletions(-)
+ create mode 100644 packages/coding-agent/test/session-manager/leaf-path.test.ts
+
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 86a079a..bc6342b 100644
+index 531aefb..ef0a948 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -481,7 +481,11 @@ export function buildContextEntries(
@@ -31,7 +42,7 @@ index 86a079a..bc6342b 100644
  	const edits = new Map<string, ContextEditEntry>();
  	for (const entry of contextEntries) {
  		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
-@@ -1012,6 +1020,11 @@ export class SessionManager {
+@@ -1013,6 +1021,11 @@ export class SessionManager {
  	private labelsById: Map<string, string> = new Map();
  	private labelTimestampsById: Map<string, string> = new Map();
  	private leafId: string | null = null;
@@ -41,9 +52,9 @@ index 86a079a..bc6342b 100644
 +	 */
 +	private leafPath: { leafId: string | null; entries: SessionEntry[] } | undefined;
  
- 	private constructor(
- 		cwd: string,
-@@ -1089,6 +1102,7 @@ export class SessionManager {
+ 	/**
+ 	 * @param customSessionDir Custom session directory, or undefined for the cwd's default directory.
+@@ -1097,6 +1110,7 @@ export class SessionManager {
  		this.labelsById.clear();
  		this.labelTimestampsById.clear();
  		this.leafId = null;
@@ -51,7 +62,7 @@ index 86a079a..bc6342b 100644
  		this.flushed = false;
  
  		if (this.persist) {
-@@ -1121,6 +1135,7 @@ export class SessionManager {
+@@ -1129,6 +1143,7 @@ export class SessionManager {
  		this.labelsById.clear();
  		this.labelTimestampsById.clear();
  		this.leafId = null;
@@ -59,7 +70,7 @@ index 86a079a..bc6342b 100644
  		for (const entry of this.fileEntries) {
  			if (entry.type === "session") continue;
  			this.byId.set(entry.id, entry);
-@@ -1522,6 +1537,7 @@ export class SessionManager {
+@@ -1539,6 +1554,7 @@ export class SessionManager {
  	 * Use buildSessionContext() to get the resolved messages for the LLM.
  	 */
  	getBranch(fromId?: string): SessionEntry[] {
@@ -67,7 +78,7 @@ index 86a079a..bc6342b 100644
  		const path: SessionEntry[] = [];
  		const startId = fromId ?? this.leafId;
  		let current = startId ? this.byId.get(startId) : undefined;
-@@ -1533,6 +1549,33 @@ export class SessionManager {
+@@ -1550,6 +1566,33 @@ export class SessionManager {
  		return path;
  	}
  
@@ -101,7 +112,7 @@ index 86a079a..bc6342b 100644
  	/**
  	 * Build the active, compaction-aware entry list for context/rendering.
  	 * Uses tree traversal from current leaf.
-@@ -1546,7 +1589,13 @@ export class SessionManager {
+@@ -1563,7 +1606,13 @@ export class SessionManager {
  	 * Uses tree traversal from current leaf.
  	 */
  	buildSessionProjection(): SessionProjection {
@@ -592,3 +603,6 @@ index 0000000..808845e
 +		expect(session.getEntries().length).toBeGreaterThan(300);
 +	});
 +});
+-- 
+2.56.1
+

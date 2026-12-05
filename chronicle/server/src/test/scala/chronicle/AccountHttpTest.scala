@@ -71,7 +71,7 @@ class AccountHttpTest extends munit.FunSuite {
       users=config.users.map(user => user.copy(admin=(accounts.nonEmpty || indexingPolicy.nonEmpty) && user.id=="a")))
     runtimeClient <- EmberClientBuilder.default[IO].build
     services <- {
-      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(actual); make[Client[IO]].fromValue(runtimeClient) }
+      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(actual); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(actual)); make[Client[IO]].fromValue(runtimeClient) }
       ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
     }
     _ <- Resource.eval(IO.blocking {
