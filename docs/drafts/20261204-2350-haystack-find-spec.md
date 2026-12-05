@@ -818,7 +818,7 @@ configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
 | K11 | | preferences: an account that disallows is found by `type:` and by key, not by words; a record whose creator alone disallows (its current author allows) is not found by words; by meaning as R31, with an earlier revision | legs |
 | K12 | | the archive default and each selector, in every mode | legs |
 | K13 | | `pending` is the largest of two search texts with different filters | legs |
-| K14 | | the entries and descriptions of a page, equal to the kernel's for the same records; descriptions of exactly `Evidence.Lead` units, of one more, and with a surrogate pair across that boundary: the text shown and whether it is marked as cut | legs |
+| K14 | | the entries and descriptions of a page, equal to the kernel's for the same records; descriptions of exactly `Evidence.Chars` units, of one more, and with a surrogate pair that ends at that boundary and one across it: the text shown and whether it is marked as cut | legs |
 | K15 | | vectors on a storage without a profile: `unavailable`, not-configured | legs |
 | K16 | | `deploy OR archived:all`, hybrid: a search text without context; its nearest set is taken among all records; the records that match no search text (score zero) are traversed with limit 1, each once | legs |
 | K17 | | a cursor whose record changed or left the selection: the page continues after its position; a relevance page that begins after the last record is empty and carries the total | legs |
