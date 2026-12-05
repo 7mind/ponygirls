@@ -60,6 +60,24 @@ class EmbeddingManifestTest extends munit.FunSuite {
     refused(manifest.copy(details=manifest.details.map(_.copy(matryoshka=(1 to EmbeddingManifest.MaxWidths+1).toList))))
     manifest.validate()
   }
+  test("EM: a text that UTF-8 cannot encode is refused: its id would be the id of another text") {
+    val manifest=EmbeddingManifest.parse(listed("valid").head._2)
+    val unpaired=manifest.copy(space=manifest.space.copy(queryPrefix="q\ud800"))
+    assertEquals(unpaired.id,manifest.copy(space=manifest.space.copy(queryPrefix="q?")).id)
+    assertEquals(intercept[RetrievalError](unpaired.validate()).code,"model-identity")
+    assertEquals(intercept[RetrievalError](manifest.copy(details=manifest.details.map(_.copy(runtime="r\udfff"))).validate()).code,"model-identity")
+    manifest.copy(space=manifest.space.copy(queryPrefix="q\ud83d\ude00")).validate()
+  }
+  test("EM: a manifest whose document is beyond the bound is refused, so that every valid manifest can be written and read back") {
+    val manifest=EmbeddingManifest.parse(listed("valid").head._2)
+    val controls="\u0001"*EmbeddingManifest.MaxPrefixLength
+    val wide=manifest.copy(space=manifest.space.copy(queryPrefix=controls,documentPrefix=controls))
+    assert(wide.json.noSpaces.getBytes(UTF_8).length>EmbeddingManifest.MaxBytes)
+    assertEquals(intercept[RetrievalError](wide.validate()).code,"model-identity")
+    val within=manifest.copy(space=manifest.space.copy(queryPrefix="q"*EmbeddingManifest.MaxPrefixLength,documentPrefix="d"*EmbeddingManifest.MaxPrefixLength))
+    within.validate()
+    assertEquals(EmbeddingManifest.parse(within.json.noSpaces),within)
+  }
   test("EM: the text an id is the hash of has only the escapes JSON requires, so that any JSON writer reproduces it") {
     val space=EmbeddingSpace("m\u00e4","r",8,true,"q\t\"\\\n\u0001\u2028","d\u6587","cosine")
     assertEquals(space.json.noSpaces,"[\"embedding-space-v2\",\"m\u00e4\",\"r\",8,true,\"q\\t\\\"\\\\\\n\\u0001\u2028\",\"d\u6587\",\"cosine\"]")
