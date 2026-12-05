@@ -4,7 +4,7 @@ import ponygirls.retrieval.*
 import ponygirls.runtime.{JdbcFailure,RuntimeFailure,ServerTimeout}
 import ponygirls.storage.StorageFailure
 import cats.effect.IO
-import java.sql.Connection
+import java.sql.{Connection,ResultSet}
 import java.time.OffsetDateTime
 import scala.concurrent.duration.FiniteDuration
 
@@ -35,14 +35,19 @@ import scala.concurrent.duration.FiniteDuration
   * the readings in one statement; a row that another transaction stored in between is met by the table's key, and
   * is `conflict` as well. A writer is one process's loop, which records its minutes one after another.
   *
-  * '''Reads''' bring the rows together in the database, in two statements a range: one for every series, one for
-  * the histograms' counts. A point's histogram is added place by place; a gauge of the store takes of each minute
-  * the reading of the first writer by the codes of its id's characters (`COLLATE "C"`).
+  * '''Reads''' bring the rows together in the database, a range in one statement of two parts: every series of
+  * each point, and the histograms' counts of each point place by place. One statement reads one state of the
+  * table at every isolation level, whoever began the transaction: every number of a `read`, of a `readHours` and of
+  * the hour a `settle` stores is of the same committed state, and a histogram's counts add up to its observations
+  * whatever another writer commits meanwhile. A read takes no lock that a writer, a settling or an expiry waits
+  * for. A gauge of the store takes of each minute the reading of the first writer by the codes of its id's
+  * characters (`COLLATE "C"`).
   *
   * '''Hours are settled one after another.''' `settle` takes an advisory lock of two keys until the transaction ends
   * ([[PostgresModelReadings.SettleLockClass]] and `hashtext` of the hours' table's name, `:` and the namespace's
   * key: PostgreSQL's key space of [[PostgresManifestLedger]]'s lock, under another first key), looks for a row of the
-  * hour after it has the lock, and inserts what a read of the hour's sixty minutes as one point answers. Under read
+  * hour after it has the lock, and inserts what a read of the hour's sixty minutes as one point answers: one state
+  * of those minutes, and a minute committed after it is in no number of the hour. Under read
   * committed the second of two transactions that settle one hour sees the first's rows and writes nothing; under an
   * isolation level whose statements read the state at the transaction's start it fails by the table's key, and
   * nothing of it exists.
@@ -94,20 +99,24 @@ final class PostgresModelReadings private[postgres](val tables: PostgresModelRea
         AND coalesce((SELECT bool_and(b IS NOT NULL AND b>=0 AND b<=$Max) AND sum(b)=m.value FROM unnest(m.buckets) b),m.value=0)
         AND (cardinality(m.buckets)=0 OR m.buckets[array_upper(m.buckets,1)]>0)
       ELSE m.total=0 AND cardinality(m.buckets)=0 END"""
-  /** Of each point and series of a range of minutes: the readings added, the greatest minute's sum over its
-    * writers, the reading of the first writer of the latest minute and the greatest such reading, the minutes, the
-    * greatest reading of each minute added, the totals added, and whether every row is well formed. Parameters:
-    * the range's first minute, the step, the histograms' names, the namespace, the range. */
-  private val minutesSql = s"""SELECT (g.minute-?)/? AS point,g.series,sum(g.added),max(g.added),(array_agg(g.chosen ORDER BY g.minute DESC))[1],max(g.chosen),count(*),sum(g.most),sum(g.total),bool_and(g.ok)
+  /** A range of minutes in one statement, which reads one state of the table. Its rows of the part [[SeriesPart]]
+    * are of each point and series: the readings added, the greatest minute's sum over its writers, the reading of
+    * the first writer of the latest minute and the greatest such reading, the minutes, the greatest reading of each
+    * minute added, the totals added, and whether every row is well formed. Its rows of the part [[CountsPart]] are
+    * of each point, series and place: the counts added; only a row that has counts is opened for them, and most
+    * rows are of series that have none. Parameters: for the first part the range's first minute, the step, the
+    * histograms' names, the namespace and the range; for the second the first minute, the step, the namespace and
+    * the range. */
+  private val minutesSql = s"""SELECT $SeriesPart,(g.minute-?)/?,g.series,sum(g.added),max(g.added),(array_agg(g.chosen ORDER BY g.minute DESC))[1],max(g.chosen),count(*),sum(g.most),sum(g.total),bool_and(g.ok),
+      NULL::bigint,NULL::numeric
     FROM (SELECT m.minute,m.series,sum(m.value) AS added,(array_agg(m.value ORDER BY m.writer COLLATE "C"))[1] AS chosen,max(m.value) AS most,sum(m.total) AS total,
         bool_and(coalesce($minuteWellFormed,false)) AS ok
       FROM $minutes m WHERE m.namespace=? AND m.minute>=? AND m.minute<? GROUP BY m.minute,m.series) g
-    GROUP BY 1,g.series"""
-  /** Of each point, series and place of a range of minutes: the counts added. Only a row that has counts is
-    * opened: most rows are of series that have none. */
-  private val minuteCountsSql = s"""SELECT (m.minute-?)/? AS point,m.series,b.place,sum(b.count)
+    GROUP BY 2,g.series
+    UNION ALL
+    SELECT $CountsPart,(m.minute-?)/?,m.series,${List.fill(MinuteNumbers)("NULL").mkString(",")},b.place,sum(b.count)
     FROM $minutes m CROSS JOIN LATERAL unnest(m.buckets) WITH ORDINALITY AS b(count,place)
-    WHERE m.namespace=? AND m.minute>=? AND m.minute<? AND cardinality(m.buckets)>0 GROUP BY 1,m.series,b.place"""
+    WHERE m.namespace=? AND m.minute>=? AND m.minute<? AND cardinality(m.buckets)>0 GROUP BY 2,m.series,b.place"""
   /** Whether a row of the hours, `h`, is one `settle` writes. Parameters: the names of the histograms, of the
     * gauges of the store, of the gauges of a process, and the presence's name; every other series is a counter. */
   private val hourWellFormed = s"""h.value>=0 AND h.greatest>=0 AND h.minutes>=0 AND h.total>=0 AND coalesce(array_ndims(h.buckets),1)=1 AND
@@ -118,59 +127,66 @@ final class PostgresModelReadings private[postgres](val tables: PostgresModelRea
         WHEN h.series=ANY(string_to_array(?,',')) THEN h.value=0 AND h.minutes=0 AND h.total=0 AND cardinality(h.buckets)=0
         WHEN h.series=? THEN h.greatest=0 AND h.total=0 AND cardinality(h.buckets)=0 AND h.minutes>=1 AND h.minutes<=${ModelReadings.MinutesAnHour}
         ELSE h.greatest=0 AND h.minutes=0 AND h.total=0 AND cardinality(h.buckets)=0 END"""
-  /** Of each point and series of a range of hours: the values added, the greatest `greatest`, the value of the
-    * latest hour, the minutes added, the totals added, and whether every row is well formed. */
-  private val hoursSql = s"""SELECT (h.hour-?)/? AS point,h.series,sum(h.value),max(h.greatest),(array_agg(h.value ORDER BY h.hour DESC))[1],sum(h.minutes),sum(h.total),
-      bool_and(coalesce($hourWellFormed,false))
-    FROM $hours h WHERE h.namespace=? AND h.hour>=? AND h.hour<? GROUP BY 1,h.series"""
-  private val hourCountsSql = s"""SELECT (h.hour-?)/? AS point,h.series,b.place,sum(b.count)
+  /** A range of hours in one statement, as [[minutesSql]] is of minutes. Its rows of the part [[SeriesPart]] are of
+    * each point and series: the values added, the greatest `greatest`, the value of the latest hour, the minutes
+    * added, the totals added, and whether every row is well formed; those of the part [[CountsPart]] the counts
+    * added of each point, series and place. */
+  private val hoursSql = s"""SELECT $SeriesPart,(h.hour-?)/?,h.series,sum(h.value),max(h.greatest),(array_agg(h.value ORDER BY h.hour DESC))[1],sum(h.minutes),sum(h.total),
+      bool_and(coalesce($hourWellFormed,false)),NULL::bigint,NULL::numeric
+    FROM $hours h WHERE h.namespace=? AND h.hour>=? AND h.hour<? GROUP BY 2,h.series
+    UNION ALL
+    SELECT $CountsPart,(h.hour-?)/?,h.series,${List.fill(HourNumbers)("NULL").mkString(",")},b.place,sum(b.count)
     FROM $hours h CROSS JOIN LATERAL unnest(h.buckets) WITH ORDINALITY AS b(count,place)
-    WHERE h.namespace=? AND h.hour>=? AND h.hour<? AND cardinality(h.buckets)>0 GROUP BY 1,h.series,b.place"""
+    WHERE h.namespace=? AND h.hour>=? AND h.hour<? AND cardinality(h.buckets)>0 GROUP BY 2,h.series,b.place"""
 
   private final class View(c: Connection) extends ModelReadings {
     private def transaction(): Unit = RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
-    /** The counts of the histograms of a range, by point and series: each a vector in the order of the places. */
-    private def counts(sql: String,from: Long,until: Long,step: Int): Map[(Long,String),Vector[Long]] =
-      rows(c,sql,from,step,ns,from,until)(r => (r.getLong(1),r.getString(2),r.getInt(3),exact(r.getBigDecimal(4)))).groupMap(row => (row._1,row._2))(row => row._3 -> row._4).map { (of,places) =>
+    /** What one statement answered of a range, as points: each row of the part [[SeriesPart]] as `series` reads
+      * it, with the counts of its point and series from the rows of the part [[CountsPart]], whose place and count
+      * are the two columns after the first part's `numbers`. Points in the order of their starts, and those of one
+      * start in the order of [[Series.all]]. */
+    private def ranged(sql: String,numbers: Int,from: Long,step: Int,parameters: List[Value])(series: ResultSet => Found): List[Point] = {
+      val (place,counted)=(FirstNumber+numbers,FirstNumber+numbers+1)
+      val parts=rows(c,sql,parameters*) { r =>
+        if(r.getInt(PartColumn)==SeriesPart) Left(series(r)) else Right((r.getLong(PointColumn),r.getString(SeriesColumn),r.getInt(place),exact(r.getBigDecimal(counted))))
+      }
+      // The counts of the histograms, by point and series: each a vector in the order of the places.
+      val counts: Map[(Long,String),Vector[Long]] = parts.collect { case Right(count) => count }.groupMap(row => (row._1,row._2))(row => row._3 -> row._4).map { (of,places) =>
         val held=places.toMap
         of -> trimmed(Vector.tabulate(places.map(_._1).max)(place => held.getOrElse(place+1,0L)))
       }
-    /** The stored minutes of a range as points: what [[ModelHistory.read]] answers, and what [[settle]] stores of
-      * an hour. A row is read while the statement's result stands on it; a histogram's counts join it afterwards. */
-    private def gathered(from: Long,until: Long,step: Int): List[Point] = {
-      val found=rows(c,minutesSql,from,step,HistogramNames,ns,from,until) { r =>
-        val series=known(r.getString(2))
-        if(!r.getBoolean(10)) fault("a stored model reading is not of its series' kind or outside its bounds")
-        val held: Vector[Long] => Aggregate = series.kind match {
-          case SeriesKind.Counter => val sum=exact(r.getBigDecimal(3)); _ => Aggregate.Count(sum)
-          case SeriesKind.ProcessGauge => val peak=exact(r.getBigDecimal(4)); _ => Aggregate.Peak(peak)
-          case SeriesKind.StoreGauge => val (last,greatest)=(r.getLong(5),r.getLong(6)); _ => Aggregate.Level(last,greatest)
-          case SeriesKind.Histogram => val (observations,total)=(exact(r.getBigDecimal(3)),exact(r.getBigDecimal(9))); buckets => Aggregate.Spread(observations,total,buckets)
-          case SeriesKind.Presence => val (stored,seconds)=(r.getLong(7),exact(r.getBigDecimal(8))); _ => Aggregate.Covered(Math.toIntExact(stored),seconds)
-        }
-        Found(r.getLong(1),series,held)
-      }
-      ordered(found,if(found.exists(_.series.kind==SeriesKind.Histogram)) counts(minuteCountsSql,from,until,step) else Map.empty,from,step)
+      parts.collect { case Left(row) => row }.sortBy(row => (row.point,Series.place(row.series)))
+        .map(row => Point(from+row.point*step,row.series,row.held(counts.getOrElse((row.point,row.series.name),Vector.empty))))
     }
-    /** The settled hours of a range as points ([[ModelHistory.readHours]]). */
-    private def joined(from: Long,until: Long,step: Int): List[Point] = {
-      val found=rows(c,hoursSql,from,step,HistogramNames,StoreGaugeNames,ProcessGaugeNames,Series.RecorderMinute.name,ns,from,until) { r =>
-        val series=known(r.getString(2))
-        if(!r.getBoolean(8)) fault("an hour's row of model readings is not of its series' kind or outside its bounds")
+    /** The stored minutes of a range as points, of one state of the table: what [[ModelHistory.read]] answers, and
+      * what [[settle]] stores of an hour. */
+    private def gathered(from: Long,until: Long,step: Int): List[Point] =
+      ranged(minutesSql,MinuteNumbers,from,step,List[Value](from,step,HistogramNames,ns,from,until,from,step,ns,from,until)) { r =>
+        val series=known(r.getString(SeriesColumn))
+        if(!r.getBoolean(11)) fault("a stored model reading is not of its series' kind or outside its bounds")
         val held: Vector[Long] => Aggregate = series.kind match {
-          case SeriesKind.Counter => val sum=exact(r.getBigDecimal(3)); _ => Aggregate.Count(sum)
-          case SeriesKind.ProcessGauge => val peak=r.getLong(4); _ => Aggregate.Peak(peak)
-          case SeriesKind.StoreGauge => val (last,greatest)=(r.getLong(5),r.getLong(4)); _ => Aggregate.Level(last,greatest)
-          case SeriesKind.Histogram => val (observations,total)=(exact(r.getBigDecimal(3)),exact(r.getBigDecimal(7))); buckets => Aggregate.Spread(observations,total,buckets)
-          case SeriesKind.Presence => val (stored,seconds)=(exact(r.getBigDecimal(6)),exact(r.getBigDecimal(3))); _ => Aggregate.Covered(Math.toIntExact(stored),seconds)
+          case SeriesKind.Counter => val sum=exact(r.getBigDecimal(4)); _ => Aggregate.Count(sum)
+          case SeriesKind.ProcessGauge => val peak=exact(r.getBigDecimal(5)); _ => Aggregate.Peak(peak)
+          case SeriesKind.StoreGauge => val (last,greatest)=(r.getLong(6),r.getLong(7)); _ => Aggregate.Level(last,greatest)
+          case SeriesKind.Histogram => val (observations,total)=(exact(r.getBigDecimal(4)),exact(r.getBigDecimal(10))); buckets => Aggregate.Spread(observations,total,buckets)
+          case SeriesKind.Presence => val (stored,seconds)=(r.getLong(8),exact(r.getBigDecimal(9))); _ => Aggregate.Covered(Math.toIntExact(stored),seconds)
         }
-        Found(r.getLong(1),series,held)
+        Found(r.getLong(PointColumn),series,held)
       }
-      ordered(found,if(found.exists(_.series.kind==SeriesKind.Histogram)) counts(hourCountsSql,from,until,step) else Map.empty,from,step)
-    }
-    /** Points in the order of their starts, and those of one start in the order of [[Series.all]]. */
-    private def ordered(found: List[Found],buckets: Map[(Long,String),Vector[Long]],from: Long,step: Int): List[Point] =
-      found.sortBy(row => (row.point,Series.place(row.series))).map(row => Point(from+row.point*step,row.series,row.held(buckets.getOrElse((row.point,row.series.name),Vector.empty))))
+    /** The settled hours of a range as points, of one state of the table ([[ModelHistory.readHours]]). */
+    private def joined(from: Long,until: Long,step: Int): List[Point] =
+      ranged(hoursSql,HourNumbers,from,step,List[Value](from,step,HistogramNames,StoreGaugeNames,ProcessGaugeNames,Series.RecorderMinute.name,ns,from,until,from,step,ns,from,until)) { r =>
+        val series=known(r.getString(SeriesColumn))
+        if(!r.getBoolean(9)) fault("an hour's row of model readings is not of its series' kind or outside its bounds")
+        val held: Vector[Long] => Aggregate = series.kind match {
+          case SeriesKind.Counter => val sum=exact(r.getBigDecimal(4)); _ => Aggregate.Count(sum)
+          case SeriesKind.ProcessGauge => val peak=r.getLong(5); _ => Aggregate.Peak(peak)
+          case SeriesKind.StoreGauge => val (last,greatest)=(r.getLong(6),r.getLong(5)); _ => Aggregate.Level(last,greatest)
+          case SeriesKind.Histogram => val (observations,total)=(exact(r.getBigDecimal(4)),exact(r.getBigDecimal(8))); buckets => Aggregate.Spread(observations,total,buckets)
+          case SeriesKind.Presence => val (stored,seconds)=(exact(r.getBigDecimal(7)),exact(r.getBigDecimal(4))); _ => Aggregate.Covered(Math.toIntExact(stored),seconds)
+        }
+        Found(r.getLong(PointColumn),series,held)
+      }
 
     def record(writer: String,minute: Long,readings: List[Reading]): Unit = {
       transaction()
@@ -279,6 +295,19 @@ object PostgresModelReadings {
   private val NoMinutes = 0
   private val Written = "the writer has readings of that minute"
   private val NameSeparator = ","
+  /** The two parts of a statement that brings a range together, by its first column: a row of a point and series,
+    * and a row of a point, series and place of a histogram's counts. Both parts begin with the part, the point and
+    * the series; then come the first part's numbers, as many as the range's statement has, and the second part's
+    * place and count. */
+  private val SeriesPart = 0
+  private val CountsPart = 1
+  private val PartColumn = 1
+  private val PointColumn = 2
+  private val SeriesColumn = 3
+  private val FirstNumber = 4
+  /** The numbers of a row of the first part: of minutes eight, of hours six. */
+  private val MinuteNumbers = 8
+  private val HourNumbers = 6
   private def names(kind: SeriesKind): String = Series.all.filter(_.kind==kind).map(_.name).mkString(NameSeparator)
   private val HistogramNames = names(SeriesKind.Histogram)
   private val StoreGaugeNames = names(SeriesKind.StoreGauge)
