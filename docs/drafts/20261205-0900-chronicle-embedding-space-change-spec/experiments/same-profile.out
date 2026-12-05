@@ -1,16 +1,32 @@
-== the registered embedding spaces of each annotation identity
-         policy         | annotation_model | registered_spaces 
-------------------------+------------------+-------------------
- ContextAwareProblemsV1 | am               |                 1
- ContextAwareProblemsV1 | other            |                 1
+== one profile of the annotation identity: the registry
+         policy         | annotation_model | profiles | registered_spaces 
+------------------------+------------------+----------+-------------------
+ ContextAwareProblemsV1 | am               |        1 |                 1
+ ContextAwareProblemsV1 | other            |        1 |                 1
 (2 rows)
 
 == a job of the own profile of its publication (the queued job of revision 3 of own, P1), window by window
- window |          the_published_generation_holds_it_as           | the_release_before_u7_takes_and_u7_now |                            the_third_version_took_by_position                             
---------+---------------------------------------------------------+----------------------------------------+-------------------------------------------------------------------------------------------
-      0 | a row with a content key                                | the row of own revision 2 window 0     | not asked: no reference there
-      1 | a row without a content key                             | nothing: the annotation model decides  | not asked: no reference there
-      2 | a reference to a row with a content key                 | the row of own revision 1 window 2     | the row of revision 1 window 2: readable
-      3 | a reference to a row without a content key (review A-3) | nothing: the annotation model decides  | the row of revision 1 window 3: a reference that the release before U7 ends its server on
+ window |          the_published_generation_holds_it_as           | the_release_before_u7_takes_and_u7_now |                            the_third_version_took_by_position                             | a_lookup_over_every_profile_of_the_identity_would_take 
+--------+---------------------------------------------------------+----------------------------------------+-------------------------------------------------------------------------------------------+--------------------------------------------------------
+      0 | a row with a content key                                | the row of own revision 2 window 0     | not asked: no reference there                                                             | the row of revision 2 P1 window 0: readable
+      1 | a row without a content key                             | nothing: the annotation model decides  | not asked: no reference there                                                             | nothing
+      2 | a reference to a row with a content key                 | the row of own revision 1 window 2     | the row of revision 1 window 2: readable                                                  | the row of revision 1 P1 window 2: readable
+      3 | a reference to a row without a content key (review A-3) | nothing: the annotation model decides  | the row of revision 1 window 3: a reference that the release before U7 ends its server on | nothing
+(4 rows)
+
+== two profiles of one policy and descriptor on one space (P1 and P1b): the registry
+         policy         | annotation_model | profiles | registered_spaces 
+------------------------+------------------+----------+-------------------
+ ContextAwareProblemsV1 | am               |        2 |                 1
+ ContextAwareProblemsV1 | other            |        1 |                 1
+(2 rows)
+
+== the same job, window by window: the release before U7 takes the same rows, and so does U7
+ window |          the_published_generation_holds_it_as           | the_release_before_u7_takes_and_u7_now |                            the_third_version_took_by_position                             |                    a_lookup_over_every_profile_of_the_identity_would_take                     
+--------+---------------------------------------------------------+----------------------------------------+-------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------
+      0 | a row with a content key                                | the row of own revision 2 window 0     | not asked: no reference there                                                             | the row of revision 2 P1 window 0: readable
+      1 | a row without a content key                             | nothing: the annotation model decides  | not asked: no reference there                                                             | the row of revision 2 P1b window 1: a reference that the release before U7 ends its server on
+      2 | a reference to a row with a content key                 | the row of own revision 1 window 2     | the row of revision 1 window 2: readable                                                  | the row of revision 1 P1 window 2: readable
+      3 | a reference to a row without a content key (review A-3) | nothing: the annotation model decides  | the row of revision 1 window 3: a reference that the release before U7 ends its server on | nothing
 (4 rows)
 
