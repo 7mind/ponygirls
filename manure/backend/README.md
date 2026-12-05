@@ -437,7 +437,8 @@ The accounts are built; an artifact's rows are next (S2-M2b).
   work runs once, inside the root lease; the root is validated when the work begins and, in a unit that may write,
   once more when the work has returned, before the unit's block is sent. Every unit is submitted to the engine alone.
   What a unit read and wrote of the store's own rows is kept for the unit and no longer (`UnitRows`): a row is asked
-  of the store once, several keys and ranges are one statement, and a write of the unit replaces what the unit read.
+  of the store once, whether a key or a range returned it, several keys and ranges are one statement, and a write of
+  the unit replaces what the unit read. A range itself is a statement each time it is asked.
 - **A unit that runs holds its caller**, as a transaction of PostgreSQL cannot be left once it runs. A caller that is
   cancelled while its unit waits in the engine's queue withdraws it, and the unit never runs. One that is cancelled
   once its unit runs is let go when the unit has been answered and not before: so the gate that the caller holds for
@@ -457,7 +458,10 @@ The accounts are built; an artifact's rows are next (S2-M2b).
   (`StoreAuthTxn`, `StoreAuthReads`) over the account library's storage of the unit's view
   (`shared/service-auth-clickhouse`: `ClickHouseAccounts.writing`, `reading`), under the standard rules, as on
   PostgreSQL: the account rows are read and written at the unit's head and are in the unit's one block with its other
-  rows. To ask a unit that may write for its accounts is a use of the unit: the fence is judged first. The creators'
+  rows. To ask a unit that may write for its accounts is a use of the unit: the fence is judged first. A unit whose
+  bring-up of the accounts was refused (account kinds that another layout wrote) commits nothing, also where its work
+  kept the refusal to itself. The account rows are not kept for the unit as the store's own are: each judgement of a
+  credential reads them again. The creators'
   part of the identity history of the imperative accounts is `CreatorCheck`: one statement with `LIMIT 1` over
   `manure.listed` at the unit's snapshot, by the place of the creator in that kind's `a1` (the design's 3.2); the
   storage of the artifacts writes those rows, and none exists before.
@@ -466,7 +470,9 @@ The accounts are built; an artifact's rows are next (S2-M2b).
   rows when its work has returned); one that reads rows by their keys, 2 (the fence's rows ride); one that writes,
   4 (the opening read, the fence's rows, the block, its read-back); a unit that only reads a row, 2. The creator
   check is 2 more: the statement, and the floor's statement that the engine sends after a statement of an adapter's
-  own. The first unit of a process that may write pays the writer's registration once.
+  own. The first unit of a process that may write pays the writer's registration once. A credential judged through
+  the accounts is 3 or 4 statements more, and in a unit that may write it is the unit's first use where the body
+  judges its credential first, as the service's bodies do: the fence's two rows are then a statement of their own.
 - **Where a unit cannot equal PostgreSQL's**: it is bounded as a whole (the engine's 60 s from its opening read, the
   work and its file work included: `unit-too-long`, with nothing of the unit existing) and changes one block of rows
   at the most; its work holds the engine's one queue of writers, where a unit of PostgreSQL waits at the advisory
@@ -586,7 +592,8 @@ write and at each kind of first use, the lease of both kinds around the work, th
 caller cancelled after its unit opened a file, what a unit keeps of its rows with the statements counted, the
 unit's bound on a clock the case moves, a refusal of the engine's queue), `ClickHouseStartupSuite` the start-up port
 (what `migrate` and `initialize` prepare, the fence by what each kind of start accepted, the root replaced while
-the unit prepares, a start cancelled inside its unit, an index it cannot lay out) and `ClickHouseUnitAccountsSuite`
+the unit prepares, the lease held at each statement of the preparations, a start cancelled inside its unit, an index
+it cannot lay out) and `ClickHouseUnitAccountsSuite`
 the accounts in the unit and the creator check. `RootBindingClickHouseServingSuite` runs the contract's twelve cases
 on the start-up port of a serving storage as well (`ClickHouseServingLeg`). In these no case is decided by real
 time: a wait for the other side of a case has a guard of 20 s, as the engine's suites' waits have, which fails a
