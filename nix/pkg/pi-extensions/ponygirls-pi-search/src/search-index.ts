@@ -1,12 +1,12 @@
 import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite';
 import { chunksOf } from './chunks.ts';
 import { IndexDirectoryNotNameable, IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal } from './errors.ts';
 import { literalForm, trigramExpression } from './literal.ts';
 import {
   DELETE_VECTORS_OF_KEY, DELETE_VECTORS_OF_OTHER_DIGESTS, INSERT_HIGHEST_VECTOR_ID, INSERT_VECTOR_VERSION, SELECT_HIGHEST_VECTOR_ID, SELECT_VECTOR_VERSION,
-  VECTOR_FORM_VERSION, VECTOR_SCHEMA, VECTOR_TABLE_PREFIX,
+  VECTOR_FORM_VERSION, VECTOR_GRAPH_SCHEMA, VECTOR_GRAPH_TABLE, VECTOR_SCHEMA, VECTOR_TABLE_PREFIX,
 } from './vectors/schema.ts';
 import { indexBody, wordExpression } from './word-tokens.ts';
 
@@ -123,14 +123,16 @@ function recordedVectorVersions(database: DatabaseSync, tables: readonly string[
   return { vectorForm: integer(row, 'stored_form'), chunkRule: integer(row, 'chunk_rule') };
 }
 
-/** Which of the two halves of a database are of `versions`. */
-function currentHalves(database: DatabaseSync, versions: IndexVersions): { readonly text: boolean; readonly vectors: boolean } {
+/** Which of the two halves of a database are of `versions`, and whether it has the table that records the graph
+ *  files, which an index made before there were graphs has not. */
+function currentHalves(database: DatabaseSync, versions: IndexVersions): { readonly text: boolean; readonly vectors: boolean; readonly graphRecords: boolean } {
   const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => text(row, 'name'));
   const texts = recordedTextVersions(database, tables);
   const vectors = recordedVectorVersions(database, tables);
   return {
     text: texts !== null && texts.format === versions.format && texts.wordRule === versions.wordRule && texts.chunkRule === versions.chunkRule,
     vectors: vectors !== null && vectors.vectorForm === versions.vectorForm && vectors.chunkRule === versions.chunkRule,
+    graphRecords: tables.includes(VECTOR_GRAPH_TABLE),
   };
 }
 
@@ -188,10 +190,11 @@ function databaseIn(directory: string): string {
 
 /** Opens the index of `directory` (null: in memory) for code of `versions`; `openSearchIndex` gives the current ones. */
 export function openSearchIndexOfVersions(directory: string | null, versions: IndexVersions): SearchIndex {
-  const database = new DatabaseSync(directory === null ? IN_MEMORY : databaseIn(directory), { timeout: BUSY_TIMEOUT_MILLISECONDS });
+  const file = directory === null ? null : databaseIn(directory);
+  const database = new DatabaseSync(file === null ? IN_MEMORY : file, { timeout: BUSY_TIMEOUT_MILLISECONDS });
   try {
-    if (directory !== null) database.exec(FILE_SETTINGS);
-    const current = (): boolean => { const halves = currentHalves(database, versions); return halves.text && halves.vectors; };
+    if (file !== null) database.exec(FILE_SETTINGS);
+    const current = (): boolean => { const halves = currentHalves(database, versions); return halves.text && halves.vectors && halves.graphRecords; };
     // Read first: opening an index that is current must not wait for another connection's write transaction.
     if (!current()) {
       inTransaction(database, 'IMMEDIATE', () => {
@@ -208,10 +211,12 @@ export function openSearchIndexOfVersions(directory: string | null, versions: In
           database.exec(VECTOR_SCHEMA);
           database.prepare(INSERT_VECTOR_VERSION).run(versions.vectorForm, versions.chunkRule);
           if (highest !== undefined) database.prepare(INSERT_HIGHEST_VECTOR_ID).run(integer(highest, 'seq'));
+        } else if (!halves.graphRecords) {
+          database.exec(VECTOR_GRAPH_SCHEMA);
         }
       });
     }
-    return new SqliteSearchIndex(database, versions);
+    return new SqliteSearchIndex(database, versions, file === null ? null : dirname(file));
   } catch (error) {
     database.close();
     throw error;
@@ -221,6 +226,8 @@ export function openSearchIndexOfVersions(directory: string | null, versions: In
 /** What the code of the vectors needs of an open index: its connection, and its transactions. */
 export interface Store {
   readonly database: DatabaseSync;
+  /** The real path of the index's directory; null for an index in memory. */
+  readonly directory: string | null;
   /** Runs `body` in a write transaction, or in the one that is open. */
   writing<T>(body: () => T): T;
   /** Runs `body` so that its statements read one state of the database. */
@@ -235,6 +242,7 @@ export function storeOf(index: SearchIndex): Store {
 
 class SqliteSearchIndex implements SearchIndex, Store {
   readonly database: DatabaseSync;
+  readonly directory: string | null;
   private readonly versions: IndexVersions;
   private readonly selectVersions: StatementSync;
   private readonly selectDocument: StatementSync;
@@ -257,8 +265,9 @@ class SqliteSearchIndex implements SearchIndex, Store {
   private readonly wordPageAll: StatementSync;
   private readonly wordPageScoped: StatementSync;
 
-  constructor(database: DatabaseSync, versions: IndexVersions) {
+  constructor(database: DatabaseSync, versions: IndexVersions, directory: string | null) {
     this.database = database;
+    this.directory = directory;
     this.versions = versions;
     this.selectVersions = database.prepare('SELECT format, word_rule, chunk_rule, (SELECT stored_form FROM vector_version) AS vector_form, (SELECT chunk_rule FROM vector_version) AS vector_chunk_rule FROM version');
     this.selectDocument = database.prepare('SELECT id, digest FROM document WHERE key = ?');
