@@ -9,8 +9,9 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * (the vector index of the configured dimensions); `startupCandidateIndexBytes` is the largest heap a start builds the
   * candidate index on; `startupWordRows` and `startupWordHeads` are the most search rows and sources of an archive whose
   * word lists a start builds itself; `startupEmbeddingPartIndexBytes` is the largest heap of accepted work a start
-  * builds the index of the embedding parts on. `identity` is the embedding identity the process is built under, and
-  * `told` receives what the start settled about it with the ledger of adopted manifests (below).
+  * builds the index of the embedding parts on; `startupSearchIndexBytes` is the largest table of search rows a start
+  * builds the vector index of the configured dimensions on. `identity` is the embedding identity the process is built
+  * under, and `told` receives what the start settled about it with the ledger of adopted manifests (below).
   *
   * How the port's guarantees are kept here. The first phase and the last are one transaction each; the middle one, the
   * backfill, is a transaction that checks and can refuse the start, then one committed transaction for each batch of
@@ -44,7 +45,9 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * `conflict`, and leaves nothing; the start made again decides on what it finds. `told` receives the lines of the
   * decision after the whole start succeeded, as `report` receives its own; an adoption that leaves owners on a
   * profile of another embedding space says so in a second line. An earlier release ignores the table. */
-final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) extends ArchiveLifecycle {
+final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) extends ArchiveLifecycle {
+  def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) =
+    this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,Database.startupSearchIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int) =
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,Database.startupEmbeddingPartIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long) = this(db,config,identity,told,startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads)
@@ -92,6 +95,25 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
     Check(index!="invalid","migration-required",s"index ${Database.embeddingPartIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.embeddingPartIndex}; ${Database.embeddingPartIndexBuild};")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_index_checkpoints has $bytes bytes, more than the $inlineBytes a start builds index ${Database.embeddingPartIndex} on; before starting this release, $psql ${Database.embeddingPartIndexBuild};")
+  }
+  /** The vector index of the configured dimensions ([[StoredVector.index]]) is built inside the start's transaction
+    * only over search rows of at most `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing
+    * index, and an invalid one (an interrupted concurrent build) at any size, refuse the start with the operator's psql
+    * commands (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R7). The build evaluates the
+    * index's predicate for every search row, also for a number of dimensions that no row has: that reads each row's
+    * vector, which is stored out of line unless it is short, under a lock that stops every writer of search rows
+    * until the start's transaction ends. So the size measured is the table's with its out-of-line values and without
+    * its indexes (`pg_table_size`); 0 where no start made the table yet. Asked before the start's first migration, so
+    * a refused start has taken no table, and the size is measured before the start's locks, as
+    * [[requireEmbeddingPartIndex]] measures its heap. The index is found by its name and its validity: a valid index
+    * of the name with another definition is not detected. The name is the start's own, and the command of the
+    * refusal builds the definition a start builds ([[StoredVector.indexBuild]]). */
+  private def requireSearchIndex(c: Connection,dimensions: Int,inlineBytes: Long): Unit = {
+    val name=StoredVector.index(dimensions); val build=StoredVector.indexBuild(dimensions)
+    val (index,bytes)=Sql.one(c,"SELECT coalesce((SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index WHERE indexrelid=to_regclass(?)),'missing'),coalesce(pg_table_size(to_regclass('ch_search_chunks')),0)",name)(r => (r.getString(1),r.getLong(2))).get
+    val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
+    Check(index!="invalid","migration-required",s"index $name is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY $name; $build;")
+    Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_search_chunks has $bytes bytes, more than the $inlineBytes a start builds index $name on; before starting this release, $psql $build;")
   }
   /** The word lists (migration 036). Ledger row 36 says that every search row has its list, every head its metadata
     * lists and that [[Database.wordIndex]] is valid. With the row, the index must be there and valid; the migration file
@@ -157,6 +179,8 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
     requireCandidateIndex(c,startupCandidateIndexBytes)
     requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
+    val dimensions=SearchPolicy.dimensions(config)
+    requireSearchIndex(c,dimensions,startupSearchIndexBytes)
     List("001.sql","002.sql","003_index_progress.sql","004_collector_progress.sql","005_static_tokens.sql","006_archive_projection.sql","007_owner_profiles.sql","008_problem_passages.sql","009_transient_security_epoch.sql","010_index_checkpoints.sql","011_context_coverage.sql","012_reindex_cohorts.sql","013_revision_bindings.sql","014_renewable_sessions.sql","015_annotation_attempts.sql","020_persistent_sessions.sql").foreach(migrate(c,_))
     requireRetiredModelIdentityMigrated(c)
     migrate(c,"021_model_identity_retired.sql")
@@ -176,12 +200,13 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"037_embedding_manifests.sql")
     migrate(c,"038_embedding_part_index.sql")
     migrate(c,"039_chunk_vector_nullable.sql")
+    migrate(c,"040_embedding_space_change.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
     AnnotationPartials.supersededAtStart(c)
-    val dimensions=SearchPolicy.dimensions(config)
-    Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ch_search_hnsw_d$dimensions ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec($dimensions)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$dimensions")
+    // Within the bound, or the index is there (requireSearchIndex, above): the build, or nothing.
+    Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ${StoredVector.index(dimensions)} ${StoredVector.indexDefinition(dimensions)}")
     // The ledger of adopted manifests, before the space of the manifest is registered.
     EmbeddingLedger.record(c,identity)
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
