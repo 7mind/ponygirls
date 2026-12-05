@@ -125,18 +125,26 @@ final class Application(archive: SessionReads,rawArchive: RawStore,searchIndex: 
   private def query(access: ReadAccess,q: SearchQuery,scope: SessionScope): IO[SearchResult] = IO.defer {
     SearchPolicy.validateQuery(q,false)
     access.identity.flatMap { identity =>
-      // The refusal of the embedding identity's guard is a leg that cannot be completed; every other failure of a query
-      // embedding leaves as it is.
+      // The two refusals of the embedding identity's guard are a leg that cannot be completed: the hold has a code of its
+      // own, by its type, and an answer refused for its stamp is `unavailable`. Every other failure of a query embedding
+      // leaves as it is.
       val vector = if(q.mode==SearchMode.Lexical) IO.pure(None) else embedder.query(identity.user.id,q.query).map(Some(_))
-        .adaptError { case DomainError("model-identity",_) => DomainError("unavailable",Application.embeddingHeld) }
+        .adaptError {
+          case _: EmbeddingHeld => DomainError("embedding-held",Application.embeddingHeld)
+          case DomainError("model-identity",_) => DomainError("unavailable",Application.embeddingStampRefused)
+        }
       vector.flatMap(v => access.blocking(i => searchIndex.search(i.user.id,q,scope,v,access.budget)))
     }
   }
 }
 object Application {
-  /** What Search answers, `unavailable`, when the embedding of its query is refused by the embedding identity's guard
-    * (`model-identity`: the embedding service reports another manifest than the bound one, or an answer did not carry
-    * the bound manifest's stamp): a semantic or hybrid leg that cannot be completed. Archive search answers every
-    * failed query embedding `unavailable`. */
+  /** What Search answers, with the code `embedding-held`, when the embedding of its query is refused by the hold
+    * ([[EmbeddingHeld]]: the embedding service reports another manifest than the bound one, and nothing was sent). The
+    * server answers no other mode than the one asked; a client may ask again for the lexical one. Archive search
+    * answers every failed query embedding `unavailable`. */
   val embeddingHeld = "semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected"
+  /** What Search answers, `unavailable`, when the answer to the embedding of its query is refused for its stamp
+    * (`model-identity` that is no hold): it says what was observed of that answer and nothing of what the service
+    * reports. */
+  val embeddingStampRefused = "semantic and hybrid search failed: an answer of the embedding service does not carry the stamp of the model the index was built with; word search is not affected"
 }

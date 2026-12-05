@@ -114,7 +114,7 @@ let
   managedRole = {
     enable = true; repository = "example/embedding"; revision = "0123456789abcdef0123456789abcdef01234567"; apiKeyFile = "/run/secrets/embedding-key"; maxModelLength = 8192;
     files = { "config.json" = lib.fixedWidthString 64 "0" ""; "tokenizer_config.json" = lib.fixedWidthString 64 "0" ""; "tokenizer.json" = lib.fixedWidthString 64 "0" ""; "model.safetensors" = lib.fixedWidthString 64 "0" ""; };
-    manifest = { name = "Fixture embedding"; nativeDimensions = 768; matryoshka = [ ]; pooling = "mean"; };
+    manifest = { name = "Fixture embedding"; nativeDimensions = 768; matryoshka = [ ]; pooling = "mean"; runtime = "Fixture runtime"; };
   };
   reportedBesideManagedRole = server { smind.services.chronicle = serverConfig.smind.services.chronicle // { embedding = embeddingAccess // embeddingManifest; models.embedding = managedRole; }; };
   retiredSsd = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.database.ssdTuning = true; });

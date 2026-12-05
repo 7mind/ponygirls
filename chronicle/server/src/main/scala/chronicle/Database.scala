@@ -82,7 +82,7 @@ object Database {
   val embeddingPartIndexBuild = s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $embeddingPartIndex ON ch_index_checkpoints(job_id,run_id,window_ordinal,part) WHERE stage='Embedding'"
   /** The largest ch_index_checkpoints heap a start builds [[embeddingPartIndex]] on, inside its transaction, by the rule
     * of [[startupCandidateIndexBytes]]. The build reads the table's main heap, which holds no accepted value (those are
-    * out of line). A threshold of cost, read before the start's locks. */
+    * out of line). A threshold of cost. */
   val startupEmbeddingPartIndexBytes: Long = 1024L*1024*1024
   /** The GIN index over the word lists of the search rows (migration 036), built by the operator's script or by a start
     * on a small archive. */

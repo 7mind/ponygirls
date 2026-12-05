@@ -57,7 +57,7 @@ embedding model.
 
 **GUCs** (`CandidateSql.configureStatements` and the first pass's scan budget):
 - `hnsw.iterative_scan = strict_order`;
-- `hnsw.ef_search = 200`;
+- `hnsw.ef_search = 1000`;
 - `hnsw.max_scan_tuples = 200000`;
 - `hnsw.scan_mem_multiplier = 4`;
 - the service role's `work_mem` (`--work-mem`, default production's `4MB`).
