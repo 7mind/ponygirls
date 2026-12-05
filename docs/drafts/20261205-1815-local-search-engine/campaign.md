@@ -17,9 +17,10 @@ names: no instruction file of the repository, no conversation.
 | S4 `unit-s4-archive-find.md` | `context_recall`: `find` through the index, and a word mode | Every branch and request the tool accepts today; sessions with and without a file; an index that is empty, partial, lost or failing | An extension that is on by default in every session: a model silently missing archived evidence, or a broken session; nobody reads the code line by line | Deterministic check and two reviewing models with separate questions (the equality with the scan; what happens to a session when the index fails), two rounds at most |
 
 S0 landed as merge `5f4b86a08`; what it established about the addon is `usearch-addon-facts.md`. S1 landed as merge
-`ac10c5280`, S2b1 as merge `cfb0b212a`. Still to be briefed, in this order of dependence: S2c the semantic and hybrid legs with background embedding;
-S3 the Historian tool; S5 the experiment that decides whether archived output is embedded; S6 the Home Manager
-options, the user-service module for the embedding runtime and the status pane.
+`ac10c5280`, S2b1 as merge `cfb0b212a`, S2a with the merge that follows this note's commit. Still to be briefed, in
+this order of dependence: S2c the semantic and hybrid legs with background embedding; S3 the Historian tool; S5
+the experiment that decides whether archived output is embedded; S6 the Home Manager options of the engine and
+the status pane (the user-service module for the embedding runtime is S6b, above).
 
 ## 2. Route to landing
 
