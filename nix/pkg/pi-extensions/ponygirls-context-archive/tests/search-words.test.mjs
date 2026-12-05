@@ -68,6 +68,45 @@ test("words ranks the chunks that hold every word of the query, in any case and 
   f.search.close();
 });
 
+test("the excerpt of a hit stands around the first word or part that the query asks for, as the index cut the chunk", () => {
+  const CONTEXT = 96;
+  const cases = [
+    // A part at the end of a long run: the run begins 300 units before it.
+    { text: "a".repeat(300) + "Needle", query: "needle", word: "Needle" },
+    // A capital sigma that the letters after the full stop keep from being final: the chunk's fold has the word, the word's own fold has another.
+    { text: ".".repeat(150) + "ΟΔΟΣ.Name", query: "οδοσ", word: "ΟΔΟΣ" },
+    // A fold longer than the text: each of these capitals folds to two units.
+    { text: `${"İ".repeat(120)} then the target follows ${"z ".repeat(200)}`, query: "target", word: "target" },
+    // Of two words asked for, the one that stands first, though the query names it last; it is a part of a compound.
+    { text: `${"x ".repeat(200)}parseHTTPResponse(${"y ".repeat(200)}`, query: "response http", word: "HTTP" },
+    // A word that the fold changes, after a capital that folds to two units, inside a compound.
+    { text: `${"- ".repeat(150)}İİ readÉcole ${"- ".repeat(150)}`, query: "école", word: "École" },
+  ];
+  const manager = SessionManager.inMemory();
+  const ids = cases.map(({ text }) => archivedResult(manager, text));
+  const f = searched(manager, 0);
+  f.fill();
+  for (const [number, { text, query, word }] of cases.entries()) {
+    const { hits } = f.words(query);
+    assert.deepEqual(hits.map((hit) => hit.entryId), [ids[number]], query);
+    const at = text.indexOf(word);
+    assert.equal(hits[0].excerpt, text.slice(Math.max(0, at - CONTEXT), Math.min(text.length, at + word.length + CONTEXT)), query);
+    assert.ok(hits[0].excerpt.includes(word));
+    checkHit(f.branch, hits[0]);
+  }
+  // A cut that would land inside a surrogate pair moves past it, and the word stays in the excerpt.
+  const astral = `${"😀".repeat(100)} marker ${"😀".repeat(100)}`;
+  const manager2 = SessionManager.inMemory();
+  archivedResult(manager2, astral);
+  const g = searched(manager2, 0);
+  g.fill();
+  const [hit] = g.words("marker").hits;
+  assert.ok(hit.excerpt.includes(" marker ") && hit.excerpt.isWellFormed());
+  assert.equal(hit.excerpt, astral.slice(astral.indexOf("marker") - CONTEXT + 1, astral.indexOf("marker") + "marker".length + CONTEXT - 1));
+  checkHit(manager2.getBranch(), hit);
+  f.search.close(); g.search.close();
+});
+
 test("words pages by hits; a hit in a later chunk of a long text keeps exact coordinates", () => {
   const manager = SessionManager.inMemory();
   const line = (at) => `entry ${at}: "quoted" \\ value 🎯\n`;

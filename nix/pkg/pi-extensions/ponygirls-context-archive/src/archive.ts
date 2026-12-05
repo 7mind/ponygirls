@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { estimateTokens, type ContextEditableContent, type ProjectedSessionEntry, type SessionBoundaryDraft, type SessionEntry, type SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { parts, runs, words } from "@ponygirls/pi-search";
+import { fold, parts, runs, spaced, words } from "@ponygirls/pi-search";
 
 export const ARCHIVE_TYPE = "ponygirls.context-archive";
 export const RECALL_TOOL = "context_recall";
@@ -413,20 +413,64 @@ const NO_INDEX: FindIndex = {
 function askedWords(query: string): ReadonlySet<string> {
   return new Set(runs(query).flatMap((run) => [...words(run), ...parts(run)]));
 }
-/**
- * Where the excerpt of a ranked chunk is centred: the first run of word characters of the chunk that holds a word
- * of the query, at most as long as a literal query. The index folds a whole chunk and this folds one run, which can
- * differ around a capital sigma: where no run is found, the excerpt begins with the chunk.
- */
-function firstAskedRun(body: string, asked: ReadonlySet<string>): { at: number; length: number } {
-  let from = 0;
-  for (const run of runs(body)) {
-    // Only characters that belong to no word stand between two runs, so the next place of a run's text is the run.
-    const at = body.indexOf(run, from);
-    from = at + run.length;
-    if ([...words(run), ...parts(run)].some((word) => asked.has(word))) return { at, length: Math.min(run.length, MAX_FIND_QUERY_CHARS) };
+/** The span of a source text that one UTF-16 unit of a text derived from it comes from. */
+interface Origin { readonly start: number; readonly end: number }
+/** A text derived from a source text, with the origin of each of its units. */
+interface Derived { readonly text: string; readonly origins: readonly Origin[] }
+
+function asWritten(text: string): Derived {
+  return { text, origins: Array.from({ length: text.length }, (_, at) => ({ start: at, end: at + 1 })) };
+}
+/** The spaced form. `spaced` only ever puts a space between two word characters, so a unit that is not the source's next one is such a space. */
+function spacedForm(source: Derived): Derived {
+  const text = spaced(source.text);
+  const origins: Origin[] = [];
+  let at = 0;
+  for (let unit = 0; unit < text.length; unit++) {
+    if (text.charCodeAt(unit) === source.text.charCodeAt(at)) origins.push(source.origins[at++]);
+    else origins.push({ start: source.origins[at].start, end: source.origins[at].start });
   }
-  return { at: 0, length: 0 };
+  return { text, origins };
+}
+/**
+ * The fold, taken of the whole text as the index takes it. A code point folds to as many units within a text as
+ * alone (what its neighbours decide is which small sigma a capital one becomes), so each unit of the fold is given
+ * the code point it comes from.
+ */
+function foldedForm(source: Derived): Derived {
+  const text = fold(source.text);
+  const origins: Origin[] = [];
+  let at = 0;
+  for (const point of source.text) {
+    const origin = { start: source.origins[at].start, end: source.origins[at + point.length - 1].end };
+    for (let units = fold(point).length; units > 0; units--) origins.push(origin);
+    at += point.length;
+  }
+  if (origins.length !== text.length) throw new Error("Context archive word excerpt: the fold of a text is not the folds of its code points");
+  return { text, origins };
+}
+/** The runs of word characters of a derived text, each with the span of the source it comes from. */
+function* wordSpans(derived: Derived): Generator<Origin & { readonly word: string }> {
+  let from = 0;
+  for (const word of runs(derived.text)) {
+    // Only characters that belong to no word stand between two runs, so the next place of a run's text is the run.
+    const at = derived.text.indexOf(word, from);
+    from = at + word.length;
+    yield { word, start: derived.origins[at].start, end: derived.origins[from - 1].end };
+  }
+}
+/**
+ * Where in a chunk the first word stands that the query asks for, cut as the index cuts a chunk: the words of the
+ * chunk's fold, and the words of the fold of its spaced form. Null where the chunk holds none, which a chunk that
+ * the index ranked for the query cannot be.
+ */
+function firstAsked(chunk: string, asked: ReadonlySet<string>): Origin | null {
+  const written = asWritten(chunk);
+  let first: Origin | null = null;
+  for (const found of [...wordSpans(foldedForm(written)), ...wordSpans(foldedForm(spacedForm(written)))]) {
+    if (asked.has(found.word) && (first === null || found.start < first.start || (found.start === first.start && found.end < first.end))) first = found;
+  }
+  return first;
 }
 
 function findWords(archives: Archive[], verifier: Verifier, index: FindIndex, query: string, offset: number, limit: number) {
@@ -447,10 +491,10 @@ function findWords(archives: Archive[], verifier: Verifier, index: FindIndex, qu
     const chunkEnd = chunkStart + length;
     if (selected === undefined || chunkEnd > selected.text.length) throw new Error(`Context archive index does not match its original: ${archive.record.entryId}`);
     const { text } = selected;
-    const occurrence = firstAskedRun(text.slice(chunkStart, chunkEnd), asked);
-    const at = chunkStart + occurrence.at;
-    let start = Math.max(chunkStart, at - FIND_CONTEXT_CHARS);
-    let end = Math.min(chunkEnd, at + occurrence.length + FIND_CONTEXT_CHARS);
+    const occurrence = firstAsked(text.slice(chunkStart, chunkEnd), asked);
+    if (occurrence === null) throw new Error(`Context archive index does not match its original: ${archive.record.entryId}`);
+    let start = Math.max(chunkStart, chunkStart + occurrence.start - FIND_CONTEXT_CHARS);
+    let end = Math.min(chunkEnd, chunkStart + occurrence.end + FIND_CONTEXT_CHARS);
     // Shrink the excerpt if a cut lands inside a valid surrogate pair, as a literal excerpt does.
     if ((text.codePointAt(start - 1) ?? 0) > 0xffff) start++;
     if ((text.codePointAt(end - 1) ?? 0) > 0xffff) end--;
