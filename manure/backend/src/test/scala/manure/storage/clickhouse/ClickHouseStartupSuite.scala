@@ -37,10 +37,10 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
   /** The real wire, which calls the case before it sends a statement. */
   private final class Tapped(inner: Wire,before: WireRequest => Unit) extends Wire:
     def send(request: WireRequest): WireAnswer = { before(request); inner.send(request) }
-  /** A process whose engine calls `before` ahead of every statement it sends. */
-  private def tapped(before: WireRequest => Unit): Resource[IO,Serving] = for
+  /** A process whose engine calls `before` ahead of every statement it sends, under a lease of `kind`. */
+  private def tapped(kind: RootLeaseKind,before: WireRequest => Unit): Resource[IO,Serving] = for
     owned <- ClickHouseLeg.owned
-    files <- RootDirectories.resource(owned._1.config,true,RootLeaseKind.Shared)
+    files <- RootDirectories.resource(owned._1.config,true,kind)
     engine <- Engines.over(owned._2.database,Engines.Units,new Tapped(owned._2.database.wire(),before))
   yield Serving(owned._1.config,files,owned._2,engine,storage(owned._1.config,files,engine))
   /** Another process on the same store and payload root, with a storage and an engine of its own. */
@@ -138,7 +138,7 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
 
   test("what the start-up port adds to the unit of the binding runs inside the root lease, and the root is validated after it, before the unit's block: a root replaced under its path while the layout of the accounts is read fails the unit, and neither the binding it adopted, nor a layout's row, nor a mark is written") {
     val step = new AtomicReference[() => Unit](() => ())
-    tapped(request => if request.query.contains("param_kind" -> "account.layout") then step.getAndSet(() => ()).apply()).use { s =>
+    tapped(RootLeaseKind.Shared,request => if request.query.contains("param_kind" -> "account.layout") then step.getAndSet(() => ()).apply()).use { s =>
       val path = s.config.dataDir
       val aside = path.resolveSibling("payloads-moved")
       for
@@ -155,6 +155,29 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
         assert(replaced.isInstanceOf[RootReplaced],replaced)
         assertEquals((after._1,after._2.binding),(log,None),"the unit of a start on a replaced root wrote")
         assertEquals(again,Right(()))
+    }.unsafeRunSync()
+  }
+
+  // The case above holds that the root is validated after the preparations; it passes as well where they run when the
+  // lease was given back, since the validation follows them either way (the second review's
+  // startup-preparation-lease-not-pinned). A body of the exclusive lease runs under the lease's own monitor: whether
+  // the thread of the unit holds it is asked at each statement of the preparations, whatever is validated afterwards.
+  test("what the start-up port adds to the unit of the binding runs inside the root lease: with the exclusive lease, the thread of the unit holds the lease when it reads the receipt, the layout of the accounts and the layout of the index, and has given it back when the unit's block is sent") {
+    val lease = new AtomicReference[AnyRef](null)
+    val sent = new CopyOnWriteArrayList[(String,Boolean)]
+    /** The point reads of the unit by their kinds, and its block, each with whether its thread holds the lease. */
+    def note(request: WireRequest): Unit = Option(lease.get).foreach { held =>
+      val query = request.query.toMap
+      val statement = query.get("param_kind").filter(_ => query.contains("param_key"))
+        .orElse(Option.when(query.get("query").contains("INSERT INTO control FORMAT JSONEachRow"))("the block"))
+      statement.foreach(name => sent.add(name -> Thread.holdsLock(held)))
+    }
+    tapped(RootLeaseKind.Exclusive,note).use { s =>
+      for
+        _ <- s.storage.binding.migrate()
+        _ <- IO(lease.set(s.files.lease))
+        _ <- s.storage.binding.initialize(_.adopt(s.own)).guarantee(IO(lease.set(null)))
+      yield assertEquals(sent.asScala.toList,List("manure.root" -> true,"account.layout" -> true,"retrieval.layout" -> true,"the block" -> false))
     }.unsafeRunSync()
   }
 
