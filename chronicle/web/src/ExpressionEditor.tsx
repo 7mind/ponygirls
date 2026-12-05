@@ -30,11 +30,16 @@ export function SyntaxHelp({ extra }: { extra: ReactNode }) {
   return <Popover className="expression-help" label="Search syntax" panelClassName="expression-help-content"><p>Combine terms with <code>AND</code>, <code>OR</code>, <code>NOT</code> and <code>(…)</code> or <code>{'{…}'}</code>. Quote values containing spaces.</p><p><code>project:"chronicle" AND (tag:"architecture" OR tag:"migration")</code></p><p>Modes: <code>mode:lexical</code>, <code>mode:semantic</code>, <code>mode:hybrid</code> (default). Place the mode outside groups: <code>(A OR B) mode:lexical</code>. Unavailable modes return an error, not a fallback.</p><p>Lexical uses case-insensitive literal substring matching in source and metadata. Semantic uses bounded published-chunk candidates; Hybrid also matches whole words, stemmed, in published passages and in metadata such as title, project and branch: a word inside a path, a file name or a camel-case name counts, a part of a word does not. <code>NOT text</code> means outside retrieved candidates, not proof of unrelatedness. Boolean rewrites can change semantic results. Semantic and Hybrid searches use query embeddings; suggestions do not.</p><p><code>producer:</code>, <code>format:</code> and <code>model:</code> match recorded source metadata. <code>agent:main</code> has no recorded subagent ID; <code>agent:subagent</code> has one. <code>yolo-profile:</code> is a case-sensitive recorded source-root claim, not launch attestation.</p>{extra}</Popover>;
 }
 export const conversationPresets = (owner: string) => [{ attribute: 'user', label: 'Mine', value: owner }, { attribute: 'status', label: 'Failed', value: 'failed' }, { attribute: 'status', label: 'Unscheduled', value: 'unscheduled' }, { attribute: 'agent', label: 'Main agents', value: 'main' }, { attribute: 'agent', label: 'Subagents', value: 'subagent' }];
-/** Query bar and shortcut row as one block (Search); Archive composes the parts into its view bar. */
-export function ExpressionEditor({ value, applied, change, submit, disabled, fields, help, completion, compositionChange, composing, submission }: QueryBarProps & { fields: readonly FilterField[]; help: ReactNode }) {
+/**
+ * Query bar and shortcut row as one block (Search); Archive composes the parts into its view bar. `bar` is what the view shows
+ * between the two (Search's counter and List / Cards switch): it stands between them in the document as well, so that the order
+ * of focus is the order on the screen.
+ */
+export function ExpressionEditor({ value, applied, change, submit, disabled, fields, help, bar, completion, compositionChange, composing, submission }: QueryBarProps & { fields: readonly FilterField[]; help: ReactNode; bar: ReactNode }) {
   const input = useRef<HTMLInputElement>(null);
   return <section className="expression-editor" aria-label={submission === 'live' ? 'Archive search' : 'Conversation search'}>
     <QueryBar inputRef={input} label={submission === 'live' ? 'Archive search' : 'Conversation search'} placeholder={LEGACY_PLACEHOLDER} value={value} applied={applied} change={change} submit={submit} disabled={disabled} completion={completion} compositionChange={compositionChange} composing={composing} submission={submission}/>
+    {bar}
     <FilterBar expression={value} change={change} input={input} fields={fields} metadata={false} presets={conversationPresets(completion.owner)} trailing={<div className="sortline"><SyntaxHelp extra={help}/></div>}/>
   </section>;
 }
