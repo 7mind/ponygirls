@@ -511,12 +511,13 @@ directory:
 ```
 
 `embedding` holds the fifteen members of `EmbeddingConfiguration` under their names, a member that is not stated as
-`null`. With the option unset there is no file. The module refuses at evaluation what the reader below would refuse
-of the file it writes, by rules that are the reader's or narrower: a credential file in the Nix store or with a
-reference to it, an address of a shape the module does not take (it takes fewer shapes than a URL parser), a manifest
-address whose scheme, host and port are not written as the operation's are, a bound the client refuses, a declared
-identity outside a manifest's bounds (lengths in bytes, where the client counts UTF-16 units), and a file of more
-than `MAX_SEARCH_SETTINGS_BYTES` bytes.
+`null`. With the option unset there is no file. An evaluation refuses two things: an identity that is stated in
+both ways or in neither, and a credential file that is no absolute path outside the Nix store or that refers to a
+store path. Everything else is checked when the profile is built, by this package: the file that Home Manager links
+is the output of a derivation that reads the written JSON with `readSearchSettings` and gives the result to
+`embeddingService`, without opening the credential file and without a request. A configuration that the reader or
+the client refuses (the shape of an address, a manifest address of another origin, a bound, a declared identity, the
+size of the file) fails the build of the profile, and the build's log has the reason as the table below names it.
 
 ```ts
 import { embeddingService, nodeEmbeddingDependencies, nodeSearchSettingsDependencies, readSearchSettings } from '@ponygirls/pi-search';
@@ -549,13 +550,12 @@ the reader of a Node process. It asks whether anything is at the path of the pat
 there points to, because Home Manager writes the file as a link into the Nix store. It opens what is there without
 waiting and reads only a regular file, so a pipe without a writer is `unreadable` and is not waited for.
 
-`tests/settings.test.ts` holds the reader's cases. Two of them read the files that the evaluation of the option
-produced: the flake check `pi-search-hm-eval` evaluates the module for every configuration it accepts there (a
-reported and a declared identity, addresses of every shape the module takes, and configurations that stand on its
-bounds: a file of exactly `MAX_SEARCH_SETTINGS_BYTES` bytes, a declared identity whose manifest document has exactly
-`MAX_MANIFEST_BYTES` bytes, `MAX_BATCH`) and keeps each settings file with the members as they were set; the flake
-check of this package names that directory in `PI_SEARCH_SETTINGS_FILES`. Those tests fail when the module accepts
-what the reader refuses or the two read a file differently, and without the variable.
+`tests/settings.test.ts` holds the reader's cases. Two of them read the files that the module produced: the flake
+check `pi-search-hm-eval` builds the module's file for a reported and a declared identity and keeps each with the
+members as they were set, and the flake check of this package names that directory in `PI_SEARCH_SETTINGS_FILES`.
+Those tests fail when the module and the reader drift apart, and without the variable. The same flake check shows
+that the file's build fails, with the reason in its log, for three configurations that pass the evaluation: a batch
+above `MAX_BATCH`, a manifest address of another origin, and a declared identity without a model.
 
 ## Semantic and hybrid search
 
