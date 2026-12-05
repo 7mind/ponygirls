@@ -28,7 +28,7 @@ export interface ArchiveContext {
 
 export const DEFAULT_POLICY: Readonly<ArchivePolicy> = {
   highWatermark: 0.7, lowWatermark: 0.5, keepRecentTurns: 6, keepRecentTokens: 16000,
-  minPayloadChars: 4096, minBatchTokens: 4096, maxTargets: 16,
+  minPayloadChars: 4096, minBatchTokens: 4096, maxTargets: 64,
 };
 
 type InputField = { block: number; field: "command" | "content" };
