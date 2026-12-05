@@ -99,7 +99,7 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
         _<-repo.commit(TestSupport.op(key,document=TestSupport.doc(secret)),TestSupport.Bot,TestSupport.Now)
         entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
         delayed=new haystack.storage.ItemRepository {
-          export repo.{revision,history,allCurrent,commit}
+          export repo.{revision,history,allCurrent,commit,find}
           def current(key:domain.ItemKey):IO[Option[domain.StoredItem]]=repo.current(key).flatTap(_=>entered.complete(()).void *> release.get)
         }
         http=server.routes(new ItemService(delayed,(_,_)=>IO.unit),server.retrieval)

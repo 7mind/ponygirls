@@ -229,9 +229,10 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(Wire.encode(ArchiveRow.codecJson,semantic).hcursor.get[Option[String]]("publishedFormat"),Right(Some("ContextAwareProblems")))
     assert(semantic.tags.contains("annotation-work"))
     val hybrid=browse(s,"a",query("successor",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100)).rows.head
-    assertEquals(hybrid.matchedView,Some(ContentView(2,None)))
+    assertEquals(hybrid.matchedView,Some(published))
+    assertEquals(browse(s,"a",query("mode:lexical successor",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100)).rows.head.matchedView,Some(ContentView(2,None)))
     assertEquals(s.archive.messages("a",out.sessionId,0,100,semantic.matchedView).messages.head.text,"antecedent")
-    assertEquals(s.archive.messages("a",out.sessionId,0,100,hybrid.matchedView).messages.head.text,"successor")
+    assertEquals(s.archive.messages("a",out.sessionId,0,100,hybrid.matchedView).messages.head.text,"antecedent")
   }}
 
   test("same Archive kernel preserves every field, Boolean mode, order, exact cursor and all-HEAD count scope") { withStore { s =>
@@ -291,12 +292,13 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     val published=s.archive.session("a",id).view
     s.archive.ingest("a",source(List("new HEAD needle")).copy(source=original.source,expectedRevision=1))
     val result=cards(s,"a",card("needle"))
-    assertEquals(result.page.rows.head.matchedView,Some(ContentView(2,None)))
+    assertEquals(result.page.rows.head.matchedView,Some(published))
     val matches=result.evidence.head.matches
-    assertEquals(matches.map(_.kind),List(ArchiveMatchKind.Literal,ArchiveMatchKind.Semantic))
-    assertEquals(matches.map(_.view),List(ContentView(2,None),published))
-    assertEquals(matches.last.span.messageId,"m1")
-    assertEquals(s.archive.messages("a",id,0,10,Some(matches.last.view)).messages(1).text,"selected semantic chunk")
+    assert(matches.nonEmpty); assert(matches.forall(_.kind==ArchiveMatchKind.Semantic)); assert(matches.forall(_.view==published))
+    assertEquals(matches.head.span.messageId,"m1")
+    assertEquals(s.archive.messages("a",id,0,10,Some(matches.head.view)).messages(1).text,"selected semantic chunk")
+    val literal=cards(s,"a",card("mode:lexical needle"))
+    assertEquals((literal.page.rows.head.matchedView,literal.evidence.head.matches.head.kind,literal.evidence.head.matches.head.view),(Some(ContentView(2,None)),ArchiveMatchKind.Literal,ContentView(2,None)))
     s.retire(published.generationId.get)
     assertEquals(intercept[DomainError](cards(s,"a",card("mode:semantic needle"))).code,"indexed-view-retired")
   }}
@@ -629,6 +631,76 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     // holds, they are pieces of one session, and a window that came short would fail the read.
     val theirs=browse(s,"b",card("mode:semantic needle"))
     assertEquals((theirs.rows.map(_.head.id),theirs.total),(List(foreign),1L))
+  }}
+
+  /** A session of reader a with more pieces than a window holds, each within 0.00001 of the vector `east`: of a piece
+    * published with `far`, no operand's window holds any, so what a hybrid search returns beside this session was
+    * selected by the operand's words. Safe under an approximate vector index: each case that relies on it first asserts
+    * that an operand no text holds returns this session alone. */
+  private def filler(s: ContractStore): UUID = {
+    val session=s.archive.ingest("a",source(List("filler"))).sessionId
+    s.storePublication(claim(s,"a"),List.tabulate(SearchPolicy.candidatesPerLeg+200)(index => IndexedChunk(Chunk(UUID.randomUUID(),session,"synthetic piece","synthetic",Nil,Nil,0.0),List(1.0,(index+1)*0.00001,0.0))))
+    session
+  }
+  private val far=List(-1.0,0.0,0.0)
+  /** By session, the matched view of each row a hybrid or lexical expression selects for reader a beside `filler`. */
+  private def selected(s: ContractStore,filler: UUID,expression: String): Map[UUID,Option[ContentView]] = browse(s,"a",card(expression)).rows.map(row => row.head.id -> row.matchedView).toMap-filler
+  // The operands of the three cases below are single words in small letters that no stemmer changes and no stop list
+  // holds, stored between spaces: what they assert holds under any store's rule of words.
+  test("specified: hybrid finds a word of a published piece and of a head's metadata, and not a part of a word") { withStore { s =>
+    val window=filler(s)
+    val piece=publish(s,"a",source(List("a copper bridge","no amberlight here")),_ => far)
+    val published=s.archive.session("a",piece).view
+    val titled=s.archive.ingest("a",source(List("unrelated")).copy(metadata=Fixtures.snapshot().metadata.copy(title="quartz ledgerbook"))).sessionId
+    assertEquals(selected(s,window,"absent"),Map.empty[UUID,Option[ContentView]],"the window selects the filler alone")
+    assertEquals(selected(s,window,"copper"),Map(piece -> Option(published)),"a piece: the published view")
+    assertEquals(selected(s,window,"quartz"),Map(titled -> Option(ContentView(1,None))),"a metadata value: the head's view")
+    assertEquals((selected(s,window,"amberlight").keySet,selected(s,window,"ledgerbook").keySet),(Set(piece),Set(titled)))
+    assertEquals((selected(s,window,"amber"),selected(s,window,"ledger")),(Map.empty[UUID,Option[ContentView]],Map.empty[UUID,Option[ContentView]]),"a part of a word is no word")
+    val page=browse(s,"a",card("copper"))
+    assertEquals((page.total,page.textScope,page.annChunkLimitPerOperand),(2L,ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg)))
+  }}
+  test("specified: hybrid does not find text that is not published; lexical does") { withStore { s =>
+    // A head without a publication, of a reader whose corpus has no piece at all.
+    val unpublished=s.archive.ingest("b",source(List("a granite memo"))).sessionId
+    assertEquals(browse(s,"b",card("granite")).total,0L)
+    assertEquals(browse(s,"b",card("mode:lexical granite")).rows.map(_.head.id),List(unpublished))
+    // Text newer than a publication, where no window selects the session.
+    val window=filler(s)
+    val original=source(List("an obsidian memo"))
+    val id=publish(s,"a",original,_ => far)
+    val published=s.archive.session("a",id).view
+    s.archive.ingest("a",source(List("a pumice memo")).copy(source=original.source,expectedRevision=1))
+    assertEquals(selected(s,window,"absent"),Map.empty[UUID,Option[ContentView]],"the window selects the filler alone")
+    assertEquals((selected(s,window,"obsidian"),selected(s,window,"pumice")),(Map(id -> Option(published)),Map.empty[UUID,Option[ContentView]]))
+    assertEquals((selected(s,window,"mode:lexical pumice"),selected(s,window,"mode:lexical obsidian")),(Map(id -> Option(ContentView(2,None))),Map.empty[UUID,Option[ContentView]]))
+  }}
+  test("specified: hybrid evidence of a word is a place in a published piece") { withStore { s =>
+    val id=publish(s,"a",source(List("alpha copper","second copper bridge","third")))
+    val published=s.archive.session("a",id).view
+    val result=cards(s,"a",card("copper"))
+    assertEquals(result.page.rows.map(row => row.head.id -> row.matchedView),List(id -> Option(published)))
+    val matches=result.evidence.head.matches
+    // The piece of the lowest ordinal that holds the word, and the bytes of the word in its text.
+    assertEquals(matches.head,ArchiveSourceMatch(published,Span("m0",6,12),ArchiveMatchKind.Literal,"copper",None))
+    assertEquals(s.archive.readMessageContext("a",id,matches.head.view,matches.head.span,4,4).anchor.start,6)
+    // Then semantic pieces, none of them the piece already shown.
+    assert(matches.size<=ArchiveSearchPolicy.maximumMatches)
+    assert(matches.tail.forall(found => found.kind==ArchiveMatchKind.Semantic && found.view==published && found.span.messageId!="m0"),matches.toString)
+    // A piece that begins inside its message: the place is in the message's bytes, moved by the piece's span start.
+    val long="filler "*300+"then a zinc alloy"
+    val second=publish(s,"a",source(List(long)))
+    val place=cards(s,"a",card("zinc")).evidence.find(_.sessionId==second).get.matches.head
+    assertEquals((place.kind,place.span.messageId,new String(long.getBytes(UTF_8).slice(place.span.start,place.span.end),UTF_8)),(ArchiveMatchKind.Literal,"m0","zinc"))
+    assert(place.span.start>Fragments.maxBytes,place.toString)
+    // A published session whose title holds a word that no piece of it holds: the word of the title gives it no place.
+    // Its one piece is in the operand's window, as every piece of a corpus smaller than a window is: a semantic piece.
+    val noted=publish(s,"a",source(List("an unrelated note")).copy(metadata=Fixtures.snapshot().metadata.copy(title="pulsar notes")))
+    assertEquals(cards(s,"a",card("pulsar")).evidence.find(_.sessionId==noted).map(_.matches.map(found => (found.kind,found.view))),Some(List((ArchiveMatchKind.Semantic,s.archive.session("a",noted).view))))
+    // A head that only a metadata value selects has no evidence.
+    val titled=s.archive.ingest("a",source(List("unrelated")).copy(metadata=Fixtures.snapshot().metadata.copy(title="quartz ledgerbook"))).sessionId
+    val byTitle=cards(s,"a",card("quartz"))
+    assertEquals(byTitle.evidence.find(_.sessionId==titled).map(_.matches),Some(Nil))
   }}
 
   test("producerSessions: the sessions a producer's session id names for a reader, heads published or not: the reader's own, the shared ones only when the reader owns none, and none for an id that only sessions the reader may not read carry") { withStore { s =>
