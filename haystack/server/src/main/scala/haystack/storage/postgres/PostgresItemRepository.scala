@@ -45,7 +45,7 @@ final class PostgresProjection(val policy: ProjectionPolicy, val index: Postgres
 
 /** The items in PostgreSQL. A commit is one transaction: the item, its revision, its links, the derived search rows, the
   * projection into the shared retrieval index (where `projection` is given) and the recorded outcome. `indexingPolicy`
-  * binds the free-text atoms of `search` to the accounts' indexing preferences in the same database. */
+  * binds the free-text atoms of `search` and of `find` to the accounts' indexing preferences in the same database. */
 final class PostgresItemRepository(database: JdbcDatabase, projection: Option[PostgresProjection] = None, indexingPolicy: Option[IndexingPolicy] = None) extends ItemRepository {
   import Sql.*
   private val columns = "project_id,item_id,revision,document_text,created_at,created_by,modified_at,modified_by"
@@ -86,7 +86,12 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
     haystack.query.Search.completeChoices(fragment,observed,ids)
   }
   def allCurrent(): IO[Vector[StoredItem]] = database.transaction(c => rows(c, s"SELECT $columns FROM items")(stored))
-  def find(input: haystack.query.FindInput): IO[haystack.query.FindPage] = IO.raiseError(Fault("unavailable", "find is not built on this store"))
+  /** One transaction that only reads at one snapshot: its first statement makes it that, so the nearest sets, the page,
+    * its total and its evidence are of the state the next statement sees, whatever commits meanwhile. */
+  def find(input: haystack.query.FindInput): IO[haystack.query.FindPage] = database.transaction { c =>
+    update(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    PostgresFind.find(c, input, projection.map(_.index.reads(c)), indexingPolicy)
+  }
 
   def initializeProjection():IO[Unit]=projection.fold(IO.unit) { shared=>
     def batch(after:Option[ItemKey]):IO[Vector[ItemKey]]=database.transaction { c=>
