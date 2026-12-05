@@ -2,6 +2,7 @@ package ponygirls.retrieval
 
 import cats.effect.IO
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong,AtomicLongArray}
+import java.util.function.LongBinaryOperator
 import scala.util.control.NonFatal
 
 /** A monotonic clock in nanoseconds: the difference of two readings is a duration, and one reading alone says
@@ -32,6 +33,7 @@ enum AnnotationCallEnd {
 trait AnnotationCall {
   def queued: IO[Unit]
   def started: IO[Unit]
+  def left: IO[Unit]
   def ended(end: AnnotationCallEnd): IO[Unit]
 }
 
@@ -48,16 +50,22 @@ final case class Drained(seconds: Long,readings: List[Reading])
   * was told `queued` before; the request's time when a call that held a slot completes; the total, from `queued` to
   * the end, when a call that was told `queued` completes. A failed or cancelled call has neither a request time nor
   * a total: its time is its deadline's or its failure's, not the model's. In flight are the calls between `started`
-  * and `ended`.
+  * and `left`: a caller tells `left` before its slot is free for another call, so the greatest number in flight is
+  * never more than the caller's slots. A call that is told its end without `left` (a mark that was lost) leaves its
+  * slot there, so that no lost mark keeps a call in flight for ever; a `left` without a `started` is of a call that
+  * was never in flight, and changes nothing.
   *
   * '''What a mark costs.''' A read of the clock, a few atomic additions into arrays made with the recorder, a search
   * among sixty bounds, a lookup among eleven names. It takes no lock, waits for nothing, allocates nothing that
-  * grows with a request, calls no store and writes no log.
+  * grows with a request, calls no store and writes no log: a mark is a plain update of the recorder's own state,
+  * which neither waits nor cancels, as [[EmbeddingTelemetry]] asks of a mark.
   *
   * '''A mark never fails.''' What goes wrong inside one (a clock that throws or runs backwards, a number below
-  * zero, a mark told after the call's end) is caught and counted in [[faults]], and that mark is lost; the calls in
-  * flight stay right whatever was lost. A drain leaves out a reading whose number is beyond what a reading may
-  * hold ([[ModelReadings.MaxValue]]) and counts it the same way: a missing number, never a wrong one.
+  * zero, a mark told out of its order or after the call's end) is caught and counted in [[faults]], and that mark is
+  * lost; the calls in flight stay right whatever was lost. A number that would add up beyond a `Long` stays at the
+  * greatest one and never comes round to a small one. A drain leaves out a reading whose number is beyond what a
+  * reading may hold ([[ModelReadings.MaxValue]]), such a sum among them, and counts it the same way: a missing
+  * number, never a wrong one.
   *
   * '''Nothing of a request is here''': a mark is given a purpose, numbers and a code. */
 final class ModelRecorder(clock: MonotonicNanos) {
@@ -78,12 +86,14 @@ final class ModelRecorder(clock: MonotonicNanos) {
     @volatile private var queuedAt=Option.empty[Long]
     @volatile private var startedAt=Option.empty[Long]
     private val over=new AtomicBoolean
+    /** Whether the call gave back the slot it was counted in flight with. */
+    private val gone=new AtomicBoolean
+    private def add(cell: Int,amount: Long): Unit = { held.accumulateAndGet(cell,amount,Saturating); () }
     private def observe(total: Int,counts: Int,from: Long,until: Long): Unit = {
       val micros=Math.subtractExact(until,from)/NanosAMicro
       require(micros>=0,"a duration below zero")
-      held.addAndGet(total,micros)
-      held.incrementAndGet(counts+DurationBounds.place(micros))
-      ()
+      add(total,micros)
+      add(counts+DurationBounds.place(micros),1L)
     }
     def queued(): Unit = guarded {
       require(!over.get && queuedAt.isEmpty && startedAt.isEmpty,"a mark out of its order")
@@ -97,25 +107,34 @@ final class ModelRecorder(clock: MonotonicNanos) {
       peaks(pair).accumulateAndGet(level,Math.max)
       queuedAt.foreach(observe(WaitTotal,WaitCounts,_,now))
     }
+    def left(): Unit = guarded {
+      require(!over.get,"a mark out of its order")
+      // A call that was never counted in flight has no slot to give back here.
+      if(startedAt.nonEmpty) {
+        require(gone.compareAndSet(false,true),"a mark out of its order")
+        flying(pair).decrementAndGet()
+      }
+    }
     def ended(end: End): Unit = guarded {
       require(over.compareAndSet(false,true),"a mark after the end of its call")
-      // The slot is given back before anything that can go wrong: the calls in flight stay right.
-      startedAt.foreach(_ => flying(pair).decrementAndGet())
+      // A call that was not told `left` gives its slot back here, before anything that can go wrong: the calls in
+      // flight stay right.
+      if(startedAt.nonEmpty && gone.compareAndSet(false,true)) flying(pair).decrementAndGet()
       end match {
         case End.Completed(texts,bytes,inputTokens,outputTokens) =>
           require(texts>=0 && bytes>=0 && inputTokens.forall(_>=0) && outputTokens.forall(_>=0),"a number below zero")
-          held.incrementAndGet(Completed)
-          held.addAndGet(Texts,texts.toLong)
-          held.addAndGet(Bytes,bytes)
-          inputTokens.foreach { tokens => held.addAndGet(InputTokens,tokens); held.incrementAndGet(UsageCalls) }
-          outputTokens.foreach(held.addAndGet(OutputTokens,_))
+          add(Completed,1L)
+          add(Texts,texts.toLong)
+          add(Bytes,bytes)
+          inputTokens.foreach { tokens => add(InputTokens,tokens); add(UsageCalls,1L) }
+          outputTokens.foreach(add(OutputTokens,_))
           if(startedAt.nonEmpty || queuedAt.nonEmpty) {
             val now=clock.read()
             startedAt.foreach(observe(RequestTotal,RequestCounts,_,now))
             queuedAt.foreach(observe(TotalTotal,TotalCounts,_,now))
           }
-        case End.Cancelled => held.incrementAndGet(Cancelled); ()
-        case End.Failed(code) => held.incrementAndGet(Failures+FailureName.of(code).ordinal); ()
+        case End.Cancelled => add(Cancelled,1L)
+        case End.Failed(code) => add(Failures+FailureName.of(code).ordinal,1L)
       }
     }
   }
@@ -130,6 +149,7 @@ final class ModelRecorder(clock: MonotonicNanos) {
       new EmbeddingCall {
         def queued: IO[Unit] = IO(marks.queued())
         def started: IO[Unit] = IO(marks.started())
+        def left: IO[Unit] = IO(marks.left())
         def ended(end: EmbeddingCallEnd): IO[Unit] = IO(marks.ended(end match {
           case EmbeddingCallEnd.Completed(texts,bytes,tokens) => End.Completed(texts,bytes,tokens,None)
           case EmbeddingCallEnd.Cancelled => End.Cancelled
@@ -147,6 +167,7 @@ final class ModelRecorder(clock: MonotonicNanos) {
     new AnnotationCall {
       def queued: IO[Unit] = IO(marks.queued())
       def started: IO[Unit] = IO(marks.started())
+      def left: IO[Unit] = IO(marks.left())
       def ended(end: AnnotationCallEnd): IO[Unit] = IO(marks.ended(end match {
         case AnnotationCallEnd.Completed(inputTokens,outputTokens) => End.Completed(NoTexts,NoBytes,inputTokens,outputTokens)
         case AnnotationCallEnd.Cancelled => End.Cancelled
@@ -169,10 +190,10 @@ final class ModelRecorder(clock: MonotonicNanos) {
       def taken(cell: Int): Long = held.getAndSet(cell,0L)
       def histogram(series: Series,total: Int,counts: Int): Option[Reading] = {
         val places=Vector.tabulate(DurationBounds.counts)(place => taken(counts+place))
-        val observations=places.sum
+        val observations=places.foldLeft(0L)(Saturating.applyAsLong)
         val micros=taken(total)
         // A total whose observation is counted after this drain goes with it: it is put back.
-        if(observations==0L) { if(micros!=0L) held.addAndGet(total,micros); None }
+        if(observations==0L) { if(micros!=0L) { held.accumulateAndGet(total,micros,Saturating); () }; None }
         else Some(Reading(series,observations,micros,places.reverse.dropWhile(_==0L).reverse))
       }
       val counted=counters.flatMap((measure,cell) => Series.call(pair,measure).map(_ -> taken(cell)))++
@@ -201,6 +222,9 @@ object ModelRecorder {
   }
   private val NanosAMicro = 1000L
   private val NanosASecond = 1000000000L
+  /** The sum of two numbers that are not negative, or the greatest `Long` where it would be beyond one: the one
+    * place where a number of the recorder grows. */
+  private val Saturating: LongBinaryOperator = (one,other) => { val sum=one+other; if(sum<0L) Long.MaxValue else sum }
   /** An annotation call sends no texts of an embedding request. */
   private val NoTexts = 0
   private val NoBytes = 0L

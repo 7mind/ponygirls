@@ -126,6 +126,7 @@ class EmbeddingHttpTest extends munit.FunSuite {
         def call(p: EmbeddingPurpose): IO[EmbeddingCall] = IO.pure(new EmbeddingCall {
           def queued: IO[Unit] = queueCount.updateAndGet(_+1).flatMap(n => if(n>=2) twoQueued.complete(()).void else IO.unit)
           def started: IO[Unit] = IO.unit
+          def left: IO[Unit] = IO.unit
           def ended(end: EmbeddingCallEnd): IO[Unit] = events.update(_:+end)
         })
       }
@@ -171,6 +172,7 @@ class EmbeddingHttpTest extends munit.FunSuite {
       private def mark(text: String): IO[Unit] = marks.update(_:+(number->text))
       def queued: IO[Unit] = marks.modify { before => val after=before:+(number->"queued"); (after,after.count(_._2=="queued")) }.flatMap(n => IO.whenA(n==2)(queuedTwice.complete(()).void))
       def started: IO[Unit] = mark("started")
+      def left: IO[Unit] = mark("left")
       def ended(end: EmbeddingCallEnd): IO[Unit] = mark(s"ended $end")
     } }
     /** The marks of the call of `number`, in their order. */
@@ -183,16 +185,16 @@ class EmbeddingHttpTest extends munit.FunSuite {
   private def code(result: Either[Throwable,Any]): String = result.left.toOption.get.asInstanceOf[RetrievalError].code
   private val oneQuery="ended Completed(1,9,None)"
 
-  test("Marks: a call that completes is told queued, started and its end once, with the inputs it sent and their bytes with the prefix") {
+  test("Marks: a call that completes is told queued, started, left and its end, each once and in that order, with the inputs it sent and their bytes with the prefix") {
     val body="""{"data":[{"index":0,"embedding":[1,0,0]},{"index":1,"embedding":[0,1,0]}]}"""
     (for {
       seen <- marked
       _ <- server(response(body)).use { (http,url) => EmbeddingClient.make(http,config(url),1,0,seen).flatMap(_.documents(List("a\u00f1b","\u65e5\u672c"))) }
       // "doc:" and a, a letter of two bytes, b: 8 bytes; "doc:" and two letters of three bytes: 10.
-      _ <- seen.all.map(assertEquals(_,Vector(1->"queued",1->"started",1->"ended Completed(2,18,None)")))
+      _ <- seen.all.map(assertEquals(_,Vector(1->"queued",1->"started",1->"left",1->"ended Completed(2,18,None)")))
     } yield ()).unsafeRunSync()
   }
-  test("Marks: a call cancelled while it waits for a slot is told queued and its end, never started; the call that held the slot is told its own") {
+  test("Marks: a call cancelled while it waits for a slot is told queued and its end, never started and never left; the call that held the slot is told its own") {
     (for {
       seen <- marked
       entered <- Deferred[IO,Unit]
@@ -207,11 +209,26 @@ class EmbeddingHttpTest extends munit.FunSuite {
         _ <- seen.of(2).map(assertEquals(_,Vector("queued","ended Cancelled")))
         _ <- released.complete(())
         _ <- first.joinWithNever
-        _ <- seen.of(1).map(assertEquals(_,Vector("queued","started",oneQuery)))
+        _ <- seen.of(1).map(assertEquals(_,Vector("queued","started","left",oneQuery)))
       } yield () }
     } yield ()).unsafeRunSync()
   }
-  test("Marks: a call whose deadline passes while it waits for a slot is told queued and a failure of model-timeout, never started") {
+  test("Marks: a call cancelled while it holds its slot is told left before its end, once") {
+    (for {
+      seen <- marked
+      entered <- Deferred[IO,Unit]
+      released <- Deferred[IO,Unit]
+      _ <- server(held(entered,released)).use { (http,url) => for {
+        client <- EmbeddingClient.make(http,config(url),1,0,seen)
+        only <- client.query("one").start
+        _ <- entered.get
+        _ <- only.cancel
+        _ <- seen.all.map(assertEquals(_,Vector(1->"queued",1->"started",1->"left",1->"ended Cancelled")))
+        _ <- released.complete(())
+      } yield () }
+    } yield ()).unsafeRunSync()
+  }
+  test("Marks: a call whose deadline passes while it waits for a slot is told queued and a failure of model-timeout, never started and never left; the call that kept the slot beyond its own deadline is told left and that failure") {
     (for {
       seen <- marked
       granted <- Deferred[IO,Unit]
@@ -220,12 +237,16 @@ class EmbeddingHttpTest extends munit.FunSuite {
         client <- EmbeddingClient.make(http,config(url).copy(deadline=200.millis),1,1,seen)
         // The first call keeps its slot beyond every deadline: its grant cannot be interrupted.
         first <- client.documents(List("one"),IO.uncancelable(_ => granted.complete(()).void *> released.get)).attempt.start
-        _ <- granted.get
+        // A first call that ended before its grant held it fails the case here: nothing waits for a grant that cannot come.
+        _ <- IO.race(granted.get,first.joinWithNever).flatMap(reached => IO(assert(reached.isLeft,s"the first call ended before its grant: $reached")))
         waited <- client.query("two").attempt
         _ <- IO(assertEquals(code(waited),"model-timeout"))
         _ <- seen.of(2).map(assertEquals(_,Vector("queued","ended Failed(Some(model-timeout))")))
         _ <- released.complete(())
-        _ <- first.joinWithNever
+        kept <- first.joinWithNever
+        // Its own deadline, set before the second call's, had passed while its grant held it.
+        _ <- IO(assertEquals(code(kept),"model-timeout"))
+        _ <- seen.of(1).map(assertEquals(_,Vector("queued","started","left","ended Failed(Some(model-timeout))")))
       } yield () }
     } yield ()).unsafeRunSync()
   }
@@ -238,7 +259,7 @@ class EmbeddingHttpTest extends munit.FunSuite {
         client <- EmbeddingClient.make(http,config(url).copy(deadline=200.millis),1,0,seen)
         result <- client.query("one").attempt
         _ <- IO(assertEquals(code(result),"model-timeout"))
-        _ <- seen.all.map(assertEquals(_,Vector(1->"queued",1->"started",1->"ended Failed(Some(model-timeout))")))
+        _ <- seen.all.map(assertEquals(_,Vector(1->"queued",1->"started",1->"left",1->"ended Failed(Some(model-timeout))")))
         _ <- released.complete(())
       } yield () }
     } yield ()).unsafeRunSync()
@@ -268,7 +289,7 @@ class EmbeddingHttpTest extends munit.FunSuite {
         _ <- seen.of(4).map(assertEquals(_,Vector("ended Failed(Some(model-identity))")))
         _ <- released.complete(())
         _ <- first.joinWithNever
-        _ <- seen.of(2).map(assertEquals(_,Vector("queued","started",oneQuery)))
+        _ <- seen.of(2).map(assertEquals(_,Vector("queued","started","left",oneQuery)))
         _ <- requests.get.map(assertEquals(_,1))
       } yield () }
     } yield ()).unsafeRunSync()
@@ -281,8 +302,8 @@ class EmbeddingHttpTest extends munit.FunSuite {
         stale <- client.documents(List("one"),IO.raiseError(RetrievalError("stale-claim","controlled refusal of a grant"))).attempt
         plain <- client.documents(List("two"),IO.raiseError(new IllegalStateException("controlled failure of a grant"))).attempt
         _ <- IO { assertEquals(code(stale),"stale-claim"); assert(plain.left.exists(_.isInstanceOf[IllegalStateException])) }
-        _ <- seen.of(1).map(assertEquals(_,Vector("queued","started","ended Failed(Some(stale-claim))")))
-        _ <- seen.of(2).map(assertEquals(_,Vector("queued","started","ended Failed(None)")))
+        _ <- seen.of(1).map(assertEquals(_,Vector("queued","started","left","ended Failed(Some(stale-claim))")))
+        _ <- seen.of(2).map(assertEquals(_,Vector("queued","started","left","ended Failed(None)")))
       } yield () }
     } yield ()).unsafeRunSync()
   }
@@ -293,8 +314,8 @@ class EmbeddingHttpTest extends munit.FunSuite {
     val telemetries=List[(String,EmbeddingTelemetry)](
       "no marks, raised" -> new EmbeddingTelemetry { def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = failing },
       "no marks, thrown" -> new EmbeddingTelemetry { def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = thrown },
-      "marks raise" -> marksFail(new EmbeddingCall { def queued: IO[Unit] = failing; def started: IO[Unit] = failing; def ended(end: EmbeddingCallEnd): IO[Unit] = failing }),
-      "marks throw" -> marksFail(new EmbeddingCall { def queued: IO[Unit] = thrown; def started: IO[Unit] = thrown; def ended(end: EmbeddingCallEnd): IO[Unit] = thrown }))
+      "marks raise" -> marksFail(new EmbeddingCall { def queued: IO[Unit] = failing; def started: IO[Unit] = failing; def left: IO[Unit] = failing; def ended(end: EmbeddingCallEnd): IO[Unit] = failing }),
+      "marks throw" -> marksFail(new EmbeddingCall { def queued: IO[Unit] = thrown; def started: IO[Unit] = thrown; def left: IO[Unit] = thrown; def ended(end: EmbeddingCallEnd): IO[Unit] = thrown }))
     server(response(reply)).use { (http,url) => telemetries.traverse_ { (name,telemetry) => for {
       client <- EmbeddingClient.make(http,config(url).copy(maxInputBytes=16),1,0,telemetry)
       vector <- client.query("one")

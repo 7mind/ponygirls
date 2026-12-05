@@ -226,6 +226,7 @@ abstract class IndexingPreferenceGateTest extends BackendSuite {
         def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.pure(new EmbeddingCall {
           def queued: IO[Unit] = if(purpose==EmbeddingPurpose.Document) docQueued.complete(()).void else IO.unit
           def started: IO[Unit] = IO.unit
+          def left: IO[Unit] = IO.unit
           def ended(end: EmbeddingCallEnd): IO[Unit] = IO.unit
         })
       }

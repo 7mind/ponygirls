@@ -271,11 +271,12 @@ trait ModelReadings extends ModelHistory {
     * call may still settle it. `invalid` for an hour outside the hours of [[ModelReadings.FirstMinute]] to
     * [[ModelReadings.LastMinute]]. */
   def settle(hour: Long): Unit
-  /** After it, no call answers from a minute before `before` that was recorded before this call: neither
-    * [[ModelHistory.read]] nor [[settle]]. A store may forget a bounded part a call: true when minutes before
-    * `before` are left, and the call is made again. Whether the store frees what it forgot is the store's, and so
-    * is what it answers of a minute before `before` that is recorded afterwards. Hours and other namespaces are
-    * not touched. `invalid` for a `before` outside the minutes' bounds. */
+  /** Forgets the minutes before `before`, a bounded part a call: true when minutes before `before` are left, and
+    * the call is made again. Once a call has answered false, no call answers from a minute before `before` that
+    * was recorded before it: neither [[ModelHistory.read]] nor [[settle]]. A call that answers true has forgotten
+    * a bounded part, whole minutes of it, and the rest is still read. Whether the store frees what it forgot is the
+    * store's, and so is what it answers of a minute before `before` that is recorded afterwards. Hours and other
+    * namespaces are not touched. `invalid` for a `before` outside the minutes' bounds. */
   def expireMinutes(before: Long): Boolean
   /** [[expireMinutes]] for the rows of hours before the hour `before` and [[ModelHistory.readHours]]. Minutes and
     * other namespaces are not touched. */

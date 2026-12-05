@@ -77,15 +77,19 @@ class ModelReadingsWriterTest extends munit.FunSuite {
   /** A loop that runs, and what moves it. */
   private final class Loop(val recorder: ModelRecorder,monotonic: Moved,val store: Scripted,now: Ref[IO,Instant],
     boundaries: Queue[IO,(FiniteDuration,Deferred[IO,Unit])],val deadlines: Queue[IO,Deferred[IO,Unit]],lines: Ref[IO,Vector[String]],
-    parked: Ref[IO,Option[(FiniteDuration,Deferred[IO,Unit])]]) {
+    parked: Ref[IO,Option[(FiniteDuration,Deferred[IO,Unit])]],val ended: Deferred[IO,String]) {
     val clock: IO[Instant] = now.get
     def sleep(time: FiniteDuration): IO[Unit] = Deferred[IO,Unit].flatMap(wake => (if(time==Deadline) deadlines.offer(wake) else boundaries.offer(time->wake)) *> wake.get)
     def report(line: String): IO[Unit] = lines.update(_:+line)
     def told: IO[Vector[String]] = lines.get
-    /** Waits until the loop sleeps to a boundary: what it did before that is done. Answers how long it asked for. */
+    /** Waits until the loop sleeps to a boundary: what it did before that is done. Answers how long it asked for.
+      * A loop that ended instead fails the case at once: no case waits for a loop that is gone. */
     def asleep: IO[FiniteDuration] = parked.get.flatMap {
       case Some((time,_)) => IO.pure(time)
-      case None => boundaries.take.flatMap(entry => parked.set(Some(entry)).as(entry._1))
+      case None => IO.race(ended.get,boundaries.take).flatMap {
+        case Left(how) => IO.raiseError(new IllegalStateException(s"the loop ended: $how"))
+        case Right(entry) => parked.set(Some(entry)).as(entry._1)
+      }
     }
     /** Moves the clocks without waking the loop. */
     def move(wall: FiniteDuration,passed: FiniteDuration): IO[Unit] = now.update(_.plusNanos(wall.toNanos)) *> IO(monotonic.pass(passed))
@@ -128,11 +132,13 @@ class ModelReadingsWriterTest extends munit.FunSuite {
     deadlines <- Queue.unbounded[IO,Deferred[IO,Unit]]
     lines <- Ref.of[IO,Vector[String]](Vector.empty)
     parked <- Ref.of[IO,Option[(FiniteDuration,Deferred[IO,Unit])]](None)
+    ended <- Deferred[IO,String]
     inner=ModelReadingsStore.memory(new MemoryModelReadings("controlled-"+java.util.UUID.randomUUID().toString,new MemoryModelReadings.Rows,expiryPart))
     _ <- prepared(inner)
     monotonic=new Moved
-    loop=new Loop(new ModelRecorder(monotonic),monotonic,new Scripted(inner),now,boundaries,deadlines,lines,parked)
-    running <- new ModelReadingsWriter(loop.recorder,loop.store,writer,probe,loop.clock,loop.sleep,report.getOrElse(loop.report)).run.start
+    loop=new Loop(new ModelRecorder(monotonic),monotonic,new Scripted(inner),now,boundaries,deadlines,lines,parked,ended)
+    running <- new ModelReadingsWriter(loop.recorder,loop.store,writer,probe,loop.clock,loop.sleep,report.getOrElse(loop.report)).run
+      .guaranteeCase(outcome => ended.complete(outcome.fold("cancelled",error => s"failed with ${error.getClass.getSimpleName}",_ => "returned")).void).start
     result <- body(loop).guarantee(IO(loop.store.fate.set(Fate.Works)) *> running.cancel)
   } yield result).unsafeRunSync()
   private def loopAt[A](at: String)(body: Loop => IO[A]): A = looping(at,probing(IO.pure(Some(index))),1000,None)(_ => IO.unit)(body)
@@ -205,6 +211,18 @@ class ModelReadingsWriterTest extends munit.FunSuite {
         _ <- loop.minutes(first,first+7).map(assertEquals(_,called(first,1)++List(present(first,30))++(1 to 5).toList.map(n => present(first+n,60))++indexed.map(_.copy(start=first+6)):+present(first+6,60)))
         _ <- loop.told.map(assertEquals(_,Vector("model readings: index probe failed code=unavailable","model readings: index probe failed code=internal",
           "model readings: index probe failed code=outcome-unknown","model readings: index probe failed code=out-of-bounds","model readings: index probe failed code=out-of-bounds")))
+      } yield ()
+    }
+  }
+  test("Writer: a probe that throws where it is to give its effect leaves the minute its other readings and no reading of the index, is told, and the loop makes its next pass") {
+    val throwing=new IndexProbe { def state: IO[Option[IndexState]] = throw new IllegalStateException("controlled failure of a probe") }
+    looping("2026-12-05T10:20:30Z",throwing,1000,None)(_ => IO.unit) { loop =>
+      val first=minuteAt("2026-12-05T10:20:00Z")
+      for {
+        _ <- loop.call *> loop.minute
+        _ <- loop.minute
+        _ <- loop.minutes(first,first+2).map(assertEquals(_,called(first,1)++List(present(first,30),present(first+1,60))))
+        _ <- loop.told.map(assertEquals(_,Vector.fill(2)("model readings: index probe failed code=internal")))
       } yield ()
     }
   }
@@ -341,6 +359,40 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
+  test("Writer: an hour is not settled while a minute of it waits in this loop, however far the clock stepped: it is settled in the pass that stored the minute, with it, or in the pass that dropped it, without it") {
+    val (h9,m57)=(hourAt("2026-12-05T09:00:00Z"),minuteAt("2026-12-05T09:57:00Z"))
+    def hour(loop: Loop): IO[List[Aggregate]] = loop.hours(h9,h9+1).map(_.collect { case Point(_,series,held) if series eq queries(CallMeasure.Completed) => held })
+    /** 09:57 and 09:58 are stored; 09:59 is refused by the store at 10:00:00 and, the clock having stepped, at 10:12:00,
+      * where the settling of the hour is due and the store would take it. */
+    def stepped(loop: Loop): IO[Unit] = for {
+      _ <- (loop.call *> loop.minute).replicateA_(2)
+      _ <- loop.stored(m57,m57+3).map(assertEquals(_,List(m57,m57+1)))
+      _ <- IO(loop.store.refusing.set(Map("record" -> unknown)))
+      _ <- loop.call *> loop.minute
+      _ <- loop.rouse(12.minutes,1.minute) *> loop.asleep
+      _ <- IO(assertEquals(loop.store.calls("record").takeRight(1),Vector(s"record ${m57+2}")))
+      _ <- hour(loop).map(assertEquals(_,Nil))
+    } yield ()
+    looping("2026-12-05T09:57:30Z",IndexProbe.none,1000,None)(_ => IO.unit) { loop => for {
+      _ <- stepped(loop)
+      _ <- IO(loop.store.refusing.set(Map.empty))
+      _ <- loop.minute
+      // 10:13:00: the minute 09:59 is stored, and the hour is settled with its three minutes.
+      _ <- loop.stored(m57,m57+3).map(assertEquals(_,List(m57,m57+1,m57+2)))
+      _ <- hour(loop).map(assertEquals(_,List(Count(3))))
+    } yield () }
+    looping("2026-12-05T09:57:30Z",IndexProbe.none,1000,None)(_ => IO.unit) { loop => for {
+      _ <- stepped(loop)
+      // Two minutes wait (09:59 and 10:11). Eight more passes fill the backlog, and the hour is still not settled.
+      _ <- loop.minute.replicateA_(MaxBacklogMinutes-2)
+      _ <- hour(loop).map(assertEquals(_,Nil))
+      _ <- loop.told.map(lines => assertEquals(lines.filter(_.contains("dropped")),Vector.empty))
+      // The next pass drops 09:59 for a newer minute: nothing of the hour waits any more, and it is settled without it.
+      _ <- loop.minute
+      _ <- loop.told.map(lines => assertEquals(lines.filter(_.contains("dropped")),Vector("model readings: minute dropped waiting=10 dropped=1")))
+      _ <- hour(loop).map(assertEquals(_,List(Count(2))))
+    } yield () }
+  }
   test("Writer: a settling that fails is told by its code and made again in the next pass, from the hour that failed") {
     val last=minuteAt("2026-12-05T09:59:00Z")
     looping("2026-12-05T10:10:30Z",IndexProbe.none,1000,None)(_.unit(_.record(other,last,List(Reading.of(queries(CallMeasure.Completed),4))))) { loop =>
@@ -444,6 +496,20 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       _ <- loop.deadlines.take
     } yield loop }
     assertEquals(seen.minutes(first,first+2).unsafeRunSync(),called(first,1)++List(present(first,30),present(first+1,0)))
+  }
+  test("Writer: a loop that is cancelled with as many minutes waiting as may wait, over a store that takes writes again, writes every one of them and the minute in progress: none is dropped for it") {
+    val first=minuteAt("2026-12-05T10:20:00Z")
+    val seen=loopAt("2026-12-05T10:20:30Z") { loop => for {
+      _ <- loop.asleep
+      _ <- IO(loop.store.fate.set(Fate.Fails(unknown)))
+      _ <- (loop.call *> loop.minute).replicateA_(MaxBacklogMinutes)
+      _ <- loop.call
+      _ <- loop.move(20.seconds,20.seconds)
+    } yield loop }
+    // The loop was cancelled at 10:30:20, over a store that works again: ten minutes waited, and the eleventh was in progress.
+    assertEquals(seen.stored(first,first+MaxBacklogMinutes+2).unsafeRunSync(),(0 to MaxBacklogMinutes).toList.map(first+_))
+    assertEquals(seen.minutes(first+MaxBacklogMinutes,first+MaxBacklogMinutes+1).unsafeRunSync(),called(first+MaxBacklogMinutes,1):+present(first+MaxBacklogMinutes,20))
+    assertEquals(seen.told.unsafeRunSync().filter(_.contains("dropped")),Vector.empty)
   }
   test("Writer: a loop that is cancelled over a store that does not answer gives up when the stop's deadline has passed, and not before") {
     loopAt("2026-12-05T10:20:30Z") { loop => for {
