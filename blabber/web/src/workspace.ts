@@ -62,7 +62,7 @@ import { Aborted, ApiFailure, FAILURE_CODE, FAILURE_REASON, InvalidResponse, Net
 import { LIVE_TIMING, LiveConnection, type LiveRuntime, type LiveState } from "./live.ts";
 import { Participation, type MutationOutcome, type MutationRoute, type ParticipationSnapshot } from "./participation.ts";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
-import { Search, type SearchSnapshot, type SearchSpec } from "./search.ts";
+import { Search, type SearchSnapshot } from "./search.ts";
 import { PROTOCOL_VERSION, type RequestOf, type ResultOf, type RouteName } from "./wire.ts";
 
 /** The page's own timers (design 9.5): the roster of an open room every 20 s, everything every 60 s; `attemptMs`: the
@@ -524,18 +524,19 @@ export class Workspace {
 
   // ── Search (U18): one search at a time, read under the current authority; never `othersDirect` (N40) ───────────
 
-  /** The person pressed Enter in a search field, or changed a setting of a submitted search: its first page. */
-  submitSearch(spec: SearchSpec): void { if (!this.ended) this.search.submit(spec); }
+  /** The person pressed Enter in the search page's field, or a scope button of a submitted search: the first page of
+   * the query string. */
+  submitSearch(source: string): void { if (!this.ended) this.search.submit(source); }
   /** Another page of the search shown, in the mode it started in. */
   searchPage(offset: number): void { if (!this.ended) this.search.goTo(offset); }
   retrySearch(): void { if (!this.ended) this.search.retry(); }
-  /** A search afresh from `origin` (choice 10): from a room's menu with the scope "This room" (`scoped`), from the
-   * masthead with every room of which the account is a member. */
+  /** A search afresh from `origin` (choice 10): from a room's menu its draft is that room's term (`scoped`), else it is
+   * empty. */
   beginSearch(origin: string | null, scoped: boolean): void { if (!this.ended) this.search.begin(origin, scoped); }
-  /** A search afresh from the masthead's field with its first page: what an earlier search showed goes only once `spec`
-   * passed every check (a refused one changes nothing but the refusal). */
-  submitSearchAfresh(origin: string | null, spec: SearchSpec): void { if (!this.ended) this.search.submitAfresh(origin, spec); }
-  /** The search page is shown: the modes it offers come from the capabilities. */
+  /** A search afresh from the masthead's field with its first page, the query string as typed: what an earlier search
+   * showed goes only once it passed every check (a refused one changes nothing but the refusal). */
+  submitSearchAfresh(origin: string | null, source: string): void { if (!this.ended) this.search.submitAfresh(origin, source); }
+  /** The search page is shown: the capabilities, which say the modes a search may ask for, are read when not fresh. */
   wantSearchModes(): void { if (!this.ended) this.search.wantCapabilities(); }
   /** The person opened the hit `seq` of `room` (9g). */
   openHit(room: string, seq: number): void { if (!this.ended) this.search.open(room, seq); }
