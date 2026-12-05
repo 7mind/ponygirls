@@ -1,6 +1,7 @@
 // The masthead's navigation at 390 px over the real API, where it is a strip that scrolls sideways: the current entry stands
 // inside the part of the strip that shows after a load and after every navigation, the strip is the only thing that is
-// scrolled for it, and the reader's own scrolling of the strip is left alone.
+// scrolled for it, and the reader's own scrolling of the strip is left alone. At 360 px, where the strip is narrower than
+// an entry, the entry shows from its start.
 // Runnable alone: `node masthead-nav.mjs < payload.json` (payload from test_browser_masthead_nav.py).
 // Credentials arrive over stdin and never appear in the output.
 import assert from "node:assert/strict";
@@ -13,7 +14,7 @@ const input = JSON.parse(raw);
 const { chromium } = createRequire(path.join(input.core, "package.json"))("playwright-core");
 const browser = await chromium.launch({ executablePath: input.browser, args: ["--no-sandbox", "--no-proxy-server", `--host-resolver-rules=${input.resolver}`] });
 const results = [];
-const PHONE = { width: 390, height: 844 };
+const PHONE = { width: 390, height: 844 }, NARROW_PHONE = { width: 360, height: 800 };
 // The entries in the strip's order, by address.
 const ENTRIES = { "#/artifacts": "Artifacts", "#/search": "Search", "#/upload": "Upload", "#/cli": "CLI" };
 const FIRST = "#/artifacts", LAST = "#/cli", ACCOUNT_PAGE = "#account/tokens";
@@ -37,9 +38,10 @@ function measure(element) {
   const rect = entry.getBoundingClientRect(), topmost = document.elementFromPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
   return { shows: [left, left + element.clientWidth], entry: [rect.left, rect.right], uncovered: topmost !== null && entry.contains(topmost), windowWidth: innerWidth, scrolledBy: element.scrollLeft };
 }
+const currentIs = (page, label) => page.waitForFunction((text) => document.querySelector('nav[aria-label="Main navigation"] [aria-current="page"]')?.textContent === text, label);
 /** Waits until the entry with the text `label` is the current one, then fails unless it stands whole in the part of the strip that shows, in the window, with nothing over it. */
 async function assertCurrentInView(page, label, when) {
-  await page.waitForFunction((text) => document.querySelector('nav[aria-label="Main navigation"] [aria-current="page"]')?.textContent === text, label);
+  await currentIs(page, label);
   const { shows, entry, uncovered, windowWidth, scrolledBy } = await strip(page).evaluate(measure);
   const within = ([left, right]) => entry[0] >= left - EDGE_TOLERANCE_PX && entry[1] <= right + EDGE_TOLERANCE_PX;
   const span = ([left, right]) => `${left.toFixed(1)} to ${right.toFixed(1)}`;
@@ -48,8 +50,8 @@ async function assertCurrentInView(page, label, when) {
   assert.ok(uncovered, `${when}: something covers the current entry ${label}`);
 }
 
-const check = async (name, run) => {
-  const context = await browser.newContext({ viewport: PHONE });
+const check = async (name, viewport, run) => {
+  const context = await browser.newContext({ viewport });
   try {
     const page = await context.newPage(), problems = [];
     page.setDefaultTimeout(15000);
@@ -64,7 +66,7 @@ const check = async (name, run) => {
 };
 
 for (const [address, label] of Object.entries(ENTRIES)) {
-  await check(`at 390 px the entry of ${address} is in view after signing in there and after a reload`, async (page) => {
+  await check(`at 390 px the entry of ${address} is in view after signing in there and after a reload`, PHONE, async (page) => {
     await signIn(page, address);
     await assertCurrentInView(page, label, "after signing in");
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -74,7 +76,7 @@ for (const [address, label] of Object.entries(ENTRIES)) {
   });
 }
 
-await check("at 390 px the current entry is in view after every navigation, only the strip is scrolled for it, and the reader's scrolling of the strip stays", async (page) => {
+await check("at 390 px the current entry is in view after every navigation, only the strip is scrolled for it, and the reader's scrolling of the strip stays", PHONE, async (page) => {
   await signIn(page, FIRST);
   await assertCurrentInView(page, ENTRIES[FIRST], "after signing in");
   // By address, and by Back and Forward: between the first entry and the last, which do not fit the strip together.
@@ -118,6 +120,24 @@ await check("at 390 px the current entry is in view after every navigation, only
   await page.goBack();
   await assertCurrentInView(page, ENTRIES[FIRST], "after leaving the account page");
   assert.deepEqual(await documentScroll(page), left, "the document is where the reader left the catalogue: only the strip was scrolled");
+});
+
+await check("at 360 px, where the strip is narrower than an entry, the current entry shows from its start, and marking it again leaves the strip where it is", NARROW_PHONE, async (page) => {
+  const SEARCH = "#/search", TAG = "masthead";
+  // Where the current entry starts in the part of the strip that shows, and how wide the two are.
+  const place = () => strip(page).evaluate((element) => {
+    const rect = element.querySelector('[aria-current="page"]').getBoundingClientRect();
+    return { start: rect.left - element.getBoundingClientRect().left - element.clientLeft, entryWidth: rect.width, shownWidth: element.clientWidth, scrolledBy: element.scrollLeft };
+  });
+  await signIn(page, SEARCH);
+  await currentIs(page, ENTRIES[SEARCH]);
+  const first = await place();
+  assert.ok(first.entryWidth > first.shownWidth, `the strip is narrower than the entry: ${JSON.stringify(first)}`);
+  assert.ok(Math.abs(first.start) <= EDGE_TOLERANCE_PX, `the entry starts where the shown part starts: ${JSON.stringify(first)}`);
+  // An expression applied by address in the same view: the entry stays current and is marked again.
+  await goTo(page, `${SEARCH}?query=tag%3A${TAG}`);
+  await page.waitForFunction((tag) => document.querySelector("#filter-text").value.includes(tag), TAG);
+  assert.deepEqual(await place(), first, "the strip is where it was");
 });
 
 await browser.close();
