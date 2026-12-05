@@ -4,6 +4,7 @@ import java.time.{Instant, LocalDateTime, ZoneOffset}
 import java.util.Locale
 import ponygirls.losslessjson.LosslessJson as J
 import haystack.domain.QualifiedId
+import ponygirls.retrieval.RetrievalMode
 import scala.util.control.NonFatal
 
 final case class Token(kind: String, raw: String, value: String, span: Span)
@@ -54,6 +55,10 @@ object Lexer {
     else Result(result, diagnostics.result())
   }
 }
+/** The directive `mode:<value>` of the unified language: the mode it asks for and its token. */
+final case class ModeDirective(mode: RetrievalMode, span: Span)
+/** A query of the unified language: its expression (none: it browses everything) and its directive. */
+final case class ParsedQuery(expression: Option[AstNode], directive: Option[ModeDirective])
 object Parser {
   private val instantShape = "^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})(\\.\\d{1,6})?Z$".r
   def isUtcInstant(text: String): Boolean = text match {
@@ -68,14 +73,31 @@ object Parser {
       } catch { case _: java.time.DateTimeException => false }
     case _ => false
   }
+  val ModeAttribute = "mode"
+  val ModeValueText = "mode must be lexical, semantic, or hybrid"
+  val ModePlacementText = "mode directive must be at the top level of the query"
+  val ModeTwiceText = "mode directive given twice"
+  val ModeSeparationText = "mode directive must be separated from other terms by spaces"
+  private val modes = Map("lexical" -> RetrievalMode.Lexical, "semantic" -> RetrievalMode.Semantic, "hybrid" -> RetrievalMode.Hybrid)
+  private def blank(query: String): Boolean = query.forall(c => Character.isWhitespace(c) || Character.isSpaceChar(c) || c == '\uFEFF')
+  /** The language of `search`, `analyze` and `complete`. */
   def parseQuery(query: String): Option[AstNode] = {
     val lexed = Lexer.lex(query) // Limits apply even to all-whitespace input.
     if (lexed.diagnostics.nonEmpty) throw new InvalidQuery(lexed.diagnostics)
-    if (query.forall(c => Character.isWhitespace(c) || Character.isSpaceChar(c) || c == '\uFEFF')) None
+    if (blank(query)) None
     else Some(parse(lexed.tokens, Span(0, query.length)))
   }
-  def parse(tokens: Vector[Token], fullSpan: Span): AstNode = new Reader(tokens, fullSpan).parse()
-  private final class Reader(tokens: Vector[Token], fullSpan: Span) {
+  /** The unified language of `find`: the language of `search` and the directive `mode:lexical|semantic|hybrid`, one
+    * word token that stands alone among the operands of a top-level conjunction without `OR`. The directive is no
+    * node, and a mode token is never an attribute's value. */
+  def parseUnified(query: String): ParsedQuery = {
+    val lexed = Lexer.lex(query)
+    if (lexed.diagnostics.nonEmpty) throw new InvalidQuery(lexed.diagnostics)
+    if (blank(query)) ParsedQuery(None, None)
+    else new Reader(lexed.tokens, Span(0, query.length), unified = true).parseUnified()
+  }
+  def parse(tokens: Vector[Token], fullSpan: Span): AstNode = new Reader(tokens, fullSpan, unified = false).parse()
+  private final class Reader(tokens: Vector[Token], fullSpan: Span, unified: Boolean) {
     import AstNode.*
     import Predicate.*
     private var pos = 0
@@ -95,6 +117,40 @@ object Parser {
       val a = expression(0)
       peek.foreach(t => fail(s"unexpected ${t.raw}", t.span))
       a
+    }
+    private var directive = Option.empty[ModeDirective]
+    private def modeToken(t: Token): Boolean = t.kind == "word" && t.value.contains(':') && lower(t.value.take(t.value.indexOf(':'))) == ModeAttribute
+    private def modeValue(t: Token): RetrievalMode = {
+      val value = t.value.substring(t.value.indexOf(':') + 1)
+      modes.getOrElse(lower(value), fail(ModeValueText, if (value.isEmpty) t.span else Span(t.span.end - value.length, t.span.end)))
+    }
+    /** A mode token among the operands of the top-level conjunction, before any `OR`. */
+    private def readDirective(): Unit = {
+      val at = pos
+      val t = next()
+      val mode = modeValue(t)
+      if (tokens.lift(at - 1).exists(_.span.end == t.span.start) || tokens.lift(at + 1).exists(_.span.start == t.span.end)) fail(ModeSeparationText, t.span)
+      if (directive.nonEmpty) fail(ModeTwiceText, t.span)
+      directive = Some(ModeDirective(mode, t.span))
+    }
+    def parseUnified(): ParsedQuery = {
+      val out = Vector.newBuilder[AstNode]
+      def operand(): Unit = if (peek.exists(modeToken)) readDirective() else out += unary(0)
+      operand()
+      while (peek.nonEmpty && !peek.exists(_.kind == "rparen") && !keyword("OR")) {
+        if (keyword("AND")) next()
+        operand()
+      }
+      val xs = out.result()
+      if (keyword("OR")) directive.foreach(read => fail(ModePlacementText, read.span))
+      // No operand: nothing but directives was read, and no OR follows.
+      val a = Option.when(xs.nonEmpty) {
+        var left = if (xs.length == 1) xs.head else count(And(xs), fullSpan)
+        while (keyword("OR")) { val t = next(); left = count(Or(Vector(left, conjunction(0))), t.span) }
+        left
+      }
+      peek.foreach(t => fail(s"unexpected ${t.raw}", t.span))
+      ParsedQuery(a, directive)
     }
     private def expression(depth: Int): AstNode = {
       var left = conjunction(depth)
@@ -137,6 +193,7 @@ object Parser {
       val colon = head.value.indexOf(':')
       val rest = head.value.substring(colon + 1)
       if (rest.nonEmpty) Token("word", rest, rest, Span(head.span.start + colon + 1, head.span.end))
+      else if (unified && peek.exists(modeToken)) fail(s"missing value for '${head.value}'", head.span)
       else if (peek.exists(t => t.kind == "word" || t.kind == "quoted")) next()
       else fail(s"missing value for '${head.value}'", head.span)
     }
@@ -214,6 +271,8 @@ object Parser {
           pred(Archived(mode, span))
         case "type" | "status" | "importance" | "human-attention" | "created-by" | "modified-by" => pred(Meta(name, value(t).value, span))
         case "created-at" | "modified-at" => time(name, "=", value(t), span)
+        // Reached under NOT or -, inside parentheses and after a top-level OR only: `parseUnified` reads the others.
+        case ModeAttribute if unified => modeValue(t); fail(ModePlacementText, span)
         case _ => fail(s"unknown attribute '$name'", span)
       }
     }

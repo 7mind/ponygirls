@@ -49,9 +49,12 @@ trait RootBindingStore:
     */
   def migrate(): IO[Unit]
   /** One unit of work on a store whose schema `migrate` brought up to date: `work` runs first, on the binding as this
-    * unit sees it, then the store prepares what the search index and the accounts need of it. All of it takes effect
+    * unit sees it, then the store prepares what the search index and the accounts need of it. For the index that is
+    * what a start told the search side to open it under ([[SearchStore.opening]]): the start's decision about its
+    * embedding manifest is recorded and the index opened under that manifest's profile. All of it takes effect
     * together when the effect succeeds, or not at all: a failure of `work` leaves the store without the binding it
-    * adopted and without that preparation. `work` is synchronous and its argument is not used after it returns.
+    * adopted, without that record and without that preparation. `work` is synchronous and its argument is not used
+    * after it returns.
     *
     * With a `work` that adopts nothing this is schema-only as well: that, after `migrate`, is the whole of a
     * `migrate` run, which never adopts a payload root.

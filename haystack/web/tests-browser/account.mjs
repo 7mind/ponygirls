@@ -62,7 +62,8 @@ const vite = await createServer({ root, plugins: [{
         sessions.delete(cookie[1]); res.setHeader("Set-Cookie", "haystack-ui=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"); send(200, { ok: true }); return;
       }
       if (url.pathname === "/api/v1/search") { send(200, { items: [], cursor: null }); return; }
-      if (url.pathname === "/api/v1/query/analyze") { send(200, { valid: true, spans: [] }); return; }
+      if (url.pathname === "/api/v1/find") { send(200, { records: [], cursor: null, mode: null, defaulted: false, fallbackReason: null, relevanceOrdered: false, total: null, nearestPerText: null, pending: "0" }); return; }
+      if (url.pathname === "/api/v1/find-analyze") { send(200, { valid: true, spans: [] }); return; }
       if (url.pathname === "/api/account/v1" && req.method === "GET") { send(200, { user: user(session.userId), tokens: [configured, ...issued], scopes: ["api"] }); return; }
       if (url.pathname === "/api/account/v1/tokens") {
         assert.equal(req.headers["x-account-actor"], user(session.userId).actor, "token creation binds the preflight account actor");

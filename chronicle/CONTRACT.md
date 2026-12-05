@@ -150,7 +150,7 @@ Metadata horizon: a retrieval piece produced in window k carries its passage's s
 
 Transient database failures (restart robustness, no wire change, 1.9.0): a statement cut by its timeout, a lost or refused connection while the database starts, stops or is full, a full admission, or a lock timeout at the start of a publication while a statement of an earlier attempt of the same job still runs is not charged to a job's attempts. The job stays `Queued` with `JobInfo.error` `database-transient` and its `failureStage`, held until `ActivityJob.leaseExpiresAt` (its next attempt; `leaseActive` false; the `lease` filter value `inactive`), 1, 2, 4, 8, then 15 minutes after each consecutive one; the 10th in a row ends it `Failed` with `database-transient`. An attempt that commits progress starts the count again; `RetryJob`, retry-failed and a rebuild reset it. The worker writes the hold while the attempt's lease lasts, each try within one 4.5 s deadline (a try cut during its commit is read again, never written twice), so a PostgreSQL restart that ends at least 45 s before the in-flight job's lease ends charges no attempt, provided no other transaction holds that job's rows; longer outages charge one attempt through reclaim and can lose one paid model answer; crashed jobs resume as today. The 45 s assume PostgreSQL in the same pod (logins before it is ready fail at once) and that the records do not queue behind long background work on the shared connections (right after a restart the interrupted publications are themselves held for at least 1 minute); both are stated with the derivation in docs/operations.md, "Publication after a database restart". A publication's statements run under `indexing.publicationStatementTimeoutMs` (default 300000, at least `databaseLimits.statementTimeoutMs`, at most 3600000); every other transaction keeps `databaseLimits`. With `databaseLimits.maxConnections` of 2 or more one connection is kept for lease renewals (with 1, one admission for everything, as before).
 
-A job run UUID persists across automatic reclaim and Failed retry; a Complete job's retry or a confirmed owner rebuild rotates it. A new run reuses accepted work of earlier runs of the same source and profile: a window whose source fragments (with their message positions) and carry equal an earlier run's accepted input takes that decision, and an embedding batch of equal texts that batch's vectors, each by a reference to the exact accepted checkpoint, which publication and resume read (never a new lookup). After an append only the windows from the previous revision's last one on are annotated; a Complete job's retry is a cached republication of its revision (no model call). A run of a confirmed owner rebuild reuses no other run's work: it calls the models for every window, which is how accepted annotations are replaced; within its own run it resumes from its checkpoints like any run. Single-job and bulk Failed retry advance a separate annotation retry epoch without deleting prior reservation evidence or accepted outputs. Automatic reclaim never resets either window budget. Legacy Failed jobs are not retried at startup. Drain old workers before cutover; old binaries cannot enforce the new budget. Validated annotation decisions and each accepted exact-source embedding batch are durably committed before later work. Keys bind run, profile, logical immutable revision identity, algorithm, exact input and bounded carry. Opaque JSON TEXT preserves scientific numeric lexemes and negative zero. No accepted output is silently replaced or treated as a cache miss on corruption/input mismatch. Every get/put and final publication rechecks owner, target/profile/epoch, source, job/run/fence and lease; stale authority is denial. The logical revision binding survives logical backup/restore, unlike physical xmin; normal snapshot/identity UPDATE is prohibited. Claim-local immutable snapshot bindings avoid full-source serialization on each checkpoint. No global mutable source cache is used.
+A job run UUID persists across automatic reclaim and Failed retry; a Complete job's retry or a confirmed owner rebuild rotates it. A new run takes the accepted annotation decisions of earlier runs of the same source and profile, and embeds its pieces itself: a window whose source fragments (with their message positions) and carry equal an earlier run's accepted input takes that decision by a reference to the exact accepted checkpoint, which publication and resume read (never a new lookup); no run takes an embedding batch of another run. After an append only the windows from the previous revision's last one on are annotated; a Complete job's retry republishes its revision with no annotation call and embeds its pieces again. A run of a confirmed owner rebuild reuses no other run's work: it calls the models for every window, which is how accepted annotations are replaced; within its own run it resumes from its checkpoints like any run. The accepted embedding batches of a run are removed once the run has ended (its job was given another run, is Complete, or is Failed at a revision below its source's head), by the worker after its switch and by the background upkeep, except a batch that a reference of a run that has not ended still names (earlier releases wrote such references, and each goes only with the batch it names); a run that has not ended keeps all of them, that of a job Failed at its source's head included (a retry keeps its run), and the annotation decisions stay as long as their job. Single-job and bulk Failed retry advance a separate annotation retry epoch without deleting prior reservation evidence or accepted outputs. Automatic reclaim never resets either window budget. Legacy Failed jobs are not retried at startup. Drain old workers before cutover; old binaries cannot enforce the new budget. Validated annotation decisions and each accepted exact-source embedding batch are durably committed before later work. Keys bind run, profile, logical immutable revision identity, algorithm, exact input and bounded carry. Opaque JSON TEXT preserves scientific numeric lexemes and negative zero. No accepted output is silently replaced or treated as a cache miss on corruption/input mismatch. Every get/put and final publication rechecks owner, target/profile/epoch, source, job/run/fence and lease; stale authority is denial. The logical revision binding survives logical backup/restore, unlike physical xmin; normal snapshot/identity UPDATE is prohibited. Claim-local immutable snapshot bindings avoid full-source serialization on each checkpoint. No global mutable source cache is used.
 
 There is no exactly-once provider-call claim across response/commit crashes: only committed accepted work, and (with `indexing.annotationContinuations`) a window's committed kept parts, are reusable. Rejection diagnostics use typed stable reason tokens and bounded numeric/enum structural fields, never transcript text, summaries, tags or rejected values. Annotation call telemetry records provider usage before decoder validation; an HTTP-success response rejected by the annotation decoder counts as a failed annotation call while retaining observed usage. `JobInfo.failureStage` is required-present nullable Annotation/Embedding/Publication; unknown historical stages remain null. Failed retry retains the prior error/stage; supersession or lease exhaustion replaces it with an unknown stage, and completion clears it.
 
@@ -287,9 +287,16 @@ Archive is all authorized live raw HEADs, not the published-only Search corpus.
 Empty/metadata-only browsing never requires annotation, embeddings or an available
 semantic profile. Default mode is Hybrid; initial browsing sort is LastTimestamp Desc.
 The explicit relevance preference is described below.
-Text membership is exact normalized HEAD literal matching in Lexical, bounded
-published ANN membership in Semantic, and the UNBOUNDED exact lexical union with
-bounded ANN in Hybrid. annChunkLimitPerOperand=1000 bounds chunks before session
+Text membership is exact normalized HEAD literal matching in Lexical and bounded
+published ANN membership in Semantic. In Hybrid it is that ANN membership or a
+word match: a piece of the published generation, or a metadata value of the HEAD,
+holds the operand's words as a phrase under the store's word rule. The word match
+has no candidate bound. On PostgreSQL the rule cuts at every character that is
+not a letter or a digit, also at a change of case while keeping the compound, and
+stems with the `english` configuration (`WordRule`,
+`docs/drafts/20261204-2000-chronicle-word-search-spec.md`). A HEAD that is not
+published, and text newer than its publication, match in Hybrid only by metadata;
+Lexical finds them. annChunkLimitPerOperand=1000 bounds chunks before session
 deduplication, not Archive rows. A short ANN operand is completed or fails `unavailable` as in
 Indexed search. NOT excludes the retrieved set, not a proof of
 semantic unrelatedness. Mode directives must be outer conjuncts; operators,
@@ -329,25 +336,31 @@ alone do not reject an absent or incorrectly typed field.
 
 Boolean membership, HEAD substring fragments, published ANN candidate sets,
 authorization and `matchedView` provenance are unchanged. For every distinct
-positive text operand, Lexical/Hybrid literal membership contributes `1/61`.
+positive text operand, Lexical literal membership and Hybrid word membership
+contribute `1/61`.
 Semantic/Hybrid contributes `1/(60+rank)`, where SQL `rank()` orders sessions by
 their nearest original full-vector cosine distance among that operand's same
 bounded ANN candidates. Chunks are deduplicated into sessions before ranking;
 equal distances share a rank. Sum contributions as PostgreSQL numeric, then order
 by score descending, last message time descending with nulls last, and UUID
 ascending. Negative operands contribute nothing; rows admitted only through
-metadata/negative branches remain with score zero. Literal HEAD membership stays
-unbounded, including stale or unindexed heads beyond the ANN chunk limit.
+metadata/negative branches remain with score zero. Lexical literal membership
+stays unbounded, including stale or unindexed heads; Hybrid word membership is
+unbounded over published pieces and HEAD metadata.
 
 Literal evidence is binary, not a graded full-text score. Lexical AND matches
 can all tie and therefore retain recency order; OR can reward matching more
 operands. Semantic noise is ordered, not removed. RRF scores are not confidence
-and have no acceptance threshold. Dashboard HEAD substring/per-operand retrieval
-remains distinct from MCP's published-passage websearch/RRF algorithm.
+and have no acceptance threshold. Dashboard Lexical substring retrieval remains
+distinct from MCP's published-passage websearch/RRF algorithm; Dashboard Hybrid
+and MCP read the same word lists.
 
-Column ordering retains version2 opaque cursors. Relevance uses version3 with
-exact numeric score text and nullable timestamp, binding the exact expression,
-reader, requested column tuple and UUID. Mixed ordering versions and malformed
+Column ordering retains version2 opaque cursors. Relevance uses version4 with
+the name of the store's ranking (`postgres-words-1`), exact numeric score text
+and nullable timestamp, binding the exact expression, reader, requested column
+tuple and UUID. A relevance cursor of another ranking, or the unnamed version3
+cursor of a release before the word search, fails `invalid`: the page is asked
+again from its start. Mixed ordering versions and malformed
 numeric positions fail before embedding calls. Counts retain their existing
 retrieved-set scope. These are live keysets, not search snapshots: publication,
 ACL, ANN or query-vector changes can shift ranks and cause duplicates or omissions
@@ -548,25 +561,29 @@ REPEATABLE READ transaction for page selection and evidence. The selected page
 transaction-local relation; admission does not rerun candidate retrieval.
 
 Each `ArchiveSourceMatch{view,span,kind,operand,summary}` has its own immutable
-view and exact normalized-source UTF8 byte span. Literal evidence selects actual
-HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never metadata
-fragments or a fabricated first chunk. Whole-field folded character coordinates
+view and exact normalized-source UTF8 byte span. In Lexical, literal evidence
+selects actual HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never
+metadata fragments or a fabricated first chunk. Whole-field folded character coordinates
 are mapped to original scalar boundaries by bounded binary search over lengths
 of PostgreSQL-lowercased original prefixes, then converted to UTF8 byte offsets.
 Under pinned `pg_unicode_fast` default Unicode lower, U+0130 expands, while
 contextual sigma changes character value but not length; prefix lengths remain
 strictly monotone. Matches inside an expansion round outward to the original
 scalar. SQL checks the enclosing prefix-length inequalities; a violated
-projection invariant fails rather than returning an unrelated preview.
+projection invariant fails rather than returning an unrelated preview. In
+Hybrid, `Literal` evidence is a word match: the published view and the bytes
+where the operand's words stand in the lowest matching piece's text as typed,
+else that piece's whole span (a match by stem, or in the piece's summary or
+tags).
 
 Semantic evidence comes only from retained positive-operand ANN candidate IDs,
 ordered deterministically by original full distance, operand order, the chunk's
 place in its session and chunk ID. The selected chunk is fetched without
 retrieval or model calls, after validating
 its exact same-session generation/revision pin. At most two representative
-matches are returned: when both kinds exist, one literal span and one semantic
-span; otherwise up to two literals, or the first real spans from at most two
-selected candidate chunks. Representatives are bounded, not exhaustive and not
+matches are returned: word or literal places first (in Hybrid one a positive
+operand, in the operands' order), then semantic chunks not already shown, two in
+all. Representatives are bounded, not exhaustive and not
 proof of every Boolean term. Negated operands do not supply evidence (double
 negation is positive). Metadata-only, negative-only and metadata-text-only rows
 may have no evidence. HEAD and older published matches can coexist without
@@ -589,7 +606,7 @@ changes retrieval membership nor silently falls back. PostgreSQL may inspect
 full stored message bodies internally; these limits bound application transfer,
 not independent database CPU. Lexical/Hybrid text execution sets transaction-local
 `work_mem` to at least16MB (preserving a higher inherited setting) to reduce lossy
-trigram bitmap rechecks, without forcing GIN or correlated scans for every query. PostgreSQL applies this budget per plan node,
+bitmap rechecks, without forcing GIN or correlated scans for every query. PostgreSQL applies this budget per plan node,
 not per request or process; it is not a global memory cap. Ordinary Archive browse
 shares this memory policy, retaining unrestricted materialization and its existing
 page-size contract.

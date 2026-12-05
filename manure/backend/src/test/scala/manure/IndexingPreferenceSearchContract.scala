@@ -45,7 +45,7 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
       credential <- IO.blocking(Files.writeString(deployment.config.dataDir.getParent.resolve("embedding-credential"),""))
       endpoint = EmbeddingEndpoint(url,"controlled-indexing","immutable-v1",3,false,"doc:","query:","cosine",credential.toString,
         5.seconds,4096,16,1024,4096)
-      config = deployment.config.copy(embedding=Some(EmbeddingSettings(endpoint,1,0,16,30,1.second)),indexingPolicy=IndexingPolicy(true,true,true))
+      config = deployment.config.copy(embedding=Some(BackendFixture.declared(endpoint,1,0,16,30,1.second)),indexingPolicy=IndexingPolicy(true,true,true))
       auth = new Auth(config.users)
       _ <- body(config,deployment.start,auth.authenticate(deployment.ownerToken).get,auth.authenticate(deployment.otherToken).get,submitted)
     yield () }.unsafeRunSync()
