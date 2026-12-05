@@ -16,7 +16,7 @@ final class ModelGraphTest extends munit.FunSuite {
     val client=Client.fromHttpApp[IO](cats.data.Kleisli(_ => IO.pure(Response[IO](Status.Ok).withEntity(reply))))
     val production: Module=_root_.chronicle.plugins.ChroniclePlugin
     val module=production.overriddenBy(new ModuleDef {
-      make[Config].fromValue(config)
+      make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
       make[Client[IO]].fromValue(client)
       make[ModelUsageGraph]
     })

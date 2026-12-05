@@ -52,9 +52,13 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   def publicationPermits: Int = gate.permits
   def close(): Unit = runtime.close()
   /** The start of this database by what its own configuration declares: [[PostgresLifecycle.start]] with
-    * ArchiveDeclaration.of(config, profiles), for fixtures and tools. The server starts through [[ArchiveLifecycle]]. */
-  def initialize(startupCandidateIndexBytes: Long = Database.startupCandidateIndexBytes,report: String => Unit = _ => ()): Unit =
-    new PostgresLifecycle(this,config,startupCandidateIndexBytes).start(ArchiveDeclaration.of(config,profiles),report)
+    * ArchiveDeclaration.of(config, profiles), under the embedding identity the configuration states, decided on the
+    * adoption the ledger holds when the call begins ([[EmbeddingResolution.declared]]; what the start settles with the
+    * ledger is told to no one), for fixtures and tools. The server starts through [[ArchiveLifecycle]]. */
+  def initialize(startupCandidateIndexBytes: Long = Database.startupCandidateIndexBytes,report: String => Unit = _ => ()): Unit = {
+    val saved=transaction(EmbeddingLedger.saved)
+    new PostgresLifecycle(this,config,EmbeddingResolution.declared(config,saved),_ => (),startupCandidateIndexBytes).start(ArchiveDeclaration.of(config,profiles),report)
+  }
 }
 object Database {
   /** The index of migration 017 through which a HEAD switch reads the session's head candidates (S1). */
@@ -65,6 +69,21 @@ object Database {
     * statement (30 s) and socket (35 s) timeouts. The build reads the whole heap: the clone's 11.8 GB took 1.8 s with two
     * workers and 4.8 s serially from the page cache; 1 GiB from a disk at 100 MB/s takes about 11 s. */
   val startupCandidateIndexBytes: Long = 1024L*1024*1024
+  /** The index of migration 038 over the embedding parts, in whose order a removal selects them
+    * (IndexCheckpoints.removeEnded). It is there for that selection: where the planner uses it for the selection's
+    * scan, the scan visits entries of embedding parts only. Which rows of the table's main heap a statement reads is
+    * the planner's choice for each of its scans (the selection, the joins of the references, the deletion's own scan of
+    * the table), and the heap's size bounds each: nothing is promised of the other scans, which can meet decisions
+    * while the selection uses the index, nor of a table on which the planner prefers the heap. A statement that
+    * removes nothing reads no accepted value, whatever its plan. The index does not bound what a removal reads while
+    * kept parts precede the removable ones in its order: every statement passes over them again. */
+  val embeddingPartIndex = "ch_index_checkpoints_embedding"
+  /** The operator's build of [[embeddingPartIndex]] beside a serving release (psql, autocommit). */
+  val embeddingPartIndexBuild = s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $embeddingPartIndex ON ch_index_checkpoints(job_id,run_id,window_ordinal,part) WHERE stage='Embedding'"
+  /** The largest ch_index_checkpoints heap a start builds [[embeddingPartIndex]] on, inside its transaction, by the rule
+    * of [[startupCandidateIndexBytes]]. The build reads the table's main heap, which holds no accepted value (those are
+    * out of line). A threshold of cost, read before the start's locks. */
+  val startupEmbeddingPartIndexBytes: Long = 1024L*1024*1024
   /** The GIN index over the word lists of the search rows (migration 036), built by the operator's script or by a start
     * on a small archive. */
   val wordIndex = "ch_search_words_fts"
@@ -895,12 +914,17 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * step 4); the maintenance pass completes what a crash leaves. A retirement of search rows that names chunks which a
     * staged or a published generation holds erases nothing of them and stays queued (`PassageStorage.unserve`,
     * vector-retention spec E2.R18): the call says so in one warning line for the retirement, with the claim's job, and
-    * goes on to the others. */
+    * goes on to the others. Then the embedding parts of the claim's own run, if
+    * that run has ended (after its switch it has; IndexCheckpoints, ''What is kept''): removal units of at most
+    * PostgresMaintenance.partsPerStatement parts, each a transaction of its own, until one removes fewer. Of the claim's
+    * run alone: the parts of the source's other ended runs are the maintenance's, which paces them. */
   def retire(claim: Claim): Unit = {
     def warn(kept: Option[PassageStorage.Kept]): Unit = kept.foreach { value => val line=value.warning; logger.warn(s"$line jobId=${claim.jobId}") }
     db.transaction(c => PassageStorage.retiringLineages(c,Some(claim.sessionId))).foreach(PassageStorage.retireLineage(db.maintenance,_))
     db.transaction(c => PassageStorage.retiring(c,Some(claim.sessionId))).foreach(generation => warn(PassageStorage.retire(db.maintenance,generation)))
     db.transaction(c => PassageStorage.retiringRanges(c,Some(claim.sessionId))).foreach((origin,lo) => warn(PassageStorage.retireRange(db.maintenance,origin,lo)))
+    val bound=PostgresMaintenance.partsPerStatement
+    while(db.maintenance.transaction(IndexCheckpoints.removeEnded(_,Some((claim.jobId,claim.runId)),bound)).parts==bound) {}
   }
   def fail(claim: Claim,code: String): Unit = failAt(claim,code,None)
   def fail(claim: Claim,code: String,stage: IndexingStage): Unit = failAt(claim,code,Some(stage))

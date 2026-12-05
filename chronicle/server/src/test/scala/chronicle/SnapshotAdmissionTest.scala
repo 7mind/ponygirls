@@ -61,7 +61,7 @@ final class SnapshotAdmissionTest extends munit.FunSuite {
     SnapshotAdmission.resource(logstage.IzLogger(Log.Level.Info,Nil),100.millis).use { admission =>
       val production: Module=_root_.chronicle.plugins.ChroniclePlugin
       val module=production.overriddenBy(new ModuleDef {
-        make[Config].fromValue(c); make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
+        make[Config].fromValue(c); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(c)); make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
         make[SnapshotAdmission].fromValue(admission); make[SnapshotAdmissionGraph]
       })
       ChronicleInjector().produceGet[SnapshotAdmissionGraph](module).use { graph => for {

@@ -54,7 +54,7 @@ final class ProviderBackoffConfigTest extends munit.FunSuite {
           }
         }))
         module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
-          make[Config].fromValue(config)
+          make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
           make[logstage.IzLogger].fromValue(logger)
         })
