@@ -140,7 +140,8 @@ Example `RetrieveResult` (hybrid; one published hit, one in-scope item pending):
 {"sources":[{"key":"p:a","revision":1,"pointer":"/title","text":"harbour notes","score":0.03252247488101533,"generation":"87383bfc-7739-4721-aa6b-cf3e8a313fef","profile":"a5a4a44a6e6f05e9817a2c71008847b39d40b8cd06b074d570e3a11666f28e5e","embeddingSpace":"bae20c9a7a6434218b707da37d3effdc4af9aaee8918847c401b0469f87fcb17","policy":"3e7505b5bede1a2b1e4296ba0bf0eb1118e62bfbf00c8c1e13e406403caf8b65","field":"title","start":0,"end":13}],"mode":"Hybrid","countScope":"CandidateWindow","total":"1","rankingLimit":2000,"pending":"1"}
 ```
 
-Client default rule (MCP `retrieve`, CLI `retrieve`, dashboard): free text and
+Client default rule (MCP `retrieve`, CLI `retrieve`; the dashboard does not
+apply it: the server chooses the default of its unified search, `find`): free text and
 no explicit mode → **hybrid** if the capabilities list it; otherwise lexical with
 the visible notice `Hybrid search is not available on this server: <reason>;
 showing lexical results` (`<reason>` is the not-configured message above). A

@@ -12,84 +12,118 @@ without horizontal scrolling or clipped values.
 Sign in with your account username and password. Settings manages account API
 tokens through the shared account dialog; API tokens are not browser sessions.
 
-Select a column heading to sort the **complete search result**, then select it
-again to reverse direction. Modified time defaults to newest first; revision is
-numeric. Other metadata is literal, case-sensitive UTF-8 order (priority labels
-are arbitrary strings, not a fixed severity scale). Tags are displayed but are
-not a sort key. Project and item break ties deterministically.
+A query with search text (words or phrases beside its attribute terms) is
+answered in **relevance order** while no column is in force; a query without
+search text is ordered by Modified, newest first. Select a column heading to
+sort the **complete search result** by that column, then select it again to
+reverse direction. A column order is never relevance. Modified time defaults to
+newest first; revision is numeric. Other metadata is literal, case-sensitive
+UTF-8 order (priority labels are arbitrary strings, not a fixed severity
+scale). Tags are displayed but are not a sort key. Project and item break ties
+deterministically.
+
+While the answer names a search mode, **Result order** beside the shortcuts
+says which order is in force: **Relevance**, or the column with its direction.
+With no column in force its second option reads **Modified** and gives
+Modified, newest first. Under a relevance-ordered answer no column heading is
+marked.
 
 Results load in batches of 20 as the bottom of the table approaches. The header
 stays visible while scrolling. **Load more records** offers the same operation
 for keyboard users and browsers without IntersectionObserver. There are no page
-numbers or Next/Back controls. The count shows loaded records, with `+` while
-more records remain; reaching the end displays the final loaded count.
+numbers or Next/Back controls. In relevance order the counter names all the
+records the query selects and how many are loaded ("41 records · 20 loaded");
+in column order it says what is loaded and whether more follow ("20 loaded ·
+more available"); at the end, "All N records loaded".
 
-Changing the query, filters, or sort restarts the list. Filters and sort live in
-the URL fragment, including for the inbox, so reload and browser navigation
-restore the selection. Unsubmitted search drafts are not applied by sorting.
-Live notifications reload the current search from the start; this is a live
-view, not a snapshot. If records move across an already-consumed cursor because
-of concurrent changes, refreshing restarts traversal. Duplicate record keys are
-merged rather than displayed twice.
+Changing the query or the order restarts the list. The query, the column and
+its direction live in the URL fragment (`#/<list>?q=&sort=&direction=`; without
+`sort` no column is in force), including for the inbox, so reload and browser
+navigation restore them. Unsubmitted search drafts are not applied by sorting.
+This is a live view, not a snapshot, and a live notification never resets a
+list. In column order an untouched first page reloads in place, and a list the
+reader has scrolled or extended shows **Records changed · Show**, which reloads
+the loaded rows in place. An answer in relevance order is never reloaded by
+itself: that would ask the embedding model at every change of any record and
+reorder the rows under the reader. It shows **Records changed · Show** when
+records may have changed since it was read: a record changed, or the live
+connection came back after it was not live for a time. The replacement of a
+connection that stayed live, and the first connection after the page loads,
+announce nothing. If records move across an already-consumed cursor because of
+concurrent changes, a record can be missed or met twice until the list is
+searched again. Duplicate record keys are merged rather than displayed twice.
 
 A failed next-batch request preserves loaded rows and the continuation cursor.
 Automatic loading stops until **Retry loading records** is selected; failures
 never trigger an automatic retry loop. Responses from superseded searches or
 sort orders cannot replace or append to the active result set.
 
-## Search (ranked retrieval)
+## Search text, modes and the cards
 
-**Search**, next to Browse in the navigation, is ranked retrieval over record
-titles, descriptions and tags (`POST /api/v1/retrieve`, [`api.md`](api.md)).
-Fields are not searched here, and the Browse query language does not apply:
-the text uses PostgreSQL web-search syntax (`"exact phrase"`, `-word`, `or`)
-for the lexical leg; semantic and hybrid also rank by meaning through the
-configured embedding. Browse remains the exact listing and filter view.
+Browse, its four presets and **Search** have one query editor and one server
+operation (`POST /api/v1/find`, [`api.md`](api.md)). The language is the one of
+[`query.md`](query.md): attribute terms, search text and the search mode in one
+expression. Search has no control beside the field: a project is `project:`,
+archived records are `archived:all`, the mode is `mode:`.
 
-Ranked Search requires indexing to be enabled for both the record's creator
-and the author of the revision being searched. A parked edit does not hide an
-older semantic result if both accounts that produced that older revision
-still allow it. Disabling indexing hides ineligible results without deleting
-the existing index. In Browse, it excludes ineligible revisions from free-text
-and phrase matches; the ordinary listing, structured filters, direct record
-access and revision history stay available.
+Search text is searched by its words and by meaning (**hybrid**) unless the
+query says otherwise with one top-level term: `mode:lexical` (every word must
+occur), `mode:semantic` (the nearest in meaning) or `mode:hybrid`. The shortcut
+row inserts `mode:`, and the editor completes it and its three values. Above
+the results a line names the mode that answered, whether the query named it,
+and what it selects: "Mode hybrid (default) · records containing every word,
+and the 100 nearest in meaning", or "(chosen)" for a mode the query names. A
+query without search text has no mode, and its `mode:` term changes nothing.
 
-The route is `#/search?q=&mode=&project=&archived=` (`mode` lexical, semantic or
-hybrid; omitted means the default). Controls:
+The server chooses the default. Without a `mode:` term it answers in hybrid
+mode when it offers that, otherwise lexically, and the dashboard then shows
+"Hybrid search is not available on this server: <reason>; showing lexical
+results" under the mode line; the same when the query's embedding fails. A
+mode the query names is never replaced: when the server refuses it, the view
+shows the mode, the server's reason and **Search lexically instead**, which
+rewrites the term to `mode:lexical` in the visible query and applies it. When a
+later batch is refused, a query that names its mode keeps the loaded results
+under the same refusal, which also offers to load that batch again; a query
+that names none is asked again from its first result, so that rankings are not
+mixed. While
+records are not yet indexed, "N records are not yet indexed for semantic
+search; results may be incomplete" is shown.
 
-- **Mode**: Default, Lexical, Semantic, Hybrid. Modes the server does not offer
-  (`GET /api/v1/capabilities`) are disabled with the reason "Not configured on
-  this server". Choosing a mode searches at once.
-- **Project (exact)**: one exact project, applied with Enter or Search.
-- **Include archived**: archived records are excluded unless checked.
+A record is found by its words only while its creator and the author of its
+current revision allow indexing. By meaning it is found through the revision
+that is indexed, while the creator and that revision's author allow it: a later
+edit by an account that disallows does not hide the indexed revision, and the
+result says which revision matched. Attribute terms, the ordinary listing,
+direct record access and revision history do not depend on the indexing
+preference. Disabling indexing deletes nothing from the index.
 
-Default (no mode in the route): hybrid when the server offers it, otherwise
-lexical with the notice "Hybrid search is not available on this server:
-<reason>; showing lexical results". A default hybrid search that the server
-refuses with its fixed reason (`query embedding failed`) is run once more
-lexically with the same notice; if that lexical search fails too, the error is
-shown under the same notice and mode. An explicitly chosen mode is never
-replaced: when the server refuses it, the view shows the reason and a **Search
-lexically instead** button. The same rule applies when a later batch of a
-semantic or hybrid search is refused: a default search starts again lexically
-from the first result (rankings are not mixed), an explicit one keeps the
-results already loaded and offers **Search lexically instead**. The line above
-the results always names the mode that answered (or was attempted) and whether
-it was the default or chosen. Search and Retry run the shown values again. A semantic or hybrid answer
-with records not yet indexed shows "N items are not yet indexed for semantic
-search; results may be incomplete". An empty query sends no request.
+**List** and **Cards**, in the view bar (in the shortcut row on a phone), are
+two presentations of the applied query. Cards opens Search with the query of
+the list (`#/search?q=`); List opens Browse with the query of the cards.
 
-Each result is one record: its key (opens the record; Back returns to the
-search with its query, mode, loaded results, scroll position and focus), the
-revision, field and pointer of the best matching text, a snippet of that text
-(at most 240 characters, shown as plain text) and the score. Counts are shown
-as the server declares them: exact matches for lexical, or the records found in
-the candidate window (with its ranking limit) for semantic and hybrid. Results
-load in batches of 20 as the end of the page approaches, up to the exact
-matches or the ranking window, and end with an explicit marker. A failed next
-batch keeps the loaded results and offers **Retry loading results**. Returning
-to an earlier search route restores its answer only if it had settled; a
-search that failed or was still loading runs again.
+- In the list, a row found by search text shows under its key the first reason
+  it matched: `Words` or `Meaning`, where (title, description, tags, or a
+  pointer into fields), and an excerpt with the matching words marked.
+- A card shows the title (opens the record; Back returns to the search with
+  its query, loaded results, scroll position and focus), the key, type,
+  project, status, tags and modification, the score, and one line for each
+  reason: at most one `Words` and one `Meaning`. A `Meaning` line names the
+  revision that is indexed, and says so when it is not the current one
+  ("revision 3 · the current revision is 4"). A record without a reason shows
+  the beginning of its description.
+- The cards have no column order: with search text they are in relevance
+  order, without it "No search text: ordered by Modified, newest first".
+- Before a query is applied Search requests nothing and offers four examples;
+  an example fills the query bar, and Enter or Search applies it.
+
+An excerpt is at most 240 characters, shown as plain text. A changed query is
+checked by the server before it is applied; an invalid one is not applied, and
+the list keeps the previous query's rows. A link of the earlier Search view
+(`#/search?q=&mode=&project=&archived=`) is rewritten once into one visible
+query: the old text in parentheses, then `project:`, `archived:all` and `mode:`
+as terms. The old text was web-search syntax; where the query language reads it
+otherwise or refuses it, the server's diagnostics say so. A link that cannot be
+composed runs nothing and says so.
 
 ## Checks
 
@@ -110,6 +144,13 @@ selects a Firefox executable explicitly instead of `HAYSTACK_CHROMIUM`; there
 is no automatic browser fallback. Use a runtime compatible with Playwright.
 The local HTTP fixture injects delayed and failed search responses; production
 server code has no fault-injection hooks.
+
+`web/tests-browser/find-controlled.mjs` checks the list and the cards against
+controlled answers of the unified search (the React UI in Chromium; `find`,
+`find-analyze`, completion and the live socket answered by the script): the
+requests of every interaction, the order controls, the List and Cards switch,
+the mode line and notices, a refused mode and a refused later batch, what a
+live change does, and an old Search link. It needs no server.
 
 `web/tests-browser/retrieve.mjs` checks Search against two real servers: one
 configured with a loopback stub embedding endpoint started by the script
