@@ -72,6 +72,33 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     * rows as the units before it left them, and it leaves them as they were. Here it waits for the unit that is running
     * and the next one waits for it; inside another unit of the same rows it is refused. */
   def read[A](work: RetrievalReads => A): A = rows.exclusive(namespace) { before => (before,work(new View(before))) }
+  /** The state of the index at `now`, for the models' readings ([[IndexState]]), read as one unit of work that only
+    * reads. It is no call of the port: the index's probe is each store's own, and the three stores have it under
+    * this name.
+    *
+    * `sources`: the sources the index is to hold under its profile at `now`, which are those a claim at `now` may
+    * take or has embedded: eligible, targeted at the profile, not expired at `now` (compared exactly, as a claim
+    * compares) and, in an account-controlled index, allowed by each owner of the head. A source that is not
+    * eligible, that targets another profile, that has expired or whose owners do not all allow is in none of the
+    * four numbers, so `sources` is not every source the index holds. `embedded`: those of them whose head is
+    * published under the profile, as a semantic query's `pending` reads a publication ([[RetrievalReads.search]]):
+    * one of the head's version, under the profile, whose own owners each allow. `failed`: of the rest, those whose
+    * job of the head was returned by a failed attempt and waits for its retry (queued, with an attempt made).
+    * `pending`: the rest, whatever their job is: queued without an attempt, running, complete beside a publication
+    * that is not served (one that names no owner yet in an account-controlled index), or none. So `embedded`,
+    * `failed` and `pending` add up to `sources`.
+    *
+    * `config` for an index without a profile: it has nothing to embed with, and no state to tell. */
+  def indexState(now: Instant): IndexState = {
+    val p=profile.getOrElse(throw RetrievalError("config",IndexState.NoProfile))
+    val at=EpochSeconds.fromInstant(now).value
+    rows.exclusive(namespace) { before =>
+      val held=before.sources.toList.filter((_,source) => source.eligible && source.targetProfile==p.id && source.expiresAt.forall(_.value>at) && allowed(source.owners))
+      val (embedded,rest)=held.partition((_,source) => source.published.flatMap(before.generations.get).exists(generation => generation.profile==p.id && generation.version==source.version && allowed(generation.owners)))
+      val failed=rest.count((id,source) => before.jobs.values.exists(job => job.source==id && job.epoch==source.epoch && job.state==JobState.Queued && job.attempts>0))
+      (before,IndexState(held.size.toLong,embedded.size.toLong,(rest.size-failed).toLong,failed.toLong))
+    }
+  }
 
   private def rankingLimit(mode: RetrievalMode): Int = if(mode==RetrievalMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg
   private def allowed(owners: Set[String]): Boolean = indexing.forall(policy => owners.nonEmpty && owners.forall(policy.allows))
@@ -348,6 +375,9 @@ object MemoryRetrieval {
   final class Rows {
     private var namespaces=Map.empty[String,Namespace]
     private var open=false
+    /** The rows of `namespace` as one value, for a suite that holds that a call wrote nothing: two answers are equal
+      * exactly while no unit of work changed a row of the namespace between them. */
+    private[retrieval] def held(namespace: String): AnyRef = synchronized(namespaces.get(namespace))
     private[MemoryRetrieval] def exclusive[A](namespace: String)(work: Namespace => (Namespace,A)): A = synchronized {
       if(open) throw new IllegalStateException("memory retrieval invariant: a unit of work inside another")
       open=true
