@@ -110,6 +110,29 @@ class ArchiveSearchTest extends munit.FunSuite {
       assertEquals(place.span.start,text.indexOf(marked),operand)
     }
   }}
+  // PostgreSQL-only: a window filled by rows written beside the port, so that a published row is selected by its title alone.
+  test("specified: a published row that a metadata value selected has no place of a word: only its semantic piece when its window selects it too, and no evidence when the metadata value alone selected it") { database { f =>
+    def titled(title: String): IngestRequest = { val base=snapshot(List("an unrelated source")); base.copy(metadata=base.metadata.copy(title=title)) }
+    // No piece holds the word of its session's title. The first session's piece is at every operand's vector, the second's the farthest from it.
+    val near=titled("quasar notes"); val inWindow=publishPieces(f,"a",near,_ => "a passage",_ => List(1.0,0.0,0.0))
+    val far=titled("pulsar notes"); val beyondWindow=publishPieces(f,"a",far,_ => "a passage",_ => List(-1.0,0.0,0.0))
+    def row(result: ArchiveSearchResult,session: UUID): (Option[ContentView],List[ArchiveSourceMatch]) =
+      (result.page.rows.find(_.head.id==session).getOrElse(fail("the session is no row")).matchedView,result.evidence.find(_.sessionId==session).get.matches)
+    // The title selects the row and so does the operand's window, which holds every piece of this small corpus: the
+    // evidence is the session's one piece as a semantic piece, and no Literal match.
+    val view=f.archive.session("a",inWindow).view
+    assertEquals(row(f.search(query("quasar"),"a"),inWindow),(Some(view),List(ArchiveSourceMatch(view,whole(near,0),ArchiveMatchKind.Semantic,"quasar",Some("a passage")))))
+    // A session with more pieces than a window holds, each nearer to the operand's vector than the second session's piece:
+    // an operand that no text holds no longer selects that session, so only its title selects it for `pulsar`.
+    val filler=f.archive.ingest("a",snapshot(List("filler"))).sessionId
+    val claim=f.archive.claim(Set(f.config.profile),ClaimScope.Owner("a"),300).get
+    assertEquals(claim.sessionId,filler)
+    TestPublications.stored(f.db,claim,List.tabulate(SearchPolicy.candidatesPerLeg+200)(index => IndexedChunk(Chunk(UUID.randomUUID(),filler,"filler","filler",Nil,List(Span("m0",0,6)),0.0),List(1.0,(index+1)*0.00001,0.0))))
+    assert(!f.browse(query("absentterm"),"a").rows.exists(_.head.id==beyondWindow),"the window of an operand does not select the session")
+    val alone=f.search(query("pulsar"),"a")
+    assert(alone.page.rows.find(_.head.id==beyondWindow).exists(_.publishedView.nonEmpty))
+    assertEquals(row(alone,beyondWindow),(Some(ContentView(1,None)),Nil))
+  }}
   /** `text` with every UUID replaced by a fixed one, the same for the same UUID, in the order of their first appearance. */
   private def withFixedIds(text: String): String = {
     val seen=scala.collection.mutable.LinkedHashMap.empty[String,String]
