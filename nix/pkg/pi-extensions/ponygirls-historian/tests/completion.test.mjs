@@ -15,6 +15,9 @@ test('historian registers grammar-aware argument completion', () => {
   assert.deepEqual(complete('focus i').map(item => item.value), ['focus inherit']);
   assert.equal(complete('focus arbitrary text'), null);
   assert.equal(complete('journal '), null);
+  assert.equal(complete('p'), null);
+  assert.equal(complete('project '), null);
+  assert.deepEqual(complete('').map(item => item.value), ['on', 'off', 'inherit', 'status', 'journal', 'default ', 'settings', 'chronicle ', 'model ', 'focus ']);
 });
 
 test('provider/model completions retain the command prefix and finish with thinking levels', () => {

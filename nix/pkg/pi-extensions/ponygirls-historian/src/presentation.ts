@@ -67,8 +67,7 @@ export function historianFacts(status: HistorianStatus, home: string, nowMs: num
   if (status.kind === 'fault') return { state: ATTENTION, groups: [[errorFact('Error', status.message)]] };
   const { chronicle } = status;
   const chronicleError = chronicle.kind === 'ready' ? chronicle.error : null;
-  const approvalMissing = status.enabled && !status.disclosureApproved;
-  const attention = status.error !== null || status.projectionError !== null || chronicleError !== null || chronicle.kind === 'unavailable' || approvalMissing;
+  const attention = status.error !== null || status.projectionError !== null || chronicleError !== null || chronicle.kind === 'unavailable';
   const enabled = status.enabled ? 'on' : 'off';
   const enabledState = status.enabled ? 'ok' : 'settled';
 
@@ -76,8 +75,6 @@ export function historianFacts(status: HistorianStatus, home: string, nowMs: num
     { text: status.capturing ? 'capturing this session' : 'not capturing this session' }];
   if (status.coverageNotices > 0) state.push({ text: counted(status.coverageNotices, status.coverageNotices === 1 ? 'coverage notice' : 'coverage notices') });
   const model: FactSegment[] = status.model === null ? [{ text: 'not configured' }] : [{ text: `${status.model.provider}/${status.model.id}` }, { text: status.model.thinking }];
-  model.push(status.disclosureApproved ? { text: 'disclosure approved' }
-    : approvalMissing ? { text: 'disclosure approval required', state: 'attention' } : { text: 'disclosure approval required' });
   const journal = homeRelative(status.journal, home).replace(`/${status.projectDigest}/`, `/${shortId(status.projectDigest)}/`);
 
   const activity: FactSegment[] = [status.activity === 'journaling' ? { text: 'journaling', state: 'running' }

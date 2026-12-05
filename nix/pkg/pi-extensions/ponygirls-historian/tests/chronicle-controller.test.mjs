@@ -19,7 +19,7 @@ async function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'historian-controller-upload-'));
   const preferences = new PreferenceStore(join(directory, 'historian.json'));
   const model = { provider: 'fixture', id: 'scripted', thinking: 'off' };
-  preferences.write({ enabled: true, model, approvedModel: model, focus: DEFAULT_FOCUS });
+  preferences.write({ enabled: true, model, focus: DEFAULT_FOCUS });
   const entries = [], header = {}, received = [], notices = [], statuses = [];
   const ctx = { cwd: directory, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getHeader: () => header, getEntryCount: () => entries.length, getEntries: () => entries }, modelRegistry: {}, ui: { notify(value) { notices.push(value); } } };
   const pi = { events: { emit() {} }, appendEntry() {} };
@@ -127,7 +127,7 @@ test('empty local publication does not report a nonexistent summary when upload 
   assert.doesNotMatch(notices.join('\n'), /summar(?:y|ies) saved locally|revisions? (?:was|were) not queued/);
 });
 
-test('a failed Chronicle settings read retires its dialog operation', async t => {
+test('a failed Chronicle settings read is reported; `project on` is not a command', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'historian-dialog-upload-'));
   const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = directory;
   const handlers = new Map(), header = {}, notices = []; let command;
@@ -139,8 +139,10 @@ test('a failed Chronicle settings read retires its dialog operation', async t =>
   await handlers.get('session_start')({}, ctx);
   writeFileSync(join(directory, 'historian-chronicle.json'), '{');
   await command.handler('chronicle settings', ctx);
+  assert.match(notices.at(-1), /^Historian: Error: Invalid Historian Chronicle preferences/);
   await command.handler('project on', ctx);
-  assert.doesNotMatch(notices.at(-1), /already open/, 'no approval pane exists after the failed settings read');
+  assert.match(notices.at(-1), /^Historian: Error: Usage: \/historian on\|off\|inherit\|/);
+  assert.equal(notices.length, 2);
 });
 
 test('ordinary Historian capture ON does not enable Chronicle upload or read an unconfigured token', async t => {

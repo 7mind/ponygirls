@@ -5,16 +5,18 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { sessionEnabled, sessionSetting } from '@ponygirls/pi-settings';
-import { CONSENT_TYPE, DEFAULT_FOCUS, ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, effectivePreferences,
-  sessionConsent, sessionFocus, sessionModel } from '../src/preferences.ts';
+import { DEFAULT_FOCUS, ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, effectivePreferences,
+  sessionFocus, sessionModel } from '../src/preferences.ts';
 import { JournalEntries } from '../src/journal-entries.ts';
 import { SessionSettingsReader } from '../src/session-settings.ts';
 import { countedJournal } from './fixtures/counted-journal.mjs';
 
 const a = { provider: 'fixture-a', id: 'a', thinking: 'off' };
 const b = { provider: 'fixture-b', id: 'b', thinking: 'high' };
-const TYPES = [ENABLED_TYPE, MODEL_TYPE, FOCUS_TYPE, CONSENT_TYPE];
-const defaults = { enabled: false, enabledGeneration: 0, model: null, approvedModel: null, focus: DEFAULT_FOCUS };
+const TYPES = [ENABLED_TYPE, MODEL_TYPE, FOCUS_TYPE];
+/** The record type with which earlier builds stored a session's approval of a model: no setting, whatever it holds. */
+const LEGACY_CONSENT_TYPE = 'historian.consent';
+const defaults = { enabled: false, enabledGeneration: 0, model: null, focus: DEFAULT_FOCUS };
 
 /** The session's settings by a scan of the whole journal, in the order in which the configuration has always read them. */
 function scanned(entries, sessionId) {
@@ -29,7 +31,6 @@ function scanned(entries, sessionId) {
     enabled: sessionEnabled(entries, sessionId, ENABLED_TYPE), enabledRevision,
     model: sessionSetting(entries, sessionId, MODEL_TYPE, sessionModel),
     focus: sessionSetting(entries, sessionId, FOCUS_TYPE, sessionFocus),
-    consent: sessionSetting(entries, sessionId, CONSENT_TYPE, sessionConsent),
     revisions: [...revisions].sort(([left], [right]) => left.localeCompare(right)),
   };
 }
@@ -41,15 +42,18 @@ test('the incremental reader agrees with the scan of the whole journal after eve
   agree('empty journal');
   j.message('anchor'); agree('an entry of no setting');
   j.setting(ENABLED_TYPE, { enabled: true }); agree('enabled');
-  j.setting(MODEL_TYPE, { model: a }); j.setting(FOCUS_TYPE, { focus: 'Experiments only' }); j.setting(CONSENT_TYPE, { model: a });
-  agree('three records appended between two reads');
-  assert.deepEqual(reader.read(j.source), { enabled: true, enabledRevision: 2, model: a, focus: 'Experiments only', consent: { model: a },
-    revisions: [[CONSENT_TYPE, 5], [ENABLED_TYPE, 2], [FOCUS_TYPE, 4], [MODEL_TYPE, 3]] });
+  j.setting(MODEL_TYPE, { model: a }); j.setting(FOCUS_TYPE, { focus: 'Experiments only' }); j.setting(LEGACY_CONSENT_TYPE, { model: a });
+  agree('two records and a consent record of an earlier build appended between two reads');
+  const settled = { enabled: true, enabledRevision: 2, model: a, focus: 'Experiments only', revisions: [[ENABLED_TYPE, 2], [FOCUS_TYPE, 4], [MODEL_TYPE, 3]] };
+  assert.deepEqual(reader.read(j.source), settled);
+  j.setting(LEGACY_CONSENT_TYPE, { model: null }); j.setting(LEGACY_CONSENT_TYPE, {}); j.setting(LEGACY_CONSENT_TYPE, { model: 'no model' });
+  j.record(LEGACY_CONSENT_TYPE, 'text'); j.record(LEGACY_CONSENT_TYPE, [{ sessionId: 'root' }]); j.record(LEGACY_CONSENT_TYPE, {});
+  agree('consent records of an earlier build, malformed ones too');
+  assert.deepEqual(reader.read(j.source), settled, 'they are no setting and no fault');
   j.record(MODEL_TYPE, { version: 1, sessionId: 'foreign', model: b }); agree('a record of another session is skipped and moves no revision');
   j.record('another.type', { version: 1, sessionId: 'root' }); agree('another type is skipped');
   j.setting(MODEL_TYPE, { model: null }); agree('an explicit null replaces the model and still moves its revision');
   j.setting(ENABLED_TYPE, { enabled: null }); agree('an explicit inherit keeps the position of its record');
-  j.setting(CONSENT_TYPE, { model: null }); agree('a withdrawn consent is a value, not an absence');
   j.setting(FOCUS_TYPE, { focus: null }); agree('an explicit null focus');
 
   j.record(MODEL_TYPE, { version: 2, sessionId: 'root', model: a });
@@ -59,17 +63,17 @@ test('the incremental reader agrees with the scan of the whole journal after eve
   j.setting(MODEL_TYPE, { model: b }); agree('a later valid record of that type repairs');
 
   j.setting(FOCUS_TYPE, { focus: '' }); agree('an invalid focus');
-  j.setting(CONSENT_TYPE, {}); agree('two faults: the configuration reports the one it reads first');
+  j.setting(MODEL_TYPE, {}); agree('two faults: the configuration reports the one it reads first');
   j.setting(ENABLED_TYPE, { enabled: 'yes' }); agree('three faults');
   j.setting(ENABLED_TYPE, { enabled: false }); agree('the first repaired, the next reported');
-  j.setting(FOCUS_TYPE, { focus: 'Repaired' }); j.setting(CONSENT_TYPE, { model: b }); agree('all repaired');
+  j.setting(FOCUS_TYPE, { focus: 'Repaired' }); j.setting(MODEL_TYPE, { model: b }); agree('all repaired');
 
   j.record(ENABLED_TYPE, {}); agree('a record without a session id is a fault for every session');
   j.record(ENABLED_TYPE, { version: 1, sessionId: 'foreign', enabled: true }); agree('a foreign record after it does not repair');
   j.setting(ENABLED_TYPE, { enabled: true }); agree('a record of this session does');
-  j.record(CONSENT_TYPE, 'text'); agree('data that is no object');
-  j.record(CONSENT_TYPE, [{ sessionId: 'root' }]); agree('data that is an array');
-  j.setting(CONSENT_TYPE, { model: a }); agree('repaired again');
+  j.record(MODEL_TYPE, 'text'); agree('data that is no object');
+  j.record(MODEL_TYPE, [{ sessionId: 'root' }]); agree('data that is an array');
+  j.setting(MODEL_TYPE, { model: a }); agree('repaired again');
 
   reader = new SessionSettingsReader(); agree('a reader built anew over the same journal, as after a reload');
   j.setting(MODEL_TYPE, { model: a }); agree('and what is appended after it');
@@ -94,11 +98,12 @@ test('the reader agrees with the scan after every step of a generated journal', 
     [ENABLED_TYPE]: { valid: [{ enabled: true }, { enabled: false }, { enabled: null }], invalid: [{ enabled: 'yes' }, {}] },
     [MODEL_TYPE]: { valid: [{ model: a }, { model: b }, { model: null }], invalid: [{ model: { provider: '', id: 'a', thinking: 'off' } }, {}] },
     [FOCUS_TYPE]: { valid: [{ focus: 'First' }, { focus: 'Second' }, { focus: null }], invalid: [{ focus: '' }, { focus: 7 }] },
-    [CONSENT_TYPE]: { valid: [{ model: a }, { model: b }, { model: null }], invalid: [{ model: 'a' }, {}] },
+    [LEGACY_CONSENT_TYPE]: { valid: [{ model: a }, { model: b }, { model: null }], invalid: [{ model: 'a' }, {}] },
   };
+  const GENERATED = [...TYPES, LEGACY_CONSENT_TYPE];
   const j = countedJournal('root'); let reader = new SessionSettingsReader(), faults = 0, restarts = 0, values = 0;
   for (let step = 0; step < 4000; step++) {
-    const customType = TYPES[below(TYPES.length)], kind = below(100);
+    const customType = GENERATED[below(GENERATED.length)], kind = below(100);
     const payload = below(12) === 0 ? payloads[customType].invalid[below(2)] : payloads[customType].valid[below(3)];
     if (kind < 40) j.message(`step ${step}`);
     else if (kind < 80) j.setting(customType, payload);
@@ -127,9 +132,9 @@ test('the reader agrees with the scan over a real session manager through naviga
   const root = manager.appendMessage({ role: 'user', content: 'anchor', timestamp: 1 }); agree('a message');
   const on = set(ENABLED_TYPE, { enabled: true }); set(MODEL_TYPE, { model: a }); agree('enabled with a model');
   manager.branch(root); agree('navigation keeps the settings of the whole session');
-  set(FOCUS_TYPE, { focus: 'On another branch' }); set(CONSENT_TYPE, { model: a }); agree('records on another branch');
+  set(FOCUS_TYPE, { focus: 'On another branch' }); set(LEGACY_CONSENT_TYPE, { model: a }); agree('records on another branch');
   manager.branch(on); set(ENABLED_TYPE, { enabled: null }); agree('and back');
-  assert.equal(reader.read(manager).revisions.length, 4);
+  assert.equal(reader.read(manager).revisions.length, 3);
   manager.createBranchedSession(manager.getLeafId()); agree("a fork does not inherit the parent's settings");
   assert.deepEqual(reader.read(manager).revisions, []);
   set(MODEL_TYPE, { model: b }); agree("the fork's own record");

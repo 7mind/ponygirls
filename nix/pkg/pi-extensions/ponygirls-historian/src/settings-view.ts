@@ -11,13 +11,9 @@ import {
 } from '@ponygirls/pi-settings';
 import {
   ScopedSettingsView,
-  confirmOperatorAction,
 } from '@ponygirls/pi-ui';
 import { text } from './model.ts';
 import { modelKey, parseModel } from './preferences.ts';
-import type {
-  ConfirmDisclosure,
-} from './project-settings.ts';
 import {
   HISTORIAN_SETTINGS_ORDER,
   type HistorianSettingsSnapshot,
@@ -35,7 +31,6 @@ export interface HistorianSettingsCallbacks {
     changes: readonly ScopedSettingChange<HistorianValues>[],
     signal: AbortSignal,
     expectedTarget: string,
-    confirm: ConfirmDisclosure,
   ): Promise<void>;
 
   applied(
@@ -61,32 +56,11 @@ function requireCurrent(
   signal.throwIfAborted();
 }
 
-export function createHistorianDisclosureConfirmation(
-  ctx: ExtensionContext,
-  current: () => boolean,
-): ConfirmDisclosure {
-  return async (prompt, signal) => {
-    requireCurrent(current, signal);
-    if (ctx.mode !== 'tui' || !ctx.hasUI) {
-      throw new Error(
-        'Historian disclosure confirmation requires interactive TUI mode',
-      );
-    }
-    const accepted = await confirmOperatorAction(ctx, 'Historian disclosure approval', prompt, signal);
-    requireCurrent(current, signal);
-    return accepted;
-  };
-}
-
 export function createHistorianSettingsController(
   callbacks: HistorianSettingsCallbacks,
   ctx: ExtensionContext,
 ): ScopedSettingsController<HistorianValues> {
   let latest = callbacks.read();
-  const confirm = createHistorianDisclosureConfirmation(
-    ctx,
-    () => callbacks.current(),
-  );
 
   const fields: ScopedSettingFields<HistorianValues> = {
     enabled: {
@@ -223,14 +197,14 @@ export function createHistorianSettingsController(
     order: HISTORIAN_SETTINGS_ORDER,
 
     // What the switch still needs before capture runs; empty when it is off
-    // or already running. Switching it on here is not disclosure approval.
+    // or already running.
     inactive(key, effective): string {
       if (key !== 'enabled' || !effective.enabled) return '';
       if (effective.model === null) return 'needs a model';
       if (!latest.runtimeRequested) {
         return `not running yet (runtime off by ${latest.runtimeSource} setting)`;
       }
-      return latest.runtimeApproved ? '' : 'needs disclosure approval';
+      return '';
     },
 
     adapter: {
@@ -272,13 +246,11 @@ export function createHistorianSettingsController(
         );
 
         // Shared ScopedSettingsView has already closed its pane.
-        // Domain code previews the whole batch and owns approval.
         await callbacks.apply(
           scope,
           changes,
           signal,
           expectedTarget,
-          confirm,
         );
       },
 

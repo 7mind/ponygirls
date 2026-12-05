@@ -35,7 +35,6 @@ export const HISTORIAN_SETTINGS_ORDER:
 export interface HistorianSettingsSnapshot
   extends ScopedSettingsSnapshot<HistorianValues> {
   readonly runtimeRequested: boolean;
-  readonly runtimeApproved: boolean;
   readonly runtimeSource: 'global' | 'project' | 'session';
   readonly managedJournalRoot: string | null;
   readonly configuredJournalRoot: string;
@@ -174,7 +173,6 @@ export function historianSettingsSnapshot(
       session: ctx.sessionManager.getSessionId(),
     },
     runtimeRequested: configuration.enabled,
-    runtimeApproved: configuration.disclosureApproved,
     runtimeSource: configuration.enabledSource,
     managedJournalRoot: files.managed?.journalRoot ?? null,
     configuredJournalRoot,
