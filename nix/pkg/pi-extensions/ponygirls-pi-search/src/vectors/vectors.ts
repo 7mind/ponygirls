@@ -22,6 +22,9 @@ export interface Vectors {
   readonly space: VectorSpace;
   /** Chunks of the index that have no vector in this space, by key, then start. */
   missing(limit: number): readonly ChunkRef[];
+  /** The chunks that `missing` would give after `after` in its order: those of a later key, and those of the same
+   *  key at a later start. `after` is a chunk that `missing` or this call gave; it need not be a chunk any more. */
+  missingAfter(after: ChunkRef, limit: number): readonly ChunkRef[];
   /** Stores one vector for each chunk named; all of them or none. A chunk is named with the digest of the text that
    *  was embedded: it is refused when the index holds another text under the key by now. */
   put(vectors: readonly ChunkVector[]): void;
@@ -123,6 +126,7 @@ class StoredVectors implements Vectors {
   private readonly deleteVector: StatementSync;
   private readonly insertVector: StatementSync;
   private readonly missingChunks: StatementSync;
+  private readonly missingChunksAfter: StatementSync;
   private readonly countChunksAll: StatementSync;
   private readonly countChunksScoped: StatementSync;
   private readonly countVectorsAll: StatementSync;
@@ -142,6 +146,7 @@ class StoredVectors implements Vectors {
     this.deleteVector = database.prepare('DELETE FROM vector WHERE space = ? AND key = ? AND start = ? AND length = ?');
     this.insertVector = database.prepare('INSERT INTO vector(space, key, digest, start, length, value) VALUES(?, ?, ?, ?, ?, ?)');
     this.missingChunks = database.prepare(`SELECT d.key AS key, d.digest AS digest, c.start AS start, c.length AS length ${CHUNKS} WHERE NOT EXISTS (SELECT 1 FROM ${VECTOR_OF_CHUNK}) ORDER BY d.key, c.start LIMIT ?`);
+    this.missingChunksAfter = database.prepare(`SELECT d.key AS key, d.digest AS digest, c.start AS start, c.length AS length ${CHUNKS} WHERE NOT EXISTS (SELECT 1 FROM ${VECTOR_OF_CHUNK}) AND d.key >= ? AND (d.key > ? OR c.start > ?) ORDER BY d.key, c.start LIMIT ?`);
     this.countChunksAll = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE TRUE`);
     this.countChunksScoped = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE TRUE ${IN_SCOPE}`);
     this.countVectorsAll = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE EXISTS (SELECT 1 FROM ${VECTOR_OF_CHUNK})`);
@@ -160,6 +165,13 @@ class StoredVectors implements Vectors {
   missing(limit: number): readonly ChunkRef[] {
     requireLimit(limit);
     return this.store.reading(() => this.missingChunks.all(this.spaceRow(), limit).map(chunkOf));
+  }
+
+  missingAfter(after: ChunkRef, limit: number): readonly ChunkRef[] {
+    requireLimit(limit);
+    // SQLite would take a key that it cannot keep as it is for another key, and the order with it.
+    if (unstorable(after.key) !== null) throw new TypeError('the chunk to read on from has a key that no document of an index can have');
+    return this.store.reading(() => this.missingChunksAfter.all(this.spaceRow(), after.key, after.key, after.start, limit).map(chunkOf));
   }
 
   put(vectors: readonly ChunkVector[]): void {
