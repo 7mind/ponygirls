@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as sdk from "@earendil-works/pi-coding-agent";
@@ -11,15 +11,24 @@ import { SESSION_SETTING_TYPE, sessionOverrides } from "../src/session-settings.
 import { assistant, productionHistory, usage } from "./fixtures.mjs";
 
 const extensionPath = resolve(import.meta.dirname, "../index.ts");
-const fixture = (t, contextWindow, beside = []) => fixtureOf(t, contextWindow, beside, "openai-completions", productionHistory);
-/** `history` fills the session before pi opens it; the scripted provider's answers are of `api`. */
-async function fixtureOf(t, contextWindow, beside, api, history) {
+const fixture = (t, contextWindow, beside = []) => fixtureOf(t, contextWindow, beside, "openai-completions", productionHistory, []);
+/**
+ * `history` fills the session before pi opens it; the scripted provider's answers are of `api`. Each of `earlier` is
+ * the `context` handler of an extension of its own that pi loads before the archive. It is written to a file, so it
+ * closes over nothing.
+ */
+async function fixtureOf(t, contextWindow, beside, api, history, earlier) {
   const dir = mkdtempSync(join(tmpdir(), "context-archive-host-"));
+  const earlierPaths = earlier.map((handler, index) => {
+    const path = join(dir, `earlier-${index}.mjs`);
+    writeFileSync(path, `export default (pi) => pi.on("context", ${handler});\n`);
+    return path;
+  });
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const loader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager: settings,
-    additionalExtensionPaths: [extensionPath], extensionFactories: beside, noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
+    additionalExtensionPaths: [...earlierPaths, extensionPath], extensionFactories: beside, noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
   await loader.reload(); assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await sdk.ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
   const contexts = []; const replies = []; const usages = [];
@@ -287,37 +296,77 @@ test("real Pi: native compaction excludes stubs but original archive remains ava
 });
 
 const thinking = (label) => ({ type: "thinking", thinking: label, thinkingSignature: `signature of ${label}` });
-/** `productionHistory` as answers of the Anthropic API, each with a thinking block. */
+const RECENT = [0, 1, 2, 3, 4, 5, 6].map((i) => `recent ${i}`);
+/**
+ * `productionHistory` as answers of the Anthropic API with a thinking block each, under a leading system message.
+ * Its last two answers the rule leaves as they are: one is thinking alone, the other's thinking item has no
+ * signature, so pi sends it as text.
+ */
 function thinkingHistory(manager) {
   let clock = 0;
   const answer = (...content) => manager.appendMessage(assistant(content, { api: "anthropic-messages", timestamp: ++clock }));
+  manager.appendMessage({ role: "system", content: "The prompt of an earlier run.", timestamp: ++clock });
   manager.appendMessage({ role: "user", content: "Preserve authorization: only local fixture edits allowed.", timestamp: ++clock });
   answer(thinking("of the archived call"), { type: "toolCall", id: "old-call", name: "bash", arguments: { command: "# Historical invocation\n" + "s".repeat(100000) } });
   manager.appendMessage({ role: "toolResult", toolCallId: "old-call", toolName: "bash", content: [{ type: "text", text: "OLD_OBSERVATION=17\n" + "o".repeat(100000) }], isError: false, timestamp: ++clock });
-  for (let i = 0; i < 7; i++) answer(thinking(`recent ${i}`), { type: "text", text: `Recent working state ${i}\n` + "t".repeat(12000) });
+  for (const label of RECENT) answer(thinking(label), { type: "text", text: `Recent working state\n` + "t".repeat(12000) });
+  answer(thinking("alone"));
+  answer({ type: "thinking", thinking: "unsigned" }, { type: "text", text: "Shown" });
 }
-
-test("real Pi: while ON a request leaves out the thinking blocks an archive pass made stale, except the turn in progress; OFF sends them all", { timeout: 15000 }, async (t) => {
-  const f = await fixtureOf(t, 80000, [], "anthropic-messages", thinkingHistory);
-  const thoughts = (context) => context.messages.flatMap((message) => message.role === "assistant" ? message.content.filter((part) => part.type === "thinking").map((part) => part.thinking) : []);
-  const roles = (context) => context.messages.map((message) => message.role);
-  const recent = [0, 1, 2, 3, 4, 5, 6].map((i) => `recent ${i}`);
-  const history = ["user", "assistant", "toolResult", ...recent.map(() => "assistant")];
-
-  // The pass runs at the boundary between the two requests of this prompt: its edits follow the first answer.
+const HISTORY_THOUGHTS = ["of the archived call", ...RECENT, "alone", "unsigned"];
+const EVERY = [...HISTORY_THOUGHTS, "before the pass", "after the pass"];
+/** The thinking items of the history that every request holds: the edited answer's own, and the two the rule leaves. */
+const KEPT = ["of the archived call", "alone", "unsigned"];
+const HISTORY_ROLES = ["system", "user", "assistant", "toolResult", ...RECENT.map(() => "assistant"), "assistant", "assistant"];
+const thoughts = (messages) => messages.flatMap((message) => message.role === "assistant" ? message.content.filter((part) => part.type === "thinking").map((part) => part.thinking) : []);
+const roles = (messages) => messages.map((message) => message.role);
+const sessionMessages = (manager) => manager.getBranch().flatMap((entry) => entry.type === "message" ? [entry.message] : []);
+/**
+ * One prompt with an archive pass between its two requests (the pass's edits follow the first answer, and make stale
+ * the answers after the archived call), then another prompt: the messages of the three requests.
+ */
+async function passWithinATurn(f) {
   f.replies.push([thinking("before the pass"), { type: "toolCall", id: "list", name: RECALL_TOOL, arguments: { action: "list" } }], [thinking("after the pass"), { type: "text", text: "Done." }]);
   await f.session.prompt("Continue, then look at the archive");
-  assert.deepEqual(thoughts(f.contexts[0]), ["of the archived call", ...recent], "nothing is archived yet");
-  assert.equal(recallArchive(f.manager.getBranch(), { action: "list", offset: 0, limit: 20 }).total, 2);
-  // The edits replaced the call and its result: stale are the answers after those, not the edited answer itself.
-  assert.deepEqual(thoughts(f.contexts[1]), ["of the archived call", "before the pass"], "the turn in progress keeps its stale block");
   f.replies.push("Next"); await f.session.prompt("Continue");
-  assert.deepEqual(thoughts(f.contexts[2]), ["of the archived call", "after the pass"], "its turn finished, the stale block is left out");
-  // Pi put a system message after the history when the session opened; no request moved it.
-  assert.deepEqual(f.contexts.slice(0, 3).map(roles), [[...history, "system", "user"], [...history, "system", "user", "assistant", "toolResult"], [...history, "system", "user", "assistant", "toolResult", "assistant", "user"]]);
+  assert.deepEqual(f.errors, [], "nothing is aborted");
+  assert.equal(recallArchive(f.manager.getBranch(), { action: "list", offset: 0, limit: 20 }).total, 2);
+  assert.equal(f.contexts.length, 3);
+  return f.contexts.map((context) => context.messages);
+}
 
+test("real Pi: while ON a request leaves out the stale thinking blocks of finished turns and moves no system message; a settings fault and OFF send every block", { timeout: 15000 }, async (t) => {
+  const f = await fixtureOf(t, 80000, [], "anthropic-messages", thinkingHistory, []);
+  const [first, second, third] = await passWithinATurn(f);
+  assert.deepEqual(thoughts(first), HISTORY_THOUGHTS, "nothing is archived yet");
+  assert.deepEqual(thoughts(second), [...KEPT, "before the pass"], "the turn in progress keeps its stale block");
+  assert.deepEqual(thoughts(third), [...KEPT, "after the pass"], "its turn finished, the stale block is left out");
+  // The session's leading system message, and the one pi put after the history when it opened the session.
+  const turn = ["system", "user", "assistant", "toolResult"];
+  assert.deepEqual([first, second, third].map(roles), [[...HISTORY_ROLES, "system", "user"], [...HISTORY_ROLES, ...turn], [...HISTORY_ROLES, ...turn, "assistant", "user"]]);
+  assert.deepEqual(thoughts(sessionMessages(f.manager)), EVERY, "the session keeps every block");
+
+  const defaults = join(f.dir, "context-archive.json");
+  writeFileSync(defaults, "{ no JSON");
+  f.replies.push("With a fault"); await f.session.prompt("Continue with unreadable defaults");
+  assert.deepEqual(thoughts(f.contexts[3].messages), EVERY, "a settings fault");
+  rmSync(defaults);
   await f.session.prompt("/context-archive off");
   f.replies.push("Everything again"); await f.session.prompt("Continue with archival disabled");
-  assert.deepEqual(thoughts(f.contexts[3]), ["of the archived call", ...recent, "before the pass", "after the pass"]);
+  assert.deepEqual(thoughts(f.contexts[4].messages), EVERY, "OFF");
   assert.deepEqual(f.errors, []);
 });
+
+/** What the `context` handler of an extension loaded before this one may do. */
+const EARLIER_HANDLERS = {
+  "returns the session's own messages": (_event, ctx) => ({ messages: ctx.sessionManager.buildSessionContext().messages.filter((message) => message.role !== "system") }),
+  "freezes the messages it is given": (event) => { for (const message of event.messages) { Object.freeze(message); Object.freeze(message.content); } },
+};
+for (const [what, handler] of Object.entries(EARLIER_HANDLERS)) {
+  test(`real Pi: after an earlier context handler that ${what} the request is stripped by copies: the session keeps its blocks, and nothing is aborted`, { timeout: 15000 }, async (t) => {
+    const f = await fixtureOf(t, 80000, [], "anthropic-messages", thinkingHistory, [handler]);
+    const [, second, third] = await passWithinATurn(f);
+    assert.deepEqual(thoughts(sessionMessages(f.manager)), EVERY, "the session keeps every block");
+    assert.deepEqual([thoughts(second), thoughts(third)], [[...KEPT, "before the pass"], [...KEPT, "after the pass"]]);
+  });
+}

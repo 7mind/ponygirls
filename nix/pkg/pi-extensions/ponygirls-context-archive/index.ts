@@ -353,8 +353,14 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
       const enabled = refreshOn(ctx, branch, false);
       if (!enabled) return { messages: restoreRequestWith(ledger, branch, event.messages) };
       recallArchiveWith(ledger, branch, { action: "list", offset: 0, limit: 1 });
-      stripStaleThinking(branch, event.messages);
     } catch (error) { return fail(ctx, error); }
+  });
+  // The mode is what the `context` handler has just established: pi runs every `context` handler of a request before
+  // this one. An economy, with no abort of its own: pi reports what it throws and sends the request as it was.
+  pi.on("context_with_system", (event, ctx) => {
+    if (mode.kind !== "ready" || !mode.effective.enabled) return;
+    const messages = stripStaleThinking(ctx.sessionManager.getBranch(), event.messages);
+    if (messages !== event.messages) return { messages };
   });
   pi.on("turn_end", boundary);
   pi.on("agent_before_settle", boundary);
