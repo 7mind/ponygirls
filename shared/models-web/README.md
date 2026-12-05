@@ -146,7 +146,8 @@ model; a service without one has no such control. "Embedding" is chosen at first
   failed call, and a completed one that reported nothing, is in no sum and in no average.
 - **An average names what it divides by.** "per completed call on average" where every completed call reported (as
   for texts, on every page); "per reporting call on average" where fewer reported than completed. Then Throughput's
-  legend reads "Input and output tokens of the calls that reported their tokens". The "Data" of Throughput always
+  legend reads "Input and output tokens of the calls that reported their tokens" (it wraps inside the card where
+  the card is narrower than the sentence, as on a phone). The "Data" of Throughput always
   has the column "Reported" (the calls that reported their tokens) beside "Calls"; its headers are "Calls",
   "Reported", "Tokens" and "Per second".
 - **Token figures are decided by what was counted of tokens, never by the count of completed calls** (a call that
