@@ -5575,3 +5575,275 @@ after a release that no longer answers a stored format the rows written before i
 the session reads decide by the running release's formats; no release has changed that list and nothing selects
 this store, and a start of such a release would have to rewrite the flags (`PublishedRows.relabel`).
 
+
+## 20. Manure on ClickHouse: the unit of `Metadata`, the fence and the accounts (slice S2-M2a, 2026-12-05)
+
+The port `Metadata` on ClickHouse (the Manure design's row S2-M2) is cut in three parts by the integrator's ruling 1
+of `rulings/s2-m2.md`: the unit in which every member runs (S2-M2a, this section), an artifact's rows (S2-M2b), and
+the grants, the removals in parts, the values and edits and the contracts on the leg (S2-M2c). Nothing extends
+`Metadata` before the last part, no member is stubbed in main code, and no configuration selects the store. Two
+authors built this part: the first stopped at `1f770ace3`, which was reviewed as it stood (20.6), and the second
+built that review's findings as the integrator ruled them, the accounts in the unit and the texts.
+
+### 20.1 Rows and units
+
+- **Rows.** No kind is added and the layout's number stays 1 (ruling 7). A unit that may write reads `manure.root` /
+  `binding` and `receipt`, the fence's two rows. The unit of the binding of a serving storage writes, beside the
+  binding and the mark of the start (17.1), two rows of the adapters that share the store, through the unit's view
+  and in the unit's one block: `account.layout` / `version` (the account library's layout, `2`) and
+  `retrieval.layout` / the index's namespace in base64 (the index's, `2`). The creator check reads `manure.listed`
+  and nothing writes that kind yet. `StoreRefusal` gains one reason, `root-binding-changed` (ruling 10; the one case
+  of `ClickHouseRootPortsSuite` that pins the closed set gained one element, by the owner's Q358).
+- **The engine's entry** (`engine.writeHolding`, `shared/clickhouse-runtime`; ruling 2). A new entry beside
+  `engine.write`, which is untouched with its queue, its ticket and its writer. It is `write` in what it guarantees
+  and in every failure, and its units wait in the one queue with `write`'s. Its own: a caller cancelled while its
+  unit waits, or while it arrived, withdraws it, as with `write`; a caller cancelled once its unit runs is held
+  until the unit has been answered, at the instant at which a caller that was not cancelled would have had its
+  answer (the block committed and read back, or at once where the work wrote nothing; the unit's failure;
+  `outcome-unknown` at the unit's deadline for a commit in doubt, while the writer still resolves the slot). And its
+  sentence on `work`, which may do the adapter's work that belongs inside the unit and enter an exclusion of the
+  adapter's process that nothing holds while it waits for a writing unit of the engine. `engine.holding`
+  (package-private, beside `waiting`) counts the callers that are held, for the suites.
+- **The unit of work** (`ClickHouseUnits`). `transaction` is `engine.writeHolding` and `read` is `engine.read`. The
+  work runs once, inside `root.run`; in a unit that may write the root is validated once more when the work has
+  returned, before the block (also in a unit that wrote nothing). Every unit is submitted alone, so none is given
+  back to be made again. `WritingUnit` and `ReadingUnit` are the storage's views of a unit: the store's own rows
+  (`UnitRows`) and the accounts. `UnitRows` keeps what the unit read and wrote of the kinds that begin with
+  `manure.`: a row is asked of the store once, several keys and ranges are one statement (`getAll`) in calls of 256
+  keys, a range's rows are kept as the keys' are, a write and a deletion replace what the unit read, and where the
+  rows of a call measure more than one call is answered (`AnswerTooLarge`) the same keys and ranges are read one by
+  one. A kind of another adapter is refused there as a broken invariant: those rows go through `view` and `writing`.
+- **The fence** (`RootFence`, `RootAccepted`; the design's 5.2, the owner's Q301). What the start accepted: the
+  receipt's row as the start's unit read it, and the binding's row as the start's work last saw it, read or adopted,
+  where the work asked for the binding at all. Every unit that may write is judged: the two rows ride with its first
+  read of the store's rows, in that statement; before another first use (a write, a deletion, a range, a statement
+  of the storage's own, a view for an adapter, the accounts) they are read by a statement of their own; where the
+  first read falls back to single reads they are read first and judged before any other row (ruling 14); and a unit
+  whose work returned without a use that judged it is judged then, before its block and its answer (ruling 13). A
+  refusal is `StoreRefusal` `root-binding-changed`; the unit wrote nothing, every later call of it fails the same
+  way, and a work that kept the refusal to itself is answered it. A unit that only reads is not fenced. The fence's
+  signal (`RootFence.refused`, `ClickHouseStorage.fenced`) ends once a unit was refused. A storage whose start has
+  not ended its unit of the binding has accepted nothing and runs no unit that may write (`IllegalStateException`:
+  the wiring's error, not the store's).
+- **The start-up port of a serving storage** (`ClickHouseStartup`; ruling 11). `RootBindingStore` over
+  `ClickHouseRootBinding`, which stays what its cases hold. `observe` is that port's and remembers the receipt it
+  found, by its plan's hash and its status. `migrate` is that port's and then `engine.createTables` with the
+  index's staged tables. `initialize` is the one implementation of the unit of the binding
+  (`ClickHouseRootBinding.unit`), through `engine.writeHolding` (ruling 16), with three things in it when the
+  start's work has returned, inside the same entry of the lease (ruling 15): the receipt's row is read and compared
+  with the observation (`root-binding-changed` where it differs; a port that never observed is held to none), the
+  layout of the account kinds is recorded or found recorded (`ClickHouseAccounts.initialize`; ruling 12), and the
+  index's rows are laid out (`ClickHouseRetrieval.migrate(view, None)`: the layout's row, and its row of the queue
+  for each job of the layout before the queue; where the index asks for a further unit, 1 000 jobs or more, the unit
+  is refused `store-layout-unknown`, rulings 20 and 21). The root is validated after them, then the mark is put.
+  When the unit has committed, the fence is given what the start accepted.
+- **The accounts** (`WritingUnit.accounts`, `ReadingUnit.accounts`; `CreatorCheck`). `manure.StoreAuthTxn` and
+  `manure.StoreAuthReads`, Manure's one implementation of its account port, over the account library's storage of
+  the unit's view (`ClickHouseAccounts.writing` and `reading` around the work), under the standard rules and with no
+  effects, as `PostgresAuth` builds them over a connection. The bring-up is `ClickHouseAccounts.initialize`. To ask
+  a unit that may write for its accounts is a use of the unit, so the fence is judged first. The creators' part of
+  the identity history is one statement with `LIMIT 1` over `manure.listed` at the unit's snapshot
+  (`length(a1) >= 5 AND a1[5] = {creator:String}`; the design's 3.3 and, for the place, 3.2), the name a parameter.
+- **The composition** (`ClickHouseStorage(engine, root, index, clock)`): `binding`, the units (package-private
+  until a class extends `Metadata`), `fenced`, and `ClickHouseStorage.index(config)`, the retrieval index of
+  Manure's artifacts on this store: the namespace `manure`, the profile `SearchProjection.profile(config)`, and the
+  account adapter's indexing preferences of Manure. `Metadata.background` needs nothing here: the engine has one
+  queue of writers.
+
+### 20.2 What keeps each sentence of the port about a unit, and where the store cannot equal PostgreSQL
+
+`ClickHouseUnits`' Scaladoc has each sentence with what keeps it. In short: "`body` is synchronous and runs once,
+under the validated root lease" is the work inside `root.run` on the engine's thread of the unit; "units that may
+write take effect one after another" is the engine's one queue in the process and the slot of the log between
+processes (`conflict-with-writer` for the unit that lost); "a unit of work that only reads ... each call answers from
+one state" is `engine.read`; "a unit of work fails with what `body` threw, and then nothing of it exists" is the
+engine's; and the fence is `RootMigrationStore`'s "no unit of work that may write ... takes effect for a process whose
+start observed the store without that receipt".
+
+Where it cannot equal PostgreSQL: a unit is bounded as a whole (60 s from its opening read, the work and its file
+work included; `unit-too-long`) and changes one block of rows at the most (`unit-too-large`), where PostgreSQL
+bounds each statement and each pause; the work holds the writers' queue, where a unit of PostgreSQL waits at the
+advisory lock inside its transaction (`admission-timeout` for a unit that waits behind it for the queue's time); a
+unit that only reads sees one state and, with the shared lease, runs beside the units that write; the root is
+validated twice in a unit that may write; no sample of clients but the fence; and the bootstrap of the index is not
+whole in the unit of the binding (its tables are made by `migrate`, outside any unit, and only its layout's row is in
+the unit).
+
+### 20.3 The statements a unit sends
+
+`ClickHouseUnitMeasurements`, run by hand on `302f07152` (it asserts nothing, and no case pins a time): fifteen
+rounds, a database each, two engines a round as two processes have them, through the engine's fault proxy, which
+tells the statements; the time is the median with the least and the most, at a 1-minute load of 10 to 22
+(`measure/units-302f07152.log`). Every unit sent the same statements in all fifteen rounds. The counts of the units
+of work are pinned by cases of `ClickHouseUnitsSuite` and `ClickHouseUnitAccountsSuite`; those of the accounts'
+operations are the account library's and are pinned there.
+
+| Unit | Statements | What they are | Time, ms |
+|---|---|---|---|
+| a first start, `migrate` | 16 | `laidOut`; the engine's two tables made, their definitions, the recorded floor, the writer's registration; the unit of the layout (the head and the clock, its reads, the block, the read-back); the engine's tables again with the index's two staged tables, the definitions, the recorded floor | 105 (93 to 221) |
+| a first start, the unit of the binding that adopts | 9 | `laidOut`; the head and the clock; the layout and the binding, one statement; the receipt, the accounts' layout and the index's layout, a point read each; a range of the index's jobs; the block; the read-back | 86 (71 to 144) |
+| a second start, `observe` | 4 | `laidOut`; the definitions; the head and the clock; the four reads, one statement | 34 (31 to 58) |
+| a second start, `migrate` | 14 | as the first's, without the first reading of the definitions (`observe` made it) and without the block of the layout and its read-back, and with a page of the chain | 63 (59 to 126) |
+| a second start, the unit of the binding on the stored binding | 8 | as the first's without the range: the index's layout is recorded. It writes the mark alone | 77 (67 to 93) |
+| the accounts' bring-up and the installation of the declared directory, one unit (here the process's first unit of work) | 13 | the head and the clock; the fence's two rows; the accounts' layout; eight ranges of the account kinds; the block; the read-back | 141 (123 to 253) |
+| a unit that may write and uses nothing | 2 | the head and the clock; the fence's two rows, when the work has returned | 22 (20 to 30) |
+| a unit that may write and reads a row | 2 | the head and the clock; the row with the fence's two | 22 (20 to 27) |
+| a unit that may write and writes a row | 4 | the head and the clock; the fence's two rows; the block; the read-back | 44 (39 to 56) |
+| a unit that may write, reads two rows and writes one | 4 | the head and the clock; the two rows with the fence's two; the block; the read-back | 46 (41 to 76) |
+| a unit that only reads, a row | 2 | the head and the clock; a point read | 17 (15 to 23) |
+| a unit that only reads, two rows and a range | 2 | the head and the clock; one statement | 23 (20 to 31) |
+| the accounts: a unit that only reads judges a configured token | 4 | the head and the clock; two ranges; a point read | 36 (32 to 63) |
+| the accounts: a unit that may write judges a configured token (it reconciles first) | 5 | the same after the fence's two rows | 51 (44 to 152) |
+| the accounts: a declared sign-in (the unit that names the hash, the derivation with no unit open, the unit that decides) | 12 | 3 and 9: in each the head and the clock and the fence's two rows; a range, then two ranges and three point reads; the block and the read-back of the second | 272 (245 to 452) |
+| the accounts: a token issued to a session | 11 | the head and the clock; the fence's two rows; three ranges and four point reads; the block; the read-back | 115 (106 to 515) |
+| the accounts: a unit that only reads judges an issued token | 5 | the head and the clock; two ranges; two point reads | 50 (46 to 62) |
+| the accounts: a unit that only reads judges a browser session | 5 | the same | 48 (44 to 60) |
+| the creator check in a unit that only reads | 3 | the head and the clock; the statement over `manure.listed`; the floor's statement | 20 (18 to 32) |
+| the creator check in a unit that may write | 4 | the same after the fence's two rows | 36 (33 to 52) |
+
+The first unit of an engine that may write also registers its writer and reads the chain (in the table that is
+`migrate`'s unit of each start), and the first unit after another engine's commit reads a page of the chain. A unit
+that may write costs one statement more than it would without the fence only where its first use is no read of the
+store's rows by their keys: otherwise the two rows ride with that read. The sign-in's time is the PBKDF2 derivation.
+
+### 20.4 Design amendments (for the integrator: this slice edits neither the design nor the plan)
+
+- **3.4** writes the layout of the account kinds in `migrate`'s unit. It is written in the unit of `initialize`, as
+  the port's sentence and PostgreSQL's adapter have it (ruling 12).
+- **N1** makes `transaction` a unit of `engine.write`. It is the new entry `engine.writeHolding` (ruling 2), and the
+  serving start's unit of the binding runs through it as well (ruling 16).
+- **5.2**, "every unit that may write reads the two rows": they ride with the unit's first read, are a statement of
+  their own before another first use, are read first where that read falls back to single reads, and are read at
+  the end of a unit that used nothing (rulings 12 to 14). The comparison of the binding is made only where the
+  start's work asked for the binding (`adopt` or `stored`): a start that enforces none has none compared.
+- **The start's unit of a serving storage is held to its observation**: it fails `root-binding-changed` where the
+  receipt's row is not the one this port's `observe` found, by the plan's hash and the status. Neither the port's
+  sentence on `initialize` nor the design's row names that failure (the first review noted it for a ruling); the
+  contract's twelve cases pass on the serving port with it (`RootBindingClickHouseServingSuite`).
+- **What the start-up port adds runs inside the lease and before the last validation of the root** (ruling 15): the
+  design's 3.5 has the validation after the work alone.
+- **`store-layout-unknown`** is also the refusal of an index that a start's one unit cannot lay out (rulings 20 and
+  21): no reason was added.
+- **3.3** counts the creator check as one statement. A statement of an adapter's own in a unit is followed by the
+  engine's floor statement, so it is two; the same holds for the catalogue page and the admission of the next parts.
+- **The clock.** `ClickHouseStorage` takes a `java.time.Clock` for the account storage of its units, which the
+  account library takes as a value on this store; the design names none. S2-M4's wiring passes the service's.
+- **The signal of the fence** (`ClickHouseStorage.fenced`) is built and nothing consumes it: S2-M4 ends the process
+  on it, as on `engine.faulted`.
+
+### 20.5 Cases of this store alone, and mutations
+
+The ClickHouse lane (`manure/scripts/test-clickhouse.sh`) had 43 cases in 2 suites on the base (`722204bc8`) and has
+80 in 6: the 43 unchanged but for the one line of ruling 10, and 37 new ones.
+
+- `ClickHouseUnitsSuite`, 14: the fence at a unit (a write, a read, a work that keeps the refusal and returns, a
+  work that uses nothing, one that asks only the unit's head and clock; the signal); the binding compared only where
+  the start asked, and a unit that read the rows before a receipt landed loses its slot; a storage that was not
+  started; each kind of first use, with its statements where the fence holds, and refused there with two statements
+  sent and the work going no further; what a unit keeps, with the statements counted, and another adapter's kinds
+  refused; the bring-up of the accounts on a store without their layout; a read by keys and ranges, with 300 keys;
+  a first read beyond one answer (two rows of 6 MB), the fence first; the unit's bound on the engine's controlled
+  pace, production's 60 s, with no block sent beyond it; `admission-full` through `transaction`; two readers inside
+  their work, and a writing unit beside a long read, with the shared lease; the same with the exclusive lease, where
+  the second waits; the root replaced inside the work and before it; a caller cancelled after its unit began, which
+  closes the file its unit opened.
+- `ClickHouseStartupSuite`, 7: what `migrate` and the unit of the binding write, and again; another layout of the
+  store and of the account kinds; a start held to its observation, and a storage whose start accepted the store
+  with a receipt writes; the fence by what each of three starts accepted (its work adopted, only read the stored
+  binding, asked for none); the root replaced while the unit reads the layout of the accounts; a start cancelled
+  while its work is inside; an index of 1 000 jobs without its layout's row.
+- `ClickHouseUnitAccountsSuite`, 4: the accounts through Manure's port in both kinds of unit (a credential not judged
+  before the declared directory is installed; the installation; a configured token; a declared sign-in through the
+  derivations; a token issued, stamped by the storage's clock); the fence before the accounts; the creator check
+  over planted rows; a signup of the imperative accounts refused for a creator's name.
+- `RootBindingClickHouseServingSuite`, 12: the contract of `RootBindingStore`, unchanged, on the start-up port of a
+  serving storage (`ClickHouseServingLeg`).
+- The engine's `HoldingSuite`, 7, in the engine's lane (`shared/scripts/test.sh clickhouse`).
+
+No case is decided by real time: a unit is kept inside its work by a latch, a block inside the engine's proxy or a
+wire of the case, a step is made at a statement by a wire that calls the case before it sends, and a deadline is met
+on the engine's controlled pace (`ManualPace`). Four waits have a guard of 20 s of real time, which fails a case
+whose other side never comes and decides none that passes, as `Engines.await` does for the engine's suites:
+`Holding.await` (the engine holds a cancelled caller), the suites' wait for a thread at the exclusive lease, their
+wait for the fence's signal, and `HoldingSuite`'s wait for a caller that is let go at `outcome-unknown` (the first
+review's `two-20s-guards-not-listed`, which the integrator ruled not built: ruling 20).
+
+**Mutations** of the slice's main code, on `302f07152`, by a script that applies one to the worktree, runs the
+suites that hold it on an owned server and puts the file back (`tools/mutate.py`; for each, its diff, the log of the
+run and its status under `mutations/`, and a line in `mutations/SUMMARY.tsv`): 49, and every one fails at least one
+case; none survives.
+
+- The engine's entry, 2: the hold removed, so that a cancelled caller is let go at once as with `write` (4 of
+  `HoldingSuite`'s 7 cases fail, each at its guard); and a caller held until the writer has ended its work on the
+  unit instead of until the unit's answer (the case of the commit in doubt fails, and no other).
+- The unit, 23: no look at the end of the work; a kept refusal not raised again; a unit that nothing judged not
+  judged at its end (ruling 13 reverted); the fence that does not refuse, and one that does not raise its signal;
+  each first use without its judgement (a write, a deletion, a range, a statement, the two views, and the first read
+  judged only at the end); the fallback that reads the fence's rows among the others (ruling 14 reverted); the rows
+  of a range not kept; a first call without room for the fence's two keys; the keys after the first call not read;
+  a write, and a deletion, that leave the row as the unit read it; any kind asked of the store's rows; no validation
+  of the root after the work; the work of a writing unit, and of a reading unit, outside the lease; and a writing
+  unit over `engine.write` (the case of the held caller fails at `Holding.await`).
+- The fence, 4: the receipt not compared; the binding not compared; a binding compared that no start asked for; a
+  storage that was not started and writes.
+- The accounts, 7: handed out unjudged; the creator check not bound into the account port (the signup's case
+  fails); the check at every place of `a1`; without the length; without the encoding's refusal; the system's clock
+  for the account storage; a bring-up that does nothing.
+- The start-up port, 13: nothing accepted of the binding; `stored`, and `adopt`, that do not ask; the root validated
+  before the preparations (ruling 15 reverted); the serving start over `engine.write` (ruling 16 reverted); an index
+  that asks for more units passed; no layout of the accounts, and none of the index; the observation not held; the
+  fence given nothing; the index's tables not made; the receipt not accepted; and the unit of the binding outside
+  the lease, which a case of `ClickHouseRootPortsSuite` fails (the two-argument port's and the serving port's unit
+  are one implementation).
+
+### 20.6 Two authors, the first review, and the rulings
+
+The first author built the build's dependencies (`0ea30825d`), the engine's entry (`f0f7343ed`), the reason
+(`d48417e8c`), the unit and the fence (`e5aa34f82`) and the start-up port with the preparations (`1f770ace3`), and
+stopped there. That commit was reviewed as a candidate by both reviewers. What they found in the code, as the
+integrator ruled it (`rulings/s2-m2.md`, entries 13 to 21), and what the second author built:
+
+| Finding | Ruling | Built |
+|---|---|---|
+| a unit that may write and uses nothing of its rows, or only its head and clock, is not fenced | 13 | every unit that may write is judged, at its end where nothing judged it (`68a826242`) |
+| on the fallback to single reads the fence's rows are read among the others and judged last | 14 | they are read first, by themselves, and judged (`68a826242`) |
+| the start-up port's preparations run after the last validation of the root, outside the lease | 15 | inside the lease, the validation after them (`c8d42e24f`) |
+| the serving start's unit lets a cancelled caller go | 16 | it runs through `engine.writeHolding`; the port over the root's rows stays on `engine.write` (`c8d42e24f`) |
+| cases that did not hold what they said (a refusal kept and returned; the binding of a start that asked; the first uses; the reads of `UnitRows`; a commit in doubt; the unit's bound) | 17, 20 | the cases, each with a mutation that fails it (`68a826242`, `c8d42e24f`, `294ffec47`, `656f24fdc`) |
+| a wait of `HoldingSuite` that could not end; two waits for the fence's signal without a guard | 17, 20 | the arrivals are told by the callers; the waits have the suites' guard (`294ffec47`, `68a826242`, `c8d42e24f`) |
+| an index that cannot be laid out fails as `IllegalStateException` | 20, 21 | `StoreRefusal`, the existing `store-layout-unknown` (`c8d42e24f`) |
+| the engine's README on the entry of the shared lease | 20 | it waits for nothing and is refused once a close began (`294ffec47`) |
+| the accounts and the creator check, the texts, the mutations, the verification: not built | 18 | `6bddcd552`, `656f24fdc`, `302f07152`, this section |
+
+### 20.7 What the next part takes over (S2-M2b, an artifact's rows)
+
+- **The views.** `WritingUnit` and `ReadingUnit` are what the members are built over: `rows` (`UnitRows`: `get`,
+  `all`, `read` by keys and ranges, `range`, `select`, `put`, `delete`, `head`, `stamp`), and `rows.view` and
+  `rows.writing` for an adapter that reads and writes its own rows in the unit (the index: `index.on(...)`). Each is
+  a use that the fence judges. `ClickHouseUnits` and `ClickHouseStorage.units` are package-private until a class
+  extends `Metadata` (S2-M2c).
+- **`manure.listed`.** The creator check reads the creator at `a1[5]` (`CreatorCheck.Creator`), as the design's 3.2
+  places it: the codec of that kind writes it there, and a case of the check then runs over rows the storage wrote
+  (here they are planted). The index's preference keys (`IndexingPreferenceLayout.key`) are to be held against the
+  owner ids that the projection gives the index.
+- **Large rows.** `UnitRows.read` keeps the rows of a range, and a call whose rows measure more than a sixth of the
+  engine's answer bound falls back to one statement a key. A manifest is up to one request long: which rows a unit
+  reads together, and in which order, is decided with the artifact's rows.
+- **A statement of the storage's own costs two statements** (20.4): the catalogue page and the admission count so.
+- **`observe`'s question** whether the store holds an artifact (17.10) may ask `manure.listed` once the kind is
+  written.
+- **The port's sentence** "No store of this kind is built yet" (`RootMigrationStore`) stays until a class extends
+  `Metadata` on this store: the fence is built, and no store that serves is.
+- **For S2-M4:** the storage's `fenced`, the clock, the lease's kind and the shared gate in the wiring; which
+  failures are the store's own (`StoreRefusal` with `root-binding-changed`).
+
+### 20.8 Found, and not changed
+
+- `ClickHouseLeg.scala` (S2-M1's) says that the leg has "the two root ports over a deployment's store, and nothing
+  else": the serving port's leg is a file of its own (`ClickHouseServingLeg.scala`), and that sentence is the
+  slice's that builds the leg's fixture.
+- `FaultSuite`'s case of a commit in doubt at the unit's deadline is decided by a unit of 2 s of real time (the
+  engine's, older than this slice); `HoldingSuite`'s new case of the same state runs on the controlled pace.
+- Under the standard rules of the accounts no session has an end, so nothing a unit that only reads answers depends
+  on the clock that `ClickHouseAccounts.reading` is given: only the stamp of an issued token is held by a case.
+- `engine.holding` and `RootFence.refused` have no consumer in main code yet (the suites, and S2-M4).
