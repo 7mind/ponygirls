@@ -165,6 +165,10 @@ in {
   # The account browser test loads playwright-core from the Chronicle dashboard's locked dependencies.
   accountWebBrowserTests = backendSource "account-web-browser-tests-source" [ "shared/account-web" "shared/ui-web"
     "chronicle/web/package.json" "chronicle/web/package-lock.json" ];
+  # The Models view's browser test serves the account module beside the view, as a dashboard does, and loads
+  # playwright-core from the same locked dependencies.
+  modelsWebBrowserTests = backendSource "models-web-browser-tests-source" [ "shared/models-web" "shared/account-web" "shared/ui-web"
+    "chronicle/web/package.json" "chronicle/web/package-lock.json" ];
   manurePosix = backendSource "manure-posix-source" [ "manure/server/src/main/c"
     "manure/server/src/main/java/manure/storage/PosixNative.java"
     "manure/server/src/main/java/manure/storage/NativeFailure.java" ];
