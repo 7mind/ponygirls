@@ -17,9 +17,10 @@ import scala.util.Using
   * statements of `earlier` (not by the down-script, which has a case of its own). Search rows of that release are
   * written by its own statement, repeated here.
   *
-  * The concurrent cases order their sessions by a lock: the script's batch waits at an advisory lock that the case
-  * holds (a trigger of the case on ch_search_words takes it for the script's session alone), or the script's
-  * statement waits for a table lock of the case; the case goes on once pg_locks shows the wait. */
+  * The concurrent cases order their sessions by transactions the case holds open and by locks: the script's batch
+  * waits at an advisory lock that the case holds (a trigger of the case on ch_search_words takes it for the script's
+  * session alone), the script's statement waits for a lock of a transaction of the case, or the script must not wait
+  * at all; the case reads the waits in pg_locks. */
 final class SearchWordsMigrationTest extends munit.FunSuite {
   import OwnedDatabase.{connected,service}
   import SearchWordsFixtures.*
@@ -30,7 +31,7 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
   private val childLimit=5.minutes
   private val scriptSession="build-036-of-the-case"
   private val gateKey=20261204L
-  private val batchRows=2000
+  private val batchRows=200
 
   private def exec(c: Connection,statements: String*): Unit = statements.foreach(sql => Using.resource(c.createStatement())(_.execute(sql)))
   private def admin(config: Config,statements: String*): Unit = connected(config)(exec(_,statements*))
@@ -112,6 +113,21 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     } finally Sql.exec(holder,"SELECT pg_advisory_unlock(?)",gateKey)
     task.get(childLimit.toSeconds,TimeUnit.SECONDS)
   }
+  /** The statements of the script's session that wait for a lock. */
+  private def waits(c: Connection): List[String] =
+    Sql.rows(c,"SELECT a.query FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE NOT l.granted AND a.application_name=?",scriptSession)(_.getString(1)).distinct
+  /** Runs the script; the case fails as soon as a statement of the script waits for a lock. */
+  private def unhindered(config: Config,variables: (String,String)*): Ran = connected(config) { observer =>
+    val (_,task)=UploadHooks.started("build-036-of-the-case")(script(config,variables*))
+    while(!task.isDone) { assertEquals(waits(observer),Nil,"the script waits for a lock"); Thread.sleep(5) }
+    task.get(childLimit.toSeconds,TimeUnit.SECONDS)
+  }
+  /** A transaction of the serving release that has deleted the search rows of the numbered chunks (the statement of
+    * PassageStorage.retireRangeStep at 5ec217235, once a row) and stays open. */
+  private def deleting(holder: Connection,generation: UUID,numbers: Int*): Unit = {
+    holder.setAutoCommit(false)
+    numbers.foreach(number => assertEquals(Sql.exec(holder,"DELETE FROM ch_search_chunks WHERE id IN(SELECT id FROM ch_chunks WHERE generation=? AND ordinal>=? AND ordinal<?)",generation,number,number+1),1))
+  }
 
   /** What the two ways of building must agree in: the lists with their columns, the metadata lists of every revision,
     * the objects of migration 036 as the catalog prints them, and the ledger. */
@@ -154,7 +170,7 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     // The same archive given the script, and then started.
     earlier(config)
     val ran=built(config)
-    assertEquals(List("BUILD036.search_rows","BUILD036.lists","BUILD036.sources","BUILD036.batches","BUILD036.batches.repeated","BUILD036.heads.filled","BUILD036.lock_timeout").map(ran.value),List("270","0","3","1","0","3","5s"))
+    assertEquals(List("BUILD036.search_rows","BUILD036.lists","BUILD036.sources","BUILD036.batches","BUILD036.heads.filled","BUILD036.lock_timeout").map(ran.value),List("270","0","3","2","3","5s"))
     val byScript=state(config)
     assertEquals(headsWithoutLists(config),0)
     db.initialize()
@@ -173,13 +189,13 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
   }}
 
   test("specified: the script can be interrupted and run again, and beside inserts") { started { (config,db) =>
-    val rows=4500
+    val rows=450
     val planting=generation(config,db)
     earlier(config)
     planted(config,planting,1,rows+1)
     // A run confined to half the ids: the objects and those lists, no index, no ledger row.
     val half=script(config,"until"->id(rows/2+1).toString)
-    assertEquals((half.exit,half.last,half.value("BUILD036.batches")),(0,"BUILD036.result|range-complete","2"),half.all)
+    assertEquals((half.exit,half.last,half.value("BUILD036.batches"),half.value("BUILD036.range.search_rows_without_list")),(0,"BUILD036.result|range-complete","2","0"),half.all)
     assertEquals((count(config,"SELECT count(*) FROM ch_search_words"),index(config),ledger(config)),(rows/2,"missing",0))
     // Search rows published in between, by the release that serves: the trigger lists them.
     planted(config,planting,rows+1,rows+101)
@@ -190,7 +206,7 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
       planted(config,planting,rows+101,rows+201)
       assertEquals(count(config,"SELECT count(*) FROM ch_search_words"),rows/2+200)
     }
-    assertEquals((whole.exit,whole.last,whole.value("BUILD036.batches"),whole.value("BUILD036.batches.repeated")),(0,"BUILD036.result|built","2","0"),whole.all)
+    assertEquals((whole.exit,whole.last,whole.value("BUILD036.batches")),(0,"BUILD036.result|built","2"),whole.all)
     complete(config,rows+200)
     assertEquals((index(config),ledger(config)),("valid",1))
     // A range of its own beside the rest: `from` and `until` are both exclusive.
@@ -200,51 +216,74 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     assertEquals(connected(config)(c => Sql.rows(c,"SELECT id FROM ch_search_words ORDER BY id")(_.getObject(1,classOf[UUID]))),(11 to 20).map(id).toList)
   }}
 
-  test("specified: a retirement while a batch runs does not stop the script") { started { (config,db) =>
-    val rows=4500
+  test("specified: a deletion in flight neither makes the script wait nor stops its batches") { started { (config,db) =>
+    val rows=500
     val planting=generation(config,db)
     earlier(config)
     planted(config,planting,1,rows+1)
-    // The objects, by a run confined to no id; then the gate.
+    // The objects, by a run confined to no id: the open transaction below would hold up their statements.
     assertEquals(script(config,"until"->id(1).toString).last,"BUILD036.result|range-complete")
-    assertEquals(count(config,"SELECT count(*) FROM ch_search_words"),0)
-    gate(config)
-    val retired=id(1234)
-    val ran=held(config) {
-      // The serving release retires a search row that the waiting batch has selected (the statement of
-      // PassageStorage.retireRangeStep at 5ec217235), and commits.
-      assertEquals(connected(config)(c => Sql.exec(c,"DELETE FROM ch_search_chunks WHERE id IN(SELECT id FROM ch_chunks WHERE generation=? AND ordinal>=? AND ordinal<?)",planting,1234,1235)),1)
+    connected(config) { holder =>
+      // The serving release has deleted two search rows of the first batch and has not committed.
+      deleting(holder,planting,50,120)
+      // A run over the range of all ids: it passes the two rows over, lists every other row, and says what it left.
+      val ran=unhindered(config,"until"->id(rows+1).toString)
+      assertEquals((ran.exit,ran.last,ran.value("BUILD036.batches"),ran.value("BUILD036.range.search_rows_without_list")),(0,"BUILD036.result|range-complete","3","2"),ran.all)
+      assertEquals(connected(config)(c => Sql.rows(c,"SELECT s.id FROM ch_search_chunks s WHERE NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id=s.id) ORDER BY s.id")(_.getObject(1,classOf[UUID]))),List(id(50),id(120)))
+      assertEquals((count(config,"SELECT count(*) FROM ch_search_words"),ledger(config)),(rows-2,0))
+      holder.commit()
     }
-    // The first batch failed foreign_key_violation and was run again; the batches after it followed.
-    assertEquals((ran.exit,ran.last,ran.value("BUILD036.batches"),ran.value("BUILD036.batches.repeated")),(0,"BUILD036.result|built","3","1"),ran.all)
-    assert(ran.err.contains("a batch failed foreign_key_violation"),ran.err)
-    complete(config,rows-1)
-    assertEquals((count(config,"SELECT count(*) FROM ch_search_words WHERE id=?",retired),index(config),ledger(config)),(0,"valid",1))
+    // The deletion committed: nothing is left to list.
+    assertEquals(built(config).value("BUILD036.batches"),"0")
+    complete(config,rows-2)
+    assertEquals((index(config),ledger(config)),("valid",1))
   }}
 
-  test("specified: a batch that fails foreign_key_violation five times in a row stops the script") { started { (config,db) =>
+  test("specified: a search row whose deletion was rolled back is listed by the next run") { started { (config,db) =>
+    val rows=500
     val planting=generation(config,db)
     earlier(config)
-    planted(config,planting,1,batchRows+11)
-    assertEquals(script(config,"until"->id(batchRows+1).toString).value("BUILD036.batches"),"1")
-    // Every insert of the script's session fails as the foreign key's check does.
-    admin(config,s"CREATE FUNCTION ch_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN IF current_setting('application_name')='$scriptSession' THEN RAISE EXCEPTION 'refused by the case' USING ERRCODE='foreign_key_violation'; END IF; RETURN NEW; END $$$$",
-      "CREATE TRIGGER ch_test_refuse BEFORE INSERT ON ch_search_words FOR EACH ROW EXECUTE FUNCTION ch_test_refuse()")
-    val ran=script(config)
-    assertEquals(ran.exit,3,ran.all)
-    assertEquals(("a batch failed foreign_key_violation".r.findAllIn(ran.err).size,ran.err.contains("refused by the case")),(4,true),ran.err)
-    assert(!ran.lines.exists(_.startsWith("BUILD036.result|")),ran.all)
-    assertEquals((count(config,"SELECT count(*) FROM ch_search_words"),index(config),ledger(config)),(batchRows,"missing",0))
+    planted(config,planting,1,rows+1)
+    assertEquals(script(config,"until"->id(1).toString).last,"BUILD036.result|range-complete")
+    val first=connected(config) { holder =>
+      deleting(holder,planting,50,120)
+      val (_,task)=UploadHooks.started("build-036-of-the-case")(script(config))
+      // The whole script: its batches do not wait; its index build waits for the open transaction, as a concurrent
+      // build waits for every transaction that has written the table.
+      connected(config) { observer =>
+        while(waits(observer).isEmpty && !task.isDone) Thread.sleep(5)
+        assert(!task.isDone,"the script ended although a transaction that wrote the lists' table is open")
+        assertEquals(waits(observer).map(_.contains("CREATE INDEX CONCURRENTLY")),List(true))
+      }
+      assertEquals(count(config,"SELECT count(*) FROM ch_search_words"),rows-2)
+      holder.rollback()
+      task.get(childLimit.toSeconds,TimeUnit.SECONDS)
+    }
+    // The two rows are there again and have no list: the final check finds them, and no ledger row is written.
+    assertEquals((first.exit,first.last,first.value("BUILD036.batches"),first.value("BUILD036.check.search_rows_without_list")),(3,"BUILD036.result|check-failed","3","2"),first.all)
+    assertEquals((count(config,"SELECT count(*) FROM ch_search_words"),index(config),ledger(config)),(rows-2,"valid",0))
+    assertEquals(built(config).value("BUILD036.batches"),"1")
+    complete(config,rows)
+    assertEquals(ledger(config),1)
+  }}
+
+  test("specified: a range that is no id is refused before any object") { started { (config,db) =>
+    earlier(config)
+    List("from","until").foreach { bound =>
+      val refused=script(config,bound->"0-0")
+      assertEquals((refused.exit,refused.last),(3,"BUILD036.result|refused-invalid-range"),refused.all)
+    }
+    assertEquals(count(config,"SELECT count(*) FROM pg_class WHERE relname='ch_search_words'")+count(config,"SELECT count(*) FROM pg_proc WHERE proname='ch_words_plain'"),0)
   }}
 
   test("specified: a chunk outside the domain stops the script with its id") { started { (config,db) =>
-    val rows=4500
+    val rows=450
     val planting=generation(config,db)
     earlier(config)
     planted(config,planting,1,rows+1)
     // In the third batch: a chunk without anything, and one without tags, which is inside the domain.
-    val outside=id(4400)
-    admin(config,s"UPDATE ch_chunks SET value='{}' WHERE id='$outside'",s"UPDATE ch_chunks SET value=value-'tags' WHERE id='${id(4300)}'")
+    val outside=id(440)
+    admin(config,s"UPDATE ch_chunks SET value='{}' WHERE id='$outside'",s"UPDATE ch_chunks SET value=value-'tags' WHERE id='${id(430)}'")
     val ran=script(config)
     assertEquals(ran.exit,3,ran.all)
     val named="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r.findAllIn(ran.all).toSet
