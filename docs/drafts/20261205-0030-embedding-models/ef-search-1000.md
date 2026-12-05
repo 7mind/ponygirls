@@ -1,7 +1,7 @@
 # `hnsw.ef_search` 1,000 instead of 200: what the change touches, and what it buys and costs
 
-Unit AO5 of the campaign "embedding models" (owner's answer Q446). Sections 1 and 2 were committed before any timed
-run and before the change. Lines are of this branch at `81c6bec3f`; "pgvector" is the source of the pinned 0.8.7.
+Unit AO5, campaign "embedding models" (Q446). Sections 1 and 2 preceded every timed run and the change; the review
+then corrected section 1's account of pgvector's scan. Lines: branch at `81c6bec3f`; pgvector: pinned 0.8.7.
 
 ## 1. Reading
 
@@ -15,8 +15,8 @@ Archive search, `ArchiveIndex.scala:503`, and the diagnostic `chronicle/eval/rel
 (`scripts/embedding-benchmark/index_rules.py:21`) states the 200 its report measured, and stays.
 
 **Tests.** None names the value. `SemanticLegBudgetTest` depends on what it implies: its first pass, bounded at one
-scanned tuple, ends with the first batch (below), and its 400 hidden pieces (twice 200) are nearest the query among
-630. Inferred: at 1,000 the first batch holds the whole index, the first pass is complete, and the cases that expect
+scanned tuple, searches the graph once (below), and its 400 hidden pieces (twice 200) are nearest the query among
+630. Inferred: at 1,000 that one search holds the whole index, the first pass is complete, and the cases that expect
 a second pass or `unavailable` fail until more than 1,000 hidden pieces are nearest; to be reproduced first. The
 shared candidate tests read small fixtures, and `PoolSuite:134,141` sets its own 321: expected to pass unchanged.
 
@@ -34,19 +34,19 @@ shared candidate tests read small fixtures, and `PoolSuite:134,141` sets its own
 - Blabber: `SemanticScan.Exact` (`PostgresBlabberStorage.scala:72`), never. No ClickHouse store has a vector index.
 
 **What a larger `ef_search` does** (at most 1,000: `hnsw.h:62`). An iterative scan returns in batches of at most
-`ef_search` rows: the first is the graph search with a candidate list of that size (`hnswscan.c:60`), each later one
-resumes from the nearest `ef_search` candidates discarded so far (`:73-91`). In `strict_order` a row nearer than the
-last one returned is dropped (`:318-324`). The bounds are consulted only when a batch is used up (`:254-271`): at
-`max_scan_tuples` entries loaded (`hnswutils.c:908-909`; "does not affect the initial scan", `hnsw.c:101`) or above
-`work_mem` times the multiplier (`hnswscan.c:160`) the search ends and what was discarded is returned nearest first.
-- Inferred, not established by B2: at 200 a window of 1,000 is five batches or more, and near rows a later batch
-  finds are dropped; at 1,000 an unfiltered window is the first batch, in order, and no bound is consulted.
-- Chronicle's first pass (200,000 entries, `SemanticLeg.scala:17,39`; 16 MiB at the role's `work_mem` of 4 MB,
-  `test-ann-budget.sh:4`). **In entries loaded a scan at 1,000 cannot end earlier than at 200**: it ends at the first
-  batch end at or past a bound, and its batches are larger. In rows returned, reading does not decide: every loaded
-  entry is returned unless strict order drops it, and larger batches should drop fewer (inferred); the scoped
-  benchmark counts short legs, the ANN budget check runs the crowded case. Memory follows the entries loaded: at "≈
-  200 B per entry" (`SemanticLeg.scala:15`) 16 MiB are about 80,000, so it may end a first pass first (inferred).
+`ef_search` graph elements: the first is the graph search with a candidate list of that size (`hnswscan.c:60`), each
+later one resumes from the nearest `ef_search` candidates discarded so far (`:73-91`). An element gives its heap rows
+one by one, up to 10 (`hnsw.h:69,185`; `hnswscan.c:298-331`); in `strict_order` a row nearer than the last one the
+index emitted, also one the statement then rejects, is dropped (`:318-324`). The first search runs whole before any
+bound; when a batch is used up (`:254-271`), at `max_scan_tuples` elements loaded (`hnswutils.c:874-876,908-909`) or
+above `work_mem` times the multiplier of allocated memory (`hnswscan.c:160`), the graph search ends and what was
+discarded is returned nearest first.
+- 1,000 is valid; it searches wider and allocates more before the first row (`hnswutils.c:677-684,891-975`). A window
+  of 1,000 rows can end within the first batch or need later ones; a selective scan can still come back short.
+- **Reading does not decide whether a scan at 1,000 that a bound ends has loaded more or fewer elements, or returns
+  more or fewer rows, than at 200.** Chronicle's bounds: 200,000 elements (`SemanticLeg.scala:17,39`) and four times
+  `work_mem`: 16 MiB at the role's 4 MB (`test-ann-budget.sh:4`), at least 64 MiB in a hybrid Archive search
+  (`ArchiveIndex.scala:499-503`, `ArchiveSearch.scala:15-18`).
 
 **The statement's time bound.** A tool's read sets `statement_timeout` to 5 s (`ReadMaterialization.scala:29`), the
 tightest; a browser's search has the pool's (30 s, `chronicle/config.example.json:6`), Archive search 30 s.
@@ -146,14 +146,16 @@ control stays within 0.90 to 1.10, so the host let the method measure.
 
 **Read by the rule** (a ratio is a difference only if its range over the rounds lies outside the control's):
 - 1,000 against 200: the 95th percentile is lower, 0.776 (0.746 to 0.799) against the control's 0.961 to 1.019,
-  and so is a round's total, 0.869 (0.834 to 0.920) against 0.958 to 1.050. The ratio of medians, 0.894 (0.826 to
-  0.955), reaches into the control's range (0.952 to 1.056) in one round of 12, a round in which 1,000 is each
-  query's first statement, and is by the rule **not** read as a difference; the other 11 rounds lie below every
-  round of the control.
-- 400 against 200: no ratio is outside the control's range. 400 costs what 200 costs.
-- The statement at 1,000 touches fewer blocks than at 200 (20,324 against 23,095 in the candidate statement):
-  observed. That its window is one batch where 200 resumes the scan four times or more is the reading of section 1;
-  the benchmark did not count batches.
+  and so is a round's total, 0.869 (0.834 to 0.920) against 0.958 to 1.050. Those two are what the rule yields. The
+  ratio of medians, 0.894 (0.826 to 0.955), reaches into the control's range (0.952 to 1.056) in one round of 12, a
+  round in which 1,000 is each query's first statement: by the rule it is **not** a difference, and the 0.894 is a
+  description of these rounds only.
+- 400 against 200: no ratio is outside the control's range. This method detected no difference between 400 and
+  200; that is not a finding that they cost the same.
+- The statement at 1,000 made fewer buffer accesses than at 200 (20,324 against 23,095 in the candidate statement;
+  the plans count shared buffers hit, `index_rules.py:82-92`): observed. Why is not measured: the plans record
+  neither batches nor the elements a scan loaded. That a window at 200 takes several batches is a possible
+  explanation, no more.
 
 The milliseconds are of a warm cache (every block in shared buffers), one client, this host: they say nothing of
 the team's server. The reading taken there (`production-readings/README.md`, `40-index-agreement`) ran the three
@@ -202,12 +204,20 @@ Exact search within the scope finds the target of 84.33 of the 1,219 queries.
 
 - **The gain is the same in kind under a scope**: +12.32 points of agreement at 1,000 over all scoped queries
   (+11.71 without a scope).
-- **Short legs do not grow with the setting**: 272, 272 and 270 of 1,219. This answers section 1's open question
-  for this corpus: a scan at 1,000 that a bound ends returns no fewer rows than at 200 (mean rows of a leg in the
-  small scopes 437.5, 439.3, 443.5). Nearly all short legs are of the scopes of at most 11,800 pieces (268 of 338
-  queries there): the first pass ends at its bounds before it has met 1,000 of the scope's pieces, at every
-  setting. Production runs such a leg again, exactly (the scope is below 20,000 pieces), so its answer is exact
-  whatever the setting; the first pass's agreement in that row is not what a caller gets for those 268.
+- **Short first passes: 272, 272 and 270 of 1,219**, and leg by leg the rows move both ways. 1,000 against 200:
+  212 legs returned more rows, **13 fewer** (by 1 to 10; each of the 13 is short at both settings and of a scope of
+  at most 11,800 pieces), 994 the same. No full leg became short; two short legs became full (scopes of 6,487 and
+  of 26,211 pieces). 400 against 200: 153 more, 12 fewer (by 1 to 17), 1,054 the same; none changed between short
+  and full. So on this corpus a first pass at 1,000 was short no more often than at 200, and a single leg can
+  return fewer rows at the larger setting, as section 1 leaves open.
+- **A short first pass is not the answer a caller gets.** Production runs a short leg again
+  (`SemanticLeg.scala:50-61`): exactly when the scope holds at most 20,000 pieces, else through the index under the
+  second pass's budgets, and a leg still short is refused. Of the short first passes at 200, 268 are of scopes of at
+  most 11,800 pieces, whose caller gets the exact window, and 4 of scopes of 21,062 pieces or more, whose second pass
+  was not run here. At 400: 268 and 4. At 1,000: 267 and 3. The leg of the scope of 6,487 pieces is the one that
+  differs below 20,000: short at 200 and at 400, so answered exactly there; full at 1,000, so answered by the first
+  pass, which is the index's. The first-pass figures of the row "up to 1 %" are therefore not what a caller gets for
+  the legs short at that setting (268, 268, 267 of 338); for the other legs of the row they are.
 - The one sample holds one project with half of the pieces; 620 of the 1,219 queries are within it.
 
 Time: 300 of the 1,219 queries (seeded sample), rounds as in section 5.
@@ -219,23 +229,26 @@ Time: 300 of the 1,219 queries (seeded sample), rounds as in section 5.
 | 1,000 | 0.987 (0.921 to 1.094) | 1.018 (0.932 to 1.063) | 1.022 (0.998 to 1.049) | 115.4 (104.2 to 158.9) | 547.8 (521.3 to 857.8) | 1,330 | 159,879 |
 | 200 again (control) | 1.000 (0.952 to 1.038) | 1.004 (0.931 to 1.042) | 1.005 (0.982 to 1.013) | 115.2 (109.2 to 163.7) | 544.2 (503.9 to 816.7) | 1,209 | 153,885 |
 
-The control stays within 0.90 to 1.10. **No ratio of 400 or of 1,000 lies outside the control's range**: by the
-rule a scoped statement costs the same at the three settings. Beside the rule: a round's total at 1,000 is above
-the first 200's in 11 of 12 rounds (1.022, 0.998 to 1.049; the control 1.005, 0.982 to 1.013), and the statement
-touches 3.9 % more blocks. By the scope's share, the median and the 95th percentile over queries of a query's median
-over the rounds, and the blocks of the candidate statement (not ruled on; the queries of a band are few):
+The control stays within 0.90 to 1.10. **No ratio of 400 or of 1,000 lies outside the control's range**: this
+method detected no difference in the time of a scoped statement between the three settings, which is not a finding
+that it costs the same. Beside the rule: a round's total at 1,000 is above the first 200's in 11 of 12 rounds
+(1.022, 0.998 to 1.049; the control 1.005, 0.982 to 1.013), and the statement made 3.9 % more buffer accesses. By
+the scope's share, the median and the 95th percentile over queries of a query's median over the rounds, and the
+buffer accesses of the candidate statement (not ruled on; the queries of a band are few):
 
-| Scope's share | Queries timed | 200: median ms, 95th percentile ms, blocks | 400 | 1,000 | 200 again |
+| Scope's share | Queries timed | 200: median ms, 95th percentile ms, buffer accesses | 400 | 1,000 | 200 again |
 |---|---:|---:|---:|---:|---:|
 | up to 1 % | 72 | 486.5, 555.5, 424,778 | 486.0, 547.8, 427,334 | 504.2, 579.1, 442,068 | 482.8, 568.3, 424,778 |
 | 1 to 10 % | 66 | 240.9, 428.2, 141,241 | 237.6, 433.0, 142,024 | 238.0, 436.7, 143,591 | 236.6, 420.1, 141,241 |
 | above 10 % | 162 | 74.3, 148.7, 38,639 | 71.8, 144.3, 38,409 | 83.6, 144.7, 41,097 | 73.9, 159.5, 38,639 |
 
-In the small scopes a scan runs to its bounds at every setting (about 425,000 blocks, half a second here); at 1,000
-it passes them by more (4 % more blocks), as section 1 read from the code. Within the large project the median is
-12 % higher at 1,000 (83.6 ms against 74.3; the control 73.9) and the 95th percentile is not. The scope here is one
-cheap sub-select a row; production's authorization joins several tables at every row the scan meets, so a scoped
-statement there costs more a row at every setting, and these milliseconds are not its.
+In the small scopes a statement makes about 425,000 buffer accesses and takes half a second here at every
+setting, and 4 % more accesses at 1,000. These are accesses to shared buffers (`index_rules.py:82-92`): they do
+not say which bound ended a scan, whether one did, or by how much it was passed. Within the large project the
+median is 12 % higher at 1,000 (83.6 ms against 74.3; the control 73.9) and the 95th percentile is not; the bands
+are not ruled on. The scope here is one cheap sub-select a row; production's authorization joins several tables at
+every row the scan meets, so a scoped statement there costs more a row at every setting, and these milliseconds
+are not its.
 
 | Round | Order of the slots (c: the control) | Load before (1, 5, 15 min) | Load after | Seconds | Medians 400/200 | 1,000/200 | control | 95th percentiles 400/200 | 1,000/200 | control |
 |---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -264,12 +277,16 @@ No stop condition was met.
 | 95th percentile at 1,000 at most 5,000 ms in every round | at most 73.6 ms without a scope, 857.8 ms scoped (slowest single statements: 157 ms and 1,330 ms) |
 | the budget test and the ANN budget check at 1,000 | pass (section 8) |
 
-**The price.** Without a scope: the ratio of medians 1,000 to 200 is 0.894 (0.826 to 0.955 over 12 rounds), beside
-the control's 1.015 (0.952 to 1.056); the 95th percentile's 0.776 (0.746 to 0.799), beside 1.003 (0.961 to 1.019).
-On this sample the statement at 1,000 is not slower than at 200, and its slow end is faster. For 400: 1.015 (0.949
-to 1.071) and 0.946 (0.928 to 1.002): the same cost as 200, for about half of the gain. Scoped to a project: 0.987
-(0.921 to 1.094) for 1,000 and 0.967 (0.903 to 1.038) for 400, beside the control's 1.000 (0.952 to 1.038): no
-difference by the rule, and beside the rule 2 % more in a round's total and 4 % more blocks at 1,000.
+**The price**, in the form the rule block asks for. Without a scope: the ratio of medians 1,000 to 200 is 0.894
+(0.826 to 0.955 over 12 rounds), beside the control's 1.015 (0.952 to 1.056): its range reaches the control's, so
+by the rule it is no difference and the figure describes these rounds. What the rule yields at 1,000 is a lower
+95th percentile, 0.776 (0.746 to 0.799) beside 1.003 (0.961 to 1.019), and a lower round total (section 5): on this
+sample, warm and with one client, the method found no cost in time of 1,000 over 200. For 400: 1.015 (0.949 to
+1.071) and 0.946 (0.928 to 1.002): no difference from 200 detected, for about half of the gain in quality. Scoped
+to a project: 0.987 (0.921 to 1.094) for 1,000 and 0.967 (0.903 to 1.038) for 400, beside the control's 1.000
+(0.952 to 1.038): no difference detected; beside the rule 2 % more in a round's total and 4 % more buffer accesses
+at 1,000. Before its first row a scan at 1,000 searches wider and allocates more (section 1); the benchmark
+measured neither that memory nor concurrent searches.
 
 ## 8. The change, and the runs on it
 
@@ -283,16 +300,28 @@ candidate policy changed. The recall probe's gate asks for the same ANN settings
 **What the setting changes for a crowded leg, and the budget test.** Reproduced first: with the constant at 1,000
 and the fixture unchanged, 2 of the 8 cases of `SemanticLegBudgetTest` failed, the two that expect `unavailable`
 from a first pass bounded at one tuple ("a leg the second pass cannot complete …", "under a scope …"). Such a pass
-ends with its first batch; at 200 that batch met only the 400 hidden pieces nearest the query, at 1,000 it holds
-every entry of an index of 630, so the leg is complete. That is the behaviour the setting changes: **a leg whose
-nearest entries are fewer than about 1,000 invisible ones is no longer short after one batch**; in production a
-first pass is not bounded at one batch but at 200,000 entries or 16 MiB, so a leg is short there only behind far
-more invisible entries than a batch, at either setting. The fixture now takes its size from the constant: two
-hidden sessions of `CandidatePolicy.efSearch` pieces each (twice a batch; 2,000), spread between 0.002 and 0.252
-from the query. With it the 8 cases pass at 1,000 and, with the constant put back for one run, at 200. One
-assertion of the case "disabled nearest rows …" changed with the fixture: it asserted that the reader who shares a
-group with the hidden owner finds 15 sessions; 2,000 hidden pieces alone fill the window of 1,000, so it now
-asserts that the two hidden sessions are the first two hits, which holds at any value of the constant.
+searches the graph once and returns what that search loaded. At 200 that left the leg short behind the 400 hidden
+pieces nearest the query; at 1,000 the candidate list is longer than the index of 630 pieces, and the leg came back
+complete (observed: the two cases found no short leg). That is the behaviour the setting changes: **a leg whose
+nearest entries are fewer than about 1,000 invisible ones is no longer short when the scan stops after its first
+search**. In production a first pass is bounded at 200,000 elements or four times `work_mem`, not at one search; a
+leg there is short behind far more invisible entries, and can be at either setting (the ANN budget check: 1 row of
+1,000 behind 220,000). The fixture now takes its size from the constant: two hidden sessions of
+`CandidatePolicy.efSearch` pieces each (2,000), spread between 0.002 and 0.252 from the query. With it the 8 cases
+pass at 1,000 and, with the constant set to 200 for one scratch run, at 200.
+
+One case, "disabled nearest rows …", asserted before the reader's preference is disabled that the reader who shares
+a group with the hidden owner finds 15 sessions in the production search. With 2,000 hidden pieces that total no
+longer holds: the window is 1,000 pieces, and ranked exactly it is the first hidden session's alone (the product's
+exact ranking of the two hidden sessions under a scope returns that one session). After the review the case
+asserts two things there. First, that all 15 sessions are visible while the grant is active, by the adapter's exact
+search (`searchLegacy`, `Search.scala:377-401`: every piece of the visible sessions ranked, no window, no vector
+index); with one of the reader's own sessions marked gone only while the grant is active this fails with 14, and
+without the reader's membership with 13. Second, of the production search only that its first hit is the first
+hidden session, the session of the nearest piece, which holds for an exact index and for the approximate one and at
+either value of the constant; asked from where the reader's far sessions lie it fails. The assertion this replaced
+(the first two hits are the two hidden sessions) held only because the approximate index misses pieces, and let
+the first mutation pass.
 
 **Haystack and Manure: the sample cannot show the change.** Their index takes the approximate path only when one
 query may see more than 20,000 chunks (`CandidatePolicy.exactScanChunks`, `Retrieval.scala:86`; the count that
@@ -311,6 +340,11 @@ sbt at a time, inside `nix develop .#chronicle`, each on an owned cluster):
 | Chronicle, `testOnly` of 17 suites that run a semantic leg on PostgreSQL | 185 cases, 0 failed, 0 ignored: `SemanticLegBudgetTest` 8, `IndexedSearchTest` 3, `IndexedSearchSnapshotTest` 1, `SearchIndexPostgresTest` 44, `SearchMaintenancePostgresTest` 5, `SearchRulesPostgresTest` 29, `GenerationLineageTest` 6, `StagedGenerationTest` 10, `ArchiveSearchTest` 12, `ArchiveIndexTest` 6, `ArchiveRelevanceTest` 11, `ArchiveLiteralWitnessTest` 4, `PostgresBehaviorTest` 19, `VersionedSearchTest` 1, `IncrementalPublicationDifferentialTest` 7, `EmbeddingIdentityStartTest` 15, `EmbeddingHoldTest` 4 |
 | `python3 -m unittest discover -s scripts/embedding-benchmark -p 'test_*.py'` | 92 tests (B2's 82 and 10 of this unit's rules) |
 | `chronicle/scripts/test-ann-budget.sh`, the native server built from this tree (`nix build .#chronicle.nativeArtifact`; its source holds `efSearch = 1000`) | second run: `{"invisibleRows": 220000, "backgroundSeconds": 945.5, "searchRows": 300100, "insertSeconds": 381.2, "seconds": 1539.4, "checks": 15, "failed": 0}` |
+
+After the review's corrections (`69de94c21` the case of `SemanticLegBudgetTest`, `51277dbc1` the comment at the
+constant), on that tree: `SemanticLegBudgetTest` 8 of 8 at 1,000 and, with the constant set to 200 in a scratch edit
+that is not committed, 8 of 8; `retrievalCore/testFull` 4 suites, 29 cases, 0 failed; the 17 Chronicle suites of the
+table once, 185 cases, 0 failed, 0 ignored. The benchmark and the ANN budget check were not run again.
 
 The ANN budget check ran twice. **The first run failed in its setup, before any assertion**: PostgreSQL answered
 `unexpected data beyond EOF in block 28235 of relation …` to the statement that builds the background archive
@@ -331,13 +365,15 @@ comparison of that time.
   settings and no fair timing. One build: the spread over builds is known only from B2's index and this one (1.0
   point of agreement at 200, 0.6 at 1,000).
 - The times are of a warm cache and one client. Nothing here measures concurrent searches, a cold cache, or the
-  memory of a scan; that a scan's memory follows the entries it loads and not the setting is read from the code
-  (section 1), and the blocks of a scan that runs to its bounds were 4 % more at 1,000.
+  memory of a scan. The setting sizes the first search and its visited table (section 1), so a scan at 1,000
+  allocates more before its first row; how much, and whether the memory bound (16 MiB at a `work_mem` of 4 MB, at
+  least 64 MiB in a hybrid Archive search) ends more scans at 1,000, was not measured. The plans give buffer
+  accesses, not the elements a scan loaded or the bound that ended it.
 - The scoped statement carries a cheap predicate (section 6). The 1,219 scoped queries are synthetic, and half of
-  them fall into one project; the first-pass figures of the small scopes are of legs that production runs again
-  exactly.
+  them fall into one project; of the small scopes' first passes most are short, and the answer of such a leg is
+  the second pass's (section 6), which was not run.
 - Why 1,000 returns nearer rows was not established by measurement: the benchmark counted neither batches nor
-  dropped rows. Section 1's reading of pgvector's code is the explanation offered.
+  dropped rows. Section 1's reading of pgvector's code offers a possible explanation.
 - The hybrid search's semantic leg is the same statement; its lexical leg and the fusion are not in the figures.
 - Not run: `scripts/verify` (the coordinator's); `chronicle/scripts/test-upload-bounds.sh H`, which reads
   production's settings from `upload-bounds.py:2498` (changed here) and takes up to 9 hours by its header, beyond
