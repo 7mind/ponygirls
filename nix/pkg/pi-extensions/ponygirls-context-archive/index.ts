@@ -6,8 +6,9 @@ import { BORDER_ORDER, CustomViewToggle, FactsView, PONY_ENTER, PONY_ORDER, bord
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { defineTool, estimateTokens, getAgentDir, type BoundaryState, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX_LIST_ITEMS, MAX_READ_CHARS, RECALL_TOOL, ArchiveLedger, planArchiveWith, recallArchiveWith, restoreArchiveWith, restoreRequestWith, type RecallRequest } from "./src/archive.ts";
+import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX_LIST_ITEMS, MAX_READ_CHARS, RECALL_TOOL, ArchiveLedger, archivesOnBranch, keepingPayloads, planArchiveWith, plannedOriginals, recallArchiveThrough, recallArchiveWith, restoreArchiveWith, restoreRequestWith, type FindMode, type PlannedOriginal, type RecallRequest } from "./src/archive.ts";
 import { FileArchiveProjectStore, FilePreferenceStore, validateThresholds, type ArchiveDefaults, type ArchiveThresholds, type PreferenceStore } from "./src/preferences.ts";
+import { ArchiveSearch, SEARCH_DIRECTORY_SUFFIX, SYSTEM_SEARCH_PORTS, type SearchPorts } from "./src/search.ts";
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE } from "./src/session-settings.ts";
 import { ArchiveSettings, createArchiveSettingsController, newArchiveSettingsView, type ArchiveSettingsSnapshot } from "./src/settings.ts";
 import { stripStaleThinking } from "./src/stale-thinking.ts";
@@ -19,7 +20,8 @@ const DEFAULT_READ_CHARS = 8000;
 const DEFAULT_LIST_ITEMS = 10;
 const DEFAULT_FIND_ITEMS = 4;
 const PERCENT_DISPLAY_DIGITS = 15;
-const RECALL_DESCRIPTION = "Recover historical tool evidence on this branch. Use find with a case-sensitive literal to get exact excerpts across archived output/input; follow nextOffset for more matches. Use list to browse entries, or read with entryId and sha256 for original message JSON. A hit's readOffset/readLimit are UTF-16 coordinates for read. An empty first page means no literal match in archived text, not in the whole project. History is not current state or permission to act.";
+const FIND_MODES: readonly FindMode[] = ["literal", "words"];
+const RECALL_DESCRIPTION = "Recover historical tool evidence on this branch. Use find with a case-sensitive literal to get exact excerpts across archived output/input; follow nextOffset for more matches. When you do not know the exact wording, use find with mode=words: it ranks the passages that hold every word of the query, in any case and order. Its unindexed counts archives that words cannot reach yet; above 0, confirm an absence with a literal. Use list to browse entries, or read with entryId and sha256 for original message JSON. A hit's readOffset/readLimit are UTF-16 coordinates for read. An empty first page means no match in archived text, not in the whole project. History is not current state or permission to act.";
 
 type Mode = { kind: "ready"; effective: ArchiveDefaults; defaults: ArchiveDefaults; snapshot: ArchiveSettingsSnapshot } | { kind: "fault"; message: string };
 
@@ -92,11 +94,22 @@ export function archiveStatusView(content: ArchiveStatusContent, host: ArchiveSt
   return new FactsView({ ...host, title: "Context archive", state: facts.state, facts: () => facts.groups, details: () => content.text });
 }
 
+/** Where the search index of the session lives: beside the session file, or in memory for a session without one. */
+function searchDirectory(ctx: ExtensionContext): string | null {
+  const file = ctx.sessionManager.getSessionFile();
+  return file === undefined ? null : `${file}${SEARCH_DIRECTORY_SUFFIX}`;
+}
+
 export function registerContextArchive(pi: ExtensionAPI, preferences: PreferenceStore): void {
+  registerContextArchiveWith(pi, preferences, SYSTEM_SEARCH_PORTS);
+}
+
+export function registerContextArchiveWith(pi: ExtensionAPI, preferences: PreferenceStore, searchPorts: SearchPorts): void {
   let statusView = new CustomViewToggle();
   let settingsView = newArchiveSettingsView();
   const configuration = new ArchiveSettings(pi, preferences, path => new FileArchiveProjectStore(path));
   const ledger = new ArchiveLedger();
+  const search = new ArchiveSearch(searchPorts);
   let mode: Mode = { kind: "fault", message: "settings not loaded" };
   let lastReason = "no boundary evaluated";
   let lastWarning: string | null = null;
@@ -113,10 +126,11 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   // description. Which fields an action needs and their ranges are checked in execute and by recallArchive.
   const parameters = Type.Object({
     action: Type.Unsafe<RecallRequest["action"]>({ type: "string", enum: ["list", "read", "find"] }),
-    query: Type.Optional(Type.String({ description: `find (required): the literal, case-sensitive, at most ${MAX_FIND_QUERY_CHARS} UTF-16 units` })),
+    query: Type.Optional(Type.String({ description: `find (required): the literal, case-sensitive, or with mode=words the words; at most ${MAX_FIND_QUERY_CHARS} UTF-16 units` })),
+    mode: Type.Optional(Type.String({ description: "find: literal (default) or words" })),
     entryId: Type.Optional(Type.String({ description: "read (required): an entry's entryId, from list or a find hit" })),
     sha256: Type.Optional(Type.String({ description: "read (required): that entry's sha256" })),
-    offset: Type.Optional(Type.Integer({ description: "list: entries to skip; find: matches to skip; read: UTF-16 offset into the JSON (default 0)" })),
+    offset: Type.Optional(Type.Integer({ description: "list: entries to skip; find: matches or hits to skip; read: UTF-16 offset into the JSON (default 0)" })),
     limit: Type.Optional(Type.Integer({ description: `list: entries (default ${DEFAULT_LIST_ITEMS}, at most ${MAX_LIST_ITEMS}); find: matches (default ${DEFAULT_FIND_ITEMS}, at most ${MAX_FIND_ITEMS}); read: UTF-16 characters (default ${DEFAULT_READ_CHARS}, at most ${MAX_READ_CHARS})` })),
   }, { additionalProperties: false });
   /** The request an action's own fields make; a field of another action is ignored, since some models fill every optional field of a flat schema. */
@@ -127,7 +141,9 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
     if (params.action === "list") return { action: "list", offset, limit: or(params.limit, DEFAULT_LIST_ITEMS) };
     if (params.action === "find") {
       if (params.query === undefined || params.query === null) throw new Error("find requires query: the literal to look for");
-      return { action: "find", query: params.query, offset, limit: or(params.limit, DEFAULT_FIND_ITEMS) };
+      const mode = params.mode === undefined || params.mode === null ? "literal" : FIND_MODES.find((known) => known === params.mode);
+      if (mode === undefined) throw new Error(`find mode must be one of: ${FIND_MODES.join(", ")}`);
+      return { action: "find", mode, query: params.query, offset, limit: or(params.limit, DEFAULT_FIND_ITEMS) };
     }
     if (params.entryId === undefined || params.entryId === null || params.sha256 === undefined || params.sha256 === null) throw new Error("read requires entryId and sha256, as list or a find hit gives them");
     return { action: "read", entryId: params.entryId, sha256: params.sha256, offset, limit: or(params.limit, DEFAULT_READ_CHARS) };
@@ -145,7 +161,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
       return args as Static<typeof parameters>;
     },
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      const result = recallArchiveWith(ledger, ctx.sessionManager.getBranch(), requestOf(params));
+      const result = recallArchiveThrough(ledger, search.at(searchDirectory(ctx)), ctx.sessionManager.getBranch(), requestOf(params));
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
     },
   });
@@ -218,6 +234,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
       // Preview includes earlier extensions' drafts; never compete for their targets.
       const competing = new Set(event.entries.filter((e) => e.type === "context_edit").map((e) => e.targetId));
       let additions: SessionBoundaryDraft[];
+      let planned: PlannedOriginal[] = [];
       if (!enabled || mode.kind === "fault") {
         additions = restoreArchiveWith(ledger, branch, event.context.contextEntries).filter((e) => e.type !== "context_edit" || !competing.has(e.targetId));
       } else {
@@ -234,10 +251,14 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
           ? n + estimateTokens({ role: "custom", customType: e.customType, content: e.content, display: e.display, timestamp: 0 }) : n, 0);
         const contextTokens = usage === undefined || usage.tokens === null || invalidatesUsage ? null : usage.tokens + addedTokens;
         const policy = { ...DEFAULT_POLICY, highWatermark: mode.effective.highWatermark, lowWatermark: mode.effective.lowWatermark };
-        const planned = planArchiveWith(ledger, branch, event.context.contextEntries, contextWindow, policy, { tokens: contextTokens, protectedTargets: competing });
-        additions = planned.entries;
-        lastReason = planned.reason;
+        const payloads = new Map<string, string>();
+        const plan = planArchiveWith(keepingPayloads(ledger, payloads), branch, event.context.contextEntries, contextWindow, policy, { tokens: contextTokens, protectedTargets: competing });
+        additions = plan.entries;
+        lastReason = plan.reason;
+        planned = plannedOriginals(plan.entries, (id) => ctx.sessionManager.getEntry(id), payloads);
       }
+      // The index is filled here and nowhere else. The branch was verified just above, by the restoration or the plan.
+      search.at(searchDirectory(ctx)).fill(planned, archivesOnBranch(branch, ledger));
       if (additions.length > 0) return { entries: [...event.entries, ...additions] };
     } catch (error) {
       return fail(ctx, error);
@@ -284,7 +305,8 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
     return `Context archive: ${mode.kind === "fault" ? "ERROR" : enabled ? "ON" : "OFF"} (${source})\n` +
       `${archived} archived entries on this branch. Last boundary: ${lastReason}.\n` + pressure + thresholdSource +
       (enabled ? "Automatic selection begins at a completed-turn boundary; no summarizer calls.\n" : "No new archival. Retained originals reach future requests; native restoration waits for the next completed boundary. Independent Pi compaction is not undone.\n") +
-      `Global defaults: ${preferences.path}` + (mode.kind === 'ready' ? `\nEffective sources: enabled=${mode.snapshot.sources.enabled}; thresholds=${mode.snapshot.sources.thresholds}.\nProject settings: ${mode.snapshot.targets.project}${mode.snapshot.projectTrusted ? '' : ' (ignored: untrusted)'}` : '');
+      `Global defaults: ${preferences.path}` + (mode.kind === 'ready' ? `\nEffective sources: enabled=${mode.snapshot.sources.enabled}; thresholds=${mode.snapshot.sources.thresholds}.\nProject settings: ${mode.snapshot.targets.project}${mode.snapshot.projectTrusted ? '' : ' (ignored: untrusted)'}` : '') +
+      `\n${search.at(searchDirectory(ctx)).statusLine()}`;
   }
 
   pi.registerCommand("context-archive", {
@@ -347,7 +369,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
     actions: [{ key: PONY_ENTER, label: "status", command: "context-archive" }, { key: "s", label: "settings", command: "context-archive settings" }],
     summary: (ctx) => archiveOverview(status(ctx), homedir()),
   });
-  pi.on("session_start", (_event, ctx) => { statusView.dispose(); statusView = new CustomViewToggle(); settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });
+  pi.on("session_start", (_event, ctx) => { search.close(); statusView.dispose(); statusView = new CustomViewToggle(); settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });
   pi.on("session_tree", (_event, ctx) => { settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });
   pi.on("context", (event, ctx) => {
     handedOver = null;
@@ -371,7 +393,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   });
   pi.on("turn_end", boundary);
   pi.on("agent_before_settle", boundary);
-  pi.on("session_shutdown", (_event, ctx) => { settingsView.dispose(); statusView.dispose(); ledger.forget(); handedOver = null; ctx.ui.setWidget(BADGE_KEY, undefined); });
+  pi.on("session_shutdown", (_event, ctx) => { settingsView.dispose(); statusView.dispose(); ledger.forget(); search.close(); handedOver = null; ctx.ui.setWidget(BADGE_KEY, undefined); });
 }
 
 export default function (pi: ExtensionAPI): void {
