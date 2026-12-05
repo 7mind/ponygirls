@@ -563,11 +563,11 @@ meaning with a configured embedding endpoint (design section 8; rulings R37 to R
     and retention and a purge of sources leave it.
   - *At start* (`serve`, stage `manifest`, between the first `migrate` and the storage's own; `IndexStart`): the
     adoption made last is read; the service is asked what it serves, with no unit of work of the store open (a
-    declared identity answers without a call); then one of three, said in one line of the log.
+    declared identity answers without a call); then one of three, said in one line of the log once the storage
+    with the manifest's profile is laid out.
     `blabber: embedding manifest kept id=…`: the service reports the saved manifest, and nothing is written.
     `blabber: embedding manifest adopted id=… model="…" revision="…" dimensions=… replaced=<id or none>`: the service
-    reports another manifest than the saved one, or none was saved; the adoption is recorded before the index is
-    opened under its profile, and a declared identity is recorded the same way.
+    reports another manifest than the saved one, or none was saved; a declared identity is adopted the same way.
     `blabber: embedding manifest unverified id=… code=…: the saved manifest stays bound`: the service could not be
     asked (the code of the failure, an answer that is no valid manifest included) and a manifest is saved: the start
     goes on with it, nothing is written, and no job is superseded. With nothing saved and no answer the server does
@@ -575,7 +575,16 @@ meaning with a configured embedding endpoint (design section 8; rulings R37 to R
     code=model-identity-unknown error=RetrievalError message="the embedding service did not report its manifest
     (<code>) and none is saved"`, exit 1. A configuration of the endpoint that cannot be used fails the start
     whatever is saved (`code=config … message="retrieval.embedding: model credential file unavailable"`).
-  - *A changed manifest needs no step of an operator.* The storage is then built with the adopted manifest's
+  - *An adoption is written in the unit of work that initialises the index under the manifest's profile*
+    (`Adoption.record` of the shared layer): on PostgreSQL the transaction that registers the profile's row and
+    makes the vector index of its dimension, after it has taken the library's lock; on ClickHouse the unit that
+    settles the layouts of the storage with the profile (its staged table of vectors is made before that unit, by
+    statements no unit holds). A start that is refused or fails there leaves the record as it was, and its log names
+    no decision. Where the record no longer holds the adoption the start read before it asked the service (another
+    start adopted meanwhile), the start writes nothing and fails `blabber failure stage=manifest code=conflict
+    error=RetrievalError message="the manifest ledger changed while the embedding service was asked"`; started
+    again, it decides on what it finds.
+  - *A changed manifest needs no step of an operator.* The storage is built with the adopted manifest's
     profile and laid out (the profile's row and what the store keeps for its dimension), and the projection at start
     ("At start", below) queues every retained message, because each was projected for another profile; nothing else
     queues that work. After an adoption that replaced another manifest the log has one more line once the projection
@@ -897,7 +906,7 @@ are this store's. `Main`'s `StartFailure.Known` takes the engine's names from `C
 | `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `blabber database-wait code=<code>` once and `blabber database-wait ready seconds=<n>` after a wait | at the bound `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure message="database-wait-timeout"` (the code is what the last attempt met). At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-194` a password the server refuses, `clickhouse-81` no such database (both held by `ClickHouseMainSuite`), `clickhouse-516` a user the server does not know (the engine's README). At once too, `code=credential-file error=RuntimeFailure`: the password file cannot be read |
 | `database` | the process's one engine is made (`ClickHouseEngine.resource(EngineConfig.production(endpoint))`); it sends nothing before its first statement | |
 | `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout of the chat kinds (its number, the size of a bucket, 1 024, and the store's record of the largest `limits.bodyBytes`, raised where this configuration's is larger), the layout of the account kinds, the index's. A second `migrate` writes nothing | `blabber failure stage=migrate code=config error=ConfigFault message="unknown database migration"` for chat rows of another layout, `… message="the account rows are of another layout"` and `… message="the index is of another layout"` for those two (all three held by `ClickHouseMainSuite`); `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
-| `manifest` (only with an embedding endpoint) | the adoption made last is read from the rows `retrieval.manifest` in a unit that only reads; the embedding service is asked with no unit open; an adoption is one row, in a unit of its own, made again where another process committed first. Then `migrate` once more, for the storage with the adopted manifest's profile: the staged table of the vectors of its dimension, and a unit that finds the store laid out and writes nothing | `blabber failure stage=manifest code=model-identity-unknown error=RetrievalError message="the embedding service did not report its manifest (<code>) and none is saved"` (held through `Main` by `PostgresMainSuite` and `ClickHouseMainSuite`) and `code=config`, as on PostgreSQL; the engine's codes |
+| `manifest` (only with an embedding endpoint) | the adoption made last is read from the rows `retrieval.manifest` in a unit that only reads; the embedding service is asked with no unit open. Then `migrate` once more, for the storage with the manifest's profile: the staged table of the vectors of its dimension, and a unit that finds the store laid out and writes the adoption as its one row, or nothing where the manifest is kept or unverified | `blabber failure stage=manifest code=model-identity-unknown error=RetrievalError message="the embedding service did not report its manifest (<code>) and none is saved"` (held through `Main` by `PostgresMainSuite` and `ClickHouseMainSuite`), `code=conflict` where the record changed while the service was asked, and `code=config`, as on PostgreSQL; the engine's codes; in the second `migrate`, `conflict-with-writer` where another process committed first (start again) |
 | `accounts` | the installation of the declared directory with the record of declared ids, one unit | the engine's codes; a refused declaration as on PostgreSQL |
 | `projection` | `reproject`: every retained message through the index, before the server binds (the cost is below) | the engine's codes |
 | `wiring`, `bind` | as for PostgreSQL | |
@@ -1622,10 +1631,12 @@ alone asks nothing; a reported identity is held against the settings at start wi
 a credential that cannot be read fails the start whatever is saved; while a server runs and its service reports
 another manifest, indexing attempts fail with their back-off, Semantic and Hybrid are unavailable, Lexical answers,
 no request for a vector reaches the service and what was published stays, until the service reports the bound
-manifest again or a restart adopts; the order of a start (a layout that fails ends it before the service is asked,
-the service is asked while no unit of work of the store is open, the adoption is recorded before the storage with
-its profile is laid out); and a store that a release before the record indexed under a declared space adopts that
-manifest first and embeds nothing again. The watch of a binding has an interval of 50 ms in these cases, given
+manifest again or a restart adopts; the order of a start (a layout that fails ends it before the service is asked;
+the service is asked while no unit of work of the store is open; the adoption is written in the unit that
+initialises the index under the manifest's profile, so a start that fails in that unit after the record, and one
+that the store refuses in it, leave no adoption); a start whose saved adoption another start replaced while the
+service was asked fails `conflict`, and the next one decides on what it finds; and a store that a release before
+the record indexed under a declared space adopts that manifest first and embeds nothing again. The watch of a binding has an interval of 50 ms in these cases, given
 through the start's timing; `ConfigSuite` holds production's (30 s, and 10 s for a request for the manifest) and the
 two kinds of `retrieval.embedding` with their refusals. `PostgresMainSuite` and `ClickHouseMainSuite` hold that
 `Main` starts by that code: `migrate` and `check-config` with an endpoint that nothing serves, the failure line of a
