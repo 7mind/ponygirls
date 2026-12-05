@@ -24,7 +24,7 @@ import { CollectorProgressUpdate } from '../../generated/typescript/chronicle/ap
 import { ReportError, type ProgressReporter } from './progress.ts';
 import type { Config } from './config.ts';
 import type { GitMetadata, GitObservation } from './git.ts';
-import { headBase, type AppendCheckpoint, type Head, type Dropped, type EntryStatus, type HeadBase, type IdentifierRefusal, type LastPass, type RecordOverLimit, type Spool, type Pending, type SourceRead, type UnicodeRepair, type Upload, type UploadProbe } from './spool.ts';
+import { headBase, type AppendCheckpoint, type Head, type Dropped, type EntryStatus, type HeadBase, type IdentifierRefusal, type LastPass, type RecordOverLimit, type Spool, type Pending, type QueuedAdmission, type SourceRead, type UnicodeRepair, type Upload, type UploadProbe } from './spool.ts';
 import type { CollectionOrigin } from './admission.ts';
 
 export type { Counters } from './domain.ts';
@@ -100,6 +100,21 @@ const empty = (enabled: boolean): Counters => ({ enabled, discovered: 0, scanned
 export interface UploadStatus { requestId: string; sourceKey: string; attempts: number; nextAt: number; status: EntryStatus; error: string | null; append: boolean; partsAcked: number; rawBytes: string; newRawBytes: string; refused?: Upload['refused'] }
 /** Old-format whole payloads and part uploads, as the queue. */
 interface Queued { requestId: string; sourceKey: string; status: EntryStatus; origin: CollectionOrigin; evidence: AdmissionEvidence | null }
+/** The queue and the diagnostics under the current admission policy and controls, as `--status` and `--summary` report
+ * them: hold diagnostics and held requests are recomputed, not read as an earlier scan saved them. */
+export function queueAdmission(config: Config, spool: Spool): { queued: QueuedAdmission[]; uploads: Upload[]; diagnostics: Diagnostic[]; controls: Controls; heldRequests: string[] } {
+  const queued = spool.queueWithAdmission(); const uploads = spool.uploads();
+  const restricted = config.excludeDefaultProfile || config.excludedYoloProfiles.length > 0;
+  const diagnostics = spool.diagnostics().filter(value => !isQueueHoldDiagnostic(value) && (value.code !== ROOT_DENIED || restricted));
+  for (const { sourceKey, origin } of [...queued.map(({ entry, origin }) => ({ sourceKey: entry.sourceKey, origin })), ...uploads]) {
+    const reason = admissionReason(origin, config);
+    if (reason !== null) diagnostics.push(holdDiagnostic(sourceKey, reason));
+  }
+  const controls = spool.controls();
+  const held = (origin: CollectionOrigin, evidence: AdmissionEvidence | null): boolean => admissionReason(origin, config) !== null || heldByControls(controls, evidence);
+  const heldRequests = [...queued.filter(({ origin, evidence }) => held(origin, evidence)).map(({ entry }) => entry.requestId), ...uploads.filter(entry => held(entry.origin, entry.evidence)).map(entry => entry.requestId)];
+  return { queued, uploads, diagnostics, controls, heldRequests };
+}
 export class Collector {
   private readonly config: Config; private readonly spool: Spool; private readonly ingester: Ingester; private readonly random: () => number; private readonly git: GitMetadata;
   /** `clock` judges file times (wall clock against ctimes, monotonic clock for the racy window), next to the cycle clock
@@ -575,16 +590,7 @@ export class Collector {
     return { files, unidentified };
   }
   status(): { namespace: string; uploadProtocol: Config['uploadProtocol']; server: { endpoint: string; probe: UploadProbe | null }; queue: { requestId: string; sourceKey: string; attempts: number; nextAt: number; status: string; error: string | null; payloadBytes: number }[]; uploads: UploadStatus[]; recordsOverLimit: RecordOverLimit[]; identifierRefusals: IdentifierRefusal[]; unicodeRepairs: UnicodeRepair[]; diagnostics: Diagnostic[]; dropped: Dropped[]; lastRun: CollectorReport | null; reporting: ReturnType<Spool['reporting']>; controls: Controls; heldRequests: string[]; sources: SourceStatus[] } {
-    const queued = this.spool.queueWithAdmission(); const uploads = this.spool.uploads();
-    const restricted = this.config.excludeDefaultProfile || this.config.excludedYoloProfiles.length > 0;
-    const diagnostics = this.spool.diagnostics().filter(value => !isQueueHoldDiagnostic(value) && (value.code !== ROOT_DENIED || restricted));
-    for (const { sourceKey, origin } of [...queued.map(({ entry, origin }) => ({ sourceKey: entry.sourceKey, origin })), ...uploads]) {
-      const reason = admissionReason(origin, this.config);
-      if (reason !== null) diagnostics.push(holdDiagnostic(sourceKey, reason));
-    }
-    const controls = this.spool.controls();
-    const held = (origin: CollectionOrigin, evidence: AdmissionEvidence | null): boolean => admissionReason(origin, this.config) !== null || heldByControls(controls, evidence);
-    const heldRequests = [...queued.filter(({ origin, evidence }) => held(origin, evidence)).map(({ entry }) => entry.requestId), ...uploads.filter(entry => held(entry.origin, entry.evidence)).map(entry => entry.requestId)];
+    const { queued, uploads, diagnostics, controls, heldRequests } = queueAdmission(this.config, this.spool);
     const sources = this.spool.lastPasses().map(({ sourceKey, rootId, pathId, kind, reason, parsedBytes, hashedBytes, at }) => ({ sourceKey, rootId, pathId, lastPass: { kind, reason, parsedBytes, hashedBytes, at } }));
     return { sources, controls, heldRequests, namespace: this.spool.namespace, uploadProtocol: this.config.uploadProtocol, server: { endpoint: this.config.endpoint, probe: this.spool.probe() },
       queue: queued.map(({ entry: { requestId, sourceKey, attempts, nextAt, status, error, payload } }) => ({ requestId, sourceKey, attempts, nextAt, status, error, payloadBytes: Buffer.byteLength(payload) })),
