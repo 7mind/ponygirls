@@ -299,6 +299,21 @@ abstract class PublishedDecisionContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(changed.references(later.jobId),Map((decision,0,0)->(first.jobId,0,0)))
   }}
 
+  test("U7.R11, step 4: accepted work of the stage Annotation at another part than 0 is no decision, and the lookup by content hash does not take it where a job of the claim's own profile holds it under the input hash and the content hash of the window's input; the window is undecided, or takes the next candidate, which is a decision") { store { s =>
+    // A second embedding space of the store's annotation identity is registered, and no owner's target moves.
+    s.register(space(s.config,"space-2"))
+    val session=new Session; val x=Vector(input("source 0","carry"),input("source 1","carry"))
+    val first=session.next(s)
+    s.archive.checkpoint(first,annotation(first,1,x(1)),value("a decision"))
+    // The newer revision's job holds part 1 of both windows, each as a decision for the window's input would be
+    // stored but for its part: no writer stores such work.
+    val second=session.next(s)
+    x.indices.foreach(window => s.archive.checkpoint(second,annotation(second,window,x(window)).copy(part=1),value(s"part 1 of window $window")))
+    val third=session.next(s)
+    assertEquals(x.indices.map(window => s.archive.windowDecision(third,annotation(third,window,x(window)),false)).toList,List(WindowDecision.Undecided,WindowDecision.Reused(value("a decision"))))
+    assertEquals(s.references(third.jobId),Map((decision,1,0)->(first.jobId,1,0)))
+  }}
+
   test("U7.R13's read, and the read of a decision where one embedding space is registered: the published generation of a profile of the claim's annotation identity, for a claim of its revision and of a later revision of its epoch, with the published revision's message count; nothing before a publication and for a revision of another epoch; a decision is read as windowWork reads it, whatever the caller says of the window; both under the claim's authority, and a decision by a decision's key alone") { store { s =>
     import WindowReuseFixtures.{message,messages,request}
     val x=Vector(input("source 0","carry"),input("source 1","carry"))

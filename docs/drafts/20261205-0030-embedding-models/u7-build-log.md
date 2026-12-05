@@ -138,6 +138,26 @@ Test tree:
    holds trivially without a retargeting. Its own reason was seen by hand: with the fourth row's exception removed
    from the statement and from the memory model (mutation T15), N30 alone failed on both stores, at "no job under
    the deployment's profile".
+10. **A leased job below its source's head is not the retargeting's** (added after the review of the group, from a
+    reading of `chronicle/migrations/001.sql`, of the order of `PostgresLifecycle.start` and of
+    `EmbeddingSpaceChange.statement`; no case was written for it). The last statement of `001.sql`, the first file
+    that every start runs, ends every Queued or Running job of a revision below its source's head: Failed,
+    `superseded-revision`, the fence one higher, no lease, the run it had. The retargeting comes later in the same
+    transaction: its `ended` selects jobs that are Queued or Running, and its `closed` failed jobs at their source's
+    head. So such a job keeps that error and its run, and is not counted in `jobsEnded`.
+11. **What stays until the queued job has run, in `EmbeddingIdentityStartTest`** (D3; added after the review of the
+    group). In the case of a start after the service's manifest changed, S3 no longer compared the stored vectors,
+    and asked word search, and semantic and hybrid search, only once the queued job had published. No requirement
+    changes those three assertions. They are back at a point before that job has run: the start that retargets is
+    the fixture's `standby` (the server's own stages without workers: its `claims` stays 0, and the job's row is
+    Queued with no attempt charged), and `serving` follows for the rest of the case. All three hold on `5ed4f60bb`.
+
+    | Assertion before the group | As S3 and S5 left it | Now | Requirement |
+    |---|---|---|---|
+    | targets and vectors after the start as before it | the targets move; vectors not compared | the session's published generation and every stored vector, compared across the start | U7.R1 and U7.R3 for the targets; none changes what is published (U7.R6) |
+    | Lexical answers 1 after the start | asked once the queued job had published | asked before that job has run, and after its publication as S5 has it | none (N19) |
+    | Semantic and Hybrid refused `unavailable`, "visible publications or owner targets have an unknown or incompatible embedding profile" | `Right(1)` once the queued job had published | refused with that text before that job has run; `Right(1)` after its publication | none of S3 to S5 for the refusal (its new form is group 3's, U7.R19 to U7.R22); U7.R5 and U7.R16 for the answer after the publication |
+    | the start's lines, the ledger, the registry and the owners' targets, read under `serving` | the same | the same assertions, read under `standby`, the start that retargets | U7.R1, U7.R3 and U7.R8, as in S3 |
 
 ### What the next slice must know
 
@@ -303,6 +323,25 @@ Test tree:
    with a run of a generation that the published one replaced (M11 reads another generation's chain, and the first
    form of the case had no other generation), N27 with a superseded job, and N29 at the published last window of a
    head ahead of a lineage (the experiments' source `cut`). Each was seen to fail against its mutation by hand.
+10. **A candidate of step 4 is a decision** (added after the review of the group; `PublishedDecisions.byContent`).
+    The slice's statement selected accepted work of the stage Annotation at any part and took one of the claim's
+    own profile without the test of `PublishedDecisions.decision`, so it could record a reference to work at
+    another part: the rule of the release's lookup, carried into the new read. The statement now asks for part 0,
+    and the memory model's step 4 does. `windowWork`, `reusable` and `reusableQuery` are not changed (ruling B1):
+    where one embedding space is registered, and through `windowWork` in every state, such work, which no writer
+    stores, is taken as the release takes it. The case is the contract's, on both stores: its state is written
+    through the port with a key at part 1, as the contract's case of group 1's correction writes it, and not by SQL.
+11. **Step 4 reads its candidates without their values** (added after the review; `byContent` and `valued`). The
+    slice's statement returned the value of every candidate, and `Sql.rows` sets no fetch size and reads a result
+    to its end: one decision's value for each run of the session that had accepted work under the content hash,
+    where the release's lookup ends in `LIMIT 1`. The candidates are still walked, since one of another profile is
+    passed over unless it is verified, but as rows of coordinates and hashes (job, run, window, input hash, content
+    hash, the job's profile). The value of the candidate that is taken is read by its key in a second statement of
+    the same transaction and checked against its output hash as before. The order of the candidates, the one that
+    is taken, the reference and the answer are the slice's. A decision that the first statement selected and the
+    second does not find is an `internal` fault: the unit holds the source's row from its authority check on, and
+    a purge (`Auth.scala`: it marks the source's row before it deletes the source's jobs) and another run's
+    `discardCheckpoints` (under its own authority check) wait for that row.
 
 ### What the next slice must know
 
@@ -484,6 +523,12 @@ Test tree:
     for which `FailureRecord.terminal` holds was the three of the annotation ledger and the budget's, and has
     `annotation-decision-unmatched` as a fifth (U7.R13: the code is terminal). `StoreFailureTest`: point 2 above
     (U7.R11 as amended by B1: the worker reads a decision by the decision's read).
+11. **What a job holds in memory for step 4** (added after the review of the group, for the paragraph that ruling
+    D6 asks for; this log has no such paragraph at `5ed4f60bb`). For one window that reaches the lookup by content
+    hash, the read holds the content hash of the window's input under each registered profile of the annotation
+    identity; for each candidate one row of two ids, a window's index, two hashes and a profile id; and one
+    decision's value, the one that it answers. As the slice built it, the read held the value of every candidate.
+    Nothing of the lookup is kept from one window to the next.
 
 ### What the next slice must know
 
@@ -546,6 +591,7 @@ outputs in the author's scratch directory (`/tmp/em-u7-s5.awb5Ah`).
   five suites that were run: in the memory leg the two cases that the first two must fail; in the PostgreSQL leg ten;
   `FailureRecordTest`'s two; the case of U7.R16 in `VectorRetentionTest` and in
   `IncrementalPublicationDifferentialTest`.
+
 - The three runs of the slice's end, on the coordinator's word, one after another (the 1-minute load at the start
   and at the end of each is given).
   - **D6's measurement** (`measure-index-heap.sh 25:768 145:768`) on the native server built from `6b15b40b1`
@@ -623,3 +669,59 @@ runs no such job). Compared with a job that publishes a root of the same windows
 
 Nothing of this grows with the windows or the pieces of the job. The chain's rows grow with the versions of the
 published lineage, which is the number of appends that were published incrementally.
+## Group 2: corrections after the review of the group (its findings B1 to B3, and what was taken of the rest)
+
+Author's task run `9ac87b82`, 2026-12-05, on the branch `agent/em-u7-g2c` from `5ed4f60bb`. The review is
+`evidence/U7/review-group2-1.md`, with the coordinator's classification beside it. Commits: `116a89c15` (B1 and B2),
+`aaeabd11b` (B3), `c80b1ed16` (the reservations and the restart), and the one that holds this section. What they
+change of the slices is said where a reader of a slice looks for it: S3's points 10 and 11, S4's points 10 and 11,
+S5's point 11.
+
+### What was built, and where
+
+- **Main**: `PublishedDecisions.byContent` and `valued`; the sentence on step 4 in the comment of
+  `IndexCheckpoints.windowDecision`. **The memory model**: step 4 of `MemoryPublications.decision`.
+- **`PublishedDecisionContract`**, on both stores: accepted work at part 1 under the input hash and the content hash
+  of a window's input is no candidate of step 4; the window is undecided, or takes the next candidate.
+- **`PublishedDecisionPostgresTest`**: of five candidates of one content hash the published run's second is taken,
+  after its first, which is not verified, and before a newer revision's. What the unit read is observed by the
+  suite's own means: `Answers`, the logins of a pool (`Database.withFactory`) that keep, for each query, the labels
+  of its result's columns and the rows read of it. So the statement of the candidates is not exposed as
+  `reusableQuery` is.
+- **`EmbeddingIdentityStartTest`**: S3's point 11.
+- **`EmbeddingSpaceJobContract`**, on both stores: the case of the matched windows and the case of the unmatched
+  ones, with its retry, assert that the store holds no reservation of an annotation attempt for the job
+  (`ContractStore.evidence`); and a case of a worker that stopped in the middle of phase W: a run that recorded its
+  reference to the published decision of window 0 is claimed again, and the next worker reads that reference as
+  the run's accepted work (`reusedDecisions=1` of two windows), takes window 1 from the publication and sends no
+  annotation request.
+
+### What failed first
+
+- Part 1 as a candidate, on `5ed4f60bb`, both stores: the read answered `Reused` with the work at part 1 for both
+  windows of the case.
+- The values of the candidates, on `5ed4f60bb`: the answer and the reference were the expected ones, and the unit
+  had read five rows with a value; one after the correction.
+- The three assertions of `EmbeddingIdentityStartTest` were not expected to fail and did not: they hold on
+  `5ed4f60bb`.
+- The reservations: against a scratch edit of `Windows.decided` that reserves an attempt for a decision taken from
+  another run and for an unmatched window, and uses neither, the two cases failed at the new assertion on both
+  stores (4 reservations; 1), after every earlier assertion of theirs had passed; so did the case of the restart.
+  The edit was not committed.
+- The case of the restart is a case of what the slice built: it passed on `5ed4f60bb`.
+
+### Runs
+
+Each by `sbt testOnly` inside `nix develop .#chronicle`. The first two runs: on one cluster that the run made and
+removed. The last: each PostgreSQL suite in a run of its own on a cluster of its own, the memory legs in one run.
+
+- The new cases on `5ed4f60bb`: `PublishedDecisionDummyTest` 9 cases, 1 failed; `PublishedDecisionPostgresTest` 16,
+  2 failed; `EmbeddingSpaceJobDummyTest` 9, `EmbeddingSpaceJobTest` 14 and `EmbeddingIdentityStartTest` 15, none
+  failed.
+- The scratch edit: `EmbeddingSpaceJobDummyTest` 9 cases, 3 failed; `EmbeddingSpaceJobTest` 14, 3 failed.
+- On `c80b1ed16`: `PublishedDecisionDummyTest` 9, `EmbeddingSpaceJobDummyTest` 9, `WindowReuseDummyTest` 6,
+  `DummyIndexCheckpointsTest` 11, `EmbeddingPartRetirementDummyTest` 24, `PublishedDecisionPostgresTest` 16,
+  `EmbeddingSpaceJobTest` 14, `EmbeddingIdentityStartTest` 15, `WindowReuseTest` 16, `PostgresIndexCheckpointsTest`
+  16, `ReindexCohortTest` 10, `VectorRetentionTest` 30, `EmbeddingPartRetirementTest` 47. 13 suites, 223 cases,
+  none failed or ignored. No whole-backend run, no `test.sh clickhouse`, no heap measurement and no native
+  acceptance were made for the corrections.
