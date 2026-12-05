@@ -1,0 +1,125 @@
+// The masthead's navigation at 390 px over the real API, where it is a strip that scrolls sideways: the current entry stands
+// inside the part of the strip that shows after a load and after every navigation, the strip is the only thing that is
+// scrolled for it, and the reader's own scrolling of the strip is left alone.
+// Runnable alone: `node masthead-nav.mjs < payload.json` (payload from test_browser_masthead_nav.py).
+// Credentials arrive over stdin and never appear in the output.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+let raw = "";
+for await (const chunk of process.stdin) raw += chunk;
+const input = JSON.parse(raw);
+const { chromium } = createRequire(path.join(input.core, "package.json"))("playwright-core");
+const browser = await chromium.launch({ executablePath: input.browser, args: ["--no-sandbox", "--no-proxy-server", `--host-resolver-rules=${input.resolver}`] });
+const results = [];
+const PHONE = { width: 390, height: 844 };
+// The entries in the strip's order, by address.
+const ENTRIES = { "#/artifacts": "Artifacts", "#/search": "Search", "#/upload": "Upload", "#/cli": "CLI" };
+const FIRST = "#/artifacts", LAST = "#/cli", ACCOUNT_PAGE = "#account/tokens";
+// Positions are fractions of a pixel and a scroll offset is whole pixels: an edge may stand this far outside.
+const EDGE_TOLERANCE_PX = 1;
+
+const strip = (page) => page.getByRole("navigation", { name: "Main navigation", exact: true });
+const documentScroll = (page) => page.evaluate(() => [window.scrollX, window.scrollY]);
+const goTo = (page, hash) => page.evaluate((target) => { location.hash = target; }, hash);
+const listed = (page) => page.getByText(`End of list · ${input.records} artifacts`, { exact: true }).waitFor();
+async function signIn(page, address) {
+  await page.goto(input.base + "/" + address, { waitUntil: "domcontentloaded" });
+  await page.locator("[data-account-login] input[name=login]").fill(input.login);
+  await page.locator("[data-account-login] input[name=password]").fill(input.loginPassword);
+  await page.locator("[data-account-login] button[type=submit]").click();
+  await page.getByRole("button", { name: input.userId }).waitFor();
+}
+// Runs in the page. The part of a strip that shows is its padding box: there its scrolled content is drawn.
+function measure(element) {
+  const left = element.getBoundingClientRect().left + element.clientLeft, entry = element.querySelector('[aria-current="page"]');
+  const rect = entry.getBoundingClientRect(), topmost = document.elementFromPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+  return { shows: [left, left + element.clientWidth], entry: [rect.left, rect.right], uncovered: topmost !== null && entry.contains(topmost), windowWidth: innerWidth, scrolledBy: element.scrollLeft };
+}
+/** Waits until the entry with the text `label` is the current one, then fails unless it stands whole in the part of the strip that shows, in the window, with nothing over it. */
+async function assertCurrentInView(page, label, when) {
+  await page.waitForFunction((text) => document.querySelector('nav[aria-label="Main navigation"] [aria-current="page"]')?.textContent === text, label);
+  const { shows, entry, uncovered, windowWidth, scrolledBy } = await strip(page).evaluate(measure);
+  const within = ([left, right]) => entry[0] >= left - EDGE_TOLERANCE_PX && entry[1] <= right + EDGE_TOLERANCE_PX;
+  const span = ([left, right]) => `${left.toFixed(1)} to ${right.toFixed(1)}`;
+  assert.ok(within(shows) && within([0, windowWidth]), `${when}: the current entry ${label} (${span(entry)}) is not in view: `
+    + `the strip shows ${span(shows)} of a window ${windowWidth} px wide and is scrolled by ${scrolledBy} px`);
+  assert.ok(uncovered, `${when}: something covers the current entry ${label}`);
+}
+
+const check = async (name, run) => {
+  const context = await browser.newContext({ viewport: PHONE });
+  try {
+    const page = await context.newPage(), problems = [];
+    page.setDefaultTimeout(15000);
+    page.on("pageerror", (error) => problems.push("pageerror: " + error.message));
+    page.on("dialog", (dialog) => { problems.push("native dialog: " + dialog.type()); dialog.dismiss().catch(() => {}); });
+    await run(page);
+    assert.deepEqual(problems, []);
+    results.push({ name, ok: true });
+  } catch (error) {
+    results.push({ name, ok: false, error: error.message.split("\n").slice(0, 8).join(" ").split(input.loginPassword).join("[REDACTED]") });
+  } finally { await context.close(); }
+};
+
+for (const [address, label] of Object.entries(ENTRIES)) {
+  await check(`at 390 px the entry of ${address} is in view after signing in there and after a reload`, async (page) => {
+    await signIn(page, address);
+    await assertCurrentInView(page, label, "after signing in");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: input.userId }).waitFor();
+    await assertCurrentInView(page, label, "after a reload");
+    assert.deepEqual(await documentScroll(page), [0, 0], "a load leaves the document at its start");
+  });
+}
+
+await check("at 390 px the current entry is in view after every navigation, only the strip is scrolled for it, and the reader's scrolling of the strip stays", async (page) => {
+  await signIn(page, FIRST);
+  await assertCurrentInView(page, ENTRIES[FIRST], "after signing in");
+  // By address, and by Back and Forward: between the first entry and the last, which do not fit the strip together.
+  await goTo(page, LAST);
+  await assertCurrentInView(page, ENTRIES[LAST], `after the address changed to ${LAST}`);
+  await page.goBack();
+  await assertCurrentInView(page, ENTRIES[FIRST], `after Back to ${FIRST}`);
+  await page.goForward();
+  await assertCurrentInView(page, ENTRIES[LAST], `after Forward to ${LAST}`);
+  // By a link outside the strip.
+  await page.getByRole("banner").getByRole("link", { name: "manure", exact: true }).click();
+  await assertCurrentInView(page, ENTRIES[FIRST], "after the brand link");
+  // By an entry of which only an edge shows: clicked at that edge, as a finger would (a locator's click scrolls its target into view first).
+  const edge = await strip(page).evaluate((element) => {
+    const shown = element.getBoundingClientRect().left + element.clientLeft + element.clientWidth;
+    const cut = [...element.children].map((entry) => ({ label: entry.textContent, rect: entry.getBoundingClientRect() })).find(({ rect }) => rect.left < shown && rect.right > shown);
+    return cut === undefined ? null : { label: cut.label, from: cut.rect.left, to: shown, y: (cut.rect.top + cut.rect.bottom) / 2 };
+  });
+  assert.ok(edge !== null && edge.to - edge.from >= 2, `only an edge of one entry shows: ${JSON.stringify(edge)}`);
+  await page.mouse.click((edge.from + edge.to) / 2, edge.y);
+  await assertCurrentInView(page, edge.label, `after a click on the edge of ${edge.label}`);
+
+  // The strip is the reader's to scroll: nothing brings it back while the current entry stays.
+  await goTo(page, FIRST);
+  await assertCurrentInView(page, ENTRIES[FIRST], `after the address changed to ${FIRST}`);
+  const end = await strip(page).evaluate((element) => { element.scrollLeft = element.scrollWidth; return element.scrollLeft; });
+  assert.ok(end > 0, "the strip scrolls");
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await strip(page).evaluate((element) => element.scrollLeft), end, "the strip stays where the reader scrolled it");
+
+  // Only the strip is scrolled. The account page covers the catalogue and no entry is current; leaving it makes Artifacts
+  // current again where the reader left the strip at its end, and the document returns to where the reader left the list.
+  await listed(page);
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  const left = await documentScroll(page);
+  assert.ok(left[1] > 0, "the catalogue is scrolled before the account page opens");
+  await goTo(page, ACCOUNT_PAGE);
+  await page.getByRole("heading", { name: "Access tokens", exact: true }).waitFor();
+  assert.equal(await strip(page).locator('[aria-current="page"]').count(), 0, "no entry is current on the account page");
+  assert.equal(await strip(page).evaluate((element) => element.scrollLeft), end, "the strip is still at its end");
+  await page.goBack();
+  await assertCurrentInView(page, ENTRIES[FIRST], "after leaving the account page");
+  assert.deepEqual(await documentScroll(page), left, "the document is where the reader left the catalogue: only the strip was scrolled");
+});
+
+await browser.close();
+process.stdout.write(JSON.stringify(results));
+process.exitCode = results.every((result) => result.ok) ? 0 : 1;
