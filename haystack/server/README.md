@@ -762,35 +762,50 @@ on the wire:
 
 | 20 000 current items, none projected (load 52 to 60) | ms | Statements |
 |---|---|---|
-| `search`: `word123` by `modified-at` | 904 (985) | 8: the opening read, three pages of items, the preference |
+| `search`: `word123` by `modified-at` | 904 (985) | 8: the opening read, the weights and the items of each of three pages, the preference |
 | `find`: `mode:lexical word123` | 869 (948) | 8 |
 | `find`: `mode:lexical word123`, with evidence | 932 (1 075) | 8 |
 
 - A find without search text and a lexical find cost what `search` costs for the same query: the read and the
   decoding of every current item. Relevance order, `total` and the evidence of a page add nothing that these figures
   show.
-- A semantic or hybrid find costs that and its pages: 130 to 160 ms a page here, at 1 000 published records of five
-  chunks. The page is the index's statement, which grows with the index's rows
-  (`shared/retrieval-clickhouse/README.md`, "Measured"). A find at 20 000 published records was not measured:
-  publishing them on this host under this load took 0.9 to 1.4 s a record, and the run was stopped at 2 500.
+- A semantic or hybrid find costs that and its pages. A page was not timed by itself: by the difference between
+  the medians above and the lexical find's, over the pages read, it is about 110 to 160 ms here, at 1 000 published
+  records of five chunks. The page is the index's statement, which grows with the index's rows
+  (`shared/retrieval-clickhouse/README.md`, "Measured"). A find at 20 000 published records was not measured: the
+  production worker took 545 ms a record to publish the 1 000, and at 20 000 the run was stopped by hand during the
+  publication, when its log stood at 2 500 of the worker's rounds (a round is one record's job).
 - A context the index cannot filter is what makes a find slow: seven pages where one would do, for each search text.
 
 **Limits.**
 
-- **The unit's 60 s** ("Where it differs from PostgreSQL"). A find whose read of the items and whose pages take
-  longer together fails `unit-too-long` and is answered `503 unavailable` at every attempt. Fifty-six pages took
-  7.8 s at 1 000 published records; how the page grows from there was not measured.
-- **A page of a nearest set is one answer of the engine**, at most 64 MiB, and it carries the text of each hit's
-  chunk, a control character as six bytes. Measured for 100 records whose nearest chunk is control characters alone:
-  with chunks of 8 192 bytes (the modules' default `maxChunkBytes`) the page is 4.95 MB and the find took 387 ms;
-  with the longest description a document may have, 65 536 characters, under the largest `maxChunkBytes` a policy
-  admits (262 144), 39.4 MB and 1.7 s; with an approved field of 115 000 such characters under `maxChunkBytes`
-  131 072 the page is beyond the bound and the semantic find failed `store-unavailable`, where the lexical find of
-  the same records was answered. So a page fits whatever the documents hold while the policy
-  approves no field (`approvedFieldPrefixes` is empty: no embedded string is longer than a description) or
-  `maxChunkBytes` is at most 111 848 (64 MiB over 100 hits of six bytes a byte); beyond both, a hundred nearest
-  records with such chunks make every semantic and hybrid find that reaches them fail `503 unavailable`. Not bounded
-  here: the page is the index adapter's, and `retrieve` meets the same bound at a page of its own size.
+- **The snapshot's 60 s** ("Where it differs from PostgreSQL"). It is no deadline of a find from its beginning to
+  its end. Each read of the unit checks, on the server's clock and when its statement runs, that the snapshot the
+  unit opened at is no older than that; a read that meets an expired snapshot fails `unit-too-long`, which the routes
+  answer `503 unavailable`. So a find that still reads 60 s after its opening read fails, and fails again while it is
+  that slow; one whose last statement passed the check just before the expiry ends after it, by as long as that
+  statement runs and the process then takes to answer. The find of eight search texts above, 56 pages, took 7.9 s
+  in all; how a page grows with the index was not measured.
+- **A page of a nearest set is one answer of the engine**, at most 64 MiB. It carries the text of each hit's chunk,
+  a control character as six bytes, and beside it the hit's id, its provenance, its scores and the framing of its
+  row. Measured for 100 records whose nearest chunk is control characters alone, short ids and pointers, the median
+  of 5 finds:
+  - chunks of 8 192 bytes (the modules' default `maxChunkBytes`): the page is 4.95 MB, by the difference between
+    the answers of the semantic and of the lexical find of the same records, and the find took 387 ms;
+  - the longest description a document may have, 65 536 characters, under the largest `maxChunkBytes` a policy
+    admits (262 144): the page is 39.4 MB and the find took 1.7 s;
+  - an approved field of 115 000 such characters under `maxChunkBytes` 131 072: the text alone is 69 MB, and the
+    semantic find failed `store-unavailable`, where the lexical find of the same records was answered.
+
+  While the policy approves no field (`approvedFieldPrefixes` is empty) no embedded string is longer than a
+  description, so the second example has the heaviest text a page of such a policy can carry, taking six bytes for a
+  control character as the most the server writes for one unit of text (not checked for every character). Where it
+  approves fields a chunk can be as long as `maxChunkBytes`, and the text of 100 chunks of control characters alone
+  fills the answer at 111 848 bytes a chunk (64 MiB over 100 hits of six bytes a byte). That is the ceiling of the
+  text, not a safe setting: the ids, the provenance (the pointer of an approved field can be long whatever the chunk's
+  size), the scores and the framing come on top, and how much they take was not measured. A page beyond the bound is
+  the same page at the next attempt: every semantic and hybrid find that reaches it is answered `503 unavailable`. Not
+  bounded here: the page is the index adapter's, and `retrieve` meets the same bound at a page of its own size.
 - **Heap.** A find holds what a search holds ("Heap" above: every current item, decoded) and, until it has answered,
   the hits of its nearest sets with their chunks' text, 100 for a search text, beside the page being decoded.
   It is a unit that only reads, one of the eight an engine with production's bounds runs at once.
