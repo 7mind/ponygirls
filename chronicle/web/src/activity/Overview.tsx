@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { ActivityJobScope, ModelPurpose, type ActivityCollector, type ActivityResult, type JobCounts, type ModelUsageResult, type UserInfo } from '../api.ts';
 import { addExpressionFilter, addMetadataFilter } from '../expression.ts';
 import type { InfiniteResource } from '../infinite.ts';
-import { RouteParams, formatRoute, viewRouteWith, type Route } from '../router.ts';
+import { EXPRESSION_PARAM, RouteParams, formatRoute, viewRouteWith, type Route } from '../router.ts';
 import { Icon } from '../Icon.tsx';
 import { Glyph } from '../Glyph.tsx';
 import type { ModelUsageState } from '../ModelUsage.tsx';
@@ -19,7 +19,7 @@ const href = (route: Route) => formatRoute(route);
 const jobsWith = (attribute: string, value: string) => href(jobsRouteFor(addMetadataFilter('', attribute, value), ActivityJobScope.Current));
 function archiveWith(owner: string, status: string | null): string {
   const mine = addExpressionFilter('', 'user', owner);
-  return href(viewRouteWith('archive', new RouteParams([['q', status === null ? mine : addExpressionFilter(mine, 'status', status)]])));
+  return href(viewRouteWith('archive', new RouteParams([[EXPRESSION_PARAM, status === null ? mine : addExpressionFilter(mine, 'status', status)]])));
 }
 const number = (value: bigint | null) => value === null ? '—' : value.toLocaleString();
 
