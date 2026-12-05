@@ -78,8 +78,9 @@ object HttpEmbeddingService {
 
   /** A service of a declared identity: `endpoint` reaches the embedding operation and states its space. What it serves
     * is the manifest of that space without details; only a valid manifest of its id can be bound (else
-    * `model-identity`). A binding's clients are [[EmbeddingClient.make]]'s for `endpoint`. `config` for an invalid
-    * endpoint, `model-identity` for a space outside a manifest's bounds ([[EmbeddingManifest.validate]]). */
+    * `model-identity`). A binding's clients are [[EmbeddingClient.make]]'s for `endpoint`, and its guard is
+    * [[EmbeddingGuard.none]]. `config` for an invalid endpoint, `model-identity` for a space outside a manifest's
+    * bounds ([[EmbeddingManifest.validate]]). */
   def declared(endpoint: EmbeddingEndpoint): Resource[IO,EmbeddingService] = {
     val stated=EmbeddingManifest(endpoint.space,None)
     Resource.eval(IO { endpoint.validate(); stated.validate() }).flatMap(_ => JsonHttp.client(endpoint.deadline)).map { http => new EmbeddingService {
@@ -93,6 +94,7 @@ object HttpEmbeddingService {
           def manifest: EmbeddingManifest = bound
           def source: ManifestSource = ManifestSource.Declared
           def state: IO[IdentityState] = IO.pure(IdentityState.Declared)
+          def guard: EmbeddingGuard = EmbeddingGuard.none
           def client(maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): IO[EmbeddingClient] = EmbeddingClient.make(http,endpoint,maxConcurrent,maxQueued,telemetry)
         }
       })
@@ -127,7 +129,9 @@ object HttpEmbeddingService {
     private final class Binding(val manifest: EmbeddingManifest,held: Ref[IO,IdentityState],woken: Queue[IO,Unit]) extends BoundEmbedding {
       def source: ManifestSource = ManifestSource.Reported
       def state: IO[IdentityState] = held.get
-      private val guard=new EmbeddingClient.Guard {
+      /** One guard for the binding's clients and for a caller that makes its request itself: the same hold, the same
+        * stamp check, the same wake of the watch. */
+      val guard: EmbeddingGuard = new EmbeddingGuard {
         def before: IO[Unit] = held.get.flatMap {
           case _: IdentityState.Changed => IO.raiseError(RetrievalError("model-identity","the embedding service reports another manifest than the bound one: embedding is held"))
           case _ => IO.unit
