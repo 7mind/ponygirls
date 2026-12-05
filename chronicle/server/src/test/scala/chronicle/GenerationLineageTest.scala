@@ -418,8 +418,10 @@ final class GenerationLineageTest extends munit.FunSuite {
         FROM (SELECT sc.id,(sc.generation=? OR sc.generation=? OR s.owner='c' OR $superseded) AS hidden FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id) x) y) h ON h.id=sc.id""",
         staged,replaced,s1,g2,staged,g2)
       Sql.exec(c,"DELETE FROM ch_search_chunks")
+      // The hidden rows' chunks hold the word in their text before their search rows are inserted again: the lists are made from the chunks.
+      Sql.exec(c,s"UPDATE ch_chunks ch SET value=jsonb_set(ch.value,'{text}',to_jsonb((ch.value->>'text')||' $hiddenWord')) FROM marked WHERE marked.id=ch.id AND marked.hidden")
       Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,document,embedding,ordinal FROM marked ORDER BY hidden DESC,k")
-      assertEquals(Sql.rows(c,s"SELECT id FROM ch_search_chunks WHERE document @@ to_tsquery('english','$hiddenWord')")(uuid(_,1)).toSet,invisible)
+      assertEquals(Sql.rows(c,s"SELECT id FROM ch_search_words WHERE words @@ to_tsquery('english','$hiddenWord')")(uuid(_,1)).toSet,invisible)
       (invisible,Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation<>s.published")(_.getLong(1)).get,
         Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation=s.published AND s.owner='a'")(_.getLong(1)).get)
     }
@@ -433,6 +435,16 @@ final class GenerationLineageTest extends munit.FunSuite {
     assertEquals(f.search.search("a",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter,10,0),None).hits,Nil)
     assertEquals(f.search.search("a",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter.copy(tags=List("t-secret")),10,0),None).hits,Nil)
     assertEquals(f.search.search("c",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter,10,0),None).hits.map(_.session.id),List(h.secret))
+    // The empty lexical query lists the sessions with a published piece the reader may read, each by such a piece,
+    // without a scope and under one.
+    val browse=SearchQuery("",SearchMode.Lexical,emptyFilter,10,0)
+    val listed=List[(String,SessionScope,Set[UUID])](("a",SessionScope.none,Set(h.s1,h.s2)),("a",SessionScope(List(h.s1,h.secret),Nil),Set(h.s1)),("a",SessionScope(List(h.secret),Nil),Set.empty),
+      ("c",SessionScope.none,Set(h.secret)),("c",SessionScope(List(h.s1,h.secret),Nil),Set(h.secret)))
+    listed.foreach { (reader,scope,sessions) =>
+      val result=f.search.search(reader,browse,scope,None,ReadBudget.unrestricted)
+      assertEquals((result.hits.map(_.session.id).toSet,result.total),(sessions,sessions.size),s"$reader $scope")
+      if(reader=="a") assertEquals(chunks(result).intersect(h.invisible),Set.empty[UUID],s"$reader $scope")
+    }
     // A first pass of one tuple meets only the hidden rows nearest the query: the second pass is exact (visible set within
     // the exact limit) or the wider index scan (exact limit 0).
     val passes=List("index"->SemanticLegBudget.production,"exact"->SemanticLegBudget(1,10000,10000,64,5000),"wider"->SemanticLegBudget(1,0,10000,64,5000))
@@ -493,7 +505,8 @@ final class GenerationLineageTest extends munit.FunSuite {
     pages.foreach { (name,page) =>
       val mode=if(name.startsWith("Hybrid")) SearchMode.Hybrid else SearchMode.Semantic
       val (read,ungated)=loops(page.sql,page.args)
-      assert(read.getOrElse("ch_search_chunks",0L)>0,s"$name $read")
+      val candidates=if(name.startsWith("Lexical")) "ch_search_words" else "ch_search_chunks"
+      assert(read.getOrElse(candidates,0L)>0,s"$name $read")
       assertEquals(ungated,Nil,name)
       // The page's hits read their view (limit); each leg's authorization reads the generation for another origin's rows.
       val legs=if(mode==SearchMode.Hybrid) 2 else 1
