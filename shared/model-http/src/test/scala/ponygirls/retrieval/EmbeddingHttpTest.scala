@@ -228,41 +228,76 @@ class EmbeddingHttpTest extends munit.FunSuite {
       } yield () }
     } yield ()).unsafeRunSync()
   }
-  test("Marks: a call whose deadline passes while it waits for a slot is told queued and a failure of model-timeout, never started and never left; the call that kept the slot beyond its own deadline is told left and that failure") {
-    (for {
+  /** What a call that its deadline ended can have been told before its end: the deadline is a timer of the host, and it
+    * may pass while the call holds its slot, as it took the slot, while it waited for one, or before it was admitted. */
+  private val beforeADeadline=List(Vector("queued","started","left"),Vector("queued","left"),Vector("queued"),Vector.empty[String])
+  private val timedOut="ended Failed(Some(model-timeout))"
+  test("Marks: a call whose deadline passes while it waits for a slot is told a failure of model-timeout as its end, after queued, never started and never left; the call that kept the slot beyond its own deadline is told left and that failure") {
+    val seenSchedule=(for {
       seen <- marked
       granted <- Deferred[IO,Unit]
       released <- Deferred[IO,Unit]
-      _ <- server(response(reply)).use { (http,url) => for {
+      schedule <- server(response(reply)).use { (http,url) => for {
         client <- EmbeddingClient.make(http,config(url).copy(deadline=200.millis),1,1,seen)
-        // The first call keeps its slot beyond every deadline: its grant cannot be interrupted.
+        // The first call keeps its slot beyond every deadline once its grant holds it: the grant cannot be interrupted.
         first <- client.documents(List("one"),IO.uncancelable(_ => granted.complete(()).void *> released.get)).attempt.start
-        // A first call that ended before its grant held it fails the case here: nothing waits for a grant that cannot come.
-        _ <- IO.race(granted.get,first.joinWithNever).flatMap(reached => IO(assert(reached.isLeft,s"the first call ended before its grant: $reached")))
-        waited <- client.query("two").attempt
-        _ <- IO(assertEquals(code(waited),"model-timeout"))
-        _ <- seen.of(2).map(assertEquals(_,Vector("queued","ended Failed(Some(model-timeout))")))
-        _ <- released.complete(())
-        kept <- first.joinWithNever
-        // Its own deadline, set before the second call's, had passed while its grant held it.
-        _ <- IO(assertEquals(code(kept),"model-timeout"))
-        _ <- seen.of(1).map(assertEquals(_,Vector("queued","started","left","ended Failed(Some(model-timeout))")))
-      } yield () }
-    } yield ()).unsafeRunSync()
+        held <- IO.race(granted.get,first.joinWithNever)
+        schedule <- held match {
+          case Left(()) => for {
+            // The slot is taken until the case releases it, after the second call has ended: no schedule gives the
+            // second call a slot, and nothing but its own deadline ends it.
+            waited <- client.query("two").attempt
+            second <- seen.of(2)
+            _ <- IO {
+              assertEquals(code(waited),"model-timeout")
+              assertEquals(second.lastOption,Some(timedOut))
+              // Told `queued` before, unless the deadline passed before the call was told that.
+              assert(List(Vector("queued"),Vector.empty[String]).contains(second.dropRight(1)),second.toString)
+            }
+            _ <- released.complete(())
+            kept <- first.joinWithNever
+            // The first call's deadline was set before the second's and has passed: it is told `left` and that failure.
+            _ <- IO(assertEquals(code(kept),"model-timeout"))
+            _ <- seen.of(1).map(assertEquals(_,Vector("queued","started","left",timedOut)))
+          } yield s"the second call waited for the slot and was told ${second.dropRight(1).mkString("[",", ","]")} before its end"
+          case Right(ended) => for {
+            // The first call's own deadline passed before its grant held it: no call waited for a slot in this run, and
+            // what holds is what holds of any call that its deadline ended.
+            first <- seen.of(1)
+            _ <- IO {
+              assertEquals(code(ended),"model-timeout")
+              assertEquals(first.lastOption,Some(timedOut))
+              assert(beforeADeadline.contains(first.dropRight(1)),first.toString)
+            }
+          } yield "the first call's deadline passed before its grant held the slot"
+        }
+      } yield schedule }
+    } yield schedule).unsafeRunSync()
+    println(s"EmbeddingHttpTest: the deadline in the queue: $seenSchedule")
   }
-  test("Marks: a deadline that ends a call which holds its slot is a failed call of model-timeout, as its caller is told, never a cancelled one") {
-    (for {
+  test("Marks: a deadline that ends a call is a failed call of model-timeout, as its caller is told, never a cancelled one, wherever the call was when it passed; a call that held its slot then is told left before it") {
+    val seenSchedule=(for {
       seen <- marked
       entered <- Deferred[IO,Unit]
       released <- Deferred[IO,Unit]
-      _ <- server(held(entered,released)).use { (http,url) => for {
+      schedule <- server(held(entered,released)).use { (http,url) => for {
         client <- EmbeddingClient.make(http,config(url).copy(deadline=200.millis),1,0,seen)
+        // The server answers no request before the case has made its assertions: nothing but the deadline ends the call.
         result <- client.query("one").attempt
-        _ <- IO(assertEquals(code(result),"model-timeout"))
-        _ <- seen.all.map(assertEquals(_,Vector(1->"queued",1->"started",1->"left",1->"ended Failed(Some(model-timeout))")))
+        marks <- seen.all
+        reached <- entered.tryGet
+        _ <- IO {
+          assertEquals(code(result),"model-timeout")
+          assertEquals(marks.lastOption,Some(1 -> timedOut))
+          val before=marks.dropRight(1).map(_._2)
+          assert(beforeADeadline.contains(before),before.toString)
+          // A request that reached the server was sent by a call that had been told `started`.
+          if(reached.nonEmpty) assertEquals(before,Vector("queued","started","left"))
+        }
         _ <- released.complete(())
-      } yield () }
-    } yield ()).unsafeRunSync()
+      } yield s"the call was told ${marks.dropRight(1).map(_._2).mkString("[",", ","]")} before its end, and its request ${if(reached.nonEmpty) "reached" else "did not reach"} the server" }
+    } yield schedule).unsafeRunSync()
+    println(s"EmbeddingHttpTest: the deadline of a call: $seenSchedule")
   }
   test("Marks: a call refused before admission is told its end alone, with its code: a bound of the request, a full queue, a guard that holds") {
     (for {

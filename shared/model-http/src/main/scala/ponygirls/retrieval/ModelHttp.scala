@@ -150,10 +150,10 @@ enum EmbeddingCallEnd {
 trait EmbeddingCall {
   def queued: IO[Unit]
   def started: IO[Unit]
-  /** Told when a call that holds a running slot gives it back, before the slot is free for another call: however
-    * late a call is told its end, the calls between `started` and `left` are never more than the client's running
-    * slots. A call that never held one is not told it. A call that was cancelled as it got its slot may be told it
-    * without `started`. */
+  /** Told once to every call that was told `started`, before its slot is free for another call: however late a
+    * call is told its end, the calls between `started` and `left` are never more than the client's running slots. A
+    * call that got a slot and was cancelled before it began its request is told `left` alone, or neither of the two;
+    * a call that never held a slot is not told it. */
   def left: IO[Unit]
   def ended(end: EmbeddingCallEnd): IO[Unit]
 }
