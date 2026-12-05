@@ -88,6 +88,9 @@ export function createDetail(ctx, catalogue) {
   }
   // An answer read for an artifact's page is rendered only while the workspace's route is that page (catalogue.routeIs).
   function onPage(id) { return routeIs(function (route) { return route.id === id; }); }
+  // An answer writes the address or takes the tab elsewhere (a redirect, a posted grant, a corrected address) only while
+  // the address itself is that artifact's page: not under an account page, where onPage holds for the page beneath.
+  function addressed(id) { return readRoute().id === id; }
   function notifier(boxId, textId, actionsId) {
     // kind: null (hide) | "info" | "warn" | "danger"; reload: show the reload action.
     return function (kind, text, reload) {
@@ -258,7 +261,7 @@ export function createDetail(ctx, catalogue) {
       if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || !onPage(id)) { return; }
       renderDetail(info, id);
       if (accessMutations.has(id)) { accessNotice("info", "An access or password update is still in progress. Wait for its status to be refreshed.", false); }
-      if (opening) { handOff(id, info); }
+      if (opening && addressed(id)) { handOff(id, info); }
       loadFiles();
       if (info.state !== "ready") { loadProgress(id, generation, epoch); }
     }).catch(function (error) {
@@ -478,9 +481,9 @@ export function createDetail(ctx, catalogue) {
     var epoch = ctx.sessionEpoch;
     var generation = ++openGeneration;
     apiFetch(current.grant(id)).then(function (body) {
-      if (epoch === ctx.sessionEpoch && generation === openGeneration) { postGrantHandoff(url, body.grant); }
+      if (epoch === ctx.sessionEpoch && generation === openGeneration && addressed(id)) { postGrantHandoff(url, body.grant); }
     }).catch(function (error) {
-      if (epoch === ctx.sessionEpoch && generation === openGeneration) { fail(id, "Open failed (" + errorLabel(error) + ")."); }
+      if (epoch === ctx.sessionEpoch && generation === openGeneration && addressed(id)) { fail(id, "Open failed (" + errorLabel(error) + ")."); }
     });
   }
   function postGrantHandoff(content, grant) {
@@ -524,8 +527,12 @@ export function createDetail(ctx, catalogue) {
       if (currentDetailId === id) {
         detailGeneration++; openGeneration++; hidePassword();
         currentDetailId = null; currentDetailInfo = null;
-        catalogue.showCatalogue();
-        window.history.replaceState(null, "", routeHash(null));
+        // The list takes the place of the page of the artifact that is gone. An address that has moved on, or an
+        // account page, is left alone: there the page is found missing when it is shown again.
+        if (addressed(id)) {
+          catalogue.showCatalogue();
+          window.history.replaceState(null, "", routeHash(null));
+        }
       }
       invalidateCatalogue();
     }).catch(function (error) {
