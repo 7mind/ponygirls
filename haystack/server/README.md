@@ -203,6 +203,10 @@ another manifest the server **holds** and says so once:
 - Semantic and hybrid requests answer `503` `unavailable` with the reason of a failed query embedding
   (`query embedding failed`); the MCP tool and the CLI, which default to hybrid, fall back to lexical with their
   notice as they do for any failed query embedding. Lexical requests, browse and writes are unaffected.
+- The unified search (`/api/v1/find`, which the dashboard uses) answers likewise as it answers any failed query
+  embedding (`../docs/query.md`): the first page of a query without a `mode:` directive is lexical with
+  `fallbackReason` `query embedding failed`, a query whose directive or cursor names semantic or hybrid is refused
+  `503` with that message, and `mode:lexical` and a query without search text are unaffected.
 - What is published stays as it is. When the service reports the bound manifest again, the server prints
   `haystack: embedding manifest verified again id=<id>` and indexing and queries go on, without a restart: a model
   server replaced by mistake costs nothing once the earlier one is back.
