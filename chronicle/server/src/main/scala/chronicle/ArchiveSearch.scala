@@ -9,7 +9,9 @@ import java.util.UUID
 object ArchiveSearchPolicy {
   val maximumPageSize=10
   val maximumMatches=2
-  val maximumSourceBytes=64L*1024
+  // A page charges its rows with their lookahead and, for each returned row and each place it shows, a view and the
+  // whole stored piece the place is read from: twenty pieces a page when every row shows two word places.
+  val maximumSourceBytes=256L*1024
   val maximumResultBytes=128L*1024
   val statementDeadlineMillis=30000
   // Per plan node, not per request: avoid lossy trigram bitmaps without changing the database-wide setting.

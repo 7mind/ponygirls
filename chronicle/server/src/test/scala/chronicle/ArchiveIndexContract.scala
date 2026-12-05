@@ -608,7 +608,7 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     change=Some(() => s.chooseIndexing("c",false))
     assertEquals(intercept[DomainError](cards(s,"a",card("mode:lexical needle"),switching)).code,"unavailable")
     // A page whose selected rows are beyond the search's own bound is refused for an unrestricted caller too.
-    val heavy=snapshot(List("needle heavy")); s.archive.ingest("c",heavy.copy(metadata=heavy.metadata.copy(title="T"*70000)))
+    val heavy=snapshot(List("needle heavy")); s.archive.ingest("c",heavy.copy(metadata=heavy.metadata.copy(title="T"*(ArchiveSearchPolicy.maximumSourceBytes.toInt+1))))
     assertEquals(intercept[DomainError](cards(s,"c",card(""))).code,"read-budget")
     assertEquals(browse(s,"c",card("")).total,1L)
   }}

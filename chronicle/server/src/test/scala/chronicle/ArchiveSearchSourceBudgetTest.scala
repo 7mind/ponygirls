@@ -50,6 +50,7 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
     * references of the session's semantic pieces (every piece of this small corpus is in every operand's window), and
     * the columns every row has. The metadata is shorter than production's mean, so that the row is the median row. */
   private val sessionTags=List.tabulate(productionRowTags-production.pieceTags)(tag => s"topic-$tag")
+  private val title="Fix the archive search of the web client"
   private val sentence="the collector reads a session file and sends its revision to the archive before the indexing worker claims it; "
   private def prose(bytes: Int): String = (sentence*(bytes/sentence.length+1)).take(bytes)
   /** A text of `bytes` bytes that holds `word` once, after `at` bytes. */
@@ -62,11 +63,11 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
   private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
   /** Eleven sessions of reader a. Each has two messages, the first with `first` and the second with `second`, each
     * published as one piece. */
-  private def fixture(s: PostgresStore,sizes: Sizes): List[Session] = List.fill(sessions) {
+  private def fixture(s: PostgresStore,sizes: Sizes,title: String=title): List[Session] = List.fill(sessions) {
     val base=Fixtures.snapshot()
     val texts=List(passage(first,firstAt,sizes.pieceTextBytes),passage(second,secondAt,sizes.pieceTextBytes))
     val messages=texts.zipWithIndex.map((text,position) => Message(s"m$position",None,"user",text,Some("2026-01-01T00:00:00Z"),position))
-    val metadata=Metadata("Fix the archive search of the web client",Some("ponygirls-infra"),None,None,Some("agent/chronicle-archive-search"),None,"pi",Some("model-large-v4"),Some("2026-01-01T00:00:00Z"),Some("2026-01-01T01:00:00Z"),sessionTags)
+    val metadata=Metadata(title,Some("ponygirls-infra"),None,None,Some("agent/chronicle-archive-search"),None,"pi",Some("model-large-v4"),Some("2026-01-01T00:00:00Z"),Some("2026-01-01T01:00:00Z"),sessionTags)
     val source=base.source.copy(discoveryRootId="/home/developer/.pi/agent/sessions/work-ponygirls",producerSessionId=UUID.randomUUID().toString)
     val request=base.copy(source=source,metadata=metadata,messages=messages)
     val id=s.postgres.ingest("a",request).sessionId
@@ -84,6 +85,8 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
   /** The search as the browser's operation asks it of the store, every operand's vector that of every piece. */
   private def search(s: PostgresStore,cursor: Option[String],budget: ReadBudget): ArchiveSearchResult =
     s.archiveIndex.sourceSearch("a",query(cursor),parsed,parsed.textOperands.map(ArchiveVector(_,east)),budget)
+  /** The code and the words of the refusal of the first page. */
+  private def refusal(s: PostgresStore,budget: ReadBudget): (String,String) = { val error=intercept[DomainError](search(s,None,budget)); (error.code,error.detail) }
   /** A read that is to be answered: a refusal fails the case in the refusal's own words. */
   private def answered[A](what: String)(read: => A): A = try read catch { case DomainError(code,detail) => fail(s"$what is refused: $code, \"$detail\"") }
   /** The two places a row of the fixture shows: each word where it stands in its message, in the published view. */
@@ -128,5 +131,18 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
     val total=charges.result().sum
     assert(total>=79000 && total<=80600,s"the page charges $total bytes")
     assert(total>64L*1024 && total<=ArchiveSearchPolicy.maximumSourceBytes,s"the page charges $total bytes")
+  }}
+  test("specified: a page whose rows are over the source budget is refused in the source budget's words") { database { s =>
+    // Titles that together are the source budget: with the rest of their rows they are over it.
+    fixture(s,short,prose((ArchiveSearchPolicy.maximumSourceBytes/sessions).toInt))
+    assertEquals(refusal(s,ReadBudget.unrestricted),("read-budget","archive search source byte budget exceeded"))
+  }}
+  test("specified: a page that the source budget admits and whose result is over the result budget is refused in the result budget's words") { database { s =>
+    // Titles that together are the result budget in the ten rows of a page, so the result is over it; the sources, with
+    // the eleventh row and the pieces, are within theirs.
+    fixture(s,short,prose((ArchiveSearchPolicy.maximumResultBytes/ArchiveSearchPolicy.maximumPageSize).toInt))
+    var charged=0L
+    assertEquals(refusal(s,ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charged+=bytes })),("read-budget","archive search result byte budget exceeded"))
+    assert(charged>ArchiveSearchPolicy.maximumResultBytes && charged<=ArchiveSearchPolicy.maximumSourceBytes,s"the sources charged $charged bytes")
   }}
 }
