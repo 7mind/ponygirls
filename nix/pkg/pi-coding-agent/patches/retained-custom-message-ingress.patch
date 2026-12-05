@@ -1,5 +1,22 @@
+From 3918bb168cb622dfccc73acb673728118fc72036 Mon Sep 17 00:00:00 2001
+From: Pi patch replay <pi-replay@localhost>
+Date: Sat, 5 Dec 2026 00:29:30 +0000
+Subject: [PATCH] Rebase retained-custom-message-ingress.patch
+
+---
+ .../coding-agent/src/core/agent-session.ts    | 370 +++++++++++++-----
+ .../src/core/extensions/loader.ts             |   6 +
+ .../src/core/extensions/runner.ts             |   1 +
+ .../coding-agent/src/core/extensions/types.ts |  18 +-
+ .../coding-agent/src/core/session-manager.ts  |  55 ++-
+ .../src/modes/interactive/interactive-mode.ts |   6 +-
+ ...interactive-mode-extension-dialogs.test.ts |   4 +-
+ .../retained-custom-message-ingress.test.ts   | 238 +++++++++++
+ 8 files changed, 582 insertions(+), 116 deletions(-)
+ create mode 100644 packages/coding-agent/test/retained-custom-message-ingress.test.ts
+
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index db4dc08..73b7c19 100644
+index d57045d..b82e6ed 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -378,6 +378,15 @@ interface ToolDefinitionEntry {
@@ -18,7 +35,7 @@ index db4dc08..73b7c19 100644
  function estimateMessagesTokens(messages: AgentMessage[]): number {
  	let tokens = 0;
  	for (const message of messages) {
-@@ -430,8 +439,17 @@ export class AgentSession {
+@@ -452,8 +461,17 @@ export class AgentSession {
  	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
  	/** Messages queued to be included with the next user prompt as context ("asides"). */
  	private _pendingNextTurnMessages: CustomMessage[] = [];
@@ -38,7 +55,7 @@ index db4dc08..73b7c19 100644
  
  	// Compaction state
  	private _compactionAbortController: AbortController | undefined = undefined;
-@@ -494,13 +512,12 @@ export class AgentSession {
+@@ -516,13 +534,12 @@ export class AgentSession {
  	private _sessionStartEvent: SessionStartEvent;
  	private _extensionUIContext?: ExtensionUIContext;
  	private _extensionMode: ExtensionMode = "print";
@@ -53,7 +70,7 @@ index db4dc08..73b7c19 100644
  
  	private _modelRuntime: ModelRuntime;
  	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
-@@ -1058,7 +1075,7 @@ export class AgentSession {
+@@ -1080,7 +1097,7 @@ export class AgentSession {
  	}
  
  	private _getPendingBoundaryMessages(): AgentMessage[] {
@@ -62,7 +79,7 @@ index db4dc08..73b7c19 100644
  	}
  
  	private _buildBoundaryContext(
-@@ -1131,6 +1148,7 @@ export class AgentSession {
+@@ -1153,6 +1170,7 @@ export class AgentSession {
  	}
  
  	private _resolveIdleWaitIfIdle(): void {
@@ -70,7 +87,7 @@ index db4dc08..73b7c19 100644
  		if (!this.isIdle || !this._resolveIdleWait) {
  			return;
  		}
-@@ -1141,31 +1159,30 @@ export class AgentSession {
+@@ -1163,31 +1181,30 @@ export class AgentSession {
  	}
  
  	private async _emitAgentSettled(): Promise<void> {
@@ -116,7 +133,7 @@ index db4dc08..73b7c19 100644
  		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
  		// here. agent_start is awaited before the first request.
  		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
-@@ -1262,7 +1279,7 @@ export class AgentSession {
+@@ -1284,7 +1301,7 @@ export class AgentSession {
  		// extension and listener dispatch above also picks up messages that turn_end
  		// handlers queued.
  		if (event.type === "turn_end") {
@@ -125,7 +142,7 @@ index db4dc08..73b7c19 100644
  		}
  	};
  
-@@ -1479,6 +1496,9 @@ export class AgentSession {
+@@ -1501,6 +1518,9 @@ export class AgentSession {
  	 * Call this when completely done with the session.
  	 */
  	dispose(): void {
@@ -135,7 +152,7 @@ index db4dc08..73b7c19 100644
  		try {
  			this.abortRetry();
  			this.abortCompaction();
-@@ -1955,32 +1975,28 @@ export class AgentSession {
+@@ -1977,32 +1997,28 @@ export class AgentSession {
  	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
  	 * @param onStarted Called once the run's messages are prepared, before the first request.
  	 */
@@ -186,7 +203,7 @@ index db4dc08..73b7c19 100644
  			await this.agent.prompt(messages);
  			while (!this._agentRunAbortRequested) {
  				if (await this._handlePostAgentRun()) {
-@@ -1996,9 +2012,18 @@ export class AgentSession {
+@@ -2018,9 +2034,18 @@ export class AgentSession {
  			if (this._agentRunAbortRequested) this._finishCancelledRetry();
  			this._failedResponse = undefined;
  			this._runSystemPromptOptions = undefined;
@@ -208,7 +225,7 @@ index db4dc08..73b7c19 100644
  		}
  	}
  
-@@ -2008,7 +2033,7 @@ export class AgentSession {
+@@ -2030,7 +2055,7 @@ export class AgentSession {
  	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
  	 * system patch first when the prompt changed.
  	 */
@@ -217,7 +234,7 @@ index db4dc08..73b7c19 100644
  		// Check if we need to compact before sending (catches aborted responses).
  		// The starting message is sent below, so do not call agent.continue() here.
  		const lastAssistant = this._findLastAssistantMessage();
-@@ -2028,7 +2053,7 @@ export class AgentSession {
+@@ -2050,7 +2075,7 @@ export class AgentSession {
  
  		const messages: AgentMessage[] = [];
  		if (trigger.messageType === "custom") {
@@ -226,7 +243,7 @@ index db4dc08..73b7c19 100644
  		} else {
  			// Normalize images after before_agent_start so extension-driven model selection
  			// determines the resize profile used for the request and history.
-@@ -2068,7 +2093,10 @@ export class AgentSession {
+@@ -2090,7 +2115,10 @@ export class AgentSession {
  			this._finishCancelledRetry();
  			return false;
  		}
@@ -238,7 +255,7 @@ index db4dc08..73b7c19 100644
  
  		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
  			if (this._agentRunAbortRequested) this._finishCancelledRetry();
-@@ -2096,11 +2124,14 @@ export class AgentSession {
+@@ -2118,11 +2146,14 @@ export class AgentSession {
  
  		// The low-level loop drains both queues before agent_end. Messages queued by
  		// agent_end handlers require a fresh run before pre-settlement handlers fire.
@@ -255,7 +272,7 @@ index db4dc08..73b7c19 100644
  		this._isBeforeSettle = true;
  		this._abortDuringBeforeSettle = false;
  		try {
-@@ -2109,10 +2140,10 @@ export class AgentSession {
+@@ -2131,10 +2162,10 @@ export class AgentSession {
  				(entries) => this._buildBoundaryContext(entries, "agent_before_settle"),
  			);
  			this._commitBoundaryDrafts(result.entries);
@@ -268,44 +285,41 @@ index db4dc08..73b7c19 100644
  			if (shouldContinue && !finalContext.canContinue) {
  				if (result.continue) this._reportInvalidBoundaryContinuation("agent_before_settle");
  				return false;
-@@ -2200,24 +2231,27 @@ export class AgentSession {
+@@ -2222,8 +2253,10 @@ export class AgentSession {
+ 		}
  
  		// Reserve the context through async input hooks and auth checks so tree navigation cannot
- 		// start meanwhile (#9154). _startRun marks the run active synchronously, so there is no gap.
-+		// A retained extension wake likewise must not start a run while this prompt is being prepared.
+-		// start meanwhile (#9154).
++		// start meanwhile (#9154). A retained extension wake likewise must not start a run while
++		// this prompt is being prepared; the prompt's run satisfies it.
  		this._promptPreflightCount++;
 +		this._promptPreflights++;
- 		let trigger: BeforeAgentStartTrigger | undefined;
+ 		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
  		try {
--			trigger = await this._preparePrompt(text, options);
-+			trigger = await this._preparePrompt(text, options, expandPromptTemplates);
+ 			prepared = await this._preparePrompt(text, options);
+@@ -2236,6 +2269,8 @@ export class AgentSession {
+ 			await this._validateModelAndAuth();
  		} finally {
  			this._promptPreflightCount--;
 +			this._promptPreflights--;
-+			if (trigger === undefined) this._scheduleCustomMessageDrain();
++			this._scheduleCustomMessageDrain();
  		}
--		if (trigger) await this._startRun(trigger, () => preflightResult?.("started"));
-+		if (trigger) await this._startRun(trigger, () => preflightResult?.("started"), false);
+ 		// Check again: validating auth and returning from the awaits above yield, so a prompt sent in
+ 		// the same tick may have started a run meanwhile (#12186). Starting a second run would fail in
+@@ -2245,8 +2280,10 @@ export class AgentSession {
+ 			await this._queuePrompt(prepared.text, prepared.images, options);
+ 			return;
+ 		}
+-		await this._startRun({ messageType: "user", prompt: prepared.text, images: prepared.images }, () =>
+-			preflightResult?.("started"),
++		await this._startRun(
++			{ messageType: "user", prompt: prepared.text, images: prepared.images },
++			() => preflightResult?.("started"),
++			false,
+ 		);
  	}
  
--	/**
--	 * Run input hooks, expand templates, queue while streaming, and validate model and auth.
--	 * Returns the run trigger, or undefined when the prompt was handled or queued.
--	 */
--	private async _preparePrompt(text: string, options?: PromptOptions): Promise<BeforeAgentStartTrigger | undefined> {
--		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
-+	/** Input handling and expansion; queues during a run, otherwise validates a new run. Undefined: handled or queued. */
-+	private async _preparePrompt(
-+		text: string,
-+		options: PromptOptions | undefined,
-+		expandPromptTemplates: boolean,
-+	): Promise<BeforeAgentStartTrigger | undefined> {
- 		const preflightResult = options?.preflightResult;
--
- 		// Emit input event for extension interception (before skill/template expansion)
- 		const processedInput = await this._runInputHandlers(
- 			text,
-@@ -2498,25 +2532,26 @@ export class AgentSession {
+@@ -2546,25 +2583,26 @@ export class AgentSession {
  				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
  				return;
  			}
@@ -335,7 +349,7 @@ index db4dc08..73b7c19 100644
  		this._refreshFinalizedContext();
  		this._emit({ type: "message_start", message: appMessage });
  		this._emit({ type: "message_end", message: appMessage });
-@@ -2526,13 +2561,132 @@ export class AgentSession {
+@@ -2574,13 +2612,132 @@ export class AgentSession {
  	 * Append custom messages queued while the agent was running.
  	 * Called once the current turn's tool results are in agent state and session history.
  	 */
@@ -474,7 +488,7 @@ index db4dc08..73b7c19 100644
  		}
  	}
  
-@@ -2579,6 +2733,7 @@ export class AgentSession {
+@@ -2627,6 +2784,7 @@ export class AgentSession {
  	/**
  	 * Clear all queued messages and return them.
  	 * Useful for restoring to editor when user aborts.
@@ -482,7 +496,7 @@ index db4dc08..73b7c19 100644
  	 * @returns Object with steering and followUp arrays
  	 */
  	clearQueue(): { steering: string[]; followUp: string[] } {
-@@ -2614,6 +2769,7 @@ export class AgentSession {
+@@ -2662,6 +2820,7 @@ export class AgentSession {
  	 * Abort current operation and wait for agent to become idle.
  	 */
  	async abort(): Promise<void> {
@@ -490,7 +504,7 @@ index db4dc08..73b7c19 100644
  		if (this._isAgentRunActive) {
  			this._agentRunAbortRequested = true;
  		}
-@@ -2623,6 +2779,7 @@ export class AgentSession {
+@@ -2671,6 +2830,7 @@ export class AgentSession {
  		if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
  		this.agent.abort();
  		await this.waitForIdle();
@@ -498,7 +512,7 @@ index db4dc08..73b7c19 100644
  	}
  
  	async waitForIdle(): Promise<void> {
-@@ -3409,7 +3566,11 @@ export class AgentSession {
+@@ -3457,7 +3617,11 @@ export class AgentSession {
  			if (this._autoCompactionAbortController === abortController) {
  				this._autoCompactionAbortController = undefined;
  			}
@@ -511,7 +525,7 @@ index db4dc08..73b7c19 100644
  		}
  	}
  
-@@ -3426,6 +3587,7 @@ export class AgentSession {
+@@ -3474,6 +3638,7 @@ export class AgentSession {
  	}
  
  	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
@@ -519,7 +533,7 @@ index db4dc08..73b7c19 100644
  		if (bindings.uiContext !== undefined) {
  			this._extensionUIContext = bindings.uiContext;
  		}
-@@ -3445,7 +3607,6 @@ export class AgentSession {
+@@ -3493,7 +3658,6 @@ export class AgentSession {
  			this._extensionErrorListener = bindings.onError;
  		}
  
@@ -527,7 +541,7 @@ index db4dc08..73b7c19 100644
  		this._applyExtensionBindings(this._extensionRunner);
  		await this._extensionRunner.emit(this._sessionStartEvent);
  		this._extensionRunner.reportUnhandledMcpServers();
-@@ -3565,6 +3726,7 @@ export class AgentSession {
+@@ -3613,6 +3777,7 @@ export class AgentSession {
  						});
  					});
  				},
@@ -535,7 +549,7 @@ index db4dc08..73b7c19 100644
  				sendUserMessage: (content, options) => {
  					this.sendUserMessage(content, options).catch((err) => {
  						runner.emitError({
-@@ -3836,39 +3998,46 @@ export class AgentSession {
+@@ -3888,39 +4053,46 @@ export class AgentSession {
  			throw new Error("Wait for compaction to finish before reloading.");
  		}
  
@@ -615,18 +629,18 @@ index db4dc08..73b7c19 100644
  	}
  
 diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
-index 5e0aee1..c791b86 100644
+index 5cdf352..e8409b6 100644
 --- a/packages/coding-agent/src/core/extensions/loader.ts
 +++ b/packages/coding-agent/src/core/extensions/loader.ts
-@@ -175,6 +175,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
+@@ -176,6 +176,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
  
  	const runtime: ExtensionRuntime = {
  		sendMessage: notInitialized,
 +		enqueueMessage: notInitialized,
  		sendUserMessage: notInitialized,
  		appendEntry: notInitialized,
- 		setSessionName: notInitialized,
-@@ -397,6 +398,11 @@ function createExtensionAPI(
+ 		appendUsage: notInitialized,
+@@ -399,6 +400,11 @@ function createExtensionAPI(
  			runtime.sendMessage(message, options);
  		},
  
@@ -639,7 +653,7 @@ index 5e0aee1..c791b86 100644
  			assertActive();
  			runtime.sendUserMessage(content, options);
 diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
-index 69ca634..eb1ae1d 100644
+index def317b..9048237 100644
 --- a/packages/coding-agent/src/core/extensions/runner.ts
 +++ b/packages/coding-agent/src/core/extensions/runner.ts
 @@ -433,6 +433,7 @@ export class ExtensionRunner {
@@ -649,12 +663,12 @@ index 69ca634..eb1ae1d 100644
 +		this.runtime.enqueueMessage = actions.enqueueMessage;
  		this.runtime.sendUserMessage = actions.sendUserMessage;
  		this.runtime.appendEntry = actions.appendEntry;
- 		this.runtime.setSessionName = actions.setSessionName;
+ 		this.runtime.appendUsage = actions.appendUsage;
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index e2883fb..ed3e6da 100644
+index 9a7b322..4816cc0 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
-@@ -999,7 +999,7 @@ export interface BeforeAgentStartUserEvent extends BeforeAgentStartEventBase {
+@@ -1000,7 +1000,7 @@ export interface BeforeAgentStartUserEvent extends BeforeAgentStartEventBase {
  	images?: ImageContent[];
  }
  
@@ -663,7 +677,7 @@ index e2883fb..ed3e6da 100644
  export interface BeforeAgentStartCustomEvent extends BeforeAgentStartEventBase {
  	messageType: "custom";
  	/** The custom message that starts the run. */
-@@ -1814,6 +1814,21 @@ export interface ExtensionAPI {
+@@ -1815,6 +1815,21 @@ export interface ExtensionAPI {
  		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
  	): void;
  
@@ -685,16 +699,16 @@ index e2883fb..ed3e6da 100644
  	/**
  	 * Send a user message to the agent. Always triggers a turn.
  	 * When the agent is streaming, use deliverAs to specify how to queue the message.
-@@ -2274,6 +2289,7 @@ export interface ExtensionRuntimeState {
+@@ -2286,6 +2301,7 @@ export interface ExtensionRuntimeState {
   */
  export interface ExtensionActions {
  	sendMessage: SendMessageHandler;
 +	enqueueMessage: ExtensionAPI["enqueueMessage"];
  	sendUserMessage: SendUserMessageHandler;
  	appendEntry: AppendEntryHandler;
- 	setSessionName: SetSessionNameHandler;
+ 	appendUsage: AppendUsageHandler;
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 96dc95d..86a079a 100644
+index cf03961..531aefb 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -17,12 +17,15 @@ import {
@@ -713,7 +727,7 @@ index 96dc95d..86a079a 100644
  	writeFileSync,
  } from "fs";
  import { readdir, stat } from "fs/promises";
-@@ -1003,6 +1006,7 @@ export class SessionManager {
+@@ -1004,6 +1007,7 @@ export class SessionManager {
  	private cwd: string;
  	private persist: boolean;
  	private flushed: boolean = false;
@@ -721,7 +735,7 @@ index 96dc95d..86a079a 100644
  	private fileEntries: FileEntry[] = [];
  	private byId: Map<string, SessionEntry> = new Map();
  	private labelsById: Map<string, string> = new Map();
-@@ -1183,21 +1187,50 @@ export class SessionManager {
+@@ -1199,22 +1203,51 @@ export class SessionManager {
  
  	_persist(entry: SessionEntry): void {
  		if (!this.persist || !this.sessionFile) return;
@@ -733,7 +747,9 @@ index 96dc95d..86a079a 100644
  
 -		if (!this.flushed) {
 -			if (!this._hasConversation()) return;
+-			mkdirSync(dirname(this.sessionFile), { recursive: true });
 -			const fd = openSync(this.sessionFile, "wx");
++		mkdirSync(dirname(this.sessionFile), { recursive: true });
 +		const fd = openSync(this.sessionFile, creating ? "wx" : "a");
 +		const failures: unknown[] = [];
 +		let before: Stats | undefined;
@@ -783,10 +799,10 @@ index 96dc95d..86a079a 100644
  
  	private _appendEntry(entry: SessionEntry): void {
 diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-index e3dc0e6..6d85845 100644
+index 80d5634..81a0aed 100644
 --- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 +++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-@@ -738,9 +738,9 @@ export class InteractiveMode {
+@@ -760,9 +760,9 @@ export class InteractiveMode {
  	private readonly extensionOverlays = new Map<OverlayHandle, () => void>();
  	private extensionDialogBorderOwner: object | undefined;
  	private extensionTerminalInputSubscriptions = new Set<{
@@ -816,10 +832,10 @@ index 589beee..996f330 100644
  	setCustomEditorComponent(
 diff --git a/packages/coding-agent/test/retained-custom-message-ingress.test.ts b/packages/coding-agent/test/retained-custom-message-ingress.test.ts
 new file mode 100644
-index 0000000..349300f
+index 0000000..445b81e
 --- /dev/null
 +++ b/packages/coding-agent/test/retained-custom-message-ingress.test.ts
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,238 @@
 +import { mkdtempSync, rmSync } from "node:fs";
 +import { tmpdir } from "node:os";
 +import { join } from "node:path";
@@ -866,7 +882,7 @@ index 0000000..349300f
 +async function createSession(resourceLoader = createTestResourceLoader()) {
 +	const directory = mkdtempSync(join(tmpdir(), "pi-retained-ingress-"));
 +	const requests: TranscriptContext[] = [];
-+	const model = getModel("anthropic", "claude-sonnet-4-5")!;
++	const model = getModel("anthropic", "claude-sonnet-4-6")!;
 +	const agent = new Agent({
 +		getApiKey: () => "test-key",
 +		convertToLlm,
@@ -900,7 +916,7 @@ index 0000000..349300f
 +		session.dispose();
 +		rmSync(directory, { recursive: true, force: true });
 +	});
-+	return { session, requests, resourceLoader };
++	return { session, requests, resourceLoader, sessionManager };
 +}
 +
 +function enqueueRetainedWake(session: AgentSession): void {
@@ -963,6 +979,69 @@ index 0000000..349300f
 +		expect(contextText(requests[0])).toContain("retained context");
 +	});
 +
++	it("re-arms a retained wake when prompt validation fails during the retained flush", async () => {
++		// Regression (Behavioral-Active Whitebox-Group): preparation succeeds, validation fails,
++		// and the accepted context must still get exactly one later wake attempt.
++		const { session, requests, sessionManager } = await createSession();
++		const order: string[] = [];
++		const runStarts: string[] = [];
++		const internal = session as unknown as {
++			_startRun(
++				trigger: BeforeAgentStartTrigger,
++				onStarted: (() => void) | undefined,
++				triggerCommitted: boolean,
++			): Promise<void>;
++			_preparePrompt(...args: unknown[]): Promise<unknown>;
++			_validateModelAndAuth(): Promise<void>;
++		};
++		const originalStartRun = internal._startRun;
++		internal._startRun = async function (trigger, onStarted, triggerCommitted) {
++			runStarts.push(trigger.messageType);
++			order.push(trigger.messageType);
++			return originalStartRun.call(this, trigger, onStarted, triggerCommitted);
++		};
++		const originalPreparePrompt = internal._preparePrompt;
++		internal._preparePrompt = async function (...args) {
++			const prepared = await originalPreparePrompt.apply(this, args);
++			if (prepared) order.push("prepared");
++			return prepared;
++		};
++		internal._validateModelAndAuth = async function () {
++			order.push("validation");
++			throw new Error("validation failed");
++		};
++		let promptResult: Promise<Error | undefined> | undefined;
++		session.subscribe((event) => {
++			if (event.type === "message_start" && event.message.role === "custom" && !promptResult) {
++				promptResult = session.prompt("subscriber prompt").then(
++					() => undefined,
++					(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
++				);
++			}
++		});
++		const customEntryCount = () =>
++			sessionManager
++				.getEntries()
++				.filter((entry) => entry.type === "custom_message" && entry.customType === "retained-test").length;
++
++		const flushing = session as unknown as { _flushingCustomMessages: boolean };
++		flushing._flushingCustomMessages = true;
++		enqueueRetainedWake(session);
++		flushing._flushingCustomMessages = false;
++		await (session as unknown as { _drainCustomMessages(): Promise<void> })._drainCustomMessages();
++		const promptError = await promptResult;
++
++		expect(promptError?.message).toBe("validation failed");
++		expect(order).toEqual(["prepared", "validation"]);
++		expect(runStarts).toEqual([]);
++		expect(customEntryCount()).toBe(1);
++		await vi.waitFor(() => expect(runStarts).toEqual(["custom"]));
++		expect(order).toEqual(["prepared", "validation", "custom"]);
++		expect(requests).toHaveLength(1);
++		expect(contextText(requests[0])).toContain("retained context");
++		expect(customEntryCount()).toBe(1);
++	});
++
 +	it("fences the zero-delay retained drain across reload without losing the accepted wake", async () => {
 +		// Regression: reload's first idle check succeeds, then its timer races the awaited resource reload.
 +		const resourceLoader = createTestResourceLoader();
@@ -995,3 +1074,6 @@ index 0000000..349300f
 +		expect(contextText(requests[0])).toContain("retained context");
 +	});
 +});
+-- 
+2.56.1
+
