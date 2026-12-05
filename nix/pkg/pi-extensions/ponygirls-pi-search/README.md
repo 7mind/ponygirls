@@ -1,10 +1,11 @@
 # @ponygirls/pi-search
 
-The text half of the local search engine of the Pi extensions
-(`docs/drafts/20261205-1815-local-search-engine.md`, section 6): a SQLite index (`node:sqlite`, FTS5) that names the
-documents that can contain a literal and ranks chunks by words. It stores no text, and it is as private as the text
-it indexes. It also stores the embedding vectors of chunks and ranks them exactly (below, Vectors). It depends on
-Node's own modules only. Embedding, the approximate vector index and the tools are not here.
+The local search engine of the Pi extensions (`docs/drafts/20261205-1815-local-search-engine.md`, section 6). Its
+text half is a SQLite index (`node:sqlite`, FTS5) that names the documents that can contain a literal and ranks
+chunks by words. It stores no text, and it is as private as the text it indexes. It also stores the embedding
+vectors of chunks and ranks them exactly (below, Vectors), and it has the client of an embedding service (below,
+the embedding client). It depends on Node's own modules only. The approximate vector index, the search that
+joins words and vectors, and the tools are not here.
 
 ```ts
 import { openSearchIndex } from '@ponygirls/pi-search';
