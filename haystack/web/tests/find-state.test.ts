@@ -107,6 +107,15 @@ test("J1: the counter is from the total and the loaded rows in relevance order, 
   assert.equal(loadedCounter(1, false, noText), "All 1 record loaded");
 });
 
+test("the counter says that all records are loaded only when the last page names no more than are loaded", () => {
+  // Pages are live views (haystack/docs/query.md, paging): a record inserted behind the cursor while the chain was read is
+  // missed, and the last page's total counts it.
+  assert.equal(loadedCounter(41, false, { ...hybrid, total: 42 }), "42 records · 41 loaded", "the end of the chain is not all the query selects");
+  assert.equal(loadedCounter(1, false, { ...hybrid, total: 2 }), "2 records · 1 loaded");
+  assert.equal(loadedCounter(41, false, { ...hybrid, total: 41 }), "All 41 records loaded");
+  assert.equal(loadedCounter(40, true, { ...hybrid, total: 42 }), "42 records · 40 loaded", "while more follow, as before");
+});
+
 test("J1: the table header marks a column only while the answer is in column order", () => {
   assert.equal(shownSort(BY_RELEVANCE, hybrid), null);
   assert.deepEqual(shownSort(BY_RELEVANCE, noText), DEFAULT_SORT, "no search text: Modified, newest first");

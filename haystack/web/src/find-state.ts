@@ -104,10 +104,14 @@ export const pendingNotice = (pending: number) =>
 
 export const records = (count: number) => `${count} ${count === 1 ? "record" : "records"}`;
 
-/** The counter of a list with rows: of all the query selects in relevance order, else of what is loaded. */
+/**
+ * The counter of a list with rows: of all the query selects in relevance order, else of what is loaded. At the end of a
+ * chain all are loaded unless the last page's total names more: pages are live views, and a record that entered the
+ * result behind the cursor while the chain was read is not among the loaded ones.
+ */
 export function loadedCounter(loaded: number, more: boolean, answer: FindAnswer): string {
-  if (!more) return `All ${records(loaded)} loaded`;
-  return answer.total === undefined ? `${loaded} loaded · more available` : `${records(answer.total)} · ${loaded} loaded`;
+  if (answer.total === undefined) return more ? `${loaded} loaded · more available` : `All ${records(loaded)} loaded`;
+  return more || answer.total > loaded ? `${records(answer.total)} · ${loaded} loaded` : `All ${records(loaded)} loaded`;
 }
 
 /** An excerpt as drawn: an ellipsis where the text goes on before or after it, and its marked ranges. */
