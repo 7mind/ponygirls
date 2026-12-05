@@ -190,9 +190,10 @@ document vectors of a start were ordered for each of its 303 query vectors.
 |---|---|---|---|---|
 | 0.32.0, two starts | 1.6e-7 | 1 − 1.8e-14 | 303 of 303 queries | 303 of 303 |
 | 0.34.0, two starts | 1.5e-7 | 1 − 1.4e-14 | 303 of 303 | 303 of 303 |
+| 0.32.0, with the declaration against without it | 1.6e-7 | 1 − 2.0e-14 | 303 of 303 | 303 of 303 |
 | 0.32.0 against 0.34.0 | **2.0e-3** | **0.999913** (1 − 8.7e-5) | **272 of 303** | **192 of 303** |
 
-The third row is the same for each of the four pairs of a start of 0.32.0 and a start of 0.34.0. Beside it:
+The last row is the same for each of the four pairs of a start of 0.32.0 and a start of 0.34.0. Beside it:
 
 - Between the runtimes no vector of the 606 is identical; between two starts of one runtime 171 or 172 are.
 - Where the set of the ten nearest differs between the runtimes it differs in one document (9 of 10 shared, for 31
@@ -204,6 +205,14 @@ The third row is the same for each of the four pairs of a start of 0.32.0 and a 
 - On 0.34.0 the vectors of the server with the declaration and of the server without it (the start by hand of
   section 3) differ as two starts do: 1.0e-7 and 1.3e-7, the ten nearest the same for all 303 queries. The
   declaration does not change a vector that is asked for without `dimensions`.
+- The same on 0.32.0, the runtime that by the campaign's account computed the vectors stored today, without a
+  declaration (the table's third row):
+  one more start, vLLM 0.32.0 by hand with the arguments the launcher gave before (12 checks, none failed; `ready`
+  exit 0, every `dimensions` request refused as in the 0.32.0 record), gave vectors that differ from those of the
+  two corrected starts by 1.6e-7 and 1.0e-7 at most, 172 and 171 of the 606 identical, so the corrected launcher in
+  front of 0.32.0 changes no vector by more than a second start does; in 0.32.0 `embedding_size` and the Matryoshka
+  members are read only for a request that names `dimensions` (`pooling_params.py`, `_set_default_parameters`),
+  and the pooler's head cuts only then.
 
 **What it says.** The two runtimes do not compute the same vectors. The difference is small for one text (cosine at
 least 0.9999) and about ten thousand times what two starts of one runtime differ by, and it is enough to change
@@ -230,5 +239,5 @@ The raw evidence is kept on the host that ran the starts and is not part of the 
 per-start server logs, manifests and configurations of the re-run (71 and 24 checks) and of the corrected launcher's
 run (59 checks); the line-by-line comparison with the 0.32.0 record's outputs; the sources' comparison and the option
 lists; the output of the launcher's test on the unchanged launcher; the scripts; the list of the 303 texts with its
-SHA-256 (`07a597e1…59eb`), the 606 vectors of each of the five starts, and the comparison's output. The figures
+SHA-256 (`07a597e1…59eb`), the 606 vectors of each of the six starts, and the comparisons' output. The figures
 above are taken from it.
