@@ -1,0 +1,194 @@
+/** Behavioral-Active × Blackbox × Group; the last reading of the collector and the schedule that keeps it fresh, on a controlled clock. */
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { BACKGROUND_INTERVAL_MS, PANE_INTERVAL_MS, Readings, type Project } from "../src/readings.ts";
+import { HEALTHY, MemoryCollector, NOW, PROJECT, settled, summaryFor } from "./fixtures.ts";
+
+const RESOLVED: Project = { kind: "resolved", path: PROJECT };
+const ASKED = `summary ${PROJECT}`;
+
+interface Schedule {
+  readonly collector: MemoryCollector;
+  readonly readings: Readings;
+  readonly time: { now: number };
+  /** Lets `ms` pass on the timers and on the clock, then lets what that started settle. */
+  pass(ms: number): Promise<void>;
+}
+
+function schedule(t: TestContext, project: Project): Schedule {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const collector = new MemoryCollector();
+  const time = { now: NOW };
+  const readings = new Readings({ collector, project, clock: () => time.now });
+  t.after(() => { readings.stop(); });
+  return {
+    collector, readings, time,
+    pass: async (ms) => {
+      time.now += ms;
+      t.mock.timers.tick(ms);
+      await settled();
+    },
+  };
+}
+
+test("the intervals of production: once a minute, and every five seconds while the pane is open", () => {
+  assert.equal(BACKGROUND_INTERVAL_MS, 60_000);
+  assert.equal(PANE_INTERVAL_MS, 5_000);
+});
+
+test("before the first answer there is no reading; the start reads once, and then once every background interval", async (t) => {
+  const s = schedule(t, RESOLVED);
+  assert.deepEqual(s.readings.last, { kind: "none" });
+  s.collector.hold();
+  s.readings.start();
+  await settled();
+  assert.deepEqual(s.collector.asked, [ASKED]);
+  assert.deepEqual(s.readings.last, { kind: "none" }, "asked, not yet answered");
+  s.collector.release();
+  await settled();
+  assert.deepEqual(s.readings.last, { kind: "summary", summary: summaryFor(HEALTHY, { paused: false, exclusions: [] }, [], PROJECT), project: PROJECT, at: NOW });
+
+  await s.pass(BACKGROUND_INTERVAL_MS - 1);
+  assert.equal(s.collector.asked.length, 1, "nothing is read before the interval is over");
+  await s.pass(1);
+  assert.equal(s.collector.asked.length, 2);
+  assert.equal(s.readings.last.kind === "summary" && s.readings.last.at, NOW + BACKGROUND_INTERVAL_MS, "the reading holds when it was taken");
+  for (let interval = 0; interval < 3; interval += 1) await s.pass(BACKGROUND_INTERVAL_MS);
+  assert.equal(s.collector.asked.length, 5);
+});
+
+test("while a pane is open the collector is read at once and at the pane's interval, and every reading tells the pane", async (t) => {
+  const s = schedule(t, RESOLVED);
+  s.readings.start();
+  await settled();
+  let told = 0;
+  const close = s.readings.watch(() => { told += 1; });
+  await settled();
+  assert.equal(s.collector.asked.length, 2, "opening reads at once");
+  assert.equal(told, 1);
+  await s.pass(PANE_INTERVAL_MS - 1);
+  assert.equal(s.collector.asked.length, 2);
+  await s.pass(1);
+  assert.equal(s.collector.asked.length, 3);
+  await s.pass(PANE_INTERVAL_MS);
+  await s.pass(PANE_INTERVAL_MS);
+  assert.equal(s.collector.asked.length, 5);
+  assert.equal(told, 4);
+
+  close();
+  close();
+  await s.pass(BACKGROUND_INTERVAL_MS - 1);
+  assert.equal(s.collector.asked.length, 5, "closed, the background interval applies again, from the closing on");
+  await s.pass(1);
+  assert.equal(s.collector.asked.length, 6);
+  assert.equal(told, 4, "a closed pane is told nothing");
+});
+
+test("a refresh reads at once; one asked for during a reading waits for it and reads again", async (t) => {
+  const s = schedule(t, RESOLVED);
+  s.readings.start();
+  await settled();
+  s.collector.controls = { paused: true, exclusions: [] };
+  const fresh = await s.readings.refresh();
+  assert.equal(fresh.kind === "summary" && fresh.summary.controls.paused, true);
+  assert.equal(s.collector.asked.length, 2);
+
+  // A reading is under way when the control changes the collector: its answer may be from before the change.
+  s.collector.hold();
+  const early = s.readings.refresh();
+  await settled();
+  const late = s.readings.refresh();
+  await settled();
+  assert.equal(s.collector.asked.length, 3, "the second waits for the first");
+  s.collector.release();
+  await early;
+  s.collector.controls = { paused: false, exclusions: [PROJECT] };
+  const after = await late;
+  assert.equal(s.collector.asked.length, 4);
+  assert.equal(after.kind === "summary" && after.summary.path.excludedBy, PROJECT);
+  assert.equal(s.readings.last, after);
+});
+
+test("a reading that outlasts the interval is not joined by a second one", async (t) => {
+  const s = schedule(t, RESOLVED);
+  s.collector.hold();
+  s.readings.start();
+  await s.pass(3 * BACKGROUND_INTERVAL_MS);
+  assert.deepEqual(s.collector.asked, [ASKED]);
+  s.collector.release();
+  await settled();
+  await s.pass(BACKGROUND_INTERVAL_MS);
+  assert.deepEqual(s.collector.asked, [ASKED, ASKED]);
+});
+
+test("a reading that fails keeps nothing of the one before it, and the next one that answers replaces it", async (t) => {
+  const s = schedule(t, RESOLVED);
+  s.readings.start();
+  await settled();
+  assert.equal(s.readings.last.kind, "summary");
+  const cases: readonly [MemoryCollector["mode"], object][] = [
+    ["failed", { kind: "failed", reason: "spool-busy" }], ["absent", { kind: "absent" }], ["disabled", { kind: "disabled" }], ["uninitialized", { kind: "uninitialized" }],
+  ];
+  for (const [mode, expected] of cases) {
+    s.collector.mode = mode;
+    await s.pass(BACKGROUND_INTERVAL_MS);
+    assert.deepEqual(s.readings.last, { ...expected, at: s.time.now }, mode);
+  }
+  s.collector.mode = "summary";
+  await s.pass(BACKGROUND_INTERVAL_MS);
+  assert.equal(s.readings.last.kind, "summary", "the program may appear: the reading goes on once a minute");
+});
+
+test("a collector that rejects instead of answering is a failed reading with what it threw", async (t) => {
+  const s = schedule(t, RESOLVED);
+  s.collector.summary = () => Promise.reject(new Error("the port broke its word"));
+  await s.readings.refresh();
+  assert.deepEqual(s.readings.last, { kind: "failed", reason: "the port broke its word", at: NOW });
+});
+
+test("without a project the reading fails with the reason, and the collector is not asked", async (t) => {
+  const s = schedule(t, { kind: "unresolved", reason: "Cannot resolve Git project at /work/broken: fatal: bad config" });
+  s.readings.start();
+  await settled();
+  assert.deepEqual(s.readings.last, { kind: "failed", reason: "Cannot resolve Git project at /work/broken: fatal: bad config", at: NOW });
+  assert.deepEqual(s.collector.asked, []);
+});
+
+test("stopped, the schedule ends: no timer reads, a reading under way is dropped, and nobody is told", async (t) => {
+  const s = schedule(t, RESOLVED);
+  s.readings.start();
+  await settled();
+  let told = 0;
+  s.readings.watch(() => { told += 1; });
+  await settled();
+  assert.equal(told, 1);
+  const held = s.readings.last;
+  s.collector.hold();
+  const underWay = s.readings.refresh();
+  await settled();
+  s.readings.stop();
+  s.collector.mode = "failed";
+  s.collector.release();
+  assert.equal(await underWay, held, "the dropped reading answers with what was held");
+  for (let interval = 0; interval < 3; interval += 1) await s.pass(BACKGROUND_INTERVAL_MS);
+  assert.equal(s.collector.asked.length, 3, "the start, the opening and the reading that was under way");
+  assert.equal(told, 1);
+  assert.equal(s.readings.last, held, "nothing arrived after the stop");
+});
+
+// With the real timers of Node: an armed interval that kept the process alive would be listed as active.
+test("the schedule's timer does not keep the process alive", async () => {
+  const timers = (): number => process.getActiveResourcesInfo().filter((resource) => resource === "Timeout").length;
+  const before = timers();
+  const readings = new Readings({ collector: new MemoryCollector(), project: RESOLVED, clock: () => NOW });
+  readings.start();
+  const close = readings.watch(() => {});
+  await settled();
+  try {
+    assert.equal(timers(), before);
+    close();
+    assert.equal(timers(), before);
+  } finally {
+    readings.stop();
+  }
+});
