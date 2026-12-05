@@ -4,8 +4,9 @@
 // moves the strip: a navigation that keeps the entry current leaves it where the reader scrolled it, and the reader's own
 // scrolling sets nothing off. At 360 px, where the strip is narrower than an entry, the entry shows from its start.
 // With path-mode hosting, in a window of 1100 px and narrower, the hosting chip shows its warning icon and the connection
-// pill its dot without their labels, so that the masthead fits the window and the strip has room. Above that width, with
-// subdomain hosting, and for the chip of unknown isolation, the labels show.
+// pill its dot without their labels: the masthead then fits the window for the fixture's user (masthead-hostings.mjs: its
+// end group is no wider than with subdomain hosting for the same user) and at 390 px the strip has room. Above that width,
+// with subdomain hosting, and for the chip of unknown isolation, the labels show and the boxes are the desktop's.
 // Runnable alone: `node masthead-nav.mjs < payload.json` (payload from test_browser_masthead_nav.py).
 // Credentials arrive over stdin and never appear in the output.
 import assert from "node:assert/strict";
@@ -28,6 +29,8 @@ const DESKTOP = { width: 1440, height: 900 };
 const LABELS_CLIPPED_TO = 1100;
 // Widths between the phone's and that one, of which the first two did not hold the path-mode masthead with its labels.
 const BETWEEN = [721, 800, 1000];
+// In a window this wide and narrower the phone layout clips the user's name from view and gives the strip what is left.
+const PHONE_LAYOUT_TO = 720;
 // The entries in the strip's order, by address.
 const ENTRIES = { "#/artifacts": "Artifacts", "#/search": "Search", "#/upload": "Upload", "#/cli": "CLI" };
 const FIRST = "#/artifacts", LAST = "#/cli", ACCOUNT_PAGE = "#account/tokens";
@@ -65,13 +68,19 @@ async function resize(page, width) {
 function mastheadEnd() {
   const shows = (element) => { const rect = element.getBoundingClientRect(); return rect.width > 1 && rect.height > 1; };
   const chip = document.querySelector("#path-mode-warning"), pill = document.querySelector("#connection-button"), strip = document.querySelector("#main-nav");
-  const icon = chip.querySelector("svg").getBoundingClientRect(), chipBox = chip.getBoundingClientRect();
-  return { windowWidth: innerWidth, documentWidth: document.documentElement.scrollWidth, accountEndsAt: document.querySelector("#user-menu-button").getBoundingClientRect().right,
+  const account = document.querySelector("#user-menu-button"), end = document.querySelector(".masthead-end").getBoundingClientRect();
+  const icon = chip.querySelector("svg").getBoundingClientRect(), chipBox = chip.getBoundingClientRect(), stripBox = strip.getBoundingClientRect();
+  // A control of the end group, measured from the group's start.
+  const within = (element) => { const rect = element.getBoundingClientRect(); return { from: rect.left - end.left, width: rect.width, height: rect.height }; };
+  return { windowWidth: innerWidth, documentWidth: document.documentElement.scrollWidth, accountEndsAt: account.getBoundingClientRect().right,
     stripShows: strip.clientWidth, widestEntry: Math.max(...[...strip.children].map((entry) => entry.getBoundingClientRect().width)),
     chip: chip.hidden ? null : { width: chipBox.width, hosting: chip.dataset.hosting, title: chip.title, label: chip.querySelector("#path-mode-label").textContent,
       labelShows: shows(chip.querySelector("#path-mode-label")), iconShows: icon.width > 1 && icon.left >= chipBox.left && icon.right <= chipBox.right },
     pill: { width: pill.getBoundingClientRect().width, label: pill.querySelector(".conn-text").textContent, labelShows: shows(pill.querySelector(".conn-text")),
-      dotWidth: parseFloat(getComputedStyle(pill, "::before").width) } };
+      dotWidth: parseFloat(getComputedStyle(pill, "::before").width) },
+    // Every control of the end group, the group measured from the window's end, and the strip measured from the window's start.
+    boxes: { chip: chip.hidden ? null : within(chip), pill: within(pill), theme: within(document.querySelector("#theme-button")), account: within(account),
+      end: { beforeWindowEnd: innerWidth - end.right, width: end.width }, strip: { from: stripBox.left, width: stripBox.width, height: stripBox.height } } };
 }
 /** The masthead's end group once the connection is Live (the pill's last label). */
 async function settledEnd(page) {
@@ -249,7 +258,7 @@ if (PATH_MODE) {
     });
   }
 
-  await check(`with path-mode hosting the masthead fits the window at ${[PHONE.width, ...BETWEEN].join(", ")} px, and at ${PHONE.width} px the strip has room for its widest entry`, PHONE, async (page) => {
+  await check(`with path-mode hosting the masthead fits the window for the fixture's user at ${[PHONE.width, ...BETWEEN].join(", ")} px, and at ${PHONE.width} px the strip has room for its widest entry`, PHONE, async (page) => {
     await signIn(page, FIRST);
     for (const width of [PHONE.width, ...BETWEEN]) {
       await resize(page, width);
@@ -261,17 +270,17 @@ if (PATH_MODE) {
     }
   });
 
-  await check(`with path-mode hosting above ${LABELS_CLIPPED_TO} px nothing changes: at ${LABELS_CLIPPED_TO + 1} px the chip and the pill show their labels and are as wide as at ${DESKTOP.width} px`, DESKTOP, async (page) => {
+  await check(`with path-mode hosting above ${LABELS_CLIPPED_TO} px nothing changes: at ${LABELS_CLIPPED_TO + 1} px the chip and the pill show their labels, and the end group's controls and the strip have their boxes of ${DESKTOP.width} px`, DESKTOP, async (page) => {
     await signIn(page, FIRST);
     const desktop = await settledEnd(page);
     assert.ok(desktop.chip !== null && desktop.chip.labelShows && desktop.pill.labelShows, `at ${DESKTOP.width} px the chip and the pill show their labels: ${JSON.stringify(desktop)}`);
     await resize(page, LABELS_CLIPPED_TO + 1);
     const above = await settledEnd(page);
     assert.ok(above.chip !== null && above.chip.labelShows && above.pill.labelShows, `at ${LABELS_CLIPPED_TO + 1} px the chip and the pill show their labels: ${JSON.stringify(above)}`);
-    assert.deepEqual([above.chip.width, above.pill.width], [desktop.chip.width, desktop.pill.width], "the chip and the pill are as wide as on a desktop");
+    assert.deepEqual(above.boxes, desktop.boxes, `the end group's controls and the strip are where and as large as on a desktop: ${JSON.stringify(above.boxes)} against ${JSON.stringify(desktop.boxes)}`);
   });
 } else {
-  await check(`with subdomain hosting nothing changes at ${[PHONE.width, ...BETWEEN, DESKTOP.width].join(", ")} px: no hosting chip, and the connection pill shows its label and keeps its width`, DESKTOP, async (page) => {
+  await check(`with subdomain hosting nothing changes at ${[PHONE.width, ...BETWEEN, DESKTOP.width].join(", ")} px: no hosting chip, the connection pill shows its label, and the end group's controls and the strip have their boxes of a desktop`, DESKTOP, async (page) => {
     await signIn(page, FIRST);
     const desktop = await settledEnd(page);
     for (const width of [PHONE.width, ...BETWEEN, DESKTOP.width]) {
@@ -279,7 +288,13 @@ if (PATH_MODE) {
       const end = await settledEnd(page);
       assert.equal(end.chip, null, `at ${width} px there is no hosting chip`);
       assert.ok(end.pill.labelShows && end.pill.label === "Live", `at ${width} px the pill shows its label: ${JSON.stringify(end.pill)}`);
-      assert.equal(end.pill.width, desktop.pill.width, `at ${width} px the pill is as wide as on a desktop`);
+      // Measured from the end group's start, the pill and the theme button are the desktop's boxes and the account button starts
+      // where it does there. Above the phone layout the account button and the strip have their size of a desktop as well.
+      const against = `${JSON.stringify(end.boxes)} against ${JSON.stringify(desktop.boxes)}`;
+      assert.deepEqual([end.boxes.pill, end.boxes.theme, end.boxes.account.from], [desktop.boxes.pill, desktop.boxes.theme, desktop.boxes.account.from],
+        `at ${width} px the pill, the theme button and the start of the account button are the desktop's: ${against}`);
+      if (width > PHONE_LAYOUT_TO) assert.deepEqual([end.boxes.account, end.boxes.strip.width, end.boxes.strip.height], [desktop.boxes.account, desktop.boxes.strip.width, desktop.boxes.strip.height],
+        `at ${width} px the account button and the strip are as large as on a desktop: ${against}`);
     }
   });
 }
