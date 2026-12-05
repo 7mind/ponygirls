@@ -209,7 +209,9 @@ if (input.stage === "provider") {
     assert.match(facts[1], new RegExp(`^${input.showcase.files} files · \\d+ B$`));
     assert.match(facts[2], new RegExp(`^created \\w{3} \\d{1,2} by ${input.userId}$`));
     assert.equal(facts[3], `expires in ${input.showcase.expiresInDays} days`, "a time in words");
-    assert.match(await card.locator(".result-card-facts > span").nth(3).getAttribute("title"), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/, "the exact expiry is in the title");
+    const expiresAt = await page.evaluate((wanted) => window.__cards.answers.flatMap((answer) => answer.kind === "ListArtifacts" ? answer.body.result.Catalogue.page.artifacts : [])
+      .find((artifact) => artifact.artifactId === wanted).expiresAt, id);
+    assert.equal(await card.locator(".result-card-facts > span").nth(3).getAttribute("title"), new Date(expiresAt).toISOString(), "the title holds this artifact's exact expiry");
     assert.match(await card.locator(".result-card-facts > span").nth(2).getAttribute("title"), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/, "the exact creation time is in the title");
     assert.deepEqual(await card.locator(".tag-list .chip").allTextContents(), input.showcase.tags);
     assert.equal(await card.locator(".result-card-provenance").textContent(), `${input.showcase.hostname} · ${input.showcase.projectPath}`);
@@ -617,6 +619,15 @@ if (input.stage === "provider") {
     await page.locator("#detail-viewbar").getByRole("link", { name: "Back to search", exact: true }).click();
     await onRoute(page, "search", X);
     await cardCount(page, PAGE);
+    // An origin is one artifact's: an entry whose state names another artifact has none.
+    await page.locator(`#result-cards a[data-action=details][data-artifact-id="${showcase}"]`).click();
+    await shown(showcase);
+    assert.deepEqual(await page.evaluate(() => history.state), { origin: "search", artifact: showcase });
+    await page.evaluate((other) => history.replaceState({ origin: "search", artifact: other }, "", location.href), card);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await shown(showcase);
+    assert.equal(await current(), "Artifacts", "an origin recorded for another artifact is none");
+    assert.equal(await page.locator("#detail-back-button").textContent(), "Artifacts");
     // The same address opened afresh has no origin: it belongs to Artifacts.
     const tab = await context.newPage();
     await tab.goto(`${input.base}/#/artifact/${showcase}?query=${encodeURIComponent(X)}`, { waitUntil: "domcontentloaded" });

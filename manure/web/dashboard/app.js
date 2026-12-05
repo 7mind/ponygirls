@@ -270,14 +270,15 @@ function expressionInput(input, list, change, compositionChange) {
   function appliedState(presentation, value, expression) {
     return presentation === "search" && expression.trim() !== "" && JSON.stringify(value) === EMPTY_KEY ? Object.assign({}, value, { modeExplicit: true }) : value;
   }
-  // The list view an artifact page was opened from is recorded with its history entry (openArtifact): Back, Forward and
-  // a reload keep it. An artifact address opened afresh has none and belongs to the catalogue.
-  function artifactOrigin() {
+  // The list view an artifact page was opened from is recorded with its history entry, for that artifact
+  // (openArtifact): Back, Forward and a reload keep it. An artifact address opened afresh has none, and neither has an
+  // entry whose state was recorded for another artifact: such a page belongs to the catalogue.
+  function artifactOrigin(id) {
     var entry = window.history.state;
-    return entry !== null && typeof entry === "object" && isList(entry.origin) ? entry.origin : "catalogue";
+    return entry !== null && typeof entry === "object" && entry.artifact === id && isList(entry.origin) ? entry.origin : "catalogue";
   }
   // The list view a route belongs to: its own for a list view, its origin for an artifact page, none (null) otherwise.
-  function listOf(route) { return isList(route.view) ? route.view : route.id !== null ? artifactOrigin() : null; }
+  function listOf(route) { return isList(route.view) ? route.view : route.id !== null ? artifactOrigin(route.id) : null; }
   // What loaded rows, a submission and a remembered list belong to: a presentation and an applied expression.
   function listKey(presentation, value) { return presentation + " " + JSON.stringify(value); }
   function appliedKey() { return listKey(listView, state); }
@@ -548,7 +549,7 @@ function expressionInput(input, list, change, compositionChange) {
     listPlace = { pendingFocus: id };
     detailFromList = true;
     window.location.hash = routeHash(id);
-    window.history.replaceState({ origin: listView }, "", window.location.href);
+    window.history.replaceState({ origin: listView, artifact: id }, "", window.location.href);
   }
   function openFromList(event, id) {
     if (!plainClick(event)) { return; }
