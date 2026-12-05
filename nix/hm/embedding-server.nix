@@ -67,6 +67,10 @@ let
   environmentLines = lib.mapAttrsToList (name: value: word "${name}=${value}");
   restartDelaySeconds = 10;
   stopTimeoutSeconds = 60;
+  startTimeoutSeconds = shared.startTimeoutSeconds cfg.readinessTimeoutSeconds;
+  # How much longer than the serving unit's own stop and start an activation of Home Manager waits for its units.
+  switchMarginSeconds = 30;
+  millisecondsPerSecond = 1000;
   hardening = { UMask = "0077"; NoNewPrivileges = true; };
 in
 {
@@ -107,6 +111,11 @@ in
       { assertion = shared.valid.servedModelName cfg.servedModelName; message = "Embedding server: servedModelName must be nonempty and single-line."; }
       { assertion = shared.valid.dimensions cfg.identity.dimensions cfg.manifest; message = "Embedding server: identity.dimensions must be the model's native dimensions or one of its Matryoshka widths; the launcher refuses a manifest of any other."; }
     ];
+    # Home Manager's sd-switch waits two minutes for the units it starts unless this option says more, and the server
+    # takes longer than that to answer: an activation that starts or restarts it would fail while the unit is still
+    # coming up. A restart is the unit's stop and its start. A host that sets the option itself wins. The first
+    # download of the weights has no bound and is not counted.
+    systemd.user.servicesStartTimeoutMs = lib.mkDefault ((stopTimeoutSeconds + startTimeoutSeconds + switchMarginSeconds) * millisecondsPerSecond);
     systemd.user.services = {
       ${weightsUnit} = {
         Unit = { Description = "Verified pinned embedding model weights (resumable download)"; Before = [ "${unit}.service" ]; };
@@ -130,7 +139,7 @@ in
           LoadCredential = [ (credential apiKeyCredential cfg.apiKeyFile) ];
           Restart = "on-failure";
           RestartSec = restartDelaySeconds;
-          TimeoutStartSec = shared.startTimeoutSeconds cfg.readinessTimeoutSeconds;
+          TimeoutStartSec = startTimeoutSeconds;
           TimeoutStopSec = stopTimeoutSeconds;
         };
         Install.WantedBy = [ "default.target" ];
