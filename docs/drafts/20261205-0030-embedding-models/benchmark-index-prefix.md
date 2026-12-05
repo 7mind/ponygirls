@@ -75,7 +75,7 @@ What production does beside this first pass, and the benchmark does not (lines a
   when it returns fewer rows than the smaller of the window and the reader's visible set (lines 43 and 54). It is
   then run again: exactly when the visible set is at most `exactScanChunks` (20,000; line 56), else through the
   index under the second pass's budgets (`SemanticLegBudget.production`, line 17: up to 1,000,000 index entries, 64
-  times the scan memory, 5 s); a leg that is still short is refused, `unavailable` (line 60), never answered in
+  times `work_mem`, 5 s); a leg that is still short is refused, `unavailable` (line 60), never answered in
   part.
 
 Left out, because a table of vectors cannot carry it:
@@ -98,9 +98,9 @@ Left out, because a table of vectors cannot carry it:
 - **The queries' vectors are 2-byte copies as well**, widened (`index_prepare.py:93–97`); production sends the
   values the model returned (`Search.scala:216–218` writes them out unchanged). The reviewer held the stored vectors
   fixed and compared, for 12 queries, the exact 1,000 nearest under each index's distance with rounded and with
-  unrounded queries: they changed for 0 of 12 at 768 dimensions, for 7 of 12 at 256 and for 6 of 12 at 128. So the
-  candidates of the prefix arms depend on the queries' rounding where those of `ann768` did not; in which direction
-  that moves the prefix arms' figures was not measured.
+  unrounded queries: that exact list changed for 0 of 12 at 768 dimensions, for 7 of 12 at 256 and for 6 of 12 at
+  128. The counts are of the exact 1,000 nearest under the index's distance; they do not show that the candidates
+  an arm's HNSW index actually returned changed, and no arm was asked with unrounded queries.
 
 ## 3. Setup and checks
 
@@ -201,9 +201,9 @@ Window 2,000:
 
 Blocks: ann768 43,299 and 51,294; ann256 45,405 and 53,405; ann128 50,944 and 58,944.
 
-- Observed: the agreement of `ann768` and of `ann256` does not move with the window (81.85; 80.18 to 80.20);
-  `ann128` gains from a larger window (68.75, 70.93, 72.86). Why a longer scan adds nothing for the first two was
-  not established. The reviewer read in pgvector 0.8.7's code that a scan in `strict_order` can discard a row it
+- Observed: the agreement of `ann768` is unchanged by the window (81.85 at 500, 1,000 and 2,000) and that of
+  `ann256` nearly unchanged (80.18, 80.20, 80.20); `ann128` gains from a larger window (68.75, 70.93, 72.86). Why
+  the first two do not gain was not established. The reviewer read in pgvector 0.8.7's code that a scan in `strict_order` can discard a row it
   finds later that is nearer than rows already returned; this report did not test that as the cause.
 - The blocks grow with the window, by less than its factor: for `ann768` the candidate statement's blocks are 1.82
   times as many at 1,000 as at 500 and 1.84 times as many at 2,000 as at 1,000. One query of 1,435 got fewer
@@ -272,10 +272,12 @@ dimensions takes 0.39 of the 4-byte form, the 2-byte prefix of 256 dimensions 0.
   single queries the ratio of the control's two slots lies between 0.85 and 1.21 from the 5th to the 95th
   percentile, and the total of `ann768`'s first slot varied 1.40 times between the seven rounds (both recomputed
   from the saved rounds; the reviewer's figures are the same). Only the ratios of round totals are compared.
-- The queries' vectors were rounded to 2-byte floats before they were asked (section 2); for the prefix arms the
-  candidates depend on that rounding, and the direction of its effect on their figures is not known.
-- Every figure is of the first pass of an unscoped search (section 2): a scoped search, and a search that the
-  second pass completes or refuses, are not in it.
+- The queries' vectors were rounded to 2-byte floats before they were asked (section 2). With unrounded queries
+  the exact 1,000 nearest under the index's distance changed for 0, 7 and 6 of 12 queries at 768, 256 and 128
+  dimensions (the reviewer's counts); whether any arm's HNSW candidates or figures would change was not measured.
+- Every figure is of the first pass of an unscoped search (section 2). A scoped search is not in the figures, and
+  neither is the result of a second pass: the one query whose first pass came back short is in them, counted with
+  its short first-pass result.
 - Why the first pass misses what it misses was not investigated beyond sections 5 and 6.
 
 ## 9. Reproducing, and what was removed
