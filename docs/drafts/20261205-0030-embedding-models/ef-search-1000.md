@@ -16,8 +16,8 @@ Archive search, `ArchiveIndex.scala:503`, and the diagnostic `chronicle/eval/rel
 
 **Tests.** None names the value. `SemanticLegBudgetTest` depends on what it implies: its first pass, bounded at one
 scanned tuple, searches the graph once (below), and its 400 hidden pieces (twice 200) are nearest the query among
-630. Inferred: at 1,000 that one search holds the whole index, the first pass is complete, and the cases that expect
-a second pass or `unavailable` fail until more than 1,000 hidden pieces are nearest; to be reproduced first. The
+630. Inferred: at 1,000 that one search can reach past the hidden pieces of so small an index, and the cases that
+expect a second pass or `unavailable` then find no short leg and fail; to be reproduced before any change. The
 shared candidate tests read small fixtures, and `PoolSuite:134,141` sets its own 321: expected to pass unchanged.
 
 **Which services take the index path.**
@@ -41,12 +41,12 @@ index emitted, also one the statement then rejects, is dropped (`:318-324`). The
 bound; when a batch is used up (`:254-271`), at `max_scan_tuples` elements loaded (`hnswutils.c:874-876,908-909`) or
 above `work_mem` times the multiplier of allocated memory (`hnswscan.c:160`), the graph search ends and what was
 discarded is returned nearest first.
-- 1,000 is valid; it searches wider and allocates more before the first row (`hnswutils.c:677-684,891-975`). A window
-  of 1,000 rows can end within the first batch or need later ones; a selective scan can still come back short.
-- **Reading does not decide whether a scan at 1,000 that a bound ends has loaded more or fewer elements, or returns
-  more or fewer rows, than at 200.** Chronicle's bounds: 200,000 elements (`SemanticLeg.scala:17,39`) and four times
-  `work_mem`: 16 MiB at the role's 4 MB (`test-ann-budget.sh:4`), at least 64 MiB in a hybrid Archive search
-  (`ArchiveIndex.scala:499-503`, `ArchiveSearch.scala:15-18`).
+- 1,000 is valid; it sizes the first search's candidate list and visited table (`hnswutils.c:677-684`). A window of
+  1,000 rows can end within the first batch or need later ones; a selective scan can still be short.
+- **Reading does not decide whether a scan at 1,000 uses more memory before its first row than at 200, or whether one
+  that a bound ends has loaded more or fewer elements or returns more or fewer rows.** Chronicle's bounds: 200,000
+  elements (`SemanticLeg.scala:17,39`) and four times `work_mem`: 16 MiB at the role's 4 MB (`test-ann-budget.sh:4`),
+  at least 64 MiB in a hybrid Archive search (`ArchiveIndex.scala:499-503`, `ArchiveSearch.scala:15-18`).
 
 **The statement's time bound.** A tool's read sets `statement_timeout` to 5 s (`ReadMaterialization.scala:29`), the
 tightest; a browser's search has the pool's (30 s, `chronicle/config.example.json:6`), Archive search 30 s.
@@ -210,14 +210,17 @@ Exact search within the scope finds the target of 84.33 of the 1,219 queries.
   of 26,211 pieces). 400 against 200: 153 more, 12 fewer (by 1 to 17), 1,054 the same; none changed between short
   and full. So on this corpus a first pass at 1,000 was short no more often than at 200, and a single leg can
   return fewer rows at the larger setting, as section 1 leaves open.
-- **A short first pass is not the answer a caller gets.** Production runs a short leg again
-  (`SemanticLeg.scala:50-61`): exactly when the scope holds at most 20,000 pieces, else through the index under the
-  second pass's budgets, and a leg still short is refused. Of the short first passes at 200, 268 are of scopes of at
-  most 11,800 pieces, whose caller gets the exact window, and 4 of scopes of 21,062 pieces or more, whose second pass
-  was not run here. At 400: 268 and 4. At 1,000: 267 and 3. The leg of the scope of 6,487 pieces is the one that
-  differs below 20,000: short at 200 and at 400, so answered exactly there; full at 1,000, so answered by the first
-  pass, which is the index's. The first-pass figures of the row "up to 1 %" are therefore not what a caller gets for
-  the legs short at that setting (268, 268, 267 of 338); for the other legs of the row they are.
+- **A short first pass is not the answer a caller gets, and no second pass was run here.** The benchmark ran the
+  project predicate only, not production's authorization predicate. Production runs a leg again if its own first pass
+  is short by its own counts over its own visible set (`SemanticLeg.scala:50-61`): exactly when that set holds at
+  most 20,000 pieces, else through the index under the second pass's budgets, and a leg still short is refused. If
+  the service's first pass were short as the benchmark's was, then of the short first passes at 200 the 268 of scopes
+  of at most 11,800 pieces would be ranked again exactly and the 4 of scopes of 21,062 pieces or more would go to a
+  second pass through the index; at 400, 268 and 4; at 1,000, 267 and 3. The leg of the scope of 6,487 pieces is the
+  one that differs below 20,000: in the benchmark short at 200 and at 400 and full at 1,000. If the service's first
+  pass did the same, that leg would be ranked again exactly at 200 and at 400, and at 1,000 it would be answered from
+  the first pass, which is the index's. Under that condition the first-pass figures of the row "up to 1 %" would not
+  be the caller's answer for the legs short at a setting (268, 268, 267 of 338).
 - The one sample holds one project with half of the pieces; 620 of the 1,219 queries are within it.
 
 Time: 300 of the 1,219 queries (seeded sample), rounds as in section 5.
@@ -285,8 +288,8 @@ sample, warm and with one client, the method found no cost in time of 1,000 over
 1.071) and 0.946 (0.928 to 1.002): no difference from 200 detected, for about half of the gain in quality. Scoped
 to a project: 0.987 (0.921 to 1.094) for 1,000 and 0.967 (0.903 to 1.038) for 400, beside the control's 1.000
 (0.952 to 1.038): no difference detected; beside the rule 2 % more in a round's total and 4 % more buffer accesses
-at 1,000. Before its first row a scan at 1,000 searches wider and allocates more (section 1); the benchmark
-measured neither that memory nor concurrent searches.
+at 1,000. The setting sizes the candidate list and the visited table of the first search (section 1); whether a
+scan at 1,000 uses more memory before its first row than at 200 was not measured, nor were concurrent searches.
 
 ## 8. The change, and the runs on it
 
@@ -300,15 +303,16 @@ candidate policy changed. The recall probe's gate asks for the same ANN settings
 **What the setting changes for a crowded leg, and the budget test.** Reproduced first: with the constant at 1,000
 and the fixture unchanged, 2 of the 8 cases of `SemanticLegBudgetTest` failed, the two that expect `unavailable`
 from a first pass bounded at one tuple ("a leg the second pass cannot complete …", "under a scope …"). Such a pass
-searches the graph once and returns what that search loaded. At 200 that left the leg short behind the 400 hidden
-pieces nearest the query; at 1,000 the candidate list is longer than the index of 630 pieces, and the leg came back
-complete (observed: the two cases found no short leg). That is the behaviour the setting changes: **a leg whose
-nearest entries are fewer than about 1,000 invisible ones is no longer short when the scan stops after its first
-search**. In production a first pass is bounded at 200,000 elements or four times `work_mem`, not at one search; a
-leg there is short behind far more invisible entries, and can be at either setting (the ANN budget check: 1 row of
-1,000 behind 220,000). The fixture now takes its size from the constant: two hidden sessions of
-`CandidatePolicy.efSearch` pieces each (2,000), spread between 0.002 and 0.252 from the query. With it the 8 cases
-pass at 1,000 and, with the constant set to 200 for one scratch run, at 200.
+searches the graph once and not again (`hnswscan.c:254-271`). Observed on the suite's fixture of 630 pieces: at 200
+the leg was short behind the 400 hidden pieces nearest the query; at 1,000 the two cases found no short leg. That is
+what this fixture showed and no more: a pass of one search can return fewer rows than its candidate list holds (the
+reviewer's probe of pgvector 0.8.7 with the fixture's vectors and `max_scan_tuples = 1`, where the nearest 1,000
+pieces all qualified, returned 995 of 1,000 in 4 of 4 builds), so a leg behind fewer than 1,000 invisible entries can
+still come back short. In production a first pass is bounded at 200,000 elements or four times `work_mem`, not at one
+search; a leg there can be short at either setting (the ANN budget check: 1 row of 1,000 behind 220,000).
+The fixture now takes its size from the constant: two hidden sessions of `CandidatePolicy.efSearch` pieces each
+(2,000), spread between 0.002 and 0.252 from the query. With it the 8 cases pass at 1,000 and, with the constant set
+to 200 for one scratch run, at 200.
 
 One case, "disabled nearest rows …", asserted before the reader's preference is disabled that the reader who shares
 a group with the hidden owner finds 15 sessions in the production search. With 2,000 hidden pieces that total no
@@ -365,13 +369,13 @@ comparison of that time.
   settings and no fair timing. One build: the spread over builds is known only from B2's index and this one (1.0
   point of agreement at 200, 0.6 at 1,000).
 - The times are of a warm cache and one client. Nothing here measures concurrent searches, a cold cache, or the
-  memory of a scan. The setting sizes the first search and its visited table (section 1), so a scan at 1,000
-  allocates more before its first row; how much, and whether the memory bound (16 MiB at a `work_mem` of 4 MB, at
-  least 64 MiB in a hybrid Archive search) ends more scans at 1,000, was not measured. The plans give buffer
-  accesses, not the elements a scan loaded or the bound that ended it.
+  memory of a scan. The setting sizes the candidate list and the visited table of the first search (section 1);
+  whether a scan at 1,000 uses more memory before its first row than at 200, and whether the memory bound (16 MiB
+  at a `work_mem` of 4 MB, at least 64 MiB in a hybrid Archive search) ends more scans at 1,000, was not measured.
+  The plans give buffer accesses, not the elements a scan loaded or the bound that ended it.
 - The scoped statement carries a cheap predicate (section 6). The 1,219 scoped queries are synthetic, and half of
-  them fall into one project; of the small scopes' first passes most are short, and the answer of such a leg is
-  the second pass's (section 6), which was not run.
+  them fall into one project; of the small scopes' first passes most are short, and what a caller would get for
+  such a leg depends on the service's own first pass and on its second pass (section 6), neither of which was run.
 - Why 1,000 returns nearer rows was not established by measurement: the benchmark counted neither batches nor
   dropped rows. Section 1's reading of pgvector's code offers a possible explanation.
 - The hybrid search's semantic leg is the same statement; its lexical leg and the fusion are not in the figures.
