@@ -108,7 +108,7 @@ mockups'; "proposed" marks what no page draws.
 
 | State of the answer | The view shows | Mockup |
 |---|---|---|
-| `embedding: null` | "In use" with one card: chip "Not configured", title "Not configured: word search only" and its paragraph; no "Index", no "Performance" (with `annotation` present, proposed: its card beside it; built: no "Performance" for that role while its choice is not available, O2) | 6 |
+| `embedding: null` | "In use" with one card: chip "Not configured", title "Not configured: word search only" and its paragraph; no "Index", no "Performance" (with `annotation` present, proposed: its card beside it; built: no "Performance" for that role alone, which no page draws and no task asked) | 6 |
 | `source: declared` (`details: null`) | Chip "In use". Title: the last part of `model`. Vector without "of N". Runtime: "Not stated: a declared identity has no runtime details". Identity: outline chip "Declared in configuration" | 5 |
 | `identity.state: verified` | Chip "In use". Title `details.name`. Identity: info chip "Reported by the service", "checked <age> ago" (`identity.at` against the answer's `at`) | 1, 3 |
 | `identity.state: unverified` | Warning chip "Not reachable" (named in page 1's panel, `build.py:807` **[K]**). Identity: "Reported by the service", "no answer since <time> (<age>)". No notice: the bound manifest stays in use | proposed |
@@ -175,8 +175,14 @@ The task's list also names one of calls: no page has it; calls are a tile and a 
 The controls "Calls" (All, Documents, Queries) and, where the summary has `annotation`, "Model" (Embedding,
 Annotation) choose the entry of `calls` by role and purpose; "All" is the entry `all`, or the role's only entry where
 the answer has no `all` (one "for each role with two" **[V1 §5]**). A choice asks nothing of the server. What "Model:
-Annotation" shows was drawn nowhere (`build.py:812`). Ruled (O2): the choice is in the control, disabled and titled
-"Not available yet", until the owner confirms the page that draws it (the mockups' page 7, written in part B).
+Annotation" shows was drawn nowhere (`build.py:812`). Ruled (O2): a seventh page of the mockups draws it, and the
+owner confirmed that page ("Build it as drawn on this page."). Built: with "Annotation" the control "Calls" is All,
+Annotation, MCP test; the tile "Tokens" stands where "Texts" stands (input and output together, in millions with one
+decimal from a million on); Throughput is tokens per second in one series; Latency and Failures are of that role's
+calls; the backlog does not change. The denominators are the answer's: tokens are what the provider reported for
+completed calls and `usageCalls` is how many of them reported, so "per call on average" divides by `usageCalls` (the
+page divides by all calls, failed ones too), and a point in which calls completed and none reported has no number of
+tokens. A range without an entry of the role is a range without calls.
 
 ### 4.3 Scales, ticks and labels
 
@@ -368,16 +374,18 @@ mockups were kept out, `shared/ui-web/README.md:31-32`.)
 
 - **Must be equal**, for each of the six pages rendered from (a) in its dashboard's mode at 1440 px: the texts and
   kinds of (b) in order; every `x` of the geometry and every bar's width, to one decimal; the `y` geometry of the
-  eleven charts whose scale is the generator's. Built: 671 items over the six pages. **Of the layout**, the facts of
+  eleven charts whose scale is the generator's. Built: 671 items over the six pages, and with the seventh page
+  (the annotation model's calls; all four of its charts have the generator's scale) 805 over seven. **Of the layout**, the facts of
   the mockups' audit (`checks/audit.txt` **[K]**): card widths 1152, or 568 and 568; chart cards 568 × 331; tiles 118
   high where the last note has two lines and 101 where it has one; legends 20; a fact row 28; the charts' scale 1.000.
   Built after the coordinator looked at the captures (the first build drew the tiles, the charts and the foot line
   with no distance between them: they stood in a wrapper without the part's gap): **the vertical distance between each
-  two consecutive blocks of the view**, 53 over the six pages, read from the mockups' pages by the measure that reads
+  two consecutive blocks of the view**, 53 over the six pages (63 with the seventh), read from the mockups' pages by the measure that reads
   the module's; and in every scenario at every width the mockups' three distances (12 px in a part, 32 px above a
   part's head, 24 or 48 px under the page head).
-- **Different on purpose**, each named in the script with the items it changes (built: eight entries, 21 items): the
-  five scale tops of 4.3; "HTTP error" (O4); the disabled choice "Annotation" (O2); the hold's Identity row, "another
+- **Different on purpose**, each named in the script with the items it changes (built: nine entries, 29 items over
+  the seven pages; the ninth is "per completed call on average" for "per call on average"): the five scale tops of 4.3; "HTTP error" (O4); on the seventh page the tokens "per call on
+  average" (8,945 for the page's 8,853: over the calls that reported them, not over all calls); the hold's Identity row, "another
   model since <time>" (A1), which is two lines there; no "In use since" on the Annotation card (A4); no number in
   flight with Calls "All", which makes Chronicle's tiles a line lower; "in the hour from <time> UTC" on the 7-day page
   (A2); all 168 rows of the open "Data", of which the mockups draw 8. The three rulings change no text of a page:
@@ -504,8 +512,10 @@ its place.
 - The answer's final shape: read from V1's README and example answers at commits `fdd56b75f` and `ea8f78e41` of
   `agent/em-v1`, and since then from the campaign's line: the file of example answers exists once, with the plane
   (21 cases), and the harness and the check read it there.
-- "Model: Annotation" (O2): the page that draws it is written (the mockups' `chronicle-models-annotation.html`); the
-  owner's confirmation had not come.
+- "Model: Annotation" (O2) is built as the mockups' `chronicle-models-annotation.html` draws it. The plane's example
+  answers have no history in which annotation calls completed without reporting their tokens
+  (`history/24h-annotation-usage-partial` is asked of its author): that state is held by unit cases on the mockup's
+  data, edited, and has no browser scenario yet.
 - What Haystack, Manure and Blabber answer to a semantic search while a change is worked off, and whether the hold's
   "Word search continues" holds for each. How Blabber's account page scrolls over a room page. Whether a host
   re-renders the parent of the routed outlet in a way that drops `data-models-open` (not tried).
@@ -531,8 +541,10 @@ The coordinator's, of 2026-12-05 (`unit-V2-partB.md` of the campaign, and its me
 - **A7** The plane's file of example answers is what the fake serves and the check's source includes; a case the
   scenarios need and the file lacks is asked for, not invented.
 - **O1** (a): the module routes the view in Haystack, Manure and Blabber; the embedded outlet is Chronicle's.
-- **O2** The control "Model" is built; "Annotation" is in it, disabled and titled "Not available yet", until the owner
-  confirms the page that draws it. No scenario renders it.
+- **O2** The control "Model" is built; "Annotation" was in it disabled until the owner had seen the page that draws
+  it. The owner's answer (inbox Q452): **"Build it as drawn on this page."** The choice is built so, with the
+  denominators of the answer (4.2): the one difference from the page is the average of tokens a call. A purpose
+  outside a role's closed set is the shape error for both roles; "Other" is a failure kind only.
 - **O3** (a): the notice of a model change is built now, on `embedding.rebuilding`; without two readings or without
   growth it gives the counts and neither a rate nor a time left.
 - **O4** (a): five kinds and "Other" when it occurs; the word is "HTTP error".
@@ -554,5 +566,12 @@ The coordinator's, of 2026-12-05 (`unit-V2-partB.md` of the campaign, and its me
 - **After the reviewer's check** (`evidence/V2/review-2.md`; settled by sentences, section 5). A refused background
   reading of the rate ends until the view is opened again. A refresh due while the view has no box is skipped; "at
   once on return" is of a return that the browser reports.
+- **After the review of "Model: Annotation"** (`evidence/V2/review-annotation-1.md`). Token figures are decided by the
+  token members, never by the completed calls. An average names its divisor: "per completed call on average" on every
+  page, "per reporting call on average" where fewer calls reported than completed, with the chart's legend saying so
+  and its "Data" showing the calls that reported (the column is always there for the annotation model). A count is a
+  whole number as the browser reads it, not a "safe" one. "1 call". The return to "Embedding" is of a summary that
+  shows "Performance" without the annotation model. The recorder counts a call's usage as a whole, so the average
+  over `usageCalls` is exact.
 - **The author's own choices** marked "(mine; …)" stand, with two notes: an age is counted against the answer's `at`
   and changes when an answer arrives; the selected range is not in the address.
