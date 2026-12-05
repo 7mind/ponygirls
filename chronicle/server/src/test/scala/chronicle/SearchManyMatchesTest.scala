@@ -241,6 +241,61 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     assertEquals(read(searches.index(LexicalRanking(2,1,-1))),today)
   }}
 
+  /** More pieces than a leg takes, each nearer the query than any other piece of a case: under a scope, where the
+    * semantic leg ranks exactly, they are its whole window, and another session is found through the lexical leg alone. */
+  private def crowd(store: PostgresStore,namespace: String): UUID =
+    session(store,"a",namespace,List.tabulate(SearchPolicy.candidatesPerLeg+1)(index => s"crowd piece $index"),vector=index => { val angle=0.1+0.0005*index; List(math.cos(angle),math.sin(angle),0.0) })
+
+  test("specified: a piece of a profile that is not compatible is no candidate of Hybrid's lexical leg in the statement for many matches, and is not counted among the matching pieces") { database { (store,searches) =>
+    val near=crowd(store,"profile-crowd")
+    // The session's first piece holds the word most often; the third more often than the second.
+    val far=session(store,"a","profile-far",List("profword profword profword profword zero","profword one","profword profword two"),vector=_ => List(0.0,0.0,1.0),piece=place => new UUID(1L,place.toLong))
+    // As OwnerProfilesTest arranges an incompatible profile: one registered for another embedding space of the same
+    // dimensions. Here it labels one piece, its search row and its list row; the generation keeps its profile, so the
+    // search is not refused for the publication.
+    val incompatible=store.config.copy(embedding=store.config.embedding.copy(revision="different-space-same-dimensions"))
+    store.db.transaction { c =>
+      IndexProfileCatalog.current(incompatible).register(c)
+      assertEquals((Sql.exec(c,"UPDATE ch_search_words SET profile=? WHERE id=?",incompatible.profile,new UUID(1L,0L)),Sql.exec(c,"UPDATE ch_search_chunks SET profile=? WHERE id=?",incompatible.profile,new UUID(1L,0L))),(1,1))
+    }
+    val scope=SessionScope(List(near,far),Nil)
+    def read(index: PostgresSearch): SearchResult = index.search("a",hybrid("profword"),scope,Some(east),ReadBudget.unrestricted)
+    // The statement that ranks every piece: the labelled piece is no candidate, the better of the other two represents the session.
+    val every=read(searches.product)
+    assertEquals((every.hits.map(_.session.id).toSet,pieces(every)(far)),(Set(near,far),"profword profword two"))
+    // The statement for many matches while every matching piece is ranked: the same answer, whatever numbers send the search there.
+    val (forced,sent)=searches.sent(read(searches.always))
+    assert(sent.exists(_.contains(RankedSearches.manyMatches)),sent.mkString("\n"))
+    assertEquals(forced,every)
+    // Two compatible pieces match: with two ranked whole both are ranked. Were the labelled piece counted, three would
+    // match and the session would be ranked by its first matching piece alone.
+    assertEquals(read(searches.index(LexicalRanking(2,1,2))),every)
+    // Above the number the session's first matching piece is its first compatible one.
+    val above=read(searches.index(LexicalRanking(1,1,1)))
+    assertEquals((above.hits.map(_.session.id).toSet,pieces(above)(far)),(Set(near,far),"profword one"))
+  }}
+
+  test("specified: above the number Hybrid's lexical leg takes the best of the picked pieces by their rank when more are picked than the leg takes") { database { (store,searches) =>
+    val near=crowd(store,"best-crowd")
+    // One session with two more matching pieces than a leg takes. All hold the word once but the piece at the place
+    // of the leg's bound, which holds it three times and is the nearest of them to the query; the others are equally
+    // far. One piece more than the leg takes is picked, the last of them the best by rank.
+    val best=SearchPolicy.candidatesPerLeg
+    val far=session(store,"a","best-far",List.tabulate(best+2)(place => if(place==best) s"bestword bestword bestword at $place" else s"bestword at $place"),
+      vector=place => if(place==best) List(math.cos(1.2),0.0,math.sin(1.2)) else List(0.0,0.0,1.0))
+    val scope=SessionScope(List(near,far),Nil)
+    def read(index: PostgresSearch): SearchResult = index.search("a",hybrid("bestword"),scope,Some(east),ReadBudget.unrestricted)
+    val (ranked,sent)=searches.sent(read(searches.index(LexicalRanking(best+1,best+1,best+1))))
+    assert(sent.exists(_.contains(RankedSearches.manyMatches)),sent.mkString("\n"))
+    // The leg's candidates are the best by rank: the piece is among them, first of the lexical rank and, as the
+    // nearest piece outside the window, first after it of the vector rank. The first pieces by place would not hold it,
+    // and the session's first piece would represent the session.
+    assertEquals((ranked.hits.map(_.session.id).toSet,pieces(ranked)(far)),(Set(near,far),s"bestword bestword bestword at $best"))
+    val constant=SearchPolicy.reciprocalRankConstant
+    assertEqualsDouble(ranked.hits.find(_.session.id==far).get.score,1.0/(constant+1)+1.0/(constant+SearchPolicy.candidatesPerLeg+1),1e-12)
+    assertEquals((ranked.total,ranked.countScope,ranked.rankingLimit),(2,SearchCountScope.CandidateWindow,Some(SearchPolicy.rankingLimit(SearchMode.Hybrid))))
+  }}
+
   test("specified: the lists of pieces that are not picked are not ranked") { database { (store,searches) =>
     val s=sessions(store)
     val index=searches.index(LexicalRanking(6,2,6))
