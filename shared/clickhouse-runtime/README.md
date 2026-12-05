@@ -1175,7 +1175,7 @@ belief, and what follows where it fails.
     ("What the check is not"). By the first way: beside the header that took the slot, two headers in one slot
     (I2); alone in a slot that was passed over, a header below one that names the same `prev` (I3). On either a
     fresh writer's check of the chain fails `store-fault` (`FaultSuite` has the first with a window of three
-    blocks).
+    entries).
   - *A committed row that names a stage whose rows a pass removed.* The held block names a stage; a pass found the
     stage unnamed and below its stage floor and removed its rows. By the first way no slot is collected: the
     block's slot is taken by the pass's own unit (a pass over staged tables alone, which empties no part) or by
@@ -1199,7 +1199,7 @@ belief, and what follows where it fails.
   review's schedule of the stage floor: a naming `INSERT` parked after its constraints, its slot taken and its row
   superseded, a pass after four seconds, the emptied part dropped, and the parked block published). `FaultSuite` holds
   an `INSERT` there, by a bound on the bytes a second that its statement may write: while the token of its slot
-  is retained the held block is dropped, and on a window of three blocks, which another writer exhausts
+  is retained the held block is dropped, and on a window of three entries, which another writer exhausts
   meanwhile, it is published beside the header that took its slot. The cases of collection hold none there: a
   proxy holds a request before the server has it whole, which is before its
   constraints, and the cases of a block published late lift the constraints instead; the cases of the slot's token
@@ -1208,9 +1208,9 @@ belief, and what follows where it fails.
   before it reclaims. **Nothing in this engine closes it: no margin, no wait, no retained header and no bound is built for it.**
 
   Short of that condition a block that is published late costs no correctness. For as long as the server took
-  over the floor's own block a unit can hold a head below a floor, and its reads are refused (the second review's
-  schedule with a steady clock, `CollectionSuite`); a stage's writer that is slower than a pass's choice allows is
-  refused the stage and stages again. The horizon is held to twice the table's stale bound and to no more:
+  over the floor's own block a unit can hold a head below a floor, and its reads are checked (the second review's
+  schedule with a steady clock, `CollectionSuite`).
+  The horizon is held to twice the table's stale bound and to no more:
   production's leaves 480 s beyond twice its bound (600 against 2 x 60), and a configuration at exactly twice,
   which is accepted and which the short engines of the suites have, leaves none. A margin was not made a rule: the
   allowance of the window's relation (`ControlTable.PublicationSeconds`, 40 s) is no measured bound, and every
@@ -1805,7 +1805,7 @@ left its slot behind. A writer cut off with a commit in doubt, whose slot other 
 token (the state a kill leaves: "Open points"), wrote its void header into that slot once the token had left the
 window, with a `prev` that the header after it does not name; every writer that checks the chain then fails
 `store-fault`. An independent review found this by reading (finding 1 of
-`.local/storage-ports/evidence/commit-protocol-review/`); `FaultSuite` reproduced it with a window of three blocks.
+`.local/storage-ports/evidence/commit-protocol-review/`); `FaultSuite` reproduced it with a window of three entries.
 
 **The rule.** Each round of the close reads the head and the server's clock in one statement, the unit's opening
 read sent again, and sends the void header, with that stamp, only if that head is the one the unit read: its `prev`.
@@ -1833,7 +1833,7 @@ is a fence at the moment at which the void header is judged. That moment is the 
 refuses a void header whose slot the head has passed while the void header was on its way, within the window of
 the slot's token and beyond it, and the close then goes on as where its own read shows the head moved
 (`FaultSuite`: a void header that waits in the proxy after the read that admitted it, while a second writer
-passes its slot and commits one block, and six on a window of three blocks; before the check the second landed
+passes its slot and commits one block, and six on a window of three entries; before the check the second landed
 in the passed slot, and a fresh writer failed `store-fault`).
 
 **What the void header is still for.** The close meets a slot that is empty and still the one after the head,
@@ -1857,7 +1857,7 @@ being every token that takes a place in the window, whether a block was publishe
   it, which is the relation's allowance (`PublicationSeconds`, 40 s: twice the engine's bound on a statement, an
   allowance and no fence). `FaultSuite` holds a block in the server after its judgement, by a bound on the bytes
   a second that its statement may write: beside a window that still holds the slot's token the block is dropped
-  and its unit fails `conflict-with-writer`; on a window of three blocks that the other writer exhausts meanwhile
+  and its unit fails `conflict-with-writer`; on a window of three entries that the other writer exhausts meanwhile
   it is published in the slot that writer took, and a fresh writer fails `store-fault`.
 - *What it is no longer needed for.* A block that the server judges after the head has moved, however long after
   the reading whose stamp it carries: the check refuses it, also where the token of its slot has left the
@@ -1873,7 +1873,7 @@ being every token that takes a place in the window, whether a block was publishe
   whose bound is its unit duration, or production's 60 s under an engine of shorter units ("The tables it starts
   on"); and it cannot be configured with a unit duration, which is the bound of the table it makes, beyond what the
   window covers (159 s; an hour was admitted before), nor with a bound on a statement beyond the allowance. The
-  window of three blocks that the cases above need is outside the relation by its purpose and is no configuration.
+  window of three entries that the cases above need is outside the relation by its purpose and is no configuration.
 - *What the relation does not cover*: a server that holds one `INSERT` between its constraints and its
   part for longer than the allowance while others commit (the gap in which a lease can end before its block is
   visible is the same one); entries faster than the ceiling: from a sender of blocks faster than it, as anything with
@@ -1924,7 +1924,8 @@ The engine reads one clock, the server's, and bounds four things by it: a snapsh
 every read checks the floor. The clock is then needed only as a stated operating rule (slewed, never stepped), and
 the engine also raises its fault when it sees the server's clock go back").
 
-- *Every read that the store answers checks the floor* ("Collection"): whether a unit below a floor is answered
+- *A read gives a unit rows of the store only where a check of the recorded floor found no floor above the unit's
+  head* ("Collection"): whether a unit below a floor is answered
   does not depend on the clock. What a unit at or above it is answered is the state at its head provided no block
   is published after the server has forgotten the token of the slot it was sent for.
 - *The server checks the head at every commit* ("The server's check of the head"): a block that it judges after
@@ -2108,11 +2109,12 @@ at 40 bytes, a key without a row among the reads; `WireSuite` holds the rule). A
 an answer that is no 200, of a status other than 502, 503 and 504 and with a text beyond the wait's own bound of
 64 KiB, ends the wait at once by its status, as every such answer does, where it used to be a lost attempt.
 
-**When.** Where a table is first declared to an engine: `createTables`, which a service calls at every start before
-its first unit. Afterwards the table is known to that engine: a later `createTables` of tables it has verified
+**When.** Where a table is declared to an engine: `createTables`, which a service calls at every start before
+its first unit. Once found to be the engine's, the table is known to that engine: a later `createTables` of
+tables it has verified
 sends their `CREATE TABLE IF NOT EXISTS` and no read of a definition (the last statement of every `createTables`
 reads what collection recorded in the store: "Collection"). An engine whose `createTables` was not called verifies
-`control` and `incarnation` before its first unit, reading or writing, and creates nothing; a staged table is
+`control` and `incarnation` before a unit runs, reading or writing, and creates nothing; a staged table is
 verified only where it is declared. No unit of an engine runs on a `control` it has not verified.
 
 For the author of an adapter: the first start of a store on an engine sends one read of the definitions, after the
@@ -2150,8 +2152,8 @@ nothing of the unit: a table that is made in between is verified before anything
 nothing (`SELECT countIf(name = 'control') …, countIf(name = 'incarnation') … WHERE database = currentDatabase() AND
 name IN ('control', 'incarnation')`): for an adapter whose port says what a store answers that was never laid out,
 where a unit fails `store-unavailable` and `createTables` would lay the store out (Manure's observation of its payload
-root). It goes by the two names: a table of one of the names that is not the engine's is told as there, and the start
-or the first unit refuses it as before. With one of the two missing the answer says which. `createTables` makes
+root). It goes by the two names: a table of one of the names that is not the engine's is told as there, and refused
+where an engine verifies it, as before. With one of the two missing the answer says which. `createTables` makes
 `incarnation` first and the engine removes neither, so `incarnation` alone is what a start leaves that failed between
 the two, and nothing was ever stored over it. That is the one state in which the question judges a table: a start
 would make `control` beside an `incarnation` before it refused one that is not the engine's, and a caller that was
@@ -2164,7 +2166,7 @@ where it is not the engine's own; nothing counts as verified by it, and a start 
 `createTables` would complete without a question. What a service answers there is its adapter's to say (Manure refuses
 every operation of its root ports and makes nothing) (`TablesSuite`).
 
-**The window in the suites.** The window of `control` is production's, 100 000 blocks, for every engine a service
+**The window in the suites.** The window of `control` is production's, 100 000 entries, for every engine a service
 can open: it is no field of `EngineConfig` and no argument of `ClickHouseEngine.resource`. The cases that need a
 slot's token to leave the window make their engines through `ClickHouseEngine.over`, which is private to the
 package, with a window of three; such an engine creates and accepts that window only and refuses production's
@@ -2494,7 +2496,7 @@ group is signalled only while its leader is unreaped).
 ran, a request lost, a request held inside the server without its last bytes, a request paused until the test releases
 it, the server's answer with another body, an answer replaced by a 200 that is not the server's, a 200 of the proxy's
 own for a statement it did not pass on) and through the control command. Two of its cases are of a void header and a
-slot that other writers passed, on a `control` whose window is three blocks: a writer in doubt at a slot whose token
+slot that other writers passed, on a `control` whose window is three entries: a writer in doubt at a slot whose token
 is used up, cut off while a second writer passes the slot and commits until that token has left the window, sends no
 void header when it is let through, and neither does a close whose first void header was lost and whose slot was
 passed between two of its rounds; nothing lands in the slot, and the writer itself and a fresh one commit afterwards
@@ -2607,7 +2609,7 @@ which the constraints answer; and slice X1a-E's experiment as a case, a block fo
 server has dropped the slot's emptied part and its token with it (the case waits for that, half a minute of the
 server's own time). `FaultSuite`: a void header on its way while another writer passes its slot, within the
 window of the slot's token and beyond it; a block whose `prev` the head has passed, with a stamp taken now,
-after the token of its slot left a window of three blocks; a block sent again after another writer took its
+after the token of its slot left a window of three entries; a block sent again after another writer took its
 slot, where the first attempt never arrived and where its answer was lost; and two cases that hold the server
 between a block's judgement and its publication, of two blocks judged against one head, with the token of
 their slot retained and with a window of three that the other writer exhausts meanwhile. `CollectionSuite`: a
@@ -2811,8 +2813,8 @@ what a cut does to a `CREATE TABLE` was not tested.
 - A fence where a block is published. The server checks the head where it judges a block ("The server's check
   of the head"), and holds what it publishes later against the token of the block's slot alone. A pass that
   waits for the commits in flight before it reclaims is a later slice's. Until then a block that the server
-  holds from its constraints until the token of its slot is forgotten is published all the same, in a collected
-  slot or beside the header that took its slot ("Collection", "What remains believed").
+  holds from its constraints until the token of its slot is forgotten is published all the same
+  ("Collection", "What remains believed").
 - A command that lowers the stage floor. No pass lowers it and nothing else writes it: where the recorded stage
   floor is ahead of the server's clock, `record` refuses, in every unit whose head has that floor, every stage
   whose opening stamp is below it (by that floor where the stage's age passes, and by its age otherwise), every
