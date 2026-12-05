@@ -526,7 +526,7 @@ What the figures show:
     100 hits and `total` 1 000, and every scan of them that was read gave 4 000 rows of 4 000 (all 16 in the stores
     by one worker, 3 in each of the other two). Such a page held 18 to 38 of the exact nearest 100 records. These are
     synthetic random directions, nearly equally far from each other; the share is no picture of a model's vectors,
-    and no other kind of vector was tried.
+    and no vectors made by a model were tried.
   - *Where many published chunks share one vector and the scope is above the bound, a nearest set can come back
     short, or full and not the nearest.* A model gives equal texts equal vectors, and the projection makes each tag
     of a record a chunk of its own (`ProjectionPolicy.project`), so a tag that many records carry is such a group.
@@ -535,9 +535,11 @@ What the figures show:
     can all be the group's own, and a scan that arrives there returns the group's rows and ends. Observed on scratch
     tables with the index's definition, a group of one vector among 1 000 other rows: 310 rows gave all 1 310, 320
     gave 1 319 of the 1 320, 321 gave 321, the group alone, and 325 gave 1 324 of the 1 325. A group of 330 rows
-    among 100 others gave 330 in 19 of 20 builds of the same rows in the same order and all 430 in the other:
-    pgvector draws each element's level at random, so a group above 320 rows closes in some builds and not in
-    others. In the nine builds where it had closed and the scan's other settings were tried, none returned more.
+    among 100 others gave 330 in 19 of 20 builds of the same rows in the same order and all 430 in the other.
+    Inferred again, since the runs show the rows returned and not the graph: that the builds differ because
+    pgvector draws each element's level at random, so that a group above 320 rows closes in some builds and not in
+    others. In the nine builds that returned the group alone and in which the scan's other settings were tried,
+    none returned more.
     Through `find`, in stores of 20 000 records published by one worker:
     - one tag on 1 000 records, every other chunk distinct (41 000 published chunks, 39 000 of them in the default
       scope): the scan for the tag's text gave 991 rows of 4 000, and the find's page of 100 was full and right.
@@ -1169,12 +1171,13 @@ client:
 - **Every call reads every current item**, so a find that reads no page grows with the store as `search` does: 56,
   135 and 541 ms for attribute terms and 84, 270 and 934 ms for a word. At 20 000 items the items come in three
   pages (7 or 8 statements where 3 or 4 did) and the answers of a call are 24 MB.
-- **A page of the index grows with the index's rows.** In the finds of one page its statement read about 14 670
-  rows and 20 MB at 5 000 published chunks, about 77 950 rows and 99 MB at 25 000, and about 261 900 rows and 379 MB
-  at 100 000: 3.8 to 4.0 kB a published chunk (the index on ClickHouse has no approximate scan). Where a find read
-  ten pages for a search text, the average of its pages was lower: 73 040 rows and 98 MB at 25 000 chunks, 235 003
-  rows and 370 MB at 100 000 (`word123 tag:t7`). A page took 109 to 146 ms, 178 to 244 ms and 424 to 681 ms (the
-  medians of the rows above; the server's own time is within 2 ms of the client's).
+- **A page of the index grows with the index's rows.** In the finds of one page its statement read, as the average
+  of a scenario's calls, about 14 670 rows and 20 MB at 5 000 published chunks, about 77 950 rows and 99 MB at
+  25 000, and about 261 900 rows and 379 MB at 100 000: 3.8 to 4.0 kB a published chunk (the index on ClickHouse
+  has no approximate scan). Where a find read ten pages for a search text, the average of its pages was lower:
+  73 040 rows and 98 MB at 25 000 chunks, 235 003 rows and 370 MB at 100 000 (`word123 tag:t7`). A page took 109 to
+  146 ms, 178 to 244 ms and 424 to 681 ms (the medians of the rows above; the server's own time is within 2 ms of
+  the client's).
 - **A context the index cannot filter.** The one measured, `tag:t7`, read seven pages for a search text at 1 000
   items, where the ranking ends at its 667 records, and ten at 5 000 and at 20 000: 0.87, 2.9 and 7.7 s for one
   search text, and 7.0, 18.7 and 55.0 s for eight. At 20 000 items each of the five finds of eight texts read 80
