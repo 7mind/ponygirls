@@ -126,7 +126,7 @@ each row (`dev/scenarios.js`); the seven pages of the confirmed mockups are scen
 | A gap (`covered` 0 before the last recorded point) | Lines and areas break; a band over the gap's points in all four charts, the legend's note "not recorded", and the rows of "Data" read "not recorded". Points after the last recorded one read "not yet recorded" and have no band |
 | Nothing recorded in the range | Tiles "–"; all four charts read "Nothing was recorded in this range." |
 | A model change inside the range (`marks`) | A dashed line through every chart, named "model changed" |
-| 503, or a read that fails (no answer in 15 s, another status, no JSON, another shape: a member missing, a failure name outside the eleven, a history that is not of its range's step and number of points, a busiest minute of no call or of another unit than its range's) | An alert with "Retry" where the resource is shown: "The history is unavailable right now." / "The history could not be read." in "Performance"; for the summary above the parts, which stay with "What is shown was read at <time>." or are absent when there was no answer yet. The resource is asked again at its interval |
+| 503, or a read that fails (no answer in 15 s, another status, no JSON, another shape: a member missing, a failure name outside the eleven, a history that is not of its range's step and number of points, a count that is null in a recorded point or a number in a gap, a count beyond 2^63, a busiest minute of no call or of another unit than its range's) | An alert with "Retry" where the resource is shown: "The history is unavailable right now." / "The history could not be read." in "Performance"; for the summary above the parts, which stay with "What is shown was read at <time>." or are absent when there was no answer yet. The resource is asked again at its interval |
 | An answer of another `version` | "This page does not know version N of the server's answer. Reload the page." with "Reload" in place of that resource's parts; its automatic refresh ends |
 | 401, 403 | The notice of "Signed out" above, with "Retry"; the automatic refresh of that resource ends |
 
@@ -199,6 +199,19 @@ No page of the confirmed mockups draws these; they are this unit's proposals for
   padding.
 - Where a mark's name stands: right of its line, left of it in the last quarter, and not at all over another's.
 
+### Known limits
+
+- **A minute's edge.** A call that ends in the instant in which the service closes a minute can have its numbers in
+  two neighbouring minutes: the recorder adds a call's numbers one after another, without a lock on a model call's
+  path. A range's sums are exact but for the calls at its two edges; a point's average or rate, of texts as of
+  tokens, can be off by those calls.
+- **Large sums.** A sum beyond 2^53 − 1, and what is computed from it (an average, a rate), is rounded to what a
+  browser's number holds.
+- **The rate of a model change** is read beside the chosen range; refused once, that reading ends until the view is
+  opened again ("Refresh and cost").
+- **A refresh due while the view has no box** is skipped; "at once on return" is of a return the browser reports
+  ("Host contract").
+
 ## Charts
 
 One unit of a chart is one pixel: the view measures each chart's body and draws for that width; nothing is scaled.
@@ -217,8 +230,8 @@ the view works under `style-src 'self'`.
   that reaches the largest value, whole for counts. **Time labels** stand at round times of the UTC clock and are
   thinned where they would be closer than 64 px.
 - **"Data"** under each chart is its numbers as a table, newest first, built while it is open.
-- **A count** is a whole number of zero or more as the browser reads it; one above 2^53 − 1 is shown as the nearest
-  number a browser holds.
+- **A count** is a whole number from zero to 2^63 as the browser reads it; one above 2^53 − 1 is shown as the nearest
+  number a browser holds. A count of a point is null exactly where the point was not recorded.
 
 ## Refresh and cost
 
