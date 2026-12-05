@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Runs a list of jobs of the student unit, each GPU job on one GPU of a given set (one job a GPU at a time, a GPU
+taken only when nvidia-smi shows no memory in use on it), the other jobs without a GPU, each after the jobs it names.
+Every job runs through env/gpu.sh or env/cpu.sh, which write logs/<name>.log and logs/<name>.status. A failed job
+stops the queue: running jobs finish, nothing new starts. The queue's own lines go to <status file>.
+
+Usage: gpu_queue.py <jobs.json> <gpus: 1,2,...> <status file> [<most CPU jobs at once>]
+jobs.json: [{"name": ..., "gpu": true|false, "venv": "quality"|"vllm"|"plain", "cwd": optional, "after": [names], "argv": [script, arguments...]}]
+A job whose status file already says "exit 0" is taken as done (a restarted queue goes on where it stopped).
+A GPU can be added while the queue runs: write its number on a line of <status file>.gpus (the coordinator frees a
+GPU; the queue then uses it from its next look, about five seconds later). A GPU is never taken away this way."""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+S = "/mnt/jade-locust/pshirshov/ponygirls-embedding-benchmark/student"
+jobs = json.load(open(sys.argv[1]))
+gpus = sys.argv[2].split(",")
+status_path = sys.argv[3]
+most_cpu = int(sys.argv[4]) if len(sys.argv) > 4 else 4
+lock = threading.Lock()
+done, failed, running = set(), set(), {}
+free_gpus = list(gpus)
+cpu_running = [0]
+
+
+def note(text):
+    with open(status_path, "a") as handle:
+        handle.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), text))
+
+
+def exit_of(name):
+    path = os.path.join(S, "logs", name + ".status")
+    if not os.path.exists(path):
+        return None
+    lines = [line for line in open(path).read().splitlines() if line.startswith("exit ")]
+    return int(lines[-1].split()[1]) if lines else None
+
+
+def gpu_free(gpu):
+    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits", "-i", gpu], capture_output=True, text=True).stdout.strip()
+    return out == "0"
+
+
+def run(job, gpu):
+    name = job["name"]
+    environment = dict(os.environ)
+    if job.get("cwd"):
+        environment["GPU_CWD"] = job["cwd"]
+    while True:
+        if gpu is not None:
+            while not gpu_free(gpu):
+                time.sleep(15)
+            command = ["bash", S + "/env/gpu.sh", name, gpu, job["venv"]] + job["argv"]
+        elif job["venv"] == "plain":
+            command = ["bash", S + "/plan/detached.sh", name, "env", "PYTHONDONTWRITEBYTECODE=1", "python3"] + job["argv"]
+        else:
+            command = ["bash", S + "/env/cpu.sh", name, job["venv"]] + job["argv"]
+        subprocess.run(command, env=environment, cwd=job.get("cwd") if gpu is None and job.get("cwd") else S + "/tmp")
+        code = exit_of(name)
+        if code != 75:
+            break
+        time.sleep(30)  # the GPU was taken between the check and the start
+    with lock:
+        del running[name]
+        (done if code == 0 else failed).add(name)
+        if gpu is not None:
+            free_gpus.append(gpu)
+        else:
+            cpu_running[0] -= 1
+    note("%s exit %s%s" % (name, code, "" if gpu is None else " gpu " + gpu))
+
+
+names = [job["name"] for job in jobs]
+assert len(set(names)) == len(names), "job names must differ"
+for job in jobs:
+    if exit_of(job["name"]) == 0:
+        done.add(job["name"])
+note("queue of %d jobs on GPUs %s; %d done before" % (len(jobs), ",".join(gpus), len(done)))
+pending = [job for job in jobs if job["name"] not in done]
+threads = []
+known_gpus = set(gpus)
+while True:
+    if os.path.exists(status_path + ".gpus"):
+        for line in open(status_path + ".gpus").read().split():
+            if line in ("1", "2", "3", "4", "5", "6", "7") and line not in known_gpus:
+                known_gpus.add(line)
+                with lock:
+                    free_gpus.append(line)
+                note("GPU %s added" % line)
+    with lock:
+        if failed:
+            break
+        if not pending and not running:
+            break
+        started = False
+        for job in list(pending):
+            if any(name not in done for name in job.get("after", [])):
+                continue
+            if job["gpu"]:
+                if not free_gpus:
+                    continue
+                gpu = free_gpus.pop(0)
+            else:
+                if cpu_running[0] >= most_cpu:
+                    continue
+                gpu = None
+                cpu_running[0] += 1
+            pending.remove(job)
+            running[job["name"]] = gpu
+            thread = threading.Thread(target=run, args=(job, gpu))
+            thread.start()
+            threads.append(thread)
+            started = True
+    if not started:
+        time.sleep(5)
+for thread in threads:
+    thread.join()
+note("queue ended: %d done, %d failed (%s), %d not started" % (len(done), len(failed), ",".join(sorted(failed)), len(pending)))
+sys.exit(1 if failed or pending else 0)
