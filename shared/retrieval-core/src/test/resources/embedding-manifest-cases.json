@@ -492,6 +492,19 @@
    }
   },
   {
+   "name": "a text with an unpaired surrogate, which UTF-8 cannot encode",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/model",
+    "revision": "r1",
+    "dimensions": 4,
+    "sendDimensions": false,
+    "queryPrefix": "q\ud800",
+    "documentPrefix": "",
+    "normalization": "cosine"
+   }
+  },
+  {
    "name": "no object",
    "document": [
     "embedding-manifest-v1"
