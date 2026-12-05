@@ -261,9 +261,10 @@ test("until the complete status arrives the details say so, and a failure to fet
   const screen = terminal(t, PLAIN_THEME);
   const collector = new MemoryCollector();
   const s = await start(t, collector, screen, []);
-  collector.hold();
+  collector.holdStatus();
   const running = s.session.prompt("/chronicle");
   const pane = await screen.next();
+  await settled();
   pane.handleInput("d");
   assert.deepEqual(text(pane).slice(1, -2), ["The collector's complete status is being read."]);
   collector.mode = "failed";
@@ -272,7 +273,7 @@ test("until the complete status arrives the details say so, and a failure to fet
   await settled();
   assert.deepEqual(text(pane).slice(1, -2), ["The collector's complete status was not read: spool-busy."]);
   pane.handleInput("d");
-  assert.deepEqual(text(pane).slice(0, 2), [rule("Chronicle", "status unreadable"), "  Error  spool-busy"]);
+  assert.equal(text(pane)[0], rule("Chronicle", "collecting · last scan just now"), "the facts are those of the last reading");
   pane.handleInput(ESC);
   await running;
   assert.equal(screen.closed(), 1);
@@ -369,4 +370,48 @@ test("a pane opened again and again while the complete status is slow asks for i
   pane.handleInput(ESC);
   await running;
   assert.deepEqual(s.errors, []);
+});
+
+// Unlike the summary, the collector's complete status creates an absent state directory when it is asked for.
+for (const [mode, why] of [
+  ["absent", "the collector is not installed"], ["unconfigured", "the collector is not installed"], ["disabled", "the collector is disabled"],
+  ["uninitialized", "no collector state is visible here"], ["failed", "the collector's status is unreadable (spool-busy)"],
+] as const) {
+  test(`a pane opened over a collector that is ${mode} does not ask for the complete status, and the details say why there is none`, { timeout: 15_000 }, async (t) => {
+    const screen = terminal(t, PLAIN_THEME);
+    const collector = new MemoryCollector();
+    collector.mode = mode;
+    const s = await start(t, collector, screen, []);
+    const running = s.session.prompt("/chronicle");
+    const pane = await screen.next();
+    await settled();
+    assert.deepEqual(collector.asked, [SUMMARY, SUMMARY], "the start's reading and the opening's");
+    pane.handleInput("d");
+    assert.deepEqual(text(pane).slice(1, -2), [`No complete status: ${why}.`]);
+    pane.handleInput(ESC);
+    await running;
+    assert.deepEqual(s.errors, []);
+  });
+}
+
+test("a collector whose state appears while the pane is open is asked for its complete status then, once", { timeout: 15_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const screen = terminal(t, PLAIN_THEME);
+  const collector = new MemoryCollector();
+  collector.mode = "uninitialized";
+  const s = await start(t, collector, screen, []);
+  const running = s.session.prompt("/chronicle");
+  const pane = await screen.next();
+  await settled();
+  pane.handleInput("d");
+  assert.deepEqual(collector.asked, [SUMMARY, SUMMARY], "no complete status while there is no state");
+  collector.mode = "summary";
+  for (let reading = 0; reading < 2; reading += 1) {
+    t.mock.timers.tick(5000);
+    await settled();
+  }
+  assert.deepEqual(collector.asked.filter((asked) => asked === "status"), ["status"]);
+  assert.deepEqual(text(pane).slice(1, -2), ["Chronicle collector status", "Queue: 2 pending"]);
+  pane.handleInput(ESC);
+  await running;
 });
