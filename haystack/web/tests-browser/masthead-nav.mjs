@@ -168,7 +168,7 @@ try {
     await page.mouse.click((edge.from + edge.to) / 2, edge.y);
     await assertCurrentInView(page, ENTRIES.archive, "after a click on the edge of Archive");
 
-    // The strip is the reader's to scroll: nothing brings it back while the current entry stays.
+    // The strip is the reader's to scroll: nothing brings it back until the next navigation.
     await strip(page).evaluate((element) => { element.scrollLeft = 0; });
     await frames(page);
     assert.equal(await strip(page).evaluate((element) => element.scrollLeft), 0, "the strip stays where the reader scrolled it");
