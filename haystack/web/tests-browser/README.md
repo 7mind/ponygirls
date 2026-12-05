@@ -137,9 +137,8 @@ Chromium against page-routed API responses and a routed live socket (no backend)
 the five preset routes and record/edit routes with a state-preserving Back,
 the masthead at 1440, 1024 and 390 pixels in both themes, live changes on scrolled
 and untouched lists, which searches a route keeps (only settled ones), the session's
-end when a 401 answers a request that was superseded meanwhile (a search, an analysis,
-a completion, a record's history, incoming links and link targets) or the read of a
-link's target, that a list which went with the session applies no late analysis
+end when a 401 answers the read of a link's target, while its record is shown or after
+it was left, that a list which went with the reader's sign-out applies no late analysis
 of its draft, the account
 outlet over a kept list and module-owned sign-out, and no native dialogs. Needs `HAYSTACK_CHROMIUM` and a prior `npm run build`.
 
