@@ -161,7 +161,8 @@ embedding service and adopt nothing.
    decides on what it finds. When that unit has ended the start prints its line of the table, on standard output,
    and after an adoption that replaced another manifest
    `haystack: embedding manifest replaced: what the index holds under the earlier embedding space is embedded again`.
-   Model and revision are printed as JSON strings of printable ASCII; no line holds a URL, a credential or a prefix.
+   Model and revision are printed as their publisher wrote them, as JSON strings of printable ASCII; no line holds
+   the address or the credential of the embedding service, or a prefix.
 5. The rest of the projection at start runs as at every start: an item whose source targets another profile gets a
    new job, and nothing else decides what is embedded again. So a start that kept its manifest, or went on with it
    unverified, queues nothing; a start that adopted another one queues every item, at the cost "A start that the
