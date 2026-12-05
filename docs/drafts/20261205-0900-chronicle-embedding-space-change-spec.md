@@ -279,9 +279,10 @@ two locking statements took 3 and 13 ms and the third 540 ms, and they wrote 22 
 
 *Why.* A claim, every write of a claim (a lease's renewal among them), an ingest, a retry, a rebuild and a profile
 switch read the owner's target row `FOR SHARE` or `FOR UPDATE` before they act (`IndexProfiles.scala:39-47`;
-`Database.scala:27-28`, `:211`, `:523-526`, `:676-680`; `ReindexCohort.scala:20`; `OwnerProfileSwitch.scala:53`). The start's transaction is READ COMMITTED
-(`U6:PostgresLifecycle.scala:141`): the statement that follows the two locking statements reads what every unit
-that held one of those rows has committed. Each of those units therefore takes effect before the retargeting or
+`Database.scala:27-28`, `:211`, `:523-526`, `:676-680`; `ReindexCohort.scala:20`;
+`OwnerProfileSwitch.scala:53`). The start's transaction is READ COMMITTED (`U6:PostgresLifecycle.scala:141`): the
+statement that follows the two locking statements reads what every unit that held one of those rows has
+committed. Each of those units therefore takes effect before the retargeting or
 finds the new target and epoch, and a claim taken under the earlier epoch can write nothing
 afterwards (`Database.scala:526`, `:546-549`): this is the compare-and-swap that the profile switch states
 (`OwnerProfileSwitch.scala:51-52`). A purge takes no target row; it marks the source's row first
@@ -375,7 +376,8 @@ index is empty, and creating it still costs this:
   value was not read). A statement that exceeds it fails the start, every time.
 
 The repository has a rule for an index too large for a start: migration 017's (`PostgresLifecycle.scala:60-68`,
-`Database.scala:63-67`) and migration 036's (`PostgresLifecycle.scala:69-100`).
+`Database.scala:63-67`), migration 036's (`PostgresLifecycle.scala:69-100`) and E1's for its index over the
+embedding parts (`E1:PostgresLifecycle.scala:84-94`; **[V** E1.R9**]**).
 
 **U7.R7.** In place of the unconditional statement, and before the adoption is recorded, the start reads the
 index's state (`valid`, `invalid` or `missing`, from `pg_index`, as `PostgresLifecycle.scala:64` reads the candidate
@@ -536,9 +538,10 @@ rule reads no content key: it is the same for a decision with one and for one wi
 
 1. The hash is SHA-256 over the canonical text of a JSON array of seven members in fixed places
    (`IndexCheckpoints.scala:83-86`; `Core.scala:28`;
-   `shared/service-auth/src/main/scala/ponygirls/auth/Account.scala:61`). Two arrays with the same hash are the same array, short of a collision. So
-   `E(g, x)` equal to a stored input hash means that the stored hash was computed for the run `run(g)`, the
-   profile `g.profile`, that binding, that digest, that algorithm identity **and the input `x`**.
+   `shared/service-auth/src/main/scala/ponygirls/auth/Account.scala:61`). Two arrays with the same hash are the
+   same array, short of a collision. So `E(g, x)` equal to a stored input hash means that the stored hash was
+   computed for the run `run(g)`, the profile `g.profile`, that binding, that digest, that algorithm identity
+   **and the input `x`**.
 2. A row `k` at a run's own coordinates was written by that run with the input hash of the input it had asked the
    annotation model about, or had completed from kept answers of the same window
    (`Models.scala:242-249`, `:571-573`; `IndexCheckpoints.scala:116-121`). By 1 that input is `x`. Case (a).
@@ -705,11 +708,16 @@ window (`Models.scala:570-577`). A job that fails at window `n` has embedded the
 stay while it is `Failed` at its head, as E1 keeps them for any such job. A job whose first unmatched window is
 window 0 has embedded nothing; that is every job of the sessions of 4.9. Choice C9.
 
-### 4.7 Embedding parts, and E1's condition
+### 4.7 What the job reads of the earlier publication, and E1's condition
 
 **U7.R14.** The rule of U7.R10 and the reference of U7.R11 are of stage `Annotation` only. A job of another space
 embeds every piece it publishes: no embedding part is taken from another run, as E1 has it
 (`E1:IndexCheckpoints.scala:103-106`, `:174`), and no vector of the earlier generation is read (U7.R16).
+
+So of the earlier publication a job reads: the rows of the chain (U7.R9: generations, their lineage rows, their
+jobs and their revisions' bindings and digests), the published revision's message count (U7.R13), and the decisions
+and references at the chain's coordinates (U7.R10). It reads nothing else of it: no embedding part, no chunk, no
+vector, no cut, and no decision of a run outside the chain.
 
 E1's removal condition (`E1:IndexCheckpoints.scala:196-197`, `:210-220`), clause by clause:
 
@@ -1255,8 +1263,8 @@ published revision: the job ends `Failed` `annotation-decision-unmatched` and no
 
 | | Case |
 |---|---|
-| N1 | the row at the window's coordinates was accepted for a window source that differs in one byte of one fragment's text (the fixture accepts it under a claim of that other text) |
-| N2 | the row at the window's coordinates was accepted for the same window source and another carried passage |
+| N1 | the row at the window's coordinates was accepted for a window source that differs in one byte of one fragment's text (the fixture accepts it under a claim of that other text); and the same for a reference there, recorded for that other input |
+| N2 | the row, and in a second case the reference, at the window's coordinates is of the same window source and another carried passage |
 | N3 | the same input, held by a later version's run at a window that version did not publish: the governing version's decision is taken, not that one |
 | N4 | the same input, accepted by a run of the source that is not of the published lineage (a failed job's, a superseded rebuild's): not taken for an expected window, and the job fails although that decision exists |
 | N5 | another source with the same text at the same position |
@@ -1276,7 +1284,7 @@ expression with a semantic operand.
 |---|---|
 | N13 | refused: one pending session of another owner, seen through a group, among any number of embedded ones |
 | N14 | refused while that session's job is queued, held with a back-off, deferred to the large lane, running, or waiting behind a running job of an older revision |
-| N15 | not refused: every visible session embedded while sessions the reader cannot see are pending |
+| N15 | not refused: every visible session embedded while sessions the reader cannot see are pending; and while an embedded session's newer revision waits to be indexed |
 | N16 | not refused, and the answer holds no piece of them: a session whose job failed `annotation-decision-unmatched`; one with a carried failure; one never published; one of an owner of another annotation identity; one of an owner whose indexing is off; one of a disabled owner; a tombstone |
 | N17 | with equal dimensions in both spaces, a waiting session's piece that is nearer to the query than every embedded piece is in no semantic answer, through the index or under a scope, and in no hybrid answer |
 | N18 | refused as today: a visible published generation, or a visible owner's target, of a profile that is not registered |
@@ -1295,7 +1303,7 @@ expression with a semantic operand.
 | U7.R7 | `EmbeddingSpaceStartPostgresTest` | above the bound and without the index the start refuses `migration-required` with the command, and the ledger holds no adoption; an invalid index refuses at any size; below the bound the start builds; an index built by the command is found; the command in the text is the statement the start runs |
 | U7.R8 | `EmbeddingIdentityStartTest` | the line and its five numbers; U6's second line counts only owners that U7.R1 does not move |
 | U7.R9, U7.R10 | `PublishedDecisionContract`; `IndexCheckpointsTest` | N1 to N10; a lineage of three versions is taken window by window from the governing versions, own rows and references; a generation without a lineage and without content keys is taken whole; `E` computed for a stored run equals the input hash that the run's own claim computed for the same window (the key function called both ways on one fixture) |
-| U7.R11 | `PublishedDecisionContract`; `WindowReuseTest` | the reference names the row itself when the governing run held a reference; a job of the published generation's own profile takes a decision that the generation holds by reference to a row of another profile; every case of `WindowReuseContract` holds unchanged, and one that does not is reported, not adapted |
+| U7.R11 | `PublishedDecisionContract`; `WindowReuseTest` | the reference names the row itself when the governing run held a reference; a job of the published generation's own profile takes a decision that the generation holds by reference to a row of another profile; where an unpublished run of the claim's profile holds another decision for the same input, the published one is taken; every case of `WindowReuseContract` holds unchanged, and one that does not is reported, not adapted |
 | U7.R12 | `IndexCheckpointsTest` | the publication of a job of another space reads its references (today: `internal`); a reference of the claim's own profile to a row with another content key still fails `internal` |
 | U7.R13 | `EmbeddingSpaceJobTest` | a job at the published revision sends no annotation request and publishes; N9 fails it at once with the code, whatever its attempts, and the worker goes on; a retry fails again without a request; a head ahead of its publication takes the windows of published content and sends requests only for the others; a revision of another epoch has no expected window; the window whose last fragment is of the last published message is expected, and the one with a fragment of the next message is not |
 | U7.R14 | `EmbeddingSpaceJobTest`; `EmbeddingPartRetirementTest` | the job's embedder is asked for every piece; after its switch its parts are removed and its references to decisions stay; the chain of a session that changed twice still reads them |
@@ -1313,65 +1321,67 @@ expression with a semantic operand.
 
 ### 10.3 Single mutations, for an independent run after the build
 
-Each is one change of the built code. For each, the run names the case that fails; a mutation that no case
-catches is a finding.
+Each is one change of the built code that removes one required behaviour. The run names, for each, the case that
+fails; the last column says which must. A mutation that no case catches is a finding. Two controls of the
+instrument: with K, the read of U7.R11 never takes a published decision, and the first case of U7.R13 must fail;
+with S, the constant of U7.R7's bound is renamed, and no case may fail.
 
 *The matching rule and the job.*
 
-| | Mutation |
-|---|---|
-| M1 | the row at the window's coordinates is taken without comparing its input hash with `E` |
-| M2 | `E` is computed with the claim's run in the place of the stored run |
-| M3 | `E` is computed with the claim's profile in the place of the earlier generation's |
-| M4 | `E` is computed with the claim's revision's binding and digest in the place of the earlier revision's |
-| M5 | the governing version is the latest version that holds anything at the window |
-| M6 | a version governs from the window after its first (`first(g) < w`) |
-| M7 | case (b) follows a reference without comparing its input hash |
-| M8 | case (b) does not compare the named row's output hash with the reference's |
-| M9 | an own row whose hash differs falls through to a reference at the same coordinates (a pair that only a fixture writes) |
-| M10 | the chain's wholeness is not checked |
-| M11 | the chain is read for the lineage of any generation of the source, not the published one |
-| M12 | the published profile's descriptor is not compared with the claim's |
-| M13 | a rebuild's run takes the published decision |
-| M14 | today's lookup by content key runs before the published decision |
-| M15 | an expected window that has no match calls the annotation model |
-| M16 | a window with a fragment of the first message after the published revision's is expected |
-| M17 | a job of a revision of another epoch has expected windows |
-| M18 | `annotation-decision-unmatched` is not terminal |
-| M19 | the reference read's third check is dropped for every reference; and, separately, kept for every reference |
-| M20 | `publicationParent` admits a parent of another profile |
+| | Mutation | Must fail |
+|---|---|---|
+| M1 | the row at the window's coordinates is taken without comparing its input hash with `E` | N1, N2 |
+| M2 | `E` is computed with the claim's run in the place of the stored run | U7.R10's case of a lineage |
+| M3 | `E` is computed with the claim's profile in the place of the earlier generation's | U7.R13's first case |
+| M4 | `E` is computed with the claim's revision's binding and digest in the place of the earlier revision's | U7.R13's case of a head ahead of its publication |
+| M5 | the governing version is the latest version that holds anything at the window | N3 |
+| M6 | a version governs from the window after its first (`first(g) < w`) | U7.R10's case of a lineage, at a version's first window |
+| M7 | case (b) follows a reference without comparing its input hash | N1 and N2 in their reference form |
+| M8 | case (b) does not compare the named row's output hash with the reference's | N8 |
+| M9 | an own row whose hash differs falls through to a reference at the same coordinates (a pair that only a fixture writes) | a case of that pair, PostgreSQL |
+| M10 | the chain's wholeness is not checked | N10 |
+| M11 | the chain is read for the lineage of any generation of the source, not the published one | N4 |
+| M12 | the published profile's descriptor is not compared with the claim's | N7 |
+| M13 | a rebuild's run takes the published decision | N11 |
+| M14 | today's lookup by content key runs before the published decision | U7.R11's case of an unpublished run's decision |
+| M15 | an expected window that has no match calls the annotation model | N9 |
+| M16 | a window with a fragment of the first message after the published revision's is expected | U7.R13's case of the two windows at the published revision's end |
+| M17 | a job of a revision of another epoch has expected windows | U7.R13's case of another epoch |
+| M18 | `annotation-decision-unmatched` is not terminal | U7.R13: failed at once, whatever its attempts |
+| M19 | the reference read's third check is dropped for every reference; and, separately, kept for every reference | U7.R12's second case; its first |
+| M20 | `publicationParent` admits a parent of another profile | U7.R16 |
 
 *The refusal.*
 
-| | Mutation |
-|---|---|
-| S1 | a session is pending whatever the state of its head's job (`Failed` included) |
-| S2 | a session is pending for a job of any profile |
-| S3 | a session is pending for a job of any revision |
-| S4 | a waiting session refuses |
-| S5 | a session of an owner whose indexing is off counts |
-| S6 | a session the reader cannot see counts |
-| S7 | an unregistered profile does not refuse |
-| S8 | a search under a scope is not refused |
-| S9 | the two numbers of the detail are exchanged, or the second is the count of all visible sessions |
-| S10 | the restriction to a profile of the configured space is removed from one statement of U7.R21, each in turn |
+| | Mutation | Must fail |
+|---|---|---|
+| S1 | a session is pending whatever the state of its head's job (`Failed` included) | N16 |
+| S2 | a session is pending for a job of any profile | N16, the owner of another annotation identity with a queued job |
+| S3 | a session published under the deployment's space is pending while its newer revision waits | N15 |
+| S4 | a waiting session refuses | N16 |
+| S5 | a session of an owner whose indexing is off counts | N16 |
+| S6 | a session the reader cannot see counts | N15 |
+| S7 | an unregistered profile does not refuse | N18 |
+| S8 | a search under a scope is not refused | N13 under a scope |
+| S9 | the two numbers of the detail are exchanged, or the second is the count of all visible sessions | U7.R22's numbers half way |
+| S10 | the restriction to a profile of the configured space is removed from one statement of U7.R21, each in turn | N17 |
 
 *The start.*
 
-| | Mutation |
-|---|---|
-| T1 | every owner of another space is retargeted |
-| T2 | the retargeting runs only when the start's decision is an adoption |
-| T3 | the target's epoch is not raised |
-| T4 | an ended job keeps its run; and, separately, a job `Failed` at its head keeps its run |
-| T5 | a `Failed` job's successor is `Queued` |
-| T6 | an unfinished job's successor waits from the start's time as bulk work |
-| T7 | a `Complete` job's successor is fresh work |
-| T8 | a head published under the deployment's profile gets a job |
-| T9 | a head without a job under the earlier target gets a job |
-| T10 | a tombstone's jobs are written |
-| T11 | the retargeting commits in a transaction of its own |
-| T12 | the index of the dimensions is created whatever the table's size; and, separately, the refusal comes after the adoption is recorded |
+| | Mutation | Must fail |
+|---|---|---|
+| T1 | every owner of another space is retargeted | U7.R1 |
+| T2 | the retargeting runs only when the start's decision is an adoption | U7.R2's first case |
+| T3 | the target's epoch is not raised | U7.R3's first case |
+| T4 | an ended job keeps its run; and, separately, a job `Failed` at its head keeps its run | U7.R4's cases of E1's pass |
+| T5 | a `Failed` job's successor is `Queued` | U7.R5, third row |
+| T6 | an unfinished job's successor waits from the start's time as bulk work | U7.R5, first row |
+| T7 | a `Complete` job's successor is fresh work | U7.R5, second row |
+| T8 | a head published under the deployment's profile gets a job | U7.R24, the return |
+| T9 | a head without a job under the earlier target gets a job | U7.R5 |
+| T10 | a tombstone's jobs are written | U7.R4, the purged source |
+| T11 | the retargeting commits in a transaction of its own | U7.R2's second case |
+| T12 | the index of the dimensions is created whatever the table's size; and, separately, the refusal comes after the adoption is recorded | U7.R7's first case |
 
 ## 11. Open, for the owner
 
