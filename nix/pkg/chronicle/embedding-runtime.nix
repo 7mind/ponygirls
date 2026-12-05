@@ -21,8 +21,9 @@ stdenv.mkDerivation {
   pname = "chronicle-embedding-runtime";
   # The pin of the embedding runtime, with embedding-wheels.json and embedding-requirements.in. Whoever changes it
   # runs chronicle/scripts/compare-embedding-runtimes.py on a GPU before the changed runtime serves an index that
-  # the runtime before the change built: an upgrade keeps the embedding space within what was benchmarked, and that
-  # script's verdict says whether this one is.
+  # the runtime before the change built. Its verdict says whether the changed runtime meets that check's two bounds
+  # against the earlier one; where it does not, the comparison on the benchmark is owed first. The revision text of
+  # an embedding space does not change with this pin, and so shows nothing of the runtime.
   version = "0.34.0";
   dontUnpack = true;
   dontStrip = true;
