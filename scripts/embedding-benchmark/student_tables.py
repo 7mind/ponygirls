@@ -2,7 +2,12 @@
 """Prints the tables of the student unit's tuning report as Markdown, from what student_rule.py read and chose and
 from the audit of A2 (aggregates only). Values are points of the 0 to 100 scale; a difference is to eg2-768 over the
 same queries, with its 95 % interval over single queries (the benchmark's, which the rule reads on the tuning split)
-and, beside it, the interval that resamples clusters of queries."""
+and, beside it, the interval that resamples clusters of queries.
+
+The first judge (--judge) is the rule's: the conditions and the choice are read from its grades. Every further
+judge (--also NAME=KEY, repeated; KEY empty while the judge has no store) gives the same figures beside it, from its
+own view; a judge whose grading is not there yet shows as "not graded yet". The confirming measure (the target of a
+written query) uses no grade and is the same for every judge."""
 
 import argparse
 import os
@@ -23,16 +28,52 @@ def marks(conditions):
     return " ".join("%s %s" % (name[0].upper(), "yes" if conditions[name] else "no") for name in ("primary", "confirming", "guard"))
 
 
+NOT_GRADED = "not graded yet"
+
+
+def short(row):
+    return "%+.2f (%+.2f to %+.2f)" % tuple(row[key] * POINTS for key in ("difference", "low", "high"))
+
+
+def judge_cells(figures, model, width, label):
+    """The cells of one judge for one model at one width in one run: the two graded measures and the conditions; of
+    a judge without figures, three cells that say so."""
+    row = None if figures is None else figures["models"].get(model, {}).get(width, {}).get(label)
+    if row is None:
+        return [NOT_GRADED] * 3 if figures is None else ["not measured"] * 3
+    return [short(row["primary"]), short(row["guard"]), marks(row["conditions"])]
+
+
+def by_judge(first, others):
+    """One table per width and run with every judge side by side. `others`: [(name, figures or None)]."""
+    judges = [("%s (the rule's)" % first["judge"], first)] + others
+    for width in ("256", "128"):
+        for label, title in RUNS:
+            print("\n**%s dimensions, %s, by judge: R+T nDCG@10 and H nDCG@10 (difference to eg2-768, 95 %% interval), and the conditions**\n" % (width, title))
+            print("| Model | " + " | ".join("%s: R+T | %s: H | %s: P, C, G" % (name, name, name) for name, _ in judges) + " |")
+            print("|---|" + "---|---|---|" * len(judges))
+            for model in first["models"]:
+                print("| %s | " % model + " | ".join(cell for _, figures in judges for cell in judge_cells(figures, model, width, label)) + " |")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--student-dir", required=True)
     parser.add_argument("--judge", required=True, help="the key of the judge whose grades the figures are of")
+    parser.add_argument("--also", action="append", default=[], help="a further judge, NAME=KEY (KEY empty while it has no store); repeated")
     parser.add_argument("--run", required=True)
     arguments = parser.parse_args()
     student = store.require_data_dir(arguments.student_dir)
     figures = store.read_json(os.path.join(student, "judges", arguments.judge, "runs", arguments.run, "results", "student.json"))
     results = os.path.join(student, "runs", arguments.run, "results")
     print("Judge: %s." % figures["judge"])
+    others = []
+    for item in arguments.also:
+        name, _, key = item.partition("=")
+        path = os.path.join(student, "judges", key, "runs", arguments.run, "results", "student.json") if key else None
+        others.append((name, store.read_json(path) if path and os.path.exists(path) else None))
+    if others:
+        by_judge(figures, others)
     for width in ("256", "128"):
         for label, title in RUNS:
             print("\n**%s dimensions, %s: difference to eg2-768 (95 %% interval; clustered interval)**\n" % (width, title))
