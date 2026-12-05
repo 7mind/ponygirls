@@ -295,6 +295,68 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     } yield ()
   }
 
+  check("the first start of this release on a store that a release without the record of manifests indexed adopts the manifest of the space the index was built under and embeds nothing, with the declared block that release had; the switch to a reported identity afterwards keeps it") { world =>
+    val config = declared(world, First.space)
+    val stated = EmbeddingManifest(First.space, None)
+    /** What a server before this release did with the declared block: the storage of the configured profile and a
+      * client of the endpoint; no manifest was read or recorded. */
+    val earlier: IO[Unit] = {
+      val profile = RetrievalProfile(First.space, config.policy.id)
+      val storage = world.store.open(config.policy, Some(profile), indexing)
+      val endpoint = config.embedding.collect { case EmbeddingConfig.Declared(endpoint) => endpoint }.getOrElse(fail("the block is declared"))
+      EmbeddingClient.resource(endpoint, config.maxConcurrent, config.maxQueued, EmbeddingTelemetry.noop).use { client =>
+        val worker = new HaystackRetrieval(config.policy, Some(profile), storage.index, storage.background, Some(client), config.batchSize).worker(event => IO.raiseError(new AssertionError(event.line)))
+          .getOrElse(fail("the server has no worker"))
+        def drained: IO[Unit] = worker.once.flatMap(worked => if (worked) drained else IO.unit)
+        storage.migrate(Activity) *> storage.initializeProjection *> Titles.traverse_((key, title) => storage.items.commit(op(key, document = doc(title)), Alice, Now)) *> drained
+      }
+    }
+    /** A start that finds the three items published and has nothing to embed. */
+    def settled(server: Server): IO[Unit] = for {
+      due <- server.once; _ = assertEquals(due, false)
+      found <- ranked(server, RetrievalMode.Semantic, Titles.map(_._1).toSet, 0L, First); _ = assertEquals(found.hits.head.id, "p:harbour")
+      queued <- server.queued; _ = assertEquals(queued, false)
+      _ = assertEquals(world.service.documents.sorted, chunks(Titles.map(_._2)*))
+    } yield ()
+    for {
+      _ <- IO(world.service.serve(First))
+      _ <- earlier
+      _ = assertEquals(world.service.documents.sorted, chunks(Titles.map(_._2)*))
+      _ <- serving(world, config, Unwatched, T1).use { server => for {
+        lines <- server.lines; _ = assertEquals(lines, List(ManifestEvent.Adopted(None, stated).line))
+        adoptions <- world.store.adoptions; _ = assertEquals(adoptions, List(AdoptedManifest(stated, ManifestSource.Declared, T1)))
+        _ <- settled(server)
+      } yield () }
+      _ <- serving(world, reported(world), Unwatched, T2).use { server => for {
+        lines <- server.lines; _ = assertEquals(lines, List(ManifestEvent.Kept(First.id).line))
+        adoptions <- world.store.adoptions; _ = assertEquals(adoptions, List(AdoptedManifest(stated, ManifestSource.Declared, T1)))
+        _ <- settled(server)
+      } yield () }
+    } yield ()
+  }
+
+  check("the first start of this release with a reported identity on such a store adopts the manifest its service reports, of the space the index was built under, and embeds nothing") { world =>
+    val config = reported(world)
+    val profile = RetrievalProfile(First.space, config.policy.id)
+    for {
+      _ <- IO(world.service.serve(First))
+      // The index as an earlier release left it: its sources target the profile, and one of them is published.
+      storage = world.store.open(config.policy, Some(profile), indexing)
+      _ <- storage.migrate(Activity) *> storage.initializeProjection *> Titles.traverse_((key, title) => storage.items.commit(op(key, document = doc(title)), Alice, Now))
+      claim <- storage.background.claim(30, Now).map(_.getOrElse(fail("the first item has a job")))
+      _ <- storage.background.unit { index => index.accept(claim, 0, claim.chunks.map(chunk => ControlledEmbedding.vector(ControlledEmbedding.DocumentPrefix + chunk.text, 3))); index.publish(claim) }
+      _ <- serving(world, config, Unwatched, T1).use { server => for {
+        lines <- server.lines; _ = assertEquals(lines, List(ManifestEvent.Adopted(None, First).line))
+        adoptions <- world.store.adoptions; _ = assertEquals(adoptions, List(AdoptedManifest(First, ManifestSource.Reported, T1)))
+        // What was published is served, and only the two jobs that release left are done.
+        _ <- ranked(server, RetrievalMode.Semantic, Set(claim.sourceId), 2L, First)
+        jobs <- server.drained; _ = assertEquals(jobs, 2)
+        _ <- ranked(server, RetrievalMode.Semantic, Titles.map(_._1).toSet, 0L, First)
+        _ = assertEquals(world.service.documents.sorted, chunks(Titles.map(_._2).filterNot(_ == Titles.find(_._1 == claim.sourceId).get._2)*))
+      } yield () }
+    } yield ()
+  }
+
   check("the switch of a deployment from a declared identity to a reported one with the same values embeds nothing: the start keeps the manifest, records nothing, queues no job and computes no vector, and binds the manifest the service reports") { world =>
     for {
       _ <- IO(world.service.serve(First))
