@@ -40,6 +40,8 @@ class ModelRecorderTest extends munit.FunSuite {
       "embedding/documents/input_tokens" -> Reading.of(series(documents,CallMeasure.InputTokens),7),
       "embedding/documents/usage_calls" -> Reading.of(series(documents,CallMeasure.UsageCalls),1),
       "embedding/documents/in_flight_max" -> Reading.of(series(documents,CallMeasure.InFlightMax),1),
+      "embedding/documents/ended_max" -> Reading.of(series(documents,CallMeasure.EndedMax),1),
+      "embedding/all/ended_max" -> Reading.of(Series.ended(ModelRole.Embedding),1),
       "embedding/documents/wait" -> Reading(series(documents,CallMeasure.Wait),1,3000,Vector.fill(5)(0L):+1L),
       "embedding/documents/request" -> Reading(series(documents,CallMeasure.Request),1,250000,Vector.fill(24)(0L):+1L),
       "embedding/documents/total" -> Reading(series(documents,CallMeasure.Total),1,253000,Vector.fill(25)(0L):+1L)))
@@ -77,19 +79,21 @@ class ModelRecorderTest extends munit.FunSuite {
       recorder.embedding.call(EmbeddingPurpose.Query).flatMap(_.ended(EmbeddingCallEnd.Failed(code))).unsafeRunSync()
     }
     val drained=recorder.drain()
-    assertEquals(numbers(drained),ten.map(code => s"embedding/queries/failed/$code" -> 1L).toMap+("embedding/queries/failed/other" -> others.size.toLong))
+    assertEquals(numbers(drained),ten.map(code => s"embedding/queries/failed/$code" -> 1L).toMap+("embedding/queries/failed/other" -> others.size.toLong)+
+      ("embedding/queries/ended_max" -> (ten.size+others.size).toLong)+("embedding/all/ended_max" -> (ten.size+others.size).toLong))
     // What a reading names is a series of the set, whatever code the call was told with.
     assert(drained.readings.forall(reading => Series.all.exists(_ eq reading.series)))
     assert(!Series.all.exists(_.name.contains("controlled")))
     assertEquals(recorder.faults,0L)
   }
-  test("Recorder: the set of series is closed: eighty-seven names, twenty-one for each embedding pair, twenty for each annotation pair, four of the index and the recorder's") {
-    assertEquals(Series.all.size,87)
-    assertEquals(Series.all.map(_.name).distinct.size,87)
-    assertEquals(Series.all.count(_.name.startsWith("embedding/documents/")),21)
-    assertEquals(Series.all.count(_.name.startsWith("embedding/queries/")),21)
-    assertEquals(Series.all.count(_.name.startsWith("annotation/annotation/")),20)
-    assertEquals(Series.all.count(_.name.startsWith("annotation/mcp-test/")),20)
+  test("Recorder: the set of series is closed: ninety-three names, twenty-two for each embedding pair, twenty-one for each annotation pair, one for each role, four of the index and the recorder's") {
+    assertEquals(Series.all.size,93)
+    assertEquals(Series.all.map(_.name).distinct.size,93)
+    assertEquals(Series.all.filter(_.name.contains("/all/")).map(_.name),List("embedding/all/ended_max","annotation/all/ended_max"))
+    assertEquals(Series.all.count(_.name.startsWith("embedding/documents/")),22)
+    assertEquals(Series.all.count(_.name.startsWith("embedding/queries/")),22)
+    assertEquals(Series.all.count(_.name.startsWith("annotation/annotation/")),21)
+    assertEquals(Series.all.count(_.name.startsWith("annotation/mcp-test/")),21)
     assertEquals(ModelPair.values.toList.flatMap(pair => List(CallMeasure.Wait,CallMeasure.Request,CallMeasure.Total).map(series(pair,_).name)).count(Series.named(_).nonEmpty),12)
     assertEquals(Series.all.takeRight(5).map(_.name),List("index/sources","index/embedded","index/pending","index/failed","recorder/minute"))
     assertEquals(Series.call(ModelPair.Annotation,CallMeasure.Texts),None)
@@ -98,7 +102,7 @@ class ModelRecorderTest extends munit.FunSuite {
     Series.all.foreach(series => assert(Series.named(series.name).exists(_ eq series)))
     assertEquals(Series.named("embedding/documents/failed/stale-claim"),None)
     assertEquals(Series.all.map(_.kind).groupBy(identity).view.mapValues(_.size).toMap,
-      Map(SeriesKind.Counter -> 66,SeriesKind.ProcessGauge -> 4,SeriesKind.Histogram -> 12,SeriesKind.StoreGauge -> 4,SeriesKind.Presence -> 1))
+      Map(SeriesKind.Counter -> 66,SeriesKind.ProcessGauge -> 10,SeriesKind.Histogram -> 12,SeriesKind.StoreGauge -> 4,SeriesKind.Presence -> 1))
   }
   test("Recorder: a call that leaves the queue, a cancelled call and a failed call have neither a request time nor a total; a call's wait is observed when it gets its slot, whatever ends it") {
     val clock=new Moved; val recorder=new ModelRecorder(clock)
@@ -108,8 +112,8 @@ class ModelRecorderTest extends munit.FunSuite {
     completed(recorder,clock,2.millis,9.seconds,EmbeddingCallEnd.Failed(Some("model-timeout")))
     completed(recorder,clock,Duration.Zero,7.seconds,EmbeddingCallEnd.Cancelled)
     val drained=held(recorder.drain())
-    assertEquals(drained.keySet,Set("embedding/documents/cancelled","embedding/documents/failed/model-timeout","embedding/documents/in_flight_max","embedding/documents/wait"))
-    assertEquals(drained("embedding/documents/cancelled").value,2L)
+    assertEquals(drained.keySet,Set("embedding/documents/cancelled","embedding/documents/failed/model-timeout","embedding/documents/in_flight_max","embedding/documents/ended_max","embedding/all/ended_max","embedding/documents/wait"))
+    assertEquals((drained("embedding/documents/cancelled").value,drained("embedding/documents/ended_max").value,drained("embedding/all/ended_max").value),(2L,3L,3L))
     assertEquals(drained("embedding/documents/wait"),Reading(series(documents,CallMeasure.Wait),2,2000,Vector(1L,0L,0L,0L,1L)))
   }
   test("Recorder: the greatest number in flight is of the minute: it starts each minute at the calls that are in flight then, and a minute without a call in flight has no reading of it") {
@@ -191,10 +195,31 @@ class ModelRecorderTest extends munit.FunSuite {
     assertEquals(sum("embedding/documents/wait"),made)
     assertEquals(sum("embedding/documents/request"),made)
     assertEquals(sum("embedding/documents/total"),made)
+    // The calls that ended in each drain's span add up to the calls made, too.
+    assertEquals(sum("embedding/documents/ended_max"),made)
+    assertEquals(sum("embedding/all/ended_max"),made)
     // Every reading of every drain is one a store takes, and nothing is in flight at the end.
     assert(drains.flatMap(_.readings).forall(_.wellFormed))
     assertEquals(numbers(recorder.drain()).get("embedding/documents/in_flight_max"),None)
     assertEquals(recorder.faults,0L)
+  }
+  test("Recorder: the calls that ended in a minute are counted for each pair and for each role's pairs together, whichever way they ended; a minute without an ended call has neither") {
+    val clock=new Moved; val recorder=new ModelRecorder(clock)
+    def ended(purpose: EmbeddingPurpose,end: EmbeddingCallEnd): Unit = recorder.embedding.call(purpose).flatMap(call => call.queued *> call.started *> call.left *> call.ended(end)).unsafeRunSync()
+    def figures(): Map[String,Long] = numbers(recorder.drain()).view.filterKeys(_.endsWith("ended_max")).toMap
+    // A minute of three calls of documents and one of queries, then one of one and five: the role's figure of each is the sum.
+    List(EmbeddingCallEnd.Completed(1,4,None),EmbeddingCallEnd.Cancelled,EmbeddingCallEnd.Failed(None)).foreach(ended(EmbeddingPurpose.Document,_))
+    ended(EmbeddingPurpose.Query,EmbeddingCallEnd.Completed(1,4,None))
+    assertEquals(figures(),Map("embedding/documents/ended_max" -> 3L,"embedding/queries/ended_max" -> 1L,"embedding/all/ended_max" -> 4L))
+    ended(EmbeddingPurpose.Document,EmbeddingCallEnd.Cancelled)
+    (1 to 5).foreach(_ => ended(EmbeddingPurpose.Query,EmbeddingCallEnd.Failed(Some("model-busy"))))
+    assertEquals(figures(),Map("embedding/documents/ended_max" -> 1L,"embedding/queries/ended_max" -> 5L,"embedding/all/ended_max" -> 6L))
+    // A call that is in flight has not ended.
+    val held=recorder.embedding.call(EmbeddingPurpose.Query).unsafeRunSync()
+    (held.queued *> held.started).unsafeRunSync()
+    assertEquals(figures(),Map.empty[String,Long])
+    recorder.annotation(AnnotationPurpose.McpTest).flatMap(_.ended(AnnotationCallEnd.Cancelled)).unsafeRunSync()
+    assertEquals(figures(),Map("annotation/mcp-test/ended_max" -> 1L,"annotation/all/ended_max" -> 1L))
   }
   test("Recorder: the calls of the annotation model are of their own pairs, with the tokens of the prompt and of the completion and no texts") {
     val clock=new Moved; val recorder=new ModelRecorder(clock)
@@ -207,9 +232,9 @@ class ModelRecorderTest extends munit.FunSuite {
     call(AnnotationPurpose.McpTest,AnnotationCallEnd.Cancelled)
     assertEquals(numbers(recorder.drain()),Map(
       "annotation/annotation/completed" -> 3L,"annotation/annotation/input_tokens" -> 1200L,"annotation/annotation/usage_calls" -> 1L,
-      "annotation/annotation/output_tokens" -> 340L,"annotation/annotation/in_flight_max" -> 1L,"annotation/annotation/wait" -> 3L,
+      "annotation/annotation/output_tokens" -> 340L,"annotation/annotation/in_flight_max" -> 1L,"annotation/annotation/ended_max" -> 3L,"annotation/annotation/wait" -> 3L,
       "annotation/annotation/request" -> 3L,"annotation/annotation/total" -> 3L,"annotation/mcp-test/failed/model-http" -> 1L,"annotation/mcp-test/cancelled" -> 1L,
-      "annotation/mcp-test/in_flight_max" -> 1L,"annotation/mcp-test/wait" -> 2L))
+      "annotation/mcp-test/in_flight_max" -> 1L,"annotation/mcp-test/ended_max" -> 2L,"annotation/mcp-test/wait" -> 2L,"annotation/all/ended_max" -> 5L))
   }
   test("Recorder: a mark never fails: a clock that throws, a clock that runs backwards, a number below zero and a mark after the end are counted as faults, and the calls in flight stay right") {
     val clock=new Moved; val recorder=new ModelRecorder(clock)
@@ -220,7 +245,7 @@ class ModelRecorderTest extends munit.FunSuite {
     (blind.queued *> blind.started *> blind.ended(EmbeddingCallEnd.Completed(1,4,None))).unsafeRunSync()
     clock.broken=false
     assertEquals(recorder.faults,2L)
-    assertEquals(numbers(recorder.drain()),Map("embedding/documents/completed" -> 1L,"embedding/documents/texts" -> 1L,"embedding/documents/bytes" -> 4L))
+    assertEquals(numbers(recorder.drain()),Map("embedding/documents/completed" -> 1L,"embedding/documents/texts" -> 1L,"embedding/documents/bytes" -> 4L,"embedding/documents/ended_max" -> 1L,"embedding/all/ended_max" -> 1L))
     // A clock that runs backwards between two marks: the duration is lost, the slot is counted and given back.
     val backwards=marks
     (backwards.queued *> IO(clock.pass(Duration.Zero-1.second)) *> backwards.started *> IO(clock.pass(Duration.Zero-1.second)) *> backwards.ended(EmbeddingCallEnd.Completed(1,4,None))).unsafeRunSync()
@@ -240,7 +265,7 @@ class ModelRecorderTest extends munit.FunSuite {
     val twice=marks
     (twice.ended(EmbeddingCallEnd.Cancelled) *> twice.ended(EmbeddingCallEnd.Cancelled) *> twice.queued *> twice.started).unsafeRunSync()
     assertEquals(recorder.faults,10L)
-    assertEquals(numbers(recorder.drain()),Map("embedding/documents/cancelled" -> 1L))
+    assertEquals(numbers(recorder.drain()),Map("embedding/documents/cancelled" -> 1L,"embedding/documents/ended_max" -> 1L,"embedding/all/ended_max" -> 1L))
   }
   test("Recorder: a drain leaves out a reading whose number is beyond what a reading may hold, counts it as a fault, and gives every other reading") {
     val clock=new Moved; val recorder=new ModelRecorder(clock)
@@ -249,7 +274,7 @@ class ModelRecorderTest extends munit.FunSuite {
     completed(recorder,clock,Duration.Zero,1.second,EmbeddingCallEnd.Completed(2,1,Some(Long.MaxValue)))
     val drained=numbers(recorder.drain())
     // The bytes are beyond the greatest number; the tokens, added, are beyond a Long.
-    assertEquals(drained.keySet,Set("embedding/documents/completed","embedding/documents/texts","embedding/documents/usage_calls","embedding/documents/in_flight_max",
+    assertEquals(drained.keySet,Set("embedding/documents/completed","embedding/documents/texts","embedding/documents/usage_calls","embedding/documents/in_flight_max","embedding/documents/ended_max","embedding/all/ended_max",
       "embedding/documents/wait","embedding/documents/request","embedding/documents/total"))
     assertEquals(recorder.faults,2L)
     completed(recorder,clock,Duration.Zero,1.second,EmbeddingCallEnd.Completed(1,ModelReadings.MaxValue,None))
@@ -324,8 +349,8 @@ class ModelRecorderTest extends munit.FunSuite {
       assertEquals(intercept[RetrievalError](client.documents(List.fill(5)("one")).unsafeRunSync()).code,"invalid")
       val drained=held(recorder.drain())
       assertEquals(drained.view.mapValues(_.value).toMap,Map("embedding/queries/completed" -> 1L,"embedding/queries/texts" -> 1L,"embedding/queries/bytes" -> 9L,
-        "embedding/queries/input_tokens" -> 4L,"embedding/queries/usage_calls" -> 1L,"embedding/queries/in_flight_max" -> 1L,"embedding/queries/wait" -> 1L,
-        "embedding/queries/request" -> 1L,"embedding/queries/total" -> 1L,"embedding/documents/failed/invalid" -> 1L))
+        "embedding/queries/input_tokens" -> 4L,"embedding/queries/usage_calls" -> 1L,"embedding/queries/in_flight_max" -> 1L,"embedding/queries/ended_max" -> 1L,
+        "embedding/queries/wait" -> 1L,"embedding/queries/request" -> 1L,"embedding/queries/total" -> 1L,"embedding/documents/failed/invalid" -> 1L,"embedding/documents/ended_max" -> 1L,"embedding/all/ended_max" -> 2L))
       assertEquals((drained("embedding/queries/request").total,drained("embedding/queries/total").total),(80000L,80000L))
       clock.broken=true
       assertEquals(client.query("two").unsafeRunSync(),List(1.0,0.0,0.0))

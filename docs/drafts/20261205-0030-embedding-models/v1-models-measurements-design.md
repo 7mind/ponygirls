@@ -1,9 +1,9 @@
-# Unit V1: the models' measurements, their stored history and the answer `/api/models/v1`: design (part A)
+# Unit V1: the models' measurements, their stored history and the answer `/api/models/v1`: design
 
 Design note of 2026-12-05 (part A), corrected for the coordinator's rulings and the owner's answer (section 11) as
-the parts they concern were built: step B1 built sections 1, 2, 3.3, 3.5, 3.6 and 4 (the request path, the recorder,
-the writer loop, the port with its memory store); the PostgreSQL store and the answer (3.2, 5) are step B2 and stand
-as first written. Written from the code of the worktree at `d30bbd257` (the files and lines named are of that
+the parts they concern were built: step B1 built the request path, the recorder, the writer loop and the port with
+its memory store; step B2 the PostgreSQL store, the adapter's migration and the answer. The ClickHouse store (3.2)
+is a later unit's and stands as first written. Written from the code of the worktree at `d30bbd257` (the files and lines named are of that
 commit), the design's sections 2.6 and 6, and the data of the mockups (`build.py`), read for the facts the view
 needs. Marks: **[C]** read in that code by the author, with file and line; **[M]** measured for this note on a
 scratch PostgreSQL (section 9); **[I]** inferred. Everything else is a proposal. Section 8 lists every choice this
@@ -30,13 +30,15 @@ is counted in the minute in which it ended. Role and purpose are one of four pai
 | `…/input_tokens`, `…/usage_calls` | counter | all | tokens the provider reported for completed calls; the calls that reported |
 | `…/output_tokens` | counter | annotation | completion tokens, reported likewise |
 | `…/in_flight_max` | gauge of a process | all | the most calls that held a running slot at one moment of the minute (from `started` to `left`, 2.2) |
+| `…/ended_max` | gauge of a process | all | the calls that ended in the minute, whichever way; a point of several minutes and an hour's row hold the busiest minute's |
+| `<role>/all/ended_max` | gauge of a process | – (one a role) | the same for the role's pairs together: the busiest minute of a role is the highest of the minutes' sums, which the pairs' highest minutes do not give |
 | `…/wait` | histogram | all | from admission to the running slot, of every call that got one |
 | `…/request` | histogram | all | from the running slot to the end, of completed calls |
 | `…/total` | histogram | all | from admission to the end, of completed calls: the time the Latency chart shows |
 | `index/sources`, `index/embedded`, `index/pending`, `index/failed` | gauge of the store | – | 1.4 |
 | `recorder/minute` | presence | – | written by every recording process for every minute; value: the seconds its readings cover |
 
-- 21 names for each embedding pair, 20 for each annotation pair, 4 of the index, 1 of the recorder: 87 names,
+- 22 names for each embedding pair, 21 for each annotation pair, 2 of the roles, 4 of the index, 1 of the recorder: 93 names,
   enumerated in code (`Series.all`); a series is a value of that set and of nothing else, so another name cannot
   be written, and one that a store holds fails its read (section 4).
 - A failed or cancelled call is in no size and in neither `request` nor `total`: its time is its deadline's or
@@ -237,20 +239,35 @@ a histogram's counts, else empty. Each number is 0 to 2^40 (no sum of 30 days ov
 the recording process, 22 characters of base64url for 128 random bits, drawn where the process wires its recorder
 and passed in (`ModelReadingsWriter.drawWriter`). A writer id names no host, address or account; no answer holds
 it. Beside the minutes a store holds a row for each settled hour and series, `(namespace, hour, series)`, without a
-writer (3.6): what the hour's minutes of all writers come to, each kind in its own way (section 4).
+writer (3.6): what the hour's minutes of all writers come to, each kind in its own way (section 4). And a row for
+each adoption a process ran under, `(namespace, manifest id, the adoption's time)`: the minute and the four numbers
+of the last reading of the index that was written under it. It is never expired and never settled: what the index
+held under a model stays when the model is replaced, which is the answer's `earlier[].embedded` (the owner's third
+point). A column of the ledger was rejected (the ledger is the shared class under Chronicle's own table too, and
+the number is a reading of the index over time, not a fact of the adoption), and so were the hours' rows (kept 30
+days: an adoption replaced earlier would lose its count).
 
 ### 3.2 The three stores
 
-- **PostgreSQL**, the shared adapter's fifth migration (`Schema.v5` beside `v4`, `PostgresRetrieval.scala:551-555`
-  **[C]**; a binary of an earlier release checks only the versions it knows, `:563-568`):
-  `CREATE TABLE pony_retrieval_model_minutes(namespace text NOT NULL,minute bigint NOT NULL,writer text NOT NULL,
-  series text NOT NULL,value bigint NOT NULL,total bigint NOT NULL,buckets bigint[] NOT NULL,
-  PRIMARY KEY(namespace,minute,writer,series));` through `PostgresModelReadings(table, namespace)`, which has `on(c)`
-  and `units(transactions)` and offers `definition(table)`, as the ledger does
-  (`PostgresManifestLedger.scala:61-74,117-120`).
+- **PostgreSQL** (step B2), the shared adapter's fifth migration (`Schema.v5`), three tables, through
+  `PostgresModelReadings(tables, namespace)`, which has `on(c)` and `units(transactions)` and offers
+  `definition(tables)`, as the ledger does:
+  - `pony_retrieval_model_minutes(namespace, minute, writer, series, value, total, buckets bigint[])`, key
+    `(namespace, minute, writer, series)`;
+  - `pony_retrieval_model_hours(namespace, hour, series, value, greatest, minutes, total, buckets bigint[])`, key
+    `(namespace, hour, series)`. Each number of an hour has a column of its own: `value` is a counter's sum, a
+    histogram's observations, the last reading of a gauge of the store, the presence's seconds; `greatest` a
+    gauge's greatest reading; `minutes` the presence's minutes; a column a kind does not use is 0 or empty, and a
+    row that says otherwise fails its read;
+  - `pony_retrieval_model_adoptions(namespace, id, adopted_at, minute, sources, embedded, pending, failed)`, key
+    `(namespace, id, adopted_at)`.
+  A read brings a range together in the database, in two statements (every series; the histograms' counts), and
+  checks every row in the statement that reads it. `settle` takes an advisory lock of two keys, looks for a row of
+  the hour and inserts what a read of its sixty minutes as one point answers. A unit that only reads tightens the
+  transaction's statement timeout to the deadline its caller gives (`ModelReadingsStore.read(deadline)`).
 - **Chronicle** can use the shared store: it depends on `retrievalPostgres` (`build.sbt:326`) and keeps its ledger so
-  (`EmbeddingLedger`, `EmbeddingIdentity.scala:35-38`, migration 037). Its own tables from the shared definitions
-  with `IF NOT EXISTS`, in a migration of the mounting unit's, which takes whatever number is free when that unit
+  (`EmbeddingLedger`, `EmbeddingIdentity.scala:35-38`, migration 037). Its own three tables from the shared definition
+  (`PostgresModelReadings.definition`), in a migration of the mounting unit's, which takes whatever number is free when that unit
   is built (ruled: no number is written for it here), listed in `PostgresLifecycle.scala:176-177`. No table of its
   own design is needed. Its ClickHouse storage keeps no ledger (U6, ruling 7.2) and gets nothing.
 - **ClickHouse engine** (Haystack and Blabber can run on it, `haystack/…/Main.scala:128-132`,
@@ -287,7 +304,7 @@ other loops, section 6); `migrate` and the other one-shot commands have none.
   backlog below if the store was down. What the recorder held is in the backlog from the
   moment it is drained, so a stop while the probe is asked loses nothing.
 - **A store outage**: a minute that could not be written waits in memory, at most `MaxBacklogMinutes` (10), each at
-  most 87 readings; the oldest is dropped for a newer one, counted, and logged with the number dropped (the failed
+  most 93 readings; the oldest is dropped for a newer one, counted, and logged with the number dropped (the failed
   write is logged by the store's code). A dropped minute has no `recorder/minute`: the gap is a gap. A unit whose
   outcome the store did not tell is written again; `conflict` then says the minute is stored (section 4). A
   `conflict` at a minute's first write (another process under the same writer id, which no draw gives) and an
@@ -299,6 +316,12 @@ other loops, section 6); `migrate` and the other one-shot commands have none.
   its start it settles the due hours from the first kept minute on (at most 72 calls, each a unit of work; an hour
   that is settled is left as it is). A settling that fails is logged and made again in the next pass.
 - **The retention** (O2, O3): 3.5.
+- **The adoption** (step B2): the loop is given the adoption of the manifest its process is bound to, as the
+  ledger gave it at the start (`AdoptionKey`: the manifest's id and the adoption's time; absent for a service
+  without an embedding block). In the unit of work of every minute that has a reading of the index it keeps that
+  reading as the last one under the adoption (`recordIndex`: a later minute replaces an earlier one, never the
+  reverse, so two processes under one adoption leave the later minute's). A process that is bound unverified, or
+  holds, writes under its bound manifest's adoption all the same: the index it reads is the one built with it.
 - **Clock.** Durations are of the monotonic clock; the minute is the wall clock's when the loop drains. A writer
   never writes a minute at or before the last one it wrote: after a step backwards it keeps accumulating (the cells
   are of fixed size) and writes when the clock has passed that minute, and that `recorder/minute` says how many
@@ -316,15 +339,21 @@ other loops, section 6); `migrate` and the other one-shot commands have none.
 
 | | rows a minute | rows a day | bytes a day | 30 days |
 |---|---:|---:|---:|---:|
-| Upper bound **[M]**: one Chronicle process, every minute busy in all four pairs | 39 | 56,160 | 20.3 MiB | 609 MiB |
+| Upper bound of part A **[M]**: one Chronicle process, every minute busy in all four pairs | 39 | 56,160 | 20.3 MiB | 609 MiB |
 | Another service, every minute busy in both purposes **[I]** | 21 | 30,240 | about 10 MiB | about 290 MiB |
 | An idle service (the recorder's row and the index's four) **[I]** | 5 | 7,200 | about 2 MiB | about 57 MiB |
 
-Measured on PostgreSQL with the table of 3.2, heap and primary key together: a scalar row 132 bytes and a
-histogram row of 36 counts 429 bytes in the heap, the primary key 37 % of the total. The measured rows hold three
-histograms a pair, as 1.1 now has them (`wait`, `request`, `total`). The other two
-lines are computed from the measured row sizes. ClickHouse was not measured (the engine's own count, 512 bytes a
-row version and its text, `Rows.scala:45-48`, is not what a compressed part takes).
+Measured in part A on PostgreSQL with a table of the minutes' columns, heap and primary key together: a scalar row
+132 bytes and a histogram row of 36 counts 429 bytes in the heap, the primary key 37 % of the total. The other two
+lines are computed from the measured row sizes. With the series added since (the third histogram was in those rows;
+`ended_max` and the roles' two are scalars) the first line is 45 rows a minute, about 23 MiB a day.
+
+Measured in step B2 on the built tables, at a bound no service reaches (section 9: every one of the 93 series in
+every minute, written by two processes) **[M]**: 2 days of minutes are 535,680 rows, 97 MiB of heap and 95 MiB of
+primary key (358 bytes a row together: the key's four columns are half of it); 30 days of hours are 66,960 rows,
+11 MiB and 9 MiB. With the retention of 3.5 that is what the store of a service of two processes holds at most: about 212 MiB.
+ClickHouse was not measured (the engine's own count, 512 bytes a row version and its text, `Rows.scala:45-48`, is
+not what a compressed part takes).
 
 ### 3.5 Retention
 
@@ -338,9 +367,10 @@ hours of 30 days 9 MiB.
   `expireHours` with the two bounds, at most `ExpiryStepsAPass` (20) such units a pass, and again in the passes
   that follow while the store says that more is left. An expiry that fails is logged and made again in the next
   pass.
-- **PostgreSQL** (step B2): `DELETE … WHERE (namespace,minute,writer,series) IN (SELECT … WHERE namespace=? AND
-  minute<? ORDER BY minute LIMIT 5000)`, bounded as Chronicle bounds its removals (`PostgresMaintenance.scala:17-21`).
-  24 to 27 ms a statement, a day of the upper bound in 12 statements, 0.4 ms when nothing is older **[M]**.
+- **PostgreSQL** (step B2): one `DELETE` of whole minutes, those before the bound among the first 60 minutes from
+  the oldest stored one (hours: 24), so that no minute is ever half forgotten, and one look whether a row before
+  the bound is left. An hour of minutes at section 9's bound (11,160 rows) takes 16 ms **[M]**; a day's expiry is
+  24 such calls, 20 in the first pass and 4 in the next.
 - **ClickHouse** (a later unit, O4): the engine deletes by writing a version (`Rows.scala:26-29`, `Units.scala:273`)
   into a table that keeps every version (`Tables.scala:18-31` **[C]**; the design's 2.2: "on ClickHouse nothing is
   collected at all"): removing a row frees no byte and adds a row version. The port's expiries are worded for a
@@ -355,7 +385,8 @@ ranges are not affordable for a page that a person opens, and a statement of tha
 not add beside a search. With rows of an hour (`…_model_hours`, `(namespace, hour, series)`, made from the stored
 minutes of all writers by one statement an hour: 14 ms; 28,080 rows and 9 MiB for 30 days) the same two reads take
 3 + 29 ms and 12 + 86 ms **[M]**. Ruled (O1): rows of an hour beside the minutes; the 7-day and 30-day ranges read
-hours only and end at the last settled hour, the 1-hour and 24-hour ranges read minutes.
+hours only and end at the last settled hour, the 1-hour and 24-hour ranges read minutes. The reads as built, at
+the bound of step B2: section 9.
 
 ## 4. The port and its contract
 
@@ -367,9 +398,11 @@ not repeated here). `ModelReadingsStore` (`unit`, and `read` for a unit that onl
 trait ModelHistory {                                              // what a unit that only reads may call
   def read(from: Long,until: Long,step: Int): List[Point]         // stored minutes, in points of `step` minutes
   def readHours(from: Long,until: Long,step: Int): List[Point]    // settled hours, in points of `step` hours
+  def lastIndex(of: List[AdoptionKey]): List[AdoptionReading]     // the last reading of the index under each
 }
 trait ModelReadings extends ModelHistory {
   def record(writer: String,minute: Long,readings: List[Reading]): Unit   // all or none; `invalid`; `conflict`
+  def recordIndex(adoption: AdoptionKey,minute: Long,index: IndexState): Unit  // kept unless a later minute's is
   def settle(hour: Long): Unit                                    // the hour's rows from its minutes, once
   def expireMinutes(before: Long): Boolean                        // true: more is left, call again
   def expireHours(before: Long): Boolean
@@ -392,8 +425,13 @@ trait ModelReadings extends ModelHistory {
   read as a minute, and what is lost is precision of a history, never anything a service works with.
 - Two expiries, because minutes and hours are kept for different times (3.5). After one, no call answers from what
   was recorded before it and lies before its bound; whether the store frees it is the store's (O4).
-- **What is stored is checked at every read**: a row the port did not write fails `read`, `readHours` or `settle`
-  with an `IllegalStateException` ("retrieval invariant"), and is neither left out nor read as zero.
+- **What is stored is checked at every read**: a row the port did not write fails `read`, `readHours`, `lastIndex`
+  or `settle` with an `IllegalStateException` ("retrieval invariant"), and is neither left out nor read as zero.
+- An adoption's reading (step B2): `recordIndex` keeps a reading of the index under an adoption unless one of that
+  minute or of a later one is kept; `lastIndex` answers those of the adoptions asked for, at most 64; neither an
+  expiry nor a settling touches them.
+- A unit that only reads is given a deadline (`ModelReadingsStore.read(deadline)`): a store bounds the unit's
+  statements by it where it has statements to bound.
 
 The contract suite, `ModelReadingsContractTest` in `shared/model-http/src/test/…/contract`, is run by a class for
 the memory store there (`MemoryModelReadingsContractTest`); step B2 adds PostgreSQL on the adapter's tables and on
@@ -425,73 +463,95 @@ first:
 13. `expireMinutes(b)`: minute `b − 1` is gone and minute `b` is there; while it answers true a further call
     forgets more; the hours and a neighbouring namespace keep everything; a second call changes nothing.
 14. `expireHours(b)` likewise, and the minutes keep everything.
+15. `recordIndex`: the latest minute's reading stays, whatever the order of the writes; one of the same minute
+    changes nothing; a unit that throws leaves none.
+16. `lastIndex`: another adoption's and another namespace's readings are not read; a manifest adopted anew is
+    another adoption; an adoption nothing was written under has none.
+17. Keys, minutes and states outside their bounds, a key asked twice and too many keys are `invalid`.
+18. Neither an expiry nor a settling touches the adoptions' readings.
+19. A reading of the index under an adoption that the port did not write fails the read that meets it.
 
 ## 5. The answer
 
 Shared code, `ModelsPlane` in `shared/model-http` (http4s, a settings object and a partial function of routes, as
-the account plane, `AccountPlane.scala:18-40,201` **[C]**). It is given: the readings' store; the binding's facts,
-`Option[(EmbeddingManifest, ManifestSource, IO[IdentityState])]` (three services have a `BoundEmbedding`;
-Chronicle has the three members on `EmbeddingIdentity`, `EmbeddingIdentity.scala:105-107`); the ledger's history as
-`Int => IO[List[AdoptedManifest]]` in a unit that only reads (on ClickHouse a `ManifestLedgerStore.unit` would
-wait in the writers' queue, `ClickHouseManifestLedger.scala:77-79`; no service reads `history` today); Chronicle's
-declared annotation model; a clock; and the mounting service's `authorized: Request[IO] => IO[Unit]`, `respond:
-(Status, Json) => Response[IO]` and `refused: String => Response[IO]`. `authorized` runs first and is not decided
-here. Two resources, both `GET`, no query, `Cache-Control: no-store`:
+the account plane, `AccountPlane.scala:18-40,201` **[C]**), as built in step B2. Its Scaladoc and the module's
+README state the answer member by member; this section keeps what was decided and why.
 
-**`/api/models/v1`** (memory, and one read of the ledger and of the last minute):
-
-- `version`: 1. `at`: the handler's clock.
-- `embedding`: `null` for a service without an embedding block (Blabber, and Haystack and Manure can run so:
-  `blabber/…/Config.scala:35`, `haystack/…/Main.scala:174-180`, `manure/…/Search.scala:257-265`). Else:
-  - `manifest`, of the binding: `id`, `model`, `revision`, `dimensions`, `normalization`, `queryPrefix` and
-    `documentPrefix` as truth values (present or not; the texts are not given), `details` (`null` for a declared
-    identity; else `name`, `weights`, `runtime`, `dtype`, `pooling`, `maxInputTokens`, `nativeDimensions`,
-    `matryoshka`);
-  - `source`: `reported` or `declared`;
-  - `identity`: `{state: "declared"}`, `{state: "verified", at}`, `{state: "unverified", since}` or
-    `{state: "changed", since, reported: <a manifest as above>}`. The hold is this state, with status 200;
-  - `adopted`: the ledger's current adoption, `{id, source, at}`, or `null`. Its id can differ from the binding's
-    (another process's start adopted, `EmbeddingService.scala:221-226`): both are given, neither is hidden;
-  - `earlier`: the adoptions before the current one, newest first, at most 20: `{manifest, source, from, until}`,
-    `until` being the next adoption's time as recorded. A member `embedded` of an entry is absent in version 1
-    (the owner's third point: O12).
-- `annotation`: absent but in Chronicle: `{model, revision, policy}`, declared. No `since`: nothing records it (O10).
-- `index`: `null` without an embedding block or before the first reading; else `{minute, sources, embedded,
-  pending, failed}`, the last stored reading.
-
-**`/api/models/v1/history/<range>`**, `<range>` one of `1h`, `24h`, `7d`, `30d`: 60 points of a minute, 288 of
-5 minutes, 168 of an hour, 180 of 4 hours.
-
-- `version`, `range`, `from`, `until`, `stepSeconds`; `covered`: for each point its recorded minutes (0: a gap).
-- `calls`: an entry for each pair that has a reading in the range, and one `all` for each role with two (their
-  histograms added before any percentile is taken): `role`, `purpose`, and one array a point of `completed`,
-  `cancelled`, `failed` (an object, only the names that occur), `texts`, `bytes`, `inputTokens`, `outputTokens`,
-  `usageCalls`, `inFlightMax`, and for `wait` and `request` each `count`, `p50`, `p95`, `p99` (microseconds; `null`
-  where a point has no observation); and `range`, the same members once for the whole range.
-- `index`: one array a point of `sources`, `embedded`, `pending`, `pendingMax`, `failed` (`null` in a gap).
-- `marks`: `{at, id}` for each adoption inside the range, from the ledger.
-
-Bounds: at most 288 points and 6 entries of at most 28 arrays, under 50,000 numbers; `MaxAnswerBytes` 2 MiB, held
-by a test on the largest answer. One read of the store with a deadline of its own (5 s proposed: on PostgreSQL a
-statement timeout set in the unit, on ClickHouse `SnapshotQuery.within`). Errors, fixed codes through `refused`:
-anything else under `/api/models/` is `not-found`; a query string `invalid`; a store that fails or runs out of its
-deadline `unavailable` (503); a stored row that fails its read `internal` (500) and one log line of fixed text.
-Never in an answer: an address, a credential or its file, an owner, an account, a text of a request or of an
-answer, a prefix's text, a vector, a failure's detail, a writer id.
+- **Inputs, each of a named type** (ruled): the readings' store; `ModelsBinding`, the binding's facts (the bound
+  manifest, its source, `IO[IdentityState]`, and `rebuilding: IO[Boolean]`), None for a service without an
+  embedding block; `AdoptionHistory`, the service's read of its ledger in a unit of its own that only reads (on
+  ClickHouse a `ManifestLedgerStore.unit` would wait in the writers' queue,
+  `ClickHouseManifestLedger.scala:77-79`); `AnnotationModel` (Chronicle's declared one); a clock; and
+  `ModelsPlaneSettings`, the mounting service's `authorized`, `respond`, `refused` and `report`. `authorized` runs
+  first and is not decided here: its failure is the request's outcome, and nothing was read.
+- **Two resources** (O11), both `GET`, no query, `Cache-Control: no-store`: `/api/models/v1` (the models in use: one
+  read of the ledger, one of the readings) and `/api/models/v1/history/<range>`, `<range>` one of `1h`, `24h`,
+  `7d`, `30d`: 60 points of a minute, 288 of 5 minutes, 168 of an hour, 180 of 4 hours.
+- **The prefixes are given as texts** (ruled), as the manifest states them; every text of a manifest reaches the
+  answer through the JSON writer, and a case holds that hostile texts decode to exactly themselves.
+- **The hold and a missing block are states of an answer of status 200**: `identity.state` is `declared`,
+  `verified`, `unverified` or `changed` (with the reported manifest beside the bound one); `embedding: null`.
+- **`adopted`** is the ledger's last adoption, whatever this process is bound to: another process's start may
+  have adopted since (`EmbeddingService.scala:221-226`); both ids are given, neither is hidden.
+- **`earlier`**: the adoptions before that one, the newest first, at most 20, each `{manifest, source, from,
+  until}`; `embedded` and `at` where the readings hold a reading of the index under that adoption (3.1), absent
+  where they hold none (an adoption made before this was recorded); `earlierTruncated: true` where the ledger
+  holds more. The current adoption's count is the live `index` member.
+- **`rebuilding`** (the view's A3): present and `true` while the mounting service says so; the plane derives
+  nothing for it. The three services of the shared index pass a constant false; Chronicle's comes from the unit
+  that performs a change.
+- **`index`**: the last stored reading among the last 60 minutes, with its minute, or null. The plane never
+  probes. For the services of the shared index `failed` is "returned by a failed attempt and waiting for its
+  retry" (O9); what a source is, is the service's probe's (O10).
+- **The shape of a range** (the view's A6): `from` and `until` are whole multiples of `stepSeconds` since the
+  epoch, `until` excluded, and the last point is the step that holds the answer's time: it may be partly
+  recorded, and `covered` says how many of its minutes are. `1h` and `24h` read minutes; `7d` and `30d` read
+  settled hours only, so their newest points are not covered until their hours are settled (O1).
+- **`calls`**: an entry for each pair that has a reading in the range, and one `all` for a role of which two
+  have: counters, `failed` by the names that occur, `inFlightMax` (a pair's only: the pairs' peaks were not at one
+  moment), and `wait`, `request`, `total` (O6) each with `count`, `p50`, `p95`, `p99`; `range`, the same once for
+  the whole range. A number is null in a gap and 0 where the point was recorded and nothing was counted.
+- **`range.busiest`** (the view's A2): the most calls that ended in one minute, `{calls, from, seconds}`, of
+  several the latest, null without one; read from `ended_max`, and for `all` from the role's own series. On `24h`
+  and `30d` a point is several rows, and the row is found by a second read of the winning point inside the same
+  unit of work. On the ranges read from hours the place is the hour (`seconds` 3600).
+- **`marks`** (the view's A5): the adoptions inside the range that replaced another, the oldest first. The plane
+  reads the ledger once, for 22 adoptions; an adoption is a mark when an older one came back behind it, so the
+  ledger's first is none.
+- **Percentiles** (1.3): the nearest rank in the added counts, placed linearly inside its bucket.
+- **Bounds**: at most 288 points, six entries and the arrays of an entry; `MaxAnswerBytes` 2 MiB, held by a case
+  on the largest answer, which also fits were every number the greatest a `Long` holds. Each resource reads the
+  readings in one unit of work that only reads, under `ReadDeadline` (5 s) as the store's statement timeout.
+- **Errors**, fixed codes through `refused`: anything else under `/api/models/` is `not-found`; a query string
+  `invalid`; a store that fails or runs out of its deadline `unavailable`; anything else that fails an answer
+  (a stored row that fails its read among it) `internal`, with one fixed line for the log.
+- **Never in an answer**: an address, a credential or its file, an owner, an account, a text of a request or of an
+  answer, a vector, a failure's detail, a writer id. **Not in version 1** (the view's A1, A4): during a hold, the
+  times of the last check and of the last match; a time since which the annotation model is in use.
+- **Example answers** (the view's A7): `shared/model-http/src/test/resources/models-answer-examples.json` holds
+  the exact answers of nineteen named cases; a case of the plane's suite builds each on each store and compares it
+  byte for byte in canonical printing. The names are a contract with the view's unit.
 
 ## 6. What each service must do (V3 to V6), and what this unit holds
 
-In this unit, under `shared/` but for the one fake of 2.2: the telemetry form as ruled and the client's change;
+In this unit, under `shared/` but for the one fake of 2.2 and the two lines of Blabber's tests that pin the
+adapter's migrations (section 11): the telemetry form as ruled and the client's change;
 `ModelRecorder` and the writer loop; the port with its memory store (step B1); the PostgreSQL store, the adapter's
 migration and the plane (step B2); their suites. Nothing is wired and no route is mounted. The ClickHouse store
 (O4) and the shared index's probe (O9) are units of their own. No service wires a retention or a settling: the
 writer loop keeps both (3.3, 3.5).
 
+Every mounting unit gives: the recorder where its clients are made; the writer loop with a drawn writer id, the
+adoption its start made or read (`AdoptionKey.of`) and its probe; the readings' store
+(`PostgresModelReadings(tables, namespace).units(transactions)`); and the plane with `ModelsBinding.of(bound,
+rebuilding)`, an `AdoptionHistory` over its ledger, and its settings.
+
 - **Chronicle (V3).** `Models.scala` (the marks and sizes of 2.4); `ChroniclePlugin.scala` (the recorder with a
-  writer id, the writer loop as a lifecycle beside `EpochMaintenance`, in both serve modes); a migration and its
-  line in `PostgresLifecycle.scala`, `native-image.properties`; the probe's statement (1.4) and the readings on a
-  lane that does not wait behind maintenance (`Database.scala:41-43`); a read of the ledger's history;
-  `Http.scala:177` (the route, with its authorization).
+  writer id, the writer loop as a lifecycle beside `EpochMaintenance`, in both serve modes); a migration of the
+  three tables and its line in `PostgresLifecycle.scala`, `native-image.properties`; the probe's statement (1.4)
+  and the readings on a lane that does not wait behind maintenance (`Database.scala:41-43`); a read of the
+  ledger's history; `rebuilding` from the unit that performs a change; `Http.scala:177` (the route, with its
+  authorization).
 - **Haystack (V4).** `EmbeddingStart.scala:47` (the recorder in place of `noop`); `storage/HaystackStorage.scala`
   and both storages (the readings' store and the ledger's history beside `IndexManifests`, `:97-101`);
   `Main.scala:225` (the loop in the `parTupled`); `http/Http.scala:146` (the route).
@@ -528,12 +588,22 @@ settling 11 minutes after an hour's end, the two deadlines of 5 s, minutes kept 
 | the retention (3.5) | `ModelReadingsWriterTest` | a start forgets exactly what is before the two bounds, twenty calls a pass, the rest in later passes; then nothing until the day changes; a failed expiry is made again |
 | an orderly stop loses nothing (3.3) | `ModelReadingsWriterTest` | a loop cancelled in a minute, and one cancelled while it asks its probe: what the recorder held is stored; a store that does not answer is given up after the stop's deadline, not before |
 | the port (4) | `ModelReadingsContractTest`, each store | the fourteen cases of section 4 |
-| the migration (3.2) | `PostgresModelReadingsTest` | the offered definition is, letter for letter, the fifth migration's statement; a store of four migrations gains the table and keeps its rows |
-| retention's bound (3.5) | the contract, and the PostgreSQL suite | 12,000 old rows: three bounded calls; a statement removes no more than its bound |
-| the answer's states (5) | `ModelsPlaneContract` | no block; declared; verified; unverified; changed (200, both manifests); the ledger ahead of the binding |
-| nothing forbidden in an answer (5) | `ModelsPlaneContract` | a manifest, a transport and a failure built from marked texts: no marked text but model, revision and details in any body |
-| percentiles (1.3, 5) | `ModelsPlaneContract` | known counts: `p50`, `p95`, `p99` of a point, of `all` (added first) and of the range; a point without calls is `null` |
-| bounds and errors (5) | `ModelsPlaneContract` | the largest answer within `MaxAnswerBytes`; a failing store 503; a planted row 500; `authorized` refusing before any read |
+| the migration (3.2) | `PostgresModelReadingsContractTest` | the offered definition is, letter for letter, the fifth migration's text; a database of four migrations gains the three tables and keeps its rows; the digest of the text as a literal (`PostgresManifestLedgerContractTest`) |
+| retention's bound (3.5) | the contract, and the PostgreSQL suite | a hundred and fifty old minutes: three calls, of sixty, sixty and thirty; fifty old hours likewise by twenty-four |
+| the store's rows and statements (3.2) | `PostgresModelReadingsContractTest` | the rows as stored, column by column; a row of an hour the store did not write, thirteen kinds; what is `invalid` is refused before any statement; two settlings of one hour; a record met by the key; the statement timeout of a read, and a read cancelled when its deadline has passed and not before |
+| the store is the port (4) | `PostgresModelReadingsContractTest`, `PostgresModelReadingsOwnTablesContractTest` | the nineteen cases of section 4 on the adapter's tables and on three tables of the caller's own |
+| the answer's states (5) | `ModelsPlaneContract`, each store | no block; the four states of the identity; an adoption of another id than the binding's; an index not read; `rebuilding` |
+| the texts of a manifest (5) | `ModelsPlaneContract` | a manifest of hostile texts: the body is valid JSON without a raw control character and decodes to exactly those texts |
+| earlier adoptions (5) | `ModelsPlaneContract` | A, B, A: each adoption its own count, one without a row; twenty-one adoptions and twenty-two; one key twice |
+| the shape of a range (5) | `ModelsPlaneContract` | five times of day and four ranges: multiples of the step, the last point holds the time; minutes against settled hours; a partly recorded last point |
+| numbers, gaps and roles (5) | `ModelsPlaneContract` | a recorded point without a call is 0 and a gap null; the members of an entry by its role; the range's sums; the index's arrays |
+| percentiles (1.3, 5) | `ModelsPlaneContract` | known counts: `p50`, `p95`, `p99` of a point, of `all` (added first) and of the range; a point without an observation is `null` |
+| the busiest minute (5) | `ModelsPlaneContract` | the purposes' busiest minutes differ and that of both is neither the greater nor the sum; the latest of two; a day's and a month's second read; none |
+| marks (5) | `ModelsPlaneContract` | the first adoption is no mark; the bounds of a range; thirty adoptions |
+| refusals (5) | `ModelsPlaneContract` | `authorized` refusing before any read; other paths and methods; a query; a store that fails; anything else, with its line; a planted row; `no-store` on each |
+| nothing forbidden in an answer (5) | `ModelsPlaneContract` | a writer's id, a namespace, a failure's text and a code that is none of the fixed ones are in no body and no line |
+| the bound of an answer (5) | `ModelsPlaneBoundsTest` | every series at the greatest number, two processes, every minute of a day: within `MaxAnswerBytes`, also with every number at nineteen digits |
+| the example answers (5) | `ModelsPlaneContract`, each store | each of the nineteen named answers, byte for byte against the file; the file's names and form |
 
 ## 8. Open, for the coordinator
 
@@ -598,6 +668,40 @@ sources, 90,000 generations and 100,000 jobs; and the readings' table with 30 da
 rows: 27 scalars and 12 histograms of 36 counts a minute). No production database was read. The host was under
 other load: the timings are of the order to expect, not a bound.
 
+### 9.1 The built store (step B2)
+
+A PostgreSQL 18.7 of the same development shell, in a directory of `mktemp` (256 MB of shared buffers, no parallel
+workers, `work_mem` at its default of 4 MB), stopped and deleted afterwards. One namespace on the adapter's tables
+as migration 5 creates them, at a bound no service reaches: **every one of the 93 series in every minute, by two
+writers, for 2 days** (535,680 rows; 12 of each 93 are histograms of 36 counts), written through the store as the
+writer loop writes them (a unit a minute and writer); **30 days of hours** (66,960 rows), the last 48 settled by
+the store from those minutes and the 28 days before copied from them. Times are of the store's own calls (JDBC and
+the assembly of the points included), seven runs each, the median with the least and the most; the plans are
+`auto_explain`'s of the same calls. The host's load average was 17 to 30: the times are of the order to expect on a
+busy host, not a bound. The whole measurement was run twice; these are the second run's, of the statements as
+committed.
+
+| Call | Time | Plan |
+|---|---|---|
+| a minute's write: `record` of 93 readings and `recordIndex` | 0.85 ms (95th of 200: 1.3); 7.5 ms as a transaction with a connection of its own (95th of 5,760: 9.7; most: 36) | a look by the primary key; one `INSERT` of 93 rows; one upsert |
+| `settle` of an hour (11,160 minute rows) | 78 ms (most: 104) | the read of 60 minutes as one point, one `INSERT` of 93 rows |
+| `history/1h` (60 points of a minute) | 89 ms (87 to 99) | bitmap scan of the primary key, 10,974 rows; sorts in memory; statements 34 and 39 ms |
+| `history/24h` (288 points of 5 minutes) | **1.64 s** (1.61 to 1.67) | sequential scan (267,282 of the table's rows are in the range); both sorts on disk (38 MB, 12 MB); 34,488 rows of counts opened into 1.24 million, their aggregate in five batches on disk (58 MB); statements 0.79 and 0.77 s |
+| `history/7d` (168 points of an hour) | 203 ms (183 to 255) | sequential scan of the hours, 15,531 rows; sort in memory; statements 52 and 83 ms |
+| `history/30d` (180 points of 4 hours) | 443 ms (415 to 461) | sequential scan of all hours, 66,774 rows; sort on disk (10 MB); statements 165 and 206 ms |
+| the summary's read (60 minutes one by one; 20 adoptions' readings) | 97 ms (90 to 107) | as `history/1h`; the adoptions by their key |
+| the second read for a busiest minute (5 minutes one by one) | 12 ms | by the primary key |
+| `expireMinutes`, an hour of minutes (11,160 rows) | 16 ms | by the primary key |
+
+**Against the deadline of 5 s**: every read meets it. The slowest is `history/24h`, 1.6 s at this bound on this
+host (1.9 s in the first run, under more load), a third of the deadline; it is also the range a view is likely to
+open first. Its cost is the rows in the range (a day is half of what is kept) and the histograms' counts, and both
+statements leave their work memory. A service writes a quarter to an eighth of these rows (3.4); the read was not
+measured at that size. One thing was done to make it cheaper, between the two runs: the statement of the counts
+opens only the rows that have counts (its scan gives 34,488 rows where it gave 267,282; the statement took 0.91 s
+before and 0.77 s after). Nothing else was tried: a table of five-minute rows, or counts kept as columns, would be
+another design.
+
 ## 10. Not established
 
 - Nothing was run on ClickHouse: the cost of its probe, of its minute's unit and of its reads, the bytes a row
@@ -608,7 +712,13 @@ other load: the timings are of the order to expect, not a bound.
 - Whether the served vLLM reports `usage` for an embedding answer: not observed.
 - Whether Haystack, Manure or Blabber run two serving processes on one store anywhere; the design holds for any
   number.
-- The account plane's contract suite was read at its head only. No test and no build was run for this note.
+- The account plane's contract suite was read at its head only. No test and no build was run for part A of this
+  note.
+- Step B2: the reads at the size of a real service, and under a service's own connection limits and concurrent
+  searches; the statements on a PostgreSQL whose database has another collation than `C` (the order of writers is
+  stated by `COLLATE "C"`, and the suites' database is of that collation anyway); Blabber's native-image test
+  (`blabber/server/tests-native/server.test.mjs`), whose pinned list of the adapter's migrations was changed and
+  not run.
 
 ## 11. Rulings
 
@@ -626,8 +736,13 @@ decided or changed one. "B1" and "B2": the step of part B that builds it.
 - **O9**: the shared index's probe is a unit of its own; the writer loop takes a probe as a constructor parameter; for the three services `failed` means "returned by a failed attempt and waiting for its retry", which the plane's comment says (B1; the comment B2).
 - **O10**: the four `index/` series are of whole sources for every service, and what a service counts as a source is its probe's, the mounting unit's (ruled as sessions for Chronicle in version 1; after the owner's answer, the pieces it embeds).
 - **O11**: two resources (B2).
-- **O12**: each of the owner's three points in one place, and the owner decided them: the figures are of the whole service, with no owner in any key (as built); every signed-in user may read, which is the mounting units' wiring of the plane's `authorized`; `earlier[].embedded` is a number where the ledger holds one and absent where it holds none, saved with the ledger's adoption row (the ledger's port is the coordinator's; B2).
+- **O12**: each of the owner's three points in one place, and the owner decided them: the figures are of the whole service, with no owner in any key (as built); every signed-in user may read, which is the mounting units' wiring of the plane's `authorized`; `earlier[].embedded` is a number where the readings hold one for that adoption and absent where they hold none (the ledger does not change: see "The count of an adoption" below; B2).
 - **The prefixes**: the answer gives the two prefixes as texts, as the manifest states them, and a case of the plane's suite proves the JSON with texts that need escaping (B2).
 - **Named types** for the plane's inputs: no tuple and no bare function where a small type says what it is (B2).
 - **The telemetry interface**: the form of 2.2, an end of one of three shapes; `ModelOutcome` leaves `shared/`; `noop` and the client's signatures stay; the recorder's entry for the annotation role has a closed end in the same manner (B1). Amended after the review of B1: one more mark, `left`, told inside the running slot's scope, so that the calls in flight never exceed the client's slots.
-- **Migration numbers**: the shared adapter's fifth migration holds both tables; no number is written for Chronicle's own tables, which are the mounting unit's (B2).
+- **Migration numbers**: the shared adapter's fifth migration holds the tables (three, with the adoptions'); no number is written for Chronicle's own tables, which are the mounting unit's (B2). Forced by it outside `shared/`, as ruled: the two places of Blabber that pin the adapter's migrations as "1,2,3,4" (`PostgresSearchSuite`, `tests-native/server.test.mjs`).
+- **The count of an adoption** (after the owner's answer; it replaces the change of the ledger's port): the readings' store keeps one row an adoption with the last reading of the index written under it; the writer loop takes its adoption as a parameter of a named type; the plane gives `earlier[].embedded` and `earlier[].at` (B2).
+- **From the view's design** (unit V2, seven points): `ended_max`, a series a pair, and `range.busiest`; `embedding.rebuilding`, an input of the plane; `marks` are the adoptions that replaced another; the shapes of `from`, `until`, the last point and `earlierTruncated`; two things named as not given in version 1; the example answers in one file that both suites read; nothing else of the view changes the answer (B2).
+- **`busiest` of `all`**: two more series, one a role (`embedding/all/ended_max`, `annotation/all/ended_max`), written by the recorder as the sum of the role's pairs of the minute, because a highest value of sums cannot be derived from the pairs' highest values (B2).
+- **Confirmed of step B1**: the recorder's entry for annotation calls with a closed end of its own; two expiries; the reads as a separate `ModelHistory`; `SettleLateness` 11 minutes, `StopDeadline` 5 s, `ExpiryStepsAPass` 20.
+- **After the reviews of step B1**: the mark `left`; the recorder's numbers saturate; the stop writes what waits first; no hour is settled while a minute of it waits in the loop; the probe is asked inside the loop's guard; the two cases of a call's deadline hold in every schedule.

@@ -5,8 +5,10 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import ponygirls.retrieval.*
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.duration.*
 
 /** A row that the port did not write, of one kind of fault each. */
 private[retrieval] enum PlantedRow {
@@ -29,6 +31,9 @@ private[retrieval] trait ReadingsBackend {
   /** Puts a row of `writer` at `minute` into the namespace's stored minutes that the port did not write, in the
     * store's own terms. False where the store cannot hold such a row. */
   def plant(namespace: String,writer: String,minute: Long,row: PlantedRow): Boolean
+  /** Puts a reading of the index under `adoption` at `minute` into the namespace's stored rows that the port did not
+    * write: one of its numbers is below zero. */
+  def plantIndex(namespace: String,adoption: AdoptionKey,minute: Long): Unit
 }
 /** The in-memory readings: rows of its own for each backend, and an expiry of three minutes or hours a call. A row
   * of another name cannot be held: a stored series is one of the set by its type. */
@@ -48,6 +53,7 @@ private[retrieval] final class MemoryReadingsBackend extends ReadingsBackend {
     planted.foreach(rows.plant(namespace,writer,minute,_))
     planted.nonEmpty
   }
+  def plantIndex(namespace: String,adoption: AdoptionKey,minute: Long): Unit = rows.plantIndex(namespace,adoption,minute,IndexState(1L,-1L,0L,0L))
 }
 /** A store held to its word that `work` runs once, as the ledger's `CountedStore`. */
 private[retrieval] final class CountedReadings(inner: ModelReadingsStore) extends ModelReadingsStore {
@@ -58,7 +64,7 @@ private[retrieval] final class CountedReadings(inner: ModelReadingsStore) extend
     }
   }
   def unit[A](work: ModelReadings => A): IO[A] = counted[ModelReadings,A](inner.unit)(work)
-  def read[A](work: ModelHistory => A): IO[A] = counted[ModelHistory,A](inner.read)(work)
+  def read[A](deadline: FiniteDuration)(work: ModelHistory => A): IO[A] = counted[ModelHistory,A](inner.read(deadline))(work)
   def failureCode(error: Throwable): Option[String] = inner.failureCode(error)
 }
 /** One namespace of a backend for one case, through the production seam. */
@@ -68,13 +74,15 @@ private[retrieval] final class ReadingsFixture(val backend: ReadingsBackend) {
   def open(): ModelReadingsStore = new CountedReadings(backend.store(namespace))
   val store: ModelReadingsStore = open()
   def unit[A](work: ModelReadings => A): A = store.unit(work).unsafeRunSync()
-  def read[A](work: ModelHistory => A): A = store.read(work).unsafeRunSync()
+  def read[A](work: ModelHistory => A): A = store.read(ReadingsFixtures.ReadDeadline)(work).unsafeRunSync()
   def record(writer: String,minute: Long,readings: Reading*): Unit = unit(_.record(writer,minute,readings.toList))
   /** The stored minutes `from` to `until` as points of one minute. */
   def minutes(from: Long,until: Long): List[Point] = read(_.read(from,until,1))
   /** The settled hours `from` to `until` as points of one hour. */
   def hours(from: Long,until: Long): List[Point] = read(_.readHours(from,until,1))
   def plant(writer: String,minute: Long,row: PlantedRow): Boolean = backend.plant(namespace,writer,minute,row)
+  def recordIndex(adoption: AdoptionKey,minute: Long,index: IndexState): Unit = unit(_.recordIndex(adoption,minute,index))
+  def lastIndex(of: AdoptionKey*): List[AdoptionReading] = read(_.lastIndex(of.toList))
   /** Another namespace of the same backend. */
   def beside(): ReadingsFixture = new ReadingsFixture(backend)
 }
@@ -96,6 +104,15 @@ private[retrieval] object ReadingsFixtures {
   /** A histogram of one observation of `micros` in the place `place`, and no other. */
   def spread(place: Int,micros: Long): Reading = Reading(waited,1L,micros,Vector.fill(place)(0L):+1L)
   def point(start: Long,series: Series,held: Aggregate): Point = Point(start,series,held)
+  /** What a case lets a statement of a read last: a case that is not about the deadline never comes near it. */
+  val ReadDeadline: FiniteDuration = 30.seconds
+  /** Adoptions as a ledger gives them: two manifests' ids, and times of whole microseconds. */
+  val adoptedAt: Instant = Instant.parse("2026-11-02T03:04:05.123456Z")
+  val modelA=AdoptionKey("a"*64,adoptedAt)
+  val modelB=AdoptionKey("b"*64,adoptedAt.plusSeconds(86400))
+  /** The first manifest adopted anew, later. */
+  val modelAAgain=AdoptionKey("a"*64,adoptedAt.plusSeconds(2*86400))
+  def state(embedded: Long): IndexState = IndexState(embedded+7,embedded,5L,2L)
 }
 
 /** The stored readings of the models, stated against the port ([[ModelReadings]] in the units of work of a
@@ -247,7 +264,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     other.record(first,minute,count(7))
     other.unit(_.settle(hour))
     assertEquals(f.hours(hour,hour+1),Nil)
-    assertEquals(f.open().read(_.read(minute,minute+1,1)).unsafeRunSync(),List(point(minute,completed,Count(1))))
+    assertEquals(f.open().read(ReadDeadline)(_.read(minute,minute+1,1)).unsafeRunSync(),List(point(minute,completed,Count(1))))
     assertEquals(f.open().unit(_.read(minute,minute+1,1)).unsafeRunSync(),List(point(minute,completed,Count(1))))
     // A unit reads what it wrote.
     assertEquals(f.unit { readings => readings.record(second,minute,List(count(2))); readings.read(minute,minute+1,1) },List(point(minute,completed,Count(3))))
@@ -364,6 +381,91 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     assertEquals(f.minutes(at(0),at(0)+1),List(point(at(0),completed,Count(1))))
     assertEquals(other.hours(hour,hour+1),List(point(hour,completed,Count(1))))
     List(ModelReadings.FirstHour-1,ModelReadings.LastHour+2).foreach(at => assertEquals(refused(f.unit(_.expireHours(at))),"invalid",at.toString))
+  }
+  test("MR: the reading of the index kept under an adoption is that of the latest minute, in whatever order the readings were written; one of the same minute changes nothing; a unit that throws leaves none") {
+    val f=fixture()
+    assertEquals(f.lastIndex(modelA),Nil)
+    intercept[IllegalStateException](f.unit { readings => readings.recordIndex(modelA,minute,state(1)); throw new IllegalStateException("controlled failure") })
+    assertEquals(f.lastIndex(modelA),Nil)
+    // Written in the order 5, 9, 7, 9, 2: the ninth minute's first reading is the one that stays.
+    List(5 -> 50L,9 -> 90L,7 -> 70L,9 -> 91L,2 -> 20L).foreach { (n,embedded) =>
+      f.recordIndex(modelA,minute+n,state(embedded))
+      assertEquals(f.lastIndex(modelA),List(AdoptionReading(modelA,minute+(if(n==5) 5 else 9),state(if(n==5) 50L else 90L))),n.toString)
+    }
+    // Another store object over the same rows, as another process of the service: its later minute replaces, its earlier one does not.
+    f.open().unit { readings => readings.recordIndex(modelA,minute+8,state(80)); readings.recordIndex(modelA,minute+10,state(100)) }.unsafeRunSync()
+    assertEquals(f.lastIndex(modelA),List(AdoptionReading(modelA,minute+10,state(100))))
+    // The two ends of the minutes and the greatest numbers are within the bounds.
+    val Max=ModelReadings.MaxValue
+    f.recordIndex(modelB,ModelReadings.FirstMinute,IndexState(Max,Max,Max,Max))
+    assertEquals(f.lastIndex(modelB),List(AdoptionReading(modelB,ModelReadings.FirstMinute,IndexState(Max,Max,Max,Max))))
+    f.recordIndex(modelB,ModelReadings.LastMinute,IndexState(0,0,0,0))
+    assertEquals(f.lastIndex(modelB),List(AdoptionReading(modelB,ModelReadings.LastMinute,IndexState(0,0,0,0))))
+  }
+  test("MR: an adoption's reading is its own: another adoption's and another namespace's are not read, a manifest adopted anew is another adoption, and an adoption nothing was written under has none; a read answers in the order it was asked") {
+    val f=fixture(); val other=f.beside()
+    f.recordIndex(modelA,minute,state(10))
+    f.recordIndex(modelAAgain,minute+3,state(30))
+    other.recordIndex(modelA,minute+5,state(99))
+    other.recordIndex(modelB,minute+5,state(98))
+    val (first,again)=(AdoptionReading(modelA,minute,state(10)),AdoptionReading(modelAAgain,minute+3,state(30)))
+    assertEquals(f.lastIndex(modelA,modelB,modelAAgain),List(first,again))
+    assertEquals(f.lastIndex(modelAAgain,modelB,modelA),List(again,first))
+    assertEquals(f.lastIndex(modelB),Nil)
+    assertEquals(f.lastIndex(),Nil)
+    assertEquals(other.lastIndex(modelA,modelB,modelAAgain),List(AdoptionReading(modelA,minute+5,state(99)),AdoptionReading(modelB,minute+5,state(98))))
+    // A unit reads what it wrote, and a unit that only reads sees what units wrote.
+    assertEquals(f.unit { readings => readings.recordIndex(modelB,minute+1,state(20)); readings.lastIndex(List(modelB)) },List(AdoptionReading(modelB,minute+1,state(20))))
+    assertEquals(f.open().read(ReadDeadline)(_.lastIndex(List(modelB))).unsafeRunSync(),List(AdoptionReading(modelB,minute+1,state(20))))
+  }
+  test("MR: a key that no ledger gives, a minute or a state outside its bounds, a key asked twice and more keys than a read takes are invalid, and nothing is stored") {
+    val f=fixture()
+    val keys=List(
+      "an id of 63 digits" -> AdoptionKey("a"*63,adoptedAt),"an id of 65 digits" -> AdoptionKey("a"*65,adoptedAt),"an id with a capital" -> AdoptionKey("A"*64,adoptedAt),
+      "an id with another letter" -> AdoptionKey("g"*64,adoptedAt),"a time of nanoseconds" -> AdoptionKey("a"*64,adoptedAt.plusNanos(1)),
+      "a time before the first" -> AdoptionKey("a"*64,ManifestLedger.FirstTime.minusSeconds(1)),"a time after the last" -> AdoptionKey("a"*64,ManifestLedger.LastTime.plusSeconds(1)))
+    keys.foreach { (what,key) =>
+      assertEquals(refused(f.recordIndex(key,minute,state(1))),"invalid",what)
+      assertEquals(refused(f.lastIndex(modelA,key)),"invalid",what)
+    }
+    List(ModelReadings.FirstMinute-1,ModelReadings.LastMinute+1).foreach(at => assertEquals(refused(f.recordIndex(modelA,at,state(1))),"invalid",at.toString))
+    List(IndexState(-1,0,0,0),IndexState(0,-1,0,0),IndexState(0,0,-1,0),IndexState(0,0,0,-1),IndexState(ModelReadings.MaxValue+1,0,0,0),IndexState(0,0,0,ModelReadings.MaxValue+1))
+      .foreach(index => assertEquals(refused(f.recordIndex(modelA,minute,index)),"invalid",index.toString))
+    assertEquals(refused(f.lastIndex(modelA,modelB,modelA)),"invalid")
+    def key(n: Int): AdoptionKey = AdoptionKey("a"*64,adoptedAt.plusSeconds(n.toLong))
+    assertEquals(refused(f.read(_.lastIndex((0 to ModelReadings.MaxAdoptions).toList.map(key)))),"invalid")
+    assertEquals(f.read(_.lastIndex((1 to ModelReadings.MaxAdoptions).toList.map(key))),Nil)
+    // The two ends of an adoption's time are within the bounds.
+    List(ManifestLedger.FirstTime,ManifestLedger.LastTime).foreach { at =>
+      f.recordIndex(AdoptionKey("c"*64,at),minute,state(3))
+      assertEquals(f.lastIndex(AdoptionKey("c"*64,at)),List(AdoptionReading(AdoptionKey("c"*64,at),minute,state(3))))
+    }
+    assertEquals(f.lastIndex(modelA,modelB),Nil)
+  }
+  test("MR: neither an expiry nor a settling touches the adoptions' readings, and a reading of the index under an adoption is no minute and no hour") {
+    val f=fixture()
+    f.unit { readings => readings.record(first,minute,List(count(1),Reading.of(pending,5))); readings.recordIndex(modelA,minute,state(10)) }
+    f.recordIndex(modelB,minute+1,state(20))
+    val kept=List(AdoptionReading(modelA,minute,state(10)),AdoptionReading(modelB,minute+1,state(20)))
+    assertEquals(f.minutes(minute,minute+2),List(point(minute,completed,Count(1)),point(minute,pending,Level(5,5))))
+    f.unit(_.settle(hour))
+    assertEquals(f.hours(hour,hour+1),List(point(hour,completed,Count(1)),point(hour,pending,Level(5,5))))
+    assertEquals(f.lastIndex(modelA,modelB),kept)
+    // Everything a store may forget is forgotten: the minutes and the hours to their last.
+    while(f.unit(_.expireMinutes(ModelReadings.LastMinute+1))) ()
+    while(f.unit(_.expireHours(ModelReadings.LastHour+1))) ()
+    assertEquals((f.minutes(minute,minute+2),f.hours(hour,hour+1)),(Nil,Nil))
+    assertEquals(f.lastIndex(modelA,modelB),kept)
+  }
+  test("MR: a reading of the index under an adoption that the port did not write fails the read that meets it; a read of other adoptions succeeds, and a later reading replaces it") {
+    val f=fixture()
+    f.recordIndex(modelA,minute,state(10))
+    f.backend.plantIndex(f.namespace,modelB,minute)
+    intercept[IllegalStateException](f.lastIndex(modelA,modelB))
+    intercept[IllegalStateException](f.lastIndex(modelB))
+    assertEquals(f.lastIndex(modelA,modelAAgain),List(AdoptionReading(modelA,minute,state(10))))
+    f.recordIndex(modelB,minute+1,state(20))
+    assertEquals(f.lastIndex(modelB),List(AdoptionReading(modelB,minute+1,state(20))))
   }
 }
 /** The contract on the in-memory readings. */

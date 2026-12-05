@@ -84,17 +84,19 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
     try body(new Scoped(schema)) finally tx(c => Jdbc.exec(c,s"DROP SCHEMA $schema CASCADE"))
   }
   /** The SHA-256 of each migration's text, as the databases that applied it recorded it: the first three by every
-    * release since 2026-11-25, the fourth by this one. An edit of a migration's text, a space of it included, fails
-    * every such database at its next start (`retrieval migration checksum mismatch`). */
+    * release since 2026-11-25, the fourth by the release of the ledger, the fifth (the models' readings,
+    * [[PostgresModelReadings]]) by this one. An edit of a migration's text, a space of it included, fails every such
+    * database at its next start (`retrieval migration checksum mismatch`). */
   private val applied=List(
     1 -> "93840245f23954261d766b561c564cda4baa66237767c8408a9d9a425bb92b1a",
     2 -> "939f8647a306e192af5986c86d6a4e4f2f6efdc3645a5b03c153b1828f26d206",
     3 -> "4f7cd027aad26b6b11518a28e347afb20aefaff8ac6d3803a58382344e3f1383",
-    4 -> "4a67d274c75d2825590c4cad6ead68b0910712e682540ec403ebd8c8d944b32b")
+    4 -> "4a67d274c75d2825590c4cad6ead68b0910712e682540ec403ebd8c8d944b32b",
+    5 -> "32ec4ad332a8649bf9ffeb5d538033d486bceb6d88d639cdf190c11d6601c052")
 
-  test("ML: the text of each migration has the SHA-256 that databases recorded when they applied it, and the migrations are these four in their order") {
+  test("ML: the text of each migration has the SHA-256 that databases recorded when they applied it, and the migrations are these five in their order") {
     assertEquals(Schema.migrations.map((version,ddl) => version -> RetrievalChecks.hash(ddl)),applied)
-    assertEquals(Schema.migrations.map(_._2),List(Schema.v1,Schema.v2,Schema.v3,Schema.v4))
+    assertEquals(Schema.migrations.map(_._2),List(Schema.v1,Schema.v2,Schema.v3,Schema.v4,Schema.v5))
   }
 
   test("ML: PostgreSQL keeps a row for each adoption: its place in their order from 1, the manifest's id, its document without spaces, its source and its time") {
