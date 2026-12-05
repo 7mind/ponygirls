@@ -45,11 +45,11 @@ search. For our search we will need different benchmarks/tuning."
   weights behind the same model name" (`chronicle/docs/operations.md:599`).
 - The identity is spelled out per service. In the team deployment the revision is assembled by hand as
   `<commit>:vllm-0.32.0:bf16:text-only:8192:mean:768` **[D]** (`deploy/team-services/render.py:47`).
-- Live check **[L]**: a semantic hit of the team's Haystack carries the space id `dd7f554c…26be`. That is exactly the
-  hash of `google/embeddinggemma-2`, that revision string, 768 dimensions, `sendDimensions=false`, the prefixes
-  `task: search result | query: ` and `title: none | text: `. So Haystack and Chronicle are on the same space today.
-  (The `paddock` files read configure no embedding for Haystack; where the live configuration comes from was not
-  established.)
+- Live check **[L]**: a semantic hit of the team's Haystack and one of its Manure both carry the space id
+  `dd7f554c…26be`. That is exactly the hash of `google/embeddinggemma-2`, that revision string, 768 dimensions,
+  `sendDimensions=false`, the prefixes `task: search result | query: ` and `title: none | text: `. So Haystack,
+  Manure and (by its configuration **[D]**) Chronicle are on the same space today. (The `paddock` files read
+  configure no embedding for Haystack and Manure; where their live configuration comes from was not established.)
 
 ### 2.2 Haystack, Manure and Blabber already embed again when the configured identity changes
 
@@ -163,7 +163,11 @@ EmbeddingGemma 2 is trained for 768, 512, 256 and 128 dimensions; a shortened ve
 
 ### 4.1 The manifest
 
-A JSON document that the embedding service publishes about itself:
+A JSON document that the embedding service publishes about itself. It follows the owner's manifest plan of
+2026-11-11 for another system (Manure artifact `aeae066d562f37947c64759ba62c2a38`): one record per model from which
+every consumer derives its bindings; a checkpoint identity that is a hash over the verified files; the native width,
+the stored width and the widths derivable from it by taking a prefix and normalising; the prompts as part of what the
+model's name means; images and endpoints left to the deployment.
 
 ```json
 { "format": "embedding-manifest-v1",
@@ -326,6 +330,15 @@ Order: measure, then truncate if the measurement allows, then distil only if tru
 Arms: the stock model at 768, 512, 256, 128. When the rule admits a dimension, the model server is started with that
 dimension declared and the manifest names it. That is the first real switch through part 1, and the services embed
 again by themselves.
+
+The index need not have the stored width. A Matryoshka prefix of a stored vector is itself a valid vector, so the
+HNSW index can be built over a prefix while the final ranking reads the stored vectors (PostgreSQL: an expression
+index over `subvector`). Two more arms follow, the first of which needs no embedding at all:
+
+- stored 768 as today, index over the 128 or 256 prefix: the index shrinks to a sixth or a third, nothing is
+  embedded again, the table copies stay as large as they are;
+- stored 256, index over its 128 prefix (the end state the owner chose for the other system: "256-only storage,
+  derived 128").
 
 Independent of the model, two storage measures are evaluated in the same run: 2-byte floats for the stored vectors
 (the HNSW index uses them already), and no text copy of vectors in the checkpoints after publication.
