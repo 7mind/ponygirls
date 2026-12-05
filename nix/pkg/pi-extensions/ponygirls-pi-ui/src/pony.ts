@@ -13,6 +13,8 @@
  *   reports what the extension already holds: it starts nothing, waits for
  *   nothing and reads no large file. One that throws marks its own row as
  *   failed and leaves the entry's actions usable.
+ * - A summary may carry the actions that apply now. They take the place of the
+ *   entry's own actions for as long as that summary stands.
  * - An action is one of the extension's own slash commands. The overview sends
  *   it as typed input, so it runs with pi's command context, also during a turn.
  * - Every entry is one listener on one channel of pi's bus, a Node EventEmitter.
@@ -44,6 +46,7 @@ export const PONY_ORDER = {
   blabber: 150,
   cuckoo: 210,
   historian: 220,
+  chronicle: 225,
   compaction: 230,
   archive: 240,
   codegraph: 250,
@@ -69,6 +72,8 @@ export interface PonyAction {
 export interface PonySummary {
   readonly state: FactsState;
   readonly facts: readonly FactGroup[];
+  /** The actions that apply now, in place of the entry's own; keys are unique. Absent: the entry's own apply. */
+  readonly actions?: readonly PonyAction[];
 }
 
 /** `Context` is what the overview reads summaries with: pi's `ExtensionContext`. */
@@ -149,6 +154,14 @@ function action(value: unknown, what: string): PonyAction {
   return { key, label: line(offered.label, `${what}.label`), command };
 }
 
+/** The actions of `owner`, which holds them as `what`; no two share a key. */
+function actions(value: unknown, what: string, owner: string): PonyAction[] {
+  const checked = list(value, what).map((item, index) => action(item, `${what}[${index}]`));
+  const keys = new Set(checked.map((item) => item.key));
+  if (keys.size !== checked.length) throw new Error(`${owner}: two actions share a key`);
+  return checked;
+}
+
 /**
  * The entry as the overview uses it, or an Error that names what is wrong
  * with it. The result is a copy: later changes to the offered object, other
@@ -161,15 +174,12 @@ export function checkPonyEntry<Context>(value: unknown): PonyEntry<Context> {
   if (typeof offered.order !== "number" || !Number.isFinite(offered.order)) throw new Error(`${what}: order is not a number`);
   const summary = offered.summary;
   if (typeof summary !== "function") throw new Error(`${what}: summary is not a function`);
-  const actions = list(offered.actions, `${what}: actions`).map((item, index) => action(item, `${what}: actions[${index}]`));
-  const keys = new Set(actions.map((item) => item.key));
-  if (keys.size !== actions.length) throw new Error(`${what}: two actions share a key`);
   return {
     id: offered.id,
     title: line(offered.title, `${what}: title`),
     glyph: line(offered.glyph, `${what}: glyph`),
     order: offered.order,
-    actions,
+    actions: actions(offered.actions, `${what}: actions`, what),
     // Called on the offered object, which may keep its state in `this`.
     summary: (context) => summary.call(offered, context) as PonySummary,
   };
@@ -197,7 +207,8 @@ function fact(value: unknown, what: string): Fact | null {
 
 /**
  * What `summary` returned, as the overview draws it, or an Error that names what is wrong with it. A segment
- * that is blank is left out, and so is a fact left without segments.
+ * that is blank is left out, and so is a fact left without segments. The result has `actions` only when the
+ * summary carried them.
  */
 export function checkPonySummary(value: unknown): PonySummary {
   const offered = record(value, "summary");
@@ -209,6 +220,7 @@ export function checkPonySummary(value: unknown): PonySummary {
         const checked = fact(item, `summary.facts[${groupIndex}][${index}]`);
         return checked === null ? [] : [checked];
       })),
+    ...(offered.actions === undefined ? {} : { actions: actions(offered.actions, "summary.actions", "summary") }),
   };
 }
 

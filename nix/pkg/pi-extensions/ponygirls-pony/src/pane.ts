@@ -1,15 +1,16 @@
 /**
  * /pony: the ponygirls extensions that answered, one row each (glyph, name,
  * state), the facts of the selected one under its row, and its actions in the
- * hint line. While it is open it reads every summary again once a second. All
- * texts come checked from the kit's contract, which removes control characters.
+ * hint line: those its summary carries, else the entry's own. While it is open
+ * it reads every summary again once a second. All texts come checked from the
+ * kit's contract, which removes control characters.
  */
 import { Key, decodeKittyPrintable, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeyId, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
   HINT, KEY, MARKER_WIDTH, PONY_ENTER, PONY_GROUP_SPAN, PanelLayout, factLines, frameRule, frameTitle, hintAt, keyHints, listRow, stateColor,
   type InlinePane, type KeyHint, type PanelParts, type PonyAction, type PonyEntry, type Span, type UiState, type UiTheme,
 } from "@ponygirls/pi-ui";
-import { EMPTY_TEXT, readRows, stateCounts, type OverviewRow } from "./overview.ts";
+import { EMPTY_TEXT, readRows, rowActions, stateCounts, type OverviewRow } from "./overview.ts";
 import { firstShown, type BlockRange } from "./window.ts";
 
 /** How often an open pane reads the summaries again. */
@@ -168,7 +169,7 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
     else if (matchesKey(data, Key.end)) this.select(this.rows.length - 1);
     else if (matchesKey(data, Key.tab)) this.toggleAll();
     else if (row !== null) {
-      const action = row.entry.actions.find((candidate) => pressed(data, candidate.key));
+      const action = rowActions(row).find((candidate) => pressed(data, candidate.key));
       if (action !== undefined) this.run(action);
     }
     this.deps.requestRender();
@@ -232,7 +233,7 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
     if (row === null) return [{ hint: HINT.close, click: () => this.deps.close() }];
     return [
       ...(this.rows.length > 1 ? [{ hint: HINT.select, click: null }] : []),
-      ...row.entry.actions.map((action) => ({ hint: { key: action.key === PONY_ENTER ? KEY.enter : action.key, action: action.label }, click: () => this.run(action) })),
+      ...rowActions(row).map((action) => ({ hint: { key: action.key === PONY_ENTER ? KEY.enter : action.key, action: action.label }, click: () => this.run(action) })),
       { hint: { key: KEY.tab, action: this.expandAll ? "selected widget only" : "all widgets" }, click: () => this.toggleAll() },
       { hint: HINT.close, click: () => this.deps.close() },
     ];
