@@ -418,8 +418,10 @@ final class GenerationLineageTest extends munit.FunSuite {
         FROM (SELECT sc.id,(sc.generation=? OR sc.generation=? OR s.owner='c' OR $superseded) AS hidden FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id) x) y) h ON h.id=sc.id""",
         staged,replaced,s1,g2,staged,g2)
       Sql.exec(c,"DELETE FROM ch_search_chunks")
+      // The hidden rows' chunks hold the word in their text before their search rows are inserted again: the lists are made from the chunks.
+      Sql.exec(c,s"UPDATE ch_chunks ch SET value=jsonb_set(ch.value,'{text}',to_jsonb((ch.value->>'text')||' $hiddenWord')) FROM marked WHERE marked.id=ch.id AND marked.hidden")
       Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,document,embedding,ordinal FROM marked ORDER BY hidden DESC,k")
-      assertEquals(Sql.rows(c,s"SELECT id FROM ch_search_chunks WHERE document @@ to_tsquery('english','$hiddenWord')")(uuid(_,1)).toSet,invisible)
+      assertEquals(Sql.rows(c,s"SELECT id FROM ch_search_words WHERE words @@ to_tsquery('english','$hiddenWord')")(uuid(_,1)).toSet,invisible)
       (invisible,Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation<>s.published")(_.getLong(1)).get,
         Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation=s.published AND s.owner='a'")(_.getLong(1)).get)
     }
@@ -493,7 +495,8 @@ final class GenerationLineageTest extends munit.FunSuite {
     pages.foreach { (name,page) =>
       val mode=if(name.startsWith("Hybrid")) SearchMode.Hybrid else SearchMode.Semantic
       val (read,ungated)=loops(page.sql,page.args)
-      assert(read.getOrElse("ch_search_chunks",0L)>0,s"$name $read")
+      val candidates=if(name.startsWith("Lexical")) "ch_search_words" else "ch_search_chunks"
+      assert(read.getOrElse(candidates,0L)>0,s"$name $read")
       assertEquals(ungated,Nil,name)
       // The page's hits read their view (limit); each leg's authorization reads the generation for another origin's rows.
       val legs=if(mode==SearchMode.Hybrid) 2 else 1
