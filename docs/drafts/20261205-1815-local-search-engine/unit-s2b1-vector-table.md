@@ -7,6 +7,11 @@ of `docs/drafts/20261205-1815-local-search-engine.md` (the proposal); the README
 **Base:** the commit your worktree is at after the merge your task message names. Work only in that worktree;
 commit there (one commit per finished part); do not push.
 
+**Amended by the coordinator on 2026-12-05, after two review rounds** (the text below is the contract as amended):
+a chunk is named with its document's digest, so that a vector cannot be stored for a text that replaced the one it
+was made from; the rule on ids is stated for committed vectors, and no call is refused for being inside a
+transaction.
+
 ## Purpose
 
 The engine's semantic search ranks chunks by the nearness of their embedding vectors to a query's vector. This unit
@@ -26,7 +31,7 @@ meanings may not):
 
 ```ts
 export interface VectorSpace { readonly id: string; readonly dimensions: number }   // id: the embedding space's id
-export interface ChunkRef { readonly key: string; readonly start: number; readonly length: number }
+export interface ChunkRef { readonly key: string; readonly digest: string; readonly start: number; readonly length: number }
 export interface StoredVector { readonly id: number; readonly chunk: ChunkRef; readonly vector: Float32Array }
 export interface VectorHit { readonly chunk: ChunkRef; readonly score: number }
 
@@ -55,12 +60,16 @@ export interface Vectors {
   and length. Only live vectors are counted, ranked, read or reported; nothing a caller can observe comes from a
   vector that is not live.
 - **`put`** refuses, with a typed reason and storing nothing: a vector whose length is not the space's dimensions;
-  a component that is not finite; a zero vector; a chunk that is not a chunk of the index now (the document changed
-  while its text was being embedded); more vectors in one call than a named bound. A chunk that already has a
+  a component that is not finite; a zero vector; a chunk that is not a chunk of the index now, by key, digest, start
+  and length together (the document changed while its text was being embedded, even to a text with a chunk of the
+  same start and length); more vectors in one call than a named bound. A chunk that already has a
   vector in the space gets the new one.
 - **The stored form.** Each vector is normalised to unit length and stored as 2-byte floats. `read` and `exact`
   work from that stored form, so a vector read back is the stored one, not the one given. A vector's `id` is
-  assigned once, ascending, and never used again.
+  assigned once, ascending, and the id of a committed vector is never given to another vector, also across a change
+  of versions that removes the vectors. Every call takes part in the caller's transaction like the rest of the
+  store; what a transaction sees of its own writes, ids included, is undone with it when it aborts, so a caller
+  that keeps an id reads it from committed state.
 - **`exact`** normalises the query (and refuses one that `put` would refuse), compares it with every live vector in
   scope by their dot product, and returns the `k` best with their scores, higher first; equal scores by key, then
   start. `k` is 1 to 100. It reads the vectors in pages, so that its memory does not grow with the scope.
