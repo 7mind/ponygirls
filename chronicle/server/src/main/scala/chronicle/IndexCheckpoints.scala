@@ -86,13 +86,14 @@ trait IndexCheckpoints {
     * recorded, and that checkpoint is accepted work for the key's input. The last is shown by the key's content hash,
     * when the key carries one and the named checkpoint's is equal. Else, for a decision in a store where a second
     * embedding space of the claim's annotation identity (its profile's policy and descriptor) is registered, it is
-    * shown when the named decision is verified for the key's input, which the key carries: its job is of the claim's
-    * session and of a registered profile of the claim's annotation identity, and its stored input hash is the one
-    * computed again for the run that holds it ([[PublishedDecisions]]). A reference recorded for another input is a
-    * [[CheckpointInputMismatch]]; one that fails either of the other two checks is an `internal` fault. Where no
-    * second embedding space is registered the content hash's check is the only one, and a key without a content hash
-    * reads whatever its reference names. So it is throughout in the store on ClickHouse, which has no publications
-    * and records a reference by a content hash alone. */
+    * shown when the named checkpoint is a decision (accepted work of the stage Annotation at part 0) that is verified
+    * for the key's input, which the key carries: its job is of the claim's session and of a registered profile of the
+    * claim's annotation identity, and its stored input hash is the one computed again for the run that holds it
+    * ([[PublishedDecisions]]). A reference recorded for another input is a [[CheckpointInputMismatch]]; one that
+    * fails either of the other two checks is an `internal` fault. Where no second embedding space is registered the
+    * content hash's check is the only one, and a key without a content hash reads whatever its reference names. So it
+    * is throughout in the store on ClickHouse, which has no publications and records a reference by a content hash
+    * alone. */
   def checkpoint(claim: Claim,key: CheckpointKey): Option[Json]
   /** Stores accepted work; an annotation window's (continuations off) also deletes the job's partials and chain markers of
     * that window, which a run with continuations on may have left. Committed, it is progress of the attempt. */
@@ -153,16 +154,18 @@ object IndexCheckpoints {
     * Three checks: the reference was recorded for the key's input (otherwise the window's input has changed); the
     * named checkpoint holds the output that the reference recorded; and the named checkpoint is accepted work for the
     * key's input ([[PublishedDecisions.names]]): by the key's content hash, or, for a decision where a second
-    * embedding space of the claim's annotation identity is registered, because it is verified for the key's input
+    * embedding space of the claim's annotation identity is registered, because it is a decision (accepted work of
+    * stage Annotation at part 0: [[PublishedDecisions.decision]]) that is verified for the key's input
     * ([[PublishedDecisions.verified]]). A reference that passes neither of the last two is an `internal` fault. */
   private def referenced(c: Connection,claim: Claim,key: CheckpointKey): Option[Json] =
-    Sql.one(c,"""SELECT r.input_hash,r.output_hash AS accepted,r.source_job,r.source_run,r.source_window,k.input_hash AS named_input,k.output_hash,k.content_hash,k.value FROM ch_index_checkpoint_refs r
+    Sql.one(c,"""SELECT r.input_hash,r.output_hash AS accepted,r.source_job,r.source_run,r.source_stage,r.source_window,r.source_part,k.input_hash AS named_input,k.output_hash,k.content_hash,k.value FROM ch_index_checkpoint_refs r
       LEFT JOIN ch_index_checkpoints k ON k.job_id=r.source_job AND k.run_id=r.source_run AND k.stage=r.source_stage AND k.window_ordinal=r.source_window AND k.part=r.source_part
       WHERE r.job_id=? AND r.run_id=? AND r.stage=? AND r.window_ordinal=? AND r.part=?""",coordinates(claim,key)*) { row =>
       if(row.getString("input_hash")!=key.inputHash) throw new CheckpointInputMismatch
-      def named: PublishedDecisions.Stored = PublishedDecisions.Stored(row.getObject("source_job",classOf[UUID]),row.getObject("source_run",classOf[UUID]),row.getInt("source_window"),row.getString("named_input"))
+      def named: Option[PublishedDecisions.Stored] = PublishedDecisions.decision(row.getObject("source_job",classOf[UUID]),row.getObject("source_run",classOf[UUID]),row.getString("source_stage"),
+        row.getInt("source_window"),row.getInt("source_part"),row.getString("named_input"))
       Check(Option(row.getString("output_hash")).contains(row.getString("accepted")) &&
-        PublishedDecisions.names(key,Option(row.getString("content_hash")),PublishedDecisions.secondSpace(c,claim.profile),PublishedDecisions.verified(c,claim,named,key.input)),
+        PublishedDecisions.names(key,Option(row.getString("content_hash")),PublishedDecisions.secondSpace(c,claim.profile),named.exists(PublishedDecisions.verified(c,claim,_,key.input))),
         "internal","checkpoint reference does not name its accepted output")
       verified(row)
     }

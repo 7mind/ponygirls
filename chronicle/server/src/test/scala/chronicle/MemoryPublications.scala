@@ -49,13 +49,14 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
       PublishedDecisions.names(key,contents.get(reference.source),archive.secondSpace(claim.profile),verified(reference.source,key.input)),"internal","checkpoint reference does not name its accepted output")
     stored.get
   }
-  /** PublishedDecisions.verified of the decision at `named` for `input`: its stored input hash is the one computed
-    * again for the run that holds it, from its job's profile and its job's revision. Of that rule's three conditions
-    * this archive decides the third alone: every reference here names a decision of a job of the claim's session and
-    * annotation identity, since only the lookup records one (`reuse`). A named decision without its job, of another
-    * session or of another annotation identity is a state that this archive does not have, and nothing is decided of
-    * it here. */
-  private def verified(named: Slot,input: Json): Boolean = {
+  /** PublishedDecisions.verified of the accepted work at `named` for `input`, when that is a decision
+    * (PublishedDecisions.decision: of stage Annotation, at part 0; the lookup takes work of any part): its stored
+    * input hash is the one computed again for the run that holds it, from its job's profile and its job's revision.
+    * Of that rule's three conditions this archive decides the third alone: every reference here names work of a job
+    * of the claim's session and annotation identity, since only the lookup records one (`reuse`). A named decision
+    * without its job, of another session or of another annotation identity is a state that this archive does not
+    * have, and nothing is decided of it here. */
+  private def verified(named: Slot,input: Json): Boolean = named._3==IndexingStage.Annotation && named._5==0 && {
     val job=archive.job(named._1).getOrElse(throw new IllegalStateException("the in-memory archive holds no reference to a decision without its job"))
     archive.acceptedInput(named).contains(PublishedDecisions.inputHash(named._2,job.profile,job.binding,job.digest,named._4,input))
   }
