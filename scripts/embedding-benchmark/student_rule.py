@@ -20,7 +20,7 @@ amendments A5, A7, A11 and A12 of its section 12).
             interval that resamples clusters (a real query's cluster is the family of the session that asked it,
             a written query's the session its passage is of), the interval over single queries beside; the
             primary measure apart for Chronicle's and Haystack's queries, for the held-out and the later cohort,
-            and without the queries whose text a training passage holds (A2).
+            and without the queries whose text a training passage holds (A2); the guard apart for the two cohorts.
 
 The benchmark's rule decides the choice (its interval over single queries); the clustered interval is reported
 beside. Every command names the judge whose grades it reads (--judge, the key of the judge's own store:
@@ -326,8 +326,9 @@ def final(arguments):
     clusters = {query_id: line["cluster"] for query_id, line in meta.items()}
     held_by_a_passage = queries_held_by_a_passage(student, arguments.run)
     lines = [line for name in ("R", "T") for line in per_query_of(whole).get(name, {}).values()]
-    apart = [("Chronicle's queries", lambda line: line["slice"] == "R"), ("Haystack's queries", lambda line: line["slice"] == "T"),
-             *((cohort, lambda line, cohort=cohort: meta[line["id"]]["cohort"] == cohort) for cohort in sorted({line["cohort"] for line in meta.values()}))]
+    guard_lines = list(per_query_of(whole).get("H", {}).values())
+    by_cohort = [("the cohort %s" % cohort, lambda line, cohort=cohort: meta[line["id"]]["cohort"] == cohort) for cohort in sorted({line["cohort"] for line in meta.values()})]
+    apart = [("Chronicle's queries", lambda line: line["slice"] == "R"), ("Haystack's queries", lambda line: line["slice"] == "T")] + by_cohort
     if held_by_a_passage is not None:
         apart.append(("without the queries whose text a training passage holds", lambda line: line["id"] not in held_by_a_passage))
     out = {"written_at": utc_now(), "run": arguments.run, "reserved_run": arguments.reserved, "judge": arguments.judge,
@@ -341,6 +342,7 @@ def final(arguments):
             synthetic = {query["id"]: query["target_group"] for query in store.read_lines(os.path.join(run, "queries", "S.jsonl"))}
             figures[label] = measured(run, arm, clusters, synthetic)
         figures["primary_apart"] = {name: subset(lines, "ndcg", arm, benchmark_eval.BASELINE, clusters, keep) for name, keep in apart}
+        figures["guard_apart"] = {name: subset(guard_lines, "ndcg", arm, benchmark_eval.BASELINE, clusters, keep) for name, keep in by_cohort}
         out["arms"][arm] = figures
     store.write_json(os.path.join(whole, "results", "final.json"), out)
     print(json.dumps(out, indent=1))
