@@ -139,7 +139,7 @@ private[chronicle] object VectorRetentionFixtures {
       * retirement of `rootLogging`'s archive write here. */
     val log=new WorkerLog
     /** A worker of roots, as the server wires its archive: the archive's retirement has the process's log. */
-    val rootLogging: Worker = ModelFixtures.worker(new PostgresArchive(db,full,RevisionLayoutPolicy.production,log.logger),annotator,vectors,full,logstage.IzLogger())
+    val rootLogging: Worker = ModelFixtures.worker(new PostgresArchive(db,full,RevisionLayoutPolicy.production,RawStream.Policy.production,log.logger),annotator,vectors,full,logstage.IzLogger())
     /** A worker over `archive` with this case's models. */
     def workerOver(archive: SessionArchive): Worker = ModelFixtures.worker(archive,annotator,vectors,config,logstage.IzLogger())
     def first(owner: String,values: List[Message]): UUID = archive.ingest(owner,request(values,None,0)).sessionId
