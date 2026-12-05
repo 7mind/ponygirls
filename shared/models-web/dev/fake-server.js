@@ -24,7 +24,9 @@ export function createFakeModelsServer(behaviours, onCall) {
     const url = new URL(String(input), 'http://harness');
     if (url.pathname !== API && !url.pathname.startsWith(`${API}/`)) throw new Error(`The models harness only answers ${API}: ${url.pathname}`);
     const resource = url.pathname === API ? 'summary' : url.pathname.slice(API.length + 1);
-    const call = { resource, method: options.method, query: url.search, headers: Object.keys(options.headers).sort().join(','), credentials: options.credentials, aborted: false, answered: false };
+    // `beside`: how many requests of the same resource were in flight when this one was made.
+    const beside = calls.filter(other => other.resource === resource && !other.answered && !other.aborted).length;
+    const call = { resource, method: options.method, query: url.search, headers: Object.keys(options.headers).sort().join(','), credentials: options.credentials, beside, aborted: false, answered: false };
     calls.push(call); onCall({ ...call });
     const signal = options.signal;
     const aborted = () => { call.aborted = true; return new DOMException('The request was aborted', 'AbortError'); };

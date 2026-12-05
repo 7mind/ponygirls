@@ -18,8 +18,9 @@ const ACCOUNT_FILES = ['account.js', 'account-client.js', 'account.css'];
 /**
  * The example answers of the plane, which the fake serves by name: the exact JSON the plane answers, proved by its own
  * suite. A COPY, until that file is on this branch's line: shared/model-http/src/test/resources/models-answer-examples.json
- * as of commit fdd56b75f of the branch agent/em-v1 (sha256 8b72ef41…bb153). When the line has the file, this names it
- * there and the copy goes (README, "Verification").
+ * as of commit ea8f78e41 of the branch agent/em-v1 (sha256
+ * fd0619d1f6eb0dd37dfb12b1404762fbecf74258f46be0b51a00d0990b025845). When the line has the file, this names it there
+ * and the copy goes (README, "Development harness").
  */
 export const EXAMPLES_FILE = join(PACKAGE_DIR, 'dev/fixtures/models-answer-examples.json');
 const CONTENT_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };

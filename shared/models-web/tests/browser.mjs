@@ -7,11 +7,12 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { EXAMPLES_FILE, startDevServer } from '../dev/serve.mjs';
 import { MOCK_PAGES, SCENARIOS } from '../dev/scenarios.js';
+import { FAKE_ENROLLMENT_CODE } from '../../account-web/dev/fake-server.js';
 import { extractView, measureDistances } from '../dev/mock/extract.js';
 import { differencesFromMockups, distanceDifferences } from '../dev/mock/compare.mjs';
 import { auditView } from './audit.js';
 import { modelsViewFlow } from './e2e/view.mjs';
-import { HISTORY_REFRESH_MS, SUMMARY_REFRESH_MS } from '../models-client.js';
+import { HISTORY_REFRESH_MS, MODELS_REQUEST_TIMEOUT_MS, SUMMARY_REFRESH_MS } from '../models-client.js';
 import { LAYOUT_SCALES, launchWithScrollbars, layoutContext, resizeWindow, assertQuiescentAroundThreshold } from '../../ui-web/tests/layout-quiescence.mjs';
 
 const require = createRequire(new URL('../../../chronicle/web/package.json', import.meta.url));
@@ -45,6 +46,18 @@ function record() {
   document.addEventListener('securitypolicyviolation', event => window.__violations.push(`${event.violatedDirective}: ${event.blockedURI}`));
   document.addEventListener('models:route', event => window.__routes.push(event.detail.open));
   document.addEventListener('account:invalidate', () => { window.__invalidations++; });
+  // What resize observers report can be held back by a case, as a browser holds it until its next rendering: while
+  // `__heldResizes` is a list, a report waits in it.
+  const Native = window.ResizeObserver;
+  window.__heldResizes = null;
+  window.ResizeObserver = class extends Native {
+    constructor(callback) { super((entries, observer) => { if (window.__heldResizes === null) callback(entries, observer); else window.__heldResizes.push(() => callback(entries, observer)); }); }
+  };
+}
+// One request a resource: no request was made while another of the same resource was in flight.
+async function assertOneRequestAResource(page, what) {
+  const beside = await page.evaluate(() => (window.__modelsFake === undefined ? [] : window.__modelsFake.calls.filter(call => call.beside !== 0).map(call => call.resource)));
+  assert.deepEqual(beside, [], `${what}: a request beside another of the same resource`);
 }
 // No inline style reaches the page: no attribute, no element, and nothing the page's policy had to refuse.
 async function assertNoInlineStyle(page, what) {
@@ -67,7 +80,7 @@ async function run(name, body) {
     await page.goto(`${server.origin}/?scenario=${scenario}${steps ? '' : '&steps=0'}${hash}`);
     await page.waitForFunction(() => document.documentElement.dataset.harnessReady === 'true');
   };
-  try { await body({ page, open, calls, errors }); assert.deepEqual(errors, []); await assertNoInlineStyle(page, name); cases++; console.log(`PASS models view: ${name}`); }
+  try { await body({ page, open, calls, errors }); assert.deepEqual(errors, []); await assertNoInlineStyle(page, name); await assertOneRequestAResource(page, name); cases++; console.log(`PASS models view: ${name}`); }
   finally { await context.close(); }
 }
 const AS_DRAWN = { steps: true, hash: '' }, AS_OPENED = { steps: false, hash: '' };
@@ -176,6 +189,25 @@ try {
     assert.deepEqual(await parts(page), ['In use']);
     assert.deepEqual((await asked(page)).map(call => call.resource), ['summary']);
   });
+  await run('an annotation model without an embedding service: its card beside "Not configured"; no index, no performance, no control, and the history is never asked', async ({ page, open }) => {
+    await open('state-no-embedding-annotation', AS_DRAWN);
+    const summary = examples['summary/no-embedding-annotation'];
+    assert.deepEqual([summary.embedding, summary.index], [null, null], 'the example');
+    const cards = await view(page).locator('article.model-card').evaluateAll(nodes => nodes.map(node => [node.dataset.role, node.dataset.state, node.querySelector('.chip').textContent, node.querySelector('.model-name').textContent]));
+    assert.deepEqual(cards, [['embedding', 'not-configured', 'Not configured', 'Not configured: word search only'], ['annotation', 'in-use', 'In use', summary.annotation.model.slice(summary.annotation.model.lastIndexOf('/') + 1)]]);
+    assert.deepEqual([await fact(page, 'annotation', 'Revision').textContent(), await fact(page, 'annotation', 'Request policy').textContent(), await texts(fact(page, 'annotation', 'Identity').locator('.chip'))], [summary.annotation.revision, summary.annotation.policy, ['Declared in configuration']]);
+    assert.deepEqual([await parts(page), await view(page).locator('[role="group"]').count(), (await asked(page)).map(call => call.resource)], [['In use'], 0, ['summary']]);
+  });
+  await run('no adoption on record: the model in use without "In use since" and without a notice; no earlier model', async ({ page, open }) => {
+    await open('state-adopted-none', AS_DRAWN);
+    const summary = examples['summary/adopted-none'];
+    assert.deepEqual([summary.embedding.adopted, summary.embedding.earlier], [null, []], 'the example');
+    const card = view(page).locator('[data-role="embedding"]');
+    assert.deepEqual([await card.getAttribute('data-state'), await texts(card.locator('.card-head .chip')), await texts(card.locator('.model-name'))], ['in-use', ['In use'], [summary.embedding.manifest.details.name]]);
+    assert.deepEqual([await hasFact(page, 'embedding', 'In use since'), await hasFact(page, 'embedding', 'Manifest'), await view(page).locator('.notice').count()], [false, true, 0]);
+    assert.deepEqual(await texts(view(page).locator('.earlier-none')), ['No earlier model: this index has been built with one model since the first was recorded.']);
+    assert.deepEqual([await parts(page), await view(page).locator('.models-tiles > .tile').count()], [['In use', 'Index', 'Performance'], 6]);
+  });
   await run('a declared identity: the model\'s id names it, no runtime, the outline chip', async ({ page, open }) => {
     await open('state-declared', AS_DRAWN);
     const model = examples['summary/declared'].embedding.manifest.model;
@@ -282,6 +314,26 @@ try {
     const notes = await view(page).locator('[data-chart-data="latency"] tbody tr[data-recorded="false"] .data-note').allTextContents();
     assert.deepEqual([notes.filter(note => note === 'not recorded').length, notes.filter(note => note === 'not yet recorded').length], [gaps, ahead]);
   });
+  await run('one recorded minute between two gaps is drawn in every chart: a marker where a line or an area has no neighbour to join', async ({ page, open }) => {
+    await open('state-gap', AS_OPENED);
+    // The hour of the example with one more gap: of its first recorded stretch only the eleventh minute is left.
+    const lone = 10, tail = 40, history = examples['history/1h-gap'];
+    assert.ok(history.covered[lone] > 0 && history.covered.slice(tail, 59).every(minutes => minutes > 0), 'the example has these minutes');
+    const kept = index => index === lone || index >= tail;
+    const blank = value => (Array.isArray(value) ? (value.length === 60 && value.every(item => item === null || typeof item === 'number') ? value.map((item, index) => (kept(index) ? item : null)) : value.map(blank))
+      : value !== null && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, blank(item)])) : value);
+    const edited = { ...blank(history), covered: history.covered.map((minutes, index) => (kept(index) ? minutes : 0)) };
+    await answer(page, 'history/1h', { answer: edited });
+    await button(group(page, 'Range'), '1 h').click();
+    await drawn(page);
+    await view(page).locator('.models-tiles > .tile').first().waitFor();
+    const markers = await view(page).locator('.chart-card').evaluateAll(cards => Object.fromEntries(cards.map(card => [card.dataset.chart, [...card.querySelectorAll('svg.chart [class^="marker-"]')].filter(node => node.getAttribute('cx') !== null).map(node => [node.getAttribute('class'), node.getAttribute('cx')])])));
+    const x = String(Math.round((48 + (lone + 0.5) / 60 * (534 - 48 - 6)) * 10) / 10);
+    assert.deepEqual(markers.throughput, [['marker-main', x]], 'Throughput');
+    assert.deepEqual(markers.backlog, [['marker-main', x]], 'Waiting to be embedded');
+    assert.ok(markers.latency.some(marker => marker[0] === 'marker-p50' && marker[1] === x), 'Latency, as before');
+    assert.equal(await view(page).locator('[data-chart="throughput"] svg.chart .marker-main').evaluate(node => getComputedStyle(node).fill !== 'rgb(0, 0, 0)' && node.getBoundingClientRect().width > 4), true, 'the marker is drawn in the series\' colour');
+  });
   await run('nothing recorded in the whole range: every chart says so over its grid, and no tile has a number', async ({ page, open }) => {
     await open('state-nothing-recorded', AS_DRAWN);
     await drawn(page);
@@ -361,6 +413,33 @@ try {
     assert.deepEqual([await texts(view(page).locator(`${PERFORMANCE} [data-notice="history-unauthorized"] p`)), await parts(page)], [[UNAUTHORIZED], ['In use', 'Index', 'Performance']]);
     await page.clock.fastForward(PAST_EVERY_INTERVAL_MS);
     assert.deepEqual([await page.evaluate(() => window.__invalidations), await made(page, 'history/24h')], [1, 1]);
+  });
+
+  await run('a refusal ends the automatic refresh of its resource; a reader\'s own act asks once more, and when that meets the same refusal no timer asks again', async ({ page, open }) => {
+    await page.clock.install({ time: START });
+    for (const [scenario, kind, refusal] of [['state-history-unauthorized', 'history-unauthorized', { status: 403 }], ['state-history-version', 'history-version', { text: '{"version":2}' }]]) {
+      await open(scenario, AS_DRAWN);
+      await answer(page, 'history/24h', refusal);
+      await answer(page, 'history/7d', { answer: examples['history/7d'] });
+      await page.clock.fastForward(PAST_EVERY_INTERVAL_MS);
+      assert.equal(await made(page, 'history/24h'), 1, `${kind}: not asked again by itself`);
+      // Another range and back: the reader asked for it.
+      await button(group(page, 'Range'), '7 d').click();
+      await view(page).locator('.models-tiles > .tile').first().waitFor();
+      await button(group(page, 'Range'), '24 h').click();
+      await notice(page, kind).waitFor();
+      assert.equal(await made(page, 'history/24h'), 2, `${kind}: asked once for the reader`);
+      await page.clock.fastForward(PAST_EVERY_INTERVAL_MS);
+      await page.clock.fastForward(PAST_EVERY_INTERVAL_MS);
+      assert.equal(await made(page, 'history/24h'), 2, `${kind}: and by no timer after the same refusal`);
+    }
+    // "Retry" is such an act too.
+    await open('state-unauthorized', AS_DRAWN);
+    await button(notice(page, 'summary-unauthorized'), 'Retry').click();
+    await page.waitForFunction(() => window.__modelsFake.calls.length === 2 && window.__modelsFake.calls.every(call => call.answered));
+    await notice(page, 'summary-unauthorized').waitFor();
+    await page.clock.fastForward(PAST_EVERY_INTERVAL_MS);
+    assert.deepEqual((await asked(page)).map(call => call.resource), ['summary', 'summary']);
   });
 
   // ---- The reads and their times ---------------------------------------------------------------------------------------
@@ -509,6 +588,24 @@ try {
     assert.deepEqual((await asked(page)).slice(before.length).map(call => call.resource).sort(), ['history/24h', 'summary']);
   });
 
+  await run('an embedded view whose ancestor was hidden just before a read is due makes no request, though no observer has told it yet', async ({ page, open }) => {
+    await page.clock.install({ time: START });
+    await open('chronicle-models', AS_DRAWN);
+    const before = await asked(page);
+    // The host hides the view. What the observer has to report of it is held back, as it is until the next rendering.
+    await page.evaluate(() => { window.__heldResizes = []; document.querySelector('[data-host-view]').hidden = true; });
+    await page.clock.runFor(HISTORY_REFRESH_MS['24h']);
+    assert.deepEqual(await asked(page), before, 'the summary was due ten times and the history once: nothing was asked without a box');
+    // The report arrives: the view is paused as it is by any hiding. Shown again, both are read at once.
+    await page.waitForFunction(() => window.__heldResizes.length > 0);
+    await page.evaluate(() => { const held = window.__heldResizes; window.__heldResizes = null; for (const deliver of held) deliver(); });
+    await page.clock.fastForward(PAST_EVERY_INTERVAL_MS);
+    assert.deepEqual(await asked(page), before);
+    await page.evaluate(() => { document.querySelector('[data-host-view]').hidden = false; });
+    await page.waitForFunction(count => window.__modelsFake.calls.length === count + 2, before.length);
+    assert.deepEqual((await asked(page)).slice(before.length).map(call => call.resource).sort(), ['history/24h', 'summary']);
+  });
+
   // ---- The controls ---------------------------------------------------------------------------------------------------------
   await run('a range switch by the keyboard: one request for the new range, the former aborted, the pressed state, the announced line, the focus kept', async ({ page, open }) => {
     await open('haystack-models', AS_OPENED);
@@ -537,6 +634,22 @@ try {
     await button(group(page, 'Range'), '30 d').click();
     assert.deepEqual([await inFlight(page), (await asked(page)).filter(call => call.resource === 'history/7d'), await pressed(page, 'Range'), await pressed(page, 'Calls')], [['history/30d'], [{ resource: 'history/7d', aborted: true, answered: false }], ['30 d'], ['Queries']]);
     assert.deepEqual(await texts(view(page).locator(`${PERFORMANCE} [role="status"]`)), ['Reading the history…']);
+  });
+  await run('while a model change is shown and the hour\'s history is asked for its rate, choosing 1 h ends that request before the hour is asked as the range', async ({ page, open }) => {
+    await page.clock.install({ time: START });
+    await open('chronicle-models-change', AS_DRAWN);
+    await hold(page, 'history/1h');
+    // Past the rate's next read, and not as far as that read's own time, after which the client gives it up.
+    const AFTER_THE_READ_MS = 5_000;
+    assert.ok(AFTER_THE_READ_MS < MODELS_REQUEST_TIMEOUT_MS);
+    await page.clock.runFor(HISTORY_REFRESH_MS['1h'] + AFTER_THE_READ_MS);
+    assert.deepEqual((await inFlight(page)).filter(resource => resource === 'history/1h'), ['history/1h'], 'the rate\'s history waits for its answer');
+    await button(group(page, 'Range'), '1 h').click();
+    const hour = await page.evaluate(() => window.__modelsFake.calls.filter(call => call.resource === 'history/1h').map(call => ({ beside: call.beside, aborted: call.aborted, answered: call.answered })));
+    assert.deepEqual(hour.slice(-2), [{ beside: 0, aborted: true, answered: false }, { beside: 0, aborted: false, answered: false }], 'the first was ended before the second was made');
+    // And back while the hour, now the selected range, waits: the rate's request starts after that one is ended.
+    await button(group(page, 'Range'), '24 h').click();
+    assert.deepEqual((await page.evaluate(() => window.__modelsFake.calls.filter(call => call.resource === 'history/1h').map(call => [call.beside, call.aborted]))).slice(-2), [[0, true], [0, false]]);
   });
   await run('"Data": as many rows as points, newest first; closed, the rows are gone; it stays open over a refresh', async ({ page, open }) => {
     await page.clock.install({ time: START });
@@ -703,6 +816,52 @@ try {
     assert.deepEqual([await asked(page), await page.evaluate(() => window.__routes)], [[], []], 'the view was not opened');
     await page.evaluate(() => window.__accountFake.state.release());
     await page.waitForFunction(() => window.__accountFake.state.pending.length === 0);
+  });
+  await run('an enrollment link opened while signed in: the account module keeps its landing shown whatever the fragment, and the view does not open beside it; it opens when the landing has ended', async ({ page, open }) => {
+    await open(ROUTED, { steps: false, hash: `#account-enroll=${FAKE_ENROLLMENT_CODE}` });
+    await page.locator('[data-account-outlet] form[data-view="enrollment"]').waitFor();
+    assert.deepEqual(await hostState(page), { hash: '', main: false, mainHidden: true, models: false, account: true, scrollY: 0 });
+    // The fragment becomes the view's; the case goes on when the page has handled the change.
+    const goTo = hash => page.evaluate(target => new Promise(resolve => { window.addEventListener('hashchange', () => resolve(null), { once: true }); window.location.hash = target; }), hash);
+    await goTo('#models');
+    assert.deepEqual(await hostState(page), { hash: '#models', main: false, mainHidden: true, models: false, account: true, scrollY: 0 }, 'one panel: the landing');
+    assert.deepEqual([await asked(page), await page.evaluate(() => window.__routes), await page.evaluate(() => document.querySelector('.app-shell').hasAttribute('data-models-open'))], [[], [], false]);
+    // The account module hides its outlet when the landing ends. With the fragment still the view's, the view opens:
+    // the module's own way out empties the fragment, so the case hides the outlet as that module does.
+    await page.evaluate(() => { document.querySelector('[data-account-outlet]').hidden = true; });
+    await view(page).locator('article.model-card').first().waitFor();
+    assert.deepEqual([(await hostState(page)).models, await made(page, 'summary'), await page.evaluate(() => window.__routes)], [true, 1, [true]]);
+    // And shown again, the view gives way.
+    await page.evaluate(() => { document.querySelector('[data-account-outlet]').hidden = false; });
+    await page.waitForFunction(selector => document.querySelector(selector).hidden, OUTLET);
+    assert.deepEqual([(await hostState(page)).models, await page.evaluate(() => window.__routes)], [false, [true, false]]);
+  });
+  await run('the landing ended by redeeming the link, the fragment still #models: the page loads again as the account module has it, and shows the view', async ({ page, open, calls }) => {
+    await open(ROUTED, { steps: false, hash: `#account-enroll=${FAKE_ENROLLMENT_CODE}` });
+    await page.locator('[data-account-outlet] form[data-view="enrollment"]').waitFor();
+    await page.evaluate(target => new Promise(resolve => { window.addEventListener('hashchange', () => resolve(null), { once: true }); window.location.hash = target; }), '#models');
+    assert.deepEqual([(await hostState(page)).models, calls], [false, []]);
+    await page.getByLabel('E-mail', { exact: true }).fill('carol@example.org');
+    await page.getByLabel('Password', { exact: true }).fill('hunter2hunter2');
+    await page.getByLabel('Enter the 6-digit code the app shows', { exact: true }).fill('731905');
+    await button(page, 'Create account and sign in').click();
+    await view(page).locator('article.model-card').first().waitFor();
+    assert.deepEqual(await hostState(page), { hash: '#models', main: false, mainHidden: false, models: true, account: false, scrollY: 0 });
+    assert.equal(calls[0], 'summary');
+  });
+  await run('a host that shows and hides elements of its own causes no request and no rendering of the view', async ({ page, open }) => {
+    await page.clock.install({ time: START });
+    await open(ROUTED, AS_DRAWN);
+    await drawn(page);
+    await watchRenders(page);
+    const before = await asked(page);
+    const toggled = await page.evaluate(async () => {
+      const filler = [...document.querySelectorAll('.host-filler > div')], menu = document.querySelector('.menu');
+      for (let turn = 0; turn < 50; turn++) { for (const node of filler) node.hidden = !node.hidden; menu.hidden = !menu.hidden; await Promise.resolve(); }
+      return filler.length;
+    });
+    assert.ok(toggled > 0);
+    assert.deepEqual([await asked(page), await page.evaluate(() => window.__renders), (await hostState(page)).models], [before, 0, true]);
   });
   await run('signed out there is no outlet: nothing is asked or shown; when the host adds it, the view opens', async ({ page, open }) => {
     await page.clock.install({ time: START });

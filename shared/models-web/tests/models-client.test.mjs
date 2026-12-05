@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  CHART_MIN_WIDTH, FAILURE_KINDS, HISTORY_REFRESH_MS, MODELS_API_PATH, MODELS_REQUEST_TIMEOUT_MS, MODELS_VERSION, ModelsApiError, ModelsResponseError, ModelsVersionError, RANGES,
+  CHART_MIN_WIDTH, FAILURE_KINDS, HISTORY_REFRESH_MS, MODELS_API_PATH, MODELS_REQUEST_TIMEOUT_MS, MODELS_VERSION, ModelsApiError, ModelsResponseError, ModelsVersionError, RANGES, RANGE_SHAPES,
   SUMMARY_REFRESH_MS, barWidth, classifyFailure, createModelsClient, createRefresher, describeHistory, describeSummary, entryOf, formatAge, formatCount, formatDay, formatMillis,
   formatRate, formatShare, formatSpan, formatUtc, isAbort, layoutChart, niceScale, timeLabels
 } from '../models-client.js';
@@ -83,6 +83,37 @@ test('a body that is no JSON, a missing member and a failure name outside the el
   const otherRange = await refused(CHRONICLE.history['24h'], reads => reads.history('7d', never()));
   assert.equal(otherRange.reason, 'range');
   assert.deepEqual(FAILURE_KINDS.flatMap(kind => kind.names).sort(), ['config', 'invalid', 'model-busy', 'model-http', 'model-identity', 'model-json', 'model-output', 'model-response-bound', 'model-timeout', 'model-transport', 'other']);
+});
+// A history with another number of points: every series of the answer cut or lengthened to it.
+function resized(history, points) {
+  const before = history.covered.length;
+  const walk = value => {
+    if (Array.isArray(value)) return value.length === before && value.every(item => item === null || typeof item === 'number') ? Array.from({ length: points }, (_, index) => value[Math.min(index, before - 1)]) : value.map(walk);
+    return value !== null && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, walk(item)])) : value;
+  };
+  return walk(history);
+}
+test('a history is of its range exactly: the range\'s step, its number of points and their span; anything else is refused before it is shaped', async () => {
+  assert.deepEqual(Object.fromEntries(Object.entries(RANGE_SHAPES).map(([range, shape]) => [range, [shape.stepSeconds, shape.points]])), { '1h': [60, 60], '24h': [300, 288], '7d': [3600, 168], '30d': [14400, 180] });
+  const hour = HAYSTACK.history['1h'], from = Date.parse(hour.from);
+  const instant = ms => new Date(ms).toISOString().replace('.000Z', 'Z');
+  const refused = async body => { const { fetch } = fakeFetch(reply(200, body)); return client(fetch).history('1h', never()).then(() => null, failure => failure); };
+  const reasonOf = async body => { const cause = await refused(body); assert.ok(cause instanceof ModelsResponseError, `refused as a shape: ${cause}`); assert.equal(classifyFailure(cause), 'failed'); return cause.reason; };
+  // Sixty points of a second: the span is the product of step and points, and the step is not an hour's.
+  assert.equal(await reasonOf({ ...hour, stepSeconds: 1, until: instant(from + 60_000) }), 'stepSeconds');
+  // One point over three centuries, in a step of whole minutes.
+  const centuries = Date.parse('2326-12-05T13:00:00Z') - from;
+  assert.equal(await reasonOf({ ...resized(hour, 1), stepSeconds: centuries / 1000, until: instant(from + centuries) }), 'stepSeconds');
+  // The hour's step with one point too many, and its span.
+  assert.equal(await reasonOf({ ...resized(hour, 61), until: instant(from + 61 * 60_000) }), 'covered');
+  assert.equal(await reasonOf({ ...resized(hour, 59), until: instant(from + 59 * 60_000) }), 'covered');
+  // The hour's step and points over another span.
+  assert.equal(await reasonOf({ ...hour, until: instant(from + 61 * 60_000) }), 'from, until');
+  // Each range as the plane answers it is read.
+  for (const [range, answer] of [['1h', hour], ['24h', CHRONICLE.history['24h']], ['7d', MANURE.history['7d']]]) {
+    const { fetch } = fakeFetch(reply(200, answer));
+    assert.deepEqual([(await client(fetch).history(range, never())).covered.length, answer.stepSeconds], [RANGE_SHAPES[range].points, RANGE_SHAPES[range].stepSeconds]);
+  }
 });
 test('an answer of another version is told apart from a broken one, whatever else it holds', async () => {
   for (const body of [{ version: 2 }, { ...CHRONICLE.summary, version: 2 }]) {
@@ -206,6 +237,9 @@ test('the rate of a change: neither a rate nor a time left where the hour has fe
   assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map((count, index) => (index === 59 ? count : null)); })), null, 'one reading');
   assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map(() => 1_801_857); })), null, 'no growth');
   assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map(() => null); })), null, 'no reading');
+  // One more passage in the hour: the rate would read "0 passages per minute" beside a time left of centuries.
+  assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map((_, index) => (index === 59 ? 1_801_857 : 1_801_856)); })), null, 'a rate that reads 0');
+  assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map((_, index) => 1_801_857 - (59 - index)); })), '1 passage per minute over the last hour · about 2785 d left at this rate', 'one a minute is a rate, of one passage');
   // Readings of the last 20 minutes only: the rate is of those minutes and says so.
   assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map((count, index) => (index < 39 ? null : count)); })), '1,880 passages per minute over the last 20 minutes · about 36 h left at this rate');
   const done = describeSummary(edited(CHANGE.summary, value => { value.index.embedded = value.index.sources; }), CHANGE.history['1h'], 'chronicle').index.notice.progress;
@@ -291,12 +325,28 @@ test('the tiles of a range with calls: the mockups\' figures; the number in flig
   const week = describeHistory(MANURE.history['7d'], ALL, 'manure');
   assert.deepEqual(week.tiles[5], { label: 'Busiest minute', value: '16', unit: 'calls', note: 'in the hour from Dec 2 10:00 UTC' });
   assert.match(week.foot, /One point is 1 hour\.$/);
-  // A busiest minute of no call, or none named for a range that has calls, is no busiest minute: no "0 calls" at a time.
-  for (const busiest of [{ calls: 0, from: '2026-12-02T10:00:00Z', seconds: 3600 }, null]) {
-    const none = describeHistory(edited(MANURE.history['7d'], value => { for (const entry of value.calls) entry.range.busiest = busiest; }), ALL, 'manure');
-    assert.deepEqual(none.tiles[5], { label: 'Busiest minute', value: '–', unit: null, note: 'not known' });
-    assert.equal(none.tiles[0].value, '3,207');
-  }
+  // None named for a range that has calls: the tile says so, and gives no "0 calls" at a time.
+  const none = describeHistory(edited(MANURE.history['7d'], value => { for (const entry of value.calls) entry.range.busiest = null; }), ALL, 'manure');
+  assert.deepEqual(none.tiles[5], { label: 'Busiest minute', value: '–', unit: null, note: 'not known' });
+  assert.equal(none.tiles[0].value, '3,207');
+});
+test('a busiest minute is of at least one call and of its range\'s unit: a minute for 1 h and 24 h, an hour for 7 d and 30 d; another is no answer of version 1', async () => {
+  assert.deepEqual(Object.fromEntries(Object.entries(RANGE_SHAPES).map(([range, shape]) => [range, shape.busiestSeconds])), { '1h': 60, '24h': 60, '7d': 3600, '30d': 3600 });
+  const reasonOf = async (range, answer, busiest) => {
+    const { fetch } = fakeFetch(reply(200, edited(answer, value => { value.calls[0].range.busiest = busiest; })));
+    const cause = await client(fetch).history(range, never()).then(() => null, failure => failure);
+    return cause === null ? null : cause.reason;
+  };
+  const week = MANURE.history['7d'], day = CHRONICLE.history['24h'], at = '2026-12-02T10:00:00Z';
+  assert.equal(await reasonOf('7d', week, { calls: 16, from: at, seconds: 3600 }), null);
+  assert.equal(await reasonOf('7d', week, null), null);
+  // The plane answers null where no call ended: a busiest minute of no call is not its answer.
+  assert.equal(await reasonOf('7d', week, { calls: 0, from: at, seconds: 3600 }), 'calls[0].range.busiest');
+  // A unit that is not the range's: a second (which no sentence of the tile has words for), a minute of a week, an hour of a day.
+  assert.equal(await reasonOf('7d', week, { calls: 16, from: at, seconds: 1 }), 'calls[0].range.busiest');
+  assert.equal(await reasonOf('7d', week, { calls: 16, from: at, seconds: 60 }), 'calls[0].range.busiest');
+  assert.equal(await reasonOf('24h', day, { calls: 16, from: at, seconds: 3600 }), 'calls[0].range.busiest');
+  assert.equal(await reasonOf('24h', day, { calls: 16, from: at, seconds: 60 }), null);
 });
 test('a range without calls, one without failures, one in which nothing was recorded', () => {
   const held = describeHistory(HELD.history['1h'], ALL, 'haystack');
@@ -414,7 +464,7 @@ test('the frame: one unit a pixel, the plot\'s edges, the grid at thirds, the la
   assert.deepEqual(layout.grid.map(line => [line.base, line.d, line.labelX, line.y, line.label]), [[true, 'M48 176.5H528', '42', '176.5', '0'], [false, 'M48 124.5H528', '42', '124.5', '300'], [false, 'M48 72.5H528', '42', '72.5', '600'], [false, 'M48 20.5H528', '42', '20.5', '900']]);
   assert.deepEqual(layout.ticks.map(tick => [tick.d, tick.x, tick.y, tick.anchor, tick.text]), [['M48.5 176V180', '48', '193', 'start', 'start'], ['M528.5 176V180', '528', '193', 'end', 'end']]);
   // Points stand in the middle of their slots; the area closes on the base line.
-  assert.deepEqual(layout.areas, [{ key: 'main', area: 'M108 176L108 176L228 124L348 72L468 20L468 176Z', line: 'M108 176L228 124L348 72L468 20' }]);
+  assert.deepEqual(layout.areas, [{ key: 'main', area: 'M108 176L108 176L228 124L348 72L468 20L468 176Z', line: 'M108 176L228 124L348 72L468 20', markers: [] }]);
   const fraction = layoutChart(chart('area', [{ key: 'main', values: [1, 2, 3, 4] }], {}), 533.6);
   assert.equal(fraction.viewBox, '0 0 533.6 200', 'a measured width keeps its fraction');
   assert.throws(() => layoutChart(chart('area', [{ key: 'main', values: [1] }], {}), CHART_MIN_WIDTH - 1), /needs at least/);
@@ -435,6 +485,13 @@ test('lines break where a point has no value; a lone point is its marker; marker
   assert.equal(narrow.lines[0].markers[0].cx, '57.2');
   assert.equal(layoutChart(chart('lines', [{ key: 'p50', values: Array.from({ length: 60 }, () => 1) }], {}), WIDTH).markers, true, '60 points at 1440 px: 8 px each');
   assert.equal(layoutChart(chart('lines', [{ key: 'p50', values: Array.from({ length: 60 }, () => 1) }], {}), 500).markers, false);
+});
+test('an area: a point between two gaps, which has neither a width to fill nor a neighbour to be joined with, is drawn as a marker', () => {
+  const layout = layoutChart(chart('area', [{ key: 'main', values: [null, 3, null, 1.5, 3] }], { gaps: [{ start: 0, end: 1 }, { start: 2, end: 3 }] }), WIDTH);
+  assert.deepEqual(layout.areas, [{ key: 'main', area: 'M192 176L192 20L192 176ZM384 176L384 98L480 20L480 176Z', line: 'M192 20M384 98L480 20', markers: [{ key: 'main', shape: 'circle', cx: '192', cy: '20', r: '2.6' }] }]);
+  // A run of two or more points is an area and its line: no marker, however wide a point is.
+  assert.deepEqual(layoutChart(chart('area', [{ key: 'main', values: [1, 2, 3, 4] }], {}), WIDTH).areas[0].markers, []);
+  assert.deepEqual(layoutChart(chart('area', [{ key: 'main', values: Array.from({ length: 288 }, (_, index) => (index === 100 ? 5 : null)) }], {}), WIDTH).areas[0].markers.length, 1, 'also where a point is under two pixels wide');
 });
 test('bars: stacked in the legend\'s order from the base line; a gap of a pixel where a point is 4 px wide', () => {
   const stacks = [{ key: 'timeout', values: [2, 0, 0, 1] }, { key: 'busy', values: [1, 0, 3, 0] }];
@@ -528,11 +585,12 @@ function controlled() {
 }
 const settle = async () => { for (let turn = 0; turn < 10; turn++) await Promise.resolve(); };
 const INTERVAL = 30_000;
+// `gate.ready` is what the reader answers when the refresh asks whether a read may be made now.
 function refresherOf(clock, behaviour) {
-  const reads = [], faults = [];
+  const reads = [], faults = [], gate = { ready: true };
   const read = signal => { const entry = { at: clock.now(), signal, release: null }; reads.push(entry); return behaviour(entry); };
-  const refresher = createRefresher({ read, intervalMs: () => INTERVAL, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, fault: cause => faults.push(cause) });
-  return { refresher, reads, faults };
+  const refresher = createRefresher({ read, ready: () => gate.ready, intervalMs: () => INTERVAL, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, fault: cause => faults.push(cause) });
+  return { refresher, reads, faults, gate };
 }
 test('the production intervals', () => {
   assert.equal(SUMMARY_REFRESH_MS, 30_000);
@@ -591,6 +649,30 @@ test('resumed before the interval has passed it waits for the rest; after it, it
   refresher.start();
   await settle();
   assert.deepEqual(reads.map(read => read.at), [0, INTERVAL, 4 * INTERVAL]);
+});
+test('a read is made only by a reader that is ready when it is due: asked at the timer, at a start and at a restart; the next look is an interval later', async () => {
+  const clock = controlled(), { refresher, reads, gate } = refresherOf(clock, async () => true);
+  refresher.start();
+  await clock.advance(INTERVAL);
+  assert.equal(reads.length, 2);
+  // Not ready just before the timer is due (what would have paused the refresh has not run yet).
+  gate.ready = false;
+  await clock.advance(3 * INTERVAL);
+  assert.deepEqual([reads.length, clock.pending()], [2, 1], 'no read; one timer looks again');
+  gate.ready = true;
+  await clock.advance(INTERVAL);
+  assert.deepEqual(reads.map(read => read.at), [0, INTERVAL, 5 * INTERVAL], 'ready again: the read of the next look');
+  // A resumption and a restart ask as well.
+  refresher.pause();
+  gate.ready = false;
+  await clock.advance(2 * INTERVAL);
+  refresher.start();
+  refresher.restart();
+  await settle();
+  assert.equal(reads.length, 3);
+  gate.ready = true;
+  await clock.advance(INTERVAL);
+  assert.equal(reads.length, 4);
 });
 test('a read that ends the refresh is the last until a restart; a restart reads at once and aborts what was in flight', async () => {
   const clock = controlled();

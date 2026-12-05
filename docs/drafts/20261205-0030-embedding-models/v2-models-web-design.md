@@ -12,7 +12,7 @@ Marks: **[C]** read in this worktree's code, with file and line; **[K]** read in
 scratch copy, for each chart's largest value (4.3), and one Node script that builds the largest history answer by V1's
 bounds and times its parsing and shaping (5). Part A ran no browser, no build and no test; part B ran the suites of
 section 7 and read V1's answer from its README and its file of example answers at commit `fdd56b75f` of
-`agent/em-v1`. A choice of this note reads "(mine; alternative: …)". Section 10 lists what was not established; above
+`agent/em-v1`, and after the review at `ea8f78e41`. A choice of this note reads "(mine; alternative: …)". Section 10 lists what was not established; above
 all: **no picture was looked at by the author** (the file tool returns a picture's bytes), neither the mockups'
 `shots/` nor the build's captures, so "as shown" is read from the pages' markup, their style sheet and the generator,
 and compared by the lists of 7.3.
@@ -80,7 +80,7 @@ Deliberately not shared with `account-web`, and nothing of it edited:
   Manure's observed fetch counts its requests (`manure/web/dashboard/app.js:144-146` **[C]**).
 - **Signed out.** No outlet is in the document: nothing is rendered or asked; the fragment stays, and the view opens
   when the outlet appears (a `MutationObserver`, as `account.js:2114-2115`). An answer 401 or 403: a notice "Your
-  session is no longer authorized. Sign in again.", that resource is not asked again, and `account:invalidate` is
+  session is no longer authorized. Sign in again.", the automatic refresh of that resource ends, and `account:invalidate` is
   dispatched ("authority may have changed", README `:74-80`) for the account module and the host (mine; alternative:
   the notice alone).
 - **Leaving.** Routed: another fragment. Embedded: the outlet leaves the document. Then the view's `AbortController`
@@ -122,7 +122,7 @@ mockups'; "proposed" marks what no page draws.
 | A gap (`covered[i]` is 0; the index arrays `null`) | Lines and areas break, no bar; a sunken band over the gap's points in all four charts and a legend note "not recorded"; the row of "Data" reads "not recorded" | proposed |
 | Nothing recorded in the whole range | Tiles "–"; all four charts keep grid and labels and read "Nothing was recorded in this range." | proposed |
 | The store unavailable (503), or a request that fails (no answer in `MODELS_REQUEST_TIMEOUT_MS`, another status, no JSON, another shape) | An inline danger notice (`role="alert"`) with "Retry", where the resource is shown: for the history in "Performance" under the toolbar, in place of tiles and charts ("The history is unavailable right now." / "The history could not be read."), the two parts above untouched; for the summary above the parts, which keep the last answer (built: the notice adds "What is shown was read at <time>."), or are absent when there was none. The body of a refusal is each service's own form (`refused`, **[V1 §5]**): the view reads the status only | proposed |
-| An answer of another `version` | A warning notice in place of that resource's parts: "This page does not know version N of the server's answer. Reload the page." with "Reload"; nothing of the answer is rendered and that resource is not asked again | proposed |
+| An answer of another `version` | A warning notice in place of that resource's parts: "This page does not know version N of the server's answer. Reload the page." with "Reload"; nothing of the answer is rendered and the automatic refresh of that resource ends | proposed |
 
 The progress of a model change (page 2, `build.py:757-768` **[K]**): what each element needs.
 
@@ -267,8 +267,11 @@ During a hold the worker's calls are refused as `model-identity` **[V1 O7]**: re
   shown and another range than 1 h is selected, the 1-hour history is asked too, at its own interval (section 3).
 - One request a resource in flight; the next is timed from the settling of the last, so a slow answer is never
   overlapped (as `chronicle/web/src/ModelUsage.tsx:16-18` **[C]**). A failure does not hasten the next: at most one
-  request a resource and interval, however the server fails. After 401, 403 or another version: none until "Retry" or
-  reopening. Nothing is asked while paused or after leaving (section 2).
+  request a resource and interval, however the server fails. After 401, 403 or another version the automatic
+  refresh of that resource ends; a reader's own act (Retry, another range, reopening) asks once, and ends the same
+  way if it meets the same refusal (narrowed after the review: the sentence read "none until Retry or reopening").
+  Nothing is asked while paused or after leaving (section 2), and whether the view has a box is looked at each time
+  a request is about to be made, not only when an observer reports.
 - **The largest answer.** V1 bounds it at 2 MiB and 50,000 numbers. **[R]** A history of 288 points, 6 entries and 32
   arrays an entry with large numbers: 430,515 bytes, 55,365 numbers; `JSON.parse` 1.5 ms median (5.8 ms worst of 20);
   shaping one entry into the four charts' paths and 3,168 bar rectangles 4.3 ms median (9.8 ms worst); Node 24 on this
@@ -491,10 +494,9 @@ its place.
   (`dev/capture.mjs`): what the suite measures is texts, kinds, geometry and boxes; distances between parts, colours
   and line patterns are for a person to look at. Drawn in no mockup: 1024 and 390 px, dark (README, "Not drawn in the
   mockups").
-- The answer's final shape: read from V1's README and example answers at commit `fdd56b75f` of `agent/em-v1`, which
-  was under review and not on the campaign's line when this was written. The harness serves a copy of that file until
-  the line has it. Two states have no example and so no browser scenario: an annotation model without an embedding
-  service, and `adopted: null`.
+- The answer's final shape: read from V1's README and example answers at commits `fdd56b75f` and `ea8f78e41` of
+  `agent/em-v1`, which were not on the campaign's line when this was written. The harness serves a copy of the file
+  of `ea8f78e41` (21 cases, sha256 `fd0619d1…5845`) until the line has it.
 - "Model: Annotation" (O2): the page that draws it is written (the mockups' `chronicle-models-annotation.html`); the
   owner's confirmation had not come.
 - What Haystack, Manure and Blabber answer to a semantic search while a change is worked off, and whether the hold's
@@ -534,5 +536,13 @@ The coordinator's, of 2026-12-05 (`unit-V2-partB.md` of the campaign, and its me
 - **O8** Not this unit's: the module shows what it is given.
 - **After the captures** The distances between the view's blocks are part of "must be equal" (7.3); the wrapper that
   swallowed the part's gap in "Performance" is gone.
+- **After the review** (second family, `evidence/V2/review-1.md` of the campaign; the coordinator's classification
+  beside it). (1) A history is of its range exactly: its step, its number of points, their span; a busiest minute is
+  of at least one call and of its range's unit. (2) One request a resource also between the hour asked for a rate and
+  the hour asked as the range. (3) The refusal's sentence is narrowed to the automatic refresh. (4) The view's box is
+  looked at when a request is about to be made. (5) The routed outlet stays under its parent while the view is open
+  (host contract). (6) The view does not open while the account module shows its outlet; what is read is the
+  `hidden` attribute of the host's `[data-account-outlet]`, since `account:route` is silent for an enrollment landing.
+  (7) A lone point of an area is drawn as a marker. (8) A rate that would read 0 is no rate.
 - **The author's own choices** marked "(mine; …)" stand, with two notes: an age is counted against the answer's `at`
   and changes when an answer arrives; the selected range is not in the address.

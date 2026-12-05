@@ -119,6 +119,8 @@
 .marker-p99 { fill: var(--danger-fg); stroke: var(--bg-surface); stroke-width: 1; }
 .series-area { fill: var(--accent-soft); stroke: none; }
 .series-main { stroke: var(--accent); }
+/* A point of an area between two gaps: it has no width to fill and no neighbour to be joined with. */
+.marker-main { fill: var(--accent); stroke: var(--bg-surface); stroke-width: 1; }
 /* Failures by kind: always stacked in this order from the axis upwards, which is the order of the legend. */
 .fail-timeout { fill: var(--warn-fg); }
 .fail-transport { fill: var(--danger-fg); }
