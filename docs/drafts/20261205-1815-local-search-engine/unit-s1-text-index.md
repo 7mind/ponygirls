@@ -6,6 +6,10 @@ and 7 of `docs/drafts/20261205-1815-local-search-engine.md` (the proposal).
 **Base:** the commit your worktree starts from. Work only in that worktree; commit there (one commit per finished
 part); do not push.
 
+**Amended by the coordinator on 2026-12-05, after two review rounds** (the text below is the contract as amended):
+an index is opened by its directory, and privacy is the directory's; the requirement that no copy of a text can be
+recovered from the index is withdrawn, because no inverted index can meet it; a query and a literal have a bound.
+
 ## Purpose
 
 Two Pi extensions will search local text through one engine: the context archive (`context_recall`, which today
@@ -37,7 +41,7 @@ A package `nix/pkg/pi-extensions/ponygirls-pi-search/`, name `@ponygirls/pi-sear
 built into Node. Its exported interface (names may be improved; meanings may not):
 
 ```ts
-export function openSearchIndex(options: { readonly path: string | null }): SearchIndex;   // null: in memory
+export function openSearchIndex(options: { readonly directory: string | null }): SearchIndex;   // null: in memory
 
 export interface SearchIndex {
   /** Indexes `text` under `key`. Same key and digest as held: nothing happens. Another digest: the document's
@@ -63,8 +67,11 @@ export interface WordHit { readonly key: string; readonly start: number; readonl
 both as opaque, bounded strings and never computes a digest. Text is any JavaScript string, including one with
 unpaired surrogates, U+0000 and other control characters.
 
-**No text in the index.** No table holds a document's text or a recoverable copy of it (the FTS5 tables are
-contentless). The index file is as private as the text all the same: it is created with mode 0600.
+**The index holds no document as such.** No table stores a text (the FTS5 tables are contentless), and nothing in
+the engine reads a text back from the index. What it does store, which trigrams a document has and which words a
+chunk has and how often, lets a reader of its files reconstruct much of a text and a short text completely. That
+is accepted and said in the README: the index is as private as the text, and its privacy is that of its directory
+(below), not of its representation. No mechanism exists to make a text harder to reconstruct.
 
 **Chunks.** A document's text is cut into chunks that cover it without gap or overlap, each at most 2,048 bytes of
 UTF-8, never inside a surrogate pair. A cut is made at the last possible place of the first kind that exists within
@@ -75,7 +82,8 @@ code points. `start` and `length` of a chunk are in UTF-16 units of the document
 contains `literal` (as `String.prototype.includes` decides, by UTF-16 units) is among `keys`, or the answer is
 `unnarrowed`. Documents that do not contain it may be among `keys`; the consumer searches the texts it gets. The
 answer is `unnarrowed` whenever the trigram index cannot guarantee the postcondition: a literal of fewer than three
-code points, a literal with an unpaired surrogate, and any other case you find. If some texts cannot be indexed
+code points, a literal with an unpaired surrogate, a literal of more than `MAX_LITERAL_UNITS` (1,024) UTF-16 units,
+and any other case you find. If some texts cannot be indexed
 faithfully (find out whether U+0000 or anything else is such a case), such documents are always among `keys`. The
 implementation is a contentless FTS5 table, tokenizer `trigram case_sensitive 1`, `detail=none`, one row a document.
 
@@ -96,16 +104,29 @@ indexed. No stemming and no stop words.
 and the words of its `spaced` form. Where the two lists differ the run is asked as "all of the first, or all of the
 second"; otherwise as all of them. All runs of the query are required. A hit is a chunk; `score` is FTS5's BM25 with
 the sign turned so that a higher score is better; equal scores are ordered by key, then start. `total` is the number
-of chunks in scope that match. `limit` is 1 to 100. A query without a word character, a query word above the limit
-and a page outside its bounds are refused with a typed error that names the reason; they are never answered with an
-empty page.
+of chunks in scope that match. `limit` is 1 to 100. A query without a word character, a query word above the limit,
+a query of more than `MAX_QUERY_UNITS` (1,024) UTF-16 units and a page outside its bounds are refused with a typed
+error that names the reason; they are never answered with an empty page. Within that bound every query is answered:
+the number of its runs has no further limit.
+
+A consequence that is accepted and said in the README: a chunk is folded as a whole and a query run alone, so where
+the fold depends on what follows a letter (a capital sigma before a case-ignorable character and a letter), a query
+that is the text does not find the text.
 
 **Scope** restricts both searches to the documents whose keys it lists. A scope may hold tens of thousands of keys.
 
-**The file.** Several processes may open one index; every mutating call is one transaction unless it runs inside
-`transaction`, which groups calls into one. The file records the version of its format, of the word rule and of
-the chunk rule; an index of other versions is emptied and starts again (it is derived data: the consumer puts its
-documents again). Later units add tables for vectors: leave room by versioning, build nothing for them now.
+**The directory.** An index on disk is a directory that the engine owns: it creates the directory with mode 0700
+if it is absent, takes its real path (`realpath`, so that symbolic links and `..` mean what the operating system
+says), and keeps its database under a name of its own choosing inside. The path that reaches SQLite is therefore
+absolute and never one of SQLite's special names. A directory that is not the user's own, or that its group or
+others can read, write or enter, is refused with a typed error and left unchanged. That one check is the index's
+privacy against other users of the host: the engine checks and changes no mode of a file inside, and it does not
+defend against the user's own processes.
+
+Several processes may open one index; every mutating call is one transaction unless it runs inside `transaction`,
+which groups calls into one. The index records the version of its format, of the word rule and of the chunk rule;
+an index of other versions is emptied and starts again (it is derived data: the consumer puts its documents again).
+Later units add tables for vectors: leave room by versioning, build nothing for them now.
 
 ## What the tests must show
 
@@ -126,9 +147,14 @@ Run the same contract cases against an index in a file and one in memory.
    refusals.
 4. **Scope** for both searches, including a scope of 20,000 keys.
 5. **The store**: `put` twice with one digest changes nothing; another digest replaces; `remove`; close and open
-   again; an index of another version starts empty; two connections to one file, one writing and one reading; the
-   file's mode.
+   again; an index of another version starts empty; two connections to one index, one writing and one reading.
+   **The directory**: a new one has mode 0700; one that its group or others can read, write or enter is refused
+   and left unchanged; a path through a symbolic link followed by `..` opens the directory the operating system
+   names; a directory named like one of SQLite's special names (`:memory:`, `file:name?mode=memory`) holds an
+   index that is there when opened again.
 6. **The word rule** on the specification's examples.
+7. **The bounds**: a query and a literal at their bound are answered; one unit above, the query is refused with
+   its reason and the literal is `unnarrowed`.
 
 Timing is not asserted anywhere. Tests must not skip.
 

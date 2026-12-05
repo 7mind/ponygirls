@@ -59,7 +59,8 @@ hold.
 ### The index
 
 - Where: a directory beside the session file, `<session file>.search/` (as `ponygirls-bg-tasks` keeps
-  `<session file>.bg-tasks/`), created with mode 0700. A session without a file keeps its index in memory.
+  `<session file>.bg-tasks/`). The engine creates it with mode 0700 and refuses one that is not private; that
+  refusal is a failure of the index like any other (below). A session without a file keeps its index in memory.
 - When it is filled: at the boundary that archives a batch, with that batch's originals; and, for archives the
   index does not hold (a session from before this unit, a fork, a lost index), in slices at later boundaries. A
   slice stops at a named time budget; the clock is a dependency, so that a test controls it.
