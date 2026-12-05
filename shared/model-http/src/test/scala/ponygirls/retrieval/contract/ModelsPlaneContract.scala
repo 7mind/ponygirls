@@ -50,6 +50,18 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     }
   }
 
+  test("MP: the example of partial usage is what its name says: every entry of the annotation role has fewer calls with usage than completed ones in the range, and each has a point with completed calls and no call with usage") {
+    val answer=examples.getOrElse("history/24h-annotation-usage-partial",throw new AssertionError("the file has no such example"))
+    assertEquals(entries(answer),List("annotation" -> "annotation","annotation" -> "mcp-test","annotation" -> "all"))
+    entries(answer).foreach { (role,purpose) =>
+      val of=entry(answer,role,purpose)
+      val (completed,usage)=(longs(member(of,"completed")),longs(member(of,"usageCalls")))
+      val (all,reported)=(member(of,"range","completed").asNumber.flatMap(_.toLong),member(of,"range","usageCalls").asNumber.flatMap(_.toLong))
+      assert(reported.exists(n => n>0 && all.exists(_>n)),s"$purpose: $reported of $all")
+      assert(completed.zip(usage).exists((done,counted) => done.exists(_>0) && counted.contains(0L)),purpose)
+    }
+  }
+
   // ── The requests ──
   test("MP: the plane's own values: version 1, at most twenty earlier adoptions, the last hour for the index's reading, a read of five seconds, an answer of at most two mebibytes, the four ranges") {
     assertEquals((ModelsPlane.Version,ModelsPlane.MaxEarlier,ModelsPlane.IndexWindowMinutes,ModelsPlane.ReadDeadline,ModelsPlane.MaxAnswerBytes),(1,20,60,5.seconds,2097152))
@@ -285,7 +297,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     process.minute(minute-5,Some(IndexState(100,90,8,2)))
     process.minute(minute-4,Some(IndexState(100,95,3,2)))
     process.embedded(EmbeddingPurpose.Query,Duration.Zero,15.millis,completed(1)); process.embedded(EmbeddingPurpose.Query,Duration.Zero,15.millis,EmbeddingCallEnd.Cancelled)
-    process.annotated(AnnotationPurpose.Annotation,Duration.Zero,900.millis,AnnotationCallEnd.Completed(Some(700),Some(90)))
+    process.annotated(AnnotationPurpose.Annotation,Duration.Zero,900.millis,AnnotationCallEnd.Completed(Some(TokenUsage(700,90))))
     process.minute(minute-2,None)
     val answer=f.ok(plane,history(HistoryRange.Hour))
     assertEquals(entries(answer),List("embedding" -> "documents","embedding" -> "queries","embedding" -> "all","annotation" -> "annotation"))
