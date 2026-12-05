@@ -197,3 +197,15 @@ record round trip and a preset's expression, the lexical notice with each of the
 a mode the query names and Search lexically instead, a refused later page with and without a `mode:` term, an old
 Search link, and a live change under a relevance-ordered answer with the pending notice. The stub proves wiring,
 fallbacks and refusals, never the quality of a ranking. It also runs in `test:browser`.
+
+The leg ends with the scenarios of the dashboard's Models view (`models-scenarios.mjs`), on the same two servers:
+a server without the view (the page's one question answered 404 in the browser: no entry, no outlet, `#models`
+read as any unknown fragment), the lexical-only server ("Not configured"), the navigation (a first load at
+`#models`, the entries of the navigation, a scrolled list that returns after Back, the same outlet under the same
+parent, sign-out), and the shared module's own scenario (`shared/models-web/tests/e2e/view.mjs`, with the page's
+clock installed). Each asserts that the page's content security policy refused nothing and that nothing in the
+outlet is styled inline. The last scenario is the only place where the server's own loop, its plane and the page
+meet: the card of the stub's model, the index line with every record of the leg embedded, and a recorded point of
+the hour in the Latency chart and its data. A server has no clock to move, so that scenario waits in real time for
+one minute boundary of the server, at most 90 s, reopening the view as a reader would; it is last so that the
+boundary mostly passes while the leg's other checks run.
