@@ -301,7 +301,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     * boundary of fragment 10 covers a prefix of it. */
   private def window: IngestRequest = ClaimOrderFixtures.messages(16)
 
-  RaisedAs.values.foreach { as => on(StorePart.Content,StorePart.Jobs,StorePart.Publications)(s"a lane's claim of the waiting order that the store refuses for another writer is made again as today's claim is: the job is claimed once and completes, the models called once (raised $as)") {
+  RaisedAs.values.foreach { as => on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.PartRetirement)(s"a lane's claim of the waiting order that the store refuses for another writer is made again as today's claim is: the job is claimed once and completes, the models called once (raised $as)") {
     adapter.store(ClaimOrderFixtures.waiting(Fixtures.config())) { f =>
       val claimed="job claimed jobId=J lane=2 laneKind=fresh class=fresh step=Preferred reclaimed=false invalidated=false leaseEndedSeconds=N waitingSeconds=N"
       madeAgain(Claim,as,(Kept(complete,List("none"),0,(1,0),WorkerEvidence(1,1,0)),(1,1),claimed::accepted::published)) { arm =>
@@ -333,7 +333,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("with annotation continuations a kept answer's write that the store refuses for another writer is made again: the answer is kept once and only the rest of the window is asked, as without the refusal") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.PartRetirement)("with annotation continuations a kept answer's write that the store refuses for another writer is made again: the answer is kept once and only the rest of the window is asked, as without the refusal") { withStore { f =>
     val config=ModelFixtures.continuations(f.config)
     val expected=(Kept(complete,List("continued","accepted(1)"),0,(1,0),WorkerEvidence(1,2,1)),(2,1),continued::s"$accepted continuedWindows=1 resumedWindows=0"::published)
     madeAgain(ContinueAnnotation,RaisedAs.Common,expected) { arm =>
@@ -346,7 +346,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("with annotation continuations a rejection's record after a kept prefix that the store refuses for another writer is made again: the rejection is recorded once, the prefix stays, and the rest is asked again in the same attempt") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.PartRetirement)("with annotation continuations a rejection's record after a kept prefix that the store refuses for another writer is made again: the rejection is recorded once, the prefix stays, and the rest is asked again in the same attempt") { withStore { f =>
     val config=ModelFixtures.continuations(f.config)
     val expected=(Kept(complete,List("continued","model-output-invalid","accepted(1)"),0,(1,0),WorkerEvidence(1,3,2)),(3,1),List(continued,rejected(2,2),s"$accepted continuedWindows=1 resumedWindows=0"):::published)
     madeAgain(RejectAnnotation,RaisedAs.Classified,expected) { arm =>
@@ -359,7 +359,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("the renewal of the lease between two asks of a window, refused for another writer, is made again: after a rejection, after a kept answer and after a rejection in a window's chain the next ask follows in the same attempt") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.PartRetirement)("the renewal of the lease between two asks of a window, refused for another writer, is made again: after a rejection, after a kept answer and after a rejection in a window's chain the next ask follows in the same attempt") { withStore { f =>
     val chain=ModelFixtures.continuations(f.config)
     /** One window whose first ask is followed by a renewal and a second ask. The renewal beside the attempt, 30 s
       * after its start, has not come by then: the store is asked for the one renewal of the two asks. */
@@ -382,7 +382,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
       new Lane(f,chain,answer=call => if(call==1) rejection else IO.unit))
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("with annotation continuations the discard of a stored partial answer that the store refuses for another writer is made again: the partial is discarded once and the whole window asked once, as without the refusal") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.PartRetirement)("with annotation continuations the discard of a stored partial answer that the store refuses for another writer is made again: the partial is discarded once and the whole window asked once, as without the refusal") { withStore { f =>
     val config=ModelFixtures.continuations(f.config)
     val discarded="annotation partial discarded jobId=J fence=F windowOrdinal=0 totalWindows=1 reason=carry"
     val expected=(Kept(complete,List("continued","none","accepted(0)"),0,(1,0),WorkerEvidence(1,3,1)),(1,1),discarded::s"$accepted continuedWindows=0 resumedWindows=0"::published)
@@ -401,7 +401,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("the discard of embedding parts accepted under another batch size that the store refuses for another writer is made again: the parts are discarded once and the window embedded once under the current size, the annotation not asked again") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.PartRetirement)("the discard of embedding parts accepted under another batch size that the store refuses for another writer is made again: the parts are discarded once and the window embedded once under the current size, the annotation not asked again") { withStore { f =>
     def configured(batch: Int): Config = f.config.copy(indexing=f.config.indexing.copy(embeddingBatchSize=batch))
     val discarded="accepted work discarded jobId=J fence=F windowOrdinal=0 totalWindows=1 stage=embedding discardedParts=2 currentParts=2 embeddingBatchSize=4"
     val expected=(Kept(complete.copy(attempts=2),List("none"),0,(1,0),WorkerEvidence(2,1,0)),(0,2),discarded::accepted::published)
