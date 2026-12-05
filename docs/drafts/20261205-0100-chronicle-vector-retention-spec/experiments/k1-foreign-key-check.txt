@@ -1,0 +1,24 @@
+# K1: the foreign key's check at the end of a statement that deletes a part: it locks the references that still name the part, and waits for one that another transaction holds
+# Fixture: fixture-k1.sql. Each session is one psql connection; the offset is when it starts.
+
+## session other, starts at 0 s
+    BEGIN; SELECT 'holds reference r (for update), then commits' FROM ch_index_checkpoint_refs FOR UPDATE; SELECT pg_sleep(2); COMMIT;
+
+## session delete, starts at 0.5 s
+    SET lock_timeout='500ms';
+    DELETE FROM ch_index_checkpoints WHERE job_id='bbbbbbbb-0000-0000-0000-000000000001' AND window_ordinal=1;
+    \echo a delete of the part alone, its reference held by another transaction: sqlstate :SQLSTATE
+    SELECT pg_sleep(2.5);
+    DELETE FROM ch_index_checkpoints WHERE job_id='bbbbbbbb-0000-0000-0000-000000000001' AND window_ordinal=1;
+    \echo the same delete, the reference held by nobody: sqlstate :SQLSTATE
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    other: holds reference r (for update), then commits
+    delete: ERROR:  canceling statement due to lock timeout
+    delete: CONTEXT:  while locking tuple (0,1) in relation "ch_index_checkpoint_refs"
+    delete: SQL statement "SELECT 1 FROM ONLY "public"."ch_index_checkpoint_refs" x WHERE $1 OPERATOR(pg_catalog.=) "source_job" AND $2 OPERATOR(pg_catalog.=) "source_run" AND $3 OPERATOR(pg_catalog.=) "source_stage" AND $4 OPERATOR(pg_cata
+    delete: a delete of the part alone, its reference held by another transaction: sqlstate 55P03
+    delete: ERROR:  update or delete on table "ch_index_checkpoints" violates foreign key constraint "ch_index_checkpoint_refs_source_job_source_run_source_stag_fkey" on table "ch_index_checkpoint_refs"
+    delete: DETAIL:  Key (job_id, run_id, stage, window_ordinal, part)=(bbbbbbbb-0000-0000-0000-000000000001, cccccccc-0000-0000-0000-000000000001, Embedding, 1, 0) is still referenced from table "ch_index_checkpoint_refs".
+    delete: the same delete, the reference held by nobody: sqlstate 23503
+    end: parts=2 references=1 jobs=2

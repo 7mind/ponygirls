@@ -1,0 +1,24 @@
+# K2: a retirement unit as first specified (delete the search rows, then update the chunks) beside a purge: a deadlock, ended here at the unit's cost
+# Fixture: fixture-k2.sql. Each session is one psql connection; the offset is when it starts.
+
+## session unit, starts at 0 s
+    BEGIN; DELETE FROM ch_search_chunks WHERE generation='dddddddd-0000-0000-0000-000000000001'; SELECT pg_sleep(2.5);
+    UPDATE ch_chunks SET embedding=NULL WHERE generation='dddddddd-0000-0000-0000-000000000001';
+    \echo sqlstate :SQLSTATE
+    COMMIT;
+
+## session purge, starts at 0.5 s: purge.sql for source aaaaaaaa-0000-0000-0000-000000000001
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    unit: ERROR:  deadlock detected
+    unit: DETAIL:  Process N waits for ShareLock on transaction T; blocked by process N.
+    unit: Process N waits for ShareLock on transaction T; blocked by process N.
+    unit: HINT:  See server log for query details.
+    unit: CONTEXT:  while updating tuple (0,1) in relation "ch_chunks"
+    unit: sqlstate 40P01
+    purge: ch_chunks 00000 at 3.0 s
+    purge: ch_generations 00000 at 3.0 s
+    purge: ch_jobs 00000 at 3.0 s
+    purge: ch_revisions 00000 at 3.0 s
+    purge: end of the transaction
+    end: of G: chunks=0 search rows=0 vectors=0; word lists=0; chunks with a search row and no vector=0; queued: generation=0 range=none

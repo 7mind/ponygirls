@@ -1,0 +1,19 @@
+# K1: the removal's final form arrived first and keeps its transaction open for 2 s: the purge waits for it and completes
+# Fixture: fixture-k1.sql. Each session is one psql connection; the offset is when it starts.
+
+## session removal, starts at 0 s
+    BEGIN;
+    \set n 256
+    \i removal.sql
+    SELECT pg_sleep(2); COMMIT;
+
+## session purge, starts at 0.5 s: purge.sql for source aaaaaaaa-0000-0000-0000-000000000001
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    removal: 2|1|0
+    purge: ch_chunks 00000 at 0.0 s
+    purge: ch_generations 00000 at 0.0 s
+    purge: ch_jobs 00000 at 1.5 s
+    purge: ch_revisions 00000 at 1.5 s
+    purge: end of the transaction
+    end: parts=0 references=0 jobs=0

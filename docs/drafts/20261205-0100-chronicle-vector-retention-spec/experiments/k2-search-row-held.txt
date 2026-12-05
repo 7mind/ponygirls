@@ -1,0 +1,23 @@
+# K2: a chunk whose search row another transaction holds keeps its search row and its vector until a later call
+# Fixture: fixture-k2.sql. Each session is one psql connection; the offset is when it starts.
+
+## session other, starts at 0 s
+    BEGIN; SELECT 'holds the search row of c2 (key share), then commits' FROM ch_search_chunks WHERE id='eeeeeeee-0000-0000-0000-000000000002' FOR KEY SHARE; SELECT pg_sleep(2); COMMIT;
+
+## session unit, starts at 0.5 s: a call of the generation's retirement: unit.sql with n=2500, hold=0, lock_timeout=500ms,
+## from the first chunk, again after each NEXT, until END or STOP
+
+## session unit-later, starts at 3 s: a call of the generation's retirement: unit.sql with n=2500, hold=0, lock_timeout=-,
+## from the first chunk, again after each NEXT, until END or STOP
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    unit: sqlstate 00000 last eeeeeeee-0000-0000-0000-000000000003 todo 3 processed 2 passed_over 1
+    unit: a chunk was passed over, the retirement row stays: STOP
+    unit: of G: chunks=3 search rows=1 vectors=1; word lists=2; chunks with a search row and no vector=0; queued: generation=1 range=[1,4)
+    other: holds the search row of c2 (key share), then commits
+    unit-later: sqlstate 00000 last eeeeeeee-0000-0000-0000-000000000003 todo 1 processed 1 passed_over 0
+    unit-later: NEXT eeeeeeee-0000-0000-0000-000000000003
+    unit-later: sqlstate 00000 last none todo 0 processed 0 passed_over 0
+    unit-later: no chunk after the cursor, the retirement row is deleted: END
+    unit-later: of G: chunks=3 search rows=0 vectors=0; word lists=1; chunks with a search row and no vector=0; queued: generation=0 range=[1,4)
+    end: of G: chunks=3 search rows=0 vectors=0; word lists=1; chunks with a search row and no vector=0; queued: generation=0 range=[1,4)

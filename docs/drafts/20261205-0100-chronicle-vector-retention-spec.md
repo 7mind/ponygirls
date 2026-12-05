@@ -2,10 +2,12 @@
 
 Status: specification of two units of the campaign "embedding models" (design
 `docs/drafts/20261205-0030-embedding-models.md`, sections 2.3, 2.4, 4.4, 4.5 and 7). No production code and no test
-code was written for it; no database was touched and nothing was run against a service or a test suite. Base: branch
-`task/embedding-models` at `36d4386f63682adab40fb5ce2e9a4e26f5fa0bc4`. Its tree under `chronicle/server`,
-`chronicle/migrations`, `chronicle/scripts`, `chronicle/eval`, `chronicle/docs`, `chronicle/README.md` and
-`chronicle/CONTRACT.md` is that of local `main` at `3ad18a21b` (`git diff --stat` between the two is empty).
+code was written for it; no test suite and no service was run and no database of a service was touched. Corrected
+after two independent reviews (section 11). Base: the line `task/embedding-models` at `0dc407f04`, which holds local
+`main` as of 2026-12-05 with migration 036 and the word lists; every file-and-line reference is of that tree.
+Statements about what PostgreSQL does under concurrency are shown by experiments on a scratch PostgreSQL 18.7 with
+pgvector, in `docs/drafts/20261205-0100-chronicle-vector-retention-spec/experiments/` (cited as **[X** file**]**),
+or are marked as not shown (section 9).
 
 The implementing units follow this document. Each requirement `E1.R<n>` or `E2.R<n>` names the suite and the case that
 fails without it. Section 1 lists the decisions and who made each. Section 7 lists what only the owner can decide.
@@ -19,8 +21,13 @@ Labels:
   `out/n-*.tsv` with its statement `sql/n-*.sql` under
   `docs/drafts/20261205-0030-embedding-models/production-readings/`. Row counts of `M 02` are the planner's
   estimates; those of `M 04` and `M 07` are counted.
-- **[W]** read on the word-search campaign's branch `agent/chronicle-search-words` at `9a366c5ef` (`git show`), which
-  is not in the base tree, or in its specification `docs/drafts/20261204-2000-chronicle-word-search-spec.md`.
+- **[W]** read in the word-search campaign's specification `docs/drafts/20261204-2000-chronicle-word-search-spec.md`
+  (`spec :n`), or, for its units that have not landed, on its branch `agent/chronicle-search-words` at `9a366c5ef`.
+  Its landed units (migration 036, the word lists, the build script) are in the base tree and cited as [C].
+- **[X** file**]** shown by the experiment of that name under
+  `docs/drafts/20261205-0100-chronicle-vector-retention-spec/experiments/`: synthetic rows on a scratch PostgreSQL
+  18.7 with pgvector; each file holds its sessions' statements and their output, and `README.md` there says how to
+  read them.
 - **[I]** inferred; the facts it rests on are named. Every size, duration and amount of write-ahead log (WAL) below
   that is not marked [M] is computed, not measured.
 
@@ -41,6 +48,9 @@ Labels:
   sets the piece's `ch_chunks.embedding` to NULL. The text stays, so every earlier view of a session reads as before.
 - The existing rows are cleared once by an operator's script beside the serving release. It rewrites 11.5 million rows:
   section 4.6 counts what that does.
+- No statement of either unit waits for a row lock while it holds one. What a unit cannot lock at once it passes
+  over and takes later, so neither unit can form a deadlock with the purge of a session (E1.R21, E2.R17). The first
+  version of this specification could; experiments on PostgreSQL 18.7 show both the fault and its absence now.
 - Neither unit returns disk space to the operating system. Both make it reusable inside PostgreSQL. Section 3.5 and
   section 4.6 say what an operator can run to return it, and what that locks.
 
@@ -50,23 +60,40 @@ Labels:
 
 - **D9 (Q426)**, asked whether Chronicle may "remove a run's embedding checkpoints once its generation is published,
   and … remove the existing ones once": "Yes: remove embedding checkpoints at publication, and the existing ones once".
-  Design 4.5 adds "and when the run ends for good without one"; section 7, O2 asks the owner to confirm that part.
+  Design 4.5 adds "and when the run ends for good without one", as the context of the question did (the
+  coordinator's decision below).
 - **D8 (Q427)**, asked what should happen to the pieces that search no longer serves: "Keep the text, drop the vectors
   of pieces that search no longer serves".
+
+**Decided by the coordinator** after the reviews (the owner reads them in the campaign's report):
+
+- **Runs that ended without a publication lose their parts too** (2.2, clauses 1 and 3; what it gives up is row c of
+  3.3). The question the owner answered stated it in its context: "The change: a run's embedding parts are deleted
+  when its generation is published, and when the run ends for good without one."
+- **The existing embedding parts go by the maintenance pass** (E1.R13). One rewrite of the table under a lock is not
+  specified.
+- **Earlier views survive a model change**, on the ground of D8: the text is kept so that earlier views stay
+  readable, and a model change is no exception; design 4.4 is corrected on the line accordingly. Cost: after a change
+  the text of what search served is kept twice, once in the replaced generation and once in its successor, about
+  26 GiB a model change (design 4.4, inferred there). So E2's script is useful before a model change: it frees the
+  space that the new rows take (5.1, 5.3).
+- **E2 leaves `ch_chunks.document`** of pieces that search no longer serves. That column's fate is the word-search
+  campaign's.
 
 **Chosen in this specification.** Each can be changed without changing the other choices unless it says so.
 
 | | Choice | Rejected | Why |
 |---|---|---|---|
 | C1 | E1: the key of an embedding part carries no content hash, so no run takes an embedding part of another run (E1.R1). | (a) Keep the lookup and delete under locks. (b) Keep the lookup for parts of runs that have not ended. | (a) A lookup can record a reference to a part between a removal's snapshot and its commit; the foreign key then fails the worker's transaction or the removal. (b) finds nothing: while a run works, every other run of its source and profile that holds work has ended (section 2.2). |
-| C2 | E1: a part is removable when its run has *ended* (section 2.2) and no reference of a run that has not ended names it. The condition never becomes false again. | Also remove the parts of a job that is Failed at its source's head. | Such a job's retry keeps its run and reads them (`Database.scala:207`). Section 7, O1. |
-| C3 | E1: removal after the switch, by `retire`, in bounded statements. | Removal inside the switch's transaction. | The switch is "one short transaction" (`Database.scala:843`); a run of a large session holds gigabytes of parts (173.7 KB a part **[M 04, I]**). |
-| C4 | E1: the existing rows are removed by the maintenance pass, a bounded amount a pass; a read-only script counts them. | (a) An operator's script that deletes. (b) One rewrite of the table. | (a) would be a second implementation of the condition; the pass has to be bounded anyway. (b) is section 7, O3. |
+| C2 | E1: a part is removable when its run has *ended* (section 2.2) and no reference of a run that has not ended names it. The condition never becomes false again. | Also remove the parts of a job that is Failed at its source's head. | Such a job's retry keeps its run and reads them (`Database.scala:217`). Section 7, O1. |
+| C3 | E1: removal after the switch, by `retire`, in bounded statements. | Removal inside the switch's transaction. | The switch is "one short transaction" (`Database.scala:853`); a run of a large session holds gigabytes of parts (173.7 KB a part **[M 04, I]**). |
+| C4 | E1: the existing rows are removed by the maintenance pass, a bounded amount a pass; a read-only script counts them. | (a) An operator's script that deletes. (b) One rewrite of the table. | (a) would be a second implementation of the condition; the pass has to be bounded anyway. (b) is not specified (the coordinator's decision above). |
 | C5 | E1: a partial index over the embedding parts. | Reading every job, or every checkpoint, each pass. | A pass must cost what there is to remove, not what the archive holds (E1.R9). |
 | C6 | E2: "no vector" is NULL in `ch_chunks.embedding`. | A marker vector; a table of its own for vectors. | A marker is a magic value; a new table means moving 17.45 million vectors first. |
 | C7 | E2: the vector is cleared in the transaction that deletes the search row, 2,500 rows a transaction. | (a) A later sweep. (b) 10,000 rows a transaction, today's bound. | (a) needs a way to find the rows: `ch_chunks` has no index for it. (b) would write about four times today's WAL a transaction **[I]** (E2.R8). |
 | C8 | E2: the existing rows are cleared by an operator's script, beside the serving release. | (a) The maintenance pass. (b) A rewrite of `ch_chunks`. | (a) would scan 17.45 million rows; in steady state there is nothing to find. (b) locks the table that every search hit reads (`Search.scala:417`). |
 | C9 | E2: an incremental publication that finds a parent's piece without a vector fails `stale-claim` when its parent is no longer published, and `internal` otherwise (E2.R4). | `internal` in both cases. | `internal` ends the worker's run "and with it the server" (`Models.scala:621`, `:901-902`; `Main.scala:114`); a replaced parent is a state the switch already handles (`PublicationRules.scala:52-54`). |
+| C10 | E1 and E2: no statement of either unit waits for a row lock. Every row a unit deletes or updates it has locked first with `SKIP LOCKED`; what it could not lock it passes over, and a later unit takes it (E1.R8, E2.R6, E2.R7). | A lock order shared with purge. | Purge deletes a source's chunks and then its jobs, and each deletion cascades (`Auth.scala:526`); its order inside a cascade is PostgreSQL's, not the code's. Both first forms deadlocked with it **[X** `k1-earlier-form.txt`, `k2-earlier-form.txt`**]**. |
 
 ## 2. What both units rest on
 
@@ -93,55 +120,65 @@ Labels:
 - The repository's PostgreSQL policy sets `full_page_writes = on` and `wal_level = replica` and no `max_wal_size`, no
   WAL compression and no autovacuum scale (`nix/postgres/policy.nix:15-40`) **[C]**. The upload harness sets what it
   names the production settings: `statement_timeout` 30 s, `lock_timeout` 35 s,
-  `idle_in_transaction_session_timeout` 1 min and `max_wal_size` 1 GB (`scripts/upload-bounds.py:56-57`) **[C]**. What
-  the production server runs with was not read (section 9).
+  `idle_in_transaction_session_timeout` 1 min and `max_wal_size` 1 GB (`scripts/upload-bounds.py:56-57`) **[C]**.
+- The chart of the team's deployment, as the coordinator read it on 2026-12-05 (the file, not the running server),
+  sets `full_page_writes = on`, `wal_level = replica`, `max_wal_size = '16GB'`, `checkpoint_timeout = '15min'`
+  ("checkpoints by time instead of by WAL volume"), `wal_compression = lz4`, `default_toast_compression = lz4`,
+  `autovacuum_max_workers = 3`, `maintenance_work_mem = '1GB'`, `shared_buffers = '16GB'`, and no archiving. 3.5
+  says what these change. What the running server reports was not read (section 9).
 
 ### 2.2 Jobs, runs, and when a run has ended
 
 **[C]** unless marked.
 
 - A job is a row of `ch_jobs`, one for a source, a revision and a profile (`migrations/001.sql:11`). Its states, by
-  the statements that write them, are `Queued`, `Running`, `Complete` and `Failed` (`Database.scala:207`, `:474`,
-  `:874`, `:902`); a superseded job is `Failed` with the error `superseded-revision` (`Database.scala:185`). Its
+  the statements that write them, are `Queued`, `Running`, `Complete` and `Failed` (`Database.scala:217`, `:484`,
+  `:884`, `:912`); a superseded job is `Failed` with the error `superseded-revision` (`Database.scala:195`). Its
   *run* is `ch_jobs.run_id` (`migrations/010_index_checkpoints.sql:2`). A checkpoint and a reference carry the job
   and the run that wrote them (`migrations/010_index_checkpoints.sql:6-16`, `migrations/027_window_reuse.sql:12-27`).
 - Every read and every write of a checkpoint by the server happens under `checkpointAuthority`, in one transaction
   with it: the job's row is locked `FOR UPDATE` and is `Running` with the claim's run, fence and an unexpired lease
-  (`Database.scala:523-527`, `:536-539`, `:618-647`). No statement of main code outside `IndexCheckpoints.scala` reads
+  (`Database.scala:533-537`, `:546-549`, `:628-657`). No statement of main code outside `IndexCheckpoints.scala` reads
   or writes `ch_index_checkpoints` or `ch_index_checkpoint_refs` (grep; `storage/clickhouse/ChronicleKinds.scala:197`
   and `:204` only name them as the counterparts of two ClickHouse kinds), and the functions of that file are called
-  only from `Database.scala:611-642`.
+  only from `Database.scala:621-652`.
 - A claim takes a job only at its source's head revision and under its owner's target profile, `Queued` or `Running`
   with an ended lease, and only while no job of an older revision of that source and profile is `Running`
-  (`Database.scala:468-477`; `ClaimOrder.scala:49`, `:52-57`, `:172-175`).
+  (`Database.scala:478-487`; `ClaimOrder.scala:49`, `:52-57`, `:172-175`).
 - **Run kept.** A claim after a failure, a hold, a deferral or an ended lease keeps the run
-  (`Database.scala:474-477`, `:660`, `:902`, `:911`, `:942`, `:976`). A retry of a job that is not Complete keeps it
-  (`Database.scala:207`: `run_id=CASE WHEN state='Complete' THEN gen_random_uuid() ELSE run_id END`), and so does the
+  (`Database.scala:484-487`, `:670`, `:912`, `:921`, `:952`, `:986`). A retry of a job that is not Complete keeps it
+  (`Database.scala:217`: `run_id=CASE WHEN state='Complete' THEN gen_random_uuid() ELSE run_id END`), and so does the
   bulk retry of Failed jobs (`RetryFailedJobs.scala:88-90`). Both retries require the job's revision to be its source's
-  head (`Database.scala:205`; `RetryFailedJobs.scala:14`).
+  head (`Database.scala:215`; `RetryFailedJobs.scala:14`).
 - **Run replaced.** A retry of a Complete job and a confirmed owner rebuild give the job a new run and leave the old
-  run's rows (`Database.scala:207`; `ReindexCohort.scala:69`). No statement writes an earlier value back into
+  run's rows (`Database.scala:217`; `ReindexCohort.scala:69`). No statement writes an earlier value back into
   `ch_jobs.run_id` (grep `run_id=` over main code: these two statements are the only ones that assign it).
 - **Complete** is written by one statement, the last of the switch's transaction, which also deletes the staged row
-  and moves `ch_sources.published` (`Database.scala:857-878`). A Complete job leaves that state only through the two
+  and moves `ch_sources.published` (`Database.scala:867-888`). A Complete job leaves that state only through the two
   statements that replace its run.
 - **A source's head only grows**: both writers set `revision` to the head plus one
-  (`Database.scala:293-296`; `PostgresUploads.scala:189`, `:203`). Both then end the unfinished jobs of older revisions
-  as superseded, except a `Running` one with a valid lease (`Database.scala:217-224`); such a job ends superseded when
-  its attempt ends or its lease does (`Database.scala:425-440`, `:659`, `:853`, `:901`, `:910`, `:940`, `:971`).
+  (`Database.scala:303-306`; `PostgresUploads.scala:189`, `:203`). Both then end the unfinished jobs of older revisions
+  as superseded, except a `Running` one with a valid lease (`Database.scala:227-234`); such a job ends superseded when
+  its attempt ends or its lease does (`Database.scala:435-450`, `:669`, `:863`, `:911`, `:920`, `:950`, `:981`).
 - A `Failed` job of a revision below its source's head is changed by nothing: the two retries refuse it, no claim
   takes it, and a rebuild writes only the jobs of the heads (`ReindexCohort.scala:67-69`).
 - Purge deletes the source's jobs in one statement; checkpoints and references go with them by their foreign keys
   (`Auth.scala:526`; `migrations/027_window_reuse.sql:7-8`).
 
-**Definition.** The run `R` of job `J` with source `S` has **ended** when one of these holds of the stored rows:
+**Definition.** The run `R` of job `J` has **ended** when `J` has its source row `S` (`ch_sources.id =
+J.session_id`) and one of these holds of the stored rows:
 
 1. `J.run_id <> R` (the job was given another run);
 2. `J.state = 'Complete'` (its generation was published);
 3. `J.state = 'Failed' AND J.revision < S.revision` (it failed or was superseded, and its source has moved on).
 
-In SQL, with `j` the job, `s` its source and `run` the run of the row in question:
+In SQL, with `j` the job, `s` its source joined to it and `run` the run of the row in question:
 `(j.run_id<>run OR j.state='Complete' OR (j.state='Failed' AND j.revision<s.revision))`.
+
+`ch_jobs.session_id` is not declared `NOT NULL` (`migrations/001.sql:11`), though every statement that inserts a job
+gives it its source (`Database.scala:237`, `:240`; `ReindexCohort.scala:69`). A job without a source row is never
+claimed and never retried (both join the source), but its runs count as not ended in every clause: what cannot be
+decided is kept.
 
 **Property P1 (an ended run stays ended) [I from the facts above].** 1 is permanent because no run value returns.
 2 leads only to 1. 3 is permanent because the head only grows and nothing changes such a job. So a statement that
@@ -167,17 +204,18 @@ a rebuild's supersession at the head).
   attempt (`Models.scala:558-581`). For each window it takes the decision and then the embedding parts through
   `windowWork` (`Models.scala:227-237`, `:375-397`): the run's own work, else its reference, else another run's work
   for the key's content hash, else the model. A part that is missing is embedded again and stored; that is no error.
-- **Phase P** (`Database.scala:697-709`): P0 finds or stages the run's generation (`:736-750`); P1 writes passages
-  (`:751-770`); P2 writes the chunks with their vectors, read back from the run's embedding parts for every window from
-  the step it resumes at (`:782-807`; `Models.scala:502-520`); P3 copies the staged chunks into search rows
+- **Phase P** (`Database.scala:707-719`): P0 finds or stages the run's generation (`:746-760`); P1 writes passages
+  (`:761-780`); P2 writes the chunks with their vectors, read back from the run's embedding parts for every window from
+  the step it resumes at (`:792-817`; `Models.scala:502-520`); P3 copies the staged chunks into search rows
   (`:812-842`); then the switch (`:847-880`). A part that P2 does not find is the fault `internal` "accepted window
   result missing for the publication" (`Models.scala:411`), and `internal` is raised out of the worker: such faults
   "end the worker run (and with it the server)" (`Models.scala:621`, `:901-902`; `Main.scala:114`).
 - A staged generation of a job that is not `Queued` or `Running` with the staging run is swept
   (`PassageStorage.scala:188-193`; `StorageMaintenance.scala:93-98`). So the retry of a Failed job stages anew and
-  replays every window in P2.
+  replays every window in P2, unless the retry commits before the sweep reaches the staged generation: then it is
+  live again and is resumed from its step (`PassageStorage.scala:191-193`). The run's parts are read either way.
 - After the switch the worker calls `retire(claim)`; a failure of it is logged and left to the maintenance pass
-  (`Models.scala:584-595`; `Database.scala:885-889`). The pass runs every 60 s, its steps one after another, each a
+  (`Models.scala:584-595`; `Database.scala:895-899`). The pass runs every 60 s, its steps one after another, each a
   sequence of transactions of at most 10,000 rows on `Database.maintenance`; a step that fails ends the pass
   (`EpochMaintenance.scala:11-15`, `:23`, `:28`; `PostgresMaintenance.scala:27-30`, `:63-66`, `:99-100`;
   `Database.scala:41-43`). A step loops until it has nothing left (`PostgresMaintenance.scala:30`): nothing bounds what
@@ -189,26 +227,30 @@ a rebuild's supersession at the head).
 
 **[C].** "Part" is a row of `ch_index_checkpoints` with `stage='Embedding'`; "reference" a row of
 `ch_index_checkpoint_refs` with that stage. The writer of a part is `checkpoint(claim,key,value)`
-(`Models.scala:237`; `Database.scala:625-633`; `IndexCheckpoints.scala:116-122`); the writer of a reference is reader C.
+(`Models.scala:237`; `Database.scala:635-643`; `IndexCheckpoints.scala:116-122`); the writer of a reference is reader C.
 
 | | Reader | Where | Whose rows | State of the reading job |
 |---|---|---|---|---|
-| A | Phase W, the run's own part (`windowWork`, `read`, `stored`) | `Models.scala:229`, `:386`; `Database.scala:634-639`; `IndexCheckpoints.scala:98-99`, `:110-115` | the claim's job and run, at the key's window and part | `Running` under the claim's run (2.2). A resumed attempt reads again every part its run holds of the windows it passes. |
+| A | Phase W, the run's own part (`windowWork`, `read`, `stored`) | `Models.scala:229`, `:386`; `Database.scala:644-649`; `IndexCheckpoints.scala:98-99`, `:110-115` | the claim's job and run, at the key's window and part | `Running` under the claim's run (2.2). A resumed attempt reads again every part its run holds of the windows it passes. |
 | B | Phase W, the run's reference (`referenced`) | `IndexCheckpoints.scala:102-109`, `:114` | the claim's run's reference, and through it the part of another run that it names; a part that is gone or holds another output is `internal` | as A |
-| C | Phase W on a miss, the lookup across runs (`reuse`, `reusable`) | `Database.scala:636`; `IndexCheckpoints.scala:134-150`, `:158-163` | own parts of any other run of the claim's source and profile with the key's content hash, whatever the state of their job; the part taken is recorded as the reading run's reference | as A; the run whose part is taken has ended (P3) |
-| D | Phase P2, the replay | `Models.scala:411`, `:507-510`; `Database.scala:618-623`, `:805` | as A and B, for every window from the resume step on | as A; a part not found is `internal` |
+| C | Phase W on a miss, the lookup across runs (`reuse`, `reusable`) | `Database.scala:646`; `IndexCheckpoints.scala:134-150`, `:158-163` | own parts of any other run of the claim's source and profile with the key's content hash, whatever the state of their job; the part taken is recorded as the reading run's reference | as A; the run whose part is taken has ended (P3) |
+| D | Phase P2, the replay | `Models.scala:411`, `:507-510`; `Database.scala:628-633`, `:815` | as A and B, for every window from the resume step on | as A; a part not found is `internal` |
 | E | The write's own checks | `IndexCheckpoints.scala:117`, `:121` | the claim's run's part and reference at the key's coordinates | as A |
-| F | `discardCheckpoints`, when a window's parts were grouped under another batch size | `Models.scala:391-396`; `Database.scala:640-647`; `IndexCheckpoints.scala:165-170` | the claim's run's parts and references of one window: each value verified, then all deleted | as A |
+| F | `discardCheckpoints`, when a window's parts were grouped under another batch size | `Models.scala:391-396`; `Database.scala:650-657`; `IndexCheckpoints.scala:165-170` | the claim's run's parts and references of one window: the value of each own part is verified (not the values behind its references), then all are deleted | as A |
 | G | The order of C's candidates | `IndexCheckpoints.scala:146-148` | references of the root run of the published lineage, of the stage looked up | – |
 | H | The foreign key from a reference to the part it names, without an action | `migrations/027_window_reuse.sql:27`, `:29` | checked at the end of a statement that deletes a part, and when a reference is inserted | – |
 | I | Purge | `Auth.scala:526` | every row of the source's jobs, by the cascade | – |
 | J | The rollback script of migration 027, server stopped | `scripts/down-027-window-reuse.sql:59`, `:90-94` | copies each reference of a job that is not Complete, with the part it names, into an own checkpoint | – |
 | K | The relevance workflow | `eval/relevance/workflow_v3.py:513-517`, `:599-610` | the parts of a published job's run: it requires their vectors to number the generation's pieces | `Complete` |
-| L | The on-demand upload harness | `scripts/upload-bounds.py:2047` | the worker's log field `reusedEmbeddingParts` | – |
+| L | The on-demand upload harness | `scripts/upload-bounds.py:2049` | the worker's log field `reusedEmbeddingParts` | – |
 
-Nothing else reads them: no read API, no Activity statement, no migration (grep of both table names over
+Nothing else reads a part's value: no read API and no Activity statement (grep of both table names over
 `chronicle/`, tests excluded: the files above, `docs/operations.md`, `scripts/annotation-counts.sql` (stage
-`Annotation` only, `:71-72`, `:95`, `:118`) and `tests/indexing-recovery.test.ts:206` (stage `Annotation`)).
+`Annotation` only, `:71-72`, `:95`, `:118`) and `tests/indexing-recovery.test.ts:206` (stage `Annotation`)). Not
+readers, but statements that touch the tables: migration 010 converts `value` to text at every start, without
+effect once it is text (`migrations/010_index_checkpoints.sql:18`); migration 028 makes the index of the references
+by referrer (`migrations/028_generation_lineage.sql:44`); the rollback script of 024 deletes the jobs of purged
+sources, server stopped (`scripts/down-024-epoch-layout.sql:268`).
 
 Parts are deleted today only by F and I. A retried Complete job and a rebuilt job leave their earlier run's rows
 (2.2), and nothing removes the rows of a Complete or a superseded job.
@@ -222,11 +264,11 @@ Parts are deleted today only by F and I. A retried Complete job and a rebuilt jo
 
 **A reference is removed** only in the transaction that removes the part it names. By 2 its own run has ended then.
 
-**What cannot be decided counts as not ended.** `ch_jobs.session_id` is not declared `NOT NULL`
-(`migrations/001.sql:11`), though every statement that inserts a job gives it its source (`Database.scala:227`,
-`:230`; `ReindexCohort.scala:69`) **[C]**. A part whose job has no source row is kept, and a reference whose job or
-source row is missing keeps the part it names: the reference form of E1.R8 joins the part's job and source inside,
-and tests a reference's run with `IS NOT TRUE`.
+**What cannot be decided counts as not ended** (2.2). A part whose job has no source row is kept, whatever the job's
+state or run. A reference whose job or source row is missing keeps the part it names, whatever that job's state or
+run. The statement of E1.R8 is this rule and no other **[X** `k3-missing-source.txt`: of eight parts it removes the
+two that the rule allows and keeps the three named by referrers without a source (Complete, another run, Failed) and
+the three of jobs without a source (the same three states)**]**.
 
 A reader of kind A, D, E or F reads rows of its own run, which has not ended (P2). A reader of kind B reads a part
 that a reference of its own run names, and clause 2 keeps that part. After E1.R1 reader C selects no part at all, so
@@ -237,17 +279,17 @@ The situations of the unit brief, each by the stored rows that decide it:
 
 | Situation | Stored rows | Its parts | Basis **[C]** |
 |---|---|---|---|
-| A job that failed and may be retried with the same run | `state='Failed'`, `revision` = its source's head, `run_id` = the rows' run | **kept** | Both retries keep the run (`Database.scala:207`; `RetryFailedJobs.scala:88-90`). Its staged generation was swept (`PassageStorage.scala:190`), so the retry reads every part in phase W and again in P2. |
+| A job that failed and may be retried with the same run | `state='Failed'`, `revision` = its source's head, `run_id` = the rows' run | **kept** | Both retries keep the run (`Database.scala:217`; `RetryFailedJobs.scala:88-90`). The retry reads every part in phase W, and in P2 every part again if its staged generation was swept (`PassageStorage.scala:190`), else those from its step on. |
 | A job superseded by a newer revision | `state='Failed'`, `revision` < its source's head | removable | No retry and no claim takes it (2.2). Its decisions stay and the next job takes them (reader C at stage `Annotation`, unchanged). |
 | A job that failed for another reason, after which its source got a newer revision | the same rows | removable | the same |
-| A retried Complete job, a rebuilt job: the earlier run | `ch_jobs.run_id` <> the rows' run | removable | `Database.scala:207`; `ReindexCohort.scala:69` |
+| A retried Complete job, a rebuilt job: the earlier run | `ch_jobs.run_id` <> the rows' run | removable | `Database.scala:217`; `ReindexCohort.scala:69` |
 | The same job's new run, unfinished | `state` `Queued` or `Running`, `run_id` = the rows' run | **kept** | readers A, D |
 | A run of another job that holds a reference to the part and has not ended | a reference whose `source_*` columns name the part, and whose own job and run are not ended | **kept**, with the reference | reader B faults `internal` when the part is gone (`IndexCheckpoints.scala:104-107`), and `internal` ends the worker's run and with it the server (2.3) |
 | The same, after that run ended | the reference's run has ended | removable, with the reference | P2 |
-| A publication in P0 to P3 | job `Running`, a row of `ch_staged_generations` for the job and run | **kept** | reader D; the job is `Running` until the switch's last statement (`Database.scala:874`) |
-| A publication stopped by a crash or a failure, to be resumed | job `Running` with an ended lease, or `Queued` (a hold, a failure record), `run_id` = the rows' run; a staged row | **kept** | the resumed attempt reads all in phase W (`Models.scala:579-580`) and from its step in P2 (`Database.scala:805`) |
-| After the switch committed | job `Complete`, no staged row, `ch_sources.published` names the run's generation | removable | one transaction sets all three (`Database.scala:857-878`); the worker reads no checkpoint after it (`Models.scala:587-594`) |
-| The incremental publication of a later revision | another job (`Database.scala:227-230`), with its own run | the parent's run: removable; the new run's: **kept** until its switch | The new run embeds the windows from the parent's cut on (`Models.scala:579`, `:415-417`). The parent's pieces it writes again are read from `ch_chunks` (`PassageStorage.scala:277-285`), not from a checkpoint. |
+| A publication in P0 to P3 | job `Running`, a row of `ch_staged_generations` for the job and run | **kept** | reader D; the job is `Running` until the switch's last statement (`Database.scala:884`) |
+| A publication stopped by a crash or a failure, to be resumed | job `Running` with an ended lease, or `Queued` (a hold, a failure record), `run_id` = the rows' run; a staged row | **kept** | the resumed attempt reads all in phase W (`Models.scala:579-580`) and from its step in P2 (`Database.scala:815`) |
+| After the switch committed | job `Complete`, no staged row, `ch_sources.published` names the run's generation | removable | one transaction sets all three (`Database.scala:867-888`); the worker reads no checkpoint after it (`Models.scala:587-594`) |
+| The incremental publication of a later revision | another job (`Database.scala:237-240`), with its own run | the parent's run: removable; the new run's: **kept** until its switch | The new run embeds the windows from the parent's cut on (`Models.scala:579`, `:415-417`). The parent's pieces it writes again are read from `ch_chunks` (`PassageStorage.scala:277-285`), not from a checkpoint. |
 | A job held, deferred to the large lane, or parked | `state='Queued'` | **kept** | 2.2 |
 | A purged source | its jobs are deleted | gone with the job | reader I |
 
@@ -264,8 +306,8 @@ the local embedding server, for each part **[C]**.
 | | When it would have happened | Today | After E1 | Asked of the owner? |
 |---|---|---|---|---|
 | a | `RetryJob` of a Complete job | no model call (`WindowReuseTest.scala:95-96`: `(0,0)`) | no annotation call; every piece of the revision is embedded again | yes: Q426, design 4.5 ("published again from its start") |
-| b | A new revision that is published whole, not incrementally: `indexing.incrementalPublication` off, or the published generation is no eligible parent (`Database.scala:716-727`: no lineage version or cut, another metadata horizon, another epoch, retired, a rebuild pending) | the windows whose texts are unchanged take the earlier run's parts (`WindowReuseTest.scala:86-88`: `(2,5)`) | every piece is embedded again (the same case: `(2,17)`) | yes, as a |
-| c | A run that ended without a publication (superseded while held or queued; replaced by a rebuild's run) had embedded windows that the next run meets again | the next run takes those parts | the next run embeds them again | no: design 4.5 says "when the run ends for good without one"; the question to the owner named published runs. Section 7, O2 |
+| b | A new revision that is published whole, not incrementally: `indexing.incrementalPublication` off, or the published generation is no eligible parent (`Database.scala:726-737`: no lineage version or cut, another metadata horizon, another epoch, retired, a rebuild pending) | the windows whose texts are unchanged take the earlier run's parts (`WindowReuseTest.scala:86-88`: `(2,5)`) | every piece is embedded again (the same case: `(2,17)`) | yes, as a |
+| c | A run that ended without a publication (superseded while held or queued; replaced by a rebuild's run) had embedded windows that the next run meets again | the next run takes those parts | the next run embeds them again | in the question's context: "and when the run ends for good without one"; decided by the coordinator (section 1) |
 | d | An incremental publication whose re-done windows hold a part with the same texts as an earlier run's | taken | embedded again | as b; rare **[I]** |
 
 Not given up **[C]**: a run's own parts across its attempts (a reclaim, a hold, a retry of a Failed job), readers A
@@ -320,12 +362,14 @@ decision is removed": the set of `Annotation` rows of both tables is equal befor
 suite. The cases that need no planted row are also contract cases (E1.R15).
 
 **E1.R5. The worker removes its own run's parts after its switch.** `PostgresArchive.retire(claim)`
-(`Database.scala:885-889`) removes, after its three existing parts, the removable parts of the claim's job and run,
+(`Database.scala:895-899`) removes, after its three existing parts, the removable parts of the claim's job and run,
 statement after statement (E1.R8) until one removes fewer than its bound. A claim whose run has not ended removes
 nothing. A failure is the caller's to log and leaves the rest to the maintenance (`Models.scala:591-594`); the
 warning there says "retirement left to maintenance" (it is no longer search rows alone). Rejected: every ended run
 of the claim's source, as the three existing parts are scoped. The first publication of each source after the
 deployment would then remove that source's existing parts at once, unpaced, in a worker's lane (E1.R13).
+A run that is in flight at the deployment and finishes under E1's release removes its own parts in the same way,
+those it stored before the deployment among them.
 *Tests:* `StorageMaintenanceContract` (`StorageMaintenanceTest.scala:233`), the case "the worker's retirement
 completes its own source's alone" extended: after `worker.once` the job's `acceptedParts(job, Embedding)` is 0 and its
 `acceptedParts(job, Annotation)` is unchanged; an ended run of another job, of the same source or of another, keeps
@@ -343,23 +387,27 @@ nothing".
 `partsPerStatement` parts and later passes remove the rest", with small bounds given to the constructor, and a case
 that asserts the production values of E1.R10.
 
-**E1.R7. Not in the switch.** No statement of E1 runs in the switch's transaction (`Database.scala:847-880`) or in
+**E1.R7. Not in the switch.** No statement of E1 runs in the switch's transaction (`Database.scala:857-890`) or in
 any transaction of a publication, a claim, an ingest or a retry.
 *Test:* by reading; the switch's statements are held by `StagedGenerationTest`.
 
-**E1.R8. One removal statement.** A unit is one transaction on `Database.maintenance` (`Database.scala:41-43`) that
+**E1.R8. One removal unit.** A unit is one transaction on `Database.maintenance` (`Database.scala:41-43`) of one
+statement, which
 
-1. selects at most `partsPerStatement` removable parts, in the order of the index of E1.R9, passing over rows another
-   transaction holds locked (`FOR UPDATE … SKIP LOCKED`);
-2. deletes every reference that names one of them;
-3. deletes them.
+1. selects at most `partsPerStatement` removable parts in the order of the index of E1.R9 and locks them, passing
+   over the rows that another transaction holds (`FOR UPDATE … SKIP LOCKED`);
+2. locks every reference that names one of them, again passing over the rows that another transaction holds;
+3. deletes the parts of step 1 of which it locked every reference in step 2, and those references. A part one of
+   whose references it could not lock is **passed over**: the statement deletes neither it nor any reference to it,
+   and a later unit takes it.
 
 It evaluates the condition of 3.2 on the statement's own snapshot and takes no lock on a job or a source (P1 makes
 that sound). The foreign key is neither dropped nor deferred. A unit that fails, the foreign key's refusal included,
-changes nothing, fails its caller and is not repeated in the same pass. The reference form, scoped to all jobs:
+changes nothing, fails its caller and is not repeated in the same pass. The statement, scoped to all jobs
+(`experiments/removal.sql` is this text):
 
 ```sql
-WITH doomed AS MATERIALIZED (
+WITH parts AS MATERIALIZED (
   SELECT k.job_id,k.run_id,k.window_ordinal,k.part
   FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id JOIN ch_sources s ON s.id=j.session_id
   WHERE k.stage='Embedding'
@@ -368,26 +416,98 @@ WITH doomed AS MATERIALIZED (
         LEFT JOIN ch_sources rs ON rs.id=rj.session_id
       WHERE r.source_job=k.job_id AND r.source_run=k.run_id AND r.source_stage=k.stage
         AND r.source_window=k.window_ordinal AND r.source_part=k.part
-        AND (rj.run_id<>r.run_id OR rj.state='Complete' OR (rj.state='Failed' AND rj.revision<rs.revision))
-          IS NOT TRUE)
+        AND (rs.id IS NOT NULL AND (rj.run_id<>r.run_id OR rj.state='Complete'
+          OR (rj.state='Failed' AND rj.revision<rs.revision))) IS NOT TRUE)
   ORDER BY k.job_id,k.run_id,k.window_ordinal,k.part LIMIT ? FOR UPDATE OF k SKIP LOCKED),
-unnamed AS (DELETE FROM ch_index_checkpoint_refs r USING doomed d
-  WHERE r.source_job=d.job_id AND r.source_run=d.run_id AND r.source_stage='Embedding'
-    AND r.source_window=d.window_ordinal AND r.source_part=d.part RETURNING 1),
+refs AS MATERIALIZED (
+  SELECT r.job_id,r.run_id,r.window_ordinal,r.part,r.source_job,r.source_run,r.source_window,r.source_part
+  FROM ch_index_checkpoint_refs r JOIN parts d ON r.source_job=d.job_id AND r.source_run=d.run_id
+    AND r.source_window=d.window_ordinal AND r.source_part=d.part
+  WHERE r.source_stage='Embedding' FOR UPDATE OF r SKIP LOCKED),
+doomed AS MATERIALIZED (
+  SELECT d.* FROM parts d WHERE NOT EXISTS(SELECT 1 FROM ch_index_checkpoint_refs r
+    WHERE r.source_job=d.job_id AND r.source_run=d.run_id AND r.source_stage='Embedding'
+      AND r.source_window=d.window_ordinal AND r.source_part=d.part
+      AND NOT EXISTS(SELECT 1 FROM refs x WHERE x.job_id=r.job_id AND x.run_id=r.run_id
+        AND x.window_ordinal=r.window_ordinal AND x.part=r.part))),
+unnamed AS (DELETE FROM ch_index_checkpoint_refs r USING refs x, doomed d
+  WHERE r.job_id=x.job_id AND r.run_id=x.run_id AND r.stage='Embedding'
+    AND r.window_ordinal=x.window_ordinal AND r.part=x.part
+    AND x.source_job=d.job_id AND x.source_run=d.run_id
+    AND x.source_window=d.window_ordinal AND x.source_part=d.part RETURNING 1),
 removed AS (DELETE FROM ch_index_checkpoints k USING doomed d
   WHERE k.job_id=d.job_id AND k.run_id=d.run_id AND k.stage='Embedding'
     AND k.window_ordinal=d.window_ordinal AND k.part=d.part RETURNING 1)
-SELECT (SELECT count(*) FROM removed),(SELECT count(*) FROM unnamed)
+SELECT (SELECT count(*) FROM removed),(SELECT count(*) FROM unnamed),
+  (SELECT count(*) FROM parts)-(SELECT count(*) FROM doomed)
 ```
 
-`retire(claim)` adds `AND k.job_id=? AND k.run_id=?`. The unit may write this as two statements of one transaction
-(the references, then exactly the parts the first statement selected) if the one statement does not pass the
-foreign key's check at its end on PostgreSQL 18; that was not run here. The condition is written once in the code and
-used by both callers and by the script of E1.R12.
-*Tests:* the cases of E1.R4; in `EmbeddingPartRetirementTest` also "a part named only by references of ended runs
-goes with them in one transaction", "a part whose row another transaction holds locked is passed over and removed
-by a later statement", and "the foreign key from a reference to its part is in force and not deferrable after a
-start and after removals" (read from `pg_constraint`).
+`parts` is the condition of 3.2. The part's job has its source row (the two inner joins) and its run has ended. No
+reference names the part whose run has not ended, and a referrer whose job or source row is missing counts as not
+ended: `rs.id IS NOT NULL AND (…)` for the source, `IS NOT TRUE` for the job. `refs` are the references the
+statement could lock; `doomed` are the parts no reference to which is outside `refs`. The three numbers are the
+parts removed, the references removed and the parts passed over.
+
+`retire(claim)` adds `AND k.job_id=? AND k.run_id=?` to `parts`. The statement is one value of the code, used by both
+callers and executed by the suite in a transaction of its own (E1.R21). The condition is written once in the code and
+used by both callers and by the script of E1.R12. The statement passes the foreign key's check at its end, which
+PostgreSQL makes after all of the statement's deletions **[X** `k1-removal-first.txt`, `k3-missing-source.txt`: parts
+and the references that name them, deleted by the one statement**]**; the two statements that the first version of
+this specification allowed are withdrawn.
+*Tests:* the cases of E1.R4; in `EmbeddingPartRetirementTest` also:
+- "a part named only by references of ended runs goes with them in one transaction";
+- "a part whose row another transaction holds locked is passed over and removed by a later statement";
+- "a part one of whose references another transaction holds locked is passed over with all its references, and a
+  later statement removes it with them";
+- "a part of a job without a source row is kept, and so is a part named by a reference of such a job: for a job
+  that is Complete, one that holds another run, and one that is Failed". Six planted jobs whose `session_id` is
+  NULL, which the table permits (`migrations/001.sql:11`), as in **[X** `k3-missing-source.txt`**]**;
+- "the foreign key from a reference to its part is in force and not deferrable after a start and after removals"
+  (read from `pg_constraint`).
+
+**E1.R21. No statement of E1 waits for a row lock.** Every row that a unit deletes, a reference included, the same
+statement has locked before with `SKIP LOCKED`; what it cannot lock it passes over (E1.R8). A deadlock is a cycle of
+transactions each of which waits for the next; a unit waits for no row lock, so it is in no such cycle, and no
+transaction is ended as a deadlock's victim because of E1. The rule is specified against the purge of a session. A
+purge deletes the source's chunks, generations, jobs and revisions in one transaction (`Auth.scala:526`); the
+deletion of a job cascades to its parts (`migrations/010_index_checkpoints.sql:7`) and to its references
+(`migrations/027_window_reuse.sql:13`), in an order that is PostgreSQL's and not the code's. Shown on PostgreSQL
+18.7 against the purge's statements (`experiments/purge.sql`):
+
+| Arrival | What happens | Experiment |
+|---|---|---|
+| The purge first. It has deleted a reference and is stopped before it reaches the part that the reference names | the unit, under a lock timeout of 500 ms, returns at once: nothing removed, one part passed over. The purge completes | `k1-purge-first.txt` |
+| The same arrival, with the statement of this specification's first version (lock the parts, then delete the references) | a deadlock; PostgreSQL ended the purge with `40P01` | `k1-earlier-form.txt` |
+| The purge of another source first. It has deleted that source's jobs, a reference among them, and is stopped at its last statement | the unit returns at once and passes the part over. After the purge a later unit removes the part | `k1-purge-holds-reference.txt` |
+| The unit first, its transaction kept open for 2 s | the purge waits for the unit's transaction and completes. No part, reference or job of the source is left | `k1-removal-first.txt` |
+
+The foreign key's check at the statement's end is the one place where a unit could still wait for a row. For each
+deleted part PostgreSQL looks for references that still name it and locks those it finds; where another transaction
+holds one, it waits **[X** `k1-foreign-key-check.txt`**]**. A unit deletes, in the same statement, every reference
+that its snapshot shows for a part it deletes. So the check finds a row only when a reference was committed after
+the snapshot. E1's release records no reference to an embedding part (E1.R1); only a process of an earlier release
+does (E1.R22), and then the unit fails on the foreign key and changes nothing **[X**
+`k4-reference-after-snapshot.txt`**]**. **Not shown:** the check waiting because a third transaction holds such a
+late reference at that moment. It needs a process of an earlier release and a purge within one statement's time,
+and is outside the precondition of E1.R22.
+
+A unit can still wait for a lock on a whole table, as every statement on that table does today: the index build of
+a start (E1.R9), a `VACUUM FULL` (3.5), the rollback script of 027. A unit that removes fewer parts than its bound,
+because it passed some over or because none are left, ends its caller's loop (E1.R5, E1.R6); the next pass takes
+what was passed over.
+*Tests:* `EmbeddingPartRetirementTest`, PostgreSQL only, with a second and a third connection and no trigger:
+- "a unit beside a purge that holds a reference waits for nothing". Planted: source S1 with a Complete job that
+  holds an embedding part; source S2 with a Complete job that holds a reference to that part. A second connection
+  locks a row that the purge deletes after the jobs (S2's row of `ch_revisions`, `FOR UPDATE`) and keeps its
+  transaction open. A thread runs the operation `Purge` of S2 on a third connection: it deletes S2's jobs, the
+  reference with them, and waits at its last statement. The case waits until `pg_stat_activity` shows that backend
+  waiting for a lock. It then runs the maintenance's `retire` and asserts that it returns, within a bound of
+  seconds, while the purge still waits, and that the part and the reference are in place. The second connection
+  commits; the purge ends without an error; a second `retire` removes the part.
+- "a purge beside a unit waits for it and completes". The case executes the unit's statement in a transaction of
+  its own and keeps it open. A thread runs `Purge` of the part's source; the case waits until `pg_stat_activity`
+  shows it waiting, and commits. The purge ends without an error, and no job, part or reference of the source is
+  left.
 
 **E1.R9. An index over the embedding parts, and a pass that costs what there is to remove.** A migration, named for
 what it does (for example `<n>_embedding_part_index.sql`), creates
@@ -397,9 +517,9 @@ if it does not exist. The build reads the table's main heap, 0.37 GiB **[M 02]**
 an index built inside a start (`Database.scala:64-67`: 1 GiB from a disk at 100 MB/s takes about 11 s, under the
 30 s statement timeout) that is about 4 s **[I]**. It holds the table's `SHARE` lock, which blocks checkpoint writes
 of another process for that time and nothing of search. The start follows the rule of migration 017
-(`PostgresLifecycle.scala:53-61`): above a named bound of 1 GiB of heap a missing index refuses the start with
+(`PostgresLifecycle.scala:60-100`): above a named bound of 1 GiB of heap a missing index refuses the start with
 `migration-required` and the operator's `CREATE INDEX CONCURRENTLY IF NOT EXISTS …` command, and an invalid index
-refuses it at any size. The migration is listed in `PostgresLifecycle.start` (`PostgresLifecycle.scala:86-101`) and in
+refuses it at any size. The migration is listed in `PostgresLifecycle.start` (`PostgresLifecycle.scala:125-140`) and in
 `chronicle/server/src/main/resources/META-INF/native-image/chronicle/native-image.properties:1`. It needs no rollback
 script: the previous release runs with the index.
 A statement of E1.R8 that finds nothing to remove reads index entries of embedding parts and the job and source rows
@@ -433,14 +553,17 @@ not resolve). It prints, each with its number of rows and its stored bytes (`sum
 no value): all embedding parts; the removable ones, split by the clause of 2.2 that ends their run (`published`,
 `superseded`, `earlier_run`); the ones kept because a reference of a run that has not ended names them (`pinned`);
 the ones of jobs `Queued` or `Running` (`open`); the ones of jobs `Failed` at their source's head
-(`failed_at_head`); and the numbers of embedding references of ended and of other runs. It runs on the release
+(`failed_at_head`); the ones of jobs without a source row (`no_source`, expected to be 0; they are kept, 2.2); and
+the numbers of embedding references of ended and of other runs. It runs on the release
 before E1 too, so that the numbers are known before the deployment. It is listed in
-`nix/pkg/chronicle/source.nix:49-60`.
+`nix/pkg/chronicle/source.nix:49-62`.
 *Test:* `EmbeddingPartRetirementTest`, case "the script's classes are the server's": on the suite's fixture the
 script's `removable` equals what a full `retire` then removes, and is 0 after it; every other class is unchanged.
 
-**E1.R13. The rows that exist today.** They are removed by E1.R6 and by nothing else: no script deletes, and no
-start does. With the bounds of E1.R10, 639,068 parts **[M 04]** are 2,497 statements and about 312 passes. The
+**E1.R13. The rows that exist today.** They are removed by the maintenance pass (E1.R6), and those of a run that
+is in flight at the deployment by that run's worker after its switch (E1.R5). Nothing else removes them: no script
+deletes, and no start does. With the bounds of E1.R10, 639,068 parts **[M 04]** are 2,497 statements and about 312
+passes. The
 passes are 60 s apart, which alone is 5.2 hours; with half a second to five seconds a statement the whole takes five
 to nine hours from the first pass of the first start of the release **[I]**; fewer if the script of E1.R12 shows that
 some are kept. An interruption (a restart, a failed pass) loses nothing: the next pass goes on.
@@ -450,10 +573,32 @@ some are kept. An interruption (a restart, a failed pass) loses nothing: the nex
 an ended run is a miss of its lookup, after which it embeds; the parts and references of runs that have not ended
 are all there (E1.R4); a part stored without a content hash is never taken by it
 (`migrations/027_window_reuse.sql:3-4`); `down-027` finds the part of every reference left (reader J, H) **[I]**.
+This requirement is about one release after the other: E1's release is stopped, then the previous one is started.
+Both at once is E1.R22.
 *Test:* `WindowReuseTest.scala:370` ("down-027 copies the references of unfinished jobs …"), rewritten for E1.R1 (the
 stopped run now holds references to decisions and its own embedding parts) and extended: with the embedding parts of
 the ended runs removed before the script runs, and with one embedding reference planted as the previous release
 wrote them, the script copies every reference it finds and the run resumes from them.
+
+**E1.R22. No process of an earlier release works on the database beside E1's release.** This is a precondition of
+the deployment, stated in the operations text (E1.R18). No gate in the code enforces it. A worker of an earlier
+release still takes embedding parts across runs: it reads a candidate part without a lock and then records its
+reference (`IndexCheckpoints.scala:134-150`, `:158-163`). Where the precondition is violated, two failures are
+possible. Neither loses a row that a run needs:
+
+- A removal takes the part between that worker's read and its reference. The reference fails on the foreign key
+  (`23503`) and that worker's transaction changes nothing **[X** `k4-earlier-release.txt`**]**. The earlier release
+  fails the attempt and charges it to the job (review B's reading of that release's worker; not read again for this
+  specification). Its next attempt finds no part to take and embeds.
+- That worker commits its reference after a removal's snapshot and before the removal locks the part. The removal
+  fails on the foreign key and changes nothing **[X** `k4-reference-after-snapshot.txt`**]**; it fails its caller
+  (E1.R8). The next pass finds the part named by a reference of a run that has not ended, and keeps it.
+
+A reference that an earlier release committed before a removal's snapshot keeps its part by the condition (3.2).
+In the team's deployment the precondition holds by how the server is run (section 9).
+*Test:* by the experiments. No case of a suite can place a commit between a statement's snapshot and its first row
+lock without changing the statement (the experiment adds a pause to it). The last case of E1.R8 holds the foreign
+key that both failures rest on.
 
 ### 3.5 What the removal does to the table's files, and what an operator may run
 
@@ -462,9 +607,19 @@ All of this subsection is **[I]** from PostgreSQL's behaviour and the facts of 2
 - **Space is made reusable, not returned.** A deleted part leaves its heap row and its TOAST rows dead until the
   table is vacuumed; after that later parts reuse the space. The files do not shrink: after E1.R13 the relation is
   still 108 GiB on disk and nearly empty.
-- **WAL.** Every TOAST page that the removed parts fill is changed once. With `full_page_writes` on (2.1) the removal
-  of the existing rows therefore writes about one page image for each of those pages, about 103 GiB over the hours of
-  E1.R13, at most about 6 MB a second at the bounds of E1.R10. The vacuum that follows changes the same pages again.
+- **WAL.** The removal changes every TOAST page that the removed parts fill, once. The first change of a page after
+  a checkpoint writes the page's image (`full_page_writes = on`), so the removal of the existing rows writes about
+  one image for each of those pages: about 103 GiB **before compression**, over the hours of E1.R13, at most about
+  6 MB a second at the bounds of E1.R10. The vacuum that follows changes the same pages again, and writes their
+  images again where a checkpoint lies between.
+- **What the deployment's settings change** (2.1; the chart, not the running server). Page images are compressed
+  before they are written (`wal_compression = lz4`), so what reaches the disk is less than the figures of this
+  section and of 4.6 by a factor that was not measured. These pages hold values that are compressed already
+  (145.9 GiB of text in 103.4 GiB **[M 04]**), so the factor is probably small here. A page that is changed again and
+  again has its image written at most once in 15 minutes (`checkpoint_timeout`); that matters for the indexes of
+  4.6, not for pages that a removal changes once. At 6 MB a second an interval of 15 minutes collects at most
+  about 5.4 GB, below `max_wal_size`, so the removal starts no checkpoint of its own. WAL is recycled after a
+  checkpoint and not kept (no archiving), so the removal's WAL does not collect on the disk.
 - **Autovacuum.** No migration sets a vacuum parameter for this table (`migrations/026_staged_generations.sql:21-29`
   sets them for `ch_search_chunks` only) **[C]**. With PostgreSQL's default scale of 0.2 the TOAST relation, about 58
   million rows, is vacuumed whenever about 11.6 million of them are dead: about every 133,000 removed parts, four or
@@ -498,7 +653,8 @@ run's accepted work in `acceptedWork` (`:141`) and the references in `MemoryPubl
 there. Its `retire(c)`
 (`ArchiveContract.scala:639`) also removes the claim's run's embedding slots when that run has ended, and its
 maintenance `retire` (`:820`) those of every ended run, with the references that name them and never a slot named by
-a reference of a run that has not ended. "Ended" is the definition of 2.2 over the model's jobs: the job is gone,
+a reference of a run that has not ended. "Ended" is the definition of 2.2 over the model's jobs, each of which has
+its source: the job is gone,
 holds another run, is Complete, or is Failed below its source's head. The model has no bound a pass: each step is one
 unit (`:808-810`). `acceptedParts` (`:195`) then answers what PostgreSQL's does (`PostgresAdapter.scala:281`).
 *Tests:* the contract cases of E1.R4, E1.R5 and E1.R6 run on `MemoryAdapter` and `PostgresAdapter`; a case whose
@@ -542,7 +698,8 @@ a run are removed once it has ended. `README.md:836` likewise, and the table of 
 for the suites whose number of cases changes. `docs/operations.md`: the section "Window reuse (migration 027)"
 (`:144-152`) corrected for embedding parts, and a new section for E1's release with: what the first hours after the
 deployment do (E1.R13), the script of E1.R12 and when to run it (before the deployment, and after), the log line of
-E1.R11, the whole of 3.5, and that a rollback needs no script (E1.R14).
+E1.R11, the whole of 3.5, that a rollback needs no script (E1.R14), and the precondition of E1.R22 in these words: no
+process of an earlier release works on the database beside this one; with what happens where it does.
 *Test:* by review.
 
 **E1.R19. The relevance workflow no longer asks for embedding checkpoints.** `eval/relevance/workflow_v3.py`:
@@ -557,7 +714,7 @@ by timing.
 **E1.R20. The log field of a reuse that no longer happens goes.** `reusedEmbeddingParts` is removed from the two
 `windows accepted` lines and its counter with it (`Models.scala:221`, `:231`, `:564-568`). The places that read the
 line follow: `AnnotationContinuationTest.scala:1036`, `StoreFailureTest.scala:294`, `:406`, and the on-demand
-`scripts/upload-bounds.py:2047`.
+`scripts/upload-bounds.py:2049`.
 *Test:* the two suites named.
 
 ### 3.8 Existing cases that E1 changes, and how they keep their property
@@ -573,6 +730,7 @@ by observing it before the switch or from another source; none is made weaker.
 | `OwnerIndexingJobsTest.scala:38-41` (`paid`) | counts of a job's attempts, decisions and embedding parts | the third number of a completed job is 0 |
 | `WindowReuseTest.scala:79-143`, and its PostgreSQL cases at `:231`, `:264`, `:284`, `:311`, `:342`, `:370` | which work a run takes from another, with the numbers of model calls and the references recorded | E1.R1: decisions as before; no embedding part is taken, so the numbers of embedding requests and of references change |
 | `IncrementalPublicationDifferentialTest.scala:526-538` | the lookup examines a bounded number of rows however many runs reference a checkpoint | the same, for a checkpoint of stage `Annotation` (`:529`) |
+| `IncrementalPublicationDifferentialTest.scala:250`, `:258`, `:356`, `:448`, `:476`, `:525`, `:563` | after a retry of a Complete job the rows read as before; the compared rows include `ch.embedding` and the search rows' `embedding` (`:114`, `:120`) | the retry embeds again (3.3 a). The comparisons hold because the suite's embedder returns the same vector for the same text (`:90-93`), which the unit keeps; the comment "no model call" (`:244`) becomes "no annotation call", and `annotator.calls` stays 0 (`:248`) |
 
 Unchanged, because its job has not ended: a corrupt part is "kept for inspection" with its window
 (`ContextWorkerRecoveryTest.scala:512-519`).
@@ -588,34 +746,34 @@ not by running the suites: the unit's first run of `test.sh backend` decides wha
 
 | | What | Where | Which rows | When |
 |---|---|---|---|---|
-| W1 | P2 writes a chunk with its vector | `PassageStorage.scala:248-254` (the insert, `:251`); `Database.scala:796-801` (the dimension is checked, `:798`) | rows of the staged generation of the claim's run: its own windows' pieces, with vectors from its embedding parts (`Models.scala:502-518`); and for an incremental publication the parent's pieces it writes again under its own ids, with the parent's vectors (`Models.scala:487-500`) | P2, under the claim, the staged row locked |
-| R1 | P3 copies the staged chunks into search rows | `PassageStorage.scala:327-330` (`:328`); `Database.scala:812-842` | chunks of the staged generation, by ordinal range | P3 |
-| R2 | `members`: the parent's pieces of the passage open at the cut, in the windows before the cut whose metadata changed | `PassageStorage.scala:277-285`, `:306-312` (`ch.embedding::text`, `:307`, parsed at `:281`); `Database.scala:793-794` | pieces of the latest version of the parent's lineage; the parent is the source's published generation when the attempt began (`Database.scala:716-727`) | P2 of an incremental publication |
+| W1 | P2 writes a chunk with its vector | `PassageStorage.scala:248-254` (the insert, `:251`); `Database.scala:806-811` (the dimension is checked, `:808`) | rows of the staged generation of the claim's run: its own windows' pieces, with vectors from its embedding parts (`Models.scala:502-518`); and for an incremental publication the parent's pieces it writes again under its own ids, with the parent's vectors (`Models.scala:487-500`) | P2, under the claim, the staged row locked |
+| R1 | P3 copies the staged chunks into search rows | `PassageStorage.scala:327-330` (`:328`); `Database.scala:822-852` | chunks of the staged generation, by ordinal range | P3 |
+| R2 | `members`: the parent's pieces of the passage open at the cut, in the windows before the cut whose metadata changed | `PassageStorage.scala:277-285`, `:306-312` (`ch.embedding::text`, `:307`, parsed at `:281`); `Database.scala:803-804` | pieces of the latest version of the parent's lineage; the parent is the source's published generation when the attempt began (`Database.scala:726-737`) | P2 of an incremental publication |
 | R3 | The exact search that the suites keep as their oracle | `Search.scala:356-369` (`:368`); "No port and no caller in the server has it" (`:377-378`) | pieces of the published generations of visible sources | suites; `eval/relevance/SearchDiagnostics.scala:74-84` |
 | R4 | The copy of migration 002 | `migrations/002.sql:14-18` | pieces of published generations; it selects nothing once the ledger holds row 2 (`:17`) | the first start of a database from before 002 |
 | R5 | The relevance workflow | `eval/relevance/workflow_v3.py:520-528`: the chunk's vector beside its search row's, for search rows of published generations. Its fingerprints read every column of every row (`workflow_v3.py:351-360`; `run_real.py:192-208`) | as said | on demand |
-| R6 | Harness scripts | `scripts/ann-budget.py:269-301` writes its own chunks and copies them into search rows; `scripts/upload-bounds.py:2038-2040` counts chunks beside search rows and `:2057` bounds an incremental publication's chunk updates and deletes | their own databases | on demand |
-| D1 | Deletes of chunk rows | `Database.scala:775-776` (staged chunks that are written again); `PassageStorage.scala:203-216` (an abandoned staged generation); `PassageStorage.scala:388` (a rebuild's retirement); `Auth.scala:526` (purge) | – | – |
+| R6 | Harness scripts | `scripts/ann-budget.py:269-302` writes its own chunks and copies them into search rows; `scripts/upload-bounds.py:2040-2042` counts chunks beside search rows and `:2059` bounds an incremental publication's chunk updates and deletes | their own databases | on demand |
+| D1 | Deletes of chunk rows | `Database.scala:785-786` (staged chunks that are written again); `PassageStorage.scala:203-216` (an abandoned staged generation); `PassageStorage.scala:388` (a rebuild's retirement); `Auth.scala:526` (purge) | – | – |
 
 Other statements read a chunk's other columns and never its vector: a view's chunks (`GenerationRows.scala:60-65`), a
 search hit's chunk (`Search.scala:417`), the carried metadata and the replaced tags of an incremental publication
 (`PassageStorage.scala:287-304`), and the trigger that writes word lists (`ch.ordinal`, `ch.value`) **[W
 `migrations/036_search_words.sql`]**. No read API answers a vector: `IndexedChunk` (`Core.scala:364`) is used by no
 main source (grep). The two rollback scripts that touch chunks relabel or delete them and read no vector
-(`scripts/down-026-staged-generations.sql:97-103`; `scripts/down-028-generation-lineage.sql:153-170`).
+(`scripts/down-026-staged-generations.sql:97-103`; `scripts/down-028-generation-lineage.sql:160-177`).
 
 Search reads vectors from `ch_search_chunks` only (`Search.scala:324-353`; `ArchiveIndex.scala:306`, `:336`, `:339`;
-the vector index, `PostgresLifecycle.scala:107`).
+the vector index, `PostgresLifecycle.scala:146`).
 
 ### 4.2 The moment a piece stops being served, and what can read its vector after it
 
 **[C].** Search answers search rows that are pieces of their source's published generation (`Search.scala:349-350`;
 `GenerationRows.scala:42-50`). A piece stops being answered at the commit of the switch that replaces its
-generation or its range (`Database.scala:857-878`; `PassageStorage.scala:117-127`, `:136-184`). Its search row is
+generation or its range (`Database.scala:867-888`; `PassageStorage.scala:117-127`, `:136-184`). Its search row is
 deleted afterwards, by `retire(claim)` or by the maintenance pass (2.3):
 
 1. **A replaced generation.** A root's switch queues the generation it replaces with `payload=false`
-   (`Database.scala:867-869`); `retireStep` deletes the search rows of every chunk labelled with it, 10,000 chunks a
+   (`Database.scala:877-879`); `retireStep` deletes the search rows of every chunk labelled with it, 10,000 chunks a
    transaction, in the order of their ids (`PassageStorage.scala:384-395`, `:388`, `:390`).
 2. **A replaced lineage.** The root's switch queues the lineage of the generation it replaces
    (`PassageStorage.scala:126`); once no generation of that lineage is published, `retireLineageStep` queues each of
@@ -636,13 +794,13 @@ After it nothing can select the vector **[I from C]**:
 - R2 reads open segments of the latest version of the parent's lineage. A range of 3 is closed by the transaction
   that queues it (`:165`, `:171-174`); what stays open of the same segment is inserted without it (`:166-170`); no
   later version opens a closed range again (`:156-177`). The generations of 1 and 2 belong to a lineage without a
-  published version, and a publication continues only the published generation (`Database.scala:716-719`). While a
+  published version, and a publication continues only the published generation (`Database.scala:726-729`). While a
   claim is valid its parent stays published: one job of a source and profile works at a time (2.2), and whatever else
   publishes for the source first ends that claim (a rebuild, `ReindexCohort.scala:64-66`; a profile switch,
-  `OwnerProfileSwitch.scala:59-62`; a retry, `Database.scala:207`).
+  `OwnerProfileSwitch.scala:59-62`; a retry, `Database.scala:217`).
 - R3 and R5 read pieces of published generations.
 - Nothing publishes an earlier generation again. `ch_sources.published` is written by the switch, with a staged
-  generation, and by purge, with NULL (`Database.scala:872`; `Auth.scala:525`); a search row is inserted only for a
+  generation, and by purge, with NULL (`Database.scala:882`; `Auth.scala:525`); a search row is inserted only for a
   staged generation's own chunks (R1). The retirement's comments say of that case "never by this release"
   (`PassageStorage.scala:340-341`, `:382-383`).
 
@@ -654,33 +812,48 @@ protects it by a clause of its own (E2.R10).
 
 ### 4.3 Requirements: representation and readers
 
-**E2.R1. The column becomes nullable, once.** A migration, named for what it does (for example
+**E2.R1. The column becomes nullable.** A migration, named for what it does (for example
 `<n>_chunk_vector_nullable.sql`), executes `ALTER TABLE ch_chunks ALTER COLUMN embedding DROP NOT NULL` only when the
-catalog shows the column `NOT NULL`, as migration 026 sets its table options "once: the start does not take the
-table's lock again" (`migrations/026_staged_generations.sql:21-29`) **[C]**. The statement changes the catalog only: no
-scan, no rewrite. It needs the table's `ACCESS EXCLUSIVE` lock and holds it to the end of the start's first
-transaction, in which every migration runs (`PostgresLifecycle.scala:83-118`); the later it runs in that transaction,
-the shorter the lock, so the unit places it after the migrations that exist when it lands. While another session
-holds the table (a read of another process, an operator's script), the start waits, new readers of `ch_chunks` queue
-behind it, and after the statement timeout the start fails and is made again **[I]**.
-It is listed as E1.R9's migration is. There is no rollback script: the previous release runs with the nullable
-column, and `NOT NULL` cannot be restored once a vector is cleared.
-*Tests:* new suite `VectorRetentionTest` (PostgreSQL): "a start makes the column nullable"; "a second start does not
-wait for a session that holds `ch_chunks` in an open read" (the statement is not executed again);
-`NativeResourcesTest`.
+catalog shows the column `NOT NULL`, as migration 026 guards its table options
+(`migrations/026_staged_generations.sql:21-29`) **[C]**. The statement changes the catalog only: no scan, no rewrite.
+It needs the table's `ACCESS EXCLUSIVE` lock, and a start runs its migrations in one transaction
+(`PostgresLifecycle.scala:122-177`), which holds a lock to its end.
+
+That lock is no new wait. Every start takes it already: migration 001 executes `ALTER TABLE ch_chunks ADD COLUMN IF
+NOT EXISTS ordinal …` at every start (`migrations/001.sql:16`), and PostgreSQL takes the table's lock for that
+statement although the column exists. Beside a session that had read `ch_chunks` and stayed in its transaction,
+the statement of migration 001 ended `55P03` at a lock timeout of 250 ms, and the guarded statement of this
+requirement, the column nullable already, ended without a wait; the same `ALTER` without its guard ended `55P03`
+too **[X** `k5-start-lock.txt`**]**. So a start holds
+the table's lock from its first migration to the end of its transaction whatever E2 does, and the place of E2's
+migration among the others shortens nothing: it stands after the migrations that exist when the unit lands, as any
+new migration does. While another session holds the table (a read of another process, an operator's script), a
+start waits as it does today, new readers of `ch_chunks` queue behind it, and after the statement timeout the start
+fails and is made again **[I]**. The first version of this specification required that a second start does not
+wait for such a session. That cannot hold while migration 001 is as it is, and migration 001 is not changed.
+
+What the guard gives is this: one start changes the catalog, and a later start reads the catalog and executes no
+`ALTER` of this column. The migration is listed as E1.R9's is. There is no rollback script: the previous release
+runs with the nullable column, and `NOT NULL` cannot be restored once a vector is cleared.
+*Tests:* new suite `VectorRetentionTest` (PostgreSQL): "a start makes the column nullable, and a second start
+leaves it so"; "the migration's text, executed alone on a database whose column is nullable already, beside a
+connection that keeps `ch_chunks` in an open read, ends without a wait under a lock timeout of 250 ms" (the catalog
+check, as the experiment has it); `NativeResourcesTest`.
 
 **E2.R2. NULL means: this piece has no search row and no vector.** No other value stands for it. P2 never writes
-NULL (`PassageStorage.scala:251`; `Database.scala:798`). `ch_search_chunks.embedding` stays `NOT NULL`
+NULL (`PassageStorage.scala:251`; `Database.scala:808`). `ch_search_chunks.embedding` stays `NOT NULL`
 (`migrations/002.sql:10`), and no statement of E2 updates a row of `ch_search_chunks` (the word-search campaign's
 constraint: an update there makes new entries in its vector index and its text index **[W** spec `:400-401`**]**).
 
 **E2.R3. The invariant I1.** A chunk has a vector when it has a search row, or its generation has a row in
 `ch_staged_generations`, or it is a piece of the published generation of its source. In every state the server
 produces, the third implies the first: P3 writes the search row of every staged chunk before the switch
-(`Database.scala:706-707`), and a retirement names only what a switch replaced (4.2) **[I]**.
-*Test:* a helper that counts the rows that break I1, asserted to be 0 at the end of every case of
+(`Database.scala:716-717`), and a retirement names only what a switch replaced (4.2) **[I]**.
+*Test:* a helper that counts the rows that break I1. It is asserted to be 0 at the end of every case of
 `VectorRetentionTest` and of the script's suite, and after every publication of
-`IncrementalPublicationDifferentialTest`.
+`IncrementalPublicationDifferentialTest`, with one exception: the case of E2.R4 that plants a published piece
+without a vector asserts that the helper counts exactly that one row. That case is also the one that shows that the
+helper sees a break.
 
 **E2.R4. `members` and a piece without a vector.** `PassageStorage.members` (`PassageStorage.scala:277-285`) parses
 the vector's text and would end in a null dereference on NULL (`:281`). After E2, when a selected piece has no
@@ -691,7 +864,8 @@ parent again (`PublicationRules.scala:52-54`). If the parent is still published,
 published piece has no vector": I1 is broken, and the worker's run ends (2.3).
 *Tests:* `VectorRetentionTest`: "an incremental publication whose parent was replaced and cleared fails
 `stale-claim` at its publication stage and its next attempt publishes"; "a published parent's piece without a vector
-is an internal fault". Both plant the NULL by SQL.
+is an internal fault". Both plant the NULL by SQL. The first leaves I1 whole (the parent is neither published nor
+served); the second breaks it on purpose, and is the exception of E2.R3.
 
 **E2.R5. Every other reader is unchanged.**
 
@@ -710,40 +884,145 @@ Nothing in `Search.scala`, `ArchiveIndex.scala` or the shared `CandidateSql` cha
 ### 4.4 Requirements: new retirements
 
 **E2.R6. A replaced generation.** In `retireStep`, for a retirement without `payload`
-(`PassageStorage.scala:384-395`), the statement that deletes the search rows of a batch of chunks also sets
-`embedding` to NULL for the chunks of that batch that still have one. One statement or two, in the one transaction
-of the unit. The batch is the unit's chunks, not the search rows it found: a chunk whose search row an earlier
-release's unit already deleted is cleared too, because a retirement starts again from the generation's first chunk
-(`:224-229`). The `payload` branch is unchanged. The reference form:
+(`PassageStorage.scala:384-395`), a unit works on the next `vectorRowsPerStatement` chunks of the generation after
+its cursor. In one statement, in the unit's one transaction, it
+
+1. locks the chunks of that batch that still have a vector or a search row, passing over the rows that another
+   transaction holds (`FOR NO KEY UPDATE … SKIP LOCKED`);
+2. locks the search rows of the chunks it locked, passing over the rows that another transaction holds
+   (`FOR UPDATE … SKIP LOCKED`);
+3. deletes the search rows it locked, and sets `embedding` to NULL for each chunk it locked that then has no search
+   row: its search row is one of those the statement deletes, or it had none.
+
+A chunk of step 1 that the statement could not lock, or whose search row it could not lock, is **passed over**: it
+keeps its search row and its vector, and E2.R17 says how the retirement comes back to it. The batch is the unit's
+chunks, not the search rows it found: a chunk whose search row a unit of an earlier release deleted is cleared too,
+because a call starts from the generation's first chunk (`:223-229`). A chunk that has neither a vector nor a search
+row is not locked and not written. The `payload` branch is unchanged. The statement (`experiments/unit.sql` holds it
+with the unit's other statements):
 
 ```sql
-WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT <bound>),
-  deleted AS (DELETE FROM ch_search_chunks t USING batch b WHERE t.id=b.id),
-  cleared AS (UPDATE ch_chunks t SET embedding=NULL FROM batch b WHERE t.id=b.id AND t.embedding IS NOT NULL)
-SELECT id FROM batch ORDER BY id DESC LIMIT 1
+WITH batch AS MATERIALIZED (SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT <bound>),
+  todo AS MATERIALIZED (SELECT ch.id FROM ch_chunks ch JOIN batch b ON b.id=ch.id
+    WHERE ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)),
+  held AS MATERIALIZED (SELECT ch.id FROM ch_chunks ch JOIN todo t ON t.id=ch.id
+    FOR NO KEY UPDATE OF ch SKIP LOCKED),
+  taken AS MATERIALIZED (SELECT s.id FROM ch_search_chunks s JOIN held h ON h.id=s.id
+    FOR UPDATE OF s SKIP LOCKED),
+  free AS MATERIALIZED (SELECT h.id FROM held h WHERE EXISTS(SELECT 1 FROM taken t WHERE t.id=h.id)
+    OR NOT EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=h.id)),
+  deleted AS (DELETE FROM ch_search_chunks s USING taken t WHERE s.id=t.id),
+  cleared AS (UPDATE ch_chunks ch SET embedding=NULL FROM free f WHERE ch.id=f.id AND ch.embedding IS NOT NULL)
+SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),
+  (SELECT count(*) FROM todo)-(SELECT count(*) FROM free)
 ```
 
+The two values are the batch's last chunk, as today, and the number of chunks passed over. `todo` to `cleared` are
+written once in the code and used by this unit and by the unit of E2.R7.
 *Tests:* `VectorRetentionTest`: "a root replaces a generation: after `retire` no chunk of the replaced generation
 has a search row or a vector, and its id, generation, value, document and ordinal are what they were; every chunk of
 the published generation has the vector of its search row"; "a root replaces a lineage of three versions: the chunks
 of every origin lose their vectors"; "a retirement interrupted between two units: the chunks of the finished units
 have neither search row nor vector, the others have both; continued, none has either"; "a retirement that the
 previous release began (search rows gone, vectors there, the retirement still queued) is finished: every chunk of
-the generation is cleared".
+the generation is cleared"; "a call on a generation whose chunks are done locks no row": the retirement of a
+finished generation is queued again by SQL, and after `retire` the `xmax` of each of its chunks is what it was.
 
-**E2.R7. A superseded range.** In `retireRangeStep` (`PassageStorage.scala:365-371`) the transaction that deletes
-the search rows of the origin's ordinals `[lo, until)` also sets `embedding` to NULL for the chunks of that
-generation and those ordinals that still have one:
-`UPDATE ch_chunks SET embedding=NULL WHERE generation=? AND ordinal>=? AND ordinal<? AND embedding IS NOT NULL`.
+**E2.R7. A superseded range.** In `retireRangeStep` (`PassageStorage.scala:365-371`) a unit works on the origin's
+chunks of the ordinals `[lo, until)`, as today. Its statement is that of E2.R6 from `held` on, with `todo` chosen by
+ordinal (`experiments/range-unit.sql`):
+
+```sql
+WITH todo AS MATERIALIZED (SELECT ch.id FROM ch_chunks ch
+    WHERE ch.generation=? AND ch.ordinal>=? AND ch.ordinal<?
+      AND (ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id))),
+  held AS …, taken AS …, free AS …, deleted AS …, cleared AS …
+SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free)
+```
+
+A unit that passed over nothing shrinks or deletes the range's row as today (`PassageStorage.scala:369-370`).
 *Tests:* `VectorRetentionTest`: "an incremental version: the parent's pieces it supersedes lose their vectors with
 their search rows; the pieces it keeps of the parent keep both; the pieces it wrote again carry the parent's
 vectors"; `IncrementalPublicationDifferentialTest` stays green (an incremental publication still reads as a root of
 the same revision), with the helper of E2.R3.
 
+**E2.R17. A unit of E2 waits for no row lock while it holds one, and a retirement comes back to what a unit passed
+over.**
+
+*The locks.* A unit's first statement locks the retirement's own row and waits for it, as today
+(`PassageStorage.scala:366`, `:385`); the unit holds no row then. After that, every row the unit deletes or updates
+the same statement has locked before with `SKIP LOCKED` (E2.R6, E2.R7). The word list of a deleted search row goes
+with it by the foreign key of `ch_search_words` (`migrations/036_search_words.sql:49`). No statement locks a stored
+word list except by deleting its search row: the lists are only inserted
+(`scripts/build-036-search-words.sql:26`; `PostgresLifecycle.scala:93`; the trigger at
+`migrations/036_search_words.sql:67`). Nothing but the word lists refers to a search row. An update of `embedding`
+changes no key, so it touches neither of the two tables that refer to a chunk (`migrations/002.sql:4`;
+`migrations/008_problem_passages.sql:32`). No trigger fires on a statement of a unit (grep of `CREATE TRIGGER` over
+`migrations/`) **[C]**. So a unit that holds a row waits for none, is in no cycle of waits, and no deadlock involves
+it.
+
+The rule is specified, as E1.R21 is, against the purge of a session (`Auth.scala:526`). A purge deletes the
+source's chunks, and their deletion cascades to their search rows (`migrations/002.sql:4`); then the source's
+generations, whose deletion cascades to the rows of their retirements
+(`migrations/026_staged_generations.sql:19`; `migrations/028_generation_lineage.sql:66`). The unit of this
+specification's first version deleted search rows and then updated their chunks: the opposite order. Today's units
+only delete search rows, so that deadlock would have been new with E2. Shown on PostgreSQL 18.7:
+
+| Arrival | What happens | Experiment |
+|---|---|---|
+| The first version's unit first, the purge between its two statements | a deadlock; PostgreSQL ended the unit with `40P01` | `k2-earlier-form.txt` |
+| The purge first, stopped inside the cascade of its first deletion: it holds every chunk | the unit, under a lock timeout of 500 ms, returns at once: every chunk passed over, nothing changed, the retirement's row kept. The purge completes | `k2-purge-first.txt` |
+| The unit first, its transaction kept open for 2 s | the purge waits for the unit and completes; nothing of the source is left. The call's next unit finds no retirement row and ends | `k2-unit-first.txt` |
+| The purge first, stopped at its last statement: it has deleted the retirement's row | the unit's first statement waits for that row, holding nothing (`55P03` under a lock timeout); without a timeout it waits for the purge's end, finds no row and ends | `k2-queue-row-wait.txt` |
+
+*What is passed over.* A chunk is passed over when another transaction holds it or its search row: a purge; the
+script of E2.R11; a unit of another retirement that covers the same chunk (a range of a generation whose lineage is
+replaced meanwhile); the build of the word lists, whose inserts hold search rows
+(`scripts/build-036-search-words.sql`). A unit that passed over at least one chunk commits what it did for the
+other chunks, leaves the retirement's row as it found it (a generation's row is not deleted; a range's row is
+neither shrunk nor deleted) and ends the call: `retire` and `retireRange` (`PassageStorage.scala:223-226`,
+`:359-362`) stop their loops. The next call for that retirement, by the worker's next retirement of the source or
+by the next maintenance pass 60 s later, starts from the retirement's row again: a generation from its first chunk,
+a range from its `piece_lo`. What it finds:
+
+- the holder was a purge that committed: the chunks are gone, and the retirement's row with them;
+- the holder committed something else, or rolled back: the chunk is there, with its search row and its vector or
+  cleared by the script, and the call takes it or has nothing to do for it.
+
+So a retirement's row is deleted only by a call that walked every chunk of the generation, or every ordinal left of
+the range, and passed over none. Nothing gives a chunk of a replaced generation or of a superseded range a search
+row or a vector again (P4), so when the row is gone, no chunk of it has either **[I]**. I1 holds at every point: a
+unit clears a vector only in the statement that deletes the chunk's search row or finds none. After the first call,
+after the holder's end and after the second call no chunk has a search row without a vector, and the second call
+ends the retirement **[X** `k2-passed-over-rollback.txt`, `k2-search-row-held.txt`, `k2-range-unit.txt`**]**.
+
+The cost of coming back is a walk over the chunks that are done. It reads their rows and locks and writes none
+(E2.R6).
+*Tests:* `VectorRetentionTest`, with a second and a third connection and no trigger:
+- "a unit beside a purge that holds its chunks waits for nothing". A replaced generation whose retirement is queued
+  and not begun. A second connection locks the search row of one of its chunks (`FOR KEY SHARE`) and keeps its
+  transaction open. A thread runs the operation `Purge` of the source on a third connection: its first deletion
+  deletes every chunk of the source and waits, inside its cascade, for that search row. The case waits until
+  `pg_stat_activity` shows that backend waiting for a lock. It then runs the maintenance's `retire` and asserts
+  that it returns, within a bound of seconds, while the purge still waits; that no search row and no vector
+  changed; and that the retirement's row is there. The second connection commits; the purge ends without an error;
+  nothing of the source is left.
+- "a purge beside a unit waits for it and completes". The case executes a unit's statements in a transaction of
+  its own (the lock of the retirement's row, then the statement of E2.R6) and keeps it open. A thread runs `Purge`;
+  the case waits until `pg_stat_activity` shows it waiting, and commits. The purge ends without an error and
+  nothing of the source is left.
+- "a chunk that another transaction holds is passed over and taken by the next call". A second connection locks
+  one chunk of a replaced generation (`FOR UPDATE`). After `retire` every other chunk has neither search row nor
+  vector, the held one has both, the retirement's row is there, and the helper of E2.R3 counts 0. The second
+  connection rolls back. After `retire` again no chunk has either and the retirement's row is gone. The same with
+  the chunk's search row held (`FOR KEY SHARE`, then a commit), and the same for a superseded range, whose row is
+  unchanged after the first call.
+
 **E2.R8. The bound of a unit that clears vectors.** A named constant `vectorRowsPerStatement` = 2,500 bounds the
 chunks of a unit of E2.R6 and the ordinals of a unit of E2.R7. Every other use of `PassageStorage.rowsPerStatement`
-(10,000, `:29`) is unchanged. Derivation **[I from M 02, M 03]**, counting one page image for each page a unit
-changes for the first time after a checkpoint:
+(10,000, `PassageStorage.scala:29`) is unchanged. Derivation **[I from M 02, M 03]**, counting one page image for
+each page that a unit changes for the first time after a checkpoint; the row locks of E2.R6 add two small records
+a row, about 0.3 MB a unit, on pages that the unit changes anyway:
 
 | A unit of | Search rows | `ch_chunks` | About |
 |---|---|---|---|
@@ -783,8 +1062,10 @@ archive's content" and "It never removes committed content" hold as written (`St
 2 is the owner's "no longer serves". 3 is the staged generation of 4.2. 4 is what R2 and R3 read; by I1 it follows
 from 2, and it is stated so that a database in which I1 is already broken loses nothing more.
 
-**Property P4 (a clearable chunk stays clearable) [I].** A search row is inserted only for a chunk of a staged
-generation (R1). A generation is staged from its creation to its switch or its deletion and never again
+**Property P4 (a clearable chunk stays clearable) [I].** A search row is inserted for a chunk of a staged
+generation (R1), and by the copy of migration 002 (R4), which runs once, on a database from before 002, where the
+column is not nullable yet and nothing is cleared. A generation is staged from its creation to its switch or its
+deletion and never again
 (`PassageStorage.scala:78-95`: a new id each time). A range that a version closed is never opened again, and no
 earlier generation is published again (4.2). So a statement that finds a chunk clearable on its snapshot may clear
 it without a lock on a generation, a source or a job.
@@ -816,8 +1097,12 @@ the repository's operator scripts (`scripts/down-027-window-reuse.sql:9-12` for 
   `preflight-complete`.
 - **Apply**: the generations in the order of their ids from `from_generation`; of each, its clearable chunks in the
   order of their ordinals, `batch_rows` a statement, each statement its own transaction. A statement selects its
-  chunks `FOR NO KEY UPDATE … SKIP LOCKED` and sets their `embedding` to NULL; it writes nothing else. After a
-  statement that cleared a row the script waits `pause_seconds`, after that statement's commit and holding no lock.
+  chunks `FOR NO KEY UPDATE … SKIP LOCKED` and sets their `embedding` to NULL; it writes nothing else. It continues
+  after the last chunk of the statement before it (`(ordinal, id)`), so a generation's rows are read once and not
+  once a statement; a generation is finished by a statement that finds fewer chunks than `batch_rows`.
+  The script waits `pause_seconds` each time it has cleared `batch_rows` rows since its last wait, counted across
+  generations, after a commit and holding no lock. A wait after every statement would be a wait after nearly every
+  generation: most generations hold fewer clearable chunks than one statement takes (4.6).
   The loop is one statement of the session, so the session sets `statement_timeout` to 0, as the word-search build
   does **[W]**. For each statement it
   raises a notice `UNSERVED.batch|<n>|generation=<id>|rows=<r>|wal_bytes=<w>|ms=<t>` (`wal_bytes` from
@@ -829,17 +1114,17 @@ the repository's operator scripts (`scripts/down-027-window-reuse.sql:9-12` for 
   `from_generation`).
 - It can be interrupted at any point and run again: what is cleared is passed over.
 - The order is by generation and ordinal because that is the order in which P2 wrote the rows
-  (`Database.scala:796-806`), so the chunks of a statement share heap pages and TOAST pages **[I]**; in the order of
+  (`Database.scala:806-816`), so the chunks of a statement share heap pages and TOAST pages **[I]**; in the order of
   their ids they are spread over the table (the word-search specification says the same of its build, **[W]** spec
-  `:610`).
-- It is listed in `nix/pkg/chronicle/source.nix:49-60`.
+  `:634`).
+- It is listed in `nix/pkg/chronicle/source.nix:49-62`.
 
-The reference form of one statement, for generation `:g`:
+The reference form of one statement, for generation `:g`, after the chunk `(:last_ordinal, :last_id)`:
 
 ```sql
 WITH batch AS MATERIALIZED (
-  SELECT ch.ctid FROM ch_chunks ch
-  WHERE ch.generation=:g AND ch.embedding IS NOT NULL
+  SELECT ch.ctid,ch.ordinal,ch.id FROM ch_chunks ch
+  WHERE ch.generation=:g AND (ch.ordinal,ch.id)>(:last_ordinal,:last_id) AND ch.embedding IS NOT NULL
     AND NOT EXISTS(SELECT 1 FROM ch_search_chunks sc WHERE sc.id=ch.id)
     AND NOT EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation=ch.generation)
     AND NOT EXISTS(SELECT 1 FROM ch_generations g JOIN ch_sources s ON s.id=g.session_id
@@ -848,8 +1133,9 @@ WITH batch AS MATERIALIZED (
         SELECT 1 FROM ch_lineage_segments m WHERE m.lineage=p.lineage AND m.origin=ch.generation AND m.kind='piece'
           AND m.since<=p.lineage_version AND (m.until IS NULL OR m.until>p.lineage_version)
           AND ch.ordinal>=m.lo AND ch.ordinal<m.hi))))
-  ORDER BY ch.ordinal,ch.id LIMIT :batch_rows FOR NO KEY UPDATE OF ch SKIP LOCKED)
-UPDATE ch_chunks ch SET embedding=NULL FROM batch b WHERE ch.ctid=b.ctid
+  ORDER BY ch.ordinal,ch.id LIMIT :batch_rows FOR NO KEY UPDATE OF ch SKIP LOCKED),
+cleared AS (UPDATE ch_chunks ch SET embedding=NULL FROM batch b WHERE ch.ctid=b.ctid RETURNING 1)
+SELECT (SELECT count(*) FROM cleared),b.ordinal,b.id FROM batch b ORDER BY b.ordinal DESC,b.id DESC LIMIT 1
 ```
 
 *Tests:* new suite `ClearUnservedVectorsTest` (PostgreSQL, running the script as the other script suites do):
@@ -870,12 +1156,15 @@ not wait long behind a statement that locks the whole table; it holds no lock wh
 
 | The server's statement | Why the script neither harms it nor waits for it |
 |---|---|
-| P2 inserts chunks, P3 inserts their search rows (W1, R1) | their generation is staged (clause 3); the lock of an update that changes no key does not conflict with the `FOR KEY SHARE` that an insert of a search row or of a piece takes on its chunk (`migrations/002.sql:4`; `migrations/008_problem_passages.sql:32`) |
+| P2 inserts chunks, P3 inserts their search rows (W1, R1) | their generation is staged (clause 3); the lock of an update that changes no key does not conflict with the `FOR KEY SHARE` that an insert of a search row or of a piece takes on its chunk (`migrations/002.sql:4`; `migrations/008_problem_passages.sql:32`) **[X** `k2-key-share-beside-update.txt`**]** |
 | the switch | on any one snapshot a generation's chunks are staged or have their search rows (E2.R3) |
-| a unit of E2.R6 or E2.R7 | before its commit its chunks have search rows on the script's snapshot; after it they have no vector. A chunk of the unit whose search row was gone before is locked by the unit and passed over; if the script holds it first, the unit waits for that one statement and then finds it cleared |
+| a unit of E2.R6 or E2.R7 | before its commit its chunks have search rows on the script's snapshot; after it they have no vector. A chunk of the unit whose search row was gone before is locked by the unit and passed over by the script; if the script holds it first, the unit passes it over, ends its call, and the next call finds it cleared (E2.R17) |
 | `members` (R2) | it reads pieces of the published generation (clause 4) and takes no lock |
 | a rebuild's retirement, the removal of an abandoned staged generation, purge (D1) | a row they hold is passed over, and then it is gone |
 
+A chunk that the script passed over because another transaction held it, and that this transaction released by a
+rollback, stays clearable (P4) and keeps its vector. The script counts it in `passed_over`, ends `incomplete`, and
+the next run clears it. That answer holds with the statement's final form **[X** `k2-script-passed-over.txt`**]**.
 *Tests:* `ClearUnservedVectorsTest`: "a publication stopped between P2 and P3 is left whole by a run of the script,
 and resumed it publishes; a later run clears nothing of it"; the locked-row case of E2.R11.
 
@@ -895,8 +1184,8 @@ All of this subsection is **[I]** from PostgreSQL's behaviour and from **M 02**,
 | Heap, 19.2 GiB | grows until autovacuum frees old versions. With the default scale of 0.2 that is after 3.5 million dead rows, so the growth is of the order of 4 to 6 GiB, and it is kept afterwards as free space |
 | Indexes | `embedding` is in none. The pages are full (no fill factor is set: grep over `migrations/`), so a new version does not fit beside the old one and each cleared row gets a new entry in all three indexes: 34.6 million entries, about 1.9 GiB, reusable after the vacuum |
 | TOAST, 107.9 GiB | two rows of each vector are dead: 23 million rows, about 33 GiB, reusable once the TOAST relation is vacuumed (at the default scale twice during the run) |
-| WAL | records, about 1.6 KB a row: 18 GB. Page images: the heap pages left, 13.6 GB; the TOAST pages that hold the vectors, 35 to 76 GB; the leaf pages of `ch_chunks_pkey`, all 79,800 of which a run can change in every checkpoint interval, up to 0.65 GB an interval and so up to 60 GB over eight hours at an interval of five minutes; the two other indexes, 2 to 4 GB. Together of the order of 130 to 170 GB, about 6 MB a second at the defaults. The vacuums change the heap and TOAST pages once more |
-| Time | 4,607 statements of 2,500 rows; with the pause of 5 s about seven to eight hours |
+| WAL, before compression | records, about 1.6 KB a row: 18 GB. Page images: the heap pages left, 13.6 GB; the TOAST pages that hold the vectors, 35 to 76 GB; the leaf pages of `ch_chunks_pkey`, nearly all 79,800 of which a run changes in every checkpoint interval: 0.65 GB an interval, about 21 GB over eight hours at the chart's interval of 15 minutes (three times that at PostgreSQL's default of five); the two other indexes, 2 to 4 GB. Together of the order of 90 to 130 GB, 3 to 5 MB a second. The images are compressed before they are written, by a factor that was not measured (3.5). The vacuums change the heap and TOAST pages once more |
+| Time | at least 4,607 statements (11.5 million rows, 2,500 a statement), and at most that many plus one for each generation that has clearable chunks, because a statement ends at its generation's end; the generations that are not published are about 24,800 (37,159 − 12,350, 2.1). The script waits once for every 2,500 rows it cleared (E2.R11): 4,607 waits of 5 s are 6.4 hours, and with the statements' own time about seven to eight hours |
 | Returned to the operating system | nothing |
 
 - **To make the space reusable at once**, after the run: `VACUUM (VERBOSE) ch_chunks;` (`SHARE UPDATE EXCLUSIVE`;
@@ -924,7 +1213,7 @@ model (`MemoryPublications.scala:94`, `:118`) and the ClickHouse store, which ha
 "without their vectors", and a new section for E2's release holds the migration and its lock (E2.R1), the script
 with its modes and outcomes (E2.R11 to E2.R13), the whole of 4.6, and that a rollback needs no script (E2.R16). The
 on-demand upload harness bounds the "chunk updates and deletes" of an incremental publication by the pieces it wrote
-(`scripts/upload-bounds.py:2057`); with E2 the updates are the parent's pieces that the version superseded, and the
+(`scripts/upload-bounds.py:2059`); with E2 the updates are the parent's pieces that the version superseded, and the
 unit restates that bound. The harness is on demand (`README.md:88-91`); the unit's report says whether it was run.
 *Test:* by review.
 
@@ -940,45 +1229,65 @@ as before on a database whose unserved vectors are cleared".
 
 ### 5.1 E1 and E2
 
-- **They are independent.** E1 changes `IndexCheckpoints.scala`, `retire` in `Database.scala:885-889` and in
-  `PostgresMaintenance.scala:63-66`, the worker's log lines, a migration and a script. E2 changes three functions and
-  a constant of `PassageStorage.scala`, a migration and a script. They share no statement and no table.
-- **Files in which both add lines:** the migration list of `PostgresLifecycle.scala:86-101`, `native-image.properties`,
-  `nix/pkg/chronicle/source.nix:49-60`, the header comment of `PostgresMaintenance.scala:7-26`, `docs/operations.md`,
+- **They are independent.** E1 changes `IndexCheckpoints.scala`, `retire` in `Database.scala:895-899` and in
+  `PostgresMaintenance.scala:63-66`, the worker's log lines, a migration and a script. E2 changes `members`, the two
+  retirement steps with their loops and a constant of `PassageStorage.scala`, a migration and a script. They share no
+  statement and no table.
+- **Files in which both add lines:** the migration list of `PostgresLifecycle.scala:125-140`, `native-image.properties`,
+  `nix/pkg/chronicle/source.nix:49-62`, the header comment of `PostgresMaintenance.scala:7-26`, `docs/operations.md`,
   `README.md`. The second to land merges them.
 - **E1 lands first.** It is the larger saving (103 GiB against 33 GiB), it is a prerequisite of the unit that embeds
   again (design 7: U7 depends on E1), and it needs no step of an operator.
 - **Both land before the unit that embeds again.** E1 because that unit depends on it. E2 because without it every
-  generation that the change replaces keeps its vectors, 17 GiB **[I]**, until the script is run afterwards. Neither
-  E2 nor that unit needs the other to be correct.
-- **On production, one removal after the other** **[I]**: each writes WAL at about 6 MB a second for hours.
-  1. Before E1's release: `embedding-part-counts.sql` on the serving release; its numbers against 2.1. The free disk
-     space and the WAL settings of section 9 are checked by the operator.
-  2. E1's release is deployed. Its passes log what they remove; after five to nine hours the script's `removable`
-     is 0.
+  generation that the change replaces keeps its vectors, 17 GiB **[I]**. Neither E2 nor that unit needs the other to
+  be correct.
+- **E2's script and a vacuum come before the model change.** A model change keeps the earlier views (section 1), so
+  it writes 5.94 million new rows beside the old ones; the 33 GiB that the script and a vacuum free inside
+  `ch_chunks` (4.6) are where those rows go.
+- **On production, one removal after the other** **[I]**: each writes WAL for hours (before compression at most
+  about 6 MB a second for E1, 3 to 5 for E2's script).
+  1. Before E1's release: `embedding-part-counts.sql` on the serving release; its numbers against 2.1. The operator
+     checks the free disk space and the running server's settings (section 9).
+  2. E1's release is deployed, with no process of an earlier release left beside it (E1.R22). Its passes log what
+     they remove; after five to nine hours the script's `removable` is 0.
   3. Optional: `VACUUM ch_index_checkpoints`, and at a time the owner chooses `VACUUM FULL` of it (3.5).
   4. E2's release is deployed. The script's preflight; a first slice with `max_batches`; then the rest; then
-     `VACUUM ch_chunks` (4.6). Whether step 4's script is run before the model change is section 7, O4.
+     `VACUUM ch_chunks` (4.6). All of step 4 comes before a model change.
 - Each release is rolled back without a script (E1.R14, E2.R16).
 
 ### 5.2 The word-search campaign
 
-Its work is on `agent/chronicle-search-words` (migration 036, the word lists, the build script) and its later units
-are in its specification **[W]**. Nothing below needs that campaign to have landed, and nothing breaks when it has:
-every statement of E1 and E2 names only tables and columns that exist before and after it.
+Its first units are on `main` and in the base tree: migration 036 with `ch_search_words`, the trigger that writes a
+word list for each inserted search row, and the build script (`migrations/036_search_words.sql`;
+`scripts/build-036-search-words.sql`) **[C]**. Its later units are in its specification **[W]**. What has landed
+changes this for E1 and E2:
+
+- **The start gate of 036** (`PostgresLifecycle.scala:79-97`). A start builds the word lists itself on an archive of
+  at most `startupWordRows` search rows and `startupWordHeads` sources. On a larger archive whose lists are not
+  built it refuses with `migration-required` and names the build script; where the lists are recorded as built and
+  their index is missing it refuses likewise; an index left invalid by an interrupted build refuses at any size. So
+  on production the build script has run before any release of this line starts, E1's and E2's among them. Neither
+  unit changes the gate.
+- **`down-028` requires `down-036` first** (`scripts/down-028-generation-lineage.sql:59`, `refused-word-lists`).
+  Neither unit adds a rollback script, so the order of the existing ones is as that campaign left it.
+- **Migration numbers.** `main` ends at 036; 035 stays reserved by that campaign's specification. A migration of E1
+  or of E2 takes the next free number when its unit lands, 037 or later.
+
+Every statement of E1 and E2 names only tables and columns that exist in the base tree, and none that the
+campaign's later units remove.
 
 | What | The word search | E1 and E2 | Why both hold |
 |---|---|---|---|
-| A retirement deletes search rows (`PassageStorage.scala:368`, `:388`) | each deleted search row takes its word list with it by the foreign key of `ch_search_words` (`migrations/036_search_words.sql`); the campaign's tests repeat the two statements as the release before it has them (spec `:679`) | E2.R6 and E2.R7 add the clearing of the chunks' vectors to the same transactions | E2 names neither `ch_search_words` nor a column the campaign adds. After the campaign a unit of 2,500 rows also deletes 2,500 word lists: the measurement of E2.R8 is taken on the tree the unit lands on |
+| A retirement deletes search rows (`PassageStorage.scala:368`, `:388`) | each deleted search row takes its word list with it by the foreign key of `ch_search_words` (`migrations/036_search_words.sql:49`); the campaign's tests repeat the two statements as the release before it has them (spec `:716`) | E2.R6 and E2.R7 lock the chunks and their search rows first and clear the vectors in the statement that deletes the search rows; the word lists go by the same foreign key (E2.R17) | E2 names neither `ch_search_words` nor a column the campaign added. A unit of 2,500 rows also deletes up to 2,500 word lists: the measurement of E2.R8 includes them |
 | `ch_search_chunks` is never updated (spec `:400-401`) | a constraint of the campaign | E2.R2 keeps it | – |
-| The trigger that writes word lists reads `ch_chunks.ordinal` and `ch_chunks.value` of inserted search rows | `migrations/036_search_words.sql` | E2 inserts no search row and changes neither column | – |
+| The trigger that writes word lists reads `ch_chunks.ordinal` and `ch_chunks.value` of inserted search rows | `migrations/036_search_words.sql:67` | E2 inserts no search row and changes neither column | – |
 | Triggers on `ch_chunks` | none | E2 updates `ch_chunks` | nothing fires |
-| The campaign's build script beside the serving release | locks search rows `FOR KEY SHARE … SKIP LOCKED` and reads their chunks' `value`; a retirement that meets a row of its batch waits for that batch | E2's units update the chunk after deleting its search row; E2's script updates only chunks without a search row | the build script takes no lock on a chunk; the two scripts never choose the same row |
-| `PassageStorage.scala` | untouched until the campaign's unit U5, which edits `writePieces` and `writeSearchRows` (spec `:1119`, `:1176`) | E2 edits `members`, `retireStep`, `retireRangeStep` | other statements of one file; a textual merge |
-| `ch_chunks.document` | U5 makes it nullable and stops writing it (spec `:470-471`) | E2.R1 makes `embedding` nullable | two independent catalog changes of one table; section 7, O5 |
+| The campaign's build script beside the serving release | locks search rows `FOR KEY SHARE … SKIP LOCKED` and reads their chunks' `value`; a retirement of today's release that meets a row of its batch waits for that batch | a unit of E2 passes over a chunk whose search row the build holds and takes it on its next call (E2.R17); E2's script updates only chunks without a search row | the build script takes no lock on a chunk; the two scripts never choose the same row |
+| `PassageStorage.scala` | untouched until the campaign's unit U5, which edits `writePieces` and `writeSearchRows` (spec `:1156`) | E2 edits `members`, `retireStep`, `retireRangeStep` and the loops `retire` and `retireRange` | other statements of one file; a textual merge |
+| `ch_chunks.document` | U5 makes it nullable and stops writing it (spec `:470-471`) | E2.R1 makes `embedding` nullable | two independent catalog changes of one table; E2 leaves `document` (section 1) |
 | `Search.scala`, `ArchiveIndex.scala`, `CandidateSql` | changed by its units U3 and U4 | not changed (E2.R5) | – |
-| Migration numbers | `main` ends at 034; 035 and 036 are taken (spec `:508`); U5 takes the next free one | each unit's migration takes the next free number when it lands | this specification names migrations by what they do; only the file name and the ledger row carry the number |
-| Files in which both add lines | `PostgresLifecycle.scala`, `native-image.properties`, `source.nix`, `docs/operations.md`, `README.md`, `CONTRACT.md`, `scripts/upload-bounds.py` (`:1745-1751`), `GenerationLineageTest` | the same files (`CONTRACT.md`: E1 only; `scripts/upload-bounds.py:2047` E1, `:2057` E2) | textual merges |
+| Migration numbers | `main` ends at 036; 035 stays reserved by the campaign's specification (spec `:508`); U5 takes the next free one | each unit's migration takes the next free number when it lands, 037 or later | this specification names migrations by what they do; only the file name and the ledger row carry the number |
+| Files in which both add lines | `PostgresLifecycle.scala`, `native-image.properties`, `source.nix`, `docs/operations.md`, `README.md`, `CONTRACT.md`, `scripts/upload-bounds.py` (the list of rollback scripts at `:1748`), `GenerationLineageTest` | the same files (`CONTRACT.md`: E1 only; `scripts/upload-bounds.py:2049` E1, `:2059` E2) | textual merges |
 
 E1 otherwise meets nothing of that campaign: checkpoints are no part of it.
 
@@ -999,23 +1308,26 @@ E1 otherwise meets nothing of that campaign: checkpoints are no part of it.
 
 **E2 leaves:**
 - At a model change every published generation is replaced by a root of another profile (no incremental parent
-  across profiles, `Database.scala:719`). With E2 the retirement of the replaced lineages clears their vectors as it
+  across profiles, `Database.scala:729`). With E2 the retirement of the replaced lineages clears their vectors as it
   deletes their search rows: about 5.94 million vectors, 17 GiB, in units of 2,500, by the workers after their
   switches. The text stays, and every earlier view with it, which is what D8 keeps the text for (design 4.5).
-- Design 4.4 says instead that at a model change "the replaced generation's rows are removed as an owner's rebuild
-  removes them". A rebuild's retirement deletes the chunks of every other generation of the source and retires
-  their views (`ReindexCohort.scala:93-101`). The two do not agree: section 7, O4.
+- Design 4.4, as first written, removed the replaced generation's rows "as an owner's rebuild removes them"; a
+  rebuild's retirement deletes the chunks of every other generation of the source and retires their views
+  (`ReindexCohort.scala:93-101`). The coordinator decided on the ground of D8 that the earlier views survive a model
+  change, and design 4.4 is corrected on the line (section 1). After a change the text of what search served is
+  kept twice, about 26 GiB (design 4.4). The list of design 4.5 still carries the earlier sentence
+  (`docs/drafts/20261205-0030-embedding-models.md:351`).
 - `ch_chunks.embedding` carries no dimension in its type (`migrations/001.sql:13`): cleared vectors and vectors of
   any dimension share the column.
 - The space that E2's script frees inside `ch_chunks`, 33 GiB once vacuumed, is where the new rows of a model change
-  go; so the script and a vacuum come before the change, if they come at all (O4).
+  go; so the script and a vacuum come before the change (5.1).
 
 ## 6. Unit plan
 
 | Unit | Purpose | Supported inputs | Owns | Must not edit | Offers the next unit | Tests | The unit runs |
 |---|---|---|---|---|---|---|---|
-| E1 | section 3 | every state of a job and a run of 2.2; rows written since migrations 010 and 027, with and without a content hash, own parts and references; PostgreSQL 18; the memory model | `IndexCheckpoints.scala` (the embedding key, the refusal of E1.R2, the condition and the removal, comments); `Database.scala` (`retire`, the index bound); `PostgresMaintenance.scala` (`retire`, the two bounds, the logger, the header); `plugins/ChroniclePlugin.scala:70`; `Models.scala` (the lines of E1.R20, the warning at `:593`, comments); comments of `Core.scala` and `StorageMaintenance.scala`; `PostgresLifecycle.scala` (the list, the index rule); a migration; `native-image.properties`; `scripts/embedding-part-counts.sql`; `nix/pkg/chronicle/source.nix`; `CONTRACT.md:153`; `README.md`; `docs/operations.md`; `eval/relevance/workflow_v3.py`, `TRUSTED_WORKFLOW_V3.md` and their tests; `scripts/upload-bounds.py:2047`; of the test sources `ArchiveContract.scala` (`DummyArchive`), `MemoryPublications.scala`, `PostgresAdapter.scala:128` and the suites of section 3 | `PassageStorage.scala`; `Search.scala`, `ArchiveIndex.scala`; everything under `storage/clickhouse/`; the annotation key and the lookup's statement (`IndexCheckpoints.scala:88-89`, `:141-150`); existing migrations and rollback scripts; `shared/`; a port's signature | an embedding part lives as long as its run; decisions untouched; the counting script | section 3: `EmbeddingPartRetirementTest` (new), `IndexCheckpointsTest`, `WindowReuseContract`, `StorageMaintenanceContract`, `StoreFailureContract`, `NativeResourcesTest`, the cases of 3.8, the eval tests | `test.sh backend`, `test.sh clickhouse`, `test.sh eval`; the measurement of E1.R10 |
-| E2 | section 4 | generations with and without a lineage, staged, published, replaced, with superseded ranges, retired by a rebuild; rows of releases before E2; PostgreSQL 18 with pgvector | `PassageStorage.scala` (`members`, `retireStep`, `retireRangeStep`, the constant of E2.R8, their comments); comments of `PostgresMaintenance.scala`; a migration; `PostgresLifecycle.scala` (the list); `native-image.properties`; `scripts/clear-unserved-vectors.sql`; `nix/pkg/chronicle/source.nix`; `docs/operations.md`; `scripts/upload-bounds.py:2057`; `VectorRetentionTest`, `ClearUnservedVectorsTest` (new), the helper of E2.R3, and cases that read the vector of a piece that is no longer served | `writePieces` and `writeSearchRows` of `PassageStorage.scala`; `Search.scala`, `ArchiveIndex.scala`, `CandidateSql`; `IndexCheckpoints.scala`; the ports and their texts; the memory model; everything under `storage/clickhouse/`; the definition of `ch_search_chunks`; existing migrations and rollback scripts; `shared/` | invariant I1; a retirement of search rows takes the vectors; the script | section 4: the two new suites, `IncrementalPublicationDifferentialTest`, `StorageMaintenanceContract`, `RebuildRetirementTest`, `NativeResourcesTest`, the eval tests | `test.sh backend`, `test.sh eval`; the measurement of E2.R8 |
+| E1 | section 3 | every state of a job and a run of 2.2; rows written since migrations 010 and 027, with and without a content hash, own parts and references; PostgreSQL 18; the memory model | `IndexCheckpoints.scala` (the embedding key, the refusal of E1.R2, the condition and the removal, comments); `Database.scala` (`retire`, the index bound); `PostgresMaintenance.scala` (`retire`, the two bounds, the logger, the header); `plugins/ChroniclePlugin.scala:70`; `Models.scala` (the lines of E1.R20, the warning at `:593`, comments); comments of `Core.scala` and `StorageMaintenance.scala`; `PostgresLifecycle.scala` (the list, the index rule); a migration; `native-image.properties`; `scripts/embedding-part-counts.sql`; `nix/pkg/chronicle/source.nix`; `CONTRACT.md:153`; `README.md`; `docs/operations.md`; `eval/relevance/workflow_v3.py`, `TRUSTED_WORKFLOW_V3.md` and their tests; `scripts/upload-bounds.py:2049`; of the test sources `ArchiveContract.scala` (`DummyArchive`), `MemoryPublications.scala`, `PostgresAdapter.scala:128` and the suites of section 3 | `PassageStorage.scala`; `Search.scala`, `ArchiveIndex.scala`; everything under `storage/clickhouse/`; the annotation key and the lookup's statement (`IndexCheckpoints.scala:88-89`, `:141-150`); existing migrations and rollback scripts; `shared/`; a port's signature | an embedding part lives as long as its run; a removal that waits for no row lock; decisions untouched; the counting script | section 3: `EmbeddingPartRetirementTest` (new), `IndexCheckpointsTest`, `WindowReuseContract`, `StorageMaintenanceContract`, `StoreFailureContract`, `NativeResourcesTest`, the cases of 3.8, the eval tests | `test.sh backend`, `test.sh clickhouse`, `test.sh eval`; the measurement of E1.R10 |
+| E2 | section 4 | generations with and without a lineage, staged, published, replaced, with superseded ranges, retired by a rebuild; rows of releases before E2; PostgreSQL 18 with pgvector | `PassageStorage.scala` (`members`, `retireStep`, `retireRangeStep`, the loops `retire` and `retireRange`, the constant of E2.R8, their comments); comments of `PostgresMaintenance.scala`; a migration; `PostgresLifecycle.scala` (the list); `native-image.properties`; `scripts/clear-unserved-vectors.sql`; `nix/pkg/chronicle/source.nix`; `docs/operations.md`; `scripts/upload-bounds.py:2059`; `VectorRetentionTest`, `ClearUnservedVectorsTest` (new), the helper of E2.R3, and cases that read the vector of a piece that is no longer served | `writePieces` and `writeSearchRows` of `PassageStorage.scala`; `Search.scala`, `ArchiveIndex.scala`, `CandidateSql`; `IndexCheckpoints.scala`; the ports and their texts; the memory model; everything under `storage/clickhouse/`; the definition of `ch_search_chunks`; existing migrations and rollback scripts; `shared/` | invariant I1; a retirement of search rows takes the vectors and waits for no row lock while it holds one; the script | section 4: the two new suites, `IncrementalPublicationDifferentialTest`, `StorageMaintenanceContract`, `RebuildRetirementTest`, `NativeResourcesTest`, the eval tests | `test.sh backend`, `test.sh eval`; the measurement of E2.R8 |
 
 What an error costs. E1: a condition that is too wide removes a part that a claim still reads, and the publication
 of that job ends the worker's run, and the server with it, with `internal`; one that is too narrow leaves the
@@ -1030,55 +1342,21 @@ New files are staged first (`git add -N`).
 
 **O1. Embedding parts of a job that failed at its source's current revision.** This specification keeps them: a
 retry of such a job keeps its run and reads them (2.2). Nothing bounds how long: a session whose indexing failed for
-good and that never changes keeps them until it is retried or purged. How many there are was not measured; the
-script of E1.R12 prints their number and bytes (`failed_at_head`).
+good and that never changes keeps them until it is retried or purged. The coordinator's ruling is (a), as
+specified; the question stays open for the owner because the number is not known. The list of the account's jobs
+holds about 21,000 failed jobs of about 59,700, most of them presumably superseded revisions, and the coordinator
+has asked the owner for one more read-only reading with the classes of E1.R12, whose `failed_at_head` is this
+number with its bytes.
 - (a) Keep them, as specified. Cost: that space.
 - (b) Remove them too. Cost: a retried job embeds again what it had embedded; and the condition can then become
   false again (a retry makes the run current), so the removal must lock the job's row against a retry, where the
   specified removal locks nothing.
 - (c) Remove them after a time. Cost: `ch_jobs` stores no time of failure; a column and its writers.
 
-**O2. Runs that ended without a publication.** Q426 asked about "a run's embedding checkpoints once its generation
-is published". Design 4.5 and this specification also remove the parts of a run that never published: one that a
-newer revision superseded, and one that a rebuild replaced by a new run (2.2, clauses 3 and 1). What that gives up
-is row c of 3.3.
-- (a) As specified.
-- (b) Keep those parts until the source's next publication and let the next run take them. Cost: the lookup across
-  runs stays (C1), so every removal must be locked against it, and the condition is no longer permanent; more code
-  and more cases, to spare embedding requests that are local.
-
-**O3. How the existing embedding parts go.**
-- (a) As specified: the maintenance pass, five to nine hours, about 103 GiB of WAL for the removal and
-  about as much again for the vacuums **[I]**; the relation stays 108 GiB on disk until an optional `VACUUM FULL`,
-  which locks checkpoints for seconds to minutes (3.5).
-- (b) One rewrite: an operator's step that copies the rows that stay (the decisions, 0.17 GiB, and the parts of runs
-  that have not ended) into a new table and puts it in the old one's place, under the same lock and for about as
-  long as that `VACUUM FULL`. Its WAL is about the size of the rows that stay **[I]**; the space is returned at
-  once. Cost: indexing waits for that time, at a moment the operator chooses; and it is a script of its own to write
-  and to test (the keys, both indexes and the reference table's foreign key are made again).
-- The design names (a) ("in bounded batches"). (b) is listed because the WAL of (a) was not counted when D9 was
-  answered.
-
-**O4. Earlier views at a model change.** D8 keeps the text; the unit brief reads it as "Every earlier view of a
-session stays readable", and design 4.5 says the pieces "exist so that an earlier view of a session … stays
-readable". Design 4.4 removes, at a model change, the replaced generation's rows "as an owner's rebuild removes
-them", which deletes the chunks of every other generation of the source and retires their views (5.3).
-- (a) Earlier views survive a model change: the change retires search rows only and E2 clears the vectors.
-  `ch_chunks` then grows at each change by the text of what search served, about 5.94 million rows.
-- (b) A model change removes earlier views as a rebuild does. Then it deletes the 11.5 million rows that E2's script
-  would clear, and the script's 130 to 170 GB of WAL **[I]** would be spent for nothing; E2's steady state still
-  matters between changes.
-- The answer belongs to the specification of that unit. It is listed here because it decides whether E2's script is
-  run before it.
-
-**O5. The word list of a piece that search no longer serves.** `ch_chunks.document` of such a piece is read by
-nothing (4.1: R3 reads published pieces only). D8 names the vectors. The column is `NOT NULL` today; the word-search
-campaign's last unit makes it nullable and stops writing it, and lists its space as not reclaimed (**[W]** spec
-`:470-471`, `:1203-1204`).
-- (a) As specified: E2 leaves `document`.
-- (b) Once that unit has landed, E2's script and E2's retirement units also set `document` to NULL in the same row
-  versions. No further cost then; a separate pass over the same 11.5 million rows later would cost what 4.6 counts
-  once more. How much it frees was not measured.
+The first version of this specification put four more questions here. The coordinator has ruled on each, and the
+owner reads the rulings in the campaign's report; they are in section 1: runs that ended without a publication lose
+their parts (O2); the existing parts go by the maintenance pass (O3); earlier views survive a model change (O4); E2
+leaves `ch_chunks.document` (O5).
 
 ## 8. Where the earlier feasibility reading differs from the code
 
@@ -1095,47 +1373,95 @@ rests on it. Where it, or the design's summary of it, differs from what section 
 - **A discard that fails on the foreign key** ("a `discard` of a checkpoint that another run references … exists
   today"). By P3 a run that can still discard is referenced by no other run. Both statements are inferences; neither
   was run.
-- **Line references.** A root's switch queues the replaced generation at `Database.scala:867-869` (the reading:
-  `:870-872`) and its lineage at `PassageStorage.scala:126` (`:127`); the switch matches the staged row at
-  `Database.scala:860` (`:862`); the reference read checks the content hash at `IndexCheckpoints.scala:107` (design
+- **Line references.** A root's switch queues the replaced generation at `Database.scala:877-879` (the reading:
+  `:880-882`) and its lineage at `PassageStorage.scala:126` (`:127`); the switch matches the staged row at
+  `Database.scala:870` (`:872`); the reference read checks the content hash at `IndexCheckpoints.scala:107` (design
   4.4: `:108`).
 - Nothing was found wrong in what it says deletes checkpoints (purge and a run's own discard) or in what a root's
   switch retires.
 
 ## 9. Not established by reading
 
-- **The production server's settings and state:** whether it runs with the repository's PostgreSQL policy; its
-  `max_wal_size`, checkpoint interval, WAL archiving, replicas or replication slots, WAL compression, autovacuum
-  scale; its free disk space; whether more than one server process uses the database; whether a deployment stops the
-  old process before the new one starts (the lock wait of E2.R1). The readings took none of these.
+- **The production server's state.** Its settings are known from the chart of the team's deployment as the
+  coordinator read it on 2026-12-05 (2.1), not from the running server, and no autovacuum scale was among them. Its
+  free disk space, and whether it has replicas or replication slots, were not read.
+- **How the server is run.** In the team's deployment the server is one container of a single-replica StatefulSet
+  pod that also holds the database: the coordinator observed the pod `core-0` with its containers on 2026-12-05 and
+  read the chart's `core-statefulset.yaml` in the deployment's repository. An update of such a pod stops it before
+  the new one starts, so one server process uses the database and no two releases work on it at once (E1.R22). No
+  compatibility gate in the code enforces this; another way of running the server has to keep it.
 - **How the existing embedding parts divide** into removable, kept for a reference of a run that has not ended, kept
   for jobs in flight and kept for jobs failed at their source's head; and how many embedding references exist. Only
-  the total of both stages' references is estimated **[M 02]**.
+  the total of both stages' references is estimated **[M 02]**. The coordinator has asked the owner for a reading
+  with the classes of E1.R12 (section 7, O1).
 - **Every duration and every amount of WAL**: of an E1 statement, of an E2 unit, of both one-time removals, of the
-  index build, of the vacuums. All are computed from sizes; E1.R10, E2.R8 and the first slice of E2's script are the
-  measurements.
+  index build, of the vacuums; and the factor by which the page images are compressed. All are computed from sizes;
+  E1.R10, E2.R8 and the first slice of E2's script are the measurements.
 - **Whether a published piece without a search row exists on production** (I1 on today's data). E2's script counts it
   and never clears such a piece.
 - **The physical order of `ch_chunks`.** That a generation's chunks lie together is inferred from how P2 writes them.
 - **How the out-of-line bytes of `ch_chunks` divide** into vectors, values and word lists: the vectors are computed
   from the row count; the rest was not read.
-- **That the one-statement form of E1.R8 passes the foreign key's check** at its end on PostgreSQL 18. E1.R8 allows
-  two statements.
 - **The full list of existing test cases** that read an embedding part of an ended run or the vector of a piece that
   is no longer served: found by grep, not by running a suite.
 - **pgvector's storage of a `vector`** (out of line, not compressed) is taken from design 2.4, which infers it.
 - **Writers outside the server's main sources.** P1 to P4 were derived by reading every statement of
   `chronicle/server/src/main` that writes `ch_jobs.state`, `ch_jobs.run_id`, `ch_sources.revision`,
   `ch_sources.published`, a search row or a segment row. The rollback scripts write some of these with the server
-  stopped. A branch that adds such a writer (other campaigns hold some: **[W]** spec `:1168-1174`) has to keep the
+  stopped. A branch that adds such a writer (other campaigns hold some: **[W]** spec `:1205-1211`) has to keep the
   four properties; the cases of E1.R4 and of section 4 are what would show a break.
+
+**Not shown by an experiment.** The experiments use a handful of synthetic rows on tables with the real keys and
+none of the real triggers. They show which row locks a statement takes, what it waits for and how it ends beside
+another transaction. They do not show:
+
+- the foreign key's check of a removal waiting for a reference that was committed after the removal's snapshot and
+  that a third transaction holds at that moment (E1.R21). It is outside the precondition of E1.R22;
+- the locks on whole tables that this specification names from PostgreSQL's documentation: `SHARE` of an index
+  build (E1.R9), `SHARE UPDATE EXCLUSIVE` of `VACUUM` and `ACCESS EXCLUSIVE` of `VACUUM FULL` (3.5, 4.6), and what
+  waits behind each. The `ACCESS EXCLUSIVE` of the two `ALTER TABLE` statements of E2.R1 is shown;
+- the cascade of a purge in every order that PostgreSQL may choose. The experiments stop a purge at four points;
+  for any other order the argument is that a unit waits for no row lock (E1.R21, E2.R17);
+- the operation `Purge` and the units as the server runs them: its JDBC transactions, the statement on
+  `ch_uploads`, the security triggers of `migrations/009_transient_security_epoch.sql`. The experiments run the
+  statements in psql. The cases of E1.R21 and E2.R17 are what shows them in the server;
+- how a worker of an earlier release records a reference that fails on the foreign key (E1.R22): taken from
+  review B;
+- any cost: the plans of the units' statements, their duration and their WAL on rows of production's size
+  (E1.R10, E2.R8).
 
 ## 10. What is not covered
 
 - The removal of an ended run's embedding parts on ClickHouse (E1.R16).
 - Returning disk space: the two `VACUUM FULL` commands are described (3.5, 4.6) and not asked for.
-- A limit in time for earlier views (design 4.5: not set), and their removal at a model change (O4).
-- `ch_search_chunks.embedding` and its vector index, which search reads; the `document` columns (O5).
+- A limit in time for earlier views (design 4.5: not set), and their removal at a model change, which is decided against
+  (section 1).
+- `ch_search_chunks.embedding` and its vector index, which search reads; the `document` columns (section 1).
 - Annotation decisions of ended runs. They stay: they are what spares the annotation model (D9).
 - The shared index of Haystack, Manure and Blabber (design 4.5, a unit of its own).
 - A deployment. These units deploy nothing; 5.1 describes the operator's order.
+- The statements of a retirement that E2 does not change: `retireLineageStep`, the `payload` branch of `retireStep`,
+  the removal of an abandoned staged generation. They wait for row locks as they do today; whether one of them can
+  form a deadlock with a purge was not examined.
+
+## 11. Changes after review
+
+Two independent reviews read the first version (`d0b4f6d68`). Both found the definition of an ended run, P1 to P3,
+the inventory of readers and I1 sound, and those stand. The corrections follow the coordinator's list K1 to K8.
+
+| | What was wrong | What changed |
+|---|---|---|
+| K1 | A removal of E1 locked parts and then deleted references: beside a purge, a deadlock (both reviews, by experiment) | E1.R8 locks parts and references with `SKIP LOCKED` and passes over a part one of whose references it could not lock. E1.R21 is new. Five experiments, two cases |
+| K2 | A unit of E2 deleted search rows and then updated chunks: beside a purge, a deadlock, and one that today's release does not have | E2.R6 and E2.R7 lock chunks and search rows with `SKIP LOCKED` first. E2.R17 is new: the locks, and how a retirement comes back to a chunk it passed over. Nine experiments, three cases. E2.R12 answers the same for the script |
+| K3 | The statement of E1.R8 counted a referrer without a source row as ended when it was Complete or held another run | the statement tests for the source row first; 2.2 and 3.2 state the one rule; one experiment with every sub-case |
+| K4 | Two releases at once were not covered | E1.R22 is new: the precondition, and what happens where it is violated. E1.R14 is about releases one after the other. E1.R18 and section 9 follow. Two experiments |
+| K5 | E2.R1 required that a second start does not wait for a session that holds `ch_chunks`; migration 001 makes every start wait for it | the property and its case are removed; E2.R1 says what is true and keeps the catalog check, with a case that can pass. One experiment |
+| K6 | The helper of E2.R3 and the second case of E2.R4 contradicted each other | that case is the helper's one exception and asserts that it counts the planted row |
+| K7 | The specification stood on the tree before migration 036 | the base is `0dc407f04`; every file-and-line reference is re-anchored; 5.2 is corrected for what has landed |
+| K8 | Notes | 3.1, row F; the footnote of 3.1 (migrations 010 and 028, `down-024`); E1.R5 and E1.R13 (a run in flight removes its own existing parts); 4.6 and E2.R11 (the number of statements is a lower bound; the script continues from a cursor and waits by rows cleared); 2.3 and 3.2 (a retry before the sweep); P4 (the copy of migration 002); 3.8 (one more case) |
+
+The rulings on the open questions of the first version are in section 1 (O2 to O5) and in section 7 (O1). The WAL
+figures of 3.5 and 4.6 are restated as amounts before compression, with the chart's settings (2.1, 3.5).
+
+The requirement numbers of the first version are kept. The three new requirements have the next free numbers and
+stand where they belong: E1.R21 after E1.R8, E1.R22 after E1.R14, E2.R17 after E2.R7.

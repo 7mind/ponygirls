@@ -1,0 +1,26 @@
+# K2: the script's statement beside a transaction that holds a chunk and rolls back. Before it the search rows of G and its queued retirements are deleted, as the release before E2 leaves a replaced generation
+# Fixture: fixture-k2.sql. Each session is one psql connection; the offset is when it starts.
+
+## session other, starts at 0 s
+    BEGIN; SELECT 'holds chunk c2 (for update), then rolls back' FROM ch_chunks WHERE id='eeeeeeee-0000-0000-0000-000000000002' FOR UPDATE; SELECT pg_sleep(2); ROLLBACK;
+
+## session script, starts at 0.5 s
+    SET lock_timeout='500ms';
+    \set lo -1
+    \set lid 00000000-0000-0000-0000-000000000000
+    \i s/script-statement.sql
+
+## session script-again, starts at 3 s
+    \set lo -1
+    \set lid 00000000-0000-0000-0000-000000000000
+    \i s/script-statement.sql
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    script: cleared 2, last of the batch: ordinal 3
+    script: sqlstate 00000
+    script: clearable chunks left in G (passed_over): 1
+    other: holds chunk c2 (for update), then rolls back
+    script-again: cleared 1, last of the batch: ordinal 2
+    script-again: sqlstate 00000
+    script-again: clearable chunks left in G (passed_over): 0
+    end: of G: chunks=3 search rows=0 vectors=0; word lists=1; chunks with a search row and no vector=0; queued: generation=0 range=none

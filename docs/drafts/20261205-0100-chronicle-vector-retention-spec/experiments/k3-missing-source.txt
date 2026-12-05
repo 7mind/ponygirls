@@ -1,0 +1,16 @@
+# K3: a run counts as ended only for a job that has its source row, for the part's own job and for a referrer's
+# Fixture: fixture-k3.sql. Each session is one psql connection; the offset is when it starts.
+
+## session one, starts at 0 s
+    \set n 256
+    \i removal.sql
+    SELECT 'parts left (job/window): '||string_agg(right(job_id::text,2)||'/w'||window_ordinal,' ' ORDER BY job_id,window_ordinal) FROM ch_index_checkpoints;
+    SELECT 'references left (referrer->window): '||string_agg(right(job_id::text,2)||'->w'||source_window,' ' ORDER BY job_id) FROM ch_index_checkpoint_refs;
+    \i removal.sql
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    one: 2|1|0
+    one: parts left (job/window): 01/w0 01/w1 01/w2 1d/w0 1e/w0 1f/w0
+    one: references left (referrer->window): 0a->w0 0b->w1 0c->w2
+    one: 0|0|0
+    end: parts=6 references=3 jobs=8
