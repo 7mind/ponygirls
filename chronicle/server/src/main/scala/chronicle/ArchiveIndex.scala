@@ -372,10 +372,14 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       }
       // The sessions with a piece of their published generation whose word list matches, each with the lowest ordinal of
       // such a piece, and the heads with a metadata value whose list matches. No window and no profile: a list has no vector.
+      // The operand's query is a row of its own, which both parts read through a sub-select: written into their
+      // predicates, a generic plan would compute it again for every row it rechecks or filters.
       words.get(index).foreach { asked =>
-        ctes+=s"w$index AS MATERIALIZED(SELECT w.session_id,min(w.ordinal) AS ordinal FROM ch_search_words w JOIN corpus c ON c.id=w.session_id WHERE w.words @@ ${asked.text} AND c.indexing_allowed AND ${GenerationRows.piece("c.published","c.lineage","c.lineage_version","w")} GROUP BY w.session_id)"
-        ctes+=s"v$index AS MATERIALIZED(SELECT c.id FROM corpus c WHERE c.indexing_allowed AND EXISTS(SELECT 1 FROM unnest(c.metadata_words) value(list) WHERE value.list @@ ${asked.text}))"
-        args++=asked.args; args++=asked.args
+        val query=s"(SELECT query FROM q$index)"
+        ctes+=s"q$index AS MATERIALIZED(SELECT ${asked.text} AS query)"
+        ctes+=s"w$index AS MATERIALIZED(SELECT w.session_id,min(w.ordinal) AS ordinal FROM ch_search_words w JOIN corpus c ON c.id=w.session_id WHERE w.words @@ $query AND c.indexing_allowed AND ${GenerationRows.piece("c.published","c.lineage","c.lineage_version","w")} GROUP BY w.session_id)"
+        ctes+=s"v$index AS MATERIALIZED(SELECT c.id FROM corpus c WHERE c.indexing_allowed AND EXISTS(SELECT 1 FROM unnest(c.metadata_words) value(list) WHERE value.list @@ $query))"
+        args++=asked.args
       }
       if(semantic) {
         val dimensions=SearchPolicy.dimensions(config)
