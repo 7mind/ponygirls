@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { digest, evidenceFromEntry } from './evidence.ts';
 import { HISTORY_CHANNEL, type HistoryFeed } from './feed.ts';
-import { MAX_PENDING_EVENTS, type Evidence, type SourceCursor } from './model.ts';
+import { MAX_BATCH_EVENTS, MAX_PENDING_EVENTS, type Evidence, type SourceCursor } from './model.ts';
 import { randomUUID } from 'node:crypto';
 import type { PreferenceStore } from './preferences.ts';
 import type { ScopedConfiguration } from './project-config.ts';
@@ -13,20 +13,28 @@ import { journalOf, type ScopedSettingsScope } from '@ponygirls/pi-settings';
 import type { HistorianSettingsSnapshot } from './scoped-values.ts';
 import { ProjectSettings, type ConfirmDisclosure, type ProjectApplyResult } from './project-settings.ts';
 import { ConfigurationFence, type ConfigurationObservation } from './configuration-fence.ts';
-import { acquireSessionLock, JournalStore } from './store.ts';
+import { acquireSessionLock, JournalStore, LockHeld } from './store.ts';
 import { JournalEntries } from './journal-entries.ts';
 import { HistorianWorker, OBJECTIVE_VERSION } from './worker.ts';
-import { WorkerFailure, type AttemptFinish, type AttemptSummary } from './attempt.ts';
+import { WorkerFailure, type AttemptFinish, type AttemptSummary, type FailureCode } from './attempt.ts';
+import { formatDuration } from './duration.ts';
 import { ChroniclePreferences, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
-import { chronicleTarget, type ChronicleStatus } from './chronicle-model.ts';
+import { chronicleTarget, type ChronicleBinding, type ChronicleStatus } from './chronicle-model.ts';
 import { approvedChronicleBinding, configuredChronicleBinding, resolveChronicleBinding, deliverChronicle, HttpChronicleTransport, CHRONICLE_TIMEOUT_MS } from './chronicle-upload.ts';
 
 export const RECONCILE_INTERVAL_MS = 10000;
 const MAX_BASELINE_PAGES = 1000;
 const PAGE_RECORDS = 128;
 const RECENT_EPISODES = 12;
-const MAX_RETRIES = 3;
 const RETRY_BASE_MS = 10000;
+/** Failures in a row that are retried after the short, doubling wait; every later one waits STEADY_RETRY_MS. */
+const QUICK_RETRIES = 2;
+export const STEADY_RETRY_MS = 600000;
+/** With more than one event in the batch, these failures mean that the batch does not fit: the next one is smaller. */
+const OVERSIZED_BATCH_FAILURES: ReadonlySet<FailureCode> = new Set(['output-truncated', 'output-limit', 'context-capacity']);
+const UPLOAD_SETTINGS_UNAVAILABLE = 'upload-settings-unavailable';
+const UPLOAD_STORAGE_UNAVAILABLE = 'upload-storage-unavailable';
+const UPLOADER_LOCK_UNAVAILABLE = 'uploader-lock-unavailable';
 
 /** Summary uploads as the status pane shows them; `queue` is null while no journal is open. */
 export type HistorianChronicleStatus =
@@ -41,7 +49,7 @@ export type HistorianStatus =
     project: string; journal: string; projectDigest: string;
     capturing: boolean; coverageNotices: number;
     activity: 'idle' | 'journaling' | 'draining'; pendingEvents: number; lastCommit: string | null;
-    failures: number; maxFailures: number;
+    failures: number; nextAttemptInMs: number | null;
     chronicle: HistorianChronicleStatus; attempts: AttemptSummary | null;
     error: string | null; projectionError: string | null;
   };
@@ -67,7 +75,14 @@ export class HistorianController {
   private disposed = false;
   private attachmentBaseline = true;
   private failures = 0;
+  private failureMessage: string | null = null;
+  /**
+   * The storage error of an attempt whose receipt could not be finished. That receipt stays `running` in the journal,
+   * which admits one running attempt per session: nothing can be admitted until a restarted session reopens the journal.
+   */
+  private receiptFault: string | null = null;
   private retryAt = 0;
+  private batchLimit = MAX_BATCH_EVENTS;
   private error: string | null = null;
   private projectionError: string | null = null;
   private lastCommit: string | null = null;
@@ -155,7 +170,7 @@ export class HistorianController {
   async reconcile(): Promise<void> {
     if (this.disposed) return;
     if (this.capture !== null) return this.capture;
-    this.capture = this.collect().catch(error => this.fault(error)).finally(() => {
+    this.capture = this.collect().catch(error => this.fault(error, true)).finally(() => {
       this.capture = null;
       if (!this.disposed) { this.changed(); this.schedule(RECONCILE_INTERVAL_MS); }
     });
@@ -172,7 +187,8 @@ export class HistorianController {
         if (prior !== null && prior.enabled) this.store.capture(this.owner, false, prior.cursors, [], [`${new Date().toISOString()}: Capture disabled: this interval is not backfilled`]);
         this.projectMarkdown(this.store);
       }
-      this.error = null; return;
+      // Off ends a streak as applied settings do: a later ON starts without the old count, wait and message.
+      this.error = this.receiptFault; this.failures = 0; this.retryAt = 0; return;
     }
     const model = config.model;
     if (model === null) throw new Error('Configure /historian model PROVIDER MODEL THINKING before enabling');
@@ -239,8 +255,8 @@ export class HistorianController {
       store.capture(this.owner, true, [...cursors].map(([sourceId, offset]): SourceCursor => ({ sourceId, offset })), evidence, gaps);
       this.configurationFence.captured(key);
       this.attachmentBaseline = false;
-      if (this.working === null && !this.worker.busy && this.failures < MAX_RETRIES && performance.now() >= this.retryAt) {
-        const batch = store.batch(this.owner);
+      if (this.receiptFault === null && this.working === null && !this.worker.busy && performance.now() >= this.retryAt) {
+        const batch = store.batch(this.owner, this.batchLimit);
         if (batch !== null) {
           const recent = store.recent(RECENT_EPISODES);
           const contextDigest = digest(JSON.stringify([batch.id, recent, model, config.focus, OBJECTIVE_VERSION]));
@@ -255,40 +271,56 @@ export class HistorianController {
             .then(result => {
               finish({ outcome: 'validated', failure: null, ...result.metrics });
               if (this.disposed || request.signal.aborted) return;
-              const committed = this.withAuthorization(key, () => {
+              // A commit that the journal rejects fails this attempt. Thrown inside the authorization it would pass for a
+              // fault of the configuration, which aborts the request and starts a capture boundary.
+              const commit = this.withAuthorization(key, (): { committed: true } | { committed: false; rejection: unknown } => {
                 let uploadObserved = false;
                 try {
-                  this.chroniclePreferences.withSnapshot(upload => {
-                    uploadObserved = true;
-                    const chronicle = upload.enabled ? approvedChronicleBinding(upload) : undefined;
-                    store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id, ...(chronicle === undefined ? {} : { chronicle }) });
-                  });
-                } catch (error) {
-                  if (uploadObserved) throw error;
-                  this.uploadError = 'upload-settings-unavailable';
-                  store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id });
-                  if (result.proposals.length > 0) this.ctx.ui.notify('Historian summaries saved locally; Chronicle upload settings unavailable, so these revisions were not queued (no backfill).', 'error');
-                }
-                return true;
-              }) ?? false;
-              if (!committed) return;
+                  try {
+                    this.chroniclePreferences.withSnapshot(upload => {
+                      uploadObserved = true;
+                      const chronicle = upload.enabled ? approvedChronicleBinding(upload) : undefined;
+                      store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id, ...(chronicle === undefined ? {} : { chronicle }) });
+                    });
+                  } catch (error) {
+                    if (uploadObserved) throw error;
+                    this.uploadError = UPLOAD_SETTINGS_UNAVAILABLE;
+                    store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id });
+                    if (result.proposals.length > 0) this.ctx.ui.notify('Historian summaries saved locally; Chronicle upload settings unavailable, so these revisions were not queued (no backfill).', 'error');
+                  }
+                } catch (rejection) { return { committed: false, rejection }; }
+                return { committed: true };
+              });
+              if (commit === undefined) return;
+              if (!commit.committed) throw commit.rejection;
               this.projectMarkdown(store);
               this.lastCommit = new Date().toISOString(); this.failures = 0; this.error = null;
+              this.batchLimit = Math.min(MAX_BATCH_EVENTS, this.batchLimit * 2);
             }).catch(error => {
               let reported = error;
               if (!finalized) {
                 const failure = error instanceof WorkerFailure ? error : new WorkerFailure('runtime-error', { responseChars: null, usage: null });
                 reported = failure;
                 try { finish({ outcome: failure.code === 'cancelled' ? 'cancelled' : 'failed', failure: failure.code, ...failure.metrics }); }
-                catch (storageError) { this.failures = MAX_RETRIES; this.fault(storageError); return; }
+                catch (storageError) {
+                  this.failures++; this.receiptFault = storageError instanceof Error ? storageError.message : String(storageError);
+                  this.fault(storageError, true); return;
+                }
               }
-              if (!this.disposed && !request.signal.aborted) { this.failures++; this.retryAt = performance.now() + RETRY_BASE_MS * 2 ** (this.failures - 1); this.fault(reported); }
+              if (this.disposed || request.signal.aborted) return;
+              // The receipt records it; the smaller batch is due at once, as the wait before this attempt has passed.
+              if (reported instanceof WorkerFailure && OVERSIZED_BATCH_FAILURES.has(reported.code) && batch.evidence.length > 1) { this.batchLimit = Math.floor(batch.evidence.length / 2); return; }
+              const message = reported instanceof Error ? reported.message : String(reported);
+              const repeated = this.failures > 0 && message === this.failureMessage;
+              this.failures++; this.failureMessage = message;
+              this.retryAt = performance.now() + (this.failures <= QUICK_RETRIES ? RETRY_BASE_MS * 2 ** (this.failures - 1) : STEADY_RETRY_MS);
+              this.fault(reported, !repeated);
             })
             .finally(() => { this.working = null; if (this.request === request) this.request = null; if (!this.disposed) { this.changed(); this.schedule(100); } });
         }
       }
     });
-    if (this.failures === 0) this.error = null;
+    if (this.failures === 0 || this.receiptFault !== null) this.error = this.receiptFault;
     this.projectMarkdown(store);
   }
   chronicleConfiguration(): ChroniclePreferencesValue { return this.chroniclePreferences.read(); }
@@ -329,37 +361,51 @@ export class HistorianController {
     await this.reconcile();
   }
   private reconcileChronicle(): void {
+    let binding: ChronicleBinding;
     try {
       const settings = this.chroniclePreferences.read();
-      if (!settings.enabled) { this.uploadRequest?.abort(); this.uploadTarget = null; return; }
-      const binding = approvedChronicleBinding(settings), target = chronicleTarget(binding);
-      if (target !== this.uploadTarget) { this.uploadRequest?.abort(); this.uploadTarget = target; }
-      if (this.uploading !== null || performance.now() < this.uploadRetryAt || (!existsSync(join(this.directory, 'journal.sqlite')) && this.store === null)) return;
-      const store = this.open();
-      if (store.nextChronicle(binding) === null) return;
-      let release: () => void;
-      try { release = acquireSessionLock(this.directory, 'chronicle-uploader'); }
-      catch { this.uploadError = 'uploader-unavailable-or-owned'; return; }
-      const request = new AbortController(); this.uploadRequest = request;
-      this.uploading = deliverChronicle(store, binding, new HttpChronicleTransport(CHRONICLE_TIMEOUT_MS), request.signal, (expected, admit) => {
-        let authorized = false;
-        this.chroniclePreferences.withSnapshot(current => {
-          if (this.disposed || request.signal.aborted || !current.enabled || JSON.stringify(approvedChronicleBinding(current)) !== JSON.stringify(expected)) return;
-          admit(); authorized = true;
-        });
-        return authorized;
-      })
-        .then(result => {
-          this.uploadError = result.error;
-          this.uploadRetryAt = result.state === 'failed' ? performance.now() + RETRY_BASE_MS : 0;
-          if (result.state === 'acknowledged') this.schedule(0);
-        }).catch(() => { this.uploadError = 'upload-storage-unavailable'; this.uploadRetryAt = performance.now() + RETRY_BASE_MS; })
-        .finally(() => {
-          release(); this.uploading = null;
-          if (this.uploadRequest === request) this.uploadRequest = null;
-          if (!this.disposed) { this.changed(); this.schedule(RECONCILE_INTERVAL_MS); }
-        });
-    } catch { this.uploadRequest?.abort(); this.uploadError = 'upload-settings-unavailable'; }
+      if (this.uploadError === UPLOAD_SETTINGS_UNAVAILABLE) this.uploadError = null;
+      if (!settings.enabled) { this.uploadRequest?.abort(); this.uploadTarget = null; this.uploadError = null; return; }
+      binding = approvedChronicleBinding(settings);
+    } catch { this.uploadRequest?.abort(); this.uploadError = UPLOAD_SETTINGS_UNAVAILABLE; return; }
+    const target = chronicleTarget(binding);
+    if (target !== this.uploadTarget) { this.uploadRequest?.abort(); this.uploadTarget = target; }
+    if (this.uploading !== null) return;
+    if (!existsSync(join(this.directory, 'journal.sqlite')) && this.store === null) { this.uploadError = null; return; }
+    let store: JournalStore;
+    try {
+      store = this.open();
+      // Another session of the project may have delivered what failed here.
+      if (store.nextChronicle(binding) === null) { this.uploadError = null; return; }
+    } catch { this.uploadError = UPLOAD_STORAGE_UNAVAILABLE; return; }
+    if (performance.now() < this.uploadRetryAt) return;
+    let release: () => void;
+    try { release = acquireSessionLock(this.directory, 'chronicle-uploader'); }
+    catch (error) {
+      // The sessions of a project share one queue; the holder of the lock delivers and this session waits for its next pass.
+      this.uploadError = error instanceof LockHeld ? null : UPLOADER_LOCK_UNAVAILABLE; return;
+    }
+    const request = new AbortController(); this.uploadRequest = request;
+    this.uploading = deliverChronicle(store, binding, new HttpChronicleTransport(CHRONICLE_TIMEOUT_MS), request.signal, (expected, admit) => {
+      let authorized = false;
+      this.chroniclePreferences.withSnapshot(current => {
+        if (this.disposed || request.signal.aborted || !current.enabled || JSON.stringify(approvedChronicleBinding(current)) !== JSON.stringify(expected)) return;
+        admit(); authorized = true;
+      });
+      return authorized;
+    })
+      .then(result => {
+        // A delivery that this controller aborted is superseded: what it returns late does not describe the present.
+        if (request.signal.aborted) return;
+        this.uploadError = result.error;
+        this.uploadRetryAt = result.state === 'failed' ? performance.now() + RETRY_BASE_MS : 0;
+        if (result.state === 'acknowledged') this.schedule(0);
+      }).catch(() => { if (!request.signal.aborted) { this.uploadError = UPLOAD_STORAGE_UNAVAILABLE; this.uploadRetryAt = performance.now() + RETRY_BASE_MS; } })
+      .finally(() => {
+        release(); this.uploading = null;
+        if (this.uploadRequest === request) this.uploadRequest = null;
+        if (!this.disposed) { this.changed(); this.schedule(RECONCILE_INTERVAL_MS); }
+      });
   }
   chronicleStatus(): string {
     try {
@@ -381,12 +427,17 @@ export class HistorianController {
       this.projectionError = message;
     }
   }
-  private fault(error: unknown): void {
+  private fault(error: unknown, notify: boolean): void {
     this.request?.abort(); this.error = error instanceof Error ? error.message : String(error);
-    if (!this.disposed) { this.ctx.ui.notify(`Historian: ${this.error}`, 'error'); this.changed(); }
+    if (!this.disposed) { if (notify) this.ctx.ui.notify(`Historian: ${this.error}`, 'error'); this.changed(); }
+  }
+  /** The wait of the retry after a failure, while Historian is on; null when no retry is waiting. */
+  private retryWaitMs(enabled: boolean): number | null {
+    const wait = this.retryAt - performance.now();
+    return enabled && this.failures > 0 && wait > 0 ? wait : null;
   }
   async settingsChanged(): Promise<void> {
-    this.request?.abort(); this.failures = 0; this.retryAt = 0;
+    this.request?.abort(); this.failures = 0; this.retryAt = 0; this.batchLimit = MAX_BATCH_EVENTS;
     this.configuration();
     if (this.capture !== null) await this.capture;
     await this.reconcile();
@@ -427,12 +478,14 @@ export class HistorianController {
     let config: ScopedConfiguration;
     try { config = this.effective(); } catch (error) { return `Historian ERROR: ${String(error)}`; }
     const state = this.store === null ? null : this.store.state(this.owner);
+    const wait = this.retryWaitMs(config.enabled);
     return `Historian ${config.enabled ? 'ON' : 'OFF'} (${config.enabledSource})\n` +
       `Project: ${this.project}\nJournal: ${join(this.directory, 'journal.md')}\n` +
       `Disclosure approval: ${config.disclosureApproved ? 'approved' : 'required'}\nModel origin: ${config.modelOrigin}\nFocus source: ${config.focusSource}\n` +
       `Model: ${config.model === null ? 'unconfigured' : `${config.model.provider}/${config.model.id} (${config.model.thinking})`} (${config.modelSource})\n` +
       `Activity: ${this.working !== null ? 'journaling' : this.worker.busy ? 'cancelled; waiting for provider drain' : 'idle'}; pending events: ${this.store === null ? 0 : this.store.pending(this.owner)}\n` +
-      `Last commit this runtime: ${this.lastCommit ?? 'none'}; failed attempts: ${this.failures}/${MAX_RETRIES}\n` +
+      `Last commit this runtime: ${this.lastCommit ?? 'none'}; failed attempts in a row: ${this.failures}${wait === null ? '' : `; next attempt in ${formatDuration(wait)}`}\n` +
+      (this.batchLimit === MAX_BATCH_EVENTS ? '' : `Batch limit: ${this.batchLimit} of ${MAX_BATCH_EVENTS} events (an answer did not fit)\n`) +
       this.chronicleStatus() + this.attemptStatus() +
       `Error: ${this.error ?? 'none'}\nMarkdown projection error: ${this.projectionError ?? 'none'}\nCoverage: ${state === null ? 'not capturing' : state.gaps.join('; ') || 'native transcript (not tool internals)'}\n` +
       'Configured provider receives this session family’s eligible evidence and shared published project episodes. Journals are historical, not current-state verification.';
@@ -457,7 +510,7 @@ export class HistorianController {
       capturing: config.enabled && state !== null && state.enabled, coverageNotices: state === null ? 0 : state.gaps.length,
       activity: this.working !== null ? 'journaling' : this.worker.busy ? 'draining' : 'idle',
       pendingEvents: this.store === null ? 0 : this.store.pending(this.owner), lastCommit: this.lastCommit,
-      failures: this.failures, maxFailures: MAX_RETRIES,
+      failures: this.failures, nextAttemptInMs: this.retryWaitMs(config.enabled),
       chronicle: this.chronicleSnapshot(), attempts: this.store === null ? null : this.store.attemptSummary(this.owner),
       error: this.error, projectionError: this.projectionError,
     };
