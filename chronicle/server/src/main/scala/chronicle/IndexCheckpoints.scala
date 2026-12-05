@@ -34,6 +34,39 @@ final class CheckpointKey(val stage: IndexingStage,val window: Int,val part: Int
   * work another run of the source and profile accepted for the key's content hash, which the read recorded as the run's
   * reference. */
 enum WindowWork { case Accepted(value: Json); case Reused(value: Json) }
+/** What phase W finds for a window's decision ([[IndexCheckpoints.windowDecision]]). */
+enum WindowDecision {
+  /** The run's accepted work at the window's coordinates: its own decision, or the one that its reference names. */
+  case Accepted(value: Json)
+  /** A decision that another run holds for the window's input, recorded as this run's reference at the window's
+    * coordinates. */
+  case Reused(value: Json)
+  /** No decision, for a window that is not expected: the annotation model decides. */
+  case Undecided
+  /** No decision, for an expected window: the job fails, and `compared` is what stood in the decision's place. */
+  case Unmatched(compared: UnmatchedDecision)
+}
+/** What the read of an expected window compared with the window's input and did not take
+  * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R13): the source's published generation;
+  * the version of that generation's chain that governs the window (None: the chain is not whole, so no stored row was
+  * compared); what the run of the governing version holds at the window's coordinates; how far that was verified for
+  * the input; and whether the decision that was compared, the run's own or the one that its reference names, carries a
+  * content hash. */
+final case class UnmatchedDecision(generation: UUID,governingVersion: Option[Int],stored: UnmatchedDecision.Held,verified: UnmatchedDecision.Matched,contentKey: Boolean)
+object UnmatchedDecision {
+  /** What a run holds at a window's coordinates: a decision of its own, a reference, or nothing. */
+  enum Held { case Own,Reference,Nothing }
+  /** How far what a run holds was verified for the input. `Nothing`: the stored input hash, of the run's own decision
+    * or of its reference, is not the one computed for that run and the input. `Input`, of a reference: its own input
+    * hash is that one, and what it names is no decision verified for the input. `Named`, of a reference: the decision
+    * that it names is verified for the input as well, and does not hold the output that the reference recorded. */
+  enum Matched { case Input,Named,Nothing }
+}
+/** What a job reads of its source's publication at the beginning of phase W ([[IndexCheckpoints.publishedContent]]):
+  * the published generation, its revision, and the number of that revision's messages. A window of the claim's
+  * revision is ''of published content'' when every fragment of it is of one of those messages (a message's position
+  * is below `messages`). */
+final case class PublishedContent(generation: UUID,revision: Int,messages: Int)
 /** The slot of a key holds accepted work for another input, e.g. an embedding part grouped under another batch size. */
 final class CheckpointInputMismatch extends DomainError("internal","checkpoint identity mismatch")
 /** The accepted work of a claimed job's run and the ledger of its annotation calls. Each operation that writes is
@@ -57,7 +90,9 @@ final class CheckpointInputMismatch extends DomainError("internal","checkpoint i
   * such a job). A run whose job is Queued or Running under it, or Failed at its source's head (a retry keeps the run),
   * has not ended; a run that has ended stays ended. A reference is kept as long as the run that holds it has not ended,
   * and with it the checkpoint it names: an embedding part that such a reference names is not removed, and a reference
-  * to an embedding part goes only with that part. A store removes what may go in its retirement
+  * to an embedding part goes only with that part. A reference to a decision is kept as long as its job, as a decision
+  * is: `windowDecision` reads what runs that have ended hold, their own decisions and their references. A store
+  * removes what may go in its retirement
   * ([[SessionArchive.retire]], [[StorageMaintenance.retire]]), and a run reads nothing of it afterwards: every read
   * here is under a current claim, which an ended run never has again. */
 trait IndexCheckpoints {
@@ -114,8 +149,73 @@ trait IndexCheckpoints {
     * lineage's root took by reference), then the newest revision's. The reference names the exact checkpoint and the
     * output it held when it was taken; every later read of the run at these coordinates (`checkpoint`: a resumed job's,
     * the publication's) answers that output, and one that no longer finds it there is an `internal` fault, never another
-    * lookup or a model call. */
+    * lookup or a model call.
+    *
+    * It is the same for every key and in every store. A window's decision has a read of its own, [[windowDecision]],
+    * which is this one where no second embedding space of the claim's annotation identity is registered. */
   def windowWork(claim: Claim,key: CheckpointKey): Option[WindowWork]
+  /** Phase W's read of a window's decision (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md,
+    * U7.R10, U7.R11): `key` is the decision's key (`IndexCheckpoints.annotation`: the window's index, and the input
+    * that it was made from), and `published` is the caller's word that the window is of published content
+    * ([[publishedContent]]), which the store does not examine. One unit of work under the claim's authority. A key
+    * that is no decision's is an `internal` fault.
+    *
+    * The claim's ''annotation identity'' is its profile's policy and descriptor: registered profiles of one annotation
+    * identity differ in the embedding space alone. '''Where no profile of the claim's annotation identity is
+    * registered on another embedding space than the claim's, this read is [[windowWork]] and nothing else''', whatever
+    * `published` says and whatever rows are stored: `Accepted`, `Reused` or `Undecided`.
+    *
+    * Where one is registered, the first of these that holds a decision answers.
+    *  1. ''The run's accepted work'' at the window's coordinates ([[checkpoint]]): `Accepted`. A confirmed owner
+    *     rebuild's run is asked nothing else: it takes no other run's work.
+    *  2. ''The published decision'', for a job ''of another space'' and for no other: the source's published
+    *     generation is of a registered profile of the claim's annotation identity on another embedding space than
+    *     the claim's. The ''chain'' of that generation is the generation itself when it has no lineage version, and
+    *     otherwise the versions of its lineage up to it; a version's run holds the decisions of the windows from its
+    *     parent's last window on (a root's, and a generation's without a lineage, from window 0), and the version
+    *     that ''governs'' a window is the greatest of those that begin at or before it. The published decision is
+    *     the one that the run of the governing version holds for the input at the window. It exists only for a chain
+    *     that is ''whole'': versions 0 to the published one without a gap, each of the published generation's source
+    *     and profile with its run, its job and its revision's binding and digest, each above 0 with the version below
+    *     as its parent, and beginning no earlier than that one.
+    *  3. For a window that is not of published content: the decision that ''a run which this run continues'' holds
+    *     for the input at the window, the nearest such run first. A run continues the run that a start's retargeting
+    *     recorded for it ([[ArchiveLifecycle.start]]), and the runs which that one continues; none is asked twice.
+    *  4. For a window that is not ''expected'' (expected: of published content, of a job of another space): ''by
+    *     content hash'', when the key carries one. A candidate is accepted work of the stage Annotation, other than
+    *     the run's own, of a job of the claim's source under a registered profile of the claim's annotation identity,
+    *     whose content hash is the key's for a job of the claim's profile, and for a job of another profile the one
+    *     of the key's input under that job's profile. The candidates are asked in [[windowWork]]'s order. One of the
+    *     claim's own profile is taken as `windowWork` takes it; one of another profile is taken only when it is a
+    *     decision that is verified for the input, and is passed over for the next one otherwise.
+    *
+    * A decision taken at 2 to 4 is recorded as the run's reference at the window's coordinates, as `windowWork`
+    * records one, and answered `Reused`: the reference names the decision itself, never a reference through which it
+    * was reached. With no decision an expected window answers `Unmatched`, with what the published generation's chain
+    * held in its place, and any other window `Undecided`.
+    *
+    * A run ''holds a decision for an input at a window'' in one of two ways. Its own decision there, when that is
+    * ''verified'' for the input: its job is of the claim's source and of a registered profile of the claim's
+    * annotation identity, and its stored input hash is the one computed again for the run that holds it, from that
+    * run, its job's profile, its job's revision and the input ([[checkpoint]]). Or, when it has no decision of its
+    * own there, its reference there: the reference's input hash is the one computed for the holding run and the
+    * input, and what it names is a decision that holds the output which the reference recorded and that is verified
+    * for the input; the decision held is the named one. In every other case the run holds none there: a decision of
+    * its own that is not verified is never passed over for a reference. No content hash is read for it, so a decision
+    * that has none is held like one that has.
+    *
+    * So published content keeps its published decisions: for an expected window nothing but the run's own accepted
+    * work and the published decision is taken, and a run that the job continues and the content hash give a decision
+    * only where the publication has none to give. */
+  def windowDecision(claim: Claim,key: CheckpointKey,published: Boolean): WindowDecision
+  /** What a job reads of its source's publication at the beginning of phase W (the same specification, U7.R13): the
+    * published generation of the claim's source, when it is of a registered profile of the claim's annotation
+    * identity and the claim's revision ''continues'' its revision, which is the same revision, or revisions of one
+    * epoch of which the published one holds no more messages. None otherwise, and for a confirmed owner rebuild's
+    * run, which takes nothing of a publication. A generation of the claim's own profile is answered like one of
+    * another embedding space: whether the claim's job is of another space is the store's to tell
+    * ([[windowDecision]]). One unit of work under the claim's authority; it writes nothing. */
+  def publishedContent(claim: Claim): Option[PublishedContent]
   /** Removes the accepted work (own checkpoints and references) of one window and stage of the claimed run while the claim is current; a corrupt part is an internal fault and keeps all. Returns the number of parts removed. */
   def discardCheckpoints(claim: Claim,stage: IndexingStage,window: Int): Int
 }
@@ -137,12 +237,15 @@ object IndexCheckpoints {
     key(claim.runId,claim.profile,claim.revisionBinding.id,claim.snapshot.digest,stage,window,part,algorithm,input)
   /** A window's decision for `input` (its source and carry): equal inputs carry equal positions and texts. */
   def annotation(claim: Claim,window: Int,input: Json): CheckpointKey =
-    key(claim,IndexingStage.Annotation,window,0,ProblemPassages.identity,input).copy(contentHash=Some(hash(Json.arr(Json.fromString(windowReuse),Json.fromString(claim.profile),input))))
+    key(claim,IndexingStage.Annotation,window,0,ProblemPassages.identity,input).copy(contentHash=Some(content(claim.profile,input)))
+  /** The content hash of a decision for `input` under `profile`: what a job of that profile stores a decision for
+    * this input with. */
+  def content(profile: String,input: Json): String = hash(Json.arr(Json.fromString(windowReuse),Json.fromString(profile),input))
   /** An embedding part of a window's pieces: the embedder sees the space's document prefix and the texts only. Its key
     * carries no content hash: no run takes another run's embedding part, so a part has no reader but its own run. */
   def embedding(claim: Claim,window: Int,part: Int,space: String,batch: List[Chunk]): CheckpointKey =
     key(claim,IndexingStage.Embedding,window,part,space,CheckpointJson.chunks(batch))
-  private def verified(row: ResultSet): Json = {
+  private[chronicle] def verified(row: ResultSet): Json = {
     val value=Sql.json(row,"value")
     Check(row.getString("output_hash")==hash(value),"internal","corrupt checkpoint output")
     value
@@ -212,7 +315,7 @@ object IndexCheckpoints {
       List(sessionId,content,stage.toString,sessionId,profile,excluded._1,excluded._2))
   /** A run of a confirmed owner rebuild (a member of its cohort): the operator asked for the selected revisions to be
     * annotated and embedded again, so it never takes another run's accepted work (it resumes from its own). */
-  private def rebuilding(c: Connection,claim: Claim): Boolean =
+  private[chronicle] def rebuilding(c: Connection,claim: Claim): Boolean =
     Sql.one(c,"SELECT 1 FROM ch_reindex_members WHERE job_id=? AND run_id=? LIMIT 1",claim.jobId,claim.runId)(_ => true).nonEmpty
   /** Phase W on a miss (the caller found neither an own checkpoint nor a reference at the key's coordinates in the same
     * transaction): the reusable work for the key's content hash, recorded as the run's reference there; nothing for a
@@ -225,6 +328,16 @@ object IndexCheckpoints {
         (coordinates(claim,key)++List[Sql.Param](key.inputHash,found.job,found.run,found.stage.toString,found.window,found.part,found.outputHash))*)
       found.value
     }
+  }
+  /** The read of a window's decision (the port's `windowDecision`), in the caller's transaction and under its
+    * authority. Where no second embedding space of the claim's annotation identity is registered it is `read` and
+    * `reuse`, the two calls of `windowWork`, and of [[PublishedDecisions]] that one question alone is asked: nothing
+    * of a publication, of a run that the run continues or of another profile is read, and nothing is written that
+    * `windowWork` would not write in the same state. Where one is registered the read is that module's. */
+  private[chronicle] def decision(c: Connection,claim: Claim,key: CheckpointKey,published: Boolean): WindowDecision = {
+    Check(key.stage==IndexingStage.Annotation && key.part==0,"internal","a window's decision is read by a decision's key")
+    if(PublishedDecisions.secondSpace(c,claim.profile)) PublishedDecisions.read(c,claim,key,published)
+    else read(c,claim,key).map(WindowDecision.Accepted(_)).orElse(reuse(c,claim,key).map(WindowDecision.Reused(_))).getOrElse(WindowDecision.Undecided)
   }
   /** A corrupt part is a fault, never discarded with the rest. */
   private[chronicle] def discard(c: Connection,claim: Claim,stage: IndexingStage,window: Int): Int = {

@@ -16,7 +16,7 @@ import scala.concurrent.duration.Deadline
   * both claim orders) are one operation. */
 enum PortOperation {
   case Ingest,Session,Claim,Renew,AuthorizeModelDispatch,Defer,Progress,PublishProblems,PublicationParent,Retire,Fail,HoldTransient,HoldProvider
-  case ReserveAnnotation,RejectAnnotation,LoadPartial,DiscardPartial,ContinueAnnotation,AcceptAnnotation,CheckpointRead,CheckpointWrite,WindowWork,DiscardCheckpoints
+  case ReserveAnnotation,RejectAnnotation,LoadPartial,DiscardPartial,ContinueAnnotation,AcceptAnnotation,CheckpointRead,CheckpointWrite,WindowWork,WindowDecision,PublishedContent,DiscardCheckpoints
   case PruneCandidates,DeletePurged,SweepUploads,Tune,SweepStaged,RetireLeftovers
   case Start,ReseedClaimOrder
   case UploadOpen,UploadStatus,UploadPart,UploadCommit,UploadAbort
@@ -94,6 +94,8 @@ final class FailingArchive(inner: SessionArchive,val failures: ArmedFailures=new
   def checkpoint(c: Claim,key: CheckpointKey): Option[Json] = failures.at(CheckpointRead)(inner.checkpoint(c,key))
   def checkpoint(c: Claim,key: CheckpointKey,value: Json): Unit = failures.at(CheckpointWrite)(inner.checkpoint(c,key,value))
   def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = failures.at(WindowWork)(inner.windowWork(c,key))
+  def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = failures.at(WindowDecision)(inner.windowDecision(c,key,published))
+  def publishedContent(c: Claim): Option[PublishedContent] = failures.at(PublishedContent)(inner.publishedContent(c))
   def discardCheckpoints(c: Claim,stage: IndexingStage,window: Int): Int = failures.at(DiscardCheckpoints)(inner.discardCheckpoints(c,stage,window))
   def reserveAnnotation(c: Claim,key: CheckpointKey): AnnotationReservation = failures.at(ReserveAnnotation)(inner.reserveAnnotation(c,key))
   def rejectAnnotation(c: Claim,key: CheckpointKey,attempt: Int,reason: String): Int = failures.at(RejectAnnotation)(inner.rejectAnnotation(c,key,attempt,reason))

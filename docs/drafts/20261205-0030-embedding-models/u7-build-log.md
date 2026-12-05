@@ -195,3 +195,173 @@ Test tree:
   passed alone afterwards (52 s) and in the final `test.sh backend`. The slice adds two statements to a start and
   nothing to what that case does between its starts. Whether the bound is too near the case's time on a loaded
   host was not examined.
+
+## Group 2, slice S4: the read of a window's decision, at the port (U7.R9, U7.R10, U7.R11, U7.R12's first case, the rollback of U7.R31 at the port)
+
+Author's task run `e086bc34`, 2026-12-05. Two commits: `d0042fd78` (finding 1 of group 1's review, before the slice)
+and the slice. The worker does not call the new reads yet: that is S5. Runs: at the end of this section.
+
+### Before the slice: finding 1 of group 1's review (`d0042fd78`)
+
+`PublishedDecisions.decision(job,run,stage,window,part,inputHash)` makes the stored decision that a reference names,
+and only from coordinates of the stage Annotation at part 0. `IndexCheckpoints.referenced` verifies through it, so a
+reference at a decision's coordinates that names annotation work at another part is the `internal` fault of a
+reference that does not name its accepted output. The memory model's `verified` has the same condition. Cases: the
+reviewer's state by SQL in `PostgresIndexCheckpointsTest`; and in `IndexCheckpointsContract`, on both stores, the
+same state reached through the port (work stored at part 1 under a content hash, which the lookup by content hash
+takes, read back with a key that carries no content hash). All three answered before the correction
+(`intercept[DomainError]`: "expected exception … but body evaluated successfully") and are refused after it.
+
+Point 2 of the review's list (the form of `requireSearchIndex` after unit G1) was not done: G1 was not on the
+campaign's line when S4 began. It passes to the author of S5.
+
+### What was built, and where
+
+- **The port** (`main/.../IndexCheckpoints.scala`). Two members of `IndexCheckpoints`, beside `windowWork`:
+  - `windowDecision(claim,key,published): WindowDecision`, phase W's read of a decision. `key` is the decision's key
+    (it carries the window's index and, since S2, the input); `published` is the caller's word that the window is of
+    published content. The comment is the contract: the guard, the four steps, what a run holds, the chain.
+  - `publishedContent(claim): Option[PublishedContent]`, what a job reads of its source's publication at the
+    beginning of phase W (U7.R13).
+  - Types: `WindowDecision` (`Accepted`, `Reused`, `Undecided`, `Unmatched(compared)`), `UnmatchedDecision`
+    (`generation`, `governingVersion`, `stored: Held`, `verified: Matched`, `contentKey`) with the enums `Held`
+    (`Own`, `Reference`, `Nothing`) and `Matched` (`Input`, `Named`, `Nothing`), and `PublishedContent`
+    (`generation`, `revision`, `messages`).
+  - In the companion: `decision(c,claim,key,published)`, the entry. It refuses a key that is no decision's
+    (`internal`), asks `PublishedDecisions.secondSpace`, and where none is registered is `read` and `reuse`, which
+    are not touched. `content(profile,input)` is the content hash of a decision, taken out of `annotation`.
+    `verified(row)` and `rebuilding` are now `private[chronicle]`.
+- **The rule** (`main/.../PublishedDecisions.scala`), all of it reached only where a second space is registered:
+  `read` (the order of U7.R11), `publication` (the published generation and whether the job is of another space),
+  `chain` and `whole` (U7.R9), `held` (U7.R10, ways (a) and (b), with what stood there instead when nothing is
+  held), `publishedDecision` (the governing version), `continued` (the runs of U7.R30, a lazy walk, a primary-key
+  read a link), `byContent` (step 4), `record` (the reference), and `published` (U7.R13's read, which is asked
+  whatever is registered).
+- `PostgresArchive.windowDecision` and `publishedContent` (`Database.scala`): each one transaction under
+  `checkpointAuthority`, as `windowWork`.
+- ClickHouse: both members raise `NotBuilt` in `storage/clickhouse/UnbuiltPorts.scala` (D5).
+- The port's paragraph "What is kept" gained one sentence: a reference to a decision is kept as long as its job, since the
+  new read follows the references of runs that have ended. Both stores already kept them.
+
+Test tree:
+
+- **The memory model** (`test/.../MemoryPublications.scala`): `decision`, `content`, `chain`, `held`; `candidates` is
+  the ordered lookup by content hash, taken out of `reuse` and shared with step 4. A `Version` now keeps its job and
+  the window at which its run's decisions begin; a generation that `storePublication` plants keeps its job and run
+  (`unversioned`). `MemoryPublications.Archive` gained `identity(profile)` (the registered profiles of an annotation
+  identity, each with its space) and `continued(job,run)`. `DummyArchive.windowDecision` and `publishedContent`.
+- **The forwarding doubles** have the two members: `FailingArchive` (with `PortOperation.WindowDecision` and
+  `PublishedContent`), `ForwardingArchive`, and the two of `PassageWorkerTest`.
+- **`test/.../PublishedDecisionContract.scala`**: the fixtures `PublishedDecisionCases` and the contract (7 cases,
+  memory and PostgreSQL), with `PublishedDecisionDummyTest` (in `scripts/fast-suites.txt`).
+  **`PublishedDecisionPostgresTest.scala`**: the contract on PostgreSQL and 6 cases by SQL.
+- `WindowReuseTest`: U7.R31's case at the port, twice (one profile; two profiles on one space). It keeps the
+  lookup and the reference check of the release before as text (`releaseLookup`, `releaseCheck`).
+
+### What differs from the plan, and from the specification's letter
+
+1. **Step 4 is asked only for a key that carries a content hash.** A candidate of the claim's own profile is found
+   by the key's content hash, as `windowWork` finds it; a candidate of another profile by `content(profile,input)`.
+   For a key that `IndexCheckpoints.annotation` builds, which is the worker's only one, that is U7.R11's sentence.
+   A key without a content hash, which only a test builds, is never reused, as the key's own comment says. Ruled
+   as built; the specification says so since its section 14, B6 (`5a1e98cd9` on the campaign's line, not merged
+   here).
+2. **`verified=named`** (U7.R13's line) is: the reference's own input hash matches and the decision that it names
+   is verified for the input by all three conditions of U7.R10, so what is left is the output. The specification's
+   parenthesis could be read as "the named decision's hash matched", whatever job the decision is of. The two
+   readings differ for one state that only a fixture writes: a reference to a decision of another session or
+   annotation identity whose hash matches (N21), which reads `verified=input`. Ruled as built (section 14, B4).
+3. **N25's state is not one that the ports make**, a difference from the plan, whose D11 lists it among those. A
+   rebuild gives the job another run, and no row of `ch_run_continuations` has that run. On both stores the case
+   shows that a rebuild's run takes nothing by the new read; the PostgreSQL case writes the row for the member's
+   run by SQL (mutation M30 needs it). Accepted by the coordinator.
+4. **N20's state is one that the ports make**, with a content hash that a case gives to two inputs (as S2's
+   contract case does): the published run's lookup records a reference for the input to a decision of another
+   input. So the memory model's way (b) verifies the named decision, and the both-stores case has that window; N20
+   itself, with real windows and the publication's validation, is the PostgreSQL case by SQL.
+5. **U7.R12's first case** (a job of another space reads its references) is asserted in the contract's lineage
+   case and in two more, not in `IndexCheckpointsTest`.
+6. **`publishedContent` answers None when the claim's revision does not continue the published one**, and for a
+   rebuild's run. U7.R13 has the job read the generation and then decide; nothing that a caller does differs. The
+   message count of the claim's own revision is the claim's (`claim.messages.count`); a legacy revision has none
+   in `ch_revisions`.
+7. **`windowWork`'s comment** keeps its paragraph on reuse: after ruling B1 the member does what it did. U7.R27's
+   "in the place of the paragraph" became a paragraph beside it and one sentence that names the new read.
+8. **The memory model does not write** (D11): the refusal of a chain that is not whole (every chain there is
+   whole); conditions 1 and 2 of `verified` (S2's point 4 stands); the comparison of a named decision's output
+   with the reference's (a checkpoint there never changes); a decision and a reference at one coordinate. A state
+   of these kinds raises `IllegalStateException` there.
+9. **Fail first.** No N case could be asked of the tree before the slice: the member did not exist. The N cases
+   were run against the read without the rule's conditions (one patch over the built code, both stores:
+   everything "verified", a reference followed unchecked, the latest version that holds anything, no wholeness, no
+   comparison of the published profile, the content hash and a continued run before the published decision and
+   for every window, no stop for a rebuild, candidates of any session and profile, an expected window without a
+   decision `Undecided`). 15 of 20 cases failed, every N case among them; then the conditions, and all pass.
+
+### What the next slice must know
+
+- **The worker's two calls.** `publishedContent(claim)` once at the beginning of phase W of each attempt, then for
+  each window `windowDecision(claim,key,published)` in the place of `windowWork` for a decision
+  (`Windows.decision`; `windowWork` stays the read of an embedding part). A window is of published content when the
+  read answered a `PublishedContent` and every fragment of the window has a `messagePosition` below its `messages`:
+  that one function is S5's to write (the plan: a function of the value that the read answers), and it needs
+  nothing else, since the read already answers None for a revision that does not continue the published one, for a
+  publication of another annotation identity and for a rebuild's run. Whether the job is of another space the
+  worker never asks: `Unmatched` comes back only for an expected window.
+- **`Unmatched(compared)`** carries the line's last five fields. The words: `Held.Own`, `Reference`, `Nothing` are
+  `own`, `reference`, `none`; `Matched.Input`, `Named`, `Nothing` are `input`, `named`, `none`. For a chain that
+  is not whole the read answers `UnmatchedDecision(generation,None,Held.Nothing,Matched.Nothing,false)`, and the
+  line prints `governingVersion=none stored=none verified=none` (ruled: the specification's section 14, B5). The
+  answer gives no reason to print it otherwise.
+- **`windowDecision` wants a decision's key**: stage Annotation, part 0, else `internal`. Where one space is
+  registered it is `windowWork` for that key, and `published` is not read.
+- **The doubles of D10.** Once the worker calls `publishedContent` first, a double that fails `windowWork` to fail
+  "the worker's first read of a window" no longer fails the first unit of phase W. `FailingArchive` has the two
+  operations already; `StoreFailureTest`'s lists of the worker's units do not name them yet.
+- **Fixtures** (`PublishedDecisionCases`): `Session` (a session of owner `a` whose revisions each continue the one
+  before; `next(store)` ingests the next under the process of `store` and claims its job), `lineage(store)` (a
+  session that a worker published as three versions, with the inputs of its four windows and what governs each),
+  `inputs(messages,label)` (the inputs of a revision's windows as phase W builds them), `value`, `input`, `plain`,
+  `unmatched`. A job of another space at a published head is `lineage(s)`, then `s.under(space(s.config,…))`, then
+  `ArchiveStateFixtures.claim`.
+- **The N cases at the job** (N1, N2, N6 in `EmbeddingSpaceJobTest`): at the port they ask the read with another
+  input than the stored row's. A worker computes the input from the session's text, so there the stored row must
+  differ: by SQL in the PostgreSQL leg, or by the key by values.
+- **U7.R31 at the worker** is S5's (the annotator is asked and nothing is recorded); the port's case is the
+  pattern.
+- **A difference between the stores that S4 found and did not touch**: for a generation without a lineage the
+  PostgreSQL lookup by content hash ranks first what the published run accepted or took by reference; the memory
+  model ranks nothing first there (`publishedLineage` is of lineage versions only). Only `storePublication` makes
+  such a generation in memory, and no case of the two suites orders two candidates by it.
+
+### Open
+
+- The corrected form of `requireSearchIndex` (unit G1): S5's, when the coordinator says that G1 is on the line.
+- The campaign's line holds the amendments B4 to B6 of the specification (`5a1e98cd9`); this branch has not merged
+  them, so the copy of the specification here still has the earlier sentences.
+- What a job of another space costs a window in statements (the guard, the run's own row and reference, the
+  rebuild's membership, the publication, the chain, one or two reads of what the governing run holds, the insert):
+  not measured; U7.R26 is open.
+- `test.sh clickhouse` was not run: the slice adds two members that raise `NotBuilt` to that store, no case there
+  calls them, and the one case added to `IndexCheckpointsContract` is not defined for a store without publications.
+  The full `test.sh backend`, D6's measurement and the native acceptance are S5's.
+
+### Runs
+
+Each by `sbt testOnly` on one PostgreSQL cluster that the run made and removed, inside `nix develop .#chronicle`.
+
+- The correction: `DummyIndexCheckpointsTest`, `PostgresIndexCheckpointsTest`. Before it 27 cases, 3 failed (the three
+  new ones); after it 27 cases, none failed.
+- The N cases against the read without the rule's conditions: `PublishedDecisionDummyTest` 7 cases, 5 failed;
+  `PublishedDecisionPostgresTest` 13 cases, 10 failed.
+- Two mutations by hand in one run, then reverted: a version governs from the window after its first (M6), and the
+  guard as "another registered profile of the policy and descriptor" (M34, its second form). 14 of 50 cases failed
+  in the four suites that were run: every case that takes a published decision, on both stores, U7.R31's case in
+  its state of two profiles on one space, and S2's case of that state.
+- The slice's end, on its final tree: the six suites that the plan names (`PublishedDecisionDummyTest` 7,
+  `PublishedDecisionPostgresTest` 13, `WindowReuseDummyTest` 6, `WindowReuseTest` 14, `DummyIndexCheckpointsTest` 11,
+  `PostgresIndexCheckpointsTest` 16: 67 cases) and fourteen more that run the code which the slice shares with
+  them (the memory and PostgreSQL legs of `EmbeddingPartRetirementContract`, `PublicationContract`,
+  `StoreFailureContract`, `ContextWorkerRecoveryContract`, `EmbeddingSpaceStartContract`,
+  `StorageMaintenanceContract` and of the passage worker's suite). 20 suites, 362 cases, none failed or ignored,
+  232 s.

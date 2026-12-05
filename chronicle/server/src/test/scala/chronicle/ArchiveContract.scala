@@ -316,6 +316,16 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   /** The run's accepted work, else another run's for the key's content, recorded as the run's reference
     * (MemoryPublications.reuse). */
   def windowWork(claim: Claim,key: CheckpointKey): Option[WindowWork] = synchronized(checkpoint(claim,key).map(WindowWork.Accepted(_)).orElse(publications.reuse(claim,key).map(WindowWork.Reused(_))))
+  /** The run's accepted work, else what MemoryPublications.decision finds for the window. */
+  def windowDecision(claim: Claim,key: CheckpointKey,published: Boolean): WindowDecision = synchronized {
+    Check(valid(claim),"stale-claim","indexing claim is no longer current")
+    Check(key.stage==IndexingStage.Annotation && key.part==0,"internal","a window's decision is read by a decision's key")
+    checkpoint(claim,key).fold(publications.decision(claim,key,published))(WindowDecision.Accepted(_))
+  }
+  def publishedContent(claim: Claim): Option[PublishedContent] = synchronized {
+    Check(valid(claim),"stale-claim","indexing claim is no longer current")
+    publications.content(claim)
+  }
   def discardCheckpoints(claim: Claim,stage: IndexingStage,window: Int): Int = synchronized {
     Check(valid(claim),"stale-claim","indexing claim is no longer current")
     val slots=acceptedWork.keys.filter(slot => slot._1==claim.jobId && slot._2==claim.runId && slot._3==stage && slot._4==window).toList
@@ -451,7 +461,7 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     Check(jobs.get(c.jobId).exists(j => j.state==JobState.Running && j.claim.runId==c.runId),"test","stored publication fixture job missing")
     val h=sources.values.find(_.id==c.sessionId).getOrElse(throw DomainError("test","stored publication fixture source missing"))
     val generation=UUID.randomUUID(); val view=ContentView(c.revision,Some(generation))
-    publications.planted(generation,generations.collect { case (id,value) if value.sessionId==c.sessionId => id }.toSet,chunks)
+    publications.planted(generation,generations.collect { case (id,value) if value.sessionId==c.sessionId => id }.toSet,chunks,c.jobId,c.runId)
     h.indexed=Some(c.revision); published(h.id)=(view,c.snapshot,c.profile)
     generations(generation)=Publication(c.sessionId,view,Some(PassageFormat.ContextAwareProblems),chunks,None)
     val j=jobs(c.jobId); j.state=JobState.Complete; j.error=None; j.until=None; failedStages.remove(c.jobId); ()
@@ -683,6 +693,10 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     def secondSpace(profile: String): Boolean = registry._2.get(profile).exists { (space,policy,descriptor) =>
       registry._2.values.exists((other,held,described) => held==policy && described==descriptor && other!=space)
     }
+    def identity(profile: String): Map[String,String] = registry._2.get(profile).fold(Map.empty) { (_,policy,descriptor) =>
+      registry._2.collect { case (other,(space,held,described)) if held==policy && described==descriptor => other -> space }
+    }
+    def continued(job: UUID,run: UUID): Option[(UUID,UUID)] = continuations.get((job,run))
     def rebuilding(claim: Claim): Boolean = rebuilds.values.exists(_.members.exists(member => member.jobId==claim.jobId && member.runId==claim.runId))
     def retiring(claim: Claim): Boolean = rebuilds.exists { case ((owner,_),value) => owner==claim.owner && value.epoch==claim.targetEpoch && value.result.targetProfile==claim.profile && !value.retirement(claim.sessionId) && value.members.exists(member => member.sessionId==claim.sessionId && member.revision<=claim.revision) }
     def supersede(claim: Claim): Unit = DummyArchive.this.supersede(jobs(claim.jobId))
