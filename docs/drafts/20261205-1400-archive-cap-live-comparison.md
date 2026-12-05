@@ -33,6 +33,7 @@ Where it runs, as observed on the host (the dates of the home-manager generation
 | 168, 4 December 22:14:24 | 1.7.0 | no | 16 |
 | 169, 5 December 12:20:31 | 1.8.0 | yes | 16 |
 | 170, 5 December 13:40:56 | 1.8.0 | yes | 64 |
+| 171, 5 December 14:08:53 | 1.8.0 | yes, by a corrected rule (`dfc903250`) | 64 |
 
 A running Pi keeps the extension it loaded. At 14:01 UTC thirteen Pi processes were running: twelve started
 before generation 170, which go on with 16 until they are restarted or reloaded, and one started ten seconds
@@ -193,8 +194,9 @@ effect".
   batches was 52.6%, 52.3% and 52.8% less, and the re-read per batch 44.8%, 45.1% and 41.9% less. The thresholds
   of rules 3 and 4 lie 7 and 28 points below the forecast, more than that spread.
 - **Pi 1.8.0 and the handling of stale thinking** came into use 80 minutes before the new bound, with
-  generation 169. Both change what a provider counts and so how often the archive fires. They affect "before
-  against after" directly. They reach the first comparison through the replay: the share of reasoning that
+  generation 169, and the rule for stale thinking was corrected 28 minutes after it, with generation 171. Both
+  change what a provider counts and so how often the archive fires. They affect "before against after"
+  directly. They reach the first comparison through the replay: the share of reasoning that
   leaves at a batch is fitted over all sessions, nearly all of them from before that change, and is applied to
   sessions that run with it. The sizes are those of the point above.
 - **A batch written in two parts.** At the end of a run the extension is asked twice, at the turn's end and
