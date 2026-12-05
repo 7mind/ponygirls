@@ -19,6 +19,10 @@ in
 assert stdenv.hostPlatform.system == "x86_64-linux";
 stdenv.mkDerivation {
   pname = "chronicle-embedding-runtime";
+  # The pin of the embedding runtime, with embedding-wheels.json and embedding-requirements.in. Whoever changes it
+  # runs chronicle/scripts/compare-embedding-runtimes.py on a GPU before the changed runtime serves an index that
+  # the runtime before the change built: an upgrade keeps the embedding space within what was benchmarked, and that
+  # script's verdict says whether this one is.
   version = "0.34.0";
   dontUnpack = true;
   dontStrip = true;
