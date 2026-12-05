@@ -325,6 +325,33 @@ try {
     assert.deepEqual(lastArchive(), [H, ...DESCENDING_ORDER], 'and so do its rows'); assert.equal(archiveReadsOf(H), 1, 'with one read');
   });
 
+  // On a paused page clock, as the case above. The entry is left by Back, so that Forward leads to it.
+  await run('Forward to the Archive entry that was left within the pause shows that entry\'s expression, as Back does: the text applied while Archive was hidden changes neither the address nor Search and is not applied again', { width: 1440, height: 900 }, async (fixture, page) => { fixture.archiveRowCount = 30; await pauseClock(page); }, async ({ page, fixture }) => {
+    const ENTRY = 'branch:"branch-3"', TYPED = 'tag:"tag-0"', ORDER = [api.ArchiveSort.LastTimestamp, api.SortDirection.Desc, true];
+    const archiveAt = expression => `#/archive?${expressionParam(expression)}`, searchAt = expression => `#/search?${expressionParam(expression)}`;
+    const lastArchive = () => querySent(archiveReads(fixture).at(-1).operation.query), archiveReadsOf = expression => archiveReads(fixture).filter(call => call.operation.query.expression === expression).length;
+    await page.goto(`${origin}/${PAGE}${searchAt(SEARCH_TEXT)}`); await searchSummary(page).waitFor();
+    const archive = archiveMain(page), search = searchMain(page), archiveStatus = archive.getByRole('status', { name: 'Archive status', exact: true });
+    const archiveSettled = () => archive.locator('table[data-list="archive"][aria-busy="false"]').waitFor();
+    const summary = await searchSummary(page).innerText();
+    await navLink(page, 'Archive').click(); await archiveRows(page).first().waitFor();
+    await queryInput(archive).fill(ENTRY); await archive.getByRole('button', { name: 'Search', exact: true }).click();
+    await page.waitForFunction(expected => location.hash === expected, archiveAt(ENTRY)); await fixture.waitUntil(() => archiveReadsOf(ENTRY) === 1, 'Archive did not apply the expression'); await archiveSettled();
+
+    await queryInput(archive).fill(TYPED); await archiveStatus.filter({ hasText: 'Waiting for typing to pause…' }).waitFor();
+    await page.goBack(); await search.waitFor();
+    await advanceClock(page, ARCHIVE_DEBOUNCE_MS); await fixture.waitUntil(() => archiveReadsOf(TYPED) === 1, 'the hidden Archive did not apply its text when its pause ended'); await quiesce(page);
+    assert.equal(await hash(page), searchAt(SEARCH_TEXT), 'the hidden Archive\'s pause does not change the address'); assert.deepEqual(await current(page), ['Search']);
+    assert.equal(await searchSummary(page).innerText(), summary); assert.deepEqual(searchReads(fixture).map(query => query.expression), [SEARCH_TEXT], 'nor what Search shows or requests');
+
+    await page.goForward(); await archive.waitFor();
+    await fixture.waitUntil(() => archiveReadsOf(ENTRY) === 2, 'Forward did not return Archive to the entry\'s expression'); await archiveSettled();
+    await advanceClock(page, ARCHIVE_DEBOUNCE_MS); await quiesce(page);
+    assert.equal(await hash(page), archiveAt(ENTRY), 'Forward keeps the entry\'s address'); assert.deepEqual(await current(page), ['Archive']);
+    assert.equal(await queryInput(archive).inputValue(), ENTRY, 'Archive\'s field agrees with it');
+    assert.deepEqual(lastArchive(), [ENTRY, ...ORDER], 'and so do its rows'); assert.equal(archiveReadsOf(ENTRY), 2); assert.equal(archiveReadsOf(TYPED), 1, 'the text typed before leaving is not applied again');
+  });
+
   await run('presentation switch without an applied expression: List from a Search without a submission clears Archive\'s expression and keeps its order; Cards from an unfiltered Archive shows Search\'s intro and drops a search with an expression retained there, and keeps a blank submission', { width: 1440, height: 900 }, fixture => { fixture.archiveRowCount = 30; }, async ({ page, fixture }) => {
     const ORDER = '#/archive?dir=Asc&sort=Title', FILTER = 'branch:"branch-2"';
     await page.goto(`${origin}/${PAGE}${ORDER}&${expressionParam(FILTER)}`); await archiveRows(page).first().waitFor();
