@@ -2495,7 +2495,7 @@ def answer_chunk(session, answer, vector, query):
 # halfvec), LIMIT candidatesPerLeg — under SearchPolicy.configure and SemanticLeg's first-pass budget, the HNSW index
 # enabled; and the exact leg (EXACT_SQL's `ann`: original-vector distance over every visible row, production tie-break).
 # The hybrid's semantic leg is the same statement with the same query vector, so each query's leg is measured once.
-ANN_LEG_SETTINGS = ("SET LOCAL hnsw.iterative_scan = strict_order", "SET LOCAL hnsw.ef_search = 200", "SET LOCAL hnsw.max_scan_tuples = 200000",
+ANN_LEG_SETTINGS = ("SET LOCAL hnsw.iterative_scan = strict_order", "SET LOCAL hnsw.ef_search = 1000", "SET LOCAL hnsw.max_scan_tuples = 200000",
                     "SET LOCAL hnsw.scan_mem_multiplier = 4")  # CandidateSql.configureStatements; SemanticLegBudget.production first pass 200,000
 ANN_LEG_SQL = """SELECT ch.ordinal, ch.embedding <=> :'arg1'::vector FROM ch_search_chunks ch
   WHERE vector_dims(ch.embedding)=%(dimensions)d AND ch.profile=:'arg2' AND (SELECT true FROM ch_sources s CROSS JOIN LATERAL(
