@@ -151,8 +151,26 @@ const ROOM_ID_CHARS = 63;
 /** A room id of the greatest length without a place where a line could break; `tag` tells the cases' rooms apart. */
 const longId = (tag: string): string => tag.padEnd(ROOM_ID_CHARS, "w");
 const NARROW = { width: 390, height: 844 };
+/** Whether what `locator` names lies inside the content box of its ancestor `row`, from that box's left edge to its right
+ * one: the row's padding stays free. */
+const within = (locator: Locator, row: string): Promise<boolean> => locator.evaluate((element, selector) => {
+  const holder = element.closest(selector);
+  if (holder === null) throw new Error(`no ancestor ${selector}`);
+  const style = getComputedStyle(holder), outer = holder.getBoundingClientRect(), box = element.getBoundingClientRect();
+  return box.width > 0 && box.left >= outer.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft)
+    && box.right <= outer.right - parseFloat(style.borderRightWidth) - parseFloat(style.paddingRight);
+}, row);
+/** How a label holds a text wider than itself: the lines the text takes, whether it is wider than the label, and what the
+ * label does with what does not fit (the computed `overflow-x` and `text-overflow`). */
+const cut = (label: Locator) => label.evaluate((element) => {
+  const range = document.createRange();
+  range.selectNodeContents(element);
+  const style = getComputedStyle(element);
+  return { lines: new Set([...range.getClientRects()].map((rect) => rect.top)).size, wider: element.scrollWidth > element.clientWidth, overflow: style.overflowX, textOverflow: style.textOverflow };
+});
+const CUT_WITH_ELLIPSIS = { lines: 1, wider: true, overflow: "hidden", textOverflow: "ellipsis" };
 
-test("a room id of the greatest length at 390 px: the member's room page does not overflow sideways, neither with the composer's room chip nor with Choose the room of a direct draft without a recipient; either ends inside the viewport, its label cut, its text and title keeping the whole id", async () => {
+test("a room id of the greatest length at 390 px: the member's room page does not overflow sideways, neither with the composer's room chip nor with Choose the room of a direct draft without a recipient; either ends inside its row, its label cut on one line with an ellipsis, its text and title keeping the whole id", async () => {
   const room = longId("chip");
   await world.join("alice", room);
   await world.join("bob", room);
@@ -162,8 +180,9 @@ test("a room id of the greatest length at 390 px: the member's room page does no
     const chip = composer(page).locator(".to-room");
     await chip.waitFor();
     same(await noOverflow(page), true, "with the room chip the document does not overflow sideways");
-    same([await text(chip), await chip.getAttribute("title"), await inside(chip)], [`Room: everyone in ${room}`, `Room: everyone in ${room}`, true],
-      "the room chip keeps the whole id in its text and title, inside the viewport");
+    same([await text(chip), await chip.getAttribute("title"), await within(chip, ".composer-to")], [`Room: everyone in ${room}`, `Room: everyone in ${room}`, true],
+      "the room chip keeps the whole id in its text and title and ends inside its row");
+    same(await cut(chip.locator(".truncate")), CUT_WITH_ELLIPSIS, "the room chip's label is cut on one line, with an ellipsis");
     // P2: the last recipient removed leaves a direct draft without one, which offers the room as a button.
     await fillIn(picker(page), "bob");
     await page.getByRole("option", { name: /^bob\/human/ }).waitFor();
@@ -173,11 +192,12 @@ test("a room id of the greatest length at 390 px: the member's room page does no
     const choose = composer(page).getByRole("button", { name: `Choose the room: everyone in ${room}`, exact: true });
     await choose.waitFor();
     same(await noOverflow(page), true, "with Choose the room the document does not overflow sideways");
-    same([await choose.getAttribute("title"), await inside(choose)], [`Choose the room: everyone in ${room}`, true], "Choose the room keeps the whole id in its name and title, inside the viewport");
+    same([await choose.getAttribute("title"), await within(choose, ".composer-to")], [`Choose the room: everyone in ${room}`, true], "Choose the room keeps the whole id in its name and title and ends inside its row");
+    same(await cut(choose.locator(".truncate")), CUT_WITH_ELLIPSIS, "the label of Choose the room is cut on one line, with an ellipsis");
   }, NARROW);
 });
 
-test("a room id of the greatest length at 390 px: with the masthead's room switcher open the document does not overflow sideways; the menu and the room's entry end inside the viewport, the entry's label cut, its text and title keeping the whole id", async () => {
+test("a room id of the greatest length at 390 px: with the masthead's room switcher open the document does not overflow sideways; the menu ends inside the masthead's row and the room's entry inside the menu, the entry's label cut on one line with an ellipsis, its text and title keeping the whole id", async () => {
   const room = longId("switcher");
   await world.join("alice", room);
   await scene(world, "alice", "#/rooms", async ({ page }) => {
@@ -188,8 +208,9 @@ test("a room id of the greatest length at 390 px: with the masthead's room switc
     await entry.waitFor();
     same(await noOverflow(page), true, "with the switcher open the document does not overflow sideways");
     const label = entry.locator(".truncate");
-    same([await inside(menu), await inside(entry), await text(label), await label.getAttribute("title")], [true, true, room, room],
-      "the menu and the entry end inside the viewport; the entry keeps the whole id in its text and title");
+    same([await within(menu, "header.masthead"), await within(entry, '[role="menu"]'), await text(label), await label.getAttribute("title")], [true, true, room, room],
+      "the menu ends inside the masthead's row and the entry inside the menu; the entry keeps the whole id in its text and title");
+    same(await cut(label), CUT_WITH_ELLIPSIS, "the entry's label is cut on one line, with an ellipsis");
   }, NARROW);
 });
 
@@ -261,11 +282,8 @@ for (const width of [390, 1440]) {
 /** The narrowest width of the wide layout (the narrow one ends at 720 px: `NARROW` of src/RoomPage.tsx), where the
  * masthead's row has the least room beside the brand's name and the search field. */
 const WIDE_FROM = 721;
-/** Whether the masthead's row holds its last control inside its content box: the row's right padding stays free. */
-const rowFits = (page: Page): Promise<boolean> => page.locator("header.masthead").evaluate((row) =>
-  row.lastElementChild!.getBoundingClientRect().right <= row.getBoundingClientRect().right - parseFloat(getComputedStyle(row).paddingRight));
 
-test(`a room id of the greatest length at ${WIDE_FROM} px, on the room's page: the masthead's row is not wider than its box and the document does not overflow sideways; the switcher's button gives way, its label cut, its text and title keeping the whole id, and the account button stays inside the viewport`, async () => {
+test(`a room id of the greatest length at ${WIDE_FROM} px, on the room's page: the masthead's row is not wider than its box and the document does not overflow sideways; the switcher's button gives way, its label cut on one line with an ellipsis, its text and title keeping the whole id, and the account button stays inside the viewport`, async () => {
   const room = longId("row");
   await world.join("alice", room);
   await scene(world, "alice", `#/room/${room}`, async ({ page }) => {
@@ -274,8 +292,9 @@ test(`a room id of the greatest length at ${WIDE_FROM} px, on the room's page: t
     const button = page.getByRole("button", { name: room, exact: true });
     await button.waitFor();
     same(await noOverflow(page), true, "with the id in the switcher's button the document does not overflow sideways");
-    same(await rowFits(page), true, "the masthead's row is not wider than its box");
+    same(await within(page.locator(".masthead-end"), "header.masthead"), true, "the masthead's row holds its last controls inside its content box");
     same([await inside(button), await inside(page.getByRole("button", { name: "Account: alice", exact: true }))], [true, true], "the switcher's button and the account button lie inside the viewport");
     same([await text(button), await button.getAttribute("title")], [room, room], "the switcher's button keeps the whole id in its text and title");
+    same(await cut(button.locator(".truncate")), CUT_WITH_ELLIPSIS, "the button's label is cut on one line, with an ellipsis");
   }, { width: WIDE_FROM, height: 844 });
 });

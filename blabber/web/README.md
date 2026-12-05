@@ -430,12 +430,13 @@ keeps a typed text out of Playwright's failures, in `scenes.ts`) read what was s
 requests (recipients, reply link, request id) and its own record of the room ("one message" is the service's count).
 
 A room id of the greatest length (`layout.browser.ts`): at 390 px the member's room page does not overflow sideways with
-the composer's room chip nor with "Choose the room" of a direct draft without a recipient, the chip inside the viewport
-with the whole id in its text and title; with the room switcher open the document does not overflow either, the menu and
-the room's entry inside the viewport; the Join dialog (also with a refusal that names the room), the Archive dialog and
-the Remove dialog, at 390 and at 1440 px, are not wider inside than their box and not scrolled sideways, the id wrapped
-whole; at 721 px, the narrowest wide layout, the masthead's row on the room's page is not wider than its content box,
-the switcher's button cut with the id in its title and the account button inside the viewport.
+the composer's room chip nor with "Choose the room" of a direct draft without a recipient, the chip inside its row's
+content box with the whole id in its text and title; with the room switcher open the document does not overflow either,
+the menu inside the content box of the masthead's row and the room's entry inside the menu's; the Join dialog (also with
+a refusal that names the room), the Archive dialog and the Remove dialog, at 390 and at 1440 px, are not wider inside
+than their box and not scrolled sideways, the id wrapped whole; at 721 px, the narrowest wide layout, the masthead's row
+on the room's page is not wider than its content box, the switcher's button with the id in its title and the account
+button inside the viewport. Every label that is cut is one line that ends in an ellipsis (the computed `text-overflow`).
 
 What this test double does not exercise: the real server and its account transport (the account plane answers
 sign-in, sign-out and the degraded account read, and where a case asks for it the policy, the profile, a password change,
