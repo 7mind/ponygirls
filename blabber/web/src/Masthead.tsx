@@ -75,13 +75,13 @@ function RoomSwitcher({ rooms, current }: { rooms: readonly RoomEntry[] | null; 
   useEffect(() => { if (overlay.open) focusMenu(menu.current); }, [overlay.open]);
   const open = (rooms ?? []).filter((entry) => entry.member && entry.room.archivedAt === undefined);
   return <div className="anchor room-switch" ref={overlay.anchor}>
-    <button type="button" ref={overlay.trigger} className="btn btn-ghost room-switch-btn" aria-haspopup="menu" aria-expanded={overlay.open} onClick={overlay.toggle}>
+    <button type="button" ref={overlay.trigger} className="btn btn-ghost room-switch-btn" title={current ?? undefined} aria-haspopup="menu" aria-expanded={overlay.open} onClick={overlay.toggle}>
       <UiIcon name="hash" /><span className="truncate">{current ?? "Rooms"}</span><UiIcon name="chevron-down" small />
     </button>
     {overlay.open && <div className="menu" role="menu" data-align="start" aria-label="Switch room" ref={menu} onKeyDown={menuKeys}>
       <div className="menu-label">Your rooms</div>
       {open.map((entry) => <a key={entry.room.id} className="menu-item" role="menuitem" tabIndex={-1} href={roomHash(entry.room.id)}>
-        <UiIcon name="hash" /><span className="grow truncate">{entry.room.id}</span>
+        <UiIcon name="hash" /><span className="grow truncate" title={entry.room.id}>{entry.room.id}</span>
         {entry.joined && (entry.unread ?? 0) > 0 && <span className="count">{countText(entry.unread ?? 0)}</span>}
       </a>)}
       <div className="menu-sep" role="separator" />

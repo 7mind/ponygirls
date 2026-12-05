@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.{IndexingPolicy, IndexingService}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.postgres.{PostgresRetrieval, SemanticScan}
+import ponygirls.runtime.JdbcFailure
 import scala.util.Try
 import TestSupport.*
 
@@ -70,6 +71,28 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
         _ = assertEquals(searches.get, 2, "the nearest set took two pages of the index, and the commits and publications ended after the first")
         after <- storage.items.find(asked)
       } yield assertEquals((scored(after), after.total, after.pending), (Vector("p:two" -> sum(1, 1), "p:late" -> sum(1, 2), "p:four" -> sum(1, 3), "p:five" -> sum(1)), Some(4L), 0L))
+    })
+  }
+  /** PostgreSQL's SQLSTATE `read_only_sql_transaction`. */
+  private val ReadOnlyTransaction = "25006"
+  // Blackbox-GoodCommunication through the port: PostgreSQL itself says whether the transaction of a find may write.
+  // In this case's own database the function that the statement of an `exists[...]` term calls is replaced by one
+  // that moves a sequence, which PostgreSQL forbids in a transaction that only reads.
+  check("X2: PostgreSQL refuses a statement of a find through the port that would write: the find's transaction only reads") {
+    val probe = "find_write_probe"
+    run(postgres.use { store =>
+      for {
+        storage <- loaded(store, deploys)
+        _ <- store.sql { c =>
+          Sql.update(c, s"CREATE SEQUENCE $probe")
+          Sql.update(c, s"CREATE OR REPLACE FUNCTION haystack_exists(doc jsonb, path text[]) RETURNS boolean LANGUAGE sql AS 'SELECT nextval(''$probe'') > 0'")
+        }
+        answered <- storage.items.find(input("exists[\"/severity\"]")).attempt
+        moved <- store.sql(c => Sql.rows(c, s"SELECT is_called FROM $probe")(_.getBoolean(1)).head)
+      } yield {
+        assertEquals(answered.left.map { case failure: JdbcFailure => failure.sqlState; case other => other }.map(keys), Left(Some(ReadOnlyTransaction)))
+        assertEquals(moved, false, "the sequence was moved: a statement of the find wrote")
+      }
     })
   }
   check("K1: PostgresFind answers a find without search text, and a lexical one, over an index none of whose members can be called") {

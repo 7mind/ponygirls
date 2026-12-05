@@ -12,7 +12,7 @@ import { useConnection, useLiveUpdates } from "./Live";
 import { connectionLabel } from "./connection";
 import { UiIcon } from "./Masthead";
 import { QueryInput } from "./QueryInput";
-import { appendField, appendFilter, DIRECTIVE_FIELD, directiveOf, directiveValueRange, filterTerm, hasConjunct, replaceDirective, toggleConjunct, type DirectiveMode } from "./query-edit";
+import { appendField, appendFilter, DIRECTIVE_FIELD, directiveOf, directiveValueRange, filterTerm, hasArchiveSelector, hasConjunct, replaceDirective, toggleConjunct, type DirectiveMode } from "./query-edit";
 
 // One query in two presentations (`POST /api/v1/find`): the list of a preset and the cards of Search. Both have the
 // same query editor; the search mode is a term of the query (`mode:lexical`, `mode:semantic`, `mode:hybrid`).
@@ -45,9 +45,10 @@ type Load = { kind: "first"; recheck: Recheck | null } | { kind: "append"; conti
 /**
  * The load whose failure is shown: its Retry repeats it. `refusal`: the server refused the load with one of its fixed
  * reasons, and no other mode was used; `mode` is the mode the query names, null for a later page of a query that
- * names none, after which only a search from the first page goes on.
+ * names none. `restart`: the page asked for cannot be asked again (the mode of its chain was refused for a query that
+ * names none, or its cursor was), so only a search from the first page goes on.
  */
-type Failure = { load: Load["kind"]; message: string; refusal: { mode: DirectiveMode | null; reason: string } | null };
+type Failure = { load: Load["kind"]; message: string; refusal: { mode: DirectiveMode | null; reason: string } | null; restart: boolean };
 interface Anchor { key: string; top: number }
 type Diagnostic = { message: string; start: number; end: number };
 /**
@@ -68,6 +69,8 @@ type Kept =
 type Phase = "loading" | "settled" | "failed";
 const MAX_KEPT_ROUTES = 6;
 const INVALID_QUERY = "Invalid search query.";
+/** The server's code for a cursor it does not continue (haystack/docs/api.md). */
+const CURSOR_REFUSED = "invalid-cursor";
 const UNREACHABLE = "Server unreachable — the service may be down.";
 /** What the cards offer before a query is applied. */
 const EXAMPLES: readonly string[] = ["rollback of a failed deploy", "type:decision deploy", 'tag:nix "flake lock"', "mode:lexical project:ponygirls migration -draft"];
@@ -306,7 +309,7 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
     // The cursor of the request in flight: a refusal of a later page is not one of a first page.
     let next = load.kind === "append" ? load.continuation.cursor : undefined;
     try {
-      if (state.migrationError !== null) { phase.current = "failed"; setFailure({ load: "first", message: state.migrationError, refusal: null }); return; }
+      if (state.migrationError !== null) { phase.current = "failed"; setFailure({ load: "first", message: state.migrationError, refusal: null, restart: false }); return; }
       // Cards before a query is applied: nothing is requested.
       if (cards && state.query.trim() === "") { phase.current = "settled"; refreshing.current = false; return; }
       // One limit for the whole chain: a cursor is bound to the limit of the page it came with.
@@ -352,15 +355,16 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
         following.current = undefined;
         setContinuation(undefined);
         setDiagnostics(err.spans ?? []);
-        setFailure({ load: "first", message: INVALID_QUERY, refusal: null });
+        setFailure({ load: "first", message: INVALID_QUERY, refusal: null, restart: false });
         return;
       }
       const refusal = err instanceof RetrievalUnavailable ? afterRefusal(state.query, next !== undefined) : null;
       if (err instanceof RetrievalUnavailable && refusal !== null && refusal.kind !== "outage") {
-        setFailure({ load: load.kind, message: `The server answered: ${err.reason}.`, refusal: { mode: refusal.kind === "refused" ? refusal.mode : null, reason: err.reason } });
+        setFailure({ load: load.kind, message: `The server answered: ${err.reason}.`, refusal: { mode: refusal.kind === "refused" ? refusal.mode : null, reason: err.reason },
+          restart: refusal.kind === "continuation" });
         return;
       }
-      setFailure({ load: load.kind, refusal: null,
+      setFailure({ load: load.kind, refusal: null, restart: err instanceof ApiError && err.code === CURSOR_REFUSED,
         message: err instanceof NetworkError || err instanceof RetrievalUnavailable ? UNREACHABLE : `Search failed: ${err instanceof Error ? err.message : "unknown"}.` });
     } finally {
       if (request === sequence.current) { pending.current = null; settledLoad.current = request; setBusy(false); }
@@ -440,7 +444,7 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
     if (change === "reload") void refresh();
     else if (change === "announce") setChanged(true);
   }, [live.version, run]);
-  useEffect(() => () => { sequence.current++; }, []);
+  useEffect(() => () => { sequence.current++; validation.current++; }, []);
 
   const blocked = failure !== null && failure.load === "append";
   useEffect(() => {
@@ -575,6 +579,8 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
   const line = answer === null ? null : modeLine(answer);
   const headerSort = shownSort(order, answer);
   const lexically = failure !== null && failure.refusal !== null ? lexicalQuery() : null;
+  // Show would repeat the reload, and with it the page that cannot be asked again: it is not offered while that failure stands.
+  const reloadRefused = failure !== null && failure.load === "refresh" && failure.restart;
   const noun = cards ? "results" : "records";
   const confirmed = confirmation !== null && active && !busy && !changed && rejected === null && confirmation.visit === visit.current
     && confirmation.action === actions && confirmation.load === settledLoad.current;
@@ -585,7 +591,7 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
     <p>{appliedQuery.trim() === "" ? "There are no records yet." : <>Nothing matches <code>{appliedQuery}</code>.</>} Archived records are not searched unless the query says <code>archived:all</code>.</p>
     <div className="row">
       {appliedQuery !== "" && <button type="button" className="btn" onClick={() => { changeDraft(""); apply({ ...applied.current, query: "" }); }}>Clear query</button>}
-      {includeArchived !== null && !/\barchived:/i.test(appliedQuery) && <button type="button" className="btn" onClick={() => { changeDraft(includeArchived); apply({ ...applied.current, query: includeArchived }); }}>Include archived</button>}
+      {includeArchived !== null && !hasArchiveSelector(appliedQuery) && <button type="button" className="btn" onClick={() => { changeDraft(includeArchived); apply({ ...applied.current, query: includeArchived }); }}>Include archived</button>}
       <button type="button" className="btn btn-ghost" onClick={() => setSyntaxOpen(true)}>Query syntax</button>
     </div>
   </div>;
@@ -597,8 +603,8 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
       {laterFailure.load === "append" && " Automatic loading is paused."}
     </div>
     {laterFailure.refusal !== null && lexically !== null && <button type="button" className="btn btn-sm" onClick={() => searchLexically(lexically)}>Search lexically instead</button>}
-    {/* A later page of a query that names no mode was refused: the same page is not asked again; the first page is, by the reader. */}
-    {laterFailure.refusal !== null && laterMode === null ? <button type="button" className="btn btn-sm" onClick={() => retry("first")}>Search again</button>
+    {/* The page that failed cannot be asked again: the same page is not offered; the first page is asked for, by the reader. */}
+    {laterFailure.restart ? <button type="button" className="btn btn-sm" onClick={() => retry("first")}>Search again</button>
       : <button type="button" className="btn btn-sm" onClick={() => retry(laterFailure.load)}>Retry loading {noun}</button>}</div>
   </div> : continuation === undefined ? <div className="list-foot list-end" data-list-end="">End of list · {records(found.length)}</div>
     : <div ref={sentinel} className="list-foot">{busy && <span className="spinner" aria-hidden="true" />}{busy ? `Loading more ${noun}…` : `More ${noun} load as you scroll`}</div>);
@@ -677,7 +683,7 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
         <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={() => retry("first")}>Retry</button><ConnectionDetailsButton /></div>
       </div></div>
     </div>}
-    {changed && <div className="update-pill" role="status"><button type="button" onClick={() => void refresh()}><UiIcon name="arrow-up" />Records changed · Show</button></div>}
+    {changed && !reloadRefused && <div className="update-pill" role="status"><button type="button" onClick={() => void refresh()}><UiIcon name="arrow-up" />Records changed · Show</button></div>}
     {/* Success is a toast (spec §1.8), as on the record page: the counter is not shown on phones. */}
     <div className="toasts" role="status" aria-live="polite">
       {confirmed && <div className="toast"><UiIcon name="check" /><span>No changes</span>

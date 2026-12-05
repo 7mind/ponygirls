@@ -78,6 +78,9 @@ html[data-theme="dark"] .theme-light, html[data-theme="light"] .theme-dark { dis
 .drop-card .drop-icon .icon { width: 24px; height: 24px; }
 .drop-card h2 { font-size: var(--text-xl); font-weight: var(--weight-semibold); }
 @media (max-width: 1100px) {
+  /* Masthead with path-mode hosting (its chip, not the chip of unknown isolation): the chip's warning icon and the connection
+   * pill's dot alone (the labels stay in the document) leave the navigation its room. */
+  .masthead-end:has(#path-mode-warning[data-hosting="path"]:not([hidden])) :is(#path-mode-label, .conn-text) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .col-access { width: 112px; } .col-size { width: 92px; } .col-created { width: 132px; } .col-row-actions { width: 150px; }
   .viewbar-meta { min-width: 0; }
 }
