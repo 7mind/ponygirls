@@ -2,14 +2,16 @@ import { Buffer } from 'node:buffer';
 import { checkedConfiguration, type EmbeddingConfiguration, type EmbeddingTransport } from './configuration.ts';
 import type { EmbeddingDependencies } from './dependencies.ts';
 import { EmbeddingError, type OutputFault } from './errors.ts';
-import { exchanged, utf8Text } from './exchange.ts';
-import { manifestId, MAX_MANIFEST_BYTES, parseManifest, validateManifest, type EmbeddingManifest } from './manifest.ts';
+import { exchanged, refuseCancelled, utf8Text } from './exchange.ts';
+import { JsonNumber, parseKeepingNumbersOf, wholeValue } from './json.ts';
+import { manifestId, manifestSnapshot, MAX_MANIFEST_BYTES, parseManifest, validateManifest, type EmbeddingManifest } from './manifest.ts';
 
 export interface EmbeddingService {
   /** What the service serves, asked now (reported), or what the configuration declares (no request is made). */
   current(signal: AbortSignal): Promise<EmbeddingManifest>;
   /** A client bound to one manifest: it puts that manifest's prefixes before the texts, expects its dimensions,
-   *  and, where the service reports its identity, refuses an answer that was not produced under it. Throws the
+   *  and, where the service reports its identity, refuses an answer that was not produced under it. It is bound to
+   *  the manifest as it is at this call: a later change of the object it was given changes nothing. Throws the
    *  `manifest` failure for a manifest outside its bounds, and for one that is not the declared one. */
   bound(manifest: EmbeddingManifest): BoundEmbedder;
 }
@@ -25,6 +27,7 @@ export interface BoundEmbedder {
 export const MANIFEST_DEADLINE_MS = 10_000;
 
 const ENCODING_FORMAT = 'float';
+const INDEX_MEMBER = 'index';
 const INPUT_SEPARATOR = ',';
 
 /** The texts of one request, each as the JSON string of the text with its prefix, and where the first of them is
@@ -46,6 +49,7 @@ class HttpBoundEmbedder implements BoundEmbedder {
   private readonly payloadHead: string;
   private readonly payloadTail: string;
 
+  /** `manifest` is a snapshot: the prefixes, the dimensions and the stamp of every request are those of one value. */
   constructor(manifest: EmbeddingManifest, transport: EmbeddingTransport, dependencies: EmbeddingDependencies, stamp: string | null) {
     this.manifest = manifest;
     this.transport = transport;
@@ -60,6 +64,7 @@ class HttpBoundEmbedder implements BoundEmbedder {
   }
 
   async documents(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]> {
+    refuseCancelled(signal);
     const batches = this.batches(texts, this.manifest.space.documentPrefix);
     const vectors: Float32Array[] = [];
     for (const batch of batches) vectors.push(...await this.embedded(batch, signal));
@@ -67,6 +72,7 @@ class HttpBoundEmbedder implements BoundEmbedder {
   }
 
   async query(text: string, signal: AbortSignal): Promise<Float32Array> {
+    refuseCancelled(signal);
     const batches = this.batches([text], this.manifest.space.queryPrefix);
     const [batch] = batches;
     if (batch === undefined || batches.length !== 1) throw new Error('one text was not made one request');
@@ -110,8 +116,9 @@ class HttpBoundEmbedder implements BoundEmbedder {
   private async embedded(batch: Batch, signal: AbortSignal): Promise<Float32Array[]> {
     const { operationUrl, credentialFile, deadlineMs, maxResponseBytes } = this.transport;
     const payload = `${this.payloadHead}${batch.inputs.join(INPUT_SEPARATOR)}${this.payloadTail}`;
-    const body = await exchanged(this.dependencies, { url: operationUrl, credentialFile, payload, deadlineMs, maxBytes: maxResponseBytes, stamp: this.stamp }, signal);
-    return vectorsOf(body, batch.inputs.length, this.manifest.space.dimensions);
+    const { dimensions } = this.manifest.space;
+    return exchanged(this.dependencies, { url: operationUrl, credentialFile, payload, deadlineMs, maxBytes: maxResponseBytes, stamp: this.stamp }, signal,
+      (body) => vectorsOf(body, batch.inputs.length, dimensions));
   }
 }
 
@@ -141,28 +148,40 @@ function vectorOf(embedding: unknown, dimensions: number): Float32Array {
 }
 
 /** The vectors of an answer's body in the order of the request's texts: `count` entries in `data`, each with its
- *  `index` and its `embedding`, the indices being 0 to `count`-1 in any order. */
+ *  `index` and its `embedding`, the indices being 0 to `count`-1 in any order. An index is a whole number as it is
+ *  written: `1e-400` is none, though a 64-bit float takes it for 0. */
 function vectorsOf(body: Uint8Array, count: number, dimensions: number): Float32Array[] {
   const text = utf8Text(body);
   if (text === null) throw new EmbeddingError({ kind: 'not-json' });
   let answer: unknown;
   try {
-    answer = JSON.parse(text);
-  } catch {
-    throw new EmbeddingError({ kind: 'not-json' });
+    answer = parseKeepingNumbersOf(text, INDEX_MEMBER);
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof RangeError) throw new EmbeddingError({ kind: 'not-json' });
+    throw error;
   }
   const data = member(answer, 'data');
   if (!Array.isArray(data)) return refuseOutput('data');
   if (data.length !== count) return refuseOutput('count');
   const vectors = new Array<Float32Array | undefined>(count).fill(undefined);
   data.forEach((entry: unknown) => {
-    const index = member(entry, 'index');
-    if (typeof index !== 'number' || !Number.isInteger(index)) return refuseOutput('index');
+    const written = member(entry, INDEX_MEMBER);
+    const index = written instanceof JsonNumber ? wholeValue(written) : null;
+    if (index === null) return refuseOutput('index');
     const vector = vectorOf(member(entry, 'embedding'), dimensions);
     if (index < 0 || index >= count || vectors[index] !== undefined) return refuseOutput('indices');
     vectors[index] = vector;
   });
   return vectors.map((vector) => vector ?? refuseOutput('indices'));
+}
+
+/** The manifest of the body of an answer to the question for it: a valid one with details. */
+function reportedManifestOf(body: Uint8Array): EmbeddingManifest {
+  const text = utf8Text(body);
+  if (text === null) throw new EmbeddingError({ kind: 'manifest', fault: 'not-json' });
+  const manifest = parseManifest(text);
+  if (manifest.details === null) throw new EmbeddingError({ kind: 'manifest', fault: 'no-details' });
+  return manifest;
 }
 
 class ReportedService implements EmbeddingService {
@@ -177,20 +196,16 @@ class ReportedService implements EmbeddingService {
   }
 
   async current(signal: AbortSignal): Promise<EmbeddingManifest> {
-    const body = await exchanged(this.dependencies, {
+    return exchanged(this.dependencies, {
       url: this.manifestUrl, credentialFile: this.transport.credentialFile, payload: null,
       deadlineMs: MANIFEST_DEADLINE_MS, maxBytes: MAX_MANIFEST_BYTES, stamp: null,
-    }, signal);
-    const text = utf8Text(body);
-    if (text === null) throw new EmbeddingError({ kind: 'manifest', fault: 'not-json' });
-    const manifest = parseManifest(text);
-    if (manifest.details === null) throw new EmbeddingError({ kind: 'manifest', fault: 'no-details' });
-    return manifest;
+    }, signal, reportedManifestOf);
   }
 
   bound(manifest: EmbeddingManifest): BoundEmbedder {
-    validateManifest(manifest);
-    return new HttpBoundEmbedder(manifest, this.transport, this.dependencies, manifestId(manifest));
+    const snapshot = manifestSnapshot(manifest);
+    validateManifest(snapshot);
+    return new HttpBoundEmbedder(snapshot, this.transport, this.dependencies, manifestId(snapshot));
   }
 }
 
@@ -201,19 +216,23 @@ class DeclaredService implements EmbeddingService {
 
   constructor(transport: EmbeddingTransport, declared: EmbeddingManifest, dependencies: EmbeddingDependencies) {
     this.transport = transport;
-    this.declared = declared;
+    // A snapshot: the manifest that `current` gives to callers is the declared identity itself, and nothing can
+    // change it.
+    this.declared = manifestSnapshot(declared);
     this.dependencies = dependencies;
   }
 
-  current(_signal: AbortSignal): Promise<EmbeddingManifest> {
-    return Promise.resolve(this.declared);
+  async current(signal: AbortSignal): Promise<EmbeddingManifest> {
+    refuseCancelled(signal);
+    return this.declared;
   }
 
   bound(manifest: EmbeddingManifest): BoundEmbedder {
-    validateManifest(manifest);
-    if (manifestId(manifest) !== manifestId(this.declared)) throw new EmbeddingError({ kind: 'manifest', fault: 'not-the-declared' });
+    const snapshot = manifestSnapshot(manifest);
+    validateManifest(snapshot);
+    if (manifestId(snapshot) !== manifestId(this.declared)) throw new EmbeddingError({ kind: 'manifest', fault: 'not-the-declared' });
     // Nothing reports a declared identity, so no answer is checked for a stamp.
-    return new HttpBoundEmbedder(manifest, this.transport, this.dependencies, null);
+    return new HttpBoundEmbedder(snapshot, this.transport, this.dependencies, null);
   }
 }
 

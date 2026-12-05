@@ -50,6 +50,21 @@ function check(holds: boolean, fault: ManifestFault): void {
   if (!holds) refuse(fault);
 }
 
+/** A copy of a manifest that nothing can change afterwards, whatever becomes of the manifest it was taken from. */
+export function manifestSnapshot(manifest: EmbeddingManifest): EmbeddingManifest {
+  const { space, details } = manifest;
+  return Object.freeze({
+    space: Object.freeze({
+      model: space.model, revision: space.revision, dimensions: space.dimensions, sendDimensions: space.sendDimensions,
+      queryPrefix: space.queryPrefix, documentPrefix: space.documentPrefix, normalization: space.normalization,
+    }),
+    details: details === null ? null : Object.freeze({
+      name: details.name, weights: details.weights, runtime: details.runtime, dtype: details.dtype, pooling: details.pooling,
+      maxInputTokens: details.maxInputTokens, nativeDimensions: details.nativeDimensions, matryoshka: Object.freeze([...details.matryoshka]),
+    }),
+  });
+}
+
 export function manifestId(manifest: EmbeddingManifest): string {
   return spaceId(manifest.space);
 }
