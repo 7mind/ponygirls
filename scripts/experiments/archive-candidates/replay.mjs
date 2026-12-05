@@ -396,6 +396,7 @@ function leastSquares(rows, width) {
  * One regression per model of the change in usage between two requests on what arrived between them, on what a
  * batch released and on the thinking that was alive at the batch.
  */
+const MIN_PAIRS = 3000;
 export function kappaOf(traces) {
   const byModel = new Map();
   const slot = (model) => { if (!byModel.has(model)) byModel.set(model, { outputs: [], pairs: [] }); return byModel.get(model); };
@@ -421,7 +422,7 @@ export function kappaOf(traces) {
   const estimated = (arrived) => arrived.map((chars, i) => i === 7 ? chars * 1200 : chars / 4);
   const measure = (rows) => {
     const batches = rows.filter((row) => row.release[0] + row.release[1] > 0).length;
-    if (rows.length < 3000) return { pairs: rows.length, batches, fit: null };
+    if (rows.length < MIN_PAIRS) return { pairs: rows.length, batches, fit: null };
     const width = CONTENT.length + 3, result = leastSquares(rows.map((row) => ({ y: row.delta, x: [...estimated(row.arrived), -row.release[0], -row.release[1], -row.dropped] })), width);
     const beta = Object.fromEntries(CONTENT.map((name, i) => [name, result.beta[i + 1]])), totals = new Array(CONTENT.length).fill(0);
     for (const row of rows) estimated(row.arrived).forEach((value, i) => { totals[i] += value; });
@@ -490,6 +491,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
   const partAt = partFinder(regimes), kindOf = new Map(regimes.compactions.map((compaction) => [compaction.at, compaction.kind]));
   const factorsOf = (model) => {
     const own = kappa.models[model], k = own?.release ? own : kappa.families[family(model)];
+    if (!k.release) throw Error(`No factors for ${model}: the traces hold fewer than ${MIN_PAIRS.toLocaleString('en-US')} pairs of requests of its family. Replay over more sessions.`);
     return { growth: k.growth * factor.growth, release: [k.release[0] * factor.release, k.release[1] * factor.release * factor.small, k.release[2] * factor.release * factor.small, k.release[3] * factor.release],
       theta: Math.min(1, k.theta * factor.theta), visible: k.visible };
   };
