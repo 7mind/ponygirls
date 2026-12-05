@@ -884,6 +884,33 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     assertEquals(found.hits.find(_.session.id==far).map(_.chunks.map(_.text)),Some(List("update flake.lock and commit")))
   }}
 
+  test("specified: a lexical search scores and orders its hits by the rewritten term") { database { store =>
+    // Two pieces that hold the term, one of them twice: the cover density of the rewritten term tells them apart.
+    val twice=piece(store,"scored-twice","flake.lock is updated, then flake.lock is committed","synthetic",Nil)
+    val once=piece(store,"scored-once","update flake.lock and commit","synthetic",Nil)
+    def scores(result: SearchResult): List[(UUID,Double)] = result.hits.map(hit => hit.session.id -> hit.score)
+    val found=scores(store.search.search("a",lexicalQuery(cutTerm),None))
+    assertEquals(found.map(_._1).toSet,Set(twice,once))
+    assert(found.forall(_._2>0.0),found.toString)
+    assert(found.toMap.apply(twice)>found.toMap.apply(once),found.toString)
+    assertEquals(found.map(_._1),List(twice,once))
+    assertEquals(found.toMap,scores(store.search.searchLegacy("a",lexicalQuery(cutTerm),None)).toMap)
+  }}
+
+  test("specified: hybrid's lexical leg takes at most candidatesPerLeg pieces, the best by their rank") { database { store =>
+    // One session holds more pieces than a leg takes, each with the word twice and nearer the query than the one
+    // piece of the other session, which holds the word once: that piece is in neither leg's window. The pieces
+    // beyond a leg's bound are the room the vector index has to miss some of the nearer ones.
+    val beyond=200
+    def near(index: Int): List[Double] = { val angle=0.1+0.0005*index; List(math.cos(angle),math.sin(angle),0.0) }
+    val crowd=pieces(store,"bound-crowd",List.tabulate(SearchPolicy.candidatesPerLeg+beyond)(index => s"boundword and boundword again in piece $index" -> near(index)))
+    val far=pieces(store,"bound-far",List("boundword alone" -> List(0.0,0.0,1.0)))
+    // Both sessions match: lexical mode, which has no window, finds both.
+    assertEquals(found(store,"boundword"),Set(crowd,far))
+    val hybrid=store.search.search("a",hybridQuery("boundword"),Some(ProblemPublicationFixtures.vector))
+    assertEquals((hybrid.hits.map(_.session.id),hybrid.total),(List(crowd),1))
+  }}
+
   test("specified: the oracle reads the list of each stored chunk and takes the rewritten text") { database { store =>
     val (listed,other)=listedAndDocument(store)
     creditsTheList(listed,other,store.search.searchLegacy("a",_,Some(ProblemPublicationFixtures.vector)))

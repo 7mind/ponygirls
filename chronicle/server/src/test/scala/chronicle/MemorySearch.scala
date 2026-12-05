@@ -30,7 +30,8 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
   * (SearchPolicy.validate, and SearchPolicy.microsecond for their times: a stored start that it does not place is no
   * start, and no read fails for one), the archive's fields, keys, orders and
   * cursor positions ([[ArchiveRows]]), lexical membership ([[ArchiveProjection.holds]]), literal evidence
-  * ([[TextFold.position]], [[TextFold.occurrence]]), the tag catalog ([[TagSearchPolicy]]), facet and hit order
+  * ([[TextFold.position]], [[TextFold.occurrence]]), the place of an operand's words in a piece ([[WordRule.place]]),
+  * the tag catalog ([[TagSearchPolicy]]), facet and hit order
   * ([[SearchPolicy]]), the cursor formats ([[ArchivePaging]]), the charges ([[ReadBudget.bytes]], [[JsonUtf8Size]]).
   *
   * What a backend defines (owner decision Q254) is this index's own:
@@ -40,11 +41,16 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
   *    piece matches a text when every word of the text is a word of its document; its lexical score is the number of
   *    its document's words that are words of the text. No stemming, no stop words, no syntax: quotes, `OR` and `-` are
   *    separators or words. The empty text matches every piece with score 0; a text without a word matches none.
+  *  - '''The archive's language of words, the same `words`.''' In `Hybrid` mode a text operand's words select a session
+  *    whose owner's indexing is on when every word of the operand is a word of the document of one piece of its
+  *    publication, or of one metadata value of its head ([[ArchiveProjection.metadataValues]]). No phrase, no stemming,
+  *    no stop words, no cut at a change of case; an operand without a word selects nothing by words.
   *  - '''The scores of search.''' Lexical: the lexical score. Semantic: one less the cosine distance. Hybrid: the
   *    reciprocal of 60 plus the piece's rank by distance in the window, plus, for a piece that matches the text, the
   *    reciprocal of 60 plus its rank by lexical score.
   *  - '''The archive's ranking, [[MemorySearch.ranking]].''' A row's score is the number of pairs of a text operand that
-  *    is not negated and a leg (literal, window) that selected the row: a whole number, not a sum of reciprocal ranks.
+  *    is not negated and a leg (the literal in `Lexical` mode, the words in `Hybrid`; the window) that selected the
+  *    row: a whole number, not a sum of reciprocal ranks.
   *    How near a piece is does not order rows.
   *  - '''A semantic window is exact.''' Every qualifying piece is compared with the vector; the window is the nearest
   *    ones, pieces of equal distance by session, ordinal and id. It is never short, so no read fails for it.
@@ -225,8 +231,10 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     value
   }
   /** A page row with what its evidence is read from. `witnesses`: the row's pieces in the windows of the operands that
-    * are not negated, the nearest first, at most ArchiveSearchPolicy.maximumMatches of them. */
-  private final case class PageRow(head: MemoryHead,value: ArchiveRow,score: Int,witnesses: List[(Int,IndexedChunk)])
+    * are not negated, the nearest first, at most ArchiveSearchPolicy.maximumMatches of them. `words`: for the operands
+    * that are not negated, in their order, the first piece of the row's publication that the operand's words select,
+    * at most as many. */
+  private final case class PageRow(head: MemoryHead,value: ArchiveRow,score: Int,witnesses: List[(Int,IndexedChunk)],words: List[(String,IndexedChunk)])
   private final case class Page(result: ArchiveResult,rows: List[PageRow])
   private def page(state: MemoryReading,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],budget: Option[ReadBudget]): Page = {
     ArchivePaging.page(query.limit)
@@ -235,11 +243,18 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     if(bounded) semantic(state)
     val ranked=ArchiveExpression.relevanceOrdered(query,parsed)
     val position=ArchivePaging.decode(query,reader,ranked,ranking).map(resolve(state,query,_,budget))
-    val lexical=parsed.mode!=SearchMode.Semantic; val windowed=parsed.mode!=SearchMode.Lexical
+    val lexical=parsed.mode==SearchMode.Lexical; val worded=parsed.mode==SearchMode.Hybrid; val windowed=parsed.mode!=SearchMode.Lexical
     val rows=state.heads.map(head => head -> row(head))
-    // What each text operand retrieved: the heads that hold it, and the pieces of its window by session.
+    // What each text operand retrieved: the heads that hold it, the sessions its words select (each with the first
+    // piece of its publication that they select, if one does), and the pieces of its window by session.
     val literal: Map[String,Set[UUID]] = if(!lexical) Map.empty else operands.distinct.map { operand =>
       operand -> state.heads.filter(head => head.indexing && ArchiveProjection.holds(head.request.metadata,head.request.source,head.request.messages.iterator,operand)).map(_.id).toSet
+    }.toMap
+    val words: Map[String,Map[UUID,Option[IndexedChunk]]] = if(!worded) Map.empty else operands.distinct.map { operand =>
+      operand -> state.heads.filter(_.indexing).flatMap { head =>
+        val piece=head.indexed.flatMap(_.pieces.find(piece => Words.holds(document(piece.chunk),operand)))
+        Option.when(piece.nonEmpty || ArchiveProjection.metadataValues(head.request.metadata,head.request.source).exists(Words.holds(_,operand)))(head.id -> piece)
+      }.toMap
     }.toMap
     val windows: Map[String,Map[UUID,List[(Double,Int,IndexedChunk)]]] = if(!windowed) Map.empty else operands.distinct.map { operand =>
       val wanted=vectors.find(_.operand==operand).getOrElse(throw DomainError("unavailable","query embedding unavailable")).values
@@ -252,15 +267,17 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
       val window=qualifying.sortBy((near,session,ordinal,piece) => (near,session.toString,ordinal,piece.chunk.id.toString))(using Ordering.Tuple4(using Ordering.Double.TotalOrdering,Ordering.String,Ordering.Int,Ordering.String)).take(SearchPolicy.candidatesPerLeg)
       operand -> window.groupMap(_._2)((near,_,ordinal,piece) => (near,ordinal,piece))
     }.toMap
-    def held(operand: String,id: UUID): Boolean = lexical && literal(operand)(id)
+    def held(operand: String,id: UUID): Boolean = (lexical && literal(operand)(id)) || (worded && words(operand).contains(id))
+    def piece(operand: String,id: UUID): Option[IndexedChunk] = if(worded) words(operand).get(id).flatten else None
     def near(operand: String,id: UUID): Boolean = windowed && windows(operand).contains(id)
     val positives=ArchiveExpression.positiveTextOperands(parsed)
     val matched=rows.filter((head,value) => parsed.expression.evaluate(operand => { Check(operands.contains(operand),"query","unregistered text operand"); held(operand,head.id) || near(operand,head.id) },ArchiveRows.holds(_,value))).map { (head,value) =>
       val literally=positives.exists(held(_,head.id)); val nearly=positives.exists(near(_,head.id))
-      val view=if(literally) Some(value.head.view) else if(nearly) value.publishedView else None
+      val pieces=positives.flatMap(operand => piece(operand,head.id).map(operand -> _))
+      val view=if(nearly || pieces.nonEmpty) value.publishedView else if(literally) Some(value.head.view) else None
       val candidates=for { (operand,index) <- positives.zipWithIndex if windowed; (distance,ordinal,piece) <- windows(operand).getOrElse(head.id,Nil) } yield (distance,parsed.textOperands.indexOf(operand),ordinal,piece)
       val witnesses=candidates.sortBy((distance,operand,ordinal,piece) => (distance,operand,ordinal,piece.chunk.id.toString))(using Ordering.Tuple4(using Ordering.Double.TotalOrdering,Ordering.Int,Ordering.Int,Ordering.String)).take(ArchiveSearchPolicy.maximumMatches).map((_,operand,_,piece) => operand -> piece)
-      PageRow(head,value.copy(matchedView=view),positives.count(held(_,head.id))+positives.count(near(_,head.id)),witnesses)
+      PageRow(head,value.copy(matchedView=view),positives.count(held(_,head.id))+positives.count(near(_,head.id)),witnesses,pieces.take(ArchiveSearchPolicy.maximumMatches))
     }
     val column=ArchiveRows.ordering(query.sort,query.direction)
     val recency=ArchiveRows.ordering(ArchiveSort.LastTimestamp,SortDirection.Desc)
@@ -311,7 +328,18 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   /** A row's evidence (ArchiveSearchWitnesses.read). */
   private def witnesses(candidate: PageRow,parsed: ParsedArchiveExpression,positives: List[String],budget: ReadBudget): List[ArchiveSourceMatch] = if(!candidate.head.indexing) Nil else {
     val head=candidate.head
-    val literal=if(parsed.mode==SearchMode.Semantic || positives.isEmpty) Nil else {
+    // A word's place: its piece is read and charged as a semantic witness is.
+    val worded=candidate.words.map { (operand,piece) =>
+      val published=head.indexed.getOrElse(throw DomainError("projection","archive word witness missing"))
+      budget.admit(head.viewBytes); readable(published)
+      budget.admit(ReadBudget.bytes(Json.obj("value"->Wire.encode(Chunk.codecJson,piece.chunk))))
+      Check(piece.chunk.sessionId==head.id && piece.chunk.spans.size==1,"projection","invalid archive word witness")
+      val span=piece.chunk.spans.head
+      Check(span.start>=0 && span.end>span.start && piece.chunk.text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length==span.end-span.start,"projection","invalid archive word span")
+      val place=WordRule.place(piece.chunk.text,operand).fold(span)(found => Span(span.messageId,span.start+found.start,span.start+found.end))
+      ArchiveSourceMatch(published.view,place,ArchiveMatchKind.Literal,operand,None)
+    }
+    val literal=if(parsed.mode!=SearchMode.Lexical || positives.isEmpty) worded else {
       budget.admit(head.viewBytes)
       val maximum=if(candidate.witnesses.nonEmpty) 1 else ArchiveSearchPolicy.maximumMatches
       val found=(for { (operand,index) <- positives.zipWithIndex; (message,position) <- head.request.messages.zipWithIndex; span <- TextFold.occurrence(message.text,operand) }
@@ -324,8 +352,9 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     }
     var remaining=ArchiveSearchPolicy.maximumMatches-literal.size
     val annotated=List.newBuilder[ArchiveSourceMatch]
+    val shown=candidate.words.map(_._2.chunk.id).toSet
     candidate.witnesses.foreach { (operand,piece) =>
-      if(remaining>0) {
+      if(remaining>0 && !shown(piece.chunk.id)) {
         val published=head.indexed.getOrElse(throw DomainError("projection","archive semantic witness missing"))
         budget.admit(head.viewBytes); readable(published)
         budget.admit(ReadBudget.bytes(Json.obj("value"->Wire.encode(Chunk.codecJson,piece.chunk))))
@@ -355,5 +384,10 @@ object MemorySearch {
   }
   /** The lexical language `words` of the in-memory search: the rule as main sources state it once ([[SearchWords]]),
     * which the storage on ClickHouse builds its column and its statements to. */
-  val Words: SearchWords.type = SearchWords
+  object Words {
+    def of(text: String): Vector[String] = SearchWords.of(text)
+    def query(text: String): SearchWords.Query = SearchWords.query(text)
+    /** Whether every word of `text`, which has one, is a word of `document`. */
+    def holds(document: String,text: String): Boolean = { val wanted=of(text).toSet; wanted.nonEmpty && wanted.subsetOf(of(document).toSet) }
+  }
 }
