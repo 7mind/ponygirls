@@ -37,13 +37,18 @@ final case class EmbeddingManifest(space: EmbeddingSpace,details: Option[Manifes
     * digits, at least one input token, native dimensions of 1 to [[EmbeddingManifest.MaxNativeDimensions]] that are at
     * least the space's, at most [[EmbeddingManifest.MaxWidths]] distinct Matryoshka widths within the native ones, and
     * the space's dimensions among them unless they are the native ones; no character of U+007F to U+009F in model,
-    * revision or a prefix. Else `model-identity`. */
+    * revision or a prefix; every text encodable as UTF-8 (no unpaired surrogate: such a text has no bytes of its own,
+    * and its id would be another text's); and a document ([[json]], compact) of at most
+    * [[EmbeddingManifest.MaxBytes]] bytes, so that every valid manifest can be written and read back. Else
+    * `model-identity`. */
   def validate(): Unit = {
     import EmbeddingManifest.*
     try space.validate() catch { case _: RetrievalError => refuse("the manifest's embedding space is invalid") }
     check(space.model.length<=MaxNameLength && space.revision.length<=MaxNameLength,"the manifest's model or revision is too long")
     check(space.queryPrefix.length<=MaxPrefixLength && space.documentPrefix.length<=MaxPrefixLength,"a prefix of the manifest is too long")
     check(List(space.model,space.revision,space.queryPrefix,space.documentPrefix).forall(_.forall(c => c<DeleteControl || c>LastC1Control)),"a text of the manifest holds a control character of U+007F to U+009F")
+    val texts=List(space.model,space.revision,space.queryPrefix,space.documentPrefix)++details.toList.flatMap(d => List(d.name,d.weights,d.runtime,d.dtype,d.pooling))
+    check(texts.forall(text => UTF_8.newEncoder().canEncode(text)),"a text of the manifest cannot be encoded as UTF-8")
     details.foreach { d =>
       check(List(d.name,d.runtime,d.dtype,d.pooling).forall(text => text.nonEmpty && text.length<=MaxNameLength),"a text of the manifest's details is empty or too long")
       check(d.weights.matches("[0-9a-f]{64}"),"the manifest's weights are not a SHA-256")
@@ -52,6 +57,7 @@ final case class EmbeddingManifest(space: EmbeddingSpace,details: Option[Manifes
       check(d.matryoshka.size<=MaxWidths && d.matryoshka.distinct.size==d.matryoshka.size && d.matryoshka.forall(width => width>=1 && width<=d.nativeDimensions),"the manifest's Matryoshka widths are invalid")
       check(space.dimensions==d.nativeDimensions || d.matryoshka.contains(space.dimensions),"the manifest's dimensions are neither native nor a Matryoshka width")
     }
+    check(json.noSpaces.getBytes(UTF_8).length<=MaxBytes,"the manifest is larger than its bound")
   }
   /** The document, members in their order. */
   def json: Json = {
@@ -129,12 +135,20 @@ trait ManifestLedger {
   def current: Option[AdoptedManifest]
   /** Records `manifest` as adopted at `at`, and answers the adoption. A manifest of the id of the current adoption is
     * not adopted again: nothing is written and the current adoption is the answer, whatever `source`, `at` and the
-    * details are. A manifest that was current earlier is adopted anew. `at` is kept to the microsecond.
-    * `model-identity` for a manifest outside its bounds ([[EmbeddingManifest.validate]]). */
+    * details are. A manifest that was current earlier is adopted anew. `at` is kept to the microsecond (cut, not
+    * rounded).
+    *
+    * Refused before anything is read or written, in this order: `model-identity` for a manifest outside its bounds
+    * ([[EmbeddingManifest.validate]]); `invalid` for an `at` before [[ManifestLedger.FirstTime]] or after
+    * [[ManifestLedger.LastTime]] (the times every store keeps). The ledger records what it is given: that a reported
+    * manifest has details and a declared one none is its caller's to see to ([[EmbeddingService]]). */
   def adopt(manifest: EmbeddingManifest,source: ManifestSource,at: Instant): AdoptedManifest
   /** The adoptions, the last one first, at most `limit` (1 to [[ManifestLedger.MaxHistory]], else `invalid`). */
   def history(limit: Int): List[AdoptedManifest]
 }
 object ManifestLedger {
   val MaxHistory = 1000
+  /** The first and the last time of an adoption, both included. */
+  val FirstTime: Instant = Instant.EPOCH
+  val LastTime: Instant = Instant.parse("2200-01-01T00:00:00Z")
 }
