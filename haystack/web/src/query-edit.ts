@@ -223,14 +223,21 @@ function directiveMode(term: string): DirectiveMode | null {
 
 /**
  * The directive of `query`, null when it has none. In every expression the server accepts, the directive is exactly
- * the one top-level term that matches `mode:(lexical|semantic|hybrid)` without case and has the lexer's white space or
- * an end of the expression on both sides: the server refuses one that touches another token (`readDirective`, line 132).
+ * the one top-level word token that matches `mode:(lexical|semantic|hybrid)` without case and has the lexer's white
+ * space or an end of the expression on both sides: the server refuses one that touches another token (`readDirective`,
+ * line 132). The top level is where as many parentheses and brackets were closed as opened, of either kind: that is
+ * also what is read in a draft in which they do not match, where the terms of the edits are not looked for.
  */
 export function directiveOf(query: string): Directive | null {
-  const separated = (term: Term) => (term.start === 0 || lexerSpace(query[term.start - 1]!)) && (term.end === query.length || lexerSpace(query[term.end]!));
-  for (const term of termsOf(query)) {
-    const mode = directiveMode(term.text);
-    if (mode !== null && separated(term)) return { mode, start: term.start, end: term.end };
+  const separated = (token: Token) => (token.start === 0 || lexerSpace(query[token.start - 1]!)) && (token.end === query.length || lexerSpace(query[token.end]!));
+  let depth = 0;
+  for (const token of tokensOf(query)) {
+    if (token.kind === "lparen" || token.kind === "lbracket") depth++;
+    else if (token.kind === "rparen" || token.kind === "rbracket") depth--;
+    else if (depth === 0 && token.kind === "word" && separated(token)) {
+      const mode = directiveMode(query.slice(token.start, token.end));
+      if (mode !== null) return { mode, start: token.start, end: token.end };
+    }
   }
   return null;
 }
@@ -308,12 +315,27 @@ export function hasConjunct(query: string, term: string): boolean {
 }
 
 /**
+ * `query` without its terms `from` to `to` (exclusive) and one separator beside them: every other term keeps the
+ * separator it had, and none appears where there was none. The separator after the removed terms goes when another one
+ * stands before them or they begin the expression, the one before them when they end it; where they touched one of
+ * their two neighbours, the only separator stays between the two.
+ */
+function withoutTerms(query: string, terms: readonly Term[], from: number, to: number): string {
+  const start = terms[from]!.start, end = terms[to - 1]!.end;
+  const before = terms[from - 1], after = terms[to];
+  if (after === undefined) return query.slice(0, before === undefined ? start : before.end) + query.slice(end);
+  if (before === undefined || (before.end < start && end < after.start)) return query.slice(0, start) + query.slice(after.start);
+  return query.slice(0, start) + query.slice(end);
+}
+
+/**
  * Turns a filter shortcut on (conjoins its term with the whole expression) or off (removes that conjunct and its
- * adjacent AND). null when the expression is incomplete or the result would exceed the query limit.
+ * adjacent AND, `withoutTerms`). null when the expression is incomplete or the result would exceed the query limit.
  */
 export function toggleConjunct(query: string, term: string): string | null {
   if (!completeBody(query)) return null;
-  const terms = topLevelTerms(query);
+  const placed = termsOf(query);
+  const terms = placed.map((candidate) => candidate.text);
   const index = conjunctIndex(terms, term);
   let next: string;
   if (index === -1) {
@@ -324,7 +346,7 @@ export function toggleConjunct(query: string, term: string): string | null {
     const and = (at: number) => at >= 0 && at < terms.length && /^AND$/i.test(terms[at]!);
     const from = and(index - 1) ? index - 1 : index;
     const to = from === index && and(index + 1) ? index + 2 : index + 1;
-    next = [...terms.slice(0, from), ...terms.slice(to)].join(" ");
+    next = withoutTerms(query, placed, from, to);
   }
   return next.length <= MAX_QUERY ? next : null;
 }

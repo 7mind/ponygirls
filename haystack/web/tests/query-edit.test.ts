@@ -291,9 +291,57 @@ test("what the server reads as one term stays one term to the edits: a shortcut 
   assert.equal(hasConjunct('tag:"archived:true"', "archived:true"), false);
   assert.equal(hasConjunct('modified-by:"a b" archived:true', 'modified-by:"a b"'), true, "a term with a quoted value is one term");
   assert.equal(toggleConjunct('modified-by:"a b" archived:true', 'modified-by:"a b"'), "archived:true");
-  // Terms are rejoined with one space, as before: an operator and its group are two terms (the same tokens to the server).
-  assert.equal(toggleConjunct("a NOT(b) archived:true", "archived:true"), "a NOT (b)");
-  assert.equal(toggleConjunct("a -(b) archived:true", "archived:true"), "a - (b)");
+  // An operator and its group are two terms, written as they were: no space appears where there was none.
+  assert.equal(toggleConjunct("a NOT(b) archived:true", "archived:true"), "a NOT(b)");
+  assert.equal(toggleConjunct("a -(b) archived:true", "archived:true"), "a -(b)");
+});
+
+test("a shortcut turned off removes its term and one separator beside it: every other term keeps the separator it had, and none appears where there was none", () => {
+  const off = (query: string) => toggleConjunct(query, "archived:true");
+  // The white space between the other terms stays as typed.
+  assert.equal(off("a\t\tb  archived:true"), "a\t\tb", "the last term goes with the separator before it");
+  assert.equal(off("archived:true   a  b"), "a  b", "the first term goes with the separator after it");
+  assert.equal(off("a  archived:true\tb"), "a  b", "between two terms the separator after it goes, the one before it stays");
+  assert.equal(off("a\narchived:true\nb"), "a\nb");
+  assert.equal(off("a  AND archived:true  b"), "a  b", "with the AND that joined it");
+  assert.equal(off("archived:true AND  a"), "a");
+  // Beside a group the term has a separator on one side only: it stays between the two neighbours, as the one of them had it.
+  assert.equal(off("(a)archived:true b"), "(a) b");
+  assert.equal(off("a archived:true(b)"), "a (b)");
+  assert.equal(off("(a)archived:true(b)"), "(a)(b)", "none on either side: none after");
+  // So a directive stays the directive: separated on both sides as it was.
+  assert.equal(off("(a)archived:true mode:lexical"), "(a) mode:lexical");
+  assert.deepEqual(directiveOf("(a) mode:lexical"), { mode: "lexical", start: 4, end: 16 });
+  assert.equal(off("mode:lexical archived:true(a)"), "mode:lexical (a)");
+  // White space before the first term and after the last one separates nothing and stays.
+  assert.equal(off("  a archived:true  "), "  a  ");
+  assert.equal(off(" archived:true "), "  ");
+});
+
+// D7: the server refuses a mode: token that touches another token. An edit of another term leaves it touching.
+test("J1: a mode: token beside a parenthesis or a string stays no directive when a shortcut is turned on or off", () => {
+  for (const held of ["(a)mode:lexical", "mode:lexical(a)", '"a"mode:lexical']) {
+    const on = toggleConjunct(held, "archived:true");
+    assert.equal(on, `${held} archived:true`, held);
+    assert.equal(toggleConjunct(`${held} archived:true`, "archived:true"), held, `off after it: ${held}`);
+    assert.equal(toggleConjunct(`archived:true ${held}`, "archived:true"), held, `off before it: ${held}`);
+    assert.equal(toggleConjunct(`b ${held} archived:true c`, "archived:true"), `b ${held} c`, `off between: ${held}`);
+    for (const query of [held, `${held} archived:true`, `b ${held} c`]) assert.equal(directiveOf(query), null, query);
+  }
+});
+
+// What the dashboard takes for the directive is what it took before the edits read tokens, also in a draft that no edit
+// touches because its parentheses and brackets do not match: the mode: inserter selects the value of the directive there.
+test("J1: in a draft whose parentheses and brackets do not match the directive is found where as many were closed as opened, of either kind", () => {
+  const found: ReadonlyArray<readonly [string, { start: number; end: number }]> = [
+    ["(a] mode:lexical", { start: 9, end: 16 }], ["[a) mode:lexical", { start: 9, end: 16 }], ["a)( mode:lexical", { start: 9, end: 16 }], [")( mode:lexical", { start: 8, end: 15 }],
+    ["mode:lexical (a", { start: 5, end: 12 }], ["mode:lexical a)", { start: 5, end: 12 }], ["(a] MODE:Semantic b", { start: 9, end: 17 }],
+  ];
+  for (const [draft, value] of found) assert.deepEqual(directiveValueRange(draft), value, draft);
+  assert.deepEqual(directiveOf("(a] mode:lexical"), { mode: "lexical", start: 4, end: 16 });
+  // After more closed than opened, or inside one that is open, the token is not at the top level.
+  for (const draft of ["a) mode:lexical", "a] mode:lexical", ") mode:lexical", "a ] mode:hybrid b", "(a mode:lexical", "[a mode:lexical", "( mode:lexical", "(a)) (mode:lexical", '"a mode:lexical'])
+    assert.equal(directiveValueRange(draft), null, draft);
 });
 
 test("a minus negates the term after it wherever it stands, as to the server's parser: written directly after a string or a bracket it begins a term", () => {
@@ -302,7 +350,7 @@ test("a minus negates the term after it wherever it stands, as to the server's p
   assert.equal(hasConjunct('exists["/a"]- archived:true', "archived:true"), false);
   assert.equal(hasConjunct("-- archived:true", "archived:true"), false);
   assert.equal(toggleConjunct("-- archived:true", "archived:true"), "-- archived:true archived:true");
-  assert.equal(toggleConjunct('archived:true "x"-y', "archived:true"), '"x" -y', "two terms, rejoined with one space");
+  assert.equal(toggleConjunct('archived:true "x"-y', "archived:true"), '"x"-y', "two terms, as they were written");
   // Inside a word a minus is a character of it, and after a comparison it is the sign of a number: no term begins there.
   assert.equal(toggleConjunct("a-b archived:true", "archived:true"), "a-b");
   assert.equal(toggleConjunct('field["/n"]>=-3 archived:true', "archived:true"), 'field["/n"]>=-3');
