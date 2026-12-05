@@ -62,11 +62,12 @@ A failed next-batch request preserves the loaded rows, and automatic loading
 stops: no failure triggers a request by itself. What goes on from it depends on
 the failure. After an outage, and after the refusal of a mode the query names,
 **Retry loading records** asks for the same batch again with the kept
-continuation cursor. After the refusal of a batch of a query that names no mode
-the same batch is not offered again: **Search again** asks for the query from
-its first result (see "Search text, modes and the cards"). Responses from
-superseded searches or sort orders cannot replace or append to the active
-result set.
+continuation cursor. After the refusal of a batch of a query that names no mode,
+and after the refusal of a continuation cursor itself (`invalid-cursor`, also
+in a reload of the loaded rows), the same batch is not offered again: **Search
+again** asks for the query from its first result (see "Search text, modes and
+the cards"). Responses from superseded searches or sort orders cannot replace
+or append to the active result set.
 
 ## Search text, modes and the cards
 
