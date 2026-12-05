@@ -2,6 +2,8 @@ import {describe,it,before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {randomUUID} from 'node:crypto';
+import path from 'node:path';
+import {writeFile} from 'node:fs/promises';
 import {fixture,api,encode,decode,document,rid,sleep,ReloadProbeRoute} from './fixture.mjs';
 
 describe('current Scala HTTP/auth/domain',()=>{
@@ -9,6 +11,14 @@ describe('current Scala HTTP/auth/domain',()=>{
  const fault=async(response,status,code)=>{assert.equal(response.status,status);assert.equal(response.headers.get('cache-control'),'no-store');const body=decode(api.Failure,await response.json());assert.equal(body.code,code);return body;};
  const login=async()=>{const r=await f.login();const value=await r.json();assert.deepEqual([value.user.id,value.user.login,value.user.displayName],['alice','alice','Alice']);assert.match(value.user.actor,/^[0-9a-f]{64}$/u);return r.headers.get('set-cookie');};
  const get=(key,revision)=>f.call('/api/v1/get',encode(api.GetRequest,new api.GetRequest(key,revision)),{token:f.tokens.alice});
+ const Newest=new api.SearchSort('modified-at','desc');
+ const find=(server,credentials,query,limit,cursor,sort,preferRelevance,evidence)=>server.call('/api/v1/find',encode(api.FindRequest,new api.FindRequest(query,limit,cursor,sort,preferRelevance,evidence)),credentials);
+ const found=async response=>{assert.equal(response.status,200);return decode(api.FindResult,await response.json());};
+ // The contributions of ranks 1 to 3, and the sum of two of rank 1 (a match by words counts as rank 1).
+ const Rank1='0.016393442622950819672131147541';const Rank2='0.016129032258064516129032258065';const Rank3='0.015873015873015873015873015873';const TwiceRank1='0.032786885245901639344262295082';
+ const NotConfigured='semantic retrieval is not configured; lexical-only capability';const EmbeddingFailed='query embedding failed';
+ // How long the indexing worker has to publish a case's records after their commits.
+ const PublicationMs=5000;
  it('exact bearer, missing/wrong credentials, ambiguous cookie+bearer, no-store errors',async()=>{
   for(const authorization of [undefined,'Bearer nope','bearer '+f.tokens.alice,'Bearer  '+f.tokens.alice,'Bearer '+f.tokens.alice+' x'])await fault(await f.call('/api/v1/get',{},authorization?{headers:{Authorization:authorization}}:{}),401,'unauthorized');
   const cookie=(await login()).split(';')[0];
@@ -105,6 +115,73 @@ describe('current Scala HTTP/auth/domain',()=>{
   const search=mode=>f.call('/api/v1/retrieve',encode(api.RetrieveRequest,new api.RetrieveRequest('quartz',mode,'retrieve',false,0,10)),{token:f.tokens.alice});
   const response=await search(api.RetrievalMode.Lexical);assert.equal(response.status,200);const result=decode(api.RetrieveResult,await response.json());assert.equal(result.sources.length,1);assert.equal(result.sources[0].pointer,'/visible');assert.equal(result.sources[0].key,'retrieve:one');assert.equal(result.countScope,'ExactMatches');
   for(const mode of [api.RetrievalMode.Semantic,api.RetrievalMode.Hybrid])await fault(await search(mode),503,'unavailable');
+ });
+ it('find and find-analyze on a lexical-only server: a column page and its cursor, a defaulted lexical answer with scores, evidence and its reason, a directive served or refused, and log rows of both routes',async()=>{
+  const session={headers:{Cookie:(await login()).split(';')[0]}};
+  const tokenId=decode(api.Identity,await(await f.call('/api/v1/whoami',undefined,{method:'GET',...session})).json()).tokenId;
+  for(const [id,over] of [['a',{title:'alpha gantry',description:'The gantry crane lifts.'}],['b',{title:'bravo'}],['c',{title:'charlie',tags:['gantry']}]])assert.equal((await f.put('find:'+id,document(over))).status,200);
+  const byTitle=new api.SearchSort('title','asc');
+  // No search text: no mode, the column order although relevance is preferred, and a cursor that search's is not.
+  const first=await found(await find(f,session,'project:find',2,undefined,byTitle,true,false));
+  assert.deepEqual(first.records.map(record=>[record.summary.key,record.score,record.description,record.evidence]),[['find:a',undefined,undefined,[]],['find:b',undefined,undefined,[]]]);
+  assert.deepEqual([first.mode,first.defaulted,first.fallbackReason,first.relevanceOrdered,first.total,first.nearestPerText,first.pending],[undefined,false,undefined,false,undefined,undefined,0n]);
+  const rest=await found(await find(f,session,'project:find',2,first.cursor,byTitle,true,false));assert.deepEqual([rest.records.map(record=>record.summary.key),rest.cursor],[['find:c'],undefined]);
+  const searched=await f.call('/api/v1/search',encode(api.SearchRequest,new api.SearchRequest('project:find',undefined,2,undefined,byTitle)),{token:f.tokens.bot});
+  await fault(await find(f,session,'project:find',2,decode(api.SearchResult,await searched.json()).cursor,byTitle,true,false),400,'invalid-cursor');
+  // Search text without a directive where the server offers no hybrid: lexical, declared with its reason.
+  const text=await found(await find(f,session,'project:find (gantry OR crane)',20,undefined,Newest,true,true));
+  assert.deepEqual([text.mode,text.defaulted,text.fallbackReason,text.relevanceOrdered,text.total,text.nearestPerText,text.pending,text.cursor],[api.RetrievalMode.Lexical,true,NotConfigured,true,2n,undefined,0n,undefined]);
+  assert.deepEqual(text.records.map(record=>[record.summary.key,record.summary.revision,record.score,record.description,record.evidence]),[
+   ['find:a',1,TwiceRank1,new api.FindDescription('The gantry crane lifts.',false),[new api.FindEvidence(api.FindEvidenceKind.Words,'title','/title',1,'alpha gantry',false,false,[new api.FindMark(6,12)])]],
+   ['find:c',1,Rank1,new api.FindDescription('d',false),[new api.FindEvidence(api.FindEvidenceKind.Words,'tags','/tags/0',1,'gantry',false,false,[new api.FindMark(0,6)])]]]);
+  const directed=await found(await find(f,session,'project:find MODE:Lexical gantry',20,undefined,Newest,true,false));
+  assert.deepEqual([directed.mode,directed.defaulted,directed.fallbackReason,directed.total],[api.RetrievalMode.Lexical,false,undefined,2n]);
+  for(const mode of ['semantic','hybrid'])assert.equal((await fault(await find(f,session,`mode:${mode} project:find gantry`,20,undefined,Newest,true,false),503,'unavailable')).message,NotConfigured);
+  assert.deepEqual((await fault(await find(f,session,'gantry mode:fast',20,undefined,Newest,true,false),400,'invalid-query')).spans,[new api.Span('mode must be lexical, semantic, or hybrid',12,16)]);
+  await fault(await find(f,session,'gantry',0,undefined,Newest,true,false),400,'bad-envelope');
+  const analyze=async query=>{const response=await f.call('/api/v1/find-analyze',encode(api.QueryRequest,new api.QueryRequest(query,0)),session);assert.equal(response.status,200);return decode(api.AnalyzeResult,await response.json());};
+  assert.deepEqual(await analyze('project:find gantry MODE:Hybrid'),new api.AnalyzeResult(true,[]));
+  assert.deepEqual(await analyze('NOT mode:lexical gantry'),new api.AnalyzeResult(false,[new api.Span('mode directive must be at the top level of the query',4,16)]));
+  // Only this session's rows carry its token label; the process output arrives apart from the responses.
+  const expected=[['whoami',200],['find',200],['find',200],['find',400],['find',200],['find',200],['find',503],['find',503],['find',400],['find',400],['find-analyze',200],['find-analyze',200]];
+  const rows=()=>f.logs().filter(row=>row.tokenId===tokenId).map(row=>[row.route,row.status]);
+  for(const end=Date.now()+1000;rows().length<expected.length&&Date.now()<end;)await sleep(10);
+  assert.deepEqual(rows(),expected);
+ });
+ it('find with a controlled embedding provider: a semantic directive in the order of the nearest set, a hybrid answer by words and by meaning with every member and its relevance cursor, and an outage as the declared fallback or the refusal',async()=>{
+  let outage=false;const quay=[Math.cos(0.3),Math.sin(0.3)];
+  const provider=http.createServer(async(request,response)=>{const body=[];for await(const chunk of request)body.push(chunk);
+   if(outage){response.writeHead(503);response.end('{}');return;}
+   const data=JSON.parse(Buffer.concat(body).toString()).input.map((text,index)=>({index,embedding:text.includes('harbour')?[1,0]:text.includes('quay')?quay:[0,1]}));response.setHeader('Content-Type','application/json');response.end(JSON.stringify({data}));
+  });
+  await new Promise(resolve=>provider.listen(0,'127.0.0.1',resolve));let g;
+  try{
+   g=await fixture({},async(config,{dir})=>{
+    const credential=path.join(dir,'model-key');await writeFile(credential,'',{mode:0o600});
+    Object.assign(config.retrieval,{maxChunkBytes:4096,embedding:{operationUrl:`http://127.0.0.1:${provider.address().port}/embeddings`,model:'controlled-fixture',revision:'immutable-fixture-v1',dimensions:2,sendDimensions:true,documentPrefix:'DOC:',queryPrefix:'QUERY:',normalization:'cosine',credentialFile:credential,deadlineMs:5000,maxResponseBytes:65536,maxBatch:4,maxInputBytes:8192,maxRequestBytes:65536}});
+   });
+   const bot={token:g.tokens.bot};
+   // By the provider's vectors the titles are the first, second and third nearest to the query "harbour"; only the first holds the word.
+   const One=['near:one','harbour pilot'];const Two=['near:two','quay notes'];const Three=['near:three','lighthouse keeper'];
+   for(const [key,title] of [One,Two,Three])assert.equal((await g.put(key,document({title}))).status,200);
+   const scored=result=>result.records.map(record=>[record.summary.key,record.summary.title,record.score]);
+   const said=result=>[result.mode,result.defaulted,result.fallbackReason,result.relevanceOrdered,result.total,result.nearestPerText,result.pending];
+   let semantic;for(const end=Date.now()+PublicationMs;Date.now()<end;){semantic=await found(await find(g,bot,'mode:semantic harbour',20,undefined,Newest,true,false));if(semantic.pending===0n&&semantic.records.length===3)break;await sleep(50);}
+   assert.deepEqual([scored(semantic),said(semantic),semantic.cursor],[[[...One,Rank1],[...Two,Rank2],[...Three,Rank3]],[api.RetrievalMode.Semantic,false,undefined,true,3n,100,0n],undefined]);
+   const title=(kind,text,marks)=>new api.FindEvidence(kind,'title','/title',1,text,false,false,marks);
+   const hybrid=await found(await find(g,bot,'harbour',2,undefined,Newest,true,true));
+   assert.deepEqual(hybrid.records.map(record=>[record.summary.key,record.summary.title,record.score,record.description,record.evidence]),[
+    [...One,TwiceRank1,new api.FindDescription('d',false),[title(api.FindEvidenceKind.Words,'harbour pilot',[new api.FindMark(0,7)]),title(api.FindEvidenceKind.Meaning,'harbour pilot',[])]],
+    [...Two,Rank2,new api.FindDescription('d',false),[title(api.FindEvidenceKind.Meaning,'quay notes',[])]]]);
+   assert.deepEqual(said(hybrid),[api.RetrievalMode.Hybrid,true,undefined,true,3n,100,0n]);
+   const next=await found(await find(g,bot,'harbour',2,hybrid.cursor,Newest,true,true));
+   assert.deepEqual([scored(next),said(next),next.cursor],[[[...Three,Rank3]],[api.RetrievalMode.Hybrid,true,undefined,true,3n,100,0n],undefined]);
+   outage=true;
+   const fallback=await found(await find(g,bot,'harbour',2,undefined,Newest,true,false));
+   assert.deepEqual([scored(fallback),said(fallback)],[[[...One,Rank1]],[api.RetrievalMode.Lexical,true,EmbeddingFailed,true,1n,undefined,0n]]);
+   assert.equal((await fault(await find(g,bot,'mode:hybrid harbour',2,undefined,Newest,true,false),503,'unavailable')).message,EmbeddingFailed);
+   assert.equal((await fault(await find(g,bot,'harbour',2,hybrid.cursor,Newest,true,true),503,'unavailable')).message,EmbeddingFailed);
+  }finally{await g?.stop();await new Promise(resolve=>provider.close(resolve));}
  });
  it('dynamic successes/faults are no-store/no-referrer and oversized envelopes fail closed',async()=>{
   for(const response of [await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.bot}),await f.call('/api/v1/does-not-exist',{}, {token:f.tokens.bot})]){assert.equal(response.headers.get('cache-control'),'no-store');assert.equal(response.headers.get('referrer-policy'),'no-referrer');}
