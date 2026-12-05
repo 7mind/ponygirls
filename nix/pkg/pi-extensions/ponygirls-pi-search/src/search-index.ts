@@ -1,8 +1,8 @@
-import { closeSync, fstatSync, openSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, realpathSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite';
 import { chunksOf } from './chunks.ts';
-import { IndexVersionChanged, SearchRefusal } from './errors.ts';
+import { IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal } from './errors.ts';
 import { literalForm, trigramExpression } from './literal.ts';
 import { indexBody, wordExpression } from './word-tokens.ts';
 
@@ -31,7 +31,7 @@ export interface SearchIndex {
   close(): void;
 }
 
-/** What a file must record to be read by this code; a file of other versions is emptied. */
+/** What an index must record to be read by this code; an index of other versions is emptied. */
 export interface IndexVersions { readonly format: number; readonly wordRule: number; readonly chunkRule: number }
 export const INDEX_VERSIONS: IndexVersions = { format: 1, wordRule: 1, chunkRule: 1 };
 
@@ -40,8 +40,11 @@ export const MAX_NAME_UNITS = 1024;
 export const MIN_PAGE_LIMIT = 1;
 export const MAX_PAGE_LIMIT = 100;
 
-const INDEX_FILE_MODE = 0o600;
+const DIRECTORY_MODE = 0o700;
 const ACCESS_OF_OTHERS = 0o077;
+const ALREADY_EXISTS = 'EEXIST';
+/** The database of an index inside the index's directory. */
+export const DATABASE_FILE_NAME = 'index.sqlite';
 const IN_MEMORY = ':memory:';
 /** How long a statement waits for another connection's write transaction before it fails. */
 const BUSY_TIMEOUT_MILLISECONDS = 5_000;
@@ -134,25 +137,30 @@ function inTransaction<T>(database: DatabaseSync, mode: 'DEFERRED' | 'IMMEDIATE'
   }
 }
 
-/** Creates the file of an index where there is none, and returns its absolute path. The index is as private as the
- *  text it was made from, and SQLite gives its journal files the mode of this file: a file that others can read or
- *  write is refused. The path is made absolute because SQLite reads some names, `:memory:` among them, as no file. */
-function privateFile(path: string): string {
-  const absolute = resolve(path);
-  const descriptor = openSync(absolute, 'a', INDEX_FILE_MODE);
+/** The path of the database of the index that lives in `directory`, which is created where there is none. The
+ *  directory is the index's privacy against other users of the host: one that is not the user's own, or that its
+ *  group or others can read, write or enter, is refused as it is. The real path is taken so that a symbolic link
+ *  and `..` mean what the operating system says; being absolute, it is none of SQLite's special names either. */
+function databaseIn(directory: string): string {
   try {
-    if ((fstatSync(descriptor).mode & ACCESS_OF_OTHERS) !== 0) throw new Error(`the search index file is accessible to others than its owner: ${absolute}`);
-  } finally {
-    closeSync(descriptor);
+    mkdirSync(directory, DIRECTORY_MODE);
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === ALREADY_EXISTS)) throw error;
   }
-  return absolute;
+  // The native call is the operating system's; Node's own realpathSync first reads `..` as text.
+  const real = realpathSync.native(directory);
+  const status = statSync(real);
+  if (process.geteuid === undefined) throw new Error('the search index needs a platform with user ids');
+  if (status.uid !== process.geteuid()) throw new IndexDirectoryNotPrivate(real, 'not-owned');
+  if ((status.mode & ACCESS_OF_OTHERS) !== 0) throw new IndexDirectoryNotPrivate(real, 'accessible-to-others');
+  return join(real, DATABASE_FILE_NAME);
 }
 
-/** Opens the index at `path` (null: in memory) for code of `versions`; `openSearchIndex` gives the current ones. */
-export function openSearchIndexOfVersions(path: string | null, versions: IndexVersions): SearchIndex {
-  const database = new DatabaseSync(path === null ? IN_MEMORY : privateFile(path), { timeout: BUSY_TIMEOUT_MILLISECONDS });
+/** Opens the index of `directory` (null: in memory) for code of `versions`; `openSearchIndex` gives the current ones. */
+export function openSearchIndexOfVersions(directory: string | null, versions: IndexVersions): SearchIndex {
+  const database = new DatabaseSync(directory === null ? IN_MEMORY : databaseIn(directory), { timeout: BUSY_TIMEOUT_MILLISECONDS });
   try {
-    if (path !== null) database.exec(FILE_SETTINGS);
+    if (directory !== null) database.exec(FILE_SETTINGS);
     const current = (): boolean => { const recorded = recordedVersions(database); return recorded !== null && sameVersions(recorded, versions); };
     // Read first: opening an index that is current must not wait for another connection's write transaction.
     if (!current()) {

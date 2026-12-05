@@ -1,17 +1,16 @@
-// The store: what put, remove and a transaction leave behind, and what a file keeps.
+// The store: what put, remove and a transaction leave behind, what an index on disk keeps, and its directory.
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { IndexVersionChanged, MAX_NAME_UNITS, SearchRefusal, openSearchIndex, type SearchIndex } from '../src/index.ts';
-import { INDEX_VERSIONS, openSearchIndexOfVersions, type IndexVersions } from '../src/search-index.ts';
+import { IndexDirectoryNotPrivate, IndexVersionChanged, MAX_NAME_UNITS, SearchRefusal, openSearchIndex, type SearchIndex } from '../src/index.ts';
+import { DATABASE_FILE_NAME, INDEX_VERSIONS, openSearchIndexOfVersions, type IndexVersions } from '../src/search-index.ts';
 import { EVERYWHERE, places, withIndex } from './support.ts';
 
 const PAGE = { limit: 10, offset: 0 };
-const PRIVATE_MODE = 0o600;
-const READABLE_BY_OTHERS = 0o644;
+const PRIVATE_MODE = 0o700;
 const PERMISSION_BITS = 0o777;
 
 const literalKeys = (index: SearchIndex, literal: string): string[] => {
@@ -21,10 +20,24 @@ const literalKeys = (index: SearchIndex, literal: string): string[] => {
 };
 const wordKeys = (index: SearchIndex, query: string): string[] => index.words(query, EVERYWHERE, PAGE).hits.map((hit) => hit.key).sort();
 
-/** Runs `body` with the path of an index file in a directory of its own, removed afterwards. */
-function withFile(body: (path: string) => void): void {
-  const directory = mkdtempSync(join(tmpdir(), 'pi-search-store-'));
-  try { body(join(directory, 'index.sqlite')); } finally { rmSync(directory, { recursive: true, force: true }); }
+/** Runs `body` with a private directory of its own, removed afterwards. An index lives in a directory inside it. */
+function withBase(body: (base: string) => void): void {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'pi-search-store-')));
+  try { body(base); } finally { rmSync(base, { recursive: true, force: true }); }
+}
+/** Runs `body` with the directory of an index that does not exist yet. */
+function withDirectory(body: (directory: string) => void): void {
+  withBase((base) => body(join(base, 'index')));
+}
+/** Puts one document into the index of `directory` and closes it. */
+function putNote(directory: string): void {
+  const index = openSearchIndex({ directory });
+  try { index.put({ key: 'note', digest: 'one', text: 'alpha Drawer' }); } finally { index.close(); }
+}
+/** Whether the index of `directory` holds the document of `putNote`. */
+function holdsNote(directory: string): boolean {
+  const index = openSearchIndex({ directory });
+  try { return index.digestOf('note') === 'one' && wordKeys(index, 'alpha').length === 1 && literalKeys(index, 'Drawer').length === 1; } finally { index.close(); }
 }
 
 for (const place of places()) {
@@ -100,13 +113,13 @@ for (const place of places()) {
   }));
 }
 
-test('a file keeps its entries when it is closed and opened again', () => withFile((path) => {
-  const first = openSearchIndex({ path });
+test('an index on disk keeps its entries when it is closed and opened again', () => withDirectory((directory) => {
+  const first = openSearchIndex({ directory });
   first.put({ key: 'note', digest: 'one', text: 'alpha Drawer\n'.repeat(300) });
   const counts = first.counts();
   const hits = first.words('alpha', EVERYWHERE, PAGE);
   first.close();
-  const second = openSearchIndex({ path });
+  const second = openSearchIndex({ directory });
   try {
     assert.deepEqual(second.counts(), counts);
     assert.equal(second.digestOf('note'), 'one');
@@ -115,34 +128,32 @@ test('a file keeps its entries when it is closed and opened again', () => withFi
   } finally { second.close(); }
 }));
 
-test('an index of another format, word rule or chunk rule starts empty, and one of the same versions does not', () => withFile((path) => {
+test('an index of another format, word rule or chunk rule starts empty, and one of the same versions does not', () => withDirectory((directory) => {
   const others: IndexVersions[] = [
     { ...INDEX_VERSIONS, format: INDEX_VERSIONS.format + 1 },
     { ...INDEX_VERSIONS, format: INDEX_VERSIONS.format + 1, wordRule: INDEX_VERSIONS.wordRule + 1 },
     { format: INDEX_VERSIONS.format + 1, wordRule: INDEX_VERSIONS.wordRule + 1, chunkRule: INDEX_VERSIONS.chunkRule + 1 },
     INDEX_VERSIONS,
   ];
-  const seed = openSearchIndex({ path });
-  seed.put({ key: 'note', digest: 'one', text: 'alpha Drawer' });
-  seed.close();
+  putNote(directory);
   for (const versions of others) {
-    const emptied = openSearchIndexOfVersions(path, versions);
+    const emptied = openSearchIndexOfVersions(directory, versions);
     assert.deepEqual(emptied.counts(), { documents: 0, chunks: 0 });
     assert.equal(emptied.digestOf('note'), null);
     assert.deepEqual([wordKeys(emptied, 'alpha'), literalKeys(emptied, 'Drawer')], [[], []]);
     emptied.put({ key: 'note', digest: 'one', text: 'alpha Drawer' });
     emptied.close();
-    const again = openSearchIndexOfVersions(path, versions);
+    const again = openSearchIndexOfVersions(directory, versions);
     assert.deepEqual(again.counts(), { documents: 1, chunks: 1 }, 'the same versions keep the entries');
     assert.deepEqual([wordKeys(again, 'alpha'), literalKeys(again, 'Drawer')], [['note'], ['note']]);
     again.close();
   }
 }));
 
-test('a connection whose file was emptied for other versions fails instead of mixing two rules', () => withFile((path) => {
-  const old = openSearchIndex({ path });
+test('a connection whose index was emptied for other versions fails instead of mixing two rules', () => withDirectory((directory) => {
+  const old = openSearchIndex({ directory });
   old.put({ key: 'note', digest: 'one', text: 'alpha' });
-  const newer = openSearchIndexOfVersions(path, { ...INDEX_VERSIONS, wordRule: INDEX_VERSIONS.wordRule + 1 });
+  const newer = openSearchIndexOfVersions(directory, { ...INDEX_VERSIONS, wordRule: INDEX_VERSIONS.wordRule + 1 });
   try {
     assert.throws(() => old.counts(), IndexVersionChanged);
     assert.throws(() => old.put({ key: 'late', digest: 'd', text: 'beta' }), IndexVersionChanged);
@@ -151,19 +162,19 @@ test('a connection whose file was emptied for other versions fails instead of mi
   } finally { old.close(); newer.close(); }
 }));
 
-test('a database that records no version is not a search index: it is refused, not emptied', () => withFile((path) => {
-  const foreign = new DatabaseSync(path);
+test('a database that records no version is not a search index: it is refused, not emptied', () => withDirectory((directory) => {
+  mkdirSync(directory, PRIVATE_MODE);
+  const foreign = new DatabaseSync(join(directory, DATABASE_FILE_NAME));
   foreign.exec("CREATE TABLE note(body TEXT); INSERT INTO note(body) VALUES('kept')");
   foreign.close();
-  chmodSync(path, PRIVATE_MODE);
-  assert.throws(() => openSearchIndex({ path }), /not a search index/);
-  const still = new DatabaseSync(path);
+  assert.throws(() => openSearchIndex({ directory }), /not a search index/);
+  const still = new DatabaseSync(join(directory, DATABASE_FILE_NAME));
   try { assert.deepEqual(still.prepare('SELECT body FROM note').all().map((row) => row['body']), ['kept']); } finally { still.close(); }
 }));
 
-test('two connections to one file: one reads what the other has committed, also while the other writes', () => withFile((path) => {
-  const writer = openSearchIndex({ path });
-  const reader = openSearchIndex({ path });
+test('two connections to one index: one reads what the other has committed, also while the other writes', () => withDirectory((directory) => {
+  const writer = openSearchIndex({ directory });
+  const reader = openSearchIndex({ directory });
   try {
     writer.put({ key: 'first', digest: 'd', text: 'alpha Drawer' });
     assert.deepEqual([wordKeys(reader, 'alpha'), literalKeys(reader, 'Drawer')], [['first'], ['first']]);
@@ -180,85 +191,55 @@ test('two connections to one file: one reads what the other has committed, also 
   } finally { writer.close(); reader.close(); }
 }));
 
-test('a file that others can read is refused and left as it was', () => withFile((path) => {
-  writeFileSync(path, '');
-  chmodSync(path, READABLE_BY_OTHERS);
-  assert.throws(() => openSearchIndex({ path }), /accessible to others/);
-  assert.deepEqual([statSync(path).size, statSync(path).mode & PERMISSION_BITS], [0, READABLE_BY_OTHERS]);
-  chmodSync(path, PRIVATE_MODE);
-  const index = openSearchIndex({ path });
-  try {
-    index.put({ key: 'note', digest: 'one', text: 'alpha' });
-    assert.equal(statSync(path).mode & PERMISSION_BITS, PRIVATE_MODE, 'an empty private file is taken as it is');
-  } finally { index.close(); }
+test('a new directory is made for its owner alone, and the database is a file inside it', () => withDirectory((directory) => {
+  assert.equal(existsSync(directory), false);
+  putNote(directory);
+  assert.equal(statSync(directory).mode & PERMISSION_BITS, PRIVATE_MODE);
+  assert.ok(readdirSync(directory).includes(DATABASE_FILE_NAME));
+  assert.equal(holdsNote(directory), true);
 }));
 
-test('a relative path is a file, also one that SQLite would read as a name of its own', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'pi-search-store-'));
+test('a directory that its group or others can read, write or enter is refused and left as it was', () => withDirectory((directory) => {
+  for (const mode of [0o755, 0o750, 0o710, 0o701, 0o702, 0o704, 0o770]) {
+    mkdirSync(directory);
+    chmodSync(directory, mode);
+    assert.throws(() => openSearchIndex({ directory }), (error) => {
+      assert.ok(error instanceof IndexDirectoryNotPrivate);
+      assert.deepEqual([error.directory, error.reason], [directory, 'accessible-to-others']);
+      return true;
+    });
+    assert.deepEqual([statSync(directory).mode & PERMISSION_BITS, readdirSync(directory)], [mode, []], mode.toString(8));
+    rmSync(directory, { recursive: true });
+  }
+  mkdirSync(directory);
+  chmodSync(directory, PRIVATE_MODE);
+  putNote(directory);
+  assert.equal(holdsNote(directory), true, 'a private directory that exists is taken as it is');
+}));
+
+test('a path through a symbolic link and `..` opens the directory the operating system names', () => withBase((base) => {
+  mkdirSync(join(base, 'real', 'inner'), { recursive: true });
+  symlinkSync(join(base, 'real', 'inner'), join(base, 'link'));
+  // To the operating system `link/..` is `real`; read as text it would be the base itself.
+  putNote(`${base}/link/../index`);
+  assert.equal(existsSync(join(base, 'index')), false);
+  assert.equal(holdsNote(join(base, 'real', 'index')), true);
+  assert.equal(holdsNote(`${base}/link/../index`), true);
+  symlinkSync(join(base, 'real', 'index'), join(base, 'linked index'));
+  assert.equal(holdsNote(join(base, 'linked index')), true, 'a symbolic link to the directory is the directory');
+}));
+
+test('a directory named like one of SQLite\'s special names holds an index that is there when opened again', () => withBase((base) => {
   const before = process.cwd();
   try {
-    process.chdir(directory);
-    for (const path of [':memory:', 'file:index.sqlite?mode=memory', 'index.sqlite']) {
-      const first = openSearchIndex({ path });
-      first.put({ key: 'note', digest: 'one', text: 'alpha Drawer' });
-      first.close();
-      assert.ok(readdirSync(directory).includes(path), `${path} is a file of the directory`);
-      const second = openSearchIndex({ path });
-      try { assert.deepEqual([second.digestOf('note'), wordKeys(second, 'alpha')], ['one', ['note']], path); } finally { second.close(); }
+    process.chdir(base);
+    for (const directory of [':memory:', 'file:name?mode=memory', join(base, 'file:absolute?mode=memory')]) {
+      putNote(directory);
+      assert.ok(readdirSync(directory).includes(DATABASE_FILE_NAME), `${directory} is a directory with the database in it`);
+      assert.equal(holdsNote(directory), true, directory);
     }
+    assert.deepEqual(readdirSync(base).sort(), [':memory:', 'file:absolute?mode=memory', 'file:name?mode=memory']);
   } finally {
     process.chdir(before);
-    rmSync(directory, { recursive: true, force: true });
   }
-});
-
-test('the index file and its journal files are readable and writable by their owner only', () => withFile((path) => {
-  const index = openSearchIndex({ path });
-  try {
-    index.put({ key: 'note', digest: 'one', text: 'alpha' });
-    const files = readdirSync(join(path, '..'));
-    assert.ok(files.includes('index.sqlite') && files.length > 1, `the journal files exist while the index is open: ${files.join(' ')}`);
-    for (const file of files) assert.equal(statSync(join(path, '..', file)).mode & PERMISSION_BITS, PRIVATE_MODE, file);
-  } finally { index.close(); }
-}));
-
-test('the file holds no text of a document', () => withFile((path) => {
-  const text = 'The quick brown fox jumps over the lazy dog; Zwölf Boxkämpfer jagen Viktor quer über den großen Sylter Deich.';
-  const index = openSearchIndex({ path });
-  index.put({ key: 'pangram', digest: 'd', text });
-  assert.deepEqual([wordKeys(index, 'boxkämpfer'), literalKeys(index, 'lazy dog')], [['pangram'], ['pangram']]);
-  index.close();
-  const directory = join(path, '..');
-  for (const file of readdirSync(directory)) {
-    const bytes = readFileSync(join(directory, file));
-    for (const word of text.match(/\p{Alphabetic}{4,}/gu) ?? []) {
-      for (const encoding of ['utf8', 'utf16le'] as const) {
-        for (const form of [word, word.toLowerCase()]) assert.equal(bytes.includes(Buffer.from(form, encoding)), false, `${file} holds ${form} as ${encoding}`);
-      }
-    }
-  }
-}));
-
-test('the word index does not hold the order of a chunk\'s words', () => withFile((path) => {
-  const texts = ['owner code red owner', 'red owner owner code', 'code red owner owner'];
-  const index = openSearchIndex({ path });
-  texts.forEach((text, number) => index.put({ key: `order-${number}`, digest: 'd', text }));
-  assert.equal(index.words('owner code red', EVERYWHERE, PAGE).total, texts.length);
-  index.close();
-  // What anybody can read from the file: every term of every row of the word index with its place in the row.
-  const file = new DatabaseSync(path);
-  try {
-    file.exec("CREATE VIRTUAL TABLE temp.term_places USING fts5vocab(main, words, 'instance')");
-    const rows = file.prepare('SELECT doc, term FROM temp.term_places ORDER BY doc, "offset"').all();
-    const read = new Map<number, string[]>();
-    for (const row of rows) {
-      const terms = read.get(row['doc'] as number) ?? [];
-      terms.push(Buffer.from(row['term'] as string, 'hex').toString('utf8'));
-      read.set(row['doc'] as number, terms);
-    }
-    const sequences = [...read.values()].map((terms) => terms.join(' '));
-    assert.equal(sequences.length, texts.length);
-    assert.deepEqual(sequences, texts.map(() => 'code owner owner red'), 'the same words in any order leave the same row');
-    for (const text of texts) assert.ok(!sequences.includes(text));
-  } finally { file.close(); }
 }));

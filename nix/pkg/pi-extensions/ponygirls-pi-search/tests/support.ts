@@ -56,13 +56,13 @@ export interface Place { readonly name: string; open(): SearchIndex; dispose(): 
 export function places(): Place[] {
   const directories: string[] = [];
   return [
-    { name: 'in memory', open: () => openSearchIndex({ path: null }), dispose: () => undefined },
+    { name: 'in memory', open: () => openSearchIndex({ directory: null }), dispose: () => undefined },
     {
-      name: 'in a file',
+      name: 'in a directory',
       open: () => {
         const directory = mkdtempSync(join(tmpdir(), 'pi-search-test-'));
         directories.push(directory);
-        return openSearchIndex({ path: join(directory, 'index.sqlite') });
+        return openSearchIndex({ directory: join(directory, 'index') });
       },
       dispose: () => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); },
     },

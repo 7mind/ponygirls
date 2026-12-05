@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Scope } from '../src/index.ts';
+import { MAX_LITERAL_UNITS } from '../src/index.ts';
 import { MAX_LITERAL_TRIGRAMS } from '../src/literal.ts';
 import { ALL_ALPHABETS, EVERYWHERE, Random, generatedText, places, withIndex, type AlphabetName } from './support.ts';
 
@@ -91,11 +92,23 @@ for (const place of places()) {
 
   test(`${place.name}: a literal longer than the trigrams asked still finds its document`, () => withIndex(place, (index) => {
     const random = new Random(459);
-    const long = generatedText(random, 40 * MAX_LITERAL_TRIGRAMS, ['ascii', 'cjk', 'astral', 'punctuation']);
+    const long = generatedText(random, 12 * MAX_LITERAL_TRIGRAMS, ['ascii', 'cjk', 'punctuation']);
+    assert.ok(long.length <= MAX_LITERAL_UNITS);
     index.put({ key: 'holds', digest: 'd', text: `before ${long} after` });
     index.put({ key: 'differs', digest: 'd', text: `before ${long.slice(0, 100)} after` });
     assert.deepEqual(index.literalCandidates(long, EVERYWHERE), { kind: 'narrowed', keys: new Set(['holds']) });
     const within = Array.from(long).slice(3, 3 + 7 * MAX_LITERAL_TRIGRAMS + 5).join('');
     assert.deepEqual(index.literalCandidates(within, EVERYWHERE), { kind: 'narrowed', keys: new Set(['holds']) });
+  }));
+
+  test(`${place.name}: a literal at the bound is narrowed, and one unit above it is unnarrowed`, () => withIndex(place, (index) => {
+    const random = new Random(461);
+    const atBound = generatedText(random, MAX_LITERAL_UNITS, ['ascii', 'cjk', 'punctuation']);
+    const above = `${atBound}x`;
+    assert.deepEqual([atBound.length, above.length], [MAX_LITERAL_UNITS, MAX_LITERAL_UNITS + 1]);
+    index.put({ key: 'holds', digest: 'd', text: `before ${above} after` });
+    index.put({ key: 'other', digest: 'd', text: 'before and after' });
+    assert.deepEqual(index.literalCandidates(atBound, EVERYWHERE), { kind: 'narrowed', keys: new Set(['holds']) });
+    assert.deepEqual(index.literalCandidates(above, EVERYWHERE), { kind: 'unnarrowed' });
   }));
 }

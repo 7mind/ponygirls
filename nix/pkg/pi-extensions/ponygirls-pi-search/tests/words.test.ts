@@ -1,7 +1,7 @@
 // The word leg: what a query requires is stated here with the word rule alone, and the index is held to it.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAX_PAGE_LIMIT, MAX_WORD_BYTES, SearchRefusal, parts, runs, words, type Refusal, type Scope, type SearchIndex, type WordHit } from '../src/index.ts';
+import { MAX_PAGE_LIMIT, MAX_QUERY_UNITS, MAX_WORD_BYTES, SearchRefusal, parts, runs, words, type Refusal, type Scope, type SearchIndex, type WordHit } from '../src/index.ts';
 import { chunksOf } from '../src/chunks.ts';
 import { indexBody } from '../src/word-tokens.ts';
 import { EVERYWHERE, Random, places, withIndex } from './support.ts';
@@ -120,17 +120,26 @@ for (const place of places()) {
     assert.deepEqual(found('ΟΔΟΣ.Name'), [], 'so the query that is the text itself does not find it');
   }));
 
-  test(`${place.name}: a query of many runs is answered as any other`, () => withIndex(place, (index) => {
-    const numbered = Array.from({ length: 400 }, (_, number) => `w${number}`);
-    index.put({ key: 'alpha', digest: 'd', text: 'alpha' });
-    index.put({ key: 'numbered', digest: 'd', text: numbered.join(' ') });
-    assert.deepEqual(index.counts(), { documents: 2, chunks: 2 }, 'the numbered words are one chunk');
-    index.put({ key: 'camel', digest: 'd', text: 'make a camel case name' });
-    const found = (query: string): string[] => index.words(query, EVERYWHERE, all(0)).hits.map((hit) => hit.key);
-    assert.deepEqual(found(Array.from({ length: 257 }, () => 'alpha').join(' ')), ['alpha']);
-    assert.deepEqual(found(numbered.toReversed().join(', ')), ['numbered']);
-    assert.deepEqual(found(`${numbered.join(' ')} w400`), []);
-    assert.deepEqual(found(Array.from({ length: 300 }, () => 'camelCaseName').join(' ')), ['camel']);
+  test(`${place.name}: a query at the bound is answered, however many runs it has, and one unit above it is refused`, () => withIndex(place, (index) => {
+    const letters = [...'abcdefghijklmnopqrstuvwxyz'];
+    const pairs = letters.flatMap((first) => letters.map((second) => first + second)).slice(0, 341);
+    index.put({ key: 'pairs', digest: 'd', text: pairs.join(' ') });
+    index.put({ key: 'camel', digest: 'd', text: 'x y' });
+    index.put({ key: 'joined', digest: 'd', text: 'xy' });
+    assert.deepEqual(index.counts(), { documents: 3, chunks: 3 });
+    const found = (query: string): string[] => index.words(query, EVERYWHERE, all(0)).hits.map((hit) => hit.key).sort();
+    const everyPair = `${pairs.toReversed().join(',')},,`;
+    assert.equal(everyPair.length, MAX_QUERY_UNITS);
+    assert.deepEqual(found(everyPair), ['pairs'], 'a query of 341 runs at the bound');
+    assert.deepEqual(found(everyPair.replace('aa', 'zz')), [], 'the same with one word the chunk does not have');
+    const everyUnitARun = 'x '.repeat(MAX_QUERY_UNITS / 2);
+    assert.deepEqual(found(everyUnitARun), ['camel'], 'a query of 512 runs');
+    const camelCase = 'xY '.repeat(341) + '.';
+    assert.equal(camelCase.length, MAX_QUERY_UNITS);
+    assert.deepEqual(found(camelCase), ['camel', 'joined'], 'a query of 341 runs that each ask for a compound or its parts');
+    for (const query of [`${everyPair},`, `${everyUnitARun}x`, 'x'.repeat(MAX_QUERY_UNITS + 1), ' '.repeat(MAX_QUERY_UNITS + 1)]) {
+      assert.deepEqual(refusal(() => index.words(query, EVERYWHERE, all(0))), { kind: 'query-too-long', units: MAX_QUERY_UNITS + 1, limit: MAX_QUERY_UNITS });
+    }
   }));
 
   test(`${place.name}: a hit is a chunk of its document, and a better match scores higher`, () => withIndex(place, (index) => {
