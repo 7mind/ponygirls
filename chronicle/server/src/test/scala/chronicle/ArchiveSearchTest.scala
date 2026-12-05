@@ -56,6 +56,73 @@ class ArchiveSearchTest extends munit.FunSuite {
     assert(f.archive.publish(claim,Fragments.split(request.messages).map(chunk => IndexedChunk(chunk.copy(sessionId=out.sessionId),List(1.0,0.0,0.0)))))
     out.sessionId
   }
+  /** As `publish`, each piece with the summary and the vector given for its ordinal. */
+  private def publishPieces(f: Fixture,owner: String,request: IngestRequest,summary: Int => String,vector: Int => List[Double]): UUID = {
+    val out=f.archive.ingest(owner,request)
+    val claim=f.archive.claim(Set(f.config.profile),ClaimScope.Owner(owner),300).get
+    assertEquals(claim.sessionId,out.sessionId)
+    assert(f.archive.publish(claim,Fragments.split(request.messages).zipWithIndex.map((chunk,ordinal) => IndexedChunk(chunk.copy(sessionId=out.sessionId,summary=summary(ordinal)),vector(ordinal)))))
+    out.sessionId
+  }
+  private def whole(request: IngestRequest,position: Int): Span = Span(s"m$position",0,request.messages(position).text.getBytes(UTF_8).length)
+  // PostgreSQL-only: the stem and the typed forms are this store's rule of words. That a word's evidence is a place in
+  // a published piece is ArchiveIndexContract's.
+  test("specified: hybrid evidence of a word is the bytes where it stands in the lowest matching piece's text, the piece for a match by stem or in a summary, and none for a metadata value") { database { f =>
+    val east: Int => List[Double] = _ => List(1.0,0.0,0.0)
+    val path=snapshot(List("prelude without it","ünïcode İ path deploy/GatewayDeploy.scala then gateway_deploy.py end","gateway_deploy.py again"))
+    val placed=publishPieces(f,"a",path,_ => "a passage",east)
+    val stem=snapshot(List("several turbines spin")); val stemmed=publishPieces(f,"a",stem,_ => "a passage",east)
+    val summary=snapshot(List("nothing of that kind")); val summarized=publishPieces(f,"a",summary,_ => "one zeppelin",east)
+    val titled=f.archive.ingest("a",{ val base=snapshot(List("unrelated")); base.copy(metadata=base.metadata.copy(title="quasar notes")) }).sessionId
+    def view(session: UUID): ContentView = f.archive.session("a",session).view
+    def evidence(expression: String,session: UUID): List[ArchiveSourceMatch] = f.search(query(expression),"a").evidence.find(_.sessionId==session).getOrElse(fail(s"$expression does not select the session")).matches
+    def typed(operand: String,bytes: String): Unit = {
+      val found=evidence(Json.fromString(operand).noSpaces,placed)
+      // The piece of the second message is the lowest that matches; then the nearest semantic piece that is not shown: the first.
+      assertEquals(found.map(_.copy(span=Span("",0,0))),List(ArchiveSourceMatch(view(placed),Span("",0,0),ArchiveMatchKind.Literal,operand,None),ArchiveSourceMatch(view(placed),Span("",0,0),ArchiveMatchKind.Semantic,operand,Some("a passage"))),operand)
+      assertEquals((found.head.span.messageId,new String(path.messages(1).text.getBytes(UTF_8).slice(found.head.span.start,found.head.span.end),UTF_8)),("m1",bytes),operand)
+      assertEquals(found(1).span,whole(path,0),operand)
+    }
+    typed("gateway_deploy.py","gateway_deploy.py")
+    typed("GatewayDeploy","GatewayDeploy")
+    typed("gateway deploy","GatewayDeploy")
+    // A match by stem, and a match in the summary: the piece. It is the session's only piece, and is not shown twice.
+    assertEquals(evidence("turbine",stemmed),List(ArchiveSourceMatch(view(stemmed),whole(stem,0),ArchiveMatchKind.Literal,"turbine",None)))
+    assertEquals(evidence("zeppelin",summarized),List(ArchiveSourceMatch(view(summarized),whole(summary,0),ArchiveMatchKind.Literal,"zeppelin",None)))
+    // A metadata value alone: the row, in the head's view, and no evidence.
+    val byTitle=f.search(query("quasar"),"a")
+    assertEquals(byTitle.page.rows.find(_.head.id==titled).map(_.matchedView),Some(Some(ContentView(1,None))))
+    assertEquals(byTitle.evidence.find(_.sessionId==titled).map(_.matches),Some(Nil))
+    // mode:lexical keeps the head's literal evidence.
+    assertEquals(evidence("mode:lexical turbine",stemmed),List(ArchiveSourceMatch(ContentView(1,None),Span("m0",8,15),ArchiveMatchKind.Literal,"turbine",None)))
+  }}
+  // PostgreSQL-only: the number of charges of the adapter's own selections.
+  test("specified: hybrid evidence shows the places of the operands' words first, one an operand in their order, then semantic pieces not shown already, two in all; a word's piece is charged as a semantic witness is") { database { f =>
+    val request=snapshot(List("alpha only","beta here","gamma"))
+    // The last piece is at every operand's vector, the others farther from it in their order.
+    val id=publishPieces(f,"a",request,_ => "a passage",ordinal => if(ordinal==2) List(1.0,0.0,0.0) else List(1.0,0.1*(ordinal+1),0.0))
+    val view=f.archive.session("a",id).view
+    def evidence(expression: String): List[ArchiveSourceMatch] = f.search(query(expression),"a").evidence.head.matches
+    def word(operand: String,position: Int,start: Int,end: Int): ArchiveSourceMatch = ArchiveSourceMatch(view,Span(s"m$position",start,end),ArchiveMatchKind.Literal,operand,None)
+    def piece(operand: String,position: Int): ArchiveSourceMatch = ArchiveSourceMatch(view,whole(request,position),ArchiveMatchKind.Semantic,operand,Some("a passage"))
+    assertEquals(evidence("beta AND alpha"),List(word("beta",1,0,4),word("alpha",0,0,5)),"the operands' order, each in its lowest piece")
+    assertEquals(evidence("beta OR alpha OR gamma"),List(word("beta",1,0,4),word("alpha",0,0,5)),"two in all")
+    assertEquals(evidence("alpha"),List(word("alpha",0,0,5),piece("alpha",2)),"then the nearest semantic piece")
+    assertEquals(evidence("gamma"),List(word("gamma",2,0,5),piece("gamma",0)),"the nearest piece is shown as the word's place: the next one follows")
+    // The charges of a search whose one row has one piece: the page, the view, the piece; the last two as in Semantic mode.
+    val single=publishPieces(f,"b",snapshot(List("delta")),_ => "a passage",_ => List(1.0,0.0,0.0))
+    def search(expression: String,admission: ReadAdmission): ArchiveSearchResult = { val parsed=ArchiveExpression.parse(expression); f.index.sourceSearch("b",query(expression),parsed,f.vectors(parsed),ReadBudget.admitted(admission)) }
+    def charged(expression: String): (ArchiveSearchResult,List[Long]) = {
+      val charges=List.newBuilder[Long]
+      (search(expression,new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes }),charges.result())
+    }
+    val (hybrid,words)=charged("delta"); val (semantic,window)=charged("mode:semantic delta")
+    assertEquals((hybrid.evidence.map(_.matches.map(_.kind)),semantic.evidence.map(_.matches.map(_.kind))),(List(List(ArchiveMatchKind.Literal)),List(List(ArchiveMatchKind.Semantic))))
+    assertEquals(hybrid.evidence.head.sessionId,single)
+    assertEquals((words.size,words.tail),(3,window.tail))
+    assertEquals(search("delta",ReadAdmission.limited(words.sum).unsafeRunSync()),hybrid)
+    assertEquals(intercept[DomainError](search("delta",ReadAdmission.limited(words.sum-1).unsafeRunSync())).code,"read-budget")
+  }}
   // PostgreSQL-only: rows no port writes (a metadata and a chunk that are not their types), to show that the refusal
   // precedes decoding. The bound of a page for an unrestricted caller is ArchiveIndexContract's.
   test("mandatory page metadata and chunk JSON budgets reject before decoding even with an unrestricted caller") { database { f =>
