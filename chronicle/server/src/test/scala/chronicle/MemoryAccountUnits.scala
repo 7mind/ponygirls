@@ -1,7 +1,9 @@
 package chronicle
 
+import chronicle.api.{GroupsResult,ReindexStatusResult,Result,RetryFailedPlan,RetryFailedResult}
 import java.nio.file.Files
 import java.time.Clock
+import java.util.UUID
 import scala.collection.mutable
 import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGrant,AccountIssued,AccountLogin,AccountOrigin,AccountReads,AccountSession,AccountSessions,AccountStore,AccountToken,AccountUser,
   DeclaredDirectory,Derived,IdentityHistory,ImperativeAccounts,ImperativePolicy,ImperativeSettings,IndexingPolicy,IndexingPreferences,IndexingService,LifecycleRecord,ManagedToken,MemoryAccountRows,
@@ -48,8 +50,38 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   *
   * Strict: it answers nothing it does not keep. The owners' indexing preferences are the archive's own
   * (`indexingChoices`, which its claims and reads judge by), not the library's rows: the store of a unit refuses
-  * them. The archive keeps no key of a second factor: the diagnostic that counts by one is refused. */
-final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock) extends AccountUnits {
+  * them. The archive keeps no key of a second factor: the diagnostic that counts by one is refused.
+  *
+  * '''The owner's mutations''' ([[OwnerMutations]]) are units of the same kind, over the same rows and under the
+  * same lock, so this class is the archive's side of both ports: a unit of an owner's mutations is an account unit
+  * with the owner's part (`Owning`), run by the one `unit` that runs every unit that may write, refused inside an
+  * open unit and refused after its end as any other. How that port's guarantees are kept here. One unit at a time:
+  * two units of one owner never overlap, and the mutex has nothing to take. Such a unit keeps, beside what every
+  * account unit keeps, everything else it may change (`Archive.keptWhole`: the receipts, groups and invitations,
+  * and the archive's sources and jobs with what hangs on them), and puts all of it back when its work throws, with
+  * the library's rows. A step that the work attempts keeps the same at its own start, and the library's rows by a
+  * unit of the rows inside the unit's: for a refusal that the work named both are put back, and the unit goes on
+  * with what it held before the step. Every failure by which a step ended, and which that step's refusal did not
+  * take, is remembered for the step directly around that step, however many there are. That step may end by this
+  * very failure in turn: as its own named refusal, which forgets the failure (the step is then undone whole, the
+  * failed step with it, and the unit goes on, as it does when a savepoint around a savepoint is rolled back to), or
+  * without naming it, which remembers it for the step around that one. In every other case no step can take the
+  * failure any more: when the step around returns, when it ends by another failure, whether it names that one or
+  * not, and when there is no step around. A step is around another while its own work runs: a step that the
+  * refusal of a step begins has that step around it no longer, and a step beside the failed one never was around
+  * it. A refusal is asked once whether it takes a failure, as PostgreSQL's adapter asks it; one that fails when it
+  * is asked has not taken it. A failure that no step can take any more has ended the unit, whether or not the
+  * work catches it or names it later, as a refused activation ends it: a later use of the unit's view by that
+  * work is refused ([[MemoryAccountUnits.ended]]), the unit's call raises the first failure that is still
+  * remembered, by whatever path the work returns, or what the work threw, and nothing of the unit is kept.
+  * (PostgreSQL's adapter keeps of such a unit what its transaction held when the work returned: the port promises
+  * nothing of it.) The receipts, the groups and the invitations are the archive's rows
+  * (MemoryOwnerRows), the operations on an owner's jobs and sources the archive's own. The units that only read
+  * are units too: one state for all that one of them reads, as under the lock there is no other. Of the profile
+  * switch the archive has no model (the selection its plan names, the rule of one embedding space, the jobs of
+  * other profiles that it ends): its plan and its apply are refused ([[MemoryAccountUnits.noProfileSwitch]]) and
+  * answer nothing. */
+final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock) extends AccountUnits with OwnerMutations {
   import MemoryAccountUnits.*
   private val rows=new MemoryAccountRows(clock)
   private def users: mutable.LinkedHashMap[String,User] = archive.users
@@ -82,9 +114,13 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def login(user: String): Option[String] = { live(); users.get(user).filter(_.enabled).map(_.login) }
     def credential(user: String): Option[String] = { live(); users.get(user).filter(_.enabled).map(_.credential) }
   }
-  private final class Writing extends Reading with AccountUnit {
+  private class Writing extends Reading with AccountUnit {
     /** Whether an activation of this unit was refused: such a refusal ends the unit, whatever its work then does. */
     var refused=false
+    /** The first failure that is remembered of those by which a step of this unit ended and which no step took as
+      * its named refusal (OwnerUnit.attempt; `Owning.remembered`): while there is one when the unit's work returns,
+      * the unit has failed by it. None in a unit that attempts no step. */
+    def unnamed: Option[Throwable] = None
     // A serving unit installs nothing: its library's store tells of the sessions it removes alone.
     private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),() => live())
     override def accounts: AccountStore = { live(); store }
@@ -102,16 +138,104 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def updated(user: String,credential: String,enabled: Boolean): Boolean = { live(); users.get(user).fold(false) { known => changed(user,known.copy(credential=credential,enabled=enabled)); true } }
     def retained(name: String): Boolean = { live(); users.exists((id,row) => ImperativePolicy.fold(id)==name || ImperativePolicy.fold(row.login)==name) }
   }
-  def write[A](work: AccountUnit => A): A = alone {
-    val before=archive.kept()
-    val unit=new Writing
+  /** The unit of one owner's mutations ([[OwnerUnit]]): the account unit with the owner's part, over the archive's
+    * rows of receipts, groups and invitations and its operations on the owner's jobs and sources. Every member asks
+    * first whether the unit has ended, as the account unit's do. */
+  private final class Owning(owner: String) extends Writing with OwnerUnit {
+    private def owned: MemoryOwnerRows = { live(); archive.owned }
+    def receipted(request: UUID,digest: String,token: Option[UUID])(execute: => Result): Receipted = owned.receipt(owner,request) match {
+      case Some(stored) => OwnerMutations.bound(stored.digest,digest); Receipted(stored.answered,true,stored.token)
+      case None =>
+        val response=execute
+        owned.record(owner,request,digest,response,token)
+        Receipted(response,false,token)
+    }
+    /** How many steps of this unit are open, one inside another: a step is open while its own work runs, and no
+      * longer when its refusal is asked. The depth of a step is their number while it is open: 1 for a step with
+      * none around it. */
+    private var steps=0
+    /** The failures by which steps of this unit ended and which their refusals did not take, each with the depth of
+      * the step that may still take it: the open step directly around the step that last ended by it. 0: no step
+      * can take it any more, and the unit has ended. In the order in which each last ended a step. */
+    private var remembered=Vector.empty[(Throwable,Int)]
+    override def unnamed: Option[Throwable] = remembered.headOption.map(_._1)
+    /** What the step may change is kept at its start: the archive's own state, and the library's rows by a unit of
+      * the rows inside the unit's, which undoes them when the step throws. A step that throws is undone whole: the
+      * archive's state is put back too, before its refusal is asked. For a refusal that takes the failure the unit
+      * then goes on; any other failure passes on. What is remembered of the failures follows when the step has
+      * ended (`closed`). */
+    def attempt[A](step: => A)(refusal: PartialFunction[Throwable,A]): A = {
+      live()
+      val before=archive.keptWhole()
+      steps+=1
+      val depth=steps
+      val outcome=try Right(rows.unit(step)) catch { case failure: Throwable => Left(failure) }
+      steps-=1
+      outcome match {
+        case Right(answer) => closed(depth,None,false); answer
+        case Left(failure) =>
+          before()
+          // The refusal is asked once whether it takes the failure: one that fails when it is asked has not taken it.
+          val named=try refusal.isDefinedAt(failure) catch { case asking: Throwable => closed(depth,Some(failure),false); throw asking }
+          closed(depth,Some(failure),named)
+          if(named) refusal(failure) else throw failure
+      }
+    }
+    /** The step at `depth` has ended: by returning, or by `failure`, which its refusal took (`named`) or did not.
+      * Of the failures that this step could still take, the one it ended by is remembered no longer as it was: its
+      * refusal took it, or it is this step's own failure now. Every other one can be taken by no step any more. A
+      * failure that this step ended by and did not name is remembered for the step directly around it, or, where
+      * there is none, as one that no step can take. Such a failure has ended the unit. */
+    private def closed(depth: Int,failure: Option[Throwable],named: Boolean): Unit = {
+      remembered=remembered.flatMap { (known,at) =>
+        if(at!=depth) Some((known,at))
+        else if(failure.exists(_ eq known)) None
+        else Some((known,0))
+      }
+      if(!named) failure.foreach(own => remembered:+=((own,depth-1)))
+      if(remembered.exists(_._2==0)) end()
+    }
+    def memberships(user: String): Int = owned.memberships(user)
+    def created(group: UUID,name: String): Unit = owned.create(group,owner,name)
+    // One unit at a time: a group and an invitation that a unit takes have nothing to take.
+    def held(group: UUID): Boolean = owns(group)
+    def owns(group: UUID): Boolean = owned.owner(group).contains(owner)
+    def members(group: UUID): Int = owned.membersOf(group)
+    def invitations(group: UUID): Int = owned.invitationsTo(group)
+    def invited(invitation: UUID,group: UUID,target: String): Unit = owned.invite(invitation,group,target)
+    def invitation(invitation: UUID): Option[UUID] = owned.invitation(invitation,owner)
+    def accepted(invitation: UUID,group: UUID): Unit = owned.accept(invitation,group,owner)
+    def removed(group: UUID,user: String): Unit = owned.remove(group,user)
+    def deleted(group: UUID): Unit = owned.delete(group)
+    def retryJob(job: UUID): Unit = { live(); archive.retryJob(owner,job) }
+    def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult = { live(); archive.retryFailed(owner,request,targetProfile,selectionHash,confirm) }
+    def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = { live(); archive.reindex(owner,request,targetProfile,selectionHash,confirm) }
+    def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = { live(); throw new UnsupportedOperationException(noProfileSwitch) }
+    def purge(source: UUID): Boolean = { live(); archive.purge(owner,source) }
+  }
+  /** One unit that may write, with `view` as its view: `before` puts back what the unit may change of the archive's
+    * own state, the library's rows undo themselves, when its work throws, an activation of it was refused or a
+    * step of it ended by a failure that no step took as its named refusal. */
+  private def unit[U <: Writing,A](before: () => Unit,view: U)(work: U => A): A =
+    // Work that returns while a failure of a step of it is remembered: the first such failure is the unit's.
     // Work that returns after an activation of it was refused: its answer is nobody's, the unit's call raises the
     // store's failure, and nothing of the unit is kept.
-    try rows.unit { val answer=work(unit); if(unit.refused) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(unkept)) else answer } catch {
+    try rows.unit { val answer=work(view); view.unnamed.foreach(failure => throw failure); if(view.refused) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(unkept)) else answer } catch {
       case failure: Throwable => before(); throw failure
-    } finally unit.end()
-  }
+    } finally view.end()
+  def write[A](work: AccountUnit => A): A = alone(unit(archive.kept(),new Writing)(work))
   def read[A](work: AccountReading => A): A = alone { val view=new Reading; try work(view) finally view.end() }
+
+  // OwnerMutations: a unit of an owner's mutations, and the units that only read beside them.
+  def mutate[A](owner: String)(work: OwnerUnit => A): A = alone(unit(archive.keptWhole(),new Owning(owner)) { view => view.mutex(owner); work(view) })
+  /** A unit that only reads in which the caller's credential is judged first, by the unit's reading of the accounts. */
+  private def judging[A](judged: AccountReading => Unit)(read: => A): A = alone { val view=new Reading; try { judged(view); read } finally view.end() }
+  def groups(user: String): GroupsResult = alone(archive.owned.listed(user))
+  def receipt(owner: String,request: UUID): Result = alone(archive.owned.receipt(owner,request).fold(throw OwnerMutations.noReceipt)(_.answered))
+  def retryFailedPlan(owner: String): RetryFailedPlan = alone(archive.retryFailedPlan(owner))
+  def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = judging(judged)(archive.reindexPlan(owner))
+  def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = throw new UnsupportedOperationException(noProfileSwitch)
+  def reindexStatus(owner: String,request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = judging(judged)(archive.reindexStatus(owner,request))
 
   /** The accounts' part of a start's first phase, inside the phase and under the archive's lock: `phase` as one
     * unit, with the library's rows as it found them when it throws. The archive puts back what is its own. A start
@@ -157,6 +281,8 @@ object MemoryAccountUnits {
   val ended = "the in-memory archive's account unit has ended: a view of it is usable until its unit ends"
   /** The refusal of a unit that the work of an open unit begins. */
   val nested = "the in-memory archive runs one account unit at a time: a unit inside a unit"
+  /** The refusal of the profile switch, its plan and its apply. */
+  val noProfileSwitch = "the in-memory archive has no model of an owner's profile switch (the selection its plan names, the rule of one embedding space, the jobs of other profiles that it ends): its plan and its apply are not answered here"
   /** A row of the projection (`ch_users`): what the last start declared, what earlier starts left, disabled, and the
     * imperative accounts that have been active. */
   final case class User(login: String,enabled: Boolean,credential: String)
@@ -171,6 +297,24 @@ object MemoryAccountUnits {
     def targeted(owner: String): Unit
     /** What a unit may change of the archive's own state, kept: the answer puts it back. */
     def kept(): () => Unit
+
+    // ---- for the owner's mutations (OwnerMutations) ----
+
+    /** Everything a unit of an owner's mutations may change of the archive's own state, kept: what `kept` keeps,
+      * the receipts, groups and invitations, and the sources and jobs with what hangs on them. The answer puts it
+      * back. */
+    def keptWhole(): () => Unit
+    /** The archive's rows of receipts, groups and invitations. */
+    def owned: MemoryOwnerRows
+    /** The archive's operations on an owner's jobs and sources, each as [[OwnerUnit]] and [[OwnerMutations]] state
+      * the member of the same name. */
+    def retryJob(owner: String,job: UUID): Unit
+    def retryFailedPlan(owner: String): RetryFailedPlan
+    def retryFailed(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult
+    def reindexPlan(owner: String): OwnerReindexPreview
+    def reindex(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome
+    def reindexStatus(owner: String,request: UUID): ReindexStatusResult
+    def purge(owner: String,source: UUID): Boolean
   }
   /** Settings for a read of the merged directory by a start, which is given the switch and no settings: the directory
     * asks of them only that they are there (the library reads it by the switch alone inside an installation only).

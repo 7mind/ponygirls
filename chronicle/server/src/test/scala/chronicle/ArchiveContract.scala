@@ -207,16 +207,63 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     annotationEpochs(jobId)=annotationEpochs.getOrElse(jobId,0L)+1; waiting(jobId)=(Some(now),Some(false))
     partials.filterInPlace((slot,_) => slot._1!=jobId)
   }
+  /** The owner's retry of one job in a unit of the owner's mutations (OwnerUnit.retryJob): what PostgreSQL refuses
+    * there, in its order (the owner's target executable by this deployment, then Jobs.retry), then `retryJob`. */
+  private def retryOwned(owner: String,jobId: UUID): Unit = {
+    Check(enabled(owner),"unauthorized","owner disabled")
+    val selected=target(owner); catalog.resolve(selected.profile)
+    Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
+    val job=jobs.get(jobId).filter(j => j.claim.owner==owner && !removed(j.claim.sessionId)).getOrElse(throw DomainError("not-found","job not found"))
+    Check(job.claim.revision==headRevision(job.claim),"conflict","job superseded by a newer archive revision")
+    Check(job.claim.profile==selected.profile,"conflict","job superseded by the target model profile")
+    retryJob(jobId)
+  }
+  /** The selection of an owner's bulk retry (RetryFailedJobs): the owner's target, the counts of the jobs of the
+    * owner's sources that are not purged by revision, profile and state, the failed jobs of a current revision at the
+    * target, and the hash that binds an apply to them: of the owner, the target, the owner's indexing epoch and each
+    * of those jobs with its fence, in the order of the jobs' ids. The hash is this archive's own: a caller compares
+    * it and reads nothing of it. */
+  private final case class RetrySelection(profile: String,hash: String,counts: RetryFailedCounts,failed: List[Job])
+  private def retrySelection(owner: String): RetrySelection = {
+    val profile=target(owner).profile
+    val owned=jobs.values.filter(j => j.claim.owner==owner && !removed(j.claim.sessionId)).toList
+    def count(current: Boolean,targeted: Boolean,state: JobState): Long = owned.count(j => (headRevision(j.claim)==j.claim.revision)==current && (j.claim.profile==profile)==targeted && j.state==state).toLong
+    val failed=owned.filter(j => headRevision(j.claim)==j.claim.revision && j.claim.profile==profile && j.state==JobState.Failed).sortBy(_.claim.jobId.toString)
+    val selected=io.circe.Json.arr(failed.map(j => io.circe.Json.arr(io.circe.Json.fromString(j.claim.jobId.toString),io.circe.Json.fromLong(j.claim.fence)))*)
+    val hash=Wire.hash(io.circe.Json.arr(io.circe.Json.fromString("memory-retry-current-failed"),io.circe.Json.fromString(owner),io.circe.Json.fromString(profile),io.circe.Json.fromLong(eligibility(owner)._2),selected).noSpaces)
+    RetrySelection(profile,hash,RetryFailedCounts(count(true,true,JobState.Failed),count(false,true,JobState.Failed),count(true,false,JobState.Failed),count(false,false,JobState.Failed),
+      count(true,true,JobState.Queued),count(true,true,JobState.Running),count(true,true,JobState.Complete)),failed)
+  }
+  /** The writes of a bulk retry: each job queued again as bulk work that waits from `applied`. */
+  private def requeue(failed: List[Job],applied: Instant): Unit = failed.foreach { j =>
+    j.state=JobState.Queued; j.attempts=0; j.until=None; j.consecutive=0; j.range=None; j.claim=j.claim.copy(fence=j.claim.fence+1); j.completed=0; j.total=None
+    annotationEpochs(j.claim.jobId)=annotationEpochs.getOrElse(j.claim.jobId,0L)+1; waiting(j.claim.jobId)=(Some(applied),Some(true))
+  }
   /** The owner's bulk retry (ContractStore.retryFailed; RetryFailedJobs): the same jobs, the same writes. */
   def retryFailed(owner: String): Long = synchronized {
     Check(enabled(owner),"unauthorized","owner disabled"); Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
-    val profile=target(owner).profile; val applied=now
-    val failed=jobs.values.filter(j => j.claim.owner==owner && j.claim.profile==profile && j.state==JobState.Failed && !removed(j.claim.sessionId) && headRevision(j.claim)==j.claim.revision).toList
-    failed.foreach { j =>
-      j.state=JobState.Queued; j.attempts=0; j.until=None; j.consecutive=0; j.range=None; j.claim=j.claim.copy(fence=j.claim.fence+1); j.completed=0; j.total=None
-      annotationEpochs(j.claim.jobId)=annotationEpochs.getOrElse(j.claim.jobId,0L)+1; waiting(j.claim.jobId)=(Some(applied),Some(true))
-    }
+    val failed=retrySelection(owner).failed
+    requeue(failed,now)
     failed.size.toLong
+  }
+  /** OwnerMutations.retryFailedPlan: what PostgreSQL refuses of a plan, in its order, then the selection. */
+  private def retryPlan(owner: String): RetryFailedPlan = {
+    Check(enabled(owner),"unauthorized","owner disabled"); catalog.resolve(target(owner).profile)
+    Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
+    val selection=retrySelection(owner)
+    RetryFailedPlan(selection.profile,selection.hash,selection.counts)
+  }
+  /** OwnerUnit.retryFailed (RetryFailedJobs.apply): what PostgreSQL refuses, in its order; the selection as it is now
+    * against the one asked for; then the bulk retry's writes, and the counts the selection had before them. */
+  private def retryFailedOwned(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult = {
+    Check(enabled(owner),"unauthorized","owner disabled"); catalog.resolve(target(owner).profile)
+    Check(targetProfile!=null && targetProfile.nonEmpty && !targetProfile.contains('\u0000') && java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(targetProfile),"invalid","invalid retry identifier")
+    Check(request!=null && selectionHash!=null && selectionHash.matches("[0-9a-f]{64}") && confirm,"invalid","valid retry hash and explicit confirmation required")
+    Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
+    val selection=retrySelection(owner)
+    Check(selection.profile==targetProfile && selection.hash==selectionHash,"conflict","retry selection changed; preview again")
+    requeue(selection.failed,now)
+    RetryFailedResult(request,selection.profile,selection.failed.size.toLong,selection.counts)
   }
   private def authorized(claim: Claim,prefix: Boolean): Unit =
     Check(valid(claim) && (!prefix || headRevision(claim)==claim.revision),"stale-claim","indexing claim is no longer current")
@@ -383,8 +430,17 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     * earlier starts left, disabled, and the imperative accounts that have been active. The first start, which the
     * archive runs as it is made (below), writes the users `config` declares. */
   private val users=mutable.LinkedHashMap.empty[String,MemoryAccountUnits.User]
-  /** The account units over this archive's state and under its lock, with the rows of the shared account library:
-    * the sessions, the tokens, the fingerprints and the imperative accounts (MemoryAccountUnits). */
+  private val sharing=mutable.Set.empty[(String,String)]
+  /** What the archive keeps of its owners' mutations: the receipts, the groups with their members, the invitations
+    * (MemoryOwnerRows). A membership added or removed advances the security epoch. */
+  private val owned=new MemoryOwnerRows(clock,() => secured())
+  /** The receipts the archive keeps of the owner's requests (ContractStore.receipts). */
+  def receiptsOf(owner: String): Int = synchronized(owned.receiptsOf(owner))
+  /** The end of an invitation the archive keeps (ContractStore.endInvitation). */
+  def invitationEnd(invitation: UUID): Instant = synchronized(owned.end(invitation))
+  /** The archive's units over its state and under its lock: the account units, with the rows of the shared account
+    * library (the sessions, the tokens, the fingerprints and the imperative accounts), and over the same units the
+    * owner's mutations (MemoryAccountUnits). */
   val accounts: MemoryAccountUnits = new MemoryAccountUnits(new MemoryAccountUnits.Archive {
     def monitor: AnyRef = DummyArchive.this
     def users: mutable.LinkedHashMap[String,MemoryAccountUnits.User] = DummyArchive.this.users
@@ -394,8 +450,34 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
       val (rows,epoch,held)=(DummyArchive.this.users.toList,securityEpoch,targets.toMap)
       () => { DummyArchive.this.users.clear(); DummyArchive.this.users++=rows; securityEpoch=epoch; targets.clear(); targets++=held }
     }
+    // Everything a unit of an owner's mutations may change: what every account unit may (`kept`), the owner's rows,
+    // sharing, and the sources and jobs with all that hangs on them, which a retry, a rebuild or a purge writes. A
+    // source and a job are kept as copies, since those operations change them in place; everything else they add
+    // or remove whole. The publications' and the uploads' part is theirs to keep (MemoryPublications, MemoryUploads).
+    def keptWhole(): () => Unit = {
+      val (account,rows,staged,attempts)=(kept(),owned.kept(),publications.kept(),memoryUploads.kept())
+      val held=(sources.toList.map((key,head) => key -> head.copy()),jobs.toList.map((id,job) => id -> job.copy()),waiting.toMap,annotationEpochs.toMap,failedStages.toMap,acceptedWork.toMap,
+        annotationAttempts.toMap,partials.toMap,activeChains.toMap,published.toMap,revisions.toMap,revisionIdentities.toMap,generations.toMap,retired.toSet,retirementQueue.toList,removed.toSet,
+        purgedContent.toMap,rebuilds.toList,sharing.toSet)
+      () => {
+        account(); rows(); staged(); attempts()
+        sources.clear(); sources++=held._1; jobs.clear(); jobs++=held._2; waiting.clear(); waiting++=held._3; annotationEpochs.clear(); annotationEpochs++=held._4
+        failedStages.clear(); failedStages++=held._5; acceptedWork.clear(); acceptedWork++=held._6; annotationAttempts.clear(); annotationAttempts++=held._7
+        partials.clear(); partials++=held._8; activeChains.clear(); activeChains++=held._9; published.clear(); published++=held._10; revisions.clear(); revisions++=held._11
+        revisionIdentities.clear(); revisionIdentities++=held._12; generations.clear(); generations++=held._13; retired.clear(); retired++=held._14
+        retirementQueue.clear(); retirementQueue++=held._15; removed.clear(); removed++=held._16; purgedContent.clear(); purgedContent++=held._17
+        rebuilds.clear(); rebuilds++=held._18; sharing.clear(); sharing++=held._19
+      }
+    }
+    def owned: MemoryOwnerRows = DummyArchive.this.owned
+    def retryJob(owner: String,job: UUID): Unit = retryOwned(owner,job)
+    def retryFailedPlan(owner: String): RetryFailedPlan = retryPlan(owner)
+    def retryFailed(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult = retryFailedOwned(owner,request,targetProfile,selectionHash,confirm)
+    def reindexPlan(owner: String): OwnerReindexPreview = preview(owner)
+    def reindex(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = DummyArchive.this.apply(owner,request,targetProfile,selectionHash,confirm)
+    def reindexStatus(owner: String,request: UUID): ReindexStatusResult = status(owner,request)
+    def purge(owner: String,source: UUID): Boolean = purgeOwned(owner,source)
   },clock)
-  private val sharing=mutable.Set.empty[(String,String)]
   private def enabled(owner: String): Boolean = users.get(owner).exists(_.enabled)
   def leftover(generation: UUID)(body: => Unit): Unit = {
     def label(format: PassageFormat): Unit = synchronized { generations(generation)=generations(generation).copy(format=Some(format)) }
@@ -405,10 +487,12 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   // A membership added or removed, and a user row that changes, advance the security epoch; one that is as it was does not.
   def share(owner: String,reader: String): Unit = synchronized { if(sharing.add((owner,reader))) secured() }
   def revokeSharing(owner: String,reader: String): Unit = synchronized { if(sharing.remove((owner,reader))) secured() }
-  /** Every membership removed at once. Each one removed advances the security epoch, as its revocation does; where
-    * there is none, nothing advances. (PostgreSQL's leg of the run authority empties its table of members by one
-    * TRUNCATE, whose trigger advances the epoch once for the statement, whatever the table held.) */
-  def revokeAllSharing(): Unit = synchronized { val held=sharing.size; sharing.clear(); secured(held) }
+  /** Every membership removed at once: what `share` gave, and the members of every group of the owners' mutations
+    * (MemoryOwnerRows.dissolve), whose groups and invitations stay. Each one removed advances the security epoch, as
+    * its revocation does; where there is none, nothing advances. (PostgreSQL's leg of the run authority empties its
+    * table of members by one TRUNCATE, whose trigger advances the epoch once for the statement, whatever the table
+    * held.) */
+  def revokeAllSharing(): Unit = synchronized { val held=sharing.size; sharing.clear(); secured(held); owned.dissolve() }
   def setEnabled(owner: String,value: Boolean): Unit = synchronized { users.get(owner).filter(_.enabled!=value).foreach { user => users(owner)=user.copy(enabled=value); secured() } }
   /** What a purge leaves for the maintenance: the stored content of the purged sources' revisions, by source, as the
     * number of epochs that held it (`ch_epochs` and their rows; none for a revision outside the epoch layout). */
@@ -437,6 +521,9 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     deleted.foreach { key => revisions.remove(key); revisionIdentities.remove(key) }
     secured(deleted.size)
   }
+  /** The purge of a unit of the owner's mutations (OwnerUnit.purge): whether the source is the owner's, purged or
+    * not; if it is, `purge`. */
+  private def purgeOwned(owner: String,id: UUID): Boolean = sources.exists((key,head) => key._1==owner && head.id==id) && { purge(id); true }
   // What the indexes (MemorySearch) take of this archive's state: each head as the session reads answer of it (the
   // owner's indexing choice, the published view and what a read through it is refused, the session's view as a read
   // charges it, a job as a status read shows it), read once for one read of an index.
@@ -569,8 +656,9 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def liveUploads(owner: String): Int = synchronized(memoryUploads.liveOf(owner))
   /** The end of an attempt's lease, read without the monitor (a unit may be held inside it). */
   def leaseEnd(id: UUID): Option[Instant] = memoryUploads.leaseEnd(id)
-  /** Whether `reader` may read the source (PostgresArchive.visible). */
-  private def readable(h: Head,reader: String): Boolean = !removed(h.id) && enabled(h.owner) && enabled(reader) && (h.owner==reader || sharing((h.owner,reader)))
+  /** Whether `reader` may read the source (PostgresArchive.visible): its owner, a reader the hook `share` gave the
+    * owner's sessions to, and a member of a group that the owner is a member of. */
+  private def readable(h: Head,reader: String): Boolean = !removed(h.id) && enabled(h.owner) && enabled(reader) && (h.owner==reader || sharing((h.owner,reader)) || owned.together(h.owner,reader))
   private def head(reader: String,id: UUID): Head = sources.values.find(h => h.id==id && readable(h,reader)).getOrElse(throw DomainError("not-found","session not found"))
   /** The source's published generation as a reader finds it: none while its owner's indexing is off (SessionReads,
     * ''Views''). The publication itself stays, for when the indexing is on again. */
@@ -821,16 +909,25 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def fail(c: Claim,code: String,stage: IndexingStage): Unit = synchronized(faulted(StoreOperation.Fail)(failed(c,code,Some(stage))))
   private def ownerHeads(owner: String): List[Head] = sources.values.filter(h => h.owner==owner && !removed(h.id)).toList.sortBy(_.id.toString)
   private def ready(h: Head,profile: String): Boolean = published.get(h.id).exists(p => p._1.revision==h.revision && p._3==profile)
+  /** The plan of a rebuild. Its selection is bound to the owner's indexing epoch, as PostgreSQL's is
+    * (ReindexCohort.selection): a plan made before the owner's indexing was turned off or on is no longer the
+    * selection. At epoch 0 the hashed text names no epoch, as PostgreSQL's does not. */
   def preview(owner: String): OwnerReindexPreview = synchronized {
-    Check(enabled(owner),"unauthorized","owner disabled"); Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
+    Check(enabled(owner),"unauthorized","owner disabled")
+    val (allowed,indexingEpoch)=eligibility(owner)
+    Check(allowed,"forbidden","indexing is disabled for this account")
     val current=target(owner); val destination=catalog.preferred
     val heads=ownerHeads(owner)
     val versions=heads.map(h => s"${h.id}:${h.revision}:${published.get(h.id).map(_._1)}")++jobs.values.filter(_.claim.owner==owner).toList.map(j => s"${j.claim}:${j.state}:${j.attempts}:${j.until}:${j.completed}:${j.total}")
-    OwnerReindexPreview(current.profile,destination.profile,Wire.hash(s"$owner:$current:${destination.profile}:"+versions.mkString("|")),heads.size.toLong,0L,heads.size.toLong)
+    val bound=if(indexingEpoch==0) "" else s"indexing-epoch:$indexingEpoch:"
+    OwnerReindexPreview(current.profile,destination.profile,Wire.hash(s"$owner:$current:${destination.profile}:$bound"+versions.mkString("|")),heads.size.toLong,0L,heads.size.toLong)
   }
+  /** The apply of a rebuild, judged in PostgreSQL's order and refused with its texts (ReindexCohort.apply): the
+    * request's validity; the owner enabled; the request id's earlier rebuild, which is answered again whatever the
+    * owner's indexing is by then; and only for a request id that began none the owner's indexing, with the plan. */
   def apply(owner: String,requestId: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = synchronized {
-    Check(confirm && requestId!=null && selectionHash!=null && selectionHash.matches("[0-9a-f]{64}"),"invalid","valid selection and explicit confirmation required")
-    Check(enabled(owner),"unauthorized","owner disabled"); Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
+    Check(confirm && requestId!=null && selectionHash!=null && selectionHash.matches("[0-9a-f]{64}"),"invalid","valid rebuild selection and explicit confirmation required")
+    Check(enabled(owner),"unauthorized","owner disabled")
     rebuilds.get((owner,requestId)) match {
       case Some(replay) =>
         Check(replay.hash==selectionHash && replay.result.targetProfile==targetProfile,"conflict","rebuild request ID bound to another selection")
