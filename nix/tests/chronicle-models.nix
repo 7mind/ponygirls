@@ -126,5 +126,6 @@ assert evaluated.smind.services.chronicle.models.annotation.image == "docker.io/
 assert disabled.smind.services.chronicle.models.annotation.package == null;
 pkgs.runCommandLocal "chronicle-models-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
   python ${./chronicle-model-runtime.py} ${../pkg/chronicle/model-runtime.py} ${lib.last (lib.splitString " " annotation.serviceConfig.ExecStart)} ${lib.last (lib.splitString " " evaluated.systemd.services.chronicle-model-embedding.serviceConfig.ExecStart)}
+  CHRONICLE_EMBEDDING_MANIFEST_MODULE=${../pkg/chronicle/embedding_manifest.py} EMBEDDING_MANIFEST_CASES=${../../shared/retrieval-core/src/test/resources/embedding-manifest-cases.json} python ${./test_embedding_manifest.py} -v
   touch "$out"
 ''
