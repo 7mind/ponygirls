@@ -80,11 +80,29 @@ private[retrieval] object ModelsAnswerExamples {
         if(k%97==0) process.embedded(purpose,Duration.Zero,1.millis,EmbeddingCallEnd.Cancelled)
       }
       List(AnnotationPurpose.Annotation,AnnotationPurpose.McpTest).foreach { purpose =>
-        process.annotated(purpose,(k%2).millis,(900+k).millis,AnnotationCallEnd.Completed(Some(800L+k),Some(120L+k%40)))
+        process.annotated(purpose,(k%2).millis,(900+k).millis,AnnotationCallEnd.Completed(Some(TokenUsage(800L+k,120L+k%40))))
         failed.foreach(code => process.annotated(purpose,Duration.Zero,1.millis,AnnotationCallEnd.Failed(Some(code))))
         if(k%97==0) process.annotated(purpose,Duration.Zero,1.millis,AnnotationCallEnd.Cancelled)
       }
       process.write(readings,at,index(5812000,at%300))
+    }
+  }
+
+  /** Calls of the annotation model in the minutes `from` to `until`, both purposes, by a fixed pattern of the
+    * minute's number. Most completed calls report their tokens; now and then one completes without (a provider that
+    * sent no usage), and in the minutes of every seventh point of five minutes none reports any: such a point has
+    * completed calls and no call with usage. */
+  private def annotations(f: PlaneFixture,readings: ModelReadings,from: Long,until: Long): Unit = {
+    val process=f.process(writer)
+    (from until until).foreach { at =>
+      val k=Math.floorMod(at,1000L).toInt
+      val silent=Math.floorMod(Math.floorDiv(at,5L),7L)==3L
+      def completed(n: Int): AnnotationCallEnd =
+        if(silent || (k+n)%4==0) AnnotationCallEnd.Completed(None) else AnnotationCallEnd.Completed(Some(TokenUsage(700L+(k*13+n*29)%900,90L+(k*7+n*11)%60)))
+      (0 until 1+k%3).foreach(n => process.annotated(AnnotationPurpose.Annotation,(k%2).millis,(800+(k*17+n*31)%1500).millis,completed(n)))
+      if(k%6==0) process.annotated(AnnotationPurpose.McpTest,Duration.Zero,(300+k%200).millis,completed(2))
+      if(k%53==0) process.annotated(AnnotationPurpose.Annotation,Duration.Zero,2.seconds,AnnotationCallEnd.Failed(Some("model-timeout")))
+      process.write(readings,at,index(5812101,0))
     }
   }
 
@@ -134,6 +152,8 @@ private[retrieval] object ModelsAnswerExamples {
       f.adopt(wide33,Reported,Instant.ofEpochSecond((hour-100)*3600L+300)); f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z"))
       settledTraffic(f,hour-170,hour,_ => true)
     }),
+    // The annotation model alone, with completed calls that reported no tokens: fewer calls with usage than completed ones.
+    Example("history/24h-annotation-usage-partial",past(HistoryRange.Day)(f => f.unit(annotations(f,_,minute-1450,minute)))),
     Example("history/24h-largest",past(HistoryRange.Day)(everything)))
 
   /** The example answers as `backend` gives them, in the file's form: an object of the names in their order, each
