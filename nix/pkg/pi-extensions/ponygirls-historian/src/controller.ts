@@ -13,7 +13,7 @@ import { journalOf, type ScopedSettingsScope } from '@ponygirls/pi-settings';
 import type { HistorianSettingsSnapshot } from './scoped-values.ts';
 import { ProjectSettings, type ProjectApplyResult, type ScopedApplyResult } from './project-settings.ts';
 import { ConfigurationFence, type ConfigurationObservation } from './configuration-fence.ts';
-import { acquireSessionLock, JournalStore, LockHeld } from './store.ts';
+import { acquireSessionLock, JournalStore, LockHeld, type JournalReader } from './store.ts';
 import { JournalEntries } from './journal-entries.ts';
 import { HistorianWorker, OBJECTIVE_VERSION } from './worker.ts';
 import { WorkerFailure, type AttemptFinish, type AttemptSummary, type FailureCode } from './attempt.ts';
@@ -576,6 +576,18 @@ export class HistorianController {
     return this.working === null ? 'idle' : 'working';
   }
   journal(): string { return this.open().render(); }
+  /** The project's journal as this session has it open, for a reader of its episodes; null while the project has none. Nothing is opened or created for a reader. */
+  journalReader(): JournalReader | null {
+    if (this.store !== null) return this.store;
+    if (!existsSync(join(this.directory, 'journal.sqlite'))) return null;
+    throw new Error("the project journal is not open in this session; the Historian's status reports why");
+  }
+  /** Whether the journal is offered to the model: Historian is on for this session, or the project's journal has an episode. */
+  recallOffered(): boolean {
+    if (this.store !== null && this.store.hasEpisode()) return true;
+    // A configuration that cannot be read is the status's to report: without an episode the journal is not offered then.
+    try { return this.effective().enabled; } catch { return false; }
+  }
   async dispose(): Promise<void> {
     this.disposed = true; this.projectSettings.dispose(); if (this.timer !== null) clearTimeout(this.timer); this.timer = null;
     this.unsubscribe?.(); this.unsubscribe = null; this.request?.abort(); this.uploadRequest?.abort();

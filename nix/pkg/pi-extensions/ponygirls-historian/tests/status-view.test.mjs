@@ -48,6 +48,7 @@ async function extensionFixture(t) {
   registerHistorian({
     on(name, handler) { handlers.set(name, handler); },
     registerCommand(name, command) { commands.set(name, command); },
+    registerTool() {},
     appendEntry(type, data) { manager.appendCustomEntry(type, data); },
     events: { emit() {}, on: () => () => {} },
   });
