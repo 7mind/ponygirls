@@ -22,6 +22,8 @@ spec.loader.exec_module(runtime)
 emitted_config = json.loads(Path(sys.argv.pop(1)).read_text()) if len(sys.argv) > 1 else None
 emitted_embedding_config = json.loads(Path(sys.argv.pop(1)).read_text()) if len(sys.argv) > 1 else None
 emitted_manifest_id = sys.argv.pop(1) if len(sys.argv) > 1 else None
+# Embedding roles of the native backend, in the order of the check's command.
+emitted_native_embedding_configs = [json.loads(Path(sys.argv.pop(1)).read_text()) for _ in sys.argv[1:]]
 middleware_path = Path(emitted_embedding_config["manifest"]["middleware"]) if emitted_embedding_config is not None else Path(runtime.__file__).with_name("embedding_manifest.py")
 
 
@@ -488,7 +490,6 @@ class ContainerTests(unittest.TestCase):
         self.assertTrue(document["revision"].startswith(emitted_embedding_config["weights"]["revision"] + ":chronicle-vllm-profile-v1:"))
         self.assertEqual((document["details"]["name"], document["details"]["pooling"], document["details"]["nativeDimensions"], document["details"]["matryoshka"]),
                          ("Example embedding model", "mean", 2048, [2048, 1024]))
-        self.assertEqual(document["details"]["runtime"], emitted_embedding_config["image"])
         arguments, environment = runtime.manifest_launch(emitted_embedding_config, emitted_embedding_config["weights"])
         self.assertEqual(arguments, ["--middleware", "embedding_manifest.Serving", "--hf-overrides", '{"embedding_size": 2048, "matryoshka_dimensions": [2048]}'])
         self.assertEqual(environment["CHRONICLE_EMBEDDING_MANIFEST"], named["document"])
@@ -501,6 +502,16 @@ class ContainerTests(unittest.TestCase):
         command = runtime.container_command(emitted_embedding_config, "/store/runtime.json", 12345, 12346, [44, 303], "/run/model/credentials")
         for path in (named["document"], named["middleware"]):
             self.assertIn(f"{path}:{path}:ro", command)
+
+    @unittest.skipIf(emitted_config is None, "Nix-emitted configuration only available in Nix check")
+    def test_nix_manifest_states_the_runtime_text_its_role_configures_and_no_details_text_holds_a_store_path(self):
+        stated = []
+        for emitted in (emitted_embedding_config, *emitted_native_embedding_configs):
+            details = runtime.checked_manifest(emitted, emitted["weights"])[1].document["details"]
+            for name, text in details.items():
+                self.assertNotIn("/nix/store", str(text), name)
+            stated.append((emitted["image"] is None, details["runtime"]))
+        self.assertEqual(stated, [(False, "vLLM 0.29.0 in its official image"), (True, "vLLM 0.34.0"), (True, "vLLM 0.34.0 of chronicle-embedding-runtime")])
 
 
 class ServedManifestReadinessTests(unittest.TestCase):
