@@ -40,6 +40,17 @@ error with its `notice`. The dashboard's list status ends with the effective mod
 an unavailable explicit mode is refused before any request. As for every
 retrieval, a defaulted query opened from a URL waits for Search.
 
+The dashboard's Search view (`#/search?query=…`) takes the same expression and
+shows its results as cards; the List | Cards switch of both views carries the
+applied expression between them. It selects the mode by the rules above and words
+the notice, the pending note and the refusal as the list does. A retrieval asks for
+one page of `GetCapabilities.maxListLimit` hits there (the list asks for 25 at
+most), and the line above the cards reads `Mode <mode> (default) · <n> artifacts
+in the candidate window of <ranking limit>` or `Mode <mode> (default) · <n> exact
+matches` by the page's count scope, with `(chosen)` when the expression names the
+mode. An expression that selects `catalogue` is listed as cards in catalogue pages;
+the empty expression requests nothing in this view.
+
 | Expression | Capabilities / server answer | Effective mode |
 | --- | --- | --- |
 | `quarterly report` | hybrid offered | `hybrid` |

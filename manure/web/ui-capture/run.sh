@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Manure UI capture harness entry point. Run INSIDE the pinned chronicle shell:
 #   nix develop .#chronicle --command bash manure/web/ui-capture/run.sh /abs/output/dir [capture.py options]
-# Starts a private PostgreSQL cluster + the JVM Manure server on ephemeral ports,
+# Starts a private PostgreSQL cluster + the Manure server (JVM assembly, or a native executable named by
+# MANURE_UI_CAPTURE_SERVER_ELF) on ephemeral ports,
 # seeds synthetic data, drives pinned Chromium via playwright-core, writes PNGs.
 # NOT wired into any build, check or test run.
 set -euo pipefail
@@ -9,6 +10,8 @@ cd "$(dirname "$0")/../../.."
 [[ $# -ge 1 && $1 = /* ]] || { echo 'usage: run.sh /absolute/output/dir [--count N] [--scenes a,b] [--timeout S]' >&2; exit 2; }
 : "${POSTGRES_HOME:?run inside nix develop .#chronicle}"
 : "${JAVA_HOME:?run inside nix develop .#chronicle}"
+elf=${MANURE_UI_CAPTURE_SERVER_ELF:-}
+[[ -z $elf || ( $elf = /* && -x $elf ) ]] || { echo 'MANURE_UI_CAPTURE_SERVER_ELF must be an absolute executable' >&2; exit 2; }
 unset MANURE_URL MANURE_URL_FILE MANURE_TOKEN MANURE_TOKEN_FILE MANURE_CACHE_DIR MANURE_ALLOW_INSECURE_HTTP
 
 # 1. pinned browser tooling (same descriptor the acceptance runner uses)
@@ -21,13 +24,17 @@ for key in ('MANURE_PLAYWRIGHT_CORE_PATH','MANURE_CHROMIUM_BIN','FONTCONFIG_FILE
 PY
 )"
 
-# 2. server jar (JVM assembly), built once unless an explicit jar is given
-jar=${MANURE_UI_CAPTURE_SERVER_JAR:-$PWD/manure/backend/target/manure-server.jar}
-if [[ ! -f $jar ]]; then
-  echo "[run.sh] building $jar (sbt manureServer/assembly)"
-  bash scripts/backend-sbt.sh 'manureServer/assembly'
+# 2. server: the named native executable, or the jar (JVM assembly), built once unless an explicit jar is given
+if [[ -n $elf ]]; then
+  export MANURE_TEST_SERVER_COMMAND_JSON="$(python3 -c 'import json,sys;print(json.dumps([sys.argv[1]]))' "$elf")"
+else
+  jar=${MANURE_UI_CAPTURE_SERVER_JAR:-$PWD/manure/backend/target/manure-server.jar}
+  if [[ ! -f $jar ]]; then
+    echo "[run.sh] building $jar (sbt manureServer/assembly)"
+    bash scripts/backend-sbt.sh 'manureServer/assembly'
+  fi
+  export MANURE_TEST_SERVER_COMMAND_JSON="$(python3 -c 'import json,sys;print(json.dumps([sys.argv[1],"--enable-native-access=ALL-UNNAMED","-jar",sys.argv[2]]))' "$JAVA_HOME/bin/java" "$jar")"
 fi
-export MANURE_TEST_SERVER_COMMAND_JSON="$(python3 -c 'import json,sys;print(json.dumps([sys.argv[1],"--enable-native-access=ALL-UNNAMED","-jar",sys.argv[2]]))' "$JAVA_HOME/bin/java" "$jar")"
 
 # 3. viewer assets: pinned nix build of the viewer package unless given
 if [[ -z ${MANURE_TEST_VIEWER_DIR:-} ]]; then
@@ -50,9 +57,12 @@ printf '%s\n' manure-ui-capture-disposable-password > "$base/password"; chmod 60
 export MANURE_TEST_JDBC_URL="jdbc:postgresql://127.0.0.1:$port/postgres" MANURE_TEST_JDBC_USER=postgres \
        MANURE_TEST_JDBC_PASSWORD_FILE="$base/password" MANURE_TEST_ALLOW_CREATEDB=1
 
-# 5. POSIX helper library for the JVM server
-cc -std=c11 -fPIC -shared -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" manure/server/src/main/c/posix_native.c -o "$base/libmanure_posix.so"
-export MANURE_POSIX_LIBRARY="$base/libmanure_posix.so"
+# 5. POSIX helper library for the JVM server (the native executable links it)
+unset MANURE_POSIX_LIBRARY
+if [[ -z $elf ]]; then
+  cc -std=c11 -fPIC -shared -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" manure/server/src/main/c/posix_native.c -o "$base/libmanure_posix.so"
+  export MANURE_POSIX_LIBRARY="$base/libmanure_posix.so"
+fi
 
 export PYTHONPATH="$PWD/manure:$PWD/manure/tests:$PWD/manure/web/ui-capture${PYTHONPATH:+:$PYTHONPATH}"
 echo "[run.sh] uptime load: $(cut -d' ' -f1-3 /proc/loadavg)"

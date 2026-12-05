@@ -1,9 +1,11 @@
 # Why every answer carries a long `diagnostics` list, and what it costs
 
-Status: 2026-12-04, a finding (decision Q418). No patch to pi or to an extension follows from it without a
-further decision. The session it was measured on is private: this file gives counts, sizes, timings and field
-names only. The scripts that produced every figure are beside it in
-`20261204-2220-pi-thinking-drop-diagnostics/`; each takes a session file as its argument and prints numbers only.
+Status: 2026-12-05. Sections 1 to 7 are the finding of 2026-12-04 (decision Q418). The owner then chose option A
+of section 6 (decision Q419); section 8 says what was built, on what evidence, and what a live check still has
+to show. No patch to pi follows from the finding without a further decision. The session it was measured on is
+private: this file gives counts, sizes, timings and field names only. The scripts that produced every figure
+are beside it in `20261204-2220-pi-thinking-drop-diagnostics/`; each takes a session file as its argument and
+prints numbers only.
 
 ## Short answer
 
@@ -122,11 +124,121 @@ change and the only one that leaves both the journal and the upload as they are.
 
 ## 7. Not established
 
-- The rule of option A is checked against one request. The API also removes "the rest of that turn's
-  consecutive thinking blocks"; the session's final state did not distinguish that from the rule.
+- The rule of option A was checked against one request when this was written; section 8.1 holds the check
+  against every recorded request. The API also removes "the rest of that turn's consecutive thinking blocks";
+  the recorded reports do not distinguish that from the rule.
 - Whether stripping stale blocks on the client changes the API's cache behaviour. The documentation says that
-  removed blocks count no input tokens; it does not say how they enter a cache key.
-- 19 rises of the count with no batch of edits, compaction, thread resend or list-less answer before them.
+  removed blocks count no input tokens; it does not say how they enter a cache key. Whether the API binds a
+  block to the conversation as it was sent or as it was shown to the model is not said either. Both wait for
+  the live check of section 8.3.
+- 19 rises of the count with no batch of edits, compaction, thread resend or list-less answer before them
+  (section 8.1 groups what the rule misses into 35 events and says what stood before them; their mechanism is
+  still not established).
 - The cost of the lists inside the handlers themselves (hashing, serialising) was not measured, only the copy.
 - Everything was measured on one session; the shares depend on how often context-archive runs and on how much
   the model thinks.
+
+## 8. What was built (decision Q419, option A)
+
+The owner chose option A. `ponygirls-context-archive` now leaves stale thinking blocks out of the requests while
+the archive is ON: `src/stale-thinking.ts`, called from a handler of pi's `context_with_system` event with the
+branch that the extension's `context` handler of the same request read (the README of the extension describes
+it). The request gets copies of the answers concerned; nothing of the session and no message object of the
+request is written to.
+
+The rule, as built:
+
+- An answer's thinking blocks are stale when, on the branch from the first kept entry of the latest compaction
+  on, (1) a context edit after the answer replaced a message entry before it, (2) a compaction came after it, or
+  (3) the answer itself or a later answer carries the API's report of a dropped thinking block.
+- Never touched: whatever follows the last message that is no answer, tool result or system message (the turn in
+  progress), and the last answer; answers of another API than `anthropic-messages`; an answer that would be left
+  with neither a tool call nor text; a thinking item that is neither signed nor redacted; an answer that
+  another handler has made something other than plain data.
+
+### 8.1 Why this rule: the replay
+
+`replay.mjs`, `replay2.mjs` and `replay3.mjs` (beside this file; numbers only) run through the recorded session
+answer by answer, with the context of each request as pi projects it. A thinking block is counted as pi sends
+one: a redacted item or one with a signature.
+
+- **Clauses 1 and 2 against the recorded reports** (7,050 answers with a report; nothing was stripped when they
+  were recorded): the rule gives exactly the reported number at 85.0% of the answers (89.5% of the 6,683
+  through the gateway provider, 8 of the 367 through the direct one) and is above it at 24, by one. "An edit of the
+  answer's own entry also counts" is above the report at 242 answers, so it does not count.
+- **What the two clauses miss**: 5.0% of the recorded entries, in 42 runs of answers (20 through the gateway,
+  22 through the direct provider) that begin at 35 events. Before 29 of the runs stands a mid-conversation
+  system message, before 33 a state entry of Cuckoo, before 17 a custom message, before 12 an answer without a
+  report (an answer inside a message thread of the direct provider); a run can have several of these. "A
+  system message makes every earlier block stale" closes most of the gap (0.4% left) but is above the report at
+  336 answers, so it is no rule either. Clause 3 covers all of these, one request late.
+- **The turn in progress** (`replay.mjs`, the blocks left in a request judged by clauses 1 and 2 alone): with
+  "everything after the last user message" 29.5% of the entries would remain, because a turn in that sense is
+  long here (median 7 answers, 99th percentile 465, longest 988). With "after the last message that is neither
+  an answer nor a tool result" 0.3% remain.
+- **Clause 3 against "only a block whose own answer carries a report"** (`replay2.mjs`, judged by the model
+  described below the table): 3.8% of the entries remain with the narrower clause and 0.4% with clause 3, and
+  clause 3 shows the model more blocks (23.5 against 21.7 per request on average). With the narrower clause a
+  stale block that clauses 1 and 2 do not know stays in the requests, so every later answer carries a report
+  and loses its own block when its turn ends.
+
+The function as built, run over the session as if it had been active from the start (each answer's report
+replaced by the report the replay predicts):
+
+| | recorded | with the change |
+|---|---|---|
+| report entries stored | 1,054,566 | 4,923 (0.47%) |
+| answers without any entry, of the 7,050 | 0 | 5,659 (80.3%) |
+| entries per answer: median, 90th, 99th percentile, most | 156, 314, 423, 463 | 0, 1, 12, 99 |
+| thinking blocks uploaded per request, median | 171 | 9 |
+| thinking blocks the model is shown per request: mean, median | 27.2, 12 | 23.4, 8 |
+| one call of the function: median, 90th percentile (three runs, loaded host) | | 0.24 to 0.56 ms, 0.6 to 1.2 ms |
+
+The replay judges the blocks left in a request by a model of the API: a block is dropped when the rule's first
+two clauses say so, when it stood before one of the 35 events, or when the conversation as sent before it is
+no longer the one it was created in (the stricter of the two readings named in section 7). Without stripping,
+that model gives the recorded number at 97.3% of the answers. The function decides as the simulation of
+`replay2.mjs` at every request but those after a compaction: there the kept tail stands after the summary
+message, is the turn in progress, and keeps its blocks (429 of the answer-requests).
+
+### 8.2 Other causes of stale blocks met on the way (nothing was changed for them)
+
+Read from the code named; they fit the 35 events of section 8.1 (33 of the 42 runs begin after a state entry of
+Cuckoo, 29 after a mid-conversation system message), but none was measured by itself.
+
+- pi, `ExtensionRunner.emitContext` (`restoreSystemMessages`): when a `context` handler returns a list that does
+  not hold the very same message objects, pi replaces every mid-conversation system message by one leading
+  system message. A request in which some handler changes a message for the first time, or for the first time
+  no longer does, therefore differs from the one before it from its start.
+- Extensions of this repository whose `context` handlers return such a list:
+  - Cuckoo replaces the text of an inquiry message once its checkpoint is closed;
+  - the inbox leaves out a notice once a later notice of the same item exists or the item was read, and index
+    messages that do not belong to the session;
+  - blabber withholds search results of another membership and leaves out notices and other accounts' batches.
+- The direct Anthropic provider with message threads: an answer inside a thread carries no report, and a full
+  resend carries one for every block (upstream #12098).
+
+### 8.3 The live check
+
+Still to come after the change is active in real sessions: `live-check.py <session.jsonl> <ISO time of the
+activation>` prints, for the answers before and after that moment, the share with a report and the entries per
+answer (both should fall to near nothing), the share with a thinking block (should not fall: a fall would mean
+that the API switches thinking off for requests whose earlier answers lack their blocks), the cached share of
+the input (should not fall beyond the first requests) and the share that ended in an error. On the recorded
+session, all of it "before": 90.5% of the answers with a report, 135 entries per answer on average, a thinking
+block on 57.7% of the answers, 90.2% of the input read from the cache.
+
+`/context-archive off` switches the stripping off with the archive.
+
+### 8.4 How it was checked, and what is left
+
+- Tests of the extension (150 in all): the function against a plain scan of the whole branch on generated
+  sessions, on frozen input; the handlers through pi's own runner and a scripted provider.
+- A review by a second model family reproduced five defects of the first version through pi's runner and the
+  Anthropic payload, and four further differences after the first corrections; the last four were corrected and
+  then checked with the reviewer's own script, not in a further review round.
+- Left, stated in the README or here: a stripped answer is copied by its enumerable own properties, read once;
+  a branch handed over by the `context` handler and not taken (pi skipped the second handler) is used by the
+  next request if pi skips that request's `context` handler too, which needs another extension's message object
+  with a throwing accessor in both requests.
+- The replay is one session and a model of the API. Section 8.3 is what turns it into an observation.
