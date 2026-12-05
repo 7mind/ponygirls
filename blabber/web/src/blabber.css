@@ -302,6 +302,11 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 .step-title { font-size: var(--text-md); font-weight: var(--weight-semibold); }
 .step-title::before { counter-increment: step; content: counter(step) ". "; color: var(--accent); }
 
+/* ── Dialogs ────────────────────────────────────────────────────────────── */
+/* A room id has up to 63 characters: a heading or a sentence of a dialog that names one breaks inside it, so that the
+ * dialog is not wider inside than its box and the id is read whole (the account module's dialogs: account.css). */
+.dialog { overflow-wrap: anywhere; }
+
 /* ── Page shell ─────────────────────────────────────────────────────────── */
 #root { display: contents; }
 .bb-room-main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
