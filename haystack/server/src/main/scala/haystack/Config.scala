@@ -6,12 +6,30 @@ import haystack.retrieval.ProjectionPolicy
 import ponygirls.auth.IndexingPolicy
 import ponygirls.clickhouse.{ClickHouseWait,Endpoint}
 import ponygirls.runtime.{DatabaseWait,JdbcConfig,JdbcLimits,JdbcPoolSizing}
-import ponygirls.retrieval.EmbeddingEndpoint
+import ponygirls.retrieval.{EmbeddingEndpoint,EmbeddingManifest,EmbeddingSpace,EmbeddingTransport,HttpEmbeddingService}
 import io.circe.{Json,HCursor}
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
 
-final case class RetrievalConfig(policy:ProjectionPolicy,embedding:Option[EmbeddingEndpoint],maxConcurrent:Int,maxQueued:Int,batchSize:Int)
+/** The block `retrieval.embedding`: how the embedding operation is reached and bounded, and which of the two kinds of
+  * identity the server's embedding service has (`ponygirls.retrieval.EmbeddingService`). The block's keys decide the
+  * kind ([[Config.IdentityKeys]], [[Config.ManifestUrlKey]]); one kind never stands in for the other. */
+enum EmbeddingConfig {
+  /** A declared identity: the block states every member of the embedding space. `endpoint` reaches the operation and
+    * states that space, which is within a manifest's bounds (`EmbeddingManifest.validate`). */
+  case Declared(endpoint:EmbeddingEndpoint)
+  /** A reported identity: the block states no member of the space, and `manifestUrl` is where the embedding service
+    * publishes its manifest. `transport` reaches the operation. What the space is, a start learns from the service. */
+  case Reported(transport:EmbeddingTransport,manifestUrl:String)
+}
+final case class RetrievalConfig(policy:ProjectionPolicy,embedding:Option[EmbeddingConfig],maxConcurrent:Int,maxQueued:Int,batchSize:Int) {
+  /** The check of an embedding space against the rest of the configuration: a chunk of the corpus policy's greatest
+    * size with the space's document prefix before it is an input within `maxInputBytes`, the bound of the embedding
+    * operation, else the configuration fault of every invalid configuration. Of a declared space it is made where
+    * the configuration is read, of a reported one by the start that learns it. */
+  def fits(space:EmbeddingSpace,maxInputBytes:Int):Unit=
+    if(policy.maxChunkBytes+space.documentPrefix.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>maxInputBytes)Config.fail()
+}
 /** The section `database`: a PostgreSQL database, how long a start waits for it and the process's pool. */
 final case class PostgresqlConfig(database:JdbcConfig,startWait:FiniteDuration,pool:JdbcPoolSizing)
 /** The section `clickhouse`: the HTTP interface of a ClickHouse server, the database on it, which must exist, who asks,
@@ -33,11 +51,19 @@ object Config {
   /** The members of the section `clickhouse`: a member it does not have is refused, since a misspelt optional one
     * would otherwise be a server without its password or with another start wait than was written. */
   private val ClickHouseMembers=Set("url","database","user","passwordFile","startWaitMs")
+  /** The keys of `retrieval.embedding` that state the identity of a declared embedding service: the members of the
+    * embedding space. A block that has any of them is of the declared kind and has all of them. */
+  val IdentityKeys=Vector("model","revision","dimensions","sendDimensions","queryPrefix","documentPrefix","normalization")
+  /** The key of `retrieval.embedding` that makes the block of the reported kind: where the service publishes its manifest. */
+  val ManifestUrlKey="manifestUrl"
+  /** What a block is told that has the key of the reported kind beside a key of the declared one, or neither: the
+    * keys, and no value. */
+  val EmbeddingKindRefused=s"retrieval.embedding has either $ManifestUrlKey or all of ${IdentityKeys.mkString(", ")}: never both and never neither"
   /** Design §6.2 defaults of members that `auth.accounts` may omit. */
   private val DefaultRequireApproval=true
   private val DefaultMaxUsers=100
   private val DefaultEnrollmentTtlSeconds=86400L
-  private def fail():Nothing=throw Fault("config","invalid service configuration")
+  private[haystack] def fail():Nothing=throw Fault("config","invalid service configuration")
   private def expand(raw:String):String={
     val prefix="$CREDENTIALS_DIRECTORY/"
     if(!raw.startsWith(prefix))raw
@@ -102,17 +128,30 @@ object Config {
     val r=child(c,"retrieval")
     val policy=ProjectionPolicy(get[String](r,"policy"),get[Boolean](r,"includeMetadata"),get[Vector[String]](r,"approvedFieldPrefixes"),number[Int](r,"maxChunkBytes"))
     val embedding=get[Option[Json]](r,"embedding").map {raw=>val e=raw.hcursor
-      EmbeddingEndpoint(get[String](e,"operationUrl"),get[String](e,"model"),get[String](e,"revision"),number[Int](e,"dimensions"),get[Boolean](e,"sendDimensions"),get[String](e,"documentPrefix"),get[String](e,"queryPrefix"),get[String](e,"normalization"),expand(get[String](e,"credentialFile")),duration(e,"deadlineMs"),number[Int](e,"maxResponseBytes"),number[Int](e,"maxBatch"),number[Int](e,"maxInputBytes"),number[Int](e,"maxRequestBytes"))
+      val declared=IdentityKeys.exists(key=>e.downField(key).succeeded)
+      if(e.downField(ManifestUrlKey).succeeded==declared)throw Fault("config",EmbeddingKindRefused)
+      val transport=EmbeddingTransport(get[String](e,"operationUrl"),expand(get[String](e,"credentialFile")),duration(e,"deadlineMs"),number[Int](e,"maxResponseBytes"),number[Int](e,"maxBatch"),number[Int](e,"maxInputBytes"),number[Int](e,"maxRequestBytes"))
+      if(declared)EmbeddingConfig.Declared(transport.endpoint(EmbeddingSpace(get[String](e,"model"),get[String](e,"revision"),number[Int](e,"dimensions"),get[Boolean](e,"sendDimensions"),get[String](e,"queryPrefix"),get[String](e,"documentPrefix"),get[String](e,"normalization"))))
+      else EmbeddingConfig.Reported(transport,get[String](e,ManifestUrlKey))
     }
-    embedding.foreach(_.validate())
+    // What the embedding service of the block refuses where it is constructed, refused here by the shared code's own
+    // checks and under its codes, so that `check-config` tells what a start would: an endpoint or a transport outside
+    // its bounds, a declared space outside a manifest's, and a manifest URL that is no full HTTP URL or not of the
+    // operation's origin.
+    embedding.foreach {
+      case EmbeddingConfig.Declared(endpoint)=>endpoint.validate();EmbeddingManifest(endpoint.space,None).validate()
+      case EmbeddingConfig.Reported(transport,manifestUrl)=>HttpEmbeddingService.check(transport,manifestUrl)
+    }
     val concurrent=number[Int](r,"maxConcurrent");val queued=number[Int](r,"maxQueued");val batch=number[Int](r,"batchSize")
     if(concurrent<1||concurrent>32||queued<0||queued>1024||batch<1||batch>1024)fail()
-    embedding.foreach { e=>
-      if(batch>e.maxBatch || policy.maxChunkBytes+e.documentPrefix.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>e.maxInputBytes)fail()
+    val retrieval=RetrievalConfig(policy,embedding,concurrent,queued,batch)
+    embedding.foreach {
+      case EmbeddingConfig.Declared(endpoint)=>if(batch>endpoint.maxBatch)fail();retrieval.fits(endpoint.space,endpoint.maxInputBytes)
+      case EmbeddingConfig.Reported(transport,_)=>if(batch>transport.maxBatch)fail()
     }
     val host=get[String](c,"listenHost");val port=number[Int](c,"listenPort");val reload=number[Int](c,"authReloadMs")
     if(host.isEmpty||port<1||port>65535||reload<100||reload>60000)fail()
     val indexingPolicy=IndexingPolicy.decode(c).fold(_=>fail(),identity)
-    Config(host,port,get[Option[String]](c,"webRoot").map(Path.of(_)),reload,auth,store,postgresql,clickhouse,RetrievalConfig(policy,embedding,concurrent,queued,batch),indexingPolicy)
+    Config(host,port,get[Option[String]](c,"webRoot").map(Path.of(_)),reload,auth,store,postgresql,clickhouse,retrieval,indexingPolicy)
   }
 }
