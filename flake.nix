@@ -425,7 +425,7 @@
             python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"
             test "$status" -eq 0
             cd ..
-            node --input-type=module -e 'import { openSearchIndex } from "@ponygirls/pi-search"; const index = openSearchIndex({ path: null }); index.put({ key: "k", digest: "d", text: "HTTPServer" }); if (index.words("server", { kind: "all" }, { limit: 1, offset: 0 }).total !== 1) throw new Error("Compiled search import failed")'
+            node --input-type=module -e 'import { openSearchIndex } from "@ponygirls/pi-search"; const index = openSearchIndex({ directory: null }); index.put({ key: "k", digest: "d", text: "HTTPServer" }); if (index.words("server", { kind: "all" }, { limit: 1, offset: 0 }).total !== 1) throw new Error("Compiled search import failed")'
           '';
           ponygirls-model-picker = pkgs.runCommand "ponygirls-model-picker-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
