@@ -152,6 +152,26 @@ test('a failed Chronicle settings read is reported; `project on` is not a comman
   assert.equal(notices.length, 2);
 });
 
+test('`Enable uploads` in the Chronicle settings dialog switches uploads on and asks nothing more', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'historian-dialog-enable-'));
+  const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = directory;
+  const handlers = new Map(), header = {}, notices = [], asked = []; let command;
+  extension({ registerCommand(_name, spec) { command = spec; }, on(name, handler) { handlers.set(name, handler); }, events: { emit() {}, on: () => () => {} }, appendEntry() {} });
+  const unexpected = kind => () => { throw new Error(`Unexpected ${kind}`); };
+  const ctx = { cwd: directory, mode: 'tui', hasUI: true, isProjectTrusted: () => false,
+    sessionManager: { getSessionId: () => 'dialog-root', getHeader: () => header, getEntryCount: () => 0, getEntries: () => [] }, modelRegistry: {},
+    ui: { notify(value) { notices.push(value); }, setWidget() {}, async select(title, options) { asked.push({ title, options }); return 'Enable uploads'; }, custom: unexpected('pane'), input: unexpected('input'), confirm: unexpected('confirmation') } };
+  t.after(async () => { await handlers.get('session_shutdown')(); if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous; rmSync(directory, { recursive: true, force: true }); });
+  const token = join(directory, 'token'); writeFileSync(token, 'synthetic-secret-'.repeat(4), { mode: 0o600 });
+  const preferences = new ChroniclePreferences(join(directory, 'historian-chronicle.json'));
+  preferences.update(() => ({ enabled: false, endpoint: 'https://chronicle.example', tokenFile: token, collectorNamespace: 'fixture', tokenHash: null }));
+  await handlers.get('session_start')({}, ctx);
+  await command.handler('chronicle settings', ctx);
+  assert.deepEqual(asked, [{ title: 'Chronicle upload — private global settings', options: ['Cancel', 'Configure destination (saves OFF)', 'Enable uploads', 'Retry stopped uploads'] }]);
+  assert.deepEqual([preferences.read().enabled, /^[a-f0-9]{64}$/.test(preferences.read().tokenHash)], [true, true]);
+  assert.equal(notices.length, 1); assert.match(notices[0], /^Chronicle upload: ON /);
+});
+
 test('ordinary Historian capture ON does not enable Chronicle upload or read an unconfigured token', async t => {
   const { controller, publish, token, received } = await fixture(t);
   unlinkSync(token); await publish('local'); await controller.reconcile();

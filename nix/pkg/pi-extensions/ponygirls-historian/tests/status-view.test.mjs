@@ -103,6 +103,8 @@ test('outside the TUI the status stays the complete text notification', async t 
     assert.equal(notice.level, 'info');
     assert.match(notice.message, /^Historian OFF \(global\)\nProject: /);
     assert.match(notice.message, /\nError: none\nMarkdown projection error: none\nCoverage: not capturing\n/);
+    assert.match(notice.message, /\nJournal: [^\n]+\nModel origin: default\nFocus source: default\nModel: unconfigured \(global\)\n/);
+    assert.doesNotMatch(notice.message, /approv|consent|disclos|grant/i);
   }
   assert.equal(f.commandUI.panels.length, 0);
 });
