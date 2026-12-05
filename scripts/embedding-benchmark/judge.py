@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Grades the pooled pairs of a run with the local judge and appends the grades to <data-dir>/judge/grades.jsonl,
+the one store of grades of all runs: a pair (query, piece) is graded once under a prompt and never again; a pair
+that is in the store is not sent to the model. An answer without a grade is stored as such (grade null) and counted.
+
+The store holds grades of one prompt only: a store with grades of another prompt is refused.
+
+Needs vLLM and one GPU (never GPU 0 of this host). Everything written is private.
+"""
+
+import argparse
+import json
+import os
+import time
+
+import benchmark_eval
+import local_llm
+import store
+
+BATCH = 2000
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--data-dir", required=True)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--slices", required=True)
+    parser.add_argument("--model-dir", required=True)
+    arguments = parser.parse_args()
+    data = store.require_data_dir(arguments.data_dir)
+    run = os.path.join(data, "runs", arguments.run)
+    os.makedirs(os.path.join(data, "judge"), mode=0o700, exist_ok=True)
+    prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
+    earlier, grades = store.open_appended(os.path.join(data, "judge", "grades.jsonl"))
+    if any(line["prompt"] != prompt for line in earlier):
+        raise SystemExit("refused: the store holds grades of another prompt")
+    graded = {(line["query_id"], line["piece_id"]) for line in earlier}
+    todo, seen = [], set()
+    for name in arguments.slices.split(","):
+        for pair in store.read_lines(os.path.join(run, "pool", name + ".jsonl")):
+            key = (pair["query_id"], pair["piece_id"])
+            if key not in graded and key not in seen:
+                seen.add(key)
+                todo.append(pair)
+    started = time.monotonic()
+    record = {"run": arguments.run, "slices": arguments.slices, "prompt": prompt, "sampling": benchmark_eval.JUDGE_SAMPLING,
+              "model": local_llm.identity(arguments.model_dir), "pairs_already_graded": len(graded), "pairs_sent": len(todo), "answers_without_grade": 0}
+    if todo:
+        model = local_llm.LocalModel(arguments.model_dir)
+        record["vllm"] = model.version
+        record["load_seconds"] = round(time.monotonic() - started, 1)
+        started = time.monotonic()
+        with grades:
+            for start in range(0, len(todo), BATCH):
+                batch = todo[start:start + BATCH]
+                answers = model.answers([benchmark_eval.judge_message(pair["query"], pair["passage"], pair["summary"]) for pair in batch], benchmark_eval.JUDGE_SAMPLING)
+                for pair, answer in zip(batch, answers):
+                    grade = benchmark_eval.parse_grade(answer)
+                    record["answers_without_grade"] += 1 if grade is None else 0
+                    grades.write(json.dumps({"prompt": prompt, "query_id": pair["query_id"], "piece_id": pair["piece_id"], "grade": grade, "answer": answer}) + "\n")
+                grades.flush()
+                os.fsync(grades.fileno())
+                print("graded %d of %d" % (start + len(batch), len(todo)), flush=True)
+    record["grade_seconds"] = round(time.monotonic() - started, 1)
+    store.append_line(os.path.join(data, "judge", "runs.jsonl"), record)
+    print(json.dumps(record))
+
+
+if __name__ == "__main__":
+    main()
