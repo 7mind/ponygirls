@@ -7,7 +7,8 @@
  *   node replay.mjs calibrate TRACE_DIR CALIBRATION.json
  *   PI_SDK_ROOT=... node replay.mjs verify ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json
  *   PI_SDK_ROOT=... node replay.mjs sim ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json [POLICIES|all] [SCALES]
- *   node replay.mjs batches TRACE_DIR CALIBRATION.json [SINCE]        the sessions' own batches, before and from an instant
+ *   node replay.mjs batches TRACE_DIR CALIBRATION.json [SINCE [SIM_DIR [VERIFY_DIR]]]
+ *       the sessions' own batches, before and from an instant, beside their replay under the old bound on targets
  *   node replay.mjs report SIM_DIR VERIFY_DIR CALIBRATION.json TRACE_DIR
  *   node replay.mjs sensitivity GRID_DIR LABEL=DIR ...
  * Diagnostics over one session: `follow ARCHIVE_TS SESSION TRACE CALIBRATION POLICY` (a cell's compactions beside the
@@ -451,7 +452,7 @@ const USAGE_FLOOR = 0.9, SUMMARY_FALLBACK_CHARS = 100000;
  * session's own figure for this request has of the session's own context where that is lower.
  */
 export const usageFloor = (real, held) => Math.min(USAGE_FLOOR, real.usage / real.sum) * held;
-const newMetrics = () => ({ requests: 0, boundaries: 0, plannerCalls: 0, batches: 0, entries: 0, release: 0, releases: [], sizes: [], rereads: [], capBound: 0, reread: 0, prefixKept: 0, thinkingDropped: 0, thinkingProduced: 0, thinkingAlive: 0,
+const newMetrics = () => ({ requests: 0, boundaries: 0, plannerCalls: 0, batches: 0, entries: 0, release: 0, releases: [], batchLog: [], compactionLog: [], nearLog: [], capBound: 0, reread: 0, prefixKept: 0, thinkingDropped: 0, thinkingProduced: 0, thinkingAlive: 0,
   compactions: { synced: 0, later: 0, overflow: 0, other: 0 }, skipped: 0, refused: 0, cuts: 0, sameCut: 0, summarized: 0, afterCompaction: 0, deferrals: [],
   contextTokens: 0, floorHits: 0, maxOfWindow: 0, above95: 0, aboveLevelStretch: { overflow: 0, above95: 0, later: 0 }, counted: { carried: 0, acrossSessionCompaction: 0, anchored: 0, anchoredOnCurrent: 0 }, byWindow: {} });
 
@@ -514,7 +515,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
   }
   let request = 0;
 
-  const compact = (run, how, template, part, detail = {}) => {
+  const compact = (run, how, template, part, stamp, detail = {}) => {
     const { world, metrics } = run;
     if (world.seg.length === 0) return false;
     const prepared = sdk.prepareCompaction(world.seg, COMPACTION_SETTINGS);
@@ -524,7 +525,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
     world.compact({ type: 'compaction', id: `sim-c${++run.ids}`, timestamp: world.seg[world.seg.length - 1].timestamp, summary: template ? template.summary ?? '' : 'x'.repeat(SUMMARY_FALLBACK_CHARS),
       firstKeptEntryId: prepared.firstKeptEntryId, tokensBefore: world.piEstimate().tokens, ...(system ? { systemMessage: system } : {}) });
     observe(run.policy.name, { type: 'compaction', turn: request, how, ...detail });
-    metrics.compactions[how]++; metrics.summarized += before; metrics.afterCompaction += world.measure().sum;
+    metrics.compactions[how]++; metrics.summarized += before; metrics.afterCompaction += world.measure().sum; metrics.compactionLog.push([stamp, part.window]);
     if (part.threshold - part.configured > CHECK_TOLERANCE && (how === 'overflow' || how === 'later')) metrics.aboveLevelStretch[how]++;
     const slot = metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 };
     slot[how]++;
@@ -549,7 +550,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
     const batch = batchOf(sdk, world, drafts);
     for (const draft of drafts) world.append({ ...draft, id: `sim-${++run.ids}`, timestamp: path[open.at].timestamp });
     observe(policy.name, { type: 'batch', turn: request - 1, targets: batch.targets, saving: batch.saving, reread: batch.rest });
-    metrics.batches++; metrics.entries += batch.targets; metrics.release += batch.saving; metrics.releases.push(batch.saving); metrics.sizes.push(batch.targets); metrics.rereads.push(batch.rest); metrics.reread += batch.rest; metrics.prefixKept += batch.prefix;
+    metrics.batches++; metrics.entries += batch.targets; metrics.release += batch.saving; metrics.releases.push(batch.saving); metrics.batchLog.push([open.at, batch.targets, batch.saving, batch.rest]); metrics.reread += batch.rest; metrics.prefixKept += batch.prefix;
     if (batch.targets === policy.maxTargets) metrics.capBound++;
     metrics.thinkingDropped += open.theta * run.alive.batch; run.dropped += open.theta * run.alive.batch; run.alive.batch = 0;
   };
@@ -569,7 +570,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
       for (const run of runs) {
         const due = kindOf.get(i) === 'other' ? 'other' : run.world.piEstimate().tokens > part.configured ? 'synced' : null;
         // A branch that does not compact here, or cannot, goes on across the session's compaction.
-        if (due !== null && compact(run, due, entry, part)) continue;
+        if (due !== null && compact(run, due, entry, part, entry.timestamp)) continue;
         run.sessionCompacted = true;
         if (due === null) { run.metrics.skipped++; (run.metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 }).skipped++; run.template = entry; run.pending.push(request); }
       }
@@ -582,7 +583,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
         const { world, metrics } = run;
         // Pi before the request: compaction above the threshold, as far as its estimate shows it.
         const seen = world.piEstimate();
-        if (seen.tokens > part.threshold) compact(run, 'later', run.template ?? templateFrom(i), part, { seen: seen.tokens, usageBased: seen.lastUsageIndex !== null });
+        if (seen.tokens > part.threshold) compact(run, 'later', run.template ?? templateFrom(i), part, entry.timestamp, { seen: seen.tokens, usageBased: seen.lastUsageIndex !== null });
         let message = entry.message;
         if (real.valid) {
           const counted = () => {
@@ -599,7 +600,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
           let now = counted(), usage = now.usage;
           // A request beyond the window is refused by the provider; Pi compacts and repeats it.
           // `ahead`: what the branch holds beyond what the session held at this request, in the character estimate.
-          if (usage > part.window && compact(run, 'overflow', run.template ?? templateFrom(i), part, { seen: seen.tokens, usageBased: seen.lastUsageIndex !== null, counted: Math.round(usage), window: part.window,
+          if (usage > part.window && compact(run, 'overflow', run.template ?? templateFrom(i), part, entry.timestamp, { seen: seen.tokens, usageBased: seen.lastUsageIndex !== null, counted: Math.round(usage), window: part.window,
             level: part.threshold, ahead: Math.round(now.m.gross + own - real.gross), sessionUsage: real.usage, countedHow: now.how })) { now = counted(); usage = now.usage; }
           metrics.counted[now.how]++;
           const floor = usageFloor(real, world.measure().sum + sdk.estimate(entry.message)), floored = usage < floor;
@@ -610,7 +611,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
           observe(run.policy.name, { type: 'usage', usage, floored, sum: world.measure().sum + sdk.estimate(entry.message) });
           metrics.requests++; metrics.contextTokens += usage; metrics.maxOfWindow = Math.max(metrics.maxOfWindow, usage / part.window);
           metrics.thinkingAlive += k.theta * run.alive.batch; metrics.thinkingProduced += produced;
-          if (usage > 0.95 * part.window) { metrics.above95++; if (part.threshold - part.configured > CHECK_TOLERANCE) metrics.aboveLevelStretch.above95++; }
+          if (usage > 0.95 * part.window) { metrics.above95++; metrics.nearLog.push(i); if (part.threshold - part.configured > CHECK_TOLERANCE) metrics.aboveLevelStretch.above95++; }
         }
         world.append({ ...entry, message });
         run.alive.batch += produced;
@@ -633,25 +634,29 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Teacher-forced check: over the real stream, does the shipped planner with the inferred limits do what the session did,
-// and does Pi's own preparation of a compaction cut where the session's compaction cut?
+// Teacher-forced check: over the real stream, does the planner with the inferred limits do what the session did, and
+// does Pi's own preparation of a compaction cut where the session's compaction cut? A session does not record the bound
+// on targets it ran under: `bounds` says, for each of its batches, whether the plan under the old bound, under the new
+// one, under both or under neither is that batch.
+const OLD_BOUND = 16, NEW_BOUND = 64;
 export function verify(sdk, path, traceData, regimes, policy = POLICIES[0]) {
   const kinds = classify(sdk, path), world = new World(sdk), partAt = partFinder(regimes), kindOf = new Map(regimes.compactions.map((compaction) => [compaction.at, compaction.kind]));
   const counts = { boundaries: 0, inactive: 0, bothNone: 0, sameBatch: 0, otherBatch: 0, missedBatch: 0, extraBatch: 0, plannerCalls: 0, sameTargets: 0, realTargets: 0,
     requests: 0, lateSmall: 0, lateLarge: 0, compactions: 0, compactionOther: 0, sameEstimate: 0, cuts: 0, sameCut: 0 };
-  const examples = [];
+  const examples = [], bounds = { either: 0, oldOnly: 0, newOnly: 0, neither: 0, missed: 0 }, batchLog = [];
   const boundary = (open, at) => {
     const part = open.part, real = batchAfter(path, kinds, at);
     counts.boundaries++;
     if (regimes.activeFrom === null || open.at < regimes.activeFrom) { counts.inactive++; return; }
-    let planned = [];
-    const tokens = world.usageForArchive();
-    if (tokens === null || tokens >= part.high) {
-      counts.plannerCalls++;
-      planned = sdk.archive.planArchiveWith(world.ledger, world.seg, world.projection().entries, part.window, { ...sdk.archive.DEFAULT_POLICY, minPayloadChars: policy.minPayloadChars, maxTargets: policy.maxTargets }, { tokens, protectedTargets: new Set() }).entries
-        .filter((draft) => draft.type === 'context_edit').map((draft) => draft.targetId);
-    }
-    const same = planned.length === real.ids.length && planned.every((id, n) => id === real.ids[n]);
+    const tokens = world.usageForArchive(), pressed = tokens === null || tokens >= part.high;
+    const plan = (maxTargets) => !pressed ? [] : sdk.archive.planArchiveWith(world.ledger, world.seg, world.projection().entries, part.window, { ...sdk.archive.DEFAULT_POLICY, minPayloadChars: policy.minPayloadChars, maxTargets }, { tokens, protectedTargets: new Set() }).entries
+      .filter((draft) => draft.type === 'context_edit').map((draft) => draft.targetId);
+    const is = (planned) => planned.length === real.ids.length && planned.every((id, n) => id === real.ids[n]);
+    if (pressed) counts.plannerCalls++;
+    const planned = plan(policy.maxTargets), same = is(planned);
+    const old = policy.maxTargets === OLD_BOUND ? planned : plan(OLD_BOUND), later = policy.maxTargets === NEW_BOUND ? planned : plan(NEW_BOUND);
+    if (real.ids.length > 0) { const which = is(old) ? is(later) ? 'either' : 'oldOnly' : is(later) ? 'newOnly' : 'neither'; bounds[which]++; batchLog.push([open.at, which]); }
+    else if (old.length > 0 || later.length > 0) bounds.missed++;
     const outcome = planned.length === 0 && real.ids.length === 0 ? 'bothNone' : same ? 'sameBatch' : planned.length === 0 ? 'extraBatch' : real.ids.length === 0 ? 'missedBatch' : 'otherBatch';
     counts[outcome]++;
     if (real.ids.length > 0) { counts.realTargets += real.ids.length; const wanted = new Set(planned); counts.sameTargets += real.ids.filter((id) => wanted.has(id)).length; }
@@ -684,7 +689,7 @@ export function verify(sdk, path, traceData, regimes, policy = POLICIES[0]) {
     world.append(entry);
     if (kind === 'toolResult' && open !== null && open.pending.delete(entry.message.toolCallId) && open.pending.size === 0) { if (open.ok) boundary(open, i + 1); open = null; }
   }
-  return { counts, examples };
+  return { counts, examples, bounds, batchLog };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -693,8 +698,10 @@ export function verify(sdk, path, traceData, regimes, policy = POLICIES[0]) {
 // replay, given only the session that the emulation produced under the shipped policy, must arrive at what the emulation
 // does under every other policy: the same usage at every request, the same batches, the same compactions.
 const FIXTURE = { window: 400000, high: 280000, threshold: 340000, offset: 20000, growth: 4, release: [1, 2, 3, 4], theta: 0.75, visible: [4, 8], summaryChars: 12000 };
-function scriptedTurns(seed, count) {
+/** `dense`: every result is large enough to be archived, so that more than the old bound's 16 of them wait for a batch. */
+function scriptedTurns(seed, count, dense = false) {
   let state = seed;
+  const resultChars = dense ? [4200, 4500, 4500, 5000, 5000, 5000, 6000, 6000, 8000, 4200] : [600, 1500, 1500, 2500, 2500, 3000, 3000, 3500, 6000, 20000];
   const next = (n) => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return (state >>> 8) % n; };
   const turns = [];
   for (let t = 0; t < count; t++) {
@@ -702,7 +709,7 @@ function scriptedTurns(seed, count) {
     for (let c = 0; c < calls; c++) {
       const id = `call-${t}-${c}`, bash = next(8) === 0;
       content.push({ type: 'toolCall', id, name: bash ? 'bash' : 'read', arguments: bash ? { command: 'c'.repeat([300, 1500, 3000, 6000][next(4)]) } : { path: `file-${t}-${c}` } });
-      results.push({ id, tool: bash ? 'bash' : 'read', chars: [600, 1500, 1500, 2500, 2500, 3000, 3000, 3500, 6000, 20000][next(10)] });
+      results.push({ id, tool: bash ? 'bash' : 'read', chars: resultChars[next(10)] });
     }
     const aborted = next(25) === 0, bare = aborted && next(2) === 0;
     // An aborted response without calls is long: it moves the protected suffix, and nothing may be archived at its end.
@@ -772,7 +779,9 @@ function emulate(sdk, turns, policy, exogenous, activeFrom = 0) {
     const compactionAt = branch.findLastIndex((entry) => entry.type === 'compaction');
     const withUsage = new Set(projection.entries.filter((p) => p.messages.some((m) => validUsage(sdk, m))).map((p) => p.sourceEntry.id));
     const tokens = compactionAt >= 0 && !branch.slice(compactionAt + 1).some((entry) => withUsage.has(entry.id)) ? null : seen;
-    const drafts = sdk.archive.planArchive(branch, projection.entries, FIXTURE.window, { ...sdk.archive.DEFAULT_POLICY, minPayloadChars: policy.minPayloadChars, maxTargets: policy.maxTargets }, { tokens, protectedTargets: new Set() }).entries;
+    // A session's bound on targets may change at a turn, as a running Pi's does when the extension is replaced.
+    const maxTargets = policy.switchTurn !== undefined && t >= policy.switchTurn ? policy.maxTargetsAfter : policy.maxTargets;
+    const drafts = sdk.archive.planArchive(branch, projection.entries, FIXTURE.window, { ...sdk.archive.DEFAULT_POLICY, minPayloadChars: policy.minPayloadChars, maxTargets }, { tokens, protectedTargets: new Set() }).entries;
     let saving = 0, targets = 0;
     const edited = new Set(drafts.filter((draft) => draft.type === 'context_edit').map((draft) => draft.targetId)), first = projection.entries.findIndex((p) => edited.has(p.sourceEntry.id));
     for (const draft of drafts) {
@@ -795,13 +804,18 @@ async function selftest([archiveArg]) {
   // The grid holds the extension's default policy, and the trigger the limits are read with is the extension's.
   assert.ok(POLICIES.some((policy) => policy.minPayloadChars === sdk.archive.DEFAULT_POLICY.minPayloadChars && policy.maxTargets === sdk.archive.DEFAULT_POLICY.maxTargets));
   assert.equal(HIGH, sdk.archive.DEFAULT_POLICY.highWatermark);
-  const totals = { runs: 0, batches: 0, compactions: 0, later: 0, skipped: 0, fewer: 0, overflow: 0, exogenous: 0, capBound: 0, deferred: 0, pending: 0, floored: 0, apart: 0 };
+  const totals = { runs: 0, batches: 0, compactions: 0, later: 0, skipped: 0, fewer: 0, overflow: 0, exogenous: 0, capBound: 0, deferred: 0, pending: 0, floored: 0, apart: 0, oldOnly: 0, near: 0 };
   const GROWTH_OFF_TOLERANCE = 0.005;
   // The third session ran under the policy that archives most, and Pi's own level lay beyond the window: every compaction
   // of it that was not forced is the provider's refusal, and a policy that archives less meets that refusal earlier.
-  for (const [seed, count, forced, margin, sessionPolicy] of [[7, 420, [150], 60000, shipped], [11, 420, [], 60000, shipped], [33, 520, [40, 300], -20000, POLICIES[11]]]) {
+  // The fourth ran under the new bound on targets, and the fifth under the old one up to a turn and the new one from it:
+  // what the replay under the old bound gives for them is what a session under the old bound would have done.
+  const underNew = POLICIES.find((policy) => policy.minPayloadChars === shipped.minPayloadChars && policy.maxTargets === NEW_BOUND);
+  const switched = { name: `${shipped.name} then ${NEW_BOUND}`, minPayloadChars: shipped.minPayloadChars, maxTargets: OLD_BOUND, switchTurn: 210, maxTargetsAfter: NEW_BOUND };
+  for (const [seed, count, forced, margin, sessionPolicy, dense] of [[7, 420, [150], 60000, shipped, false], [11, 420, [], 60000, shipped, false], [33, 520, [40, 300], -20000, POLICIES[11], false],
+    [41, 420, [150], 60000, underNew, true], [43, 420, [], 60000, switched, true]]) {
     FIXTURE.threshold = FIXTURE.window - margin;
-    const turns = scriptedTurns(seed, count);
+    const turns = scriptedTurns(seed, count, dense);
     // In one session the extension is switched on late: the replay takes the session's first batch as the moment.
     const offUntil = seed === 11 ? 120 : 0;
     const real = emulate(sdk, turns, sessionPolicy, new Set(forced), offUntil), path = real.manager.getBranch();
@@ -817,16 +831,36 @@ async function selftest([archiveArg]) {
     assert.deepEqual(traced.compactions.map((compaction) => traced.assistants.findIndex((a) => a.at > compaction.at)), real.log.compactions.map((compaction) => compaction.turn));
     assert.ok(traced.compactions.every((compaction) => compaction.estimate === compaction.tokensBefore && compaction.keptFound));
     assert.deepEqual(traced.assistants.filter((a) => a.valid).map((a) => a.usage), real.log.usages);
-    assert.ok(real.log.batches.length >= 5 && real.log.compactions.filter((compaction) => compaction.how === (margin > 0 ? 'threshold' : 'overflow')).length >= 2, `seed ${seed}: the session has batches and compactions of its kind`);
+    // Where every result can be archived the archive leaves little to compact: such a session needs one compaction, not two of a kind.
+    assert.ok(real.log.batches.length >= 5 && (dense ? real.log.compactions.length >= 1 : real.log.compactions.filter((compaction) => compaction.how === (margin > 0 ? 'threshold' : 'overflow')).length >= 2), `seed ${seed}: the session has batches and compactions of its kind`);
     const firstBatch = traced.turns.find((turn) => turn.batch > 0), activeTurn = offUntil === 0 ? 0 : traced.assistants.findIndex((a) => a.at === firstBatch.a);
     assert.ok(activeTurn >= offUntil);
     const regimes = { activeFrom: offUntil === 0 ? 0 : firstBatch.a, parts: [{ from: 0, to: path.length, window: FIXTURE.window, high: FIXTURE.high, configured: FIXTURE.threshold, threshold: FIXTURE.threshold, model: 'fixture/fixture', family: 'gpt' }],
       compactions: traced.compactions.map((compaction, n) => ({ at: compaction.at, kind: real.log.compactions[n].how === 'threshold' ? 'threshold' : 'other' })) };
-    // Teacher-forced: the shipped planner at every real turn end says what the session did, and Pi's preparation cuts where the session cut.
-    const checked = verify(sdk, path, traced, regimes, sessionPolicy).counts;
-    assert.deepEqual([checked.otherBatch, checked.missedBatch, checked.extraBatch, checked.lateSmall, checked.lateLarge], [0, 0, 0, 0, 0]);
-    assert.deepEqual([checked.sameBatch, checked.compactions, checked.sameEstimate, checked.sameCut], [real.log.batches.length, real.log.compactions.length, real.log.compactions.length, real.log.compactions.length]);
-    for (const policy of seed === 7 ? POLICIES : POLICIES.filter((each) => ['4096/16', '4096/256', '2048/32', '1024/16', '1024/256'].includes(each.name))) {
+    // Teacher-forced: the planner at every real turn end says what the session did, and Pi's preparation cuts where the session cut.
+    const verified = verify(sdk, path, traced, regimes, sessionPolicy), checked = verified.counts, bounds = verified.bounds;
+    assert.deepEqual([checked.missedBatch, checked.extraBatch, checked.lateSmall, checked.lateLarge], [0, 0, 0, 0]);
+    assert.deepEqual([checked.sameBatch + checked.otherBatch, checked.compactions, checked.sameEstimate, checked.sameCut], [real.log.batches.length, real.log.compactions.length, real.log.compactions.length, real.log.compactions.length]);
+    if (sessionPolicy !== switched) assert.equal(checked.otherBatch, 0);
+    // Which bound explains each batch: under the old bound never the new one alone, under the new one never the old one
+    // alone, and in the session whose bound changed the old one alone only before the change and the new one alone only from it.
+    const turnOf = (a) => traced.assistants.findIndex((each) => each.at === a);
+    assert.deepEqual(verified.batchLog.map(([a]) => turnOf(a)), real.log.batches.map((batch) => batch.turn));
+    if (sessionPolicy === shipped) assert.deepEqual([bounds.newOnly, bounds.neither, bounds.missed], [0, 0, 0]);
+    if (sessionPolicy === underNew) { assert.deepEqual([bounds.oldOnly, bounds.neither, bounds.missed], [0, 0, 0]); assert.ok(bounds.newOnly >= 3, `seed ${seed}: ${bounds.newOnly} batches that only the new bound explains`); }
+    if (sessionPolicy === switched) {
+      assert.deepEqual([bounds.neither, bounds.missed, checked.otherBatch], [0, 0, bounds.newOnly]);
+      const before = verified.batchLog.filter(([a]) => turnOf(a) < switched.switchTurn).map(([, which]) => which), after = verified.batchLog.filter(([a]) => turnOf(a) >= switched.switchTurn).map(([, which]) => which);
+      assert.ok(before.includes('oldOnly') && !before.includes('newOnly') && after.includes('newOnly') && !after.includes('oldOnly'), `seed ${seed}: ${before.join(' ')} | ${after.join(' ')}`);
+    }
+    if (sessionPolicy.maxTargets === OLD_BOUND) totals.oldOnly += bounds.oldOnly;
+    // Read with half the window, the planner's trigger lies lower and it plans at turn ends where the session made no batch: each such plan is counted as missed.
+    if (seed === 7) {
+      const eager = verify(sdk, path, traced, { ...regimes, parts: regimes.parts.map((part) => ({ ...part, window: part.window / 2, high: HIGH * part.window / 2 })) }, sessionPolicy);
+      assert.ok(eager.counts.missedBatch > 0 && eager.bounds.missed === eager.counts.missedBatch, `seed ${seed}: ${eager.bounds.missed} plans without a batch of the session against ${eager.counts.missedBatch}`);
+    }
+    const others = ['4096/16', '4096/256', '2048/32', '1024/16', '1024/256', sessionPolicy.name];
+    for (const policy of seed === 7 ? POLICIES : POLICIES.filter((each) => others.includes(each.name))) {
       const expected = emulate(sdk, turns, policy, policy === sessionPolicy ? new Set(forced) : exogenous, activeTurn).log, seen = { usages: [], batches: [], compactions: [] };
       const [result] = simulate(sdk, path, traced, regimes, kappa, [policy], {}, (_name, event) => {
         if (event.type === 'usage') seen.usages.push(event.usage);
@@ -842,6 +876,14 @@ async function selftest([archiveArg]) {
       assert.equal(result.cuts, result.compactions.synced + result.compactions.other, label);
       assert.equal(result.reread, expected.batches.reduce((n, b) => n + b.reread, 0), label);
       assert.equal(result.thinkingDropped, expected.batches.reduce((n, b) => n + b.dropped, 0), `${label}: thinking that batches took out of the count`);
+      // The replay's logs: each batch by the turn it follows, each compaction with its window, each request counted near the window.
+      assert.deepEqual(result.batchLog.map(([a, targets, saving, reread]) => ({ turn: turnOf(a), targets, saving, reread })), seen.batches, `${label}: the log of batches`);
+      assert.deepEqual([result.compactionLog.length, result.compactionLog.every(([stamp, window]) => typeof stamp === 'string' && window === FIXTURE.window)], [expected.compactions.length, true], `${label}: the log of compactions`);
+      const near = turns.map((turn, t) => t).filter((t) => !turns[t].aborted && !turns[t].silent).filter((_t, n) => expected.usages[n] > NEAR_WINDOW * FIXTURE.window);
+      assert.deepEqual(result.nearLog.map(turnOf), near, `${label}: the requests counted near the window`);
+      totals.near += near.length;
+      // The session's own policy, replayed, is the session: the report's sums over the replay are its sums over the trace.
+      if (policy === sessionPolicy) assert.deepEqual(batchStats([replayedSessionOf(traced, regimes, result)], null), batchStats([sessionOf(traced, regimes)], null), `${label}: the report over the replay and over the trace`);
       // The session's threshold compactions under this policy: made at the same request, or not needed there and made up for at a later one, or never.
       const mine = new Map(expected.compactions.map((compaction) => [compaction.turn, exogenous.has(compaction.turn) ? 'exogenous' : compaction.how])), session = real.log.compactions.filter((compaction) => compaction.how === 'threshold').map((compaction) => compaction.turn);
       const kept = session.filter((turn) => mine.get(turn) === 'threshold'), waits = session.filter((turn) => mine.get(turn) !== 'threshold').map((turn) => [...mine.keys()].find((other) => other >= turn)).map((other, n) => other === undefined ? null : other - session.filter((turn) => mine.get(turn) !== 'threshold')[n]);
@@ -861,8 +903,10 @@ async function selftest([archiveArg]) {
       if (event.floored) { totals.floored++; assert.equal(event.usage, Math.round(0.9 * event.sum)); }
     });
     // A growth density that is a quarter off moves the counts little: they are carried by the session's own figures, and
-    // the density only bridges one interval or the difference between two contexts just compacted.
-    for (const policy of POLICIES.filter((each) => ['4096/256', '2048/32', '1024/256'].includes(each.name))) {
+    // the density only bridges one interval or the difference between two contexts just compacted. Asserted for three
+    // cells of the grid on its three sessions, and for the two bounds on the two sessions of their comparison. It does
+    // not hold everywhere: on the session whose bound changed, 1024/256 is 2.5% of the window apart at the typical request.
+    for (const policy of POLICIES.filter((each) => (dense ? ['4096/16', '4096/64'] : ['4096/256', '2048/32', '1024/256']).includes(each.name))) {
       const emulated = emulate(sdk, turns, policy, policy === sessionPolicy ? new Set(forced) : exogenous, activeTurn).log, expected = emulated.usages, seen = [];
       let compactions = 0, batches = 0;
       simulate(sdk, path, traced, regimes, { families: { gpt: { ...kappa.families.gpt, growth: 0.75 * FIXTURE.growth } }, models: {} }, [policy], {}, (_name, event) => { if (event.type === 'usage') seen.push(event.usage); else if (event.type === 'compaction') compactions++; else batches++; });
@@ -877,6 +921,7 @@ async function selftest([archiveArg]) {
     }
     cases.push(`seed ${seed}: ${turns.length} turns under ${sessionPolicy.name}; the session has ${real.log.batches.length} batches and ${real.log.compactions.length} compactions (${real.log.overflows.length} by overflow); every policy run equal to its emulation, and close to it with the growth density a quarter off`);
   }
+  assert.ok(totals.oldOnly > 0 && totals.near > 0, `the scripted sessions reach: a batch that only the old bound explains (${totals.oldOnly}), a request counted near the window (${totals.near})`);
   // The scripted sessions reach what the replay has to get right.
   for (const [what, count] of Object.entries(totals)) if (what !== 'apart') assert.ok(count > 0, `the scripted sessions reach: ${what}`);
 
@@ -910,29 +955,44 @@ async function selftest([archiveArg]) {
   // The sessions' own batches by period: counts, sizes against the old and the new bound, release and re-read per batch;
   // per request only where the archive can fire; a request without a usage figure is not counted; the instant itself
   // belongs to the later period; a compaction counts in the stretch it ends; a request counts as near the window above
-  // 95% of the window of its own stretch.
+  // 95% of the window of its own stretch. The same sums over a replay of the sessions, whose batches come from its log.
   const request = (index, model, ts, valid = true, usage = 1000) => ({ at: index, model, valid, ts, usage }), ownTurn = (a, model, ts, batch, saving, reread) => ({ a, model, ts, batch, saving, reread });
   const early = '2026-12-01T10:00:00.000Z', late = '2026-12-06T10:00:00.000Z', instant = '2026-12-05T12:00:00.000Z';
-  const byPeriod = batchStats([
+  const handTraces = [
     { file: 'one', models: ['m/first', 'm/second'], compactions: [{ at: 100, ts: '2026-12-05T00:00:00.000Z' }],
       assistants: [request(10, 0, early), request(20, 0, early, true, 0.95 * 872000), request(30, 0, early, false, 990000), request(110, 1, late), request(120, 1, late, true, 960000), request(130, 1, late)],
       turns: [ownTurn(10, 0, early, 16, [1000, 9000], 50000), ownTurn(20, 0, early, 0, [0, 0], 0), ownTurn(110, 1, late, 40, [0, 30000], 20000), ownTurn(120, 1, late, 64, [0, 50000], 10000), ownTurn(130, 1, late, 3, [0, 7000], 4000)] },
-    { file: 'two', models: ['m/first'], compactions: [{ at: 40, ts: late }], assistants: [request(10, 0, early), request(20, 0, late, true, 270000)], turns: [ownTurn(10, 0, early, 0, [0, 0], 0)] },
-    { file: 'three', models: ['m/first'], compactions: [{ at: 50, ts: late }], assistants: [request(10, 0, instant), request(60, 0, late)], turns: [ownTurn(60, 0, late, 16, [0, 8000], 6000)] },
-  ], { one: { parts: [{ from: 0, to: 100, window: 872000 }, { from: 101, to: 200, window: 1000000 }] }, two: { parts: [{ from: 0, to: 50, window: 272000 }] },
-    three: { parts: [{ from: 0, to: 50, window: 272000 }, { from: 51, to: 100, window: 1000000 }] } }, '2026-12-05T12:00:00Z');
+    { file: 'two', models: ['m/first'], compactions: [{ at: 40, ts: late }], assistants: [request(10, 0, early), request(20, 0, late, true, 270000)], turns: [ownTurn(10, 0, early, 0, [0, 0], 0), ownTurn(20, 0, late, 0, [0, 0], 0)] },
+    { file: 'three', models: ['m/first'], compactions: [{ at: 50, ts: late }], assistants: [request(10, 0, instant), request(60, 0, late)], turns: [ownTurn(10, 0, instant, 0, [0, 0], 0), ownTurn(60, 0, late, 16, [0, 8000], 6000)] },
+  ];
+  const handRegimes = { one: { parts: [{ from: 0, to: 100, window: 872000 }, { from: 101, to: 200, window: 1000000 }] }, two: { parts: [{ from: 0, to: 50, window: 272000 }] },
+    three: { parts: [{ from: 0, to: 50, window: 272000 }, { from: 51, to: 100, window: 1000000 }] } };
+  const handSessions = handTraces.map((each) => sessionOf(each, handRegimes[each.file]));
+  assert.deepEqual(handSessions[2], { file: 'three', requests: [{ ts: instant, model: 'm/first', window: 272000, near: false }, { ts: late, model: 'm/first', window: 1000000, near: false }],
+    batches: [{ ts: late, model: 'm/first', window: 1000000, targets: 16, release: 8000, reread: 6000 }], compactions: [{ ts: late, window: 272000 }] });
+  const byPeriod = batchStats(handSessions, '2026-12-05T12:00:00Z', new Set(['three']));
   const totalsOf = ({ models, ...rest }) => rest;
-  assert.deepEqual(Object.keys(byPeriod.periods).sort(), ['after', 'afterNew', 'before']);
+  assert.deepEqual(Object.keys(byPeriod.periods).sort(), ['after', 'afterShown', 'before']);
   assert.deepEqual(totalsOf(byPeriod.periods.before.active), { sessions: 1, requests: 2, nearWindow: 0, batches: 1, entries: 16, release: 10000, reread: 50000, atOldBound: 1, aboveOldBound: 0, atNewBound: 0, aboveNewBound: 0, largest: 16, compactions: 1, releaseMedian: 10000, rereadMedian: 50000 });
   assert.deepEqual(totalsOf(byPeriod.periods.after.active), { sessions: 2, requests: 4, nearWindow: 1, batches: 4, entries: 123, release: 95000, reread: 40000, atOldBound: 1, aboveOldBound: 2, atNewBound: 1, aboveNewBound: 0, largest: 64, compactions: 0, releaseMedian: 30000, rereadMedian: 10000 });
-  assert.deepEqual(totalsOf(byPeriod.periods.afterNew.active), { sessions: 1, requests: 1, nearWindow: 0, batches: 1, entries: 16, release: 8000, reread: 6000, atOldBound: 1, aboveOldBound: 0, atNewBound: 0, aboveNewBound: 0, largest: 16, compactions: 0, releaseMedian: 8000, rereadMedian: 6000 });
-  assert.deepEqual(['before', 'after', 'afterNew'].map((period) => { const all = byPeriod.periods[period].all; return [all.requests, all.compactions, all.batches, all.nearWindow]; }), [[3, 1, 1, 0], [6, 2, 4, 2], [2, 1, 1, 0]]);
+  assert.deepEqual(totalsOf(byPeriod.periods.afterShown.active), { sessions: 1, requests: 1, nearWindow: 0, batches: 1, entries: 16, release: 8000, reread: 6000, atOldBound: 1, aboveOldBound: 0, atNewBound: 0, aboveNewBound: 0, largest: 16, compactions: 0, releaseMedian: 8000, rereadMedian: 6000 });
+  assert.deepEqual(['before', 'after', 'afterShown'].map((period) => { const all = byPeriod.periods[period].all; return [all.requests, all.compactions, all.batches, all.nearWindow]; }), [[3, 1, 1, 0], [6, 2, 4, 2], [2, 1, 1, 0]]);
   assert.deepEqual(byPeriod.periods.after.active.models, { 'm/second': { requests: 3, batches: 3, entries: 107, release: 87000, reread: 34000 }, 'm/first': { requests: 1, batches: 1, entries: 16, release: 8000, reread: 6000 } });
-  assert.deepEqual(byPeriod.sessions, [{ file: 'one', period: 'before', startedAfter: false, batches: 1, atOldBound: 1, aboveOldBound: 0, largest: 16 }, { file: 'one', period: 'after', startedAfter: false, batches: 3, atOldBound: 0, aboveOldBound: 2, largest: 64 },
-    { file: 'three', period: 'after', startedAfter: true, batches: 1, atOldBound: 1, aboveOldBound: 0, largest: 16 }]);
-  assert.deepEqual(batchStats([], {}, null), { periods: {}, sessions: [] });
-  assert.throws(() => batchStats([], {}, 'yesterday'), /Not an instant/);
-  cases.push('the sessions\' own batches by period: counts, sizes against both bounds, release and re-read per batch');
+  assert.deepEqual(byPeriod.sessions, [{ file: 'one', period: 'before', batches: 1, atOldBound: 1, aboveOldBound: 0, largest: 16 }, { file: 'one', period: 'after', batches: 3, atOldBound: 0, aboveOldBound: 2, largest: 64 },
+    { file: 'three', period: 'after', batches: 1, atOldBound: 1, aboveOldBound: 0, largest: 16 }]);
+  assert.deepEqual(batchStats([], null), { periods: {}, sessions: [] });
+  assert.throws(() => batchStats([], 'yesterday'), /Not an instant/);
+  // A replay of session one under the old bound: its batches by the turn they follow, a compaction of its own, a request it counts near the window.
+  const underOld = replayedSessionOf(handTraces[0], handRegimes.one, { batchLog: [[10, 16, 10000, 50000], [110, 16, 12000, 20000], [120, 16, 11000, 90000], [130, 11, 9000, 70000]], compactionLog: [['2026-12-05T00:00:00.000Z', 872000], [late, 1000000]], nearLog: [130] });
+  assert.deepEqual(underOld.batches.map((batch) => [batch.ts, batch.model, batch.window, batch.targets, batch.release, batch.reread]), [[early, 'm/first', 872000, 16, 10000, 50000], [late, 'm/second', 1000000, 16, 12000, 20000], [late, 'm/second', 1000000, 16, 11000, 90000], [late, 'm/second', 1000000, 11, 9000, 70000]]);
+  assert.deepEqual([underOld.requests.length, underOld.requests.map((each) => each.near), underOld.compactions], [5, [false, false, false, false, true], [{ ts: '2026-12-05T00:00:00.000Z', window: 872000 }, { ts: late, window: 1000000 }]]);
+  const replayedAfter = batchStats([underOld], '2026-12-05T12:00:00Z').periods.after.active;
+  assert.deepEqual([replayedAfter.requests, replayedAfter.batches, replayedAfter.entries, replayedAfter.reread, replayedAfter.atOldBound, replayedAfter.aboveOldBound, replayedAfter.compactions, replayedAfter.nearWindow, replayedAfter.rereadMedian], [3, 3, 43, 180000, 2, 0, 1, 1, 70000]);
+  // Which bound explains the batches, from what the teacher-forced check logs, by period and by session.
+  const which = boundsShown(handTraces, new Map([['one', { batchLog: [[10, 'oldOnly'], [110, 'newOnly'], [120, 'newOnly'], [130, 'either']] }], ['three', { batchLog: [[60, 'oldOnly']] }]]), '2026-12-05T12:00:00Z');
+  assert.deepEqual([which.periods, [...which.shown], which.perSession.get('one'), which.perSession.get('two'), which.perSession.get('three')],
+    [{ before: { either: 0, oldOnly: 1, newOnly: 0, neither: 0 }, after: { either: 1, oldOnly: 1, newOnly: 2, neither: 0 } }, ['one'], { either: 1, oldOnly: 0, newOnly: 2, neither: 0 }, { either: 0, oldOnly: 0, newOnly: 0, neither: 0 }, { either: 0, oldOnly: 1, newOnly: 0, neither: 0 }]);
+  cases.push('the sessions\' own batches by period, and their replay\'s: counts, sizes against both bounds, release and re-read per batch; which bound explains a batch');
   // A session file is split at line feeds only, as Pi splits it: U+2028, U+2029 and U+0085 stand unescaped inside
   // JSON strings, and an entry may be megabytes long.
   const scratch = mkdtempSync(join(tmpdir(), 'archive-replay-'));
@@ -957,71 +1017,107 @@ async function selftest([archiveArg]) {
 // ---------------------------------------------------------------------------------------------------------------
 // The sessions' own batches, for a comparison of two periods of live use (protocol:
 // docs/drafts/20261205-1300-archive-cap-live-comparison.md).
-const OLD_BOUND = 16, NEW_BOUND = 64, NEAR_WINDOW = 0.95;
+const NEAR_WINDOW = 0.95;
 /** Whether the archive can fire in a context window: its trigger lies below the level at which Pi compacts. */
 const archiveFires = (window) => HIGH * window < window - COMPACTION_SETTINGS.reserveTokens;
 /**
- * What the archive did in the sessions themselves, from their traces. Without `since` one period, `all`. With it:
- * `before` the instant, `after` from it on, and `afterNew`, the part of `after` that lies in sessions whose first
- * response is dated at or after it. A batch and a request belong to the period their response is dated in, a
- * compaction to its own date. Per period, scope `active` counts the stretches whose context window lets the archive
- * fire and `all` every stretch. `nearWindow`: requests the provider counted above 95% of the window. `sessions` lists,
- * per session and period, its batches by size.
+ * A session as the batches report reads it, from its trace: its requests with a usage figure, its batches and its
+ * compactions, each with its date and the context window of its stretch. `near`: the provider counted the request
+ * above 95% of the window. A compaction belongs to the stretch it ends.
  */
-export function batchStats(traces, regimesByFile, since) {
+export function sessionOf(traceData, regimes) {
+  const partAt = partFinder(regimes);
+  return { file: traceData.file,
+    requests: traceData.assistants.filter((a) => a.valid).map((a) => { const window = partAt(a.at).window; return { ts: a.ts, model: traceData.models[a.model], window, near: a.usage > NEAR_WINDOW * window }; }),
+    batches: traceData.turns.filter((turn) => turn.batch > 0).map((turn) => ({ ts: turn.ts, model: traceData.models[turn.model], window: partAt(turn.a).window, targets: turn.batch, release: turn.saving[0] + turn.saving[1], reread: turn.reread })),
+    compactions: traceData.compactions.map((compaction) => ({ ts: compaction.ts, window: partAt(compaction.at - 1).window })) };
+}
+/** The same session as a replay under one policy gives it (one run of `sim`): the session's requests, the replay's batches, compactions and counts. */
+export function replayedSessionOf(traceData, regimes, run) {
+  const partAt = partFinder(regimes), turnAt = new Map(traceData.turns.map((turn) => [turn.a, turn])), near = new Set(run.nearLog);
+  return { file: traceData.file,
+    requests: traceData.assistants.filter((a) => a.valid).map((a) => ({ ts: a.ts, model: traceData.models[a.model], window: partAt(a.at).window, near: near.has(a.at) })),
+    batches: run.batchLog.map(([a, targets, release, reread]) => { const turn = turnAt.get(a); return { ts: turn.ts, model: traceData.models[turn.model], window: partAt(a).window, targets, release, reread }; }),
+    compactions: run.compactionLog.map(([ts, window]) => ({ ts, window })) };
+}
+/**
+ * What the archive did in these sessions. Without `since` one period, `all`. With it: `before` the instant, `after`
+ * from it on, and `afterShown`, the part of `after` that lies in the sessions named in `shown`. A batch and a request
+ * belong to the period of their response's date, a compaction to its own date. Per period, scope `active` counts the
+ * stretches whose context window lets the archive fire and `all` every stretch. `sessions` lists, per session and
+ * period, its batches by size.
+ */
+export function batchStats(sessions, since, shown = new Set()) {
   const cut = since === null ? null : Date.parse(since);
   if (cut !== null && Number.isNaN(cut)) throw Error(`Not an instant: ${since}`);
   const blank = () => ({ sessions: new Set(), requests: 0, nearWindow: 0, batches: 0, entries: 0, release: 0, reread: 0, releases: [], rereads: [], atOldBound: 0, aboveOldBound: 0, atNewBound: 0, aboveNewBound: 0, largest: 0, compactions: 0, models: {} });
-  const periods = {}, sessions = [];
+  const periods = {}, rows = [];
   const slot = (period, scope) => (periods[period] ??= { all: blank(), active: blank() })[scope];
-  for (const traceData of traces) {
-    const regimes = regimesByFile[traceData.file], partAt = partFinder(regimes);
-    const first = traceData.assistants[0]?.ts, startedAfter = cut !== null && first !== undefined && Date.parse(first) >= cut;
-    const periodsOf = (ts) => cut === null ? ['all'] : Date.parse(ts) < cut ? ['before'] : startedAfter ? ['after', 'afterNew'] : ['after'];
-    const scopes = (at) => archiveFires(partAt(at).window) ? ['all', 'active'] : ['all'];
-    const each = (ts, at, apply) => { for (const period of periodsOf(ts)) for (const scope of scopes(at)) apply(slot(period, scope)); };
-    const modelIn = (into, index) => into.models[traceData.models[index]] ??= { requests: 0, batches: 0, entries: 0, release: 0, reread: 0 };
+  for (const session of sessions) {
+    const periodsOf = (ts) => cut === null ? ['all'] : Date.parse(ts) < cut ? ['before'] : shown.has(session.file) ? ['after', 'afterShown'] : ['after'];
+    const each = (item, apply) => { for (const period of periodsOf(item.ts)) for (const scope of archiveFires(item.window) ? ['all', 'active'] : ['all']) apply(slot(period, scope)); };
+    const modelIn = (into, model) => into.models[model] ??= { requests: 0, batches: 0, entries: 0, release: 0, reread: 0 };
     const mine = {};
-    for (const a of traceData.assistants) if (a.valid) {
-      const near = a.usage > NEAR_WINDOW * partAt(a.at).window;
-      each(a.ts, a.at, (into) => { into.requests++; modelIn(into, a.model).requests++; if (near) into.nearWindow++; });
-    }
-    for (const turn of traceData.turns) {
-      if (turn.batch === 0) continue;
-      const release = turn.saving[0] + turn.saving[1];
-      each(turn.ts, turn.a, (into) => {
-        const model = modelIn(into, turn.model);
-        into.sessions.add(traceData.file); into.batches++; into.entries += turn.batch; into.release += release; into.reread += turn.reread; into.releases.push(release); into.rereads.push(turn.reread);
-        if (turn.batch === OLD_BOUND) into.atOldBound++; else if (turn.batch > OLD_BOUND) into.aboveOldBound++;
-        if (turn.batch === NEW_BOUND) into.atNewBound++; else if (turn.batch > NEW_BOUND) into.aboveNewBound++;
-        into.largest = Math.max(into.largest, turn.batch);
-        model.batches++; model.entries += turn.batch; model.release += release; model.reread += turn.reread;
+    for (const request of session.requests) each(request, (into) => { into.requests++; modelIn(into, request.model).requests++; if (request.near) into.nearWindow++; });
+    for (const batch of session.batches) {
+      each(batch, (into) => {
+        const model = modelIn(into, batch.model);
+        into.sessions.add(session.file); into.batches++; into.entries += batch.targets; into.release += batch.release; into.reread += batch.reread; into.releases.push(batch.release); into.rereads.push(batch.reread);
+        if (batch.targets === OLD_BOUND) into.atOldBound++; else if (batch.targets > OLD_BOUND) into.aboveOldBound++;
+        if (batch.targets === NEW_BOUND) into.atNewBound++; else if (batch.targets > NEW_BOUND) into.aboveNewBound++;
+        into.largest = Math.max(into.largest, batch.targets);
+        model.batches++; model.entries += batch.targets; model.release += batch.release; model.reread += batch.reread;
       });
-      const row = mine[periodsOf(turn.ts)[0]] ??= { batches: 0, atOldBound: 0, aboveOldBound: 0, largest: 0 };
-      row.batches++; if (turn.batch === OLD_BOUND) row.atOldBound++; else if (turn.batch > OLD_BOUND) row.aboveOldBound++; row.largest = Math.max(row.largest, turn.batch);
+      const row = mine[periodsOf(batch.ts)[0]] ??= { batches: 0, atOldBound: 0, aboveOldBound: 0, largest: 0 };
+      row.batches++; if (batch.targets === OLD_BOUND) row.atOldBound++; else if (batch.targets > OLD_BOUND) row.aboveOldBound++; row.largest = Math.max(row.largest, batch.targets);
     }
-    for (const compaction of traceData.compactions) each(compaction.ts, compaction.at - 1, (into) => { into.compactions++; });
-    for (const [period, row] of Object.entries(mine)) sessions.push({ file: traceData.file, period, startedAfter, ...row });
+    for (const compaction of session.compactions) each(compaction, (into) => { into.compactions++; });
+    for (const [period, row] of Object.entries(mine)) rows.push({ file: session.file, period, ...row });
   }
   const middle = (values) => values.length === 0 ? null : [...values].sort((x, y) => x - y)[Math.floor(values.length / 2)];
   for (const period of Object.values(periods)) for (const stats of Object.values(period)) {
     stats.sessions = stats.sessions.size; stats.releaseMedian = middle(stats.releases); stats.rereadMedian = middle(stats.rereads);
     delete stats.releases; delete stats.rereads;
   }
-  return { periods, sessions };
+  return { periods, sessions: rows };
 }
-function batches([traceDir, calibrationFile, since = null]) {
+/** Per period, how many of the sessions' batches each bound explains, from the `verify` outputs; and the sessions with a batch that only the new bound explains from `since` on. */
+export function boundsShown(traces, verified, since) {
+  const cut = since === null ? null : Date.parse(since), periods = {}, shown = new Set(), perSession = new Map();
+  for (const traceData of traces) {
+    const turnAt = new Map(traceData.turns.map((turn) => [turn.a, turn])), mine = { either: 0, oldOnly: 0, newOnly: 0, neither: 0 };
+    for (const [a, which] of verified.get(traceData.file)?.batchLog ?? []) {
+      const late = cut !== null && Date.parse(turnAt.get(a).ts) >= cut, period = cut === null ? 'all' : late ? 'after' : 'before';
+      (periods[period] ??= { either: 0, oldOnly: 0, newOnly: 0, neither: 0 })[which]++;
+      if (late) { mine[which]++; if (which === 'newOnly') shown.add(traceData.file); }
+    }
+    perSession.set(traceData.file, mine);
+  }
+  return { periods, shown, perSession };
+}
+/**
+ * `batches TRACE_DIR CALIBRATION.json [SINCE [OLD_BOUND_SIM_DIR [VERIFY_DIR]]]`. OLD_BOUND_SIM_DIR holds the `sim`
+ * outputs of the sessions under the old bound (4096-16/NAME.json): what the same turns would have been under it.
+ * VERIFY_DIR holds the `verify` outputs: which bound explains each batch.
+ */
+function batches([traceDir, calibrationFile, since = null, simDir = null, verifyDir = null]) {
   const traces = readdirSync(traceDir).filter((name) => name.endsWith('.json')).sort().map((name) => readJson(join(traceDir, name)));
   for (const traceData of traces) if (traceData.turns.some((turn) => turn.batch > 0 && turn.reread === undefined)) throw Error(`${traceData.file}: a trace without the re-read of its batches; make it again`);
-  const { periods, sessions } = batchStats(traces, readJson(calibrationFile).regimes, since);
+  const regimes = readJson(calibrationFile).regimes, nameOf = (traceData) => `${traceData.file.replace(/\.jsonl$/, '')}.json`;
+  const verified = new Map(verifyDir === null ? [] : traces.map((traceData) => [traceData.file, readJson(join(verifyDir, nameOf(traceData)))]));
+  const identified = boundsShown(traces, verified, since);
+  const real = batchStats(traces.map((traceData) => sessionOf(traceData, regimes[traceData.file])), since, identified.shown);
+  const replayed = simDir === null ? null : batchStats(traces.map((traceData) => replayedSessionOf(traceData, regimes[traceData.file], readJson(join(simDir, `${POLICIES[0].name.replace('/', '-')}`, nameOf(traceData))).runs[0])), since, identified.shown);
   const fmt = (n) => n === null ? '' : Math.round(n).toLocaleString('en-US'), per = (n, d) => d === 0 ? '' : fmt(n / d), pct = (n, d) => d === 0 ? '' : `${(100 * n / d).toFixed(1)}%`;
   const lines = [], table = (head, rows) => { lines.push(`| ${head.join(' | ')} |`, `|${head.map((_, i) => i === 0 ? '---' : '---:').join('|')}|`, ...rows.map((row) => `| ${row.join(' | ')} |`), ''); };
-  const columns = since === null ? [['all', 'all sessions']] : [['before', `before ${since}`], ['after', `from ${since}`], ['afterNew', 'of it, in sessions begun from then']];
-  lines.push(`Sessions: ${traces.length}. Estimated tokens are characters / 4 as Pi counts them. Re-read: the context from the first entry a batch changed to its end.`, '');
+  const periodsShown = since === null ? [['all', 'all sessions']] : [['before', `before ${since}`], ['after', `from ${since}`], ...(identified.shown.size > 0 ? [['afterShown', 'of it, in sessions that show the new bound']] : [])];
+  const columns = periodsShown.flatMap(([period, label]) => [[real, period, `${label}: sessions`], ...(replayed === null ? [] : [[replayed, period, `${label}: replay under ${OLD_BOUND}`]])]);
+  lines.push(`Sessions: ${traces.length}. Estimated tokens are characters / 4 as Pi counts them. Re-read: the context from the first entry a batch changed to its end.`,
+    ...(replayed === null ? [] : [`Replay under ${OLD_BOUND}: what the same turns give with at most ${OLD_BOUND} targets per batch; its requests are the sessions' own.`]), '');
   for (const [scope, title] of [['active', 'Stretches in which the archive can fire (its trigger lies below the compaction level)'], ['all', 'All stretches']]) {
     lines.push(`### ${title}`, '');
-    const row = (label, value) => [label, ...columns.map(([period]) => { const stats = periods[period]?.[scope]; return stats === undefined ? '' : value(stats); })];
-    table(['', ...columns.map(([, label]) => label)], [
+    const row = (label, value) => [label, ...columns.map(([stats, period]) => { const cell = stats.periods[period]?.[scope]; return cell === undefined ? '' : value(cell); })];
+    table(['', ...columns.map(([, , label]) => label)], [
       row('Sessions with a batch', (stats) => String(stats.sessions)),
       row('Requests with a usage figure', (stats) => fmt(stats.requests)),
       row('Batches', (stats) => fmt(stats.batches)),
@@ -1033,25 +1129,32 @@ function batches([traceDir, calibrationFile, since = null]) {
       row('Largest batch, entries', (stats) => String(stats.largest)),
       row('Released per batch, mean', (stats) => per(stats.release, stats.batches)),
       row('Released per batch, median', (stats) => fmt(stats.releaseMedian)),
+      row('Released in all', (stats) => fmt(stats.release)),
       row('Re-read per batch, mean', (stats) => per(stats.reread, stats.batches)),
       row('Re-read per batch, median', (stats) => fmt(stats.rereadMedian)),
       row('Re-read after batches per 1,000 requests', (stats) => per(1000 * stats.reread, stats.requests)),
       row('Compactions', (stats) => String(stats.compactions)),
       row('Requests per compaction', (stats) => per(stats.requests, stats.compactions)),
       row('Requests counted above 95% of the window', (stats) => String(stats.nearWindow)),
-      row('the same per 1,000 requests', (stats) => stats.requests === 0 ? '' : (1000 * stats.nearWindow / stats.requests).toFixed(2)),
     ]);
   }
   lines.push('### By model, stretches in which the archive can fire', '');
   const rows = [];
-  for (const [period, label] of columns) for (const [model, m] of Object.entries(periods[period]?.active.models ?? {}).sort((x, y) => y[1].requests - x[1].requests))
+  for (const [stats, period, label] of columns) for (const [model, m] of Object.entries(stats.periods[period]?.active.models ?? {}).sort((x, y) => y[1].requests - x[1].requests))
     rows.push([label, model, fmt(m.requests), fmt(m.batches), m.requests === 0 ? '' : (1000 * m.batches / m.requests).toFixed(1), m.batches === 0 ? '' : (m.entries / m.batches).toFixed(1), per(m.release, m.batches), per(m.reread, m.batches)]);
   lines.push('| Period | Model | Requests | Batches | per 1,000 requests | Entries per batch | Released per batch | Re-read per batch |', '|---|---|---:|---:|---:|---:|---:|---:|', ...rows.map((row) => `| ${row.join(' | ')} |`), '');
+  if (verifyDir !== null) {
+    lines.push('### Which bound explains the sessions\' batches', '',
+      `At each batch the planner is run on the session's own state with at most ${OLD_BOUND} and with at most ${NEW_BOUND} targets. A session does not record which bound it ran under.`, '');
+    table(['', ...periodsShown.filter(([period]) => period !== 'afterShown').map(([, label]) => label)], [['either', 'either'], ['oldOnly', `only ${OLD_BOUND}`], ['newOnly', `only ${NEW_BOUND}`], ['neither', 'neither']]
+      .map(([key, label]) => [`Batches that ${label === 'neither' ? 'neither bound' : label === 'either' ? 'either bound' : `the bound of ${label.slice(5)} alone`} explains`, ...periodsShown.filter(([period]) => period !== 'afterShown').map(([period]) => String(identified.periods[period]?.[key] ?? 0))]));
+  }
   if (since !== null) {
-    // Which bound a session ran under is not recorded: a batch above the old bound shows the new one, many at exactly the old bound the old one.
     lines.push(`### Sessions with a batch from ${since}`, '');
-    lines.push('| Session | Begun from then | Batches | of exactly 16 entries | of more than 16 | Largest |', '|---|---|---:|---:|---:|---:|',
-      ...sessions.filter((row) => row.period === 'after').sort((x, y) => x.file.localeCompare(y.file)).map((row) => `| ${row.file.slice(0, 19)} | ${row.startedAfter ? 'yes' : 'no'} | ${row.batches} | ${row.atOldBound} | ${row.aboveOldBound} | ${row.largest} |`), '');
+    const head = ['Session', 'Batches', `of exactly ${OLD_BOUND} entries`, `of more than ${OLD_BOUND}`, 'Largest', ...(verifyDir === null ? [] : [`only ${OLD_BOUND} explains`, `only ${NEW_BOUND} explains`, 'neither'])];
+    lines.push(`| ${head.join(' | ')} |`, `|---|${head.slice(1).map(() => '---:').join('|')}|`,
+      ...real.sessions.filter((row) => row.period === 'after').sort((x, y) => x.file.localeCompare(y.file)).map((row) => { const mine = identified.perSession.get(row.file);
+        return `| ${[row.file.slice(0, 19), row.batches, row.atOldBound, row.aboveOldBound, row.largest, ...(verifyDir === null ? [] : [mine.oldOnly, mine.newOnly, mine.neither])].join(' | ')} |`; }), '');
   }
   console.log(lines.join('\n'));
 }
