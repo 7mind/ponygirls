@@ -17,6 +17,32 @@ let
   chronicleEndpointPattern = "([hH][tT][tT][pP][sS]://[^/@?#[:space:]\\\\]+|"
     + "[hH][tT][tT][pP]://([lL][oO][cC][aA][lL][hH][oO][sS][tT]|127([.][0-9]{1,3}){3}|[[]::1[]])(:[0-9]+)?)(/api/ingest|/)?";
 
+  # programs.pi.search.embedding: the block with which every service of this repository states its embedding service
+  # (nix/lib/embedding-options.nix), and the rule of its identity. The block gives its five bounds no default; here
+  # each has one, of the block's own type.
+  embeddingIdentity = import ../lib/embedding-identity.nix { inherit lib; };
+  embeddingBlockOptions = (import ../lib/embedding-options.nix { inherit lib; }).type.getSubOptions [ ];
+  # Where the defaults of the bounds come from: the values with which the configurations of this repository's services
+  # state an embedding service on the same host.
+  localServiceBounds = "the value with which this repository's services are configured for an embedding service on the same host (the embedding blocks of nix/tests/agentic-services-hm-eval.nix, nix/tests/haystack-module-config.nix, nix/tests/manure-nixos-eval.nix and of Blabber's ConfigSuite)";
+  searchEmbeddingBound = name: default: description: lib.mkOption {
+    inherit (embeddingBlockOptions.${name}) type;
+    inherit default;
+    description = "${description} The default is ${localServiceBounds}.";
+  };
+  searchEmbeddingBounds = {
+    deadlineMs = searchEmbeddingBound "deadlineMs" 30000 "The deadline of one request to the embedding operation, in milliseconds.";
+    maxBatch = searchEmbeddingBound "maxBatch" 16 "The most texts of one request. It is also the batch of Chronicle's embedder and the most chunks the search engine puts into one request.";
+    maxInputBytes = searchEmbeddingBound "maxInputBytes" 16384 "The most UTF-8 bytes of one text with its prefix. It is also the bound of Chronicle's embedder.";
+    maxRequestBytes = searchEmbeddingBound "maxRequestBytes" 1048576 "The most UTF-8 bytes of one request's body.";
+    maxResponseBytes = searchEmbeddingBound "maxResponseBytes" 1048576 "The most bytes read of one answer's body.";
+  };
+  # A file path in its one spelling (absolute, without an empty, `.` or `..` component, any of which lets a path into
+  # the store begin otherwise than the store does) and outside the store.
+  runtimeFilePath = path: builtins.match "(/[^/]+)+" path != null
+    && lib.all (part: part != "." && part != "..") (lib.splitString "/" path)
+    && path != builtins.storeDir && !(lib.hasPrefix "${builtins.storeDir}/" path);
+
   # Retry/timeout policy for transient provider failures (e.g. 503
   # service_overloaded): agent-level turn re-drive with exponential backoff
   # (baseDelayMs * 2^(n-1), capped by maxAgentDelayMs), plus provider-level
@@ -557,6 +583,28 @@ in
         This does not enable capture or upload: /historian chronicle on, or the
         upload switch of /historian settings in any scope, switches uploads on
         and binds them to the token the file holds at that moment.
+      '';
+    };
+
+    programs.pi.search.embedding = import ../lib/embedding-options.nix { inherit lib; extraOptions = searchEmbeddingBounds; } // {
+      example = {
+        operationUrl = "http://127.0.0.1:47332/v1/embeddings";
+        manifestUrl = "http://127.0.0.1:47332/v1/embeddings/manifest";
+        credentialFile = "/run/user/1000/secrets/embedding-api-key";
+      };
+      description = ''
+        The embedding service of the local search engine (@ponygirls/pi-search),
+        for the extensions that search by meaning. Null: no service, and no file
+        is written. A non-null value is written, every member under its name
+        and a member that is not stated as null, to search-defaults.json in
+        {option}`programs.pi.configDir`, which the engine's readSearchSettings
+        reads. The identity is stated in one of two ways: manifestUrl alone
+        (the service reports it), or all of model, revision, dimensions,
+        sendDimensions, queryPrefix, documentPrefix and normalization (the
+        configuration declares it). credentialFile is an absolute path of a
+        runtime file outside the Nix store, never a key; an empty file means
+        that no Authorization is sent. The file holds the path only. The texts
+        that are embedded are sent to operationUrl.
       '';
     };
 
@@ -1149,6 +1197,13 @@ in
         inherit (piCfg.historian.chronicle) endpoint tokenFile collectorNamespace;
       };
     })
+    # The embedding service of the local search engine. RO store symlink: change it in programs.pi.search.embedding.
+    (lib.mkIf (piCfg.search.embedding != null) {
+      home.file."${piCfg.configDir}/search-defaults.json".text = builtins.toJSON {
+        version = 1;
+        inherit (piCfg.search) embedding;
+      };
+    })
     # Declarative keybindings (see piKeybindingsJson). RO store symlink like
     # settings.json: manage via programs.pi.keybindings, not by hand-editing
     # the file. The /tree footer resolves labels through the live keybinding
@@ -1186,6 +1241,14 @@ in
         {
           assertion = piCfg.historian.chronicle == null || builtins.match "[[:space:]]*" piCfg.historian.chronicle.collectorNamespace == null;
           message = "programs.pi.historian.chronicle.collectorNamespace must be nonblank; runtime validates Unicode scalar text and the 256-UTF-16-code-unit limit.";
+        }
+        {
+          assertion = embeddingIdentity.holds piCfg.search.embedding;
+          message = "programs.pi.search.embedding ${embeddingIdentity.rule}";
+        }
+        {
+          assertion = piCfg.search.embedding == null || runtimeFilePath piCfg.search.embedding.credentialFile;
+          message = "programs.pi.search.embedding.credentialFile must be an absolute runtime file path outside ${builtins.storeDir}, without empty, . or .. components, never a key.";
         }
         {
           assertion = !(cfg.pi.subagentsNesting && cfg.pi.subagentsMaxDepth < 2);

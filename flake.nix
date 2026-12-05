@@ -157,6 +157,7 @@
           chronicle-web = self.packages.${system}.chronicle-web;
           chronicle-collector = self.packages.${system}.chronicle-collector;
           pi-providers-hm-eval = pkgs.callPackage ./nix/tests/pi-providers-hm-eval.nix { };
+          pi-search-hm-eval = pkgs.callPackage ./nix/tests/pi-search-hm-eval.nix { };
           pi-login-model-workaround = self.packages.${system}.pi-coding-agent.override { loginModelWorkaround = true; };
           general-context-hm-eval = import ./nix/tests/general-context-hm-eval.nix { inherit pkgs nixpkgs inputs; };
           agent-memory-hm-eval = import ./nix/tests/agent-memory-hm-eval.nix { inherit pkgs nixpkgs inputs; };
