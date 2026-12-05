@@ -540,9 +540,11 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
       const part = partAt(i - 1);
       session.batch = 0;
       for (const run of runs) {
-        if (kindOf.get(i) === 'other') compact(run, 'other', entry, part);
-        else if (run.world.piEstimate().tokens > part.configured) compact(run, 'synced', entry, part);
-        else { run.metrics.skipped++; (run.metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 }).skipped++; run.template = entry; run.pending.push(request); run.sessionCompacted = true; }
+        const due = kindOf.get(i) === 'other' ? 'other' : run.world.piEstimate().tokens > part.configured ? 'synced' : null;
+        // A branch that does not compact here, or cannot, goes on across the session's compaction.
+        if (due !== null && compact(run, due, entry, part)) continue;
+        run.sessionCompacted = true;
+        if (due === null) { run.metrics.skipped++; (run.metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 }).skipped++; run.template = entry; run.pending.push(request); }
       }
       continue;
     }
@@ -922,9 +924,11 @@ function report([simDir, verifyDir, calibrationFile, traceDir]) {
   const calibration = readJson(calibrationFile), traces = readdirSync(traceDir).filter((name) => name.endsWith('.json')).map((name) => readJson(join(traceDir, name)));
 
   // 1. The real sessions.
-  const real = { requests: 0, batches: 0, entries: 0, release: 0, threshold: 0, other: 0, byWindow: {} };
+  const real = { requests: 0, batches: 0, entries: 0, release: 0, threshold: 0, other: 0, byWindow: {}, requestsByWindow: {} };
   for (const traceData of traces) {
     real.requests += traceData.assistants.filter((a) => a.valid).length;
+    const partAt = partFinder(calibration.regimes[traceData.file]);
+    for (const a of traceData.assistants) if (a.valid) { const window = partAt(a.at).window; real.requestsByWindow[window] = (real.requestsByWindow[window] ?? 0) + 1; }
     for (const turn of traceData.turns) if (turn.batch > 0) { real.batches++; real.entries += turn.batch; real.release += turn.saving[0] + turn.saving[1]; }
     for (const compaction of calibration.regimes[traceData.file].compactions) { real[compaction.kind]++; const slot = real.byWindow[compaction.window] ??= { threshold: 0, other: 0 }; slot[compaction.kind]++; }
   }
@@ -952,17 +956,23 @@ function report([simDir, verifyDir, calibrationFile, traceDir]) {
   table(['Minimum / cap', 'Batches', 'vs shipped', 'Entries per batch', 'Released per batch', 'median', 'At the cap', 'Released in all', 'vs shipped', 'Re-read after batches', 'per batch', 'vs shipped'], [...cells].map(([name, cell]) => [name.replace('/', ' / '), fmt(cell.batches), signed(cell.batches / shipped.batches - 1),
     (cell.entries / cell.batches).toFixed(1), fmt(cell.release / cell.batches), middle(cell.releases), pct(cell.capBound / cell.batches), fmt(cell.release), signed(cell.release / shipped.release - 1), fmt(cell.reread), fmt(cell.reread / cell.batches), signed(cell.reread / shipped.reread - 1)]));
   lines.push('### The grid: compactions (sessions\' windows of 500,000 and more; with a 272,000 window the archive never fires)', '');
-  table(['Minimum / cap', 'Compactions', 'vs shipped', 'Where the session compacted', 'Not needed there', 'At another request', 'By overflow', 'Given', 'Not needed and never made up', 'Requests a deferred one waited'], [...cells].map(([name, cell]) => [name.replace('/', ' / '), String(activeAll(cell)), signed(activeAll(cell) / activeAll(shipped) - 1),
-    String(active(cell, 'synced')), String(active(cell, 'skipped')), String(active(cell, 'later')), String(active(cell, 'overflow')), String(active(cell, 'other')), String(cell.pendingAtEnd), cell.deferred ? fmt(cell.deferralRequests / cell.deferred) : '']));
+  const activeRequests = ACTIVE_WINDOWS.reduce((n, window) => n + (real.requestsByWindow[window] ?? 0), 0);
+  lines.push(`Requests with a usage figure in those windows: ${fmt(activeRequests)}.`, '');
+  table(['Minimum / cap', 'Compactions', 'vs shipped', 'Requests per compaction', 'Where the session compacted', 'At another request', 'By overflow', 'Given', 'Of the session\'s, never needed'], [...cells].map(([name, cell]) => [name.replace('/', ' / '), String(activeAll(cell)), signed(activeAll(cell) / activeAll(shipped) - 1),
+    fmt(activeRequests / activeAll(cell)), String(active(cell, 'synced')), String(active(cell, 'later')), String(active(cell, 'overflow')), String(active(cell, 'other')), String(cell.pendingAtEnd)]));
   lines.push('### The grid: what it costs and what it risks', '');
   table(['Minimum / cap', 'Re-read in all', 'vs shipped', 'of it after batches', 'summarized', 'left after compaction', 'Thinking produced', 'Thinking batches took out', 'Live thinking per request', 'Context per request', 'Requests above 95%', 'Highest', 'Floor applied'], [...cells].map(([name, cell]) => [name.replace('/', ' / '), fmt(reread(cell)), signed(reread(cell) / reread(shipped) - 1),
     fmt(cell.reread), fmt(cell.summarized), fmt(cell.afterCompaction), fmt(cell.thinkingProduced), fmt(cell.thinkingDropped), fmt(cell.thinkingAlive / cell.requests), fmt(cell.contextTokens / cell.requests), String(cell.above95), pct(cell.maxOfWindow), String(cell.floorHits)]));
   lines.push('### Where the risk lies: stretches in which the session itself ran more than 6,000 tokens above its compaction level, and the rest', '');
   table(['Minimum / cap', 'Overflow in such stretches', 'elsewhere', 'Requests above 95% in such stretches', 'elsewhere', 'Compactions at another request in such stretches'], [...cells].map(([name, cell]) => { const inside = cell.aboveLevelStretch ?? { overflow: 0, above95: 0, later: 0 };
     return [name.replace('/', ' / '), String(inside.overflow), String(cell.compactions.overflow - inside.overflow), String(inside.above95), String(cell.above95 - inside.above95), String(inside.later)]; }));
+  lines.push('### How the counts of the requests were arrived at', '');
+  table(['Minimum / cap', 'Carried by the session\'s change', 'Across a compaction of the session', 'Started from the session\'s request at a common compaction', 'Started from a like request after the branch\'s own', 'Held at the floor'], [...cells].map(([name, cell]) => { const how = cell.counted ?? {};
+    return [name.replace('/', ' / '), fmt(how.carried ?? 0), fmt(how.acrossSessionCompaction ?? 0), fmt(how.anchoredOnCurrent ?? 0), fmt(how.anchored ?? 0), fmt(cell.floorHits)]; }));
   lines.push('### Compactions by window', '');
   const windows = [...new Set([...cells.values()].flatMap((cell) => Object.keys(cell.byWindow)))].sort((x, y) => Number(x) - Number(y));
-  table(['Minimum / cap', ...windows.map((window) => `${fmt(Number(window))}`)], [['sessions (threshold + other)', ...windows.map((window) => { const slot = real.byWindow[window] ?? { threshold: 0, other: 0 }; return `${slot.threshold} + ${slot.other}`; })],
+  table(['Minimum / cap', ...windows.map((window) => `${fmt(Number(window))}`)], [['requests with a usage figure', ...windows.map((window) => fmt(real.requestsByWindow[window] ?? 0))],
+    ['sessions (threshold + other)', ...windows.map((window) => { const slot = real.byWindow[window] ?? { threshold: 0, other: 0 }; return `${slot.threshold} + ${slot.other}`; })],
     ...[...cells].map(([name, cell]) => [name.replace('/', ' / '), ...windows.map((window) => { const slot = cell.byWindow[window] ?? {}; return String((slot.synced ?? 0) + (slot.later ?? 0) + (slot.overflow ?? 0) + (slot.other ?? 0)); })])]);
   lines.push('### Sessions with fewer, as many, more compactions than under the shipped cell', '');
   table(['Minimum / cap', 'Fewer', 'As many', 'More'], [...cells].filter(([name]) => name !== POLICIES[0].name).map(([name, cell]) => { let fewer = 0, same = 0, more = 0;
