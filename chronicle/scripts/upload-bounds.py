@@ -1159,7 +1159,7 @@ class Harness:
         if SCALE != 1:
             config.update(maxRawReadBytes=int(BODY_BYTES * SCALE), maxIndexingBudgetBytes=self.budget)
         config['annotation'].update(endpoint=self.stub.origin + '/v1/chat/completions', credentialFile=str(root / 'empty-credential'), model='stub-annotation',
-                                    revision='upload-bounds', requestPolicy='strict-json-schema', timeoutSeconds=900, maxResponseBytes=1048576)
+                                    revision='upload-bounds', requestPolicy=dict(identity='strict-json-schema:responseTokens2048', responseTokens=2048, body={}), timeoutSeconds=900, maxResponseBytes=1048576)
         config['embedding'].update(endpoint=self.stub.origin + '/v1/embeddings', credentialFile=str(root / 'empty-credential'), model='stub-embedding',
                                    revision='upload-bounds', dimensions=DIMENSIONS, sendDimensions=False, timeoutSeconds=60, maxResponseBytes=4 * MiB)
         self.config.write_text(json.dumps(config))

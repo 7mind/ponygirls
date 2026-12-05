@@ -828,10 +828,24 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   provisioned PostgreSQL/pgvector database. Configure
   `smind.hm.services.chronicle.settings` with application settings and
   `database` with the connection, complete finite limits, credential path and
-  readiness unit. Migrations depend on database/setup readiness, not model services.
+  readiness unit. The migrate unit is ordered after database/setup readiness,
+  not after model services. With a declared `settings.embedding`, or once an
+  adoption is saved, `migrate` needs no model server. With a reported block
+  (`manifestUrl`) and no saved adoption it asks the embedding server for its
+  manifest and fails `model-identity-unknown` when it cannot reach it. For a
+  first deployment with a reported block, the embedding server must answer
+  before the migrate unit runs, and that is the operator's step: no option
+  orders the migrate unit after a model server (`serverDependencies` orders
+  the serving unit only; `setupDependencies` orders the setup unit, which the
+  migrate unit follows, after the start of the units it names). Or the archive
+  is started once with a declared block first, whose adoption is saved.
   `passwords.NAME` can derive `credentials/NAME.pbkdf2` from an explicit runtime
   password and nonsecret revision file. Annotation/embedding endpoints, users,
-  tokens and any model/GPU services remain consumer choices. `serverDependencies`
+  tokens and any model/GPU services remain consumer choices; `settings.embedding`
+  is the server's own block, which declares its embedding identity or names
+  the embedding server's manifest (`manifestUrl`), as
+  [Chronicle's operations guide](chronicle/docs/operations.md) describes under
+  "The embedding identity". `serverDependencies`
   joins separately managed user units with restart propagation. The generated
   `config.lib.ponygirls.chronicleServer.{proxyHttpConfig,proxyLocations}` fragments
   can be included by an independently configured nginx listener.

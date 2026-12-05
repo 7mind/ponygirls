@@ -133,10 +133,15 @@ assert unknownToken;
 assert firewallWithoutProxy;
 assert builtins.deepSeq onClickhouse.checked true;
 pkgs.runCommandLocal "haystack-nixos-eval-test" {
-  nativeBuildInputs = [ pkgs.python3 ];
+  nativeBuildInputs = [ pkgs.python3 pkgs.jq ];
   renderings = builtins.toJSON onClickhouse.renderings;
   expected = builtins.toJSON onClickhouse.expected;
+  declaredEmbedding = builtins.toJSON onClickhouse.embeddings.declared.block;
+  reportedEmbedding = builtins.toJSON onClickhouse.embeddings.reported.block;
 } ''
   python3 ${./haystack-store-renderings-test.py} "$renderings" "$expected"
+  # The embedding block of each kind, key for key: a declared one has no manifestUrl, a reported one no member of the space.
+  jq -e --argjson block "$declaredEmbedding" '.retrieval.embedding == $block' ${onClickhouse.embeddings.declared.configuration}
+  jq -e --argjson block "$reportedEmbedding" '.retrieval.embedding == $block' ${onClickhouse.embeddings.reported.configuration}
   touch $out
 ''
