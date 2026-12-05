@@ -1,16 +1,21 @@
 package haystack.http
 
 import cats.effect.IO
+import cats.effect.unsafe.{IORuntime,IORuntimeConfig,Scheduler}
 import cats.syntax.all.*
 import fs2.{Chunk,Stream}
 import haystack.api
 import haystack.auth.{Auth,AuthFixtures}
 import haystack.storage.{ContractSuite,MemoryStorageAdapter,TestSupport}
+import java.util.concurrent.{ConcurrentLinkedQueue,CountDownLatch,Executors,TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong}
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
+import scala.concurrent.{Await,ExecutionContext}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 /** Blackbox-GoodCommunication through the production routes: what the server reads of a request body that it refuses
   * as too large, and what it answers. A body is a stream the case builds, which says how much of it was read and
@@ -114,6 +119,54 @@ class RefusedBodyHttpTest extends ContractSuite {
   test("a login's body within the limit is read to its end and answered as before") {
     val login=Wire.encode(api.LoginRequest.codecJson,api.LoginRequest(AliceToken)).noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8)
     assertEquals(answered(Login,Stream.chunk(Chunk.array(login)),Some(login.length.toLong)),(Status.Unauthorized->"unauthorized",(login.length.toLong,true)))
+  }
+  /** An effect runtime whose timers fire only when a case fires them, with the delay each was set for: time stands
+    * for a request that runs on it. (The account plane's suite has a scheduler of this kind, private to its package,
+    * which does not keep the delays.) */
+  private final class HeldTimers extends Scheduler {
+    private val pending=new ConcurrentLinkedQueue[(FiniteDuration,Runnable)]
+    def sleep(delay:FiniteDuration,task:Runnable):Runnable={
+      val timer=delay->task
+      pending.add(timer)
+      ()=>{ pending.remove(timer);() }
+    }
+    def nowMillis():Long=0L
+    def monotonicNanos():Long=0L
+    /** The delays of the timers that are set and neither fired nor cancelled. */
+    def delays:Vector[FiniteDuration]=pending.asScala.toVector.map(_._1)
+    /** Fires every timer that is set, as if its delay had passed. */
+    def fire():Unit=Iterator.continually(pending.poll()).takeWhile(_!=null).foreach(_._2.run())
+    private val compute=Executors.newFixedThreadPool(2)
+    private val blocking=Executors.newCachedThreadPool()
+    val runtime:IORuntime=IORuntime(ExecutionContext.fromExecutor(compute),ExecutionContext.fromExecutor(blocking),this,()=>{ compute.shutdown();blocking.shutdown() },IORuntimeConfig())
+  }
+  /** The time a request body may take, as the contract has it. */
+  private val BodyTime=30.seconds
+  /** Long enough for an answer that did not wait for the body's time to show itself. */
+  private val NoAnswerYet=250.millis
+  // (what stalls, the bytes of the body before it stalls, its declared length, the answer when the body's time is over)
+  Vector(
+    ("a body without a declared length that passed the limit and is being dropped",Limit.toLong+PieceBytes,NoLength,TooLarge),
+    ("a body declared beyond the limit that is being dropped",PieceBytes.toLong,Some(Limit+1L),TooLarge),
+    ("a body within the limit",PieceBytes.toLong,NoLength,Status.ServiceUnavailable->"unavailable")).foreach { (what,sent,declared,expected)=>
+    test(s"a body that stalls is answered when its time of 30 seconds is over and not before, a refused one as too-large: $what") { directory { dir=>
+      val auth=Auth.load(config(dir));val timers=new HeldTimers;val stalled=new CountDownLatch(1)
+      try run(MemoryStorageAdapter.store.use { store=>for{
+        server<-ServerUnderTest.start(store,auth,imperative)
+        ws<-WebSocketBuilder2[IO]
+        all=Vector("Host"->"ts.test:8445","Content-Type"->"application/json")++Get.presented++declared.map(length=>"Content-Length"->length.toString)
+        request=all.foldLeft(Request[IO](Method.POST,Uri.unsafeFromString(Get.path)).withBodyStream(spaces(sent)++Stream.exec(IO(stalled.countDown()))++Stream.never[IO]))((request,header)=>request.putHeaders(Header.Raw(CIString(header._1),header._2)))
+        // The request alone runs where time stands.
+        answer<-IO(server.http.routes(ws).orNotFound(request).flatMap(response=>response.as[String].map(text=>
+          response.status->Wire.decode(api.Failure.codecJson,Wire.parse(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))).code)).unsafeToFuture()(using timers.runtime))
+        _<-IO.blocking(assert(stalled.await(5,TimeUnit.SECONDS),"the body did not come to its stall"))
+        _=assertEquals(timers.delays,Vector(BodyTime),"the one timer of the request is the body's")
+        early<-IO.blocking(Try(Await.ready(answer,NoAnswerYet)))
+        _=assert(early.isFailure,"answered before the body's time was over")
+        _<-IO(timers.fire())
+        answered<-IO.fromFuture(IO.pure(answer)).timeout(5.seconds)
+      }yield assertEquals(answered,expected)}) finally timers.runtime.shutdown()
+    }}
   }
   test("a put whose body is refused writes nothing, with and without a declared length") { directory { dir=>
     val auth=Auth.load(config(dir))
