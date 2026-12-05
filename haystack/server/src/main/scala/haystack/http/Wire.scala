@@ -33,6 +33,17 @@ object Wire {
     case RetrievalMode.Hybrid=>api.RetrievalMode.Hybrid
   }
   def capabilities(retrieval:HaystackRetrieval):api.RetrievalCapabilities=api.RetrievalCapabilities(retrieval.modes.map(apiMode))
+  private def evidence(value:haystack.query.Evidence):api.FindEvidence={
+    val kind=value.kind match {
+      case haystack.query.EvidenceKind.Words=>api.FindEvidenceKind.Words
+      case haystack.query.EvidenceKind.Meaning=>api.FindEvidenceKind.Meaning
+    }
+    api.FindEvidence(kind,value.field,value.pointer,value.revision.toInt,value.excerpt,value.cutBefore,value.cutAfter,value.marks.map(mark=>api.FindMark(mark.start,mark.end)).toList)
+  }
+  /** The answer of `/api/v1/find`: a score as its decimal text, a fallback reason as its fixed message. */
+  def found(answer:haystack.application.FindAnswer):api.FindResult=api.FindResult(
+    answer.page.rows.map(row=>api.FindRecord(summary(row.summary),row.score.map(haystack.query.Score.text),row.description.map(start=>api.FindDescription(start.text,start.cut)),row.evidence.map(evidence).toList)).toList,
+    answer.cursor,answer.mode.map(apiMode),answer.defaulted,answer.fallbackReason.map(_.text),answer.relevanceOrdered,answer.page.total,answer.nearestPerText,answer.page.pending)
   /** Shared by `/api/v1/retrieve` and the MCP tool: a semantic/hybrid hit must carry the active profile, space and policy. */
   def retrieved(retrieval:HaystackRetrieval,mode:RetrievalMode,page:RetrievalPage):api.RetrieveResult={
     val sources=page.hits.map { hit=>
