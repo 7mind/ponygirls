@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import grp
 import pwd
@@ -157,8 +158,14 @@ def ready(url, model, key, timeout):
 OWNED_OPTIONS = ("hf-overrides", "pooler-config", "api-key", "middleware")
 # The members of a model's configuration by which vLLM decides what `dimensions` a request may name.
 DIMENSION_OVERRIDES = ("matryoshka_dimensions", "is_matryoshka", "embedding_size")
-# What vLLM's argument parser takes for a negative number: the one kind of value it accepts that begins with a dash.
-NEGATIVE_NUMBER = re.compile(r"-\d+|-\d*\.\d+")
+# The one kind of value beginning with a dash that vLLM's parser takes for a value: a whole number below zero.
+NEGATIVE_WHOLE_NUMBER = re.compile(r"-\d+")
+# The text `ready` embeds to see what the server it started gives, and how far that vector's norm may be from 1.
+PROBE_TEXT = "readiness probe of the embedding server"
+NORM_TOLERANCE = 1e-3
+# How long `ready` waits for the answer to its probe, and the most bytes it reads of one.
+PROBE_SECONDS = 60
+PROBE_ANSWER_BYTES = 1048576
 
 
 def dimension_settings(document):
@@ -188,12 +195,14 @@ def refuse_second_sources(vllm):
     (parse_args there, then argparse): the part before `=` names the option and the rest is its value; underscores
     before the first `.` count as dashes; `--name.member` sets a member of the option `name` to the argument after
     it, whatever that is; and any beginning of an option's name that no other option shares is that option. So four
-    things are refused. A key with `=`: it carries a value. A value that begins with a dash and is no negative
-    number: the parser would read an option in it. A key with `.` whose value is `true`: its value would be the
-    next argument, the launcher's `--middleware` after the file's last key. A key whose name, up to its first `.`
-    and with dashes for underscores, is the beginning of an owned option's name: no option of vLLM 0.32 is itself
-    such a beginning, so this refuses only what the parser would take for the owned option or refuse as ambiguous.
-    A refusal names the key up to its `=` and never a value."""
+    things are refused. A key with `=`: it carries a value. A value that begins with a dash and is no whole number:
+    the parser would read an option in it, and in one with a `.` (`-0.5` too) a member that takes the next argument.
+    A key with `.` whose value is `true`: its value would be the next argument. After the file's last key that next
+    argument is the launcher's `--middleware`. A key whose name, up to its first `.` and with dashes for
+    underscores, is the beginning of an owned option's name: no option of vLLM 0.32 is itself such a beginning, so
+    this refuses only what the parser would take for the owned option or refuse as ambiguous. A refusal names the
+    key up to its `=` and never a value. What the parser makes of a file that passes is not known here beyond this:
+    `ready` checks the server that was started (confirm_served)."""
     for key, value in vllm.items():
         shown = repr(key.split("=", 1)[0])
         if "=" in key:
@@ -205,8 +214,26 @@ def refuse_second_sources(vllm):
         if "." in key and value is True:
             raise ModelError(f"With an embedding manifest a key of the vLLM configuration that names a member has a value of its own, not true: key {shown}")
         values = value if isinstance(value, list) else [] if isinstance(value, (bool, dict)) else [value]
-        if any(len(text) > 1 and text.startswith("-") and NEGATIVE_NUMBER.fullmatch(text) is None for text in map(str, values)):
+        if any(text.startswith("-") and NEGATIVE_WHOLE_NUMBER.fullmatch(text) is None for text in map(str, values)):
             raise ModelError(f"With an embedding manifest no value of the vLLM configuration may read as an option: key {shown}")
+
+
+def checked_manifest(config, spec):
+    """The manifest the launcher's configuration names, as `serve` and `ready` both take it: (the middleware's module,
+    the manifest of the file, whose body is the file's bytes). Refused unless it is one a server reports and its
+    weights are the identity of the verified list `spec`."""
+    named = config["manifest"]
+    middleware = Path(named["middleware"])
+    loader = importlib.util.spec_from_file_location(middleware.stem, middleware)
+    module = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(module)
+    try:
+        manifest = module.reported(module.read(named["document"]))
+    except module.ManifestError as error:
+        raise ModelError(f"Embedding manifest refused: {error}") from None
+    if manifest.document["details"]["weights"] != identity(spec):
+        raise ModelError("Embedding manifest names other weights than the verified ones")
+    return module, manifest
 
 
 def manifest_launch(config, spec):
@@ -224,17 +251,8 @@ def manifest_launch(config, spec):
     named = config["manifest"]
     if named is None:
         return [], {}
-    middleware = Path(named["middleware"])
-    loader = importlib.util.spec_from_file_location(middleware.stem, middleware)
-    module = importlib.util.module_from_spec(loader)
-    loader.loader.exec_module(module)
-    try:
-        data = module.read(named["document"])
-        document = module.reported(data).document
-    except module.ManifestError as error:
-        raise ModelError(f"Embedding manifest refused: {error}") from None
-    if document["details"]["weights"] != identity(spec):
-        raise ModelError("Embedding manifest names other weights than the verified ones")
+    module, manifest = checked_manifest(config, spec)
+    document = manifest.document
     try:
         vllm = json.loads(Path(config["vllmConfig"]).read_text())
     except ValueError:
@@ -256,6 +274,7 @@ def manifest_launch(config, spec):
     if derived is not None:
         raise ModelError(f"The overrides named with an embedding manifest must not set what the launcher derives from it: {derived}")
     declared, cut = dimension_settings(document)
+    middleware = Path(named["middleware"])
     arguments = ["--middleware", f"{middleware.stem}.{module.SERVING}"]
     if operator or declared:
         arguments.extend(["--hf-overrides", json.dumps({**operator, **declared}, sort_keys=True)])
@@ -263,7 +282,62 @@ def manifest_launch(config, spec):
         arguments.extend(["--pooler-config", json.dumps(cut, sort_keys=True)])
     inherited = os.environ.get("PYTHONPATH")
     path = str(middleware.parent) + (os.pathsep + inherited if inherited else "")
-    return arguments, {module.MANIFEST_ENVIRONMENT: named["document"], module.DIGEST_ENVIRONMENT: module.digest(data), "PYTHONPATH": path}
+    return arguments, {module.MANIFEST_ENVIRONMENT: named["document"], module.DIGEST_ENVIRONMENT: module.digest(manifest.body), "PYTHONPATH": path}
+
+
+def confirm_served(url, key, module, manifest):
+    """What `ready` requires, beyond health and name, of a server that was started with `manifest`: that it is the
+    server the manifest describes, whatever vLLM made of its configuration. Else ModelError, with a fixed text that
+    says which requirement failed and nothing of an answer.
+
+    The manifest path, asked with the key, answers 200 with the bytes that were validated (by their digest, the one
+    the middleware was told). And one text, embedded as a service embeds (the document prefix, `dimensions` in the
+    request exactly when the manifest sends them), is answered 200 with the manifest's id as its one stamp and one
+    vector of the manifest's dimensions, of finite numbers and of norm 1 within NORM_TOLERANCE. So a server without
+    the middleware, one that gives another width than the manifest states, and one whose vectors are not normalised
+    are not ready."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoReadinessRedirect())
+    document = manifest.document
+
+    def answer(request, limit, failure):
+        if key:
+            request.add_header("Authorization", "Bearer " + key)
+        try:
+            with opener.open(request, timeout=PROBE_SECONDS) as response:
+                if response.status != 200:
+                    raise ModelError(failure)
+                return response.headers, response.read(limit)
+        except (urllib.error.URLError, TimeoutError) as error:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            raise ModelError(failure) from None
+
+    _, served = answer(urllib.request.Request(url + module.MANIFEST_PATH), module.MAX_BYTES + 1,
+                       "Model readiness failed: the server does not serve the embedding manifest (its manifest path does not answer 200)")
+    if module.digest(served) != module.digest(manifest.body):
+        raise ModelError("Model readiness failed: the server serves another embedding manifest than the one that was checked")
+    probe = {"model": document["model"], "input": [document["documentPrefix"] + PROBE_TEXT], "encoding_format": "float"}
+    if document["sendDimensions"]:
+        probe["dimensions"] = document["dimensions"]
+    request = urllib.request.Request(url + module.EMBEDDINGS_PATH, data=json.dumps(probe).encode(), headers={"Content-Type": "application/json"})
+    headers, body = answer(request, PROBE_ANSWER_BYTES, "Model readiness failed: the probe embedding is not answered 200")
+    if headers.get_all(module.SPACE_HEADER.decode()) != [manifest.id]:
+        raise ModelError("Model readiness failed: the probe embedding's answer does not carry the manifest's id as its one stamp")
+    try:
+        (entry,) = json.loads(body)["data"]
+        vector = entry["embedding"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        vector = None
+    if not isinstance(vector, list) or len(vector) != document["dimensions"]:
+        raise ModelError("Model readiness failed: the probe embedding's answer is not one vector of the manifest's dimensions")
+    if not all(type(value) is int or type(value) is float and math.isfinite(value) for value in vector):
+        raise ModelError("Model readiness failed: the probe's vector holds a component that is no finite number")
+    try:
+        norm = math.sqrt(math.fsum(value * value for value in vector))
+    except OverflowError:
+        norm = math.inf
+    if not abs(norm - 1) <= NORM_TOLERANCE:
+        raise ModelError("Model readiness failed: the probe's vector is not of norm 1")
 
 
 def container_command(config, config_path, uid, gid, groups, credentials):
@@ -345,7 +419,10 @@ def main():
         os.environ.update(environment)
         os.execvp(config["executable"], [config["executable"], "serve", str(directory), "--config", config["vllmConfig"], *arguments])
     else:
+        reported = None if config["manifest"] is None else checked_manifest(config, spec)
         ready(config["url"], config["model"], credential("api-key"), config["readyTimeout"])
+        if reported is not None:
+            confirm_served(config["url"], credential("api-key"), *reported)
 
 
 if __name__ == "__main__":
