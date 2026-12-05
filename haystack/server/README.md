@@ -293,8 +293,16 @@ contract. Haystack gives the plane its own admission, its own refusals and what 
   recorder the marks of every call, a call the hold refused among them (`model-identity`). One loop
   (`ModelReadingsWriter`), beside the reload and the worker, writes each minute what the recorder held and the
   state of the index, under the adoption the start recorded or kept; it is started when the server is ready and
-  cancelled with the other loops while the store is open, and a server that is told to stop writes what waits and
-  the minute in progress within 5 s. A restart is another writer. `rebuilding` is never said: what is embedded again
+  cancelled with the other loops while the store is open. Its writes and its probe of the index run on the pool's
+  background admission, as the worker's units do, and the view's reads on the request admission
+  (`PostgresStorage`). A pool without background connections (`database.limits.backgroundConnections` 0, or both
+  keys omitted with `maxConnections` below 8) has one admission, so a slow write or probe then holds a connection
+  that requests wait for too. A minute that the store does not take waits in memory, at most
+  `MaxBacklogMinutes` (10) of them, and is written in the passes that follow; one beyond that is dropped, counted
+  and told. A server that is told to stop finishes the unit of work in hand, then attempts to write what waits and
+  the minute in progress and waits `StopDeadline` (5 s) for it: that is the wait for the last write, not a bound of
+  the stop, and what is not written by then is lost, as is everything a killed server held in memory. A restart is
+  another writer. `rebuilding` is never said: what is embedded again
   after a change of manifest is seen in the index's counts. Haystack calls no annotation model.
 - **What "of N records" counts.** The records the index is to hold: every record whose creator and whose last
   author both allow indexing ("Retrieval policy"), archived ones too, whatever model it was last prepared for
