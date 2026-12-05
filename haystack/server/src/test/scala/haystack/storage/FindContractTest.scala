@@ -187,6 +187,23 @@ abstract class FindContract(adapter: StorageAdapter) extends ContractSuite {
     assertEquals(all.flatMap(scored), Vector("q:juliet", "p:india", "p:echo", "p:delta", "p:alpha").map(_ -> "1.016393442622950819672131147542"))
     assertEquals(all.map(_.total).distinct, Vector(Some(5L)))
   }
+  check("K9: records of equal score and equal time come in the order of their keys' UTF-8 bytes, project and then item, and are traversed with limit 1") {
+    // U+FF5E is before U+1F600 by UTF-8 bytes and after it by UTF-16 code units.
+    val (tilde, face) = ("\uff5e", "\ud83d\ude00")
+    val ordered = Vector(ItemKey("p", "z"), ItemKey("p", tilde), ItemKey("p", face), ItemKey(tilde, "b"), ItemKey(face, "a"))
+    run(adapter.store.use { store => for {
+      storage <- IO(store.open(policy, None, IndexingPolicy.defaults))
+      _ <- storage.migrate(Activity)
+      _ <- storage.initializeProjection
+      _ <- ordered.reverse.traverse_(key => storage.items.commit(op(key.qualified, 0L, doc("deploy")), Alice, Now))
+      all <- pages(storage.items, input("mode:lexical deploy", limit = 1))
+      once <- storage.items.find(input("mode:lexical deploy"))
+    } yield {
+      assertEquals(all.flatMap(_.rows.map(row => ItemKey(row.summary.project, row.summary.item))), ordered)
+      assertEquals(all.flatMap(scores).distinct, Vector(sum(1)))
+      assertEquals(once.rows.map(row => ItemKey(row.summary.project, row.summary.item)), ordered)
+    } })
+  }
   check("K10: a text query in column order has the order and the pages of search, no score and no total") {
     val byTitle = FindOrder.Column(SearchSort("title", "asc"))
     val all = run(pages(shared().items, input(TwoTexts, order = Some(byTitle), limit = 3)))
@@ -239,6 +256,8 @@ abstract class FindContract(adapter: StorageAdapter) extends ContractSuite {
     assertEquals(scored(found), Vector("p:alpha" -> sum(1, 2), "p:hotel" -> sum(1, 3), "q:juliet" -> sum(1), "p:india" -> sum(1), "p:echo" -> sum(1), "p:delta" -> sum(1), "p:bravo" -> sum(1),
       "p:golf" -> sum(), "p:foxtrot" -> sum(), "p:charlie" -> sum()))
     assertEquals((found.total, sum()), (Some(10L), "0.000000000000000000000000000000"))
+    val all = run(pages(shared().items, input("deploy OR archived:all", limit = 1)))
+    assertEquals((all.flatMap(scored), all.map(_.total).distinct), (scored(found), Vector(Some(10L))))
   }
 
   private val harbour = Record("p:harbour", "fact", "actual", "Harbour notes", nearness(1), nearness(1), Vector.empty, Alice)
@@ -265,10 +284,12 @@ abstract class FindContract(adapter: StorageAdapter) extends ContractSuite {
         byMeaning <- found(storage, "mode:semantic harbour")
         byEither <- found(storage, "harbour")
         negated <- found(storage, "mode:lexical NOT harbour")
+        // Now the creator alone disallows: the author of the current revision allows again.
+        _ <- choose(storage, Bot.userId, IndexingChoice.Inherit)
         _ <- choose(storage, Alice.userId, IndexingChoice.Disable)
+        byCreator <- found(storage, "mode:lexical harbour")
         hidden <- found(storage, "mode:semantic harbour")
         _ <- choose(storage, Alice.userId, IndexingChoice.Inherit)
-        _ <- choose(storage, Bot.userId, IndexingChoice.Inherit)
         _ <- publish(storage, Vector(harbour, revised))
         again <- found(storage, "harbour")
       } yield {
@@ -277,7 +298,7 @@ abstract class FindContract(adapter: StorageAdapter) extends ContractSuite {
         val earlier = Evidence(EvidenceKind.Meaning, "title", "/title", 1L, "Harbour notes", false, false, Vector.empty)
         assertEquals(byMeaning.rows.map(row => (row.summary.revision, row.summary.title, row.evidence)), Vector((2L, "Harbour notes revised", Vector(earlier))))
         assertEquals(byEither.rows.map(row => (row.summary.revision, row.score.map(Score.text), row.evidence)), Vector((2L, Some(sum(1)), Vector(earlier))))
-        assertEquals((byMeaning.pending, keys(hidden)), (0L, Vector.empty))
+        assertEquals((byMeaning.pending, keys(byCreator), keys(hidden)), (0L, Vector.empty, Vector.empty))
         assertEquals(again.rows.map(row => (row.summary.revision, row.score.map(Score.text), row.evidence.map(entry => (entry.kind, entry.revision, entry.excerpt)))),
           Vector((2L, Some(sum(1, 1)), Vector((EvidenceKind.Words, 2L, "Harbour notes revised"), (EvidenceKind.Meaning, 2L, "Harbour notes revised")))))
       }
@@ -336,20 +357,53 @@ abstract class FindContract(adapter: StorageAdapter) extends ContractSuite {
       rest <- storage.items.find(input("mode:lexical deploy", order = Some(byTitle), limit = 2, after = Some(titled.rows.last.position(byTitle))))
     } yield assertEquals((keys(rest), rest.more, rest.total), (Vector("p:two"), false, None)) })
   }
-  check("K18: a published source of the index that has no item fails the find as unavailable") {
-    val ghost = SourceProjection("p:ghost", s"1/${policy.id}", List(InputChunk("ghost-title", "Ghost title", ChunkProvenance("title", Some("/title"), Some(0), Some(11)))),
+  /** A source as the storage projects one, put into its index beside the items and published: of `key`, built from
+    * `revision`. */
+  private def planted(storage: HaystackStorage, key: String, revision: Long): IO[Unit] = {
+    val source = SourceProjection(key, s"$revision/${policy.id}", List(InputChunk("planted-title", "Planted title", ChunkProvenance("title", Some("/title"), Some(0), Some(13)))),
       Vector.empty, Set(Nearest.Audience), true, false, None, Set(Alice.userId))
+    storage.index.unit(_.put(source)) *> publish(storage, Vector(harbour))
+  }
+  private def unavailable(result: Either[Throwable, FindPage]): Either[Any, FindPage] = result.left.map { case fault: Fault => (fault.code, fault.getMessage); case other => other }
+  private val Unavailable = Left(("unavailable", "invalid published projection identity"))
+  check("K18: a published source of the index that has no item fails the find as unavailable") {
     run(adapter.store.use { store => for {
       storage <- loaded(store, Vector(harbour))
       sound <- storage.items.find(input("mode:semantic harbour"))
       _ = assertEquals(keys(sound), Vector("p:harbour"))
-      _ <- storage.index.unit(_.put(ghost))
+      _ <- planted(storage, "p:ghost", 1L)
+      broken <- Vector("mode:semantic harbour", "harbour").traverse(query => storage.items.find(input(query)).attempt)
+    } yield assertEquals(broken.map(unavailable), Vector.fill(2)(Unavailable)) })
+  }
+  check("K18: a source of an existing item published for a revision above its current one fails the find as unavailable") {
+    // What the commit of the item's second revision projects, put and published before that commit exists.
+    val second = op("p:harbour", 1L, harbour.document)
+    val ahead = policy.project(StoredItem(second.key, 2L, second.document.fold(throw _, identity), second.documentCanonical,
+      ItemMetadata(Now.plusSeconds(1), Alice.userId, Now.plusSeconds(60), Alice.userId)))
+    run(adapter.store.use { store => for {
+      storage <- loaded(store, Vector(harbour))
+      _ <- storage.index.unit(_.put(ahead))
       _ <- publish(storage, Vector(harbour))
-      broken <- storage.items.find(input("mode:semantic harbour")).attempt
-      lexical <- storage.items.find(input("mode:lexical harbour"))
+      broken <- Vector("mode:semantic harbour", "harbour").traverse(query => storage.items.find(input(query, evidence = true)).attempt)
+      // The item reaches that revision: the publication is of a revision the store holds.
+      _ <- storage.items.commit(second, Alice, Now.plusSeconds(60))
+      held <- storage.items.find(input("mode:semantic harbour", evidence = true))
     } yield {
-      assertEquals(broken.left.map { case fault: Fault => fault.code; case other => other }, Left("unavailable"))
-      assertEquals(keys(lexical), Vector("p:harbour"))
+      assertEquals(broken.map(unavailable), Vector.fill(2)(Unavailable))
+      assertEquals(held.rows.map(row => (row.summary.revision, row.evidence.map(entry => (entry.kind, entry.revision, entry.excerpt)))), Vector((2L, Vector((EvidenceKind.Meaning, 2L, "Harbour notes")))))
+    } })
+  }
+  check("K1: a request without search text, and a lexical one, pass on a storage whose index fails every nearest set that is read") {
+    run(adapter.store.use { store => for {
+      storage <- loaded(store, Vector(harbour))
+      _ <- planted(storage, "p:ghost", 1L)
+      broken <- storage.items.find(input("mode:semantic harbour")).attempt
+      browsed <- Vector("type:fact", "", "mode:semantic type:fact").traverse(query => storage.items.find(input(query, evidence = true)))
+      lexical <- storage.items.find(input("mode:lexical harbour", evidence = true))
+    } yield {
+      assertEquals(unavailable(broken), Unavailable)
+      assertEquals(browsed.map(page => (keys(page), page.pending, page.total)), Vector.fill(3)((Vector("p:harbour"), 0L, None)))
+      assertEquals((keys(lexical), lexical.pending, lexical.total), (Vector("p:harbour"), 0L, Some(1L)))
     } })
   }
 }

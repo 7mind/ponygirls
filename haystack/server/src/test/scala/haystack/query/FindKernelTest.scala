@@ -3,7 +3,7 @@ package haystack.query
 import munit.FunSuite
 import java.time.Instant
 import ponygirls.losslessjson.LosslessJson as J
-import ponygirls.retrieval.{RetrievalError, RetrievalMode, UnavailableReason}
+import ponygirls.retrieval.{Outstanding, RetrievalError, RetrievalHit, RetrievalMode, RetrievalPage, RetrievalQuery, RetrievalReads, SourceProjection, UnavailableReason, WorkClaim}
 import haystack.domain.*
 
 /** Blackbox-Atomic: the invariants of a find's input, which no store is asked to answer when they are broken, and the
@@ -50,6 +50,23 @@ class FindKernelTest extends FunSuite {
     refused(text.copy(after = Some(columnAt)))
     refused(text.copy(order = byKey, after = Some(relevanceAt)))
     refused(browse.copy(after = Some(relevanceAt)))
+  }
+  test("K1: a query without search text, and a lexical one, make no call of the index") {
+    val untouchable = new RetrievalReads {
+      private def called: Nothing = throw new AssertionError("the index was called")
+      def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = called
+      def requireCurrent(claim: WorkClaim): Unit = called
+      def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = called
+      def visible(query: RetrievalQuery, id: String): Boolean = called
+      def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = called
+      def outstanding(sources: Seq[SourceProjection]): Outstanding = called
+    }
+    val items = Vector(item("p:a", "deploy one", 1), item("p:b", "other", 2))
+    val browsed = FindKernel.answer(items, browse.copy(evidence = true), Some(untouchable), _ => true)
+    assertEquals((browsed.rows.map(_.summary.item), browsed.pending, browsed.total), (Vector("a", "b"), 0L, None))
+    val lexical = FindKernel.answer(items, text.copy(mode = Some(RetrievalMode.Lexical), vectors = Map.empty, evidence = true), Some(untouchable), _ => true)
+    assertEquals((lexical.rows.map(_.summary.item), lexical.pending, lexical.total), (Vector("a"), 0L, Some(1L)))
+    intercept[AssertionError](FindKernel.answer(items, text, Some(untouchable), _ => true))
   }
   test("the kernel over items without an index answers lexical finds, refuses vectors as not configured, and refuses an invalid sort") {
     val items = Vector(item("p:a", "deploy one", 1), item("p:b", "deploy two", 2), item("p:c", "other", 3))
