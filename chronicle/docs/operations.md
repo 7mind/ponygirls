@@ -590,10 +590,13 @@ below).
 
   It prints `BUILD036.<key>|<value>` lines (names, counts and ids, never stored text) and ends with
   `BUILD036.result|built` once the ledger row is written.
-- **How long.** Measured on production on 2026-12-05 (read-only, the functions' bodies written out): the work of
-  2,000 search rows took 10.3 to 11.3 s in one session and 7.3 to 8.0 s in each of six concurrent sessions, 85 % of it
-  waiting for reads of the chunk's row and its out-of-line JSON. So one session needs about 9 hours for 5.9 million
-  search rows, and six sessions over disjoint ranges about 1.1 hours each; more sessions were not measured. The ids are version-3 UUIDs, so ranges by
+- **How long.** On production on 2026-12-05, 6.08 million search rows beside the serving release: 68 minutes for the
+  batches in six sessions over disjoint ranges, then under 8 minutes for the run without a range (steps 4 to 6), about
+  7 of them the index. That run used the script as it then was, whose batches read every list below them again; a
+  batch now reads only the lists of its own range, and the corrected script has not run at that size: expect less.
+  Most of a batch's time is reading the chunk's row and its out-of-line JSON, and that depends on what is cached: a
+  block read cost 0.43 ms that day and 2.6 ms the night before, when one session was estimated at 9 hours. More than
+  six sessions were not measured. The ids are version-3 UUIDs, so ranges by
   the first hexadecimal digit are equal shares: `-v from=00000000-0000-0000-0000-000000000000 -v
   until=30000000-0000-0000-0000-000000000000` is three sixteenths. `from` and `until` are both exclusive: a search row
   whose id is a bound itself is left to the last run. Sessions over ranges may be started together: step 2 of each
@@ -666,12 +669,17 @@ below).
   until its first transaction commits. As for migrations 033 and 034, that first application is an offline step: the
   previous release must not serve beside it.
 - **Cost.** From step 2 on, the release that serves pays for the list of every search row it inserts: about 0.8 to
-  0.95 ms a row on the test host, so about 0.4 to 0.6 s for a statement of 500 search rows. Estimates for an archive
-  of 5.9 million search rows, from measurements on a loaded test host and not on production: 3 to 4 minutes for the
-  index, about 18 GB of disk and write-ahead log of the same order while it runs (step 3's duration: "How long"
-  above). A batch's row locks write each listed search row's page once more: besides the lists' own write-ahead log
-  expect up to the search table's heap again (3.9 GB) in page images per checkpoint interval; an estimate, not
-  measured.
+  0.95 ms a row on the test host, so about 0.4 to 0.6 s for a statement of 500 search rows. On production on
+  2026-12-05, for 6.08 million search rows: 19.6 GB of disk (the table 3.1 GB and 13.8 GB out of line, its primary
+  key 0.3 GB, the word index 1.9 GB) and 55 GB of write-ahead log in 103 minutes, the service's own included:
+  besides the lists, a batch's row locks write each listed search row's page once more after every checkpoint. Its
+  volume started three checkpoints (`max_wal_size` 16 GB there); with archiving or a replication slot that log has
+  to fit somewhere. No session of the service waited behind a batch at any poll, 24 s apart.
+- **Cache.** A search for a word reads the list row of every passage that holds it: 473,830 rows in 273,011 blocks of
+  the table for one frequent word on production, 1.9 s with everything in memory. A phrase and the MCP search's
+  ranking also read the lists themselves, which are stored out of line. Before the release that reads the lists
+  serves, the table, its out-of-line storage and the word index should be in memory (on production 3.1, 13.8 and 1.9
+  GB); a deployment that warms relations at its start has to be told about them.
 - **Roles.** From the release whose searches read the lists, a database role of its own that runs the read tools
   (the MCP search under a SELECT-only role, for example) needs `SELECT` on `ch_search_words` as on the service's
   other tables. The table belongs to the owner of the service's tables, so the service's own role needs nothing.
