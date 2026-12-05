@@ -664,7 +664,7 @@ where it is sent to `analyze` today, so that an invalid one is not applied **[C 
 | "Result order": Relevance | first page, `preferRelevance` true | shown only when `mode` is present |
 | "Result order": Modified | first page, `preferRelevance` false, `sort` `modified-at` `desc` | |
 | A column heading | first page, `preferRelevance` false, `sort` that column (again: the other direction) | |
-| List or Cards | the other route with the applied query; first page | the same query, the same operation |
+| List or Cards | the other route with the applied query: its first page, or the answer that view still holds for exactly that query (as after Back) | the same query, the same operation |
 | 503 with one of the two fixed messages, the query has a directive | nothing is sent | the refusal names the directive's mode and the message; loaded rows stay. "Search lexically instead" applies the query with the directive's value replaced by `lexical` |
 | The same on a next page of a query without directive | the first page again, without cursor | the server answers lexically with the reason, or in hybrid mode again; rankings are not mixed |
 | Any other 503, 502, 504 | | an outage, as today |
@@ -679,7 +679,10 @@ resynchronisation of the live connection when the connection was not live at som
 resynchronisation, because changes can then have been missed (also for an answer that was read while the connection
 was down). The first resynchronisation after the page's load announces nothing, as for the lists today; a
 replacement of a connection that stayed live announces nothing (in Chromium one follows a change of the network
-estimate, in a headless run about 0.7 s after every load); a search that failed announces nothing.
+estimate, in a headless run about 0.7 s after every load); a search that failed announces nothing. A view that holds no
+answer because its request failed asks again on a change of a record and on a resynchronisation, as the lists do
+today, whatever its query; a retained answer compares the count of the events that qualify, not of all
+resynchronisations; an announcement raised while a first page was pending goes when that page fails.
 
 **R43 (editing the query).** In every query the unified language accepts, the directive is exactly the one top-level
 term that matches `mode:(lexical|semantic|hybrid)` without case, and no such term is anything else. Terms are
@@ -690,8 +693,14 @@ character of ECMAScript's `\s`, the lexer at space, tab, line feed and carriage 
 `Lexer.lex`]**, so the scan for the directive must separate at those four, or `tag:x<U+00A0>mode:lexical`, one tag
 value to the server, would read as a directive. The table below pins the equivalence on both sides: case L5 of the
 server's language suite and case J1 of the dashboard's Node suite each hold a copy of it and say so, because no file
-is in the sources of both checks **[C `nix/pkg/haystack/web.nix`]**. Every edit that puts the applied body into parentheses (`appendFilter`; `toggleConjunct` over a
-top-level `OR`) must leave the directive outside them, or the result is D2. Completion of the
+is in the sources of both checks **[C `nix/pkg/haystack/web.nix`]**. An edit never moves or removes the directive and never changes other text of the
+query for its sake (ruled on 2026-12-05 after the review of H2, in place of an earlier rule that moved it outside
+parentheses): a query the language accepts that holds a directive has no top-level `OR` (R1), so an edit that conjoins
+a term to a query in which the scan finds a directive appends the term after the query, separated by one space, and
+puts nothing into parentheses. A draft that holds a directive and a top-level `OR` is refused with D2 before and after
+such an edit. For a query without a directive the edits are as they were. The `mode:` inserter, when the draft holds a
+directive, inserts nothing and selects that directive's value. "Search lexically instead" replaces the value of the
+directive's term in place. Completion of the
 directive is the dashboard's own (second ruling of 2026-12-05), since `complete` does not know it: for a token being
 completed that is a non-empty beginning of `mode:`, without case, the dashboard adds `mode:` to the server's
 suggestions; for a token that begins with `mode:` it offers `mode:hybrid`, `mode:lexical` and `mode:semantic` with its
@@ -715,7 +724,8 @@ a visible query: `mode=<m>` becomes the term `mode:<m>`, `project=<p>` the term 
 quotes), `archived=true` the term `archived:all`, conjoined with the whole old text in parentheses and the directive
 outside. A link that the local structural gate cannot compose runs nothing and says so, as old Browse links do. The old
 text was web-search syntax: a text the unified language reads otherwise or refuses is shown as migrated and gets the
-server's diagnostics; it is never run in another meaning silently (open point O8).
+server's diagnostics; it is never run in another meaning silently (open point O8): a migrated link whose old text was
+not empty shows a notice that the link was made for the earlier Search and that its text is now read as a query.
 
 **R45 (drawing evidence, ruled on 2026-12-05).** A row draws the first entry of `evidence`; a card draws one line for
 each entry and, when there is none, `description`. So the mockups' cards with two `Words` lines and the line that joins
