@@ -1983,7 +1983,8 @@ final class UnitMachineSuite extends munit.FunSuite {
   }
 
   // What the fault does to a unit that is open when it is raised: it fences its sending. The unit's work goes on and
-  // its reads are answered; no block of it is sent from then on. (Until the commit path asked the latch, the unit
+  // its reads are answered; no block of it passes the look at the handoff
+  // from then on. (Until the commit path asked the latch, the unit
   // that was open ran to its end and its block was sent and committed: the second review of slice X8, whose ruling
   // left the fence to the slice that rewrites the resending.)
   test("the clock's fault, raised by another reading while a writer's unit is open, fences that unit's sending: before its first block the unit fails store-fault and sends none; between two attempts of a block in doubt no further attempt is sent and the caller is told outcome-unknown, never that the unit is absent") {
