@@ -261,8 +261,10 @@ days: an adoption replaced earlier would lose its count).
     row that says otherwise fails its read;
   - `pony_retrieval_model_adoptions(namespace, id, adopted_at, minute, sources, embedded, pending, failed)`, key
     `(namespace, id, adopted_at)`.
-  A read brings a range together in the database, in two statements (every series; the histograms' counts), and
-  checks every row in the statement that reads it. `settle` takes an advisory lock of two keys, looks for a row of
+  A read brings a range together in the database, in one statement of two parts (every series; the histograms'
+  counts), and checks every row in the statement that reads it. One statement reads one state of the table at
+  every isolation level, so every number of a `read`, of a `readHours` and of the hour a `settle` stores is of the
+  same committed state (section 11: after the review of step B2). `settle` takes an advisory lock of two keys, looks for a row of
   the hour and inserts what a read of its sixty minutes as one point answers. A unit that only reads tightens the
   transaction's statement timeout to the deadline its caller gives (`ModelReadingsStore.read(deadline)`).
 - **Chronicle** can use the shared store: it depends on `retrievalPostgres` (`build.sbt:326`) and keeps its ledger so
@@ -401,7 +403,7 @@ trait ModelHistory {                                              // what a unit
   def lastIndex(of: List[AdoptionKey]): List[AdoptionReading]     // the last reading of the index under each
 }
 trait ModelReadings extends ModelHistory {
-  def record(writer: String,minute: Long,readings: List[Reading]): Unit   // all or none; `invalid`; `conflict`
+  def record(writer: String,minute: Long,readings: List[Reading]): Unit   // all or none, of a writer's calls one after another; `invalid`; `conflict`
   def recordIndex(adoption: AdoptionKey,minute: Long,index: IndexState): Unit  // kept unless a later minute's is
   def settle(hour: Long): Unit                                    // the hour's rows from its minutes, once
   def expireMinutes(before: Long): Boolean                        // true: more is left, call again
@@ -427,6 +429,12 @@ trait ModelReadings extends ModelHistory {
   was recorded before it and lies before its bound; whether the store frees it is the store's (O4).
 - **What is stored is checked at every read**: a row the port did not write fails `read`, `readHours`, `lastIndex`
   or `settle` with an `IllegalStateException` ("retrieval invariant"), and is neither left out nor read as zero.
+- **A read answers one state of the store** (after the review of step B2): every number of one `read`, and of
+  one `readHours`, is of the same state, and `settle` stores of an hour what one state of its minutes held; a
+  histogram's counts add up to its observations whatever another unit of work commits meanwhile. The memory store
+  runs one unit of work at a time; the PostgreSQL store reads a range in one statement.
+- **`record`'s "all or none"** is of a writer's calls made one after another: a writer is one loop of one process,
+  and no store arbitrates two calls of one writer and minute that run at once.
 - An adoption's reading (step B2): `recordIndex` keeps a reading of the index under an adoption unless one of that
   minute or of a later one is kept; `lastIndex` answers those of the adoptions asked for, at most 64; neither an
   expiry nor a settling touches them.
@@ -512,16 +520,24 @@ README state the answer member by member; this section keeps what was decided an
   moment), and `wait`, `request`, `total` (O6) each with `count`, `p50`, `p95`, `p99`; `range`, the same once for
   the whole range. A number is null in a gap and 0 where the point was recorded and nothing was counted.
 - **`range.busiest`** (the view's A2): the most calls that ended in one minute, `{calls, from, seconds}`, of
-  several the latest, null without one; read from `ended_max`, and for `all` from the role's own series. On `24h`
-  and `30d` a point is several rows, and the row is found by a second read of the winning point inside the same
-  unit of work. On the ranges read from hours the place is the hour (`seconds` 3600).
+  several the latest, null without one (a stored reading of 0 is none: only a row above 0 counts); read from
+  `ended_max`, and for `all` from the role's own series. On `24h` and `30d` a point is several rows, and the row
+  is found by a second read of the winning point inside the same unit of work: a read of its own, so where another
+  process's minute was committed between the two, the row is of the later state. On the ranges read from hours
+  the place is the hour (`seconds` 3600).
 - **`marks`** (the view's A5): the adoptions inside the range that replaced another, the oldest first. The plane
   reads the ledger once, for 22 adoptions; an adoption is a mark when an older one came back behind it, so the
   ledger's first is none.
 - **Percentiles** (1.3): the nearest rank in the added counts, placed linearly inside its bucket.
-- **Bounds**: at most 288 points, six entries and the arrays of an entry; `MaxAnswerBytes` 2 MiB, held by a case
-  on the largest answer, which also fits were every number the greatest a `Long` holds. Each resource reads the
-  readings in one unit of work that only reads, under `ReadDeadline` (5 s) as the store's statement timeout.
+- **Bounds**: at most 288 points, six entries and the arrays of an entry; `MaxAnswerBytes` (2 MiB) bounds the
+  numbers of an answer and the texts of its manifests (which the manifest's format bounds), held by a case on the
+  largest answer, which also fits were every number the greatest a `Long` holds; the annotation model's three
+  texts are a service's configuration and add their own length, which nothing checks. Each resource reads the
+  readings in one unit of work that only reads, each statement of which the store bounds by `ReadDeadline` (5 s):
+  a deadline of a statement, not of an answer.
+- **A manifest's texts** (model, revision, the two prefixes, the details), of the bound manifest and of a reported
+  one, are given to every reader of the answer as the service states them: whoever writes a manifest puts nothing
+  private into it (no address, no path, no credential).
 - **Errors**, fixed codes through `refused`: anything else under `/api/models/` is `not-found`; a query string
   `invalid`; a store that fails or runs out of its deadline `unavailable`; anything else that fails an answer
   (a stored row that fails its read among it) `internal`, with one fixed line for the log.
@@ -529,7 +545,7 @@ README state the answer member by member; this section keeps what was decided an
   answer, a vector, a failure's detail, a writer id. **Not in version 1** (the view's A1, A4): during a hold, the
   times of the last check and of the last match; a time since which the annotation model is in use.
 - **Example answers** (the view's A7): `shared/model-http/src/test/resources/models-answer-examples.json` holds
-  the exact answers of nineteen named cases; a case of the plane's suite builds each on each store and compares it
+  the exact answers of twenty-one named cases; a case of the plane's suite builds each on each store and compares it
   byte for byte in canonical printing. The names are a contract with the view's unit.
 
 ## 6. What each service must do (V3 to V6), and what this unit holds
@@ -603,7 +619,9 @@ settling 11 minutes after an hour's end, the two deadlines of 5 s, minutes kept 
 | refusals (5) | `ModelsPlaneContract` | `authorized` refusing before any read; other paths and methods; a query; a store that fails; anything else, with its line; a planted row; `no-store` on each |
 | nothing forbidden in an answer (5) | `ModelsPlaneContract` | a writer's id, a namespace, a failure's text and a code that is none of the fixed ones are in no body and no line |
 | the bound of an answer (5) | `ModelsPlaneBoundsTest` | every series at the greatest number, two processes, every minute of a day: within `MaxAnswerBytes`, also with every number at nineteen digits |
-| the example answers (5) | `ModelsPlaneContract`, each store | each of the nineteen named answers, byte for byte against the file; the file's names and form |
+| one state (4; after the review of step B2) | `PostgresModelReadingsContractTest` | another writer's minute is committed while a range is being read, and while an hour is being settled (a connection of the test tree that runs the commit when the store's first statement over the range is closed): the read's histogram is of the state before, and the hours are read after the settling |
+| no busiest row without an ended call (5; after the review) | `ModelsPlaneContract`, each store | a stored `ended_max` of 0 alone, of the purposes together, and beside a purpose without the series: null in every range; beside a minute in which calls ended, that minute |
+| the example answers (5) | `ModelsPlaneContract`, each store | each of the twenty-one named answers, byte for byte against the file; the file's names and form |
 
 ## 8. Open, for the coordinator
 
@@ -702,6 +720,44 @@ opens only the rows that have counts (its scan gives 34,488 rows where it gave 2
 before and 0.77 s after). Nothing else was tried: a table of five-minute rows, or counts kept as columns, would be
 another design.
 
+### 9.2 A range in one statement (after the review of step B2)
+
+The review found that a range was read in two statements, the series and the histograms' counts, so that at read
+committed another writer's commit between them gave a histogram whose counts did not add up to its observations,
+and `settle` stored such an hour, which the hours' read then refused. Reproduced first, on PostgreSQL, by a
+connection of the test tree that commits another writer's minute when the store's first statement over the range
+is closed: the read answered `Spread(observations = 1, total = 400, buckets = (0, 0, 2))`, and after the settling
+`readHours` failed with "retrieval invariant: an hour's row of model readings is not of its series' kind or outside
+its bounds".
+
+Corrected by what a statement is: the two became the two parts of one (`UNION ALL`), which reads one state of the
+table at every isolation level and whoever began the transaction. Nothing new is waited for: a read takes no lock
+that a writer, a settling or an expiry waits for, and a settling waits for another settling of its namespace as
+before. A transaction of repeatable read was not taken: the store does not begin its transactions, PostgreSQL
+refuses a change of the isolation level once a transaction has made a query, and the shared transaction engine's
+transactions within a deadline begin with one (`JdbcTransactionEngine.limit`) and refuse the change on their
+connection (`GuardedConnection`); and a settling that waited for its lock would have taken its snapshot before the
+wait, and would fail by the hours' key where it now writes nothing. The plane's second read for a busiest row
+stays a read of its own (section 5).
+
+Measured again on a cluster filled as in 9.1 (the same bound of rows, seven runs each; load average 33 to 44),
+the statements before the correction and then after it, twice **[M]**:
+
+| Call | Before (two statements) | After (one statement), two runs |
+|---|---|---|
+| `settle` of an hour | 88 ms | 97 ms, 53 ms |
+| `history/1h` | 124 ms | 130 ms, 102 ms |
+| `history/24h` | 1.85 s (1.73 to 2.58) | 1.98 s (1.90 to 2.19), 1.69 s (1.62 to 2.00) |
+| `history/7d` | 183 ms | 241 ms, 206 ms |
+| `history/30d` | 446 ms | 468 ms, 436 ms |
+| the summary's read | 92 ms | 110 ms, 100 ms |
+
+The plan of the one statement is the two former plans under an `Append`. In the database the 24-hour read took
+1.71 s before (the two statements together) and 1.85 s and 1.59 s after: the runs differ from each other by more
+than the correction changed, so the 24-hour read is not shown to be slower or faster. The 7-day read is slower in
+both runs, by 23 to 58 ms (in the database 139 ms before, 150 ms after): the rows of the counts now come with the
+empty columns of the other part.
+
 ## 10. Not established
 
 - Nothing was run on ClickHouse: the cost of its probe, of its minute's unit and of its reads, the bytes a row
@@ -745,4 +801,5 @@ decided or changed one. "B1" and "B2": the step of part B that builds it.
 - **From the view's design** (unit V2, seven points): `ended_max`, a series a pair, and `range.busiest`; `embedding.rebuilding`, an input of the plane; `marks` are the adoptions that replaced another; the shapes of `from`, `until`, the last point and `earlierTruncated`; two things named as not given in version 1; the example answers in one file that both suites read; nothing else of the view changes the answer (B2).
 - **`busiest` of `all`**: two more series, one a role (`embedding/all/ended_max`, `annotation/all/ended_max`), written by the recorder as the sum of the role's pairs of the minute, because a highest value of sums cannot be derived from the pairs' highest values (B2).
 - **Confirmed of step B1**: the recorder's entry for annotation calls with a closed end of its own; two expiries; the reads as a separate `ModelHistory`; `SettleLateness` 11 minutes, `StopDeadline` 5 s, `ExpiryStepsAPass` 20.
+- **After the review of step B2** (second family; six findings, two corrected in code, three in texts, one the coordinator's own): a read and a settling each see one state of the store, a range in one statement (9.2); `busiest` is null unless a row has a value above 0; `record`'s "all or none" is of a writer's calls made one after another, and no store arbitrates two calls of one writer that run at once; every text of a manifest is given to every reader as the service states it, and whoever writes a manifest puts nothing private into it; `MaxAnswerBytes` bounds the numbers of an answer and its manifests' texts, and the annotation model's texts add their own length; the read's deadline is of each statement, not of an answer; the examples keep their public model names. Two examples were added for the view's unit: `summary/no-embedding-annotation` and `summary/adopted-none`.
 - **After the reviews of step B1**: the mark `left`; the recorder's numbers saturate; the stop writes what waits first; no hour is settled while a minute of it waits in the loop; the probe is asked inside the loop's guard; the two cases of a call's deadline hold in every schedule.

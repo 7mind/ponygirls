@@ -101,11 +101,17 @@ enum HistoryRange(val code: String,val stepSeconds: Int,val points: Int,val hour
   * '''A percentile''' is the nearest rank in the added counts of the histogram, placed linearly inside the bucket it
   * falls in ([[DurationBounds]]); in the last bucket, beyond the largest bound, it is that bound.
   *
-  * '''Bounds.''' An answer is at most [[ModelsPlane.MaxAnswerBytes]] bytes: at most 288 points, six entries, and the
-  * arrays of an entry. Each resource reads the readings in one unit of work that only reads, whose statements the
-  * store bounds by [[ModelsPlane.ReadDeadline]]. A store that fails, or runs out of that deadline, is
-  * `unavailable`; anything else that fails an answer (a stored row that fails its read among it) is `internal`, and
-  * `settings.report` is told one fixed line.
+  * '''Bounds.''' The numbers of an answer and the texts of its manifests are at most [[ModelsPlane.MaxAnswerBytes]]
+  * bytes: at most 288 points, six entries, and the arrays of an entry; a manifest's texts are bounded by its format
+  * ([[EmbeddingManifest.MaxBytes]]). The three texts of an annotation model are a service's configuration and add
+  * their own length. Each resource reads the readings in one unit of work that only reads, each statement of which
+  * the store bounds by [[ModelsPlane.ReadDeadline]]: the deadline is of a statement, not of an answer. A store that
+  * fails, or a statement that runs out of that deadline, is `unavailable`; anything else that fails an answer (a
+  * stored row that fails its read among it) is `internal`, and `settings.report` is told one fixed line.
+  *
+  * '''What a reader is given of a manifest.''' Every text of the bound manifest and of a reported one (model,
+  * revision, the two prefixes, the details) is given to every reader of the answer as the service states it: whoever
+  * writes a manifest puts nothing private into it (no address, no path, no credential).
   *
   * '''Never in an answer''': an address, a credential or its file, an owner, an account, a text of a request or of
   * an answer, a vector, a failure's detail, a writer's id. Not in version 1: during a hold, the times of the last
@@ -221,9 +227,11 @@ object ModelsPlane {
   private val AdoptionsRead = MaxEarlier+2
   /** How far back the last stored reading of the index is looked for. */
   val IndexWindowMinutes = 60
-  /** How long the store lets a statement of the plane's read last. */
+  /** How long the store lets each statement of the plane's read last: a deadline of a statement, not of an answer. */
   val ReadDeadline: FiniteDuration = 5.seconds
-  /** The most bytes of an answer as compact JSON. */
+  /** The most bytes, as compact JSON, of an answer's numbers and of the texts of its manifests, which the manifest's
+    * format bounds ([[EmbeddingManifest.MaxBytes]]). The three texts of an annotation model are a service's
+    * configuration: they add their own length, and nothing here checks it. */
   val MaxAnswerBytes = 2*1024*1024
   /** The reading of a minute, or of an hour, in which no call ended: no busiest one. */
   private val NoCalls = 0L

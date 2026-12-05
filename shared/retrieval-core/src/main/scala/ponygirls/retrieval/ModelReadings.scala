@@ -242,7 +242,12 @@ final case class AdoptionReading(adoption: AdoptionKey,minute: Long,index: Index
   *
   * '''How readings come together''' is [[Aggregate]]'s to say, kind by kind. A point without a reading of a series
   * has no [[Point]] of it: absent, never zero. The points of an answer are in the order of their starts, and those
-  * of one start in the order of [[Series.all]]. */
+  * of one start in the order of [[Series.all]].
+  *
+  * '''A read answers one state of the store.''' Every number of one [[read]], and of one [[readHours]], is of the
+  * same state: what another unit of work commits while the call runs is in all of the answer or in none of it, and
+  * a histogram's counts add up to its observations. Two calls of one unit of work are two reads, and the second
+  * may answer a later state than the first. */
 trait ModelHistory {
   /** The stored minutes `from` (included) to `until` (excluded) in points of `step` minutes: for each point and
     * each series with a reading in it, what its readings of the point's minutes come to. `invalid` for a `from` or
@@ -297,12 +302,14 @@ trait ModelHistory {
   * [[ModelHistory.lastIndex]], [[settle]]) fails with an `IllegalStateException` ("retrieval invariant"), and the
   * row is neither left out nor read as zero. */
 trait ModelReadings extends ModelHistory {
-  /** Stores what `writer` read in `minute`, all or none. Refused before anything is read or written: `invalid` for
-    * a writer that is not 22 characters of base64url, a minute outside [[ModelReadings.FirstMinute]] to
-    * [[ModelReadings.LastMinute]], no reading, a series given twice, and a reading that is not well formed
-    * ([[Reading.wellFormed]]). `conflict` when the writer has readings of that minute: a minute is written once,
-    * nothing is added or changed, and a caller that could not learn the outcome of its unit takes `conflict` for
-    * "it is stored". Minutes arrive in any order. */
+  /** Stores what `writer` read in `minute`, all or none, among the calls of a writer made one after another. A
+    * writer is one loop of one process, whose id is drawn at random and which makes its calls one after another: the
+    * store does not arbitrate two calls of one writer and minute that run at once, and no caller makes them.
+    * Refused before anything is read or written: `invalid` for a writer that is not 22 characters of base64url, a
+    * minute outside [[ModelReadings.FirstMinute]] to [[ModelReadings.LastMinute]], no reading, a series given
+    * twice, and a reading that is not well formed ([[Reading.wellFormed]]). `conflict` when the writer has readings
+    * of that minute: a minute is written once, nothing is added or changed, and a caller that could not learn the
+    * outcome of its unit takes `conflict` for "it is stored". Minutes arrive in any order. */
   def record(writer: String,minute: Long,readings: List[Reading]): Unit
   /** Keeps `index`, read in `minute`, as the last reading of the index under `adoption`, unless a reading of that
     * minute or of a later one is kept under it: then nothing changes. So of the readings written under one adoption
@@ -313,7 +320,9 @@ trait ModelReadings extends ModelHistory {
     * ([[IndexState.wellFormed]]). */
   def recordIndex(adoption: AdoptionKey,minute: Long,index: IndexState): Unit
   /** Makes the rows of `hour` (the minutes `hour · 60` to `hour · 60 + 59`) from the stored minutes of every
-    * writer, as "Hours" says. An hour that has rows is left as it is, whatever was recorded since: the first
+    * writer, as "Hours" says: it stores of the hour what one state of its minutes held, so a minute that another
+    * unit of work commits while the call runs is in every number of the hour or in none. An hour that has rows is
+    * left as it is, whatever was recorded since: the first
     * settling stands, and a second call changes nothing. An hour without a stored minute gets no row, and a later
     * call may still settle it. `invalid` for an hour outside the hours of [[ModelReadings.FirstMinute]] to
     * [[ModelReadings.LastMinute]]. */
