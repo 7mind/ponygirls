@@ -197,7 +197,9 @@ The delivery pump runs only while Pi is active, without model inference.
 The sessions of a project share one journal and one upload queue, and one of them delivers at a time: a session that
 finds another one delivering sends nothing in that pass and reports nothing. A session delivers only while its own
 effective switch is on: what one session queued stays queued while no running session of the project has upload on.
-A session's own upload error describes its last pass: it ends when upload is OFF for that session, when nothing is left to deliver for the configured binding or when unreadable
+`upload-binding-required` is read from the settings each time the status or the badge is shown (on for the session,
+no complete binding), so it appears and ends when another session reconfigures or binds the destination, before
+this session's next pass. Every other upload error of a session describes its last pass: it ends when upload is OFF for that session, when nothing is left to deliver for the configured binding or when unreadable
 upload settings can be read again, while a queued summary keeps the error of its last delivery. A change of upload
 settings ends a delivery in flight only when, read afresh, upload is off for the session or the binding is another
 than the one the request was started with; a change that a narrower scope shadows (`chronicle off` under a session

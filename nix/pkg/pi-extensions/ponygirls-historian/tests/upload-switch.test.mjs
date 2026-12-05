@@ -374,3 +374,17 @@ test('review 2: the fingerprint is stored last: when that fails the session is o
   await root.apply('session', [ON]);
   assert.deepEqual([root.records(), f.stored().tokenHash, root.controller.statusSnapshot().chronicle.error], [[UPLOAD_TYPE], digest(TOKEN), null], 'switched on again, it is bound');
 });
+
+test('review 3: `upload-binding-required` in the status follows the settings read for that status, in both directions, before the session\'s next pass', async t => {
+  const f = await fixture(t); f.destination();
+  const a = f.session('a'), b = f.session('b');
+  await a.apply('session', [ON]);
+  const shown = () => [a.controller.statusSnapshot().chronicle.error, /\nChronicle error: (\S+)\n/.exec(a.controller.status())[1], /\nChronicle error: (\S+)\n/.exec(a.controller.chronicleStatus())[1], a.controller.badge()];
+  assert.deepEqual(shown(), [null, 'none', 'none', 'idle']);
+  await b.controller.configureChronicle(f.stored().endpoint, f.token, null);
+  assert.deepEqual(shown(), ['upload-binding-required', 'upload-binding-required', 'upload-binding-required', 'attention'], 'another session reconfigured the destination');
+  await a.pass();
+  assert.deepEqual(shown(), ['upload-binding-required', 'upload-binding-required', 'upload-binding-required', 'attention']);
+  await b.apply('session', [ON]);
+  assert.deepEqual(shown(), [null, 'none', 'none', 'idle'], 'another session bound the destination again');
+});

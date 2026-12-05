@@ -283,10 +283,9 @@ export class HistorianController {
                   try {
                     this.chroniclePreferences.withSnapshot(settings => {
                       uploadObserved = true;
-                      const chronicle = effectiveUpload(committing.scopedUpload, settings).enabled ? completeChronicleBinding(settings) : undefined;
-                      // On without a binding: the revision is published locally and not queued; the upload pass reports it.
-                      if (chronicle === null) this.uploadError = UPLOAD_BINDING_REQUIRED;
-                      store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id, ...(chronicle === undefined || chronicle === null ? {} : { chronicle }) });
+                      // On without a binding: the revision is published locally and not queued; the status reports `upload-binding-required`.
+                      const chronicle = effectiveUpload(committing.scopedUpload, settings).enabled ? completeChronicleBinding(settings) : null;
+                      store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id, ...(chronicle === null ? {} : { chronicle }) });
                     });
                   } catch (error) {
                     if (uploadObserved) throw error;
@@ -394,11 +393,12 @@ export class HistorianController {
     try {
       if (config === null) throw new Error('Historian configuration unavailable');
       const settings = this.chroniclePreferences.read();
-      if (this.uploadError === UPLOAD_SETTINGS_UNAVAILABLE || this.uploadError === UPLOAD_BINDING_REQUIRED) this.uploadError = null;
+      if (this.uploadError === UPLOAD_SETTINGS_UNAVAILABLE) this.uploadError = null;
       if (!effectiveUpload(config.scopedUpload, settings).enabled) { this.uploadRequest?.abort(); this.uploadTarget = null; this.uploadError = null; return; }
       candidate = completeChronicleBinding(settings);
     } catch { this.uploadRequest?.abort(); this.uploadError = UPLOAD_SETTINGS_UNAVAILABLE; return; }
-    if (candidate === null) { this.uploadRequest?.abort(); this.uploadTarget = null; this.uploadError = UPLOAD_BINDING_REQUIRED; return; }
+    // On without a binding delivers nothing. The status says so from the settings it reads itself, not from this pass.
+    if (candidate === null) { this.uploadRequest?.abort(); this.uploadTarget = null; this.uploadError = null; return; }
     const binding = candidate;
     const target = chronicleTarget(binding);
     if (target !== this.uploadTarget) { this.uploadRequest?.abort(); this.uploadTarget = target; }
@@ -439,6 +439,14 @@ export class HistorianController {
         if (!this.disposed) { this.changed(); this.schedule(RECONCILE_INTERVAL_MS); }
       });
   }
+  /**
+   * The session's upload error by the settings just read. On without a complete binding is `upload-binding-required`
+   * whatever the last pass found: another session may have reconfigured or bound the destination since. Every other
+   * error is what the last pass left.
+   */
+  private uploadErrorBy(config: ScopedConfiguration, settings: ChroniclePreferencesValue): string | null {
+    return effectiveUpload(config.scopedUpload, settings).enabled && completeChronicleBinding(settings) === null ? UPLOAD_BINDING_REQUIRED : this.uploadError;
+  }
   chronicleStatus(): string {
     let config: ScopedConfiguration;
     try { config = this.effective(); } catch { return CHRONICLE_STATUS_UNAVAILABLE; }
@@ -453,7 +461,7 @@ export class HistorianController {
       return `Chronicle upload: ${upload.enabled ? 'ON' : 'OFF'} (${upload.source} setting; new commits only)\n` +
         `Chronicle destination: ${settings.endpoint || 'unconfigured'}\n` +
         `Chronicle delivery: ${this.uploading === null ? 'idle' : 'uploading'}; pending: ${status === null ? 'unknown (journal not open)' : status.pending}; stopped: ${status === null ? 'unknown' : status.stopped}; acknowledged: ${status === null ? 'unknown' : status.acknowledged}; paused/other destinations: ${status === null ? 'unknown' : status.otherDestinations}\n` +
-        `Chronicle error: ${this.uploadError ?? (status === null ? null : status.error) ?? 'none'}\n` +
+        `Chronicle error: ${this.uploadErrorBy(config, settings) ?? (status === null ? null : status.error) ?? 'none'}\n` +
         'Only summary claims and provenance references are sent, never underlying evidence bodies. Existing claims may recur in new revisions. Chronicle indexing providers and account sharing apply. OFF retains queued work, does not retract admitted requests or delete remote copies.\n';
     } catch { return CHRONICLE_STATUS_UNAVAILABLE; }
   }
@@ -538,7 +546,7 @@ export class HistorianController {
       const status = this.store === null ? null : this.store.chronicleStatus(configuredChronicleBinding(settings));
       return { kind: 'ready', enabled: upload.enabled, source: upload.source, endpoint: settings.endpoint, uploading: this.uploading !== null,
         queue: status === null ? null : { pending: status.pending, stopped: status.stopped, acknowledged: status.acknowledged, otherDestinations: status.otherDestinations },
-        error: this.uploadError ?? (status === null ? null : status.error) };
+        error: this.uploadErrorBy(config, settings) ?? (status === null ? null : status.error) };
     } catch { return { kind: 'unavailable' }; }
   }
   /** The same reads as `status()`, as values. */
@@ -560,7 +568,11 @@ export class HistorianController {
   /** Border badge state: null while Historian is off and healthy. */
   badge(): 'idle' | 'working' | 'attention' | null {
     if (this.error !== null || this.projectionError !== null || this.uploadError !== null) return 'attention';
-    try { if (!this.effective().enabled) return null; } catch { return 'attention'; }
+    let config: ScopedConfiguration;
+    try { config = this.effective(); } catch { return 'attention'; }
+    // `upload-binding-required` as the status decides it, from the settings as they are.
+    try { if (this.uploadErrorBy(config, this.chroniclePreferences.read()) !== null) return 'attention'; } catch { return 'attention'; }
+    if (!config.enabled) return null;
     return this.working === null ? 'idle' : 'working';
   }
   journal(): string { return this.open().render(); }
