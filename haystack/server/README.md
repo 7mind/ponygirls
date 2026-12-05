@@ -303,9 +303,10 @@ contract. Haystack gives the plane its own admission, its own refusals and what 
   reads it; "failed" those returned by a failed attempt and waiting for their retry; "waiting" the rest. The loop
   reads the four numbers each minute by one statement of the shared adapter (`PostgresRetrieval.probe`), on the
   worker's connections, which PostgreSQL ends after 5 s: a minute in which it failed or was late has no reading of
-  the index, never a zero. After a start under another manifest every such record is waiting, one that the start
-  has not given its new job yet among them, and the page keeps beside the earlier model what the index held under
-  it.
+  the index, never a zero. N less the embedded is the `pending` a semantic query reports at that instant to a
+  reader who may see every record. After a start under another manifest a record is among the embedded only when
+  its current revision is published under the new profile, whether or not the start has given it a job yet; the
+  page keeps beside the earlier model what the index held under it.
 - **Without the block** a server records nothing and has no loop; the view says that no embedding is configured,
   and its answer reads nothing. Readings of an earlier time with the block then stay until a server with the block
   expires them: at most two days of minutes and thirty days of hours of the one namespace.
