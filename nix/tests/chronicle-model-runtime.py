@@ -217,9 +217,11 @@ class ManifestLaunchTests(unittest.TestCase):
         self.assertLessEqual(arguments.count(option), 1)
         return json.loads(arguments[arguments.index(option) + 1]) if option in arguments else None
 
-    def test_a_manifest_of_the_native_dimensions_adds_the_middleware_its_environment_and_nothing_else(self):
+    def test_a_manifest_of_the_native_dimensions_adds_the_middleware_its_environment_and_the_declaration_of_its_one_width(self):
         started = self.started(self.document(), self.served)
-        self.assertEqual(started["args"], ["serve", str(self.target), "--config", str(self.vllm), "--middleware", "embedding_manifest.Serving"])
+        # The width is declared for this manifest too: vLLM 0.34 gives EmbeddingGemma 2 four widths when none is declared.
+        self.assertEqual(started["args"], ["serve", str(self.target), "--config", str(self.vllm), "--middleware", "embedding_manifest.Serving",
+                                           "--hf-overrides", '{"embedding_size": 768, "matryoshka_dimensions": [768]}'])
         self.assertEqual(started["manifest"], str(self.manifest))
         self.assertEqual(started["digest"], hashlib.sha256(self.manifest.read_bytes()).hexdigest())
         # The digest is of the file's bytes, whatever way the document is written in them.
@@ -232,34 +234,36 @@ class ManifestLaunchTests(unittest.TestCase):
         self.environment = {"PYTHONPATH": "/inherited/modules"}
         self.assertEqual(self.started(self.document(), self.served)["path"], str(middleware_path.parent) + os.pathsep + "/inherited/modules")
         self.environment = {}
-        self.assertEqual(self.started(self.document(), {"served_model_name": ["an-alias", "served-model"]})["args"][-2:], ["--middleware", "embedding_manifest.Serving"])
+        self.assertEqual(self.started(self.document(), {"served_model_name": ["an-alias", "served-model"]})["args"][4:6], ["--middleware", "embedding_manifest.Serving"])
         (self.credentials / "api-key").write_text("")
         started = self.started(self.document(), self.served)
         self.assertEqual((started["key"], started["guarded"]), (None, False))
 
-    def test_sent_and_fewer_dimensions_are_declared_to_vllm_with_the_overrides_the_launchers_configuration_names(self):
-        cases = [(768, False, None, None), (768, True, [768], None), (512, True, [512], 512), (256, True, [256], 256), (256, False, [256], 256), (128, False, [128], 128)]
+    def test_the_one_width_of_every_manifest_is_declared_to_vllm_with_the_overrides_the_launchers_configuration_names(self):
+        cases = [(768, False, [768], None), (768, True, [768], None), (512, True, [512], 512), (256, True, [256], 256), (256, False, [256], 256), (128, False, [128], 128)]
         for own in ({}, {"vision_config": None, "audio_config": None}):
             self.overrides = own
             for dimensions, sent, declared, cut in cases:
                 with self.subTest(f"{dimensions} sent={sent} overrides={sorted(own)}"):
                     document = self.document(dimensions=dimensions, sendDimensions=sent)
-                    derived = {} if declared is None else {"matryoshka_dimensions": declared, "embedding_size": 768}
+                    derived = {"matryoshka_dimensions": declared, "embedding_size": 768}
                     self.assertEqual(runtime.dimension_settings(document), (derived, {} if cut is None else {"dimensions": cut}))
                     started = self.started(document, self.served)
-                    self.assertEqual(self.options(started, "--hf-overrides"), {**own, **derived} or None)
+                    self.assertEqual(self.options(started, "--hf-overrides"), {**own, **derived})
                     self.assertEqual(self.options(started, "--pooler-config"), None if cut is None else {"dimensions": cut})
                     self.assertEqual(started["args"][:6], ["serve", str(self.target), "--config", str(self.vllm), "--middleware", "embedding_manifest.Serving"])
+        # A model trained for no other width: its native one is declared as the one width all the same.
         native = self.document(dimensions=256, details=dict(self.document()["details"], nativeDimensions=256, matryoshka=[]))
-        self.assertEqual(runtime.dimension_settings(native), ({}, {}))
+        self.assertEqual(runtime.dimension_settings(native), ({"matryoshka_dimensions": [256], "embedding_size": 256}, {}))
 
-    def test_the_overrides_of_the_recorded_gpu_run_reach_vllm_as_the_arguments_it_received_then(self):
-        # The run of 2026-12-05 had vision_config and audio_config as null in the vLLM file. For the three manifests
-        # that declare a width the launcher's arguments were these to the letter; for the first the two overrides were
-        # the file's own and are now this argument.
+    def test_the_overrides_of_the_recorded_gpu_runs_reach_vllm_as_the_arguments_it_received_then(self):
+        # The run of 2026-12-05 under vLLM 0.32 had vision_config and audio_config as null in the vLLM file. For the
+        # three manifests that declared a width then, the launcher's arguments were these to the letter. For the first
+        # the launcher declared nothing then; it now gives the arguments of the second, which under vLLM 0.32 and 0.34
+        # refused every width but 768 (the run of the same day under 0.34: u2-model-server-vllm-0.34.0.md).
         self.overrides = {"vision_config": None, "audio_config": None}
         prefix = ["serve", str(self.target), "--config", str(self.vllm), "--middleware", "embedding_manifest.Serving", "--hf-overrides"]
-        recorded = [(768, False, ['{"audio_config": null, "vision_config": null}']),
+        recorded = [(768, False, ['{"audio_config": null, "embedding_size": 768, "matryoshka_dimensions": [768], "vision_config": null}']),
                     (768, True, ['{"audio_config": null, "embedding_size": 768, "matryoshka_dimensions": [768], "vision_config": null}']),
                     (256, True, ['{"audio_config": null, "embedding_size": 768, "matryoshka_dimensions": [256], "vision_config": null}', "--pooler-config", '{"dimensions": 256}']),
                     (128, False, ['{"audio_config": null, "embedding_size": 768, "matryoshka_dimensions": [128], "vision_config": null}', "--pooler-config", '{"dimensions": 128}'])]
@@ -337,13 +341,15 @@ class ManifestLaunchTests(unittest.TestCase):
         for configuration in ({"served-model-name": ["served-model"], "default-chat-template-kwargs.enable_thinking": True}, {**self.served, "compilation_config.mode": True}):
             with self.subTest(configuration):
                 self.refused(f"has a value of its own, not true: key {re.escape(repr(list(configuration)[-1]))}$", self.document(), configuration)
-        # A file that vLLM 0.32's own parser takes whole and after which the launcher's --middleware is still an option
-        # (run by hand, debug/…-u2-owned-options-probe.py; no check has vLLM). The values with a dash are whole numbers.
+        # A file that the parsers of vLLM 0.32 and 0.34 take whole and after which the launcher's arguments are still
+        # options (run by hand, debug/…-u2-owned-options-probe.py; no check has vLLM). The values with a dash are whole
+        # numbers.
         allowed = {"served-model-name": ["served-model", "-7"], "host": "127.0.0.1", "port": 47332, "runner": "pooling", "dtype": "bfloat16", "max-model-len": -1,
                    "gpu_memory_utilization": 0.1, "seed": "-7", "enforce-eager": True, "trust-remote-code": False, "allowed-origins": "[\"https://example.org\"]",
                    "compilation-config.mode": "none", "default-chat-template-kwargs.enable_thinking": False, "default-chat-template-kwargs.names": [True],
                    "api-server-count": 1, "model-impl": "vllm", "chat-template": "name - of a template"}
-        self.assertEqual(self.started(self.document(), allowed)["args"][-2:], ["--middleware", "embedding_manifest.Serving"])
+        self.assertEqual(self.started(self.document(), allowed)["args"][4:], ["--middleware", "embedding_manifest.Serving", "--hf-overrides",
+                                                                              '{"embedding_size": 768, "matryoshka_dimensions": [768]}'])
 
     def test_the_launchers_configuration_names_the_manifest_or_none_and_its_overrides_are_not_what_it_derives(self):
         for name in runtime.DIMENSION_OVERRIDES:
@@ -478,7 +484,7 @@ class ContainerTests(unittest.TestCase):
                          ("Example embedding model", "mean", 2048, [2048, 1024]))
         self.assertEqual(document["details"]["runtime"], emitted_embedding_config["image"])
         arguments, environment = runtime.manifest_launch(emitted_embedding_config, emitted_embedding_config["weights"])
-        self.assertEqual(arguments, ["--middleware", "embedding_manifest.Serving"])
+        self.assertEqual(arguments, ["--middleware", "embedding_manifest.Serving", "--hf-overrides", '{"embedding_size": 2048, "matryoshka_dimensions": [2048]}'])
         self.assertEqual(environment["CHRONICLE_EMBEDDING_MANIFEST"], named["document"])
         self.assertEqual(environment["CHRONICLE_EMBEDDING_MANIFEST_SHA256"], runtime.digest(Path(named["document"])))
         # `ready` is given this same file: it finds there the server to ask and the manifest to require of it.
@@ -508,6 +514,9 @@ class ServedManifestReadinessTests(unittest.TestCase):
         self.status = 200
         self.stamps = [self.id]
         self.vectors = [[0.5, 0.5, 0.5, 0.5]]
+        # The stub's answer to a request that names other dimensions than the manifest's, as (status, vectors); None: the
+        # answer above, that of a server which takes no notice of the parameter.
+        self.other = None
         self.requests = []
         test = self
 
@@ -534,13 +543,15 @@ class ServedManifestReadinessTests(unittest.TestCase):
                     self.answer(404, b'{"detail":"answer-marker"}', [])
 
             def do_POST(self):
-                test.requests.append(("POST", self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test.requests.append(("POST", self.path, asked))
                 if self.headers.get("Authorization") != "Bearer local-key":
                     self.answer(401, b'{"error":"Unauthorized"}', [])
                 else:
-                    data = [{"index": index, "object": "embedding", "embedding": vector} for index, vector in enumerate(test.vectors)]
-                    body = test.vectors if isinstance(test.vectors, bytes) else json.dumps({"object": "list", "data": data, "model": "answer-marker"}).encode()
-                    self.answer(test.status, body, [("Content-Type", "application/json"), *(("X-Embedding-Space", stamp) for stamp in test.stamps)])
+                    status, vectors = (test.status, test.vectors) if test.other is None or asked.get("dimensions") in (None, test.dimensions) else test.other
+                    data = [{"index": index, "object": "embedding", "embedding": vector} for index, vector in enumerate(vectors)]
+                    body = vectors if isinstance(vectors, bytes) else json.dumps({"object": "list", "data": data, "model": "answer-marker"}).encode()
+                    self.answer(status, body, [("Content-Type", "application/json"), *(("X-Embedding-Space", stamp) for stamp in test.stamps)])
 
             def log_message(self, *args):
                 pass
@@ -552,10 +563,10 @@ class ServedManifestReadinessTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.url = f"http://127.0.0.1:{server.server_port}"
 
-    def write(self, **space):
-        native = 8
+    def write(self, native=8, matryoshka=(8, 4), **space):
+        self.dimensions = space["dimensions"]
         details = {"name": "Synthetic model", "weights": runtime.identity(self.spec), "runtime": "stub", "dtype": "bfloat16", "pooling": "mean",
-                   "maxInputTokens": 8192, "nativeDimensions": native, "matryoshka": [native, 4]}
+                   "maxInputTokens": 8192, "nativeDimensions": native, "matryoshka": list(matryoshka)}
         document = {"format": "embedding-manifest-v1", "model": "served-model", "revision": "revision-of-the-readiness-test", **space,
                     "queryPrefix": "query prefix of the readiness test: ", "documentPrefix": "document prefix of the readiness test: ", "normalization": "cosine", "details": details}
         self.manifest.write_text(json.dumps(document, indent=1))
@@ -581,16 +592,60 @@ class ServedManifestReadinessTests(unittest.TestCase):
         for text in ("answer-marker", "revision-of-the-readiness-test", "prefix of the readiness test", "local-key"):
             self.assertNotIn(text, result.stderr)
 
-    def test_ready_asks_the_manifest_and_one_embedding_as_a_service_asks_them(self):
+    def test_ready_asks_the_manifest_and_one_embedding_as_a_service_asks_them_and_then_for_another_width(self):
         probe = {"model": "served-model", "input": ["document prefix of the readiness test: " + runtime.PROBE_TEXT], "encoding_format": "float"}
         result = self.with_manifest()
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
-        self.assertEqual(self.requests, [("GET", "/health", None), ("GET", "/v1/models", None), ("GET", "/v1/embeddings/manifest", None), ("POST", "/v1/embeddings", probe)])
+        self.assertEqual(self.requests, [("GET", "/health", None), ("GET", "/v1/models", None), ("GET", "/v1/embeddings/manifest", None), ("POST", "/v1/embeddings", probe),
+                                         ("POST", "/v1/embeddings", {**probe, "dimensions": 8})])
         # A manifest whose dimensions are sent: the probe names them, as the services' client does.
         self.write(dimensions=4, sendDimensions=True)
         self.served, self.stamps = self.manifest.read_bytes(), [self.id]
         self.assertEqual(self.with_manifest().returncode, 0)
-        self.assertEqual(self.requests[-1], ("POST", "/v1/embeddings", {**probe, "dimensions": 4}))
+        self.assertEqual(self.requests[-2:], [("POST", "/v1/embeddings", {**probe, "dimensions": 4}), ("POST", "/v1/embeddings", {**probe, "dimensions": 8})])
+
+    def test_the_other_width_ready_asks_for_is_a_matryoshka_width_or_half_the_manifests(self):
+        def asked(dimensions, native, matryoshka):
+            return runtime.other_width(self.write(native=native, matryoshka=matryoshka, dimensions=dimensions, sendDimensions=False))
+        self.assertEqual([asked(8, 8, [8, 4]), asked(4, 8, [8, 4]), asked(2, 8, [8, 4, 2]), asked(8, 8, [4, 2])], [4, 8, 8, 4])
+        # A model trained for no other width: half the manifest's, and 1 for a manifest of one dimension.
+        self.assertEqual([asked(8, 8, []), asked(8, 8, [8]), asked(5, 5, []), asked(1, 1, [])], [4, 4, 2, 1])
+        self.write(native=6, matryoshka=[], dimensions=6, sendDimensions=False)
+        self.served, self.stamps, self.vectors = self.manifest.read_bytes(), [self.id], [[0.5, 0.5, 0.5, 0.5, 0.0, 0.0]]
+        self.assertEqual(self.with_manifest().returncode, 0)
+        self.assertEqual(self.requests[-1][2]["dimensions"], 3)
+
+    def test_a_server_that_answers_a_request_for_another_width_with_a_vector_of_another_width_is_not_ready(self):
+        # What vLLM 0.34 does for EmbeddingGemma 2 when no width is declared to it: the asked width, under the stamp.
+        self.other = (200, [[0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]])
+        self.not_ready("the server answered a request for 8 dimensions with a vector of 8 components, under a manifest of 4 dimensions")
+        self.assertEqual(len(self.requests), 5)
+        for vectors, came in (([[1.0, 0.0, 0.0]], 3), ([[]], 0), ([[0.5, 0.5, 0.5, 0.5], [1.0, 0.0]], 2)):
+            with self.subTest(vectors):
+                self.other = (200, vectors)
+                self.not_ready(f"the server answered a request for 8 dimensions with a vector of {came} components, under a manifest of 4 dimensions")
+        # The same of a manifest whose dimensions are sent, and of one of the native dimensions.
+        self.write(dimensions=4, sendDimensions=True)
+        self.served, self.stamps, self.other = self.manifest.read_bytes(), [self.id], (200, [[0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]])
+        self.not_ready("the server answered a request for 8 dimensions with a vector of 8 components, under a manifest of 4 dimensions")
+        self.write(dimensions=8, sendDimensions=False)
+        self.served, self.stamps, self.vectors, self.other = self.manifest.read_bytes(), [self.id], [[0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]], (200, [[0.5, 0.5, 0.5, 0.5]])
+        self.not_ready("the server answered a request for 4 dimensions with a vector of 4 components, under a manifest of 8 dimensions")
+
+    def test_a_server_that_refuses_another_width_or_answers_it_with_the_manifests_width_is_ready(self):
+        # A refusal is any answer that is not 200, whatever its body.
+        for status in (400, 401, 404, 422, 500, 503, 201):
+            with self.subTest(status):
+                self.other = (status, [[0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]])
+                result = self.with_manifest()
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assertEqual(len(self.requests), 5)
+        # 200 with the manifest's width (the parameter was not heeded), and 200 with no vector at all: no vector of another width.
+        for vectors in ([[0.5, 0.5, 0.5, 0.5]], [[2.0, 0.0, 0.0, 0.0]], [], b"answer-marker", b'{"data":{"embedding":[0.5]}}', b'{"data":[{"embedding":"AAAA"},7]}', b"[]"):
+            with self.subTest(vectors):
+                self.other = (200, vectors)
+                result = self.with_manifest()
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
 
     def test_without_a_manifest_ready_asks_neither(self):
         self.served, self.stamps, self.vectors = None, [], []
