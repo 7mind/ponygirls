@@ -466,6 +466,33 @@ final class GenerationLineageTest extends munit.FunSuite {
     }
   }}
 
+  test("specified: the statement for many matches returns what the statement of today returns over a lineage: held pieces of an earlier origin, superseded, staged and retired pieces, an unpublished head, another owner's pieces") { database { f =>
+    val h=hidden(f)
+    // A head newer than the publication, beside the published generation.
+    revise(f,"a",h.s2,8)
+    assert(f.archive.session("a",h.s2).revision>f.archive.session("a",h.s2).indexedRevision.get)
+    val searches=new RankedSearches(f.config)
+    try {
+      val texts=List("goal","alpha","beta","omega","revised","interim","final","epsilon","secret","grape","orchard",hiddenWord,"\"final goal\"","goal -final","alpha OR epsilon","final-goal",s"goal -$hiddenWord")
+      val filters=emptyFilter::List("t-final","t-omega","t-interim","t-secret","t-alpha").map(tag => emptyFilter.copy(tags=List(tag)))
+      val answers=for(reader <- List("a","c"); mode <- List(SearchMode.Lexical,SearchMode.Hybrid); text <- texts; filter <- filters) yield
+        (reader,mode,text,filter.tags) -> searches.same(reader,SearchQuery(text,mode,filter,10,0),vector=Option.when(mode==SearchMode.Hybrid)(hiddenVector))
+      val found=answers.toMap.view.mapValues(_.toOption.get.hits.map(_.session.id).toSet).toMap
+      // What the fixture hides stays hidden, and what a version holds of an earlier origin is found: the root's alpha
+      // pieces under version 2 of `s1`, of which no piece is the published generation's own.
+      assertEquals(found(("a",SearchMode.Lexical,hiddenWord,Nil)),Set.empty[UUID])
+      assertEquals(found(("c",SearchMode.Lexical,hiddenWord,Nil)),Set(h.secret))
+      assertEquals(found(("a",SearchMode.Lexical,"alpha",Nil)),Set(h.s1,h.s2))
+      assertEquals(found(("a",SearchMode.Lexical,"secret",Nil)),Set.empty[UUID])
+      assertEquals(found(("a",SearchMode.Lexical,"final",Nil)),Set(h.s1))
+      assertEquals(found(("a",SearchMode.Lexical,"goal",List("t-final"))),Set(h.s1))
+      val origins=f.db.transaction(c => Sql.rows(c,"SELECT w.generation=s.published FROM ch_search_words w JOIN ch_sources s ON s.id=w.session_id WHERE w.session_id=? AND w.words @@ to_tsquery('english','alpha')",h.s1)(_.getBoolean(1)))
+      assert(origins.nonEmpty && origins.forall(!_),origins.toString)
+      // Unindexable texts: today's page statement against the statement for many matches.
+      for(reader <- List("a","c"); text <- List("-goal","-final",s"-$hiddenWord"); filter <- filters.take(2)) searches.same(reader,SearchQuery(text,SearchMode.Lexical,filter,10,0),unindexable=true)
+    } finally searches.close()
+  }}
+
   test("the per-row authorization reads the published generation's row and probes the segments only for rows of another origin: in the production statements' plans both are bounded by those rows, not by the candidates") { database { f =>
     val h=hidden(f)
     val limit=10
@@ -517,8 +544,8 @@ final class GenerationLineageTest extends munit.FunSuite {
     val parsed=ArchiveExpression.parse("mode:semantic goal")
     val archive=f.index.statement("a",ArchiveQuery("mode:semantic goal",ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true),parsed,parsed.textOperands.map(ArchiveVector(_,hiddenVector)),None)
     val (read,_)=loops(archive.text,archive.args)
-    // The corpus reads each readable source's published generation once; the semantic leg reads none.
-    assert(read.getOrElse("ch_generations",0L)<=2,read.toString)
+    // The corpus reads each readable source's published generation once; the semantic leg reads it only for a row of another origin.
+    assert(read.getOrElse("ch_generations",0L)<=2+h.otherOrigin,read.toString)
     assert(read.getOrElse("ch_lineage_segments",0L)<=h.otherOrigin,read.toString)
   }}
 

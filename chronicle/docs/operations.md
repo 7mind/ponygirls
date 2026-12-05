@@ -882,6 +882,14 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   ranking also read the lists themselves, which are stored out of line. Before the release that reads the lists
   serves, the table, its out-of-line storage and the word index should be in memory (on production 3.1, 13.8 and 1.9
   GB); a deployment that warms relations at its start has to be told about them.
+- **Very frequent words in the MCP search.** A search whose text matches more than 200,000 passages is answered by a
+  statement of its own that finds and counts every matching session and ranks each by its first 8 matching passages
+  (`CONTRACT.md`). On production on 2026-12-05, with 6.1 million passages, it took 4 s for a word in 8 % of the
+  passages, 9 to 11 s for one in 26 %, and 16 to 19 s for words in 40 to 78 %; the statement deadline is 30 s. Its
+  time grows with the passages that match, so with the archive: when such searches come near the deadline, nothing in
+  the configuration widens the margin (a `work_mem` of 1 GB gained nothing in the measurement). The statement sorts
+  the matching passages' rows in temporary files, 0.3 GB for the most frequent word then; a `temp_file_limit` has to
+  allow that.
 - **Roles.** From the release whose searches read the lists, a database role of its own that runs the read tools
   (the MCP search under a SELECT-only role, for example) needs `SELECT` on `ch_search_words` as on the service's
   other tables. The table belongs to the owner of the service's tables, so the service's own role needs nothing.
