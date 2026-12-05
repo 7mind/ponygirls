@@ -92,7 +92,7 @@
           ponygirls-pi-search = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
           usearch-node = pkgs.callPackage ./nix/pkg/usearch-node/package.nix { };
           ponygirls-pi-extensions = pkgs.callPackage ./nix/pkg/pi-extensions/package.nix {
-            inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings;
+            inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings ponygirls-pi-search;
           };
           pi-search-hub = pkgs.callPackage ./nix/pkg/pi-search-hub/package.nix {
             inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-ui;
@@ -498,6 +498,7 @@
             cd context-archive
             mkdir -p node_modules/@ponygirls
             ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-search} node_modules/@ponygirls/pi-search
             ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
             mkdir -p node_modules/@earendil-works
             ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
