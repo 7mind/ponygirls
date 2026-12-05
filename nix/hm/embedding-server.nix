@@ -56,8 +56,12 @@ let
     inherit executable;
     hfToken = cfg.hfTokenFile != null;
   }));
-  # One word of a unit file's line, whatever the text holds: quoted, and the sign of systemd's specifiers doubled.
-  word = text: lib.replaceStrings [ "%" ] [ "%%" ] (builtins.toJSON text);
+  # A text as a unit file's line means it: the sign of systemd's specifiers doubled.
+  literal = lib.replaceStrings [ "%" ] [ "%%" ];
+  # One word of a unit file's line, whatever the text holds: quoted and literal.
+  word = text: literal (builtins.toJSON text);
+  # A credential the launcher reads under `name`, loaded from the file of exactly this path.
+  credential = name: path: "${name}:${literal (toString path)}";
   # A word of a command line, where systemd also expands `$`.
   argument = text: lib.replaceStrings [ "$" ] [ "$$" ] (word text);
   environmentLines = lib.mapAttrsToList (name: value: word "${name}=${value}");
@@ -72,7 +76,7 @@ in
       type = lib.types.package;
       default = pkgs.callPackage ../pkg/chronicle/embedding-runtime.nix { };
       defaultText = lib.literalExpression "pkgs.callPackage ../pkg/chronicle/embedding-runtime.nix { }";
-      description = "The CUDA-compatible vLLM runtime. What is started as vLLM is the package's main program (meta.mainProgram) when it declares one, and bin/vllm otherwise, as the NixOS module starts a supplied package. The default is this repository's packaged runtime, which is unfree, is built for x86_64-linux only and must be told where the NVIDIA driver is (nvidiaDriverLibraryDirectory). The package's store path is part of the generated revision and stated in the manifest.";
+      description = "The CUDA-compatible vLLM runtime. This option differs from its NixOS counterpart on purpose: the NixOS module starts bin/vllm of a supplied package, and this module starts the package's main program (meta.mainProgram), and bin/vllm when the package declares none. The reason is that this repository's own runtime must be started through its wrapper on a host that is not NixOS: the wrapper sets the NVIDIA driver's library path. The default is this repository's packaged runtime, which is unfree, is built for x86_64-linux only and must be told where the NVIDIA driver is (nvidiaDriverLibraryDirectory). The package's store path is part of the generated revision and stated in the manifest.";
     };
     nvidiaDriverLibraryDirectory = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; example = "/run/opengl-driver/lib"; description = "A directory that holds the host's NVIDIA driver libraries and no system libraries, given to the runtime as ${driverVariable}; the packaged runtime does not start without it. Null for a runtime package that finds the driver by itself. NVIDIA driver provisioning is the host's responsibility."; };
     servedModelName = lib.mkOption { type = lib.types.str; description = "The model name the server answers to; the model of the manifest it reports."; };
@@ -110,7 +114,7 @@ in
           Type = "oneshot";
           Environment = environmentLines (shared.fetchEnvironment root);
           ExecStart = "${shared.helper} fetch ${launcherConfig}";
-          LoadCredential = lib.optional (cfg.hfTokenFile != null) "${hfTokenCredential}:${toString cfg.hfTokenFile}";
+          LoadCredential = lib.optional (cfg.hfTokenFile != null) (credential hfTokenCredential cfg.hfTokenFile);
           TimeoutStartSec = "infinity";
           RemainAfterExit = true;
         };
@@ -123,7 +127,7 @@ in
           ExecStartPre = "${pkgs.coreutils}/bin/mkdir -p ${argument cache}";
           ExecStart = "${shared.helper} serve ${launcherConfig}";
           ExecStartPost = "${shared.helper} ready ${launcherConfig}";
-          LoadCredential = [ "${apiKeyCredential}:${toString cfg.apiKeyFile}" ];
+          LoadCredential = [ (credential apiKeyCredential cfg.apiKeyFile) ];
           Restart = "on-failure";
           RestartSec = restartDelaySeconds;
           TimeoutStartSec = shared.startTimeoutSeconds cfg.readinessTimeoutSeconds;
