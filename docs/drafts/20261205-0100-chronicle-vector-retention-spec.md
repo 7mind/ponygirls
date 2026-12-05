@@ -323,11 +323,13 @@ suite. The cases that need no planted row are also contract cases (E1.R15).
 (`Database.scala:885-889`) removes, after its three existing parts, the removable parts of the claim's job and run,
 statement after statement (E1.R8) until one removes fewer than its bound. A claim whose run has not ended removes
 nothing. A failure is the caller's to log and leaves the rest to the maintenance (`Models.scala:591-594`); the
-warning there says "retirement left to maintenance" (it is no longer search rows alone).
+warning there says "retirement left to maintenance" (it is no longer search rows alone). Rejected: every ended run
+of the claim's source, as the three existing parts are scoped. The first publication of each source after the
+deployment would then remove that source's existing parts at once, unpaced, in a worker's lane (E1.R13).
 *Tests:* `StorageMaintenanceContract` (`StorageMaintenanceTest.scala:233`), the case "the worker's retirement
 completes its own source's alone" extended: after `worker.once` the job's `acceptedParts(job, Embedding)` is 0 and its
-`acceptedParts(job, Annotation)` is unchanged; another source's ended run keeps its parts until the maintenance's
-`retire`. `StoreFailureContract`: the kept state of a Complete job is `(1,0)`, not `(1,2)`
+`acceptedParts(job, Annotation)` is unchanged; an ended run of another job, of the same source or of another, keeps
+its parts until the maintenance's `retire`. `StoreFailureContract`: the kept state of a Complete job is `(1,0)`, not `(1,2)`
 (`StoreFailureTest.scala:275`, `:406`).
 
 **E1.R6. The maintenance removes every ended run's parts, a bounded amount a pass.** `PostgresMaintenance.retire`
