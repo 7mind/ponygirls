@@ -22,6 +22,8 @@ const WIDTHS = [1440, 1024, 390];
 const INVALID_QUERY_PREFIX = "bad:";
 const INVALID_SPAN = { message: "unexpected end of expression", start: 4, end: 5 };
 const FIND_PATH = "/api/v1/find";
+/** The one record of the fixture that links to another. */
+const LINK = { from: "notes:record-04", to: "notes:record-05" };
 const HEIGHT = 900;
 
 const summary = (key, title, extra) => ({ key, project: key.split(":")[0], item: key.split(":")[1], revision: 1, title, docType: "fact", status: "actual", importance: "low",
@@ -110,7 +112,8 @@ async function open(browser, { width, colorScheme }) {
           mode: null, defaulted: false, fallbackReason: null, relevanceOrdered: false, total: null, nearestPerText: null, pending: "0" });
         return;
       }
-      case "/api/v1/get": await json(route, 200, { key: body.key, revision: 1, document: { json: JSON.stringify({ title: `Title of ${body.key}`, description: "d", fields: {}, type: "fact", status: "actual", importance: "low", "human-attention": "cleared", links: [], tags: [] }) },
+      case "/api/v1/get": if (await heldToSessionEnd()) return; await json(route, 200, { key: body.key, revision: 1, document: { json: JSON.stringify({ title: `Title of ${body.key}`, description: "d", fields: {}, type: "fact", status: "actual", importance: "low", "human-attention": "cleared",
+          links: body.key === LINK.from ? [["relates-to", LINK.to]] : [], tags: [] }) },
         metadata: { createdAt: "2026-11-17T21:00:00.000Z", createdBy: "agent", modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent" } }); return;
       case "/api/v1/history": if (await heldToSessionEnd()) return; await json(route, 200, { revisions: [{ revision: 1, modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent", tokenId: "default" }] }); return;
       case "/api/v1/complete": if (await heldToSessionEnd()) return; await json(route, 200, { suggestions: [] }); return;
@@ -491,12 +494,12 @@ try {
       await state.noNativeDialogs();
     } finally { await context.close(); }
   });
-  await check("shell: a 401 that answers a request superseded meanwhile ends the session: a search left by Back, the analysis of a query left for another list, a completion left with the query field, and the history and the incoming links of a record that was left", async () => {
+  await check("shell: a 401 ends the session whichever request it answers: one superseded meanwhile (a search left by Back, the analysis of a query left for another list, a completion left with the query field, the history, the incoming links and a link's target of a record that was left), and the read of a link's target while its record is shown", async () => {
     /**
-     * A list on Browse; `leave` puts a request to `path` that matches `match` in flight and supersedes it without asking for
-     * anything else. Then the session ends and that request is answered: the sign-in page shows.
+     * A list on Browse; `act` puts a request to `path` that matches `match` in flight and asks for nothing else, in most
+     * scenarios by superseding it. Then the session ends and that request is answered: the sign-in page shows.
      */
-    const superseded = async (what, path, match, leave) => {
+    const sessionEnds = async (what, path, match, act) => {
       const { context, page, state } = await open(browser, { width: 1440, colorScheme: "light" });
       // Chromium reports a change of its network estimate shortly after a load, at which the dashboard replaces its live
       // connection and reloads the list: no request but the held one may meet the ended session.
@@ -505,7 +508,7 @@ try {
         await signIn(page, "#/browse");
         await waitRows(page, PAGE);
         const held = state.hold(path, match);
-        await leave(page, held);
+        await act(page, held);
         state.signedIn = false;
         const answered = page.waitForResponse((response) => new URL(response.url()).pathname === path && response.status() === 401);
         held.release();
@@ -524,14 +527,14 @@ try {
       await waitRows(page, PAGE);
     };
     // Back returns to the kept list of Browse, which asks nothing.
-    await superseded("a search left by Back", FIND_PATH, (body) => body.query === "type:skill-draft", async (page, held) => {
+    await sessionEnds("a search left by Back", FIND_PATH, (body) => body.query === "type:skill-draft", async (page, held) => {
       await query(page).fill("type:skill-draft");
       await page.getByRole("button", { name: "Search", exact: true }).click();
       await held.seen;
       await page.goBack();
       await waitRows(page, PAGE);
     });
-    await superseded("the analysis of a query left for another list", "/api/v1/find-analyze", () => true, async (page, held) => {
+    await sessionEnds("the analysis of a query left for another list", "/api/v1/find-analyze", () => true, async (page, held) => {
       await query(page).fill("type:skill-draft");
       await page.getByRole("button", { name: "Search", exact: true }).click();
       await held.seen;
@@ -539,15 +542,28 @@ try {
       await page.getByRole("button", { name: "todo:review-00", exact: true }).waitFor();
       await waitRows(page, PAGE);
     });
-    await superseded("a completion left with the query field", "/api/v1/complete", (body) => body.query === "ty", async (page, held) => {
+    await sessionEnds("a completion left with the query field", "/api/v1/complete", (body) => body.query === "ty", async (page, held) => {
       await query(page).click();
       await query(page).pressSequentially("ty");
       await held.seen;
       await query(page).blur();
       await frames(page);
     });
-    await superseded("the history of a record that was left", "/api/v1/history", () => true, openRecord);
-    await superseded("the incoming links of a record that was left", "/api/v1/search", (body) => body.query.startsWith("linked-to:"), openRecord);
+    await sessionEnds("the history of a record that was left", "/api/v1/history", () => true, openRecord);
+    await sessionEnds("the incoming links of a record that was left", "/api/v1/search", (body) => body.query.startsWith("linked-to:"), openRecord);
+    // The read of a link's target: its 401 is no statement about the store ("No record has this key").
+    const target = (body) => body.key === LINK.to;
+    const openLinked = async (page, held) => {
+      await page.getByRole("button", { name: LINK.from, exact: true }).click();
+      await page.getByRole("heading", { name: `Title of ${LINK.from}`, exact: true }).waitFor();
+      await held.seen;
+    };
+    await sessionEnds("the target of a link while its record is shown", "/api/v1/get", target, openLinked);
+    await sessionEnds("the target of a link of a record that was left", "/api/v1/get", target, async (page, held) => {
+      await openLinked(page, held);
+      await page.getByRole("button", { name: "Back to Browse", exact: true }).click();
+      await waitRows(page, PAGE);
+    });
   });
 } finally {
   if (browser !== undefined) await browser.close();

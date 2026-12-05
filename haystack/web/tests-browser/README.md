@@ -133,7 +133,8 @@ the five preset routes and record/edit routes with a state-preserving Back,
 the masthead at 1440, 1024 and 390 pixels in both themes, live changes on scrolled
 and untouched lists, which searches a route keeps (only settled ones), the session's
 end when a 401 answers a request that was superseded meanwhile (a search, an analysis,
-a completion, a record's history and incoming links), the account
+a completion, a record's history, incoming links and link targets) or the read of a
+link's target, the account
 outlet over a kept list and module-owned sign-out, and no native dialogs. Needs `HAYSTACK_CHROMIUM` and a prior `npm run build`.
 
 ## Browse
