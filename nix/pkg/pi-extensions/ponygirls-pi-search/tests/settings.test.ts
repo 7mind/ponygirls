@@ -2,7 +2,8 @@
 // content of the file, what it reads through Node's file system, and the files that the evaluation of the Home
 // Manager module produced.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -53,17 +54,25 @@ function holdingText(text: string): SearchSettingsDependencies {
   return holding(new TextEncoder().encode(text)).dependencies;
 }
 
-/** The fault a reading ends with. Nothing of the thrown value may hold the mark of the file's values. */
-async function faultOf(reading: Promise<unknown>): Promise<SearchSettingsFault> {
+/** Everything a thrown value shows of itself. */
+function shownBy(error: SearchSettingsError): string {
+  return [inspect(error, { depth: null, showHidden: true }), String(error.stack), error.message, JSON.stringify(error.reason)].join('\n');
+}
+
+/** The error a reading ends with. Nothing of it may hold the mark of the file's values. */
+async function errorOf(reading: Promise<unknown>): Promise<SearchSettingsError> {
   try {
     await reading;
   } catch (error) {
     assert.ok(error instanceof SearchSettingsError, `not a SearchSettingsError: ${inspect(error)}`);
-    const shown = [inspect(error, { depth: null, showHidden: true }), String(error.stack), error.message, JSON.stringify(error.reason)].join('\n');
-    assert.ok(!shown.includes(MARK), 'a fault holds a content of the file');
-    return error.reason;
+    assert.ok(!shownBy(error).includes(MARK), 'a fault holds a content of the file');
+    return error;
   }
   return assert.fail('the reading did not fail');
+}
+
+async function faultOf(reading: Promise<unknown>): Promise<SearchSettingsFault> {
+  return (await errorOf(reading)).reason;
 }
 
 function faultOfText(text: string): Promise<SearchSettingsFault> {
@@ -130,6 +139,15 @@ test('a file of another version is refused as that, whatever else it holds', asy
     for (const rest of [{ embedding: MARKED_REPORTED }, { embedding: MARKED_REPORTED, [`added-${MARK}`]: MARK }, {}]) {
       assert.deepEqual(await faultOfText(JSON.stringify({ version, ...rest })), { kind: 'another-version', supported: SEARCH_SETTINGS_VERSION });
     }
+  }
+});
+
+test('a version written in digits that no number holds exactly is another version, and is not shown', async () => {
+  for (const version of ['9007199254740992', '73919255199007199254740993', `1${'0'.repeat(400)}`]) {
+    const text = `{"version":${version},"embedding":${JSON.stringify(MARKED_REPORTED)}}`;
+    const error = await errorOf(readSearchSettings(AGENT_DIRECTORY, holdingText(text)));
+    assert.deepEqual(error.reason, { kind: 'another-version', supported: SEARCH_SETTINGS_VERSION });
+    assert.ok(!shownBy(error).includes(version.slice(0, 8)), 'the fault shows the version of the file');
   }
 });
 
@@ -236,6 +254,15 @@ test('the reader of Node refuses what is at the path and is no readable file of 
     const underFile = join(directory, 'a-file');
     writeFileSync(underFile, MARK);
     assert.deepEqual(await faultOf(readSearchSettings(underFile, dependencies)), { kind: 'unreadable' });
+    // A pipe that nothing writes to: a reader that waited for a writer would never answer.
+    const pipe = join(directory, 'pipe');
+    mkdirSync(pipe);
+    execFileSync('mkfifo', [join(pipe, SEARCH_SETTINGS_FILE)]);
+    assert.deepEqual(await faultOf(readSearchSettings(pipe, dependencies)), { kind: 'unreadable' });
+    const linkedPipe = join(directory, 'linked-pipe');
+    mkdirSync(linkedPipe);
+    symlinkSync(join(pipe, SEARCH_SETTINGS_FILE), join(linkedPipe, SEARCH_SETTINGS_FILE));
+    assert.deepEqual(await faultOf(readSearchSettings(linkedPipe, dependencies)), { kind: 'unreadable' });
     const large = join(directory, 'large');
     mkdirSync(large);
     writeFileSync(join(large, SEARCH_SETTINGS_FILE), fileOf(MARKED_REPORTED) + ' '.repeat(MAX_SEARCH_SETTINGS_BYTES));
@@ -243,28 +270,38 @@ test('the reader of Node refuses what is at the path and is no readable file of 
   });
 });
 
-// The files that the evaluation of `programs.pi.search.embedding` produced (the flake check `pi-search-hm-eval`):
-// for each kind of identity a directory with the settings file as Home Manager writes it, and beside it the members
-// as the evaluation set them. The flake check of this package names their directory.
+// The files that the evaluation of `programs.pi.search.embedding` produced (the flake check `pi-search-hm-eval`): one
+// directory for each configuration that the module accepts, among them one of each kind of identity and those that
+// stand on the module's bounds, each with the settings file as Home Manager writes it and beside it the members as
+// the evaluation set them. The flake check of this package names their directory.
 const HOME_MANAGER_FILES = 'PI_SEARCH_SETTINGS_FILES';
 const MEMBERS_AS_SET = 'members.json';
 
-for (const identity of ['reported', 'declared'] as const) {
-  test(`the file Home Manager writes for a ${identity} identity is read as the members that were set, which the client accepts`, async () => {
-    const files = process.env[HOME_MANAGER_FILES];
-    assert.ok(files !== undefined, `${HOME_MANAGER_FILES} names no directory: the flake check ponygirls-pi-search gives it the files of pi-search-hm-eval`);
-    const directory = join(files, identity);
+test('every file Home Manager writes is read as the members that were set, which the client accepts', async () => {
+  const files = process.env[HOME_MANAGER_FILES];
+  assert.ok(files !== undefined, `${HOME_MANAGER_FILES} names no directory: the flake check ponygirls-pi-search gives it the files of pi-search-hm-eval`);
+  const configurations = readdirSync(files);
+  for (const required of ['reported', 'declared', 'reported-largest', 'declared-largest']) {
+    assert.ok(configurations.includes(required), `no configuration ${required}`);
+  }
+  for (const name of configurations) {
+    const directory = join(files, name);
     const set: unknown = JSON.parse(readFileSync(join(directory, MEMBERS_AS_SET), 'utf8'));
     const { embedding } = await readSearchSettings(directory, nodeSearchSettingsDependencies());
-    assert.ok(embedding !== null);
-    assert.deepEqual(embedding, set);
-    assert.equal(embedding.manifestUrl !== null, identity === 'reported');
+    assert.ok(embedding !== null, name);
+    assert.deepEqual(embedding, set, name);
     const service = embeddingService(embedding, nodeEmbeddingDependencies());
-    if (identity === 'declared') {
+    if (embedding.manifestUrl === null) {
       // A declared identity is answered from the configuration: no request is made.
       const { space } = await service.current(NEVER_ABORTED);
       const { model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix, normalization } = embedding;
-      assert.deepEqual(space, { model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix, normalization });
+      assert.deepEqual(space, { model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix, normalization }, name);
     }
-  });
-}
+  }
+});
+
+test('the largest file Home Manager writes has exactly the most bytes that are read', () => {
+  const files = process.env[HOME_MANAGER_FILES];
+  assert.ok(files !== undefined, `${HOME_MANAGER_FILES} names no directory`);
+  assert.equal(readFileSync(join(files, 'reported-largest', SEARCH_SETTINGS_FILE)).length, MAX_SEARCH_SETTINGS_BYTES);
+});

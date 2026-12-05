@@ -23,7 +23,7 @@ export type SearchSettingsFault =
   | { readonly kind: 'missing-member'; readonly member: SettingsMember }
   /** An object holds a member that the reader does not know. */
   | { readonly kind: 'unknown-member'; readonly object: SettingsObject }
-  /** `version` is a whole number and not the reader's. */
+  /** `version` is a whole number written in digits, of any size, and not the reader's. */
   | { readonly kind: 'another-version'; readonly supported: number }
   /** A member's value is not of the member's kind: a text, a truth value or a whole number written in digits. */
   | { readonly kind: 'member-kind'; readonly member: SettingsMember }

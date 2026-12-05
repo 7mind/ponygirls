@@ -102,10 +102,11 @@ function settingsOf(text: string): SearchSettings {
   const reading = readJson(text);
   if (reading.kind === 'not-json') return refuse({ kind: 'not-json' });
   const file = objectOf(reading.value, 'file');
-  // The version first: a file of another version may hold other members, and is refused as what it is.
-  if (wholeOf(memberOf(file, 'version'), 'version') !== SEARCH_SETTINGS_VERSION) {
-    return refuse({ kind: 'another-version', supported: SEARCH_SETTINGS_VERSION });
-  }
+  // The version first: a file of another version may hold other members, and is refused as what it is. It is
+  // compared as it is written, so that a version too large for a number is another version too.
+  const version = memberOf(file, 'version');
+  if (!(version instanceof JsonNumber) || !DIGITS_ONLY.test(version.source)) return refuse({ kind: 'member-kind', member: 'version' });
+  if (version.source !== String(SEARCH_SETTINGS_VERSION)) return refuse({ kind: 'another-version', supported: SEARCH_SETTINGS_VERSION });
   refuseUnknownMembers(file, 'file', FILE_MEMBERS);
   const stated = objectOf(memberOf(file, 'embedding'), 'embedding');
   refuseUnknownMembers(stated, 'embedding', EMBEDDING_MEMBERS);
