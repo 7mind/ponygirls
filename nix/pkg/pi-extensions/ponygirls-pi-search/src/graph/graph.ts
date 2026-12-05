@@ -33,6 +33,10 @@ export interface VectorGraph {
   advance(budget: WorkBudget): number;
   /** The `k` chunks in scope nearest to `query`, each a chunk of the index now with the score of its stored vector. */
   nearest(query: Float32Array, k: number, scope: Scope): Nearest;
+  /** As `nearest`, but no vector that the graph does not hold is ranked, also not in a scope of few keys: such a
+   *  scope is ranked from the stored vectors only where the graph holds every one of them, and by the graph
+   *  otherwise. `lacking` is then, under every scope, what the answer was made without. */
+  nearestHeld(query: Float32Array, k: number, scope: Scope): Nearest;
   /** Of the `k` nearest by `Vectors.exact` for each query, the share that `nearest` returns: the graph measured. */
   agreement(queries: readonly Float32Array[], k: number): number;
   close(): void;
@@ -116,6 +120,15 @@ class UsearchVectorGraph implements VectorGraph {
   }
 
   nearest(query: Float32Array, k: number, scope: Scope): Nearest {
+    return this.answered(query, k, scope, false);
+  }
+
+  nearestHeld(query: Float32Array, k: number, scope: Scope): Nearest {
+    return this.answered(query, k, scope, true);
+  }
+
+  /** `heldOnly`: whether the answer may hold no vector that the graph does not hold. */
+  private answered(query: Float32Array, k: number, scope: Scope, heldOnly: boolean): Nearest {
     const graph = this.open();
     if (!Number.isSafeInteger(k) || k < MIN_NEAREST || k > MAX_NEAREST) throw new VectorRefusal({ kind: 'k-out-of-range', k, minimum: MIN_NEAREST, maximum: MAX_NEAREST });
     const direction = unit(query, this.vectors.space.dimensions, NO_QUERY_PLACE);
@@ -125,7 +138,9 @@ class UsearchVectorGraph implements VectorGraph {
     return this.counts.reading(() => {
       const keys = scope.kind === 'all' ? null : scopeJson(scope.keys);
       const space = this.counts.space();
-      if (keys !== null && (space === null || this.counts.liveInScope(space, keys, SMALL_SCOPE_VECTORS + 1) <= SMALL_SCOPE_VECTORS)) {
+      const small = keys !== null && (space === null || this.counts.liveInScope(space, keys, SMALL_SCOPE_VECTORS + 1) <= SMALL_SCOPE_VECTORS);
+      // The exact ranking reads every stored vector of the scope, those the graph has not taken in included.
+      if (small && !(heldOnly && this.lacking(keys) > 0)) {
         return { hits: this.vectors.exact(query, k, scope), lacking: 0, method: 'exact' as const };
       }
       const hits: VectorHit[] = [];
