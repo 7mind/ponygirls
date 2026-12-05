@@ -11,7 +11,7 @@ export class CliError extends Error {
   }
 }
 /** `remoteMessage`: the server's message of a failure of `remoteFailure`, as the CLI shows a server text (`shownText`); null where the server sent none. */
-export class RemoteError extends CliError { constructor(code: ErrorCode, message: string, readonly remoteCode: string | null = null, readonly remoteMessage: string | null = null) { super(code, message); } }
+export class RemoteError extends CliError { constructor(code: ErrorCode, message: string, readonly remoteCode: string | null = null, readonly remoteMessage: string | null) { super(code, message); } }
 // Server codes for a failed query embedding on a semantic/hybrid search (ModelHttp/Models.scala), with CLI-owned texts for the fallback notice.
 const EMBEDDING_FAILURES: Record<string, string> = { 'model-transport': 'embedding service unreachable', 'model-timeout': 'embedding service timed out', 'model-http': 'embedding service returned an HTTP error' };
 // Server codes by which the server refuses a semantic/hybrid search for the state of its embedding model (CONTRACT.md); their messages are sentences of the
