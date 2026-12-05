@@ -222,6 +222,7 @@ object MemoryStorageAdapter extends StorageAdapter {
         override def complete(fragment: String): IO[Vector[String]] = called *> inner.items.complete(fragment)
         override def observedValues(field: String): IO[Vector[String]] = called *> inner.items.observedValues(field)
         def find(input: haystack.query.FindInput): IO[haystack.query.FindPage] = called *> inner.items.find(input)
+        def findBounds: haystack.query.FindBounds = inner.items.findBounds
         def commit(operation: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] = called *> inner.items.commit(operation, principal, now)
       }
       val accounts: AccountStorage = new AccountStorage {

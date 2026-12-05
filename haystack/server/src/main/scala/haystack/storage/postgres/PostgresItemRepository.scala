@@ -86,6 +86,8 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
     haystack.query.Search.completeChoices(fragment,observed,ids)
   }
   def allCurrent(): IO[Vector[StoredItem]] = database.transaction(c => rows(c, s"SELECT $columns FROM items")(stored))
+  /** PostgreSQL bounds no answer of the index; a repository that projects into no index reads no nearest set. */
+  val findBounds: haystack.query.FindBounds = projection.fold(haystack.query.FindBounds.Paged)(of => haystack.query.FindBounds.weighed(of.policy))
   /** One transaction that only reads at one snapshot: its first statement makes it that, so the nearest sets, the page,
     * its total and its evidence are of the state the next statement sees, whatever commits meanwhile. */
   def find(input: haystack.query.FindInput): IO[haystack.query.FindPage] = database.transaction { c =>

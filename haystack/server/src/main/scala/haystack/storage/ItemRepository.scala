@@ -66,6 +66,9 @@ trait ItemRepository {
     * a repository that projects into no index, or whose index has no profile, fails
     * `RetrievalError.unavailable(NotConfigured)`. Every other failure is the store's own, as for `search`. */
   def find(input: haystack.query.FindInput): IO[haystack.query.FindPage]
+  /** The bounds a service gives `find` on this repository: how a nearest set is read from its index, which says how
+    * many hits one read may carry ([[haystack.query.FindBounds]]). */
+  def findBounds: haystack.query.FindBounds
   /** Includes terminal validation/CAS outcomes. An IO failure is uncertain,
     * never permission to retry under a new identity. */
   def commit(operation: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess]
@@ -120,6 +123,8 @@ final class MemoryItemRepository(rows: MemoryItemRepository.Rows, projection: Op
       haystack.query.Search.search(latest(rows.state), input, item => allows(item.metadata.createdBy) && allows(item.metadata.modifiedBy))
     }
   }
+  /** The in-memory index bounds no answer; a repository that projects into no index reads no nearest set. */
+  val findBounds: haystack.query.FindBounds = projection.fold(haystack.query.FindBounds.Paged)((policy, _) => haystack.query.FindBounds.weighed(policy))
   def find(input: haystack.query.FindInput): IO[haystack.query.FindPage] = IO.blocking {
     // Each account is asked once for a find, as `search` asks.
     val asked = scala.collection.mutable.Map.empty[String, Boolean]
