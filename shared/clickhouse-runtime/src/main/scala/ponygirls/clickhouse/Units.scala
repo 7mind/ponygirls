@@ -272,9 +272,9 @@ trait ReadView {
     * limit is refused here with an `IllegalArgumentException` that names the limit, before anything is sent, and the
     * unit goes on: the caller asked too much.
     *
-    * Failures. `unit-too-long` after the snapshot's deadline, where the check of the recorded floor refuses the read
-    * (the engine's statement that follows this one: `decode` is given no row then), and when the statement ran for
-    * the bound it was given
+    * Failures. `unit-too-long` where the check of the snapshot's deadline or of the recorded floor refuses the read
+    * (the floor's is the engine's statement that follows this one: `decode` is given no row then), and where the
+    * server ends the statement at the bound it was given
     * ([[SnapshotQuery.within]]; a bound above the engine's bound for every statement, or less than a second below
     * the client's wait, is refused here with an `IllegalArgumentException`, before anything is sent).
     * `store-unavailable` when the server or the network

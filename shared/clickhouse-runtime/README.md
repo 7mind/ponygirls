@@ -154,14 +154,14 @@ readers' admission fail with the runtime's `RuntimeFailure`.
 
 | Failure | Type | When | What the caller may assume |
 |---|---|---|---|
-| `outcome-unknown` | `StorageFailure` | the commit was sent and the unit's deadline passed before it was resolved [5.2 step 6]; the engine closed while a commit was in doubt; a unit found its slot empty where a collection pass may have removed its header ("Collection"); the engine's fault ended a commit whose block was sent ("The server's clock") | the unit is whole or absent; while it lives the engine goes on resolving it and starts no other writing unit meanwhile (after the third cause there is nothing left to resolve it by, and the unit ends so; after the fourth the engine resolves it no further) |
+| `outcome-unknown` | `StorageFailure` | the commit was sent and the unit's deadline passed before it was resolved [5.2 step 6]; the engine closed while a commit was in doubt; the reading of the unit's slot with the recorded floor could not say what became of the unit ("Collection", "What an empty slot behind the head says"); the engine's fault ended a commit whose block was sent ("The server's clock") | the unit is whole or absent; while it lives the engine goes on resolving it and starts no other writing unit meanwhile (after the third cause and the fourth the engine resolves it no further) |
 | `conflict-with-writer` | `StorageFailure` | another commit follows the head the unit read: the server's check of the head refused the unit's block, or another commit holds the slot [5.2 step 4] | nothing of the unit exists; run it again |
 | `unit-too-long` | `StorageFailure` | the unit is refused by time or by a recorded floor above its head: before its block was sent, by `not_stale`, or at a read | nothing of the unit exists |
 | `unit-too-large` | `StorageFailure` | the block would exceed its rows or bytes, or the JSON form of one of its rows the bound of a row; refused before it was sent, at the commit or, for a row, already at a read beside which the unit's own rows would travel | nothing of the unit exists (rows it staged stay in their table under a stage that no row names, as after any failed unit); large data belongs in a staged table |
 | `lease-ended` | `ClickHouseFailure` | the server's `lease` constraint refused the block | nothing of the unit exists |
 | `store-unavailable` | `ClickHouseFailure` | the server or the network failed while no commit was in doubt, or the server restarted and the unit had not landed | nothing of the unit exists and none of its attempts can land; it may be made again later |
-| `store-fault` | `ClickHouseFailure` | the log contradicts an invariant (a broken chain, a head that moved back, two headers in a slot); or something was thrown inside the engine after a unit's block was sent, so that it cannot say what became of that unit (whose caller is told `outcome-unknown`), and no unit may follow one that is not resolved; or the engine read a stamp of the server's clock more than a tenth of a second earlier than one it had read before: the clock was stepped back under it ("The server's clock") | nothing of the unit exists; every later unit of the engine fails the same way, and no block of a unit that is open then passes the look at the handoff ("The server's clock"); the service must stop: `engine.faulted` ends then, for a service to race with its serving (the engine ends nothing itself). After the first cause an engine opened anew over the store fails the same way, until the store is repaired; after the second it serves: that unit is whole in the log or absent, as after a crash of the process; after the third it serves as well, by the clock as it is |
-| `store-layout` | `ClickHouseFailure` | `control`, `incarnation` or a declared staged table is not the table the engine's own statement makes ("The tables it starts on"). Or the store is collected under rules this engine cannot keep: its floor row names a layout that is not the engine's, or a horizon shorter than twice the engine's unit duration, or is longer than this layout writes one; or a pass's horizon is shorter than twice the stale bound of the `control` the engine started on ("Collection", "The layout version": who tells it, and what a service sees) | no block of a unit that is told so was written; waiting does not change it: the store, the release or the configuration is the wrong one. A start that meets it ends. A service that is running when a later engine's pass writes a floor row of another layout is not stopped by the engine: `engine.faulted` does not end and its reads go on |
+| `store-fault` | `ClickHouseFailure` | the log contradicts an invariant (a broken chain, a head that moved back, two headers in a slot); or something was thrown inside the engine after a unit's block was sent, so that it cannot say what became of that unit (whose caller is told `outcome-unknown`), and no unit may follow one that is not resolved; or the engine read a stamp of the server's clock more than a tenth of a second earlier than one it had read before: the clock was stepped back under it ("The server's clock") | no block of a unit that is told so was written; once the fault is raised no block of an open unit passes the look at the handoff ("The server's clock"); the service must stop: `engine.faulted` ends then, for a service to race with its serving (the engine ends nothing itself). After the first cause an engine opened anew over the store fails the same way, until the store is repaired; after the second it serves: that unit is whole in the log or absent, as after a crash of the process; after the third it serves as well, by the clock as it is |
+| `store-layout` | `ClickHouseFailure` | `control`, `incarnation` or a declared staged table is not the table the engine's own statement makes ("The tables it starts on"; who tells it: `ClickHouseFailure.Kind.Layout`). Or the store is collected under rules this engine cannot keep: its floor row names a layout that is not the engine's, or a horizon shorter than twice the engine's unit duration, or is longer than this layout writes one; or a pass's horizon is shorter than twice the stale bound of the `control` the engine started on ("Collection", "The layout version": who tells it, and what a service sees) | no block of a unit that is told so was written; waiting does not change it: the store, the release or the configuration is the wrong one. A start that meets it ends. A service that is running when a later engine's pass writes a floor row of another layout is not stopped by the engine: `engine.faulted` does not end and its reads go on |
 | `admission-full`, `admission-timeout`, `runtime-closed` | `RuntimeFailure` | the writers' queue or the readers' admission did not take the unit | the unit did not start |
 
 ### What an adapter does with them
@@ -241,8 +241,8 @@ its user holds what its deletes need ("Who can run a pass"): a user that does no
    what names their stages writes the row at every pass, whatever it finds: the floor and the *stage floor* (`s2`,
    an instant in milliseconds), each the greater of the recorded one and its own, and the longer of the recorded
    horizons and its own. The row is the unit's only write: a pass that moves no floor and collects no staged table
-   takes no slot, and the unit of a pass over staged tables takes one where it commits. When another writer's
-   commit takes its slot the unit is made again, `CollectionLimits.floorAttempts` times in all at the most; only
+   takes no slot, and the unit of a pass over staged tables takes one where it commits. Where the unit fails
+   `conflict-with-writer` it is made again, `CollectionLimits.floorAttempts` times in all at the most; only
    then does the pass go on without a unit of its own, at the floor
    and the stage floor that are recorded.
 2. At the floor the pass goes by, where that is above 0 and above the floor at which this engine has seen every
@@ -378,9 +378,8 @@ slot above its `prev`, and every slot between the two is a used-up hole. Given t
   stage: once such a version is gone from `control`, the stage is unnamed where no other version left there names
   it, and where it was opened before `T` its rows are a pass's to remove.
   That is as it should be: such a version is in no state from `F` on, so an earlier name
-  goes only when no snapshot at or above the recorded floor can use it, and a reader below that floor is checked,
-  at a read of `control` in the read's own statement and after a staged read by the floor's statement ("Every
-  read checks the floor"). A naming version above `F`, and one that is the newest at or below `F` of its key,
+  goes only when no snapshot at or above the recorded floor can use it
+  ("Every read checks the floor"). A naming version above `F`, and one that is the newest at or below `F` of its key,
   unless that is a delete (which a pass can remove once it is the only version of its key at or below `F`), stay,
   also where a newer version above `F` supersedes them: a snapshot from `F` on that lies between the two reads the
   naming one, and names the stage by it. And a version that may go need not be gone when the staged leg runs: a
@@ -402,9 +401,8 @@ So no pass deletes the rows of a stage that a snapshot at or above the recorded 
 between `F` and `C` no more than one above `C`. A version of the state at a head from `F` on is one that the
 `control` leg at `F` leaves; where it names a stage, the staged delete finds it in `control` and spares the
 stage. A later pass with a higher slot floor removes such a version only when it is in no state from that floor
-on, and a snapshot below that floor is given no rows of the store from the moment the floor is recorded, which is
-before anything
-goes by it. A name that is published after the staged delete was evaluated is, by the premise, of a block that
+on ("Every read checks the floor").
+A name that is published after the staged delete was evaluated is, by the premise, of a block that
 lands above `C`, which the first case has. **Nothing promises that a stage stays for good**: a later pass with a
 higher stage floor can take its rows once no version left in `control` names it.
 
@@ -1210,8 +1208,8 @@ belief, and what follows where it fails.
   before it reclaims. **Nothing in this engine closes it: no margin, no wait, no retained header and no bound is built for it.**
 
   Short of that condition a block that is published late costs no correctness. For as long as the server took
-  over the floor's own block a unit can hold a head below a floor, and its reads are checked (the second review's
-  schedule with a steady clock, `CollectionSuite`).
+  over the floor's own block a unit can hold a head below a floor ("Every read checks the floor"; the second
+  review's schedule with a steady clock, `CollectionSuite`).
   The horizon is held to twice the table's stale bound and to no more:
   production's leaves 480 s beyond twice its bound (600 against 2 x 60), and a configuration at exactly twice,
   which is accepted and which the short engines of the suites have, leaves none. A margin was not made a rule: the

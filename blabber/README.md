@@ -1163,7 +1163,7 @@ columns, which its first unit sends, is followed by the engine's statement that 
 statement more a start (9 278 where the table below says 9 277), and a poll of the worker that finds nothing due is
 three statements where it was two (`ClickHouseSearchSuite` holds both lists). A source that is put gains that
 statement after the index's statement over the owners' preferences, and a unit that records the stage of a
-source's chunks, whose age passes, reads the engine's own row once, as a post does ("An attach" above): a source
+source's chunks, whose age passes, reads the engine's own row, as a post does ("An attach" above): a source
 that the figures
 below count at five statements is six, with one more for its unit
 (`shared/clickhouse-runtime/README.md`, "Collection").

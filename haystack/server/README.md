@@ -927,7 +927,7 @@ The table's times and its counts are of before the engine checked the floor of c
 recorded a stage floor (`shared/clickhouse-runtime/README.md`, "Every read checks the floor", "The stage floor").
 Since then the engine sends a statement of its own, which reads the recorded floor, after a statement over
 declared tables and after a read of staged rows (a read of a key or of a range of keys carries the check in
-itself), and a unit that records a stage whose age passes reads the engine's own row once. The two routes whose
+itself), and a unit that records a stage whose age passes reads the engine's own row. The two routes whose
 units do either
 send more than the table says; **counted on the engine's wire** through the routes on this engine (one request of
 each, a store of fifteen items, the index lexical-only): `put` is **12** statements (the opening read, the
