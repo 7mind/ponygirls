@@ -91,10 +91,10 @@
           };
           ponygirls-pi-ui = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-ui/package.nix { inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-settings; };
           ponygirls-pi-settings = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-settings/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
-          ponygirls-pi-search = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
+          ponygirls-pi-search = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/package.nix { inherit (self.packages.${system}) pi-coding-agent usearch-node; };
           usearch-node = pkgs.callPackage ./nix/pkg/usearch-node/package.nix { };
           ponygirls-pi-extensions = pkgs.callPackage ./nix/pkg/pi-extensions/package.nix {
-            inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings;
+            inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings ponygirls-pi-search;
           };
           pi-search-hub = pkgs.callPackage ./nix/pkg/pi-search-hub/package.nix {
             inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-ui;
@@ -416,6 +416,7 @@
             cd ponygirls-pi-search
             mkdir -p node_modules ../node_modules/@ponygirls
             ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
+            ln -s ${self.packages.${system}.usearch-node} node_modules/usearch
             ln -s ${self.packages.${system}.ponygirls-pi-search} ../node_modules/@ponygirls/pi-search
             tsc -p tsconfig.json
             mkdir -p "$out/node"
@@ -501,6 +502,7 @@
             cd context-archive
             mkdir -p node_modules/@ponygirls
             ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-search} node_modules/@ponygirls/pi-search
             ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
             mkdir -p node_modules/@earendil-works
             ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent

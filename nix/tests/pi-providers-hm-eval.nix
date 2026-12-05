@@ -38,7 +38,11 @@ let
   piBase = pkgs.callPackage ../pkg/pi-coding-agent/package.nix { };
   piSettings = pkgs.callPackage ../pkg/pi-extensions/ponygirls-pi-settings/package.nix { pi-coding-agent = piBase; };
   piUi = pkgs.callPackage ../pkg/pi-extensions/ponygirls-pi-ui/package.nix { pi-coding-agent = piBase; ponygirls-pi-settings = piSettings; };
-  extensions = pkgs.callPackage ../pkg/pi-extensions/package.nix { ponygirls-pi-settings = piSettings; ponygirls-pi-ui = piUi; };
+  piSearch = pkgs.callPackage ../pkg/pi-extensions/ponygirls-pi-search/package.nix {
+    pi-coding-agent = piBase;
+    usearch-node = pkgs.callPackage ../pkg/usearch-node/package.nix { };
+  };
+  extensions = pkgs.callPackage ../pkg/pi-extensions/package.nix { ponygirls-pi-settings = piSettings; ponygirls-pi-ui = piUi; ponygirls-pi-search = piSearch; };
   addonPackage = pkgs.callPackage ../pkg/pi-claude-code-subagents/package.nix {
     pi-coding-agent = piBase;
     pi-claude-code = package;
