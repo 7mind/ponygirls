@@ -421,7 +421,15 @@ session cookie, the identity checked again before delivery, `authed` **[C `http/
 | 400 | `invalid-cursor` | R25, R28 |
 | 400 | `bad-envelope` | a body that is no `FindRequest`; `limit` outside 1 to 100; an invalid `sort`; a query parameter; another content type |
 | 400, 401, 403, 429, 413 | as every route | `version-mismatch`; credentials; origin; rate limit; a body beyond the envelope |
-| 503 | `unavailable` | the two fixed messages of R27; every failure of the store and every other failure, message `unavailable` |
+| as for `search` | the store's code | a typed failure of the store, answered by the routes' shared mapping exactly as for `search` (`Http.failure`, `Http.storeFailure` **[C `http/Http.scala`]**; for example a read the store refuses as too large is 413 `too-large`); never the store's text |
+| 503 | `unavailable` | the two fixed messages of R27; a failure without a class and every other failure, message `unavailable` |
+
+Two statements made exact on 2026-12-05 after the review of H1a's routes. The store's failures are answered as
+`search` answers them (c10), not all as 503. And `limit` is judged as the request's codec reads it: the pinned
+generator's codec narrows a JSON integer beyond 32 bits in an `i32` member before the service sees it
+(`BaboonJsonCodec.decodeInt` **[C `shared/baboon-runtime/src/main/scala/BaboonCodecs.scala`]**, whose bytes a check
+pins to the generator's **[C `shared/baboon-runtime/README.md`]**), so `"limit":4294967297` is read as 1, as in
+`search` and `retrieve`. An inherited limit of the codec, not changed here.
 
 **R39 (members).** `records` in the answer's order, at most `limit`. `mode`, `defaulted`, `fallbackReason` by section 7.
 `nearestPerText` is `FindBounds.nearestPerText` exactly when the mode is semantic or hybrid. `pending` by R14, `total` by
@@ -666,7 +674,7 @@ where it is sent to `analyze` today, so that an invalid one is not applied **[C 
 | A column heading | first page, `preferRelevance` false, `sort` that column (again: the other direction) | |
 | List or Cards | the other route with the applied query: its first page, or the answer that view still holds for exactly that query (as after Back) | the same query, the same operation |
 | 503 with one of the two fixed messages, the query has a directive | nothing is sent | the refusal names the directive's mode and the message; loaded rows stay. "Search lexically instead" applies the query with the directive's value replaced by `lexical` |
-| The same on a next page of a query without directive | the first page again, without cursor | the server answers lexically with the reason, or in hybrid mode again; rankings are not mixed |
+| The same on a next page of a query without directive | nothing is sent | the refusal is shown under the loaded rows with its message and "Search again", which asks for the first page without a cursor (the server then answers lexically with the reason, or in hybrid mode again). A page of another ranking is never appended, and nothing restarts by itself (ruled on 2026-12-05 in place of an automatic restart, which could repeat for as long as an embedding endpoint fails intermittently) |
 | Any other 503, 502, 504 | | an outage, as today |
 | `invalid-query` | | the spans as diagnostics on the applied text; nothing is shown as its result |
 
