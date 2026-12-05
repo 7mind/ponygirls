@@ -45,6 +45,7 @@ const rows = page => searchMain(page).locator('[data-row-id]');
 const hits = scope => scope.locator('[data-hit="match"]');
 const hitGroups = scope => scope.locator('[data-match-kind]');
 const bar = page => page.locator('[data-view-bar]');
+const presentation = page => bar(page).getByRole('group', { name: 'Presentation', exact: true });
 const link = (scope, name) => scope.getByRole('link', { name, exact: true });
 async function ready(page) { await hits(page).first().waitFor(); }
 async function barText(page, expected) {
@@ -139,6 +140,7 @@ try {
     assert.ok(field.y >= MASTHEAD_HEIGHT && field.y < MASTHEAD_HEIGHT + STICKY_SLACK, `the query field stays under the masthead (${field.y})`);
     assert.ok(counter.y >= MASTHEAD_HEIGHT && counter.y < MASTHEAD_HEIGHT + STICKY_SLACK, 'the counter stays under the masthead');
     assert.ok(field.x + field.width <= counter.x, 'query bar and counter do not overlap'); assert.ok(Math.abs(field.y + field.height / 2 - (counter.y + counter.height / 2)) < STICKY_SLACK, 'one row');
+    const group = await presentation(page).boundingBox(); assert.ok(group.x >= counter.x && group.x + group.width <= counter.x + counter.width && group.y >= counter.y && group.y + group.height <= counter.y + counter.height, 'the presentation switch lies inside the bar, in the same row');
     await barText(page, `${TOTAL_ROWS} conversations · ${TOTAL_ROWS} loaded`); await context.close();
   });
   await group('loaded rows, scroll and the opener survive a session round trip and a tab round trip; reload restores the query', async () => {
@@ -569,8 +571,13 @@ try {
     const request = calls(fixture, api.Operation_ReadMessageContext)[0]; assert.equal(request.anchor.start, request.anchor.end); assert.equal(Buffer.byteLength(await rows(page).first().locator('[data-hit-text]').first().textContent()), 512); await context.close();
   });
   for (const [width, theme] of [[1024, 'light'], [1024, 'dark'], [390, 'light'], [390, 'dark']]) await group(`layout ${width}px ${theme}: no horizontal overflow and no clipped hits`, async () => {
-    const { page, context } = await scene(undefined, { width, height: width === 390 ? 844 : 700, theme }); await submit(page); await ready(page);
+    const { page, context } = await scene(undefined, { width, height: width === 390 ? 844 : 700, theme });
+    const inside = box => box.x >= 0 && box.x + box.width <= width;
+    assert.ok(inside(await presentation(page).boundingBox()), 'the presentation switch fits the viewport before a submission');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'No horizontal document overflow before a submission');
+    await submit(page); await ready(page);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'No horizontal document overflow');
+    assert.ok(inside(await bar(page).boundingBox()) && inside(await presentation(page).boundingBox()), 'the bar and its presentation switch fit the viewport');
     assert.equal(await page.evaluate(() => [...document.querySelectorAll('[data-hit]')].every(element => element.getBoundingClientRect().right <= innerWidth)), true, 'every hit fits the viewport');
     await scrollAt(page, 600); const field = await input(page).boundingBox(); assert.ok(field.y >= MASTHEAD_HEIGHT && field.y < MASTHEAD_HEIGHT + STICKY_SLACK && field.x >= 0 && field.x + field.width <= width, 'the query field stays visible after scrolling'); await context.close();
   });

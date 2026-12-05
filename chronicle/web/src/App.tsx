@@ -16,7 +16,7 @@ import type { ArchiveState } from './Archive.tsx';
 import { SessionPage, type ParentList, type SourceRevocation, type SourceUnavailableReport } from './Conversation.tsx';
 import { listenSourceUnavailable, reportSourceUnavailable, sourcePin } from './source-authority.ts';
 import { Icon } from './Icon.tsx';
-import { DEFAULT_ROUTE, HashRouter, RouteParams, RouteStateCache, RouteStateContext, formatRoute, routeSlot, sessionIdOf, useRouteState, useRouteSync, useRouter, viewRoute, viewRouteWith, type Route, type View } from './router.ts';
+import { DEFAULT_ROUTE, EXPRESSION_PARAM, HashRouter, NO_PARAMS, RouteParams, RouteStateCache, RouteStateContext, formatRoute, presentationLinks, routeSlot, sessionIdOf, useRouteState, useRouteSync, useRouter, viewRoute, viewRouteWith, type PresentationLinks, type Route, type View } from './router.ts';
 import type { ManagerStats } from './transport/types.ts';
 import { ArchiveReadLane } from './archive-requests.ts';
 import { SessionFindReadGate } from './session-find.ts';
@@ -92,10 +92,10 @@ function UserMenu({ user, admin }: { user: UserInfo; admin: boolean }) {
   </Anchored>;
 }
 // Route parameters of the list views (spec §5): the submitted query and order, never the draft.
-const QUERY_PARAM = 'q', SORT_PARAM = 'sort', DIRECTION_PARAM = 'dir', RELEVANCE_PARAM = 'rel', RELEVANCE_OFF = '0';
+const SORT_PARAM = 'sort', DIRECTION_PARAM = 'dir', RELEVANCE_PARAM = 'rel', RELEVANCE_OFF = '0';
 function archiveParams(state: ArchiveState): RouteParams {
   const defaults = emptyArchive(), entries: [string, string][] = [];
-  if (state.submitted !== '') entries.push([QUERY_PARAM, state.submitted]);
+  if (state.submitted !== '') entries.push([EXPRESSION_PARAM, state.submitted]);
   if (state.sort !== defaults.sort) entries.push([SORT_PARAM, state.sort]);
   if (state.direction !== defaults.direction) entries.push([DIRECTION_PARAM, state.direction]);
   if (state.preferRelevance !== defaults.preferRelevance) entries.push([RELEVANCE_PARAM, RELEVANCE_OFF]);
@@ -105,13 +105,13 @@ function archiveParams(state: ArchiveState): RouteParams {
 function archiveFromParams(params: RouteParams): Pick<ArchiveState, 'submitted' | 'sort' | 'direction' | 'preferRelevance'> {
   const defaults = emptyArchive(), sort = params.get(SORT_PARAM), direction = params.get(DIRECTION_PARAM);
   return {
-    submitted: params.get(QUERY_PARAM) ?? defaults.submitted,
+    submitted: params.get(EXPRESSION_PARAM) ?? defaults.submitted,
     sort: ArchiveSort_values.find(value => value === sort) ?? defaults.sort,
     direction: direction === SortDirection.Asc || direction === SortDirection.Desc ? direction : defaults.direction,
     preferRelevance: params.get(RELEVANCE_PARAM) !== RELEVANCE_OFF,
   };
 }
-function searchParams(submitted: string | null): RouteParams { return new RouteParams(submitted === null || submitted === '' ? [] : [[QUERY_PARAM, submitted]]); }
+function searchParams(submitted: string | null): RouteParams { return new RouteParams(submitted === null || submitted === '' ? [] : [[EXPRESSION_PARAM, submitted]]); }
 // A hidden view keeps its state and its own subscriptions but is not re-rendered for the shell's updates (transport
 // statistics, other routes) until it is shown again, so retained views add no rendering work.
 const RetainedView = memo(function RetainedView({ render }: { active: boolean; render: () => ReactNode }) { return render(); }, (previous, next) => !previous.active && !next.active);
@@ -147,14 +147,22 @@ function ArchiveView({ routing, ...props }: { connection: ChronicleConnection; r
     const applied = archiveFromParams(routing.route.params);
     props.requests.invalidate(); setArchive(value => ({ ...value, ...applied, selection: null })); setDraft(applied.submitted);
   }, () => routing.router.navigate(viewRouteWith('archive', archiveParams(archive)), 'replace'));
-  return <Archive {...props} draft={draft} setDraft={setDraft} archive={archive} setArchive={setArchive} openSession={route => routing.router.navigate(route, 'push')}/>;
+  return <Archive {...props} draft={draft} setDraft={setDraft} archive={archive} setArchive={setArchive} presentation={presentationLinks(archiveParams(archive), archive.submitted)} openSession={route => routing.router.navigate(route, 'push')}/>;
+}
+// Search's List / Cards links: Archive's retained order with Search's submitted expression. The snapshot is the List address, so
+// a hidden Search renders again only when that address changes, not with every change of Archive's state.
+function useSearchPresentation(submitted: string | null): PresentationLinks {
+  const cache = useContext(RouteStateContext);
+  if (cache === null) throw new Error('useSearchPresentation requires a RouteStateContext provider');
+  const list = () => presentationLinks(archiveParams(cache.read(ARCHIVE_STATE, ARCHIVE_INSTANCE)), submitted).list;
+  return { list: useSyncExternalStore(cache.subscribe, list, list), cards: presentationLinks(NO_PARAMS, submitted).cards };
 }
 function SearchView({ routing, ...props }: { connection: ChronicleConnection; stats: ManagerStats; user: UserInfo; routing: ViewRouting }) {
   const [submitted, setSubmitted] = useRouteState(SEARCH_SUBMITTED, SEARCH_INSTANCE), [draft, setDraft] = useRouteState(SEARCH_DRAFT, SEARCH_INSTANCE);
-  const query = routing.route.params.get(QUERY_PARAM);
+  const query = routing.route.params.get(EXPRESSION_PARAM), presentation = useSearchPresentation(submitted);
   useRouteSync('search', routing.active, searchParams(query).toString(), searchParams(submitted).toString(), () => { setSubmitted(query); setDraft(query ?? ''); },
     () => routing.router.navigate(viewRouteWith('search', searchParams(submitted)), 'replace'));
-  return <Search key={JSON.stringify([props.user.id, props.stats.generation, props.stats.activeId])} {...props} query={{ draft, setDraft, submitted, setSubmitted }}/>;
+  return <Search key={JSON.stringify([props.user.id, props.stats.generation, props.stats.activeId])} {...props} query={{ draft, setDraft, submitted, setSubmitted }} presentation={presentation}/>;
 }
 export function App({ connection, theme }: { connection: ChronicleConnection; theme: ThemeController }) {
   const stats = useConnection(connection);
