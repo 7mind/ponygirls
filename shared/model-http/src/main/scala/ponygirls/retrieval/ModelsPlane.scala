@@ -73,13 +73,14 @@ enum HistoryRange(val code: String,val stepSeconds: Int,val points: Int,val hour
   * still runs under an adoption after the ledger replaced it goes on writing them, so `at` can be later than
   * `until`. Both are absent for an adoption nothing was written under (one made before this was recorded).
   * `annotation` (`model`, `revision`, `policy`) is present for a service that
-  * has such a model. `index`: the last reading of the index under the adoption this process is bound under
-  * (`binding.adoption`; [[ModelReadings.recordIndex]]) where its minute is among the last
+  * has such a model. `index`: the last reading of the index under the key of the adoption this process is bound
+  * under (`binding.adoption`; [[AdoptionKey]]; [[ModelReadings.recordIndex]]) where its minute is among the last
   * [[ModelsPlane.IndexWindowMinutes]] minutes of the answer's time (`minute`, `sources`, `embedded`, `pending`,
-  * `failed`), or null: without an embedding block, where nothing was written under that adoption's key yet (after
-  * a start that adopted, until the process has written its first minute: what an earlier process read under an
-  * adoption of another key is not this member, which is the last reading under the bound adoption's key,
-  * [[AdoptionKey]]), and where the last such reading is older, or of a later minute than the answer's. A process
+  * `failed`), or null: without an embedding block, where nothing was written under that key (so after a start that
+  * adopted under a key of its own, until the process has written its first minute: what an earlier process read
+  * under an adoption of another key is not this member), and where the last such reading is older, or of a later
+  * minute than the answer's. Under a key that two adoptions share the member is the last reading written under
+  * either: the process bound under the later of them answers the earlier one's until it has written its own. A process
   * bound under an adoption that the ledger has since replaced (`adopted` is another's) answers the reading under
   * its own: the one that adoption has among `earlier` where that list reaches it (at most
   * [[ModelsPlane.MaxEarlier]] adoptions), and the member does not depend on the list. The numbers are whole sources
