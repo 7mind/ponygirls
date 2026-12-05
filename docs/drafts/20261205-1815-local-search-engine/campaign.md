@@ -17,11 +17,24 @@ names: no instruction file of the repository, no conversation.
 | S2c `unit-s2c-semantic-search.md` | Semantic and hybrid search over an index, with embedding in the background and the rules of which model an index is bound to | Any query and scope; a service that is absent, failing, slow or changed; documents whose text the consumer no longer has | A ranking by vectors of another model than the query's; a partial answer taken for a whole one; text sent to a service the index was not bound to; a session stalled or flooded | Deterministic check and one reviewing model, two rounds at most |
 | S4 `unit-s4-archive-find.md` | `context_recall`: `find` through the index, and a word mode | Every branch and request the tool accepts today; sessions with and without a file; an index that is empty, partial, lost or failing | An extension that is on by default in every session: a model silently missing archived evidence, or a broken session; nobody reads the code line by line | Deterministic check and two reviewing models with separate questions (the equality with the scan; what happens to a session when the index fails), two rounds at most |
 
-S0 landed as merge `5f4b86a08`; what it established about the addon is `usearch-addon-facts.md`. S1 landed as merge
-`ac10c5280`, S2b1 as merge `cfb0b212a`, S2a with the merge that follows this note's commit. Still to be briefed, in
-this order of dependence: S3 the Historian tool; S5
-the experiment that decides whether archived output is embedded; S6 the Home Manager options of the engine and
-the status pane (the user-service module for the embedding runtime is S6b, above).
+S0 landed as merge `5f4b86a08`; what it established about the addon is `usearch-addon-facts.md`. Landed since: S1
+(`ac10c5280`), S2b1 (`cfb0b212a`), S2a (`c69ef43e6`), S6b (`e398f46fe`), S4 (`bce3ccfc6`), S2b2 (`207c358bb`). Still
+to be briefed, in this order of dependence: S3 the Historian tool; S5 the experiment that decides whether archived
+output is embedded; S6 the Home Manager options of the engine and the status pane.
+
+Known limits of what has landed, each to be removed before the unit named with it:
+
+- **The graph counts its live keys at every `advance`** (S2b2: one join over the space's vectors, about 2
+  microseconds a vector as measured by its author: 40 ms at 20,000 vectors, so about 0.2 s at the largest
+  session's 100,000). It is nothing at a journal's size. Before archived output is embedded (S5's admission) the
+  rule is to become one that does not count, for example a rebuild after a share of the keys were removed by
+  searches, which the graph can count itself.
+- **The embedding server's unit takes about two and a half minutes to become active**, and Home Manager's
+  sd-switch waits two unless `systemd.user.servicesStartTimeoutMs` says more: an activation that starts the unit
+  then fails (seen on the first deployment; the host's configuration now sets the option). S6 gives the module
+  `embeddingServer` a default of its own for that option.
+- **The context archive's index has no switch of its own** (S4): it is on wherever the extension is loaded, and
+  turns itself off for a session after a second failure. S6 adds the setting.
 
 ## 2. Route to landing
 
