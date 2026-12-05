@@ -144,3 +144,70 @@ test('no rendered line exceeds the width, including value-length labels', () => 
     for (const line of p.render(width)) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
   }
 });
+
+type StoredValues = { capture: boolean; model: string; upload: boolean };
+const storedOrder = ['capture', 'model', 'upload'] as const;
+/** A dialog of three rows; `upload` is a field of its own so that a test can give it a storage target. */
+function storedPanel(upload: ScopedSettingFields<StoredValues>['upload']) {
+  const fields: ScopedSettingFields<StoredValues> = {
+    capture: scopedBooleanField('Capture', 'Records the session.'),
+    model: { kind: 'value', label: 'Model', description: 'One complete value.', decode: value => String(value), equals: (a, b) => a === b, format: value => value, edit: async () => ({ kind: 'cancel' }) },
+    upload,
+  };
+  const snapshot: ScopedSettingsSnapshot<StoredValues> = { defaults: { capture: false, model: 'none', upload: false }, managed: { model: 'managed-model' }, global: { capture: true }, project: { upload: true }, session: {},
+    projectTrusted: true, targets: { global: '/agent/settings.json', project: '/project/.pi/settings.json', session: 'session-one' } };
+  const controller = new ScopedSettingsController<StoredValues>({ fields, order: storedOrder, inactive: (key, effective) => key === 'upload' && effective.upload ? 'needs a destination' : '',
+    adapter: { read: () => snapshot, apply() {}, applied() {} } });
+  const p = new ScopedSettingsPanel({ title: 'Fixture settings', controller, theme: PLAIN_THEME, keys, requestRender() {}, runAction() {}, cancel() {} });
+  const frame = (scope: ScopedSettingsScope, row: typeof storedOrder[number]): string[] => {
+    controller.selectScope(scope); controller.select(storedOrder.indexOf(row)); p.invalidate();
+    return p.render(72);
+  };
+  return { controller, panel: p, frame };
+}
+const STORED_HEAD = ['── Fixture settings   session   project   global  ──────────────────────', '      SETTING       HERE     EFFECTIVE'];
+const STORED_RULE = '────────────────────────────────────────────────────────────────────────';
+const TOGGLE = '↑↓ select  tab scope  space toggle  esc close', TOGGLE_OWN = '↑↓ select  tab scope  space toggle  r inherit  esc close', EDIT = '↑↓ select  tab scope  ⏎ edit  esc close';
+const SELECTED_PAD = { capture: ' '.repeat(32), model: ' '.repeat(20), upload: ' '.repeat(10) };
+/** The frames of the fixture dialog as the panel rendered them before a field could name a storage target. */
+function storedFrames(): Record<`${ScopedSettingsScope}/${typeof storedOrder[number]}`, string[]> {
+  const rows = (selected: typeof storedOrder[number], capture: string, upload: string): string[] => [
+    [`[x] Capture       ${capture}  on · global`, 'capture'], [' ✎  Model         inherit  managed-model · managed', 'model'], [upload, 'upload'],
+  ].map(([text, row]) => row === selected ? `▌ ${text}${SELECTED_PAD[selected]}` : `  ${text}`);
+  const session = (selected: typeof storedOrder[number]) => rows(selected, 'inherit', '[x] Upload        inherit  on · project  needs a destination');
+  const project = (selected: typeof storedOrder[number]) => rows(selected, 'inherit', '[x] Upload        on       on · project  needs a destination');
+  const global = (selected: typeof storedOrder[number]) => rows(selected, 'on     ', '[ ] Upload        inherit  on · project  needs a destination');
+  return {
+    'session/capture': [...STORED_HEAD, ...session('capture'), STORED_RULE, 'Records the session.', 'Applies to this session only.', TOGGLE],
+    'session/model': [...STORED_HEAD, ...session('model'), STORED_RULE, 'One complete value.', 'Now: managed-model (managed)', 'Applies to this session only.', EDIT],
+    'session/upload': [...STORED_HEAD, ...session('upload'), STORED_RULE, 'Sends what was recorded.', 'needs a destination', 'Applies to this session only.', TOGGLE],
+    'project/capture': [...STORED_HEAD, ...project('capture'), STORED_RULE, 'Records the session.', 'Saved to /project/.pi/settings.json', TOGGLE],
+    'project/model': [...STORED_HEAD, ...project('model'), STORED_RULE, 'One complete value.', 'Now: managed-model (managed)', 'Saved to /project/.pi/settings.json', EDIT],
+    'project/upload': [...STORED_HEAD, ...project('upload'), STORED_RULE, 'Sends what was recorded.', 'needs a destination', 'Saved to /project/.pi/settings.json', TOGGLE_OWN],
+    'global/capture': [...STORED_HEAD, ...global('capture'), STORED_RULE, 'Records the session.', 'Saved to /agent/settings.json', TOGGLE_OWN],
+    'global/model': [...STORED_HEAD, ...global('model'), STORED_RULE, 'One complete value.', 'Now: managed-model (managed)', 'Saved to /agent/settings.json', EDIT],
+    'global/upload': [...STORED_HEAD, ...global('upload'), STORED_RULE, 'Sends what was recorded.', 'A project setting overrides this scope (off here).', 'needs a destination', 'Saved to /agent/settings.json', TOGGLE],
+  };
+}
+const STORED_SCOPES: readonly ScopedSettingsScope[] = ['session', 'project', 'global'];
+
+test('a dialog whose fields name no storage target renders every tab and row as before, byte for byte', () => {
+  const f = storedPanel(scopedBooleanField('Upload', 'Sends what was recorded.')), expected = storedFrames();
+  for (const scope of STORED_SCOPES) for (const row of storedOrder) assert.deepEqual(f.frame(scope, row), expected[`${scope}/${row}`], `${scope}/${row}`);
+  for (const scope of STORED_SCOPES) { f.controller.selectScope(scope); for (const row of f.controller.state().rows) assert.equal(Object.hasOwn(row, 'target'), false); }
+});
+
+test('a field that names its own storage target for a scope replaces that tab\'s storage line while its row is selected, and nothing else', () => {
+  const f = storedPanel({ ...scopedBooleanField('Upload', 'Sends what was recorded.'), targets: { global: '/agent/upload.json' } }), expected = storedFrames();
+  for (const scope of STORED_SCOPES) for (const row of storedOrder) {
+    const frame = expected[`${scope}/${row}`];
+    assert.deepEqual(f.frame(scope, row), scope === 'global' && row === 'upload' ? frame.map(line => line === 'Saved to /agent/settings.json' ? 'Saved to /agent/upload.json' : line) : frame, `${scope}/${row}`);
+  }
+  assert.ok(f.frame('global', 'upload').includes('Saved to /agent/upload.json'));
+  const everywhere = storedPanel({ ...scopedBooleanField('Upload', 'Sends what was recorded.'), targets: { session: '/state/session.json', project: '/state/project.json' } });
+  assert.ok(everywhere.frame('session', 'upload').includes('Saved to /state/session.json'));
+  assert.equal(everywhere.frame('session', 'upload').includes('Applies to this session only.'), false);
+  assert.ok(everywhere.frame('project', 'upload').includes('Saved to /state/project.json'));
+  assert.deepEqual(everywhere.frame('global', 'upload'), expected['global/upload'], 'a scope the field names no target for shows the tab\'s own');
+  assert.deepEqual(everywhere.frame('session', 'capture'), expected['session/capture']);
+});

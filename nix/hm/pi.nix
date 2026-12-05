@@ -80,6 +80,10 @@ let
 
   piSettings = pkgs.callPackage ../pkg/pi-extensions/ponygirls-pi-settings/package.nix { pi-coding-agent = piBase; };
   piUi = pkgs.callPackage ../pkg/pi-extensions/ponygirls-pi-ui/package.nix { pi-coding-agent = piBase; ponygirls-pi-settings = piSettings; };
+  piSearch = pkgs.callPackage ../pkg/pi-extensions/ponygirls-pi-search/package.nix {
+    pi-coding-agent = piBase;
+    usearch-node = pkgs.callPackage ../pkg/usearch-node/package.nix { };
+  };
 
   # Maintained source, not an upstream patchset; see pkg/pi-search-hub/VENDOR.md.
   piSearchHub = pkgs.callPackage ../pkg/pi-search-hub/package.nix {
@@ -91,6 +95,7 @@ let
   piExtensions = pkgs.callPackage ../pkg/pi-extensions/package.nix {
     ponygirls-pi-ui = piUi;
     ponygirls-pi-settings = piSettings;
+    ponygirls-pi-search = piSearch;
   };
 
   # Provider/API-key secrets are no longer injected by the pi wrapper. They are
@@ -513,8 +518,8 @@ in
         openai-codex. Null disables the managed model default.
         Written with journalRoot to historian-defaults.json, never to mutable
         historian.json. Global runtime and session selections take precedence.
-        Does not enable Historian or grant provider disclosure approval; use
-        /historian on after reviewing the effective selection.
+        Does not enable Historian: /historian on, /historian default on or a
+        trusted project's setting does.
       '';
     };
 
@@ -545,11 +550,13 @@ in
         Complete managed fallback destination for global Historian summary uploads.
         Null leaves historian-chronicle-defaults.json unmanaged. A non-null value
         writes only version, endpoint, tokenFile and collectorNamespace, never
-        enablement, an approval hash or a bearer secret. Runtime validates the
+        enablement, a token fingerprint or a bearer secret. Runtime validates the
         full destination; a writable global historian-chronicle.json completely
-        overrides this fallback. No project-controlled upload configuration is read.
-        This does not enable capture, upload or provider disclosure; explicitly use
-        /historian chronicle on after reviewing the destination and credential.
+        overrides this fallback. A destination is never read from a project: a
+        trusted project's .pi/historian.json can only switch uploads on or off.
+        This does not enable capture or upload: /historian chronicle on, or the
+        upload switch of /historian settings in any scope, switches uploads on
+        and binds them to the token the file holds at that moment.
       '';
     };
 
@@ -1070,6 +1077,13 @@ in
             "${piExtensions}/ponygirls-subagents"
             # Shared project journals outside repositories; explicitly selected model, default off.
             "${piExtensions}/ponygirls-historian"
+            # The local Chronicle collector daemon in /pony and /chronicle: its
+            # state, pause/resume of uploads, exclusion of the current project.
+            # It runs `chronicle-collector` from PATH, which reads
+            # ~/.config/chronicle/collector.json (both installed by
+            # smind.hm.dev.llm.chronicle.collector.enable), and shows a quiet
+            # row where there is none.
+            "${piExtensions}/ponygirls-chronicle"
             # Background shell tasks: the `bg_task` tool, the /bg terminal
             # output inspector, and completion notices that wake an idle
             # session. Runtime executables come from piWrapped above; state

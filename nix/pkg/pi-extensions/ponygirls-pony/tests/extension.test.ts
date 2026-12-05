@@ -288,6 +288,7 @@ const PACKAGED: readonly (readonly [string, string])[] = [
   ["ponygirls-blabber", "Blabber"],
   ["ponygirls-cuckoo", "Cuckoo"],
   ["ponygirls-historian", "Historian"],
+  ["ponygirls-chronicle", "Chronicle"],
   ["ponygirls-compaction", "Compaction"],
   ["ponygirls-context-archive", "Context archive"],
   ["ponygirls-codegraph", "Code index"],
@@ -307,16 +308,24 @@ async function startPackaged(t: TestContext, notified: [string, NotifyLevel][]):
   assert.ok(root, "PI_PONY_EXTENSIONS must name the packaged extension tree; this test may not be skipped");
   const searchHub = process.env.PI_PONY_SEARCH_HUB;
   assert.ok(searchHub, "PI_PONY_SEARCH_HUB must name the packaged pi-search-hub extension; this test may not be skipped");
+  // The Chronicle entry reads the local collector by running its program. A test runs no program of the host:
+  // the one named here does not exist, which is the reading of a host without the collector.
+  const collector = process.env.PONYGIRLS_CHRONICLE_COLLECTOR_BIN;
+  process.env.PONYGIRLS_CHRONICLE_COLLECTOR_BIN = `${root}/no-chronicle-collector`;
+  t.after(() => {
+    if (collector === undefined) delete process.env.PONYGIRLS_CHRONICLE_COLLECTOR_BIN;
+    else process.env.PONYGIRLS_CHRONICLE_COLLECTOR_BIN = collector;
+  });
   return startPiSession(t, {
     extensions: [], extensionPaths: [`${root}/ponygirls-pony`, ...PACKAGED.map(([directory]) => `${root}/${directory}`), searchHub], promptTemplates: NO_TEMPLATES,
     ui: { mode: "rpc", notify: (message, level) => { notified.push([message, level]); } },
   });
 }
 
-// One session for what follows: loading the overview and seventeen extensions takes several seconds, most of
+// One session for what follows: loading the overview and eighteen extensions takes several seconds, most of
 // this file's time. The deadline bounds a hang; nothing here is a statement about speed.
 //
-// Seventeen listeners on one channel of pi's bus: Node logs its listener-leak warning once here, which pi's
+// Eighteen listeners on one channel of pi's bus: Node logs its listener-leak warning once here, which pi's
 // command-line program would silence (see the README's limits).
 test("the packaged overview in pi beside every packaged extension that offers an entry", { timeout: 60_000 }, async (t) => {
   const notified: [string, NotifyLevel][] = [];
@@ -343,7 +352,13 @@ test("the packaged overview in pi beside every packaged extension that offers an
   await t.test("every action of every entry is a command of the session", () => {
     assert.deepEqual(entries.map((entry) => entry.title).sort(), [...titles].sort());
     const commands = new Set(s.pi.getCommands().filter((command) => command.source === "extension").map((command) => command.name));
-    const dead = entries.flatMap((entry) => entry.actions.filter((action) => !commands.has(action.command.split(" ")[0]!)).map((action) => `${entry.id}: /${action.command}`));
+    const ctx = s.session.extensionRunner.createContext();
+    // An entry's own actions, and those its summary carries for its present state.
+    const offered = (entry: (typeof entries)[number]) => {
+      const now = checkPonySummary(entry.summary(ctx)).actions;
+      return now === undefined ? entry.actions : [...entry.actions, ...now];
+    };
+    const dead = entries.flatMap((entry) => offered(entry).filter((action) => !commands.has(action.command.split(" ")[0]!)).map((action) => `${entry.id}: /${action.command}`));
     assert.deepEqual(dead, []);
     assert.deepEqual(entries.filter((entry) => entry.actions.length === 0).map((entry) => entry.id), [], "an entry without an action offers nothing to open");
   });

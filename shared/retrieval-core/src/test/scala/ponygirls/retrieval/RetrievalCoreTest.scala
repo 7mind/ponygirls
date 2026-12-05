@@ -35,6 +35,10 @@ class RetrievalCoreTest extends munit.FunSuite {
     intercept[RetrievalError](CandidateSql.annDistance(3,"embedding) OR true --"))
     intercept[RetrievalError](AttributeKey.parse("name' OR true"))
   }
+  test("BA: the settings of a candidate scan through the HNSW index, as production sets them") {
+    assertEquals(CandidateSql.configureStatements,List("SET LOCAL hnsw.iterative_scan = strict_order","SET LOCAL hnsw.ef_search = 1000",
+      "SET LOCAL hnsw.max_scan_tuples = 200000","SET LOCAL hnsw.scan_mem_multiplier = 4"))
+  }
   test("BA: a query's principals are a non-empty set of non-empty labels, at most 512 rooms of three labels") {
     assertEquals(Principals.Max,512*3)
     val labels=(0 until Principals.Max).map(i => s"label-$i").toSet

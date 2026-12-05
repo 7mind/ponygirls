@@ -6,17 +6,22 @@ import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.CandidatePolicy
 import scala.concurrent.duration.*
 
-/** Semantic legs whose scan budget is spent on index entries the reader may not see (spec D22). The fixture puts 400
-  * chunks of another owner nearest the query; a first pass injected to stop after the index's first `ef_search`
-  * candidates (`firstScanTuples` 1) meets only those, as production's 200,000-tuple / 16 MiB pass meets ≥ 200,000
-  * staged, in-flight or unvacuumed rows, or the rows a narrow filter rejects. Reader `a` sees 13 sessions (230 chunks):
-  * ten of project `main` near the query and three of project `rare` far from it. */
+/** Semantic legs whose scan budget is spent on index entries the reader may not see (spec D22). The fixture puts twice
+  * `ef_search` chunks of another owner (2,000 at production's 1,000) nearest the query; a first pass injected to stop
+  * after the index's first batch of `ef_search` candidates (`firstScanTuples` 1) meets only those, as production's
+  * 200,000-tuple / 16 MiB pass meets ≥ 200,000 staged, in-flight or unvacuumed rows, or the rows a narrow filter
+  * rejects. With 400 hidden chunks (twice 200) and the constant at 1,000 the two cases that expect a short first pass
+  * found none; the fixture therefore takes its size from the constant (two hidden sessions of
+  * `CandidatePolicy.efSearch` chunks each), with which the eight cases pass at 1,000 and at 200. Reader `a` sees
+  * 13 sessions (230 chunks): ten of project `main` near the query and three of project `rare` far from it. */
 class SemanticLegBudgetTest extends munit.FunSuite {
   override val munitTimeout=2.minutes
   private val query=List(1.0,0.0,0.0)
   private val exactLimit=50
   private val budget=SemanticLegBudget(1,exactLimit,10000,64,5000)
-  private final case class Shared(config: Config,db: Database,archive: PostgresArchive,main: List[UUID],rare: List[UUID]) {
+  /** The chunks of each of the two hidden sessions: one batch of the index scan, so that the two hold twice a batch. */
+  private val hiddenChunks=CandidatePolicy.efSearch
+  private final case class Shared(config: Config,db: Database,archive: PostgresArchive,hidden: List[UUID],main: List[UUID],rare: List[UUID]) {
     def search(budget: SemanticLegBudget) = new PostgresSearch(db,archive,config,budget)
     def archiveIndex(budget: SemanticLegBudget) = new PostgresArchiveIndex(db,archive,config,budget)
   }
@@ -45,11 +50,12 @@ class SemanticLegBudgetTest extends munit.FunSuite {
       assert(archive.publish(claim,chunks))
       receipt.sessionId
     }
-    (0 until 2).foreach(s => publish("c","hidden",(0 until 200).toList.map(i => vector(0.002+0.0002*(s*200+i),i*2.399))))
+    // The hidden chunks lie between 0.002 and 0.252 from the query, nearer than every chunk of reader `a`.
+    val hidden=(0 until 2).toList.map(s => publish("c","hidden",(0 until hiddenChunks).toList.map(i => vector(0.002+0.25*(s*hiddenChunks+i)/(2*hiddenChunks),i*2.399))))
     val main=(0 until 10).toList.map(s => publish("a","main",(0 until 20).toList.map(i => vector(0.3+0.001*(s*20+i),i*2.399))))
     val rare=(0 until 3).toList.map(s => publish("a","rare",(0 until 10).toList.map(i => vector(1.0+0.01*(s*10+i),i*2.399))))
     db.transaction(c => Sql.exec(c,"ANALYZE"))
-    Shared(config,db,archive,main,rare)
+    Shared(config,db,archive,hidden,main,rare)
   }
   private def semantic(mode: SearchMode,project: Option[String]) = SearchQuery("needle",mode,SearchFilter(project,None,None,None,Nil),20,0)
   private def archiveQuery(expression: String,limit: Int) = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true)
@@ -124,7 +130,17 @@ class SemanticLegBudgetTest extends munit.FunSuite {
       Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'c')",group,group)
     }
     try {
-      assertEquals(s.search(SemanticLegBudget.production).search("a",semantic(SearchMode.Semantic,None),Some(query)).total,15)
+      val enabled=s.search(SemanticLegBudget.production)
+      // While the grant is active reader `a` sees the two hidden sessions beside its own 13. The adapter's exact search
+      // ranks every piece of the visible sessions, without a window and without the vector index, so the 15 do not
+      // depend on which rows an approximate index returns.
+      val visible=enabled.searchLegacy("a",semantic(SearchMode.Semantic,None),Some(query))
+      assertEquals((visible.total,visible.hits.map(_.session.id).toSet),(15,s.hidden.toSet++expected))
+      // The hidden rows are the nearest of the production search: its first hit is the session of the nearest piece.
+      // Nothing more is asserted of it. How many sessions its window holds depends on whether the hidden chunks fill
+      // the window (at production's values the first hidden session's alone do, and ranked exactly the window is that
+      // one session) and, where they fill it, on which of them an approximate index returns.
+      assertEquals(enabled.search("a",semantic(SearchMode.Semantic,None),Some(query)).hits.headOption.map(_.session.id),Some(s.hidden.head))
       preference(IndexingChoice.Disable)
       val result=s.search(exhausted).search("a",semantic(SearchMode.Semantic,None),Some(query))
       assertEquals((result.total,result.hits.map(_.session.id).toSet),(13,expected))
