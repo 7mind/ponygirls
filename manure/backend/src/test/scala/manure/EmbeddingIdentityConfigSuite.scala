@@ -67,6 +67,9 @@ final class EmbeddingIdentityConfigSuite extends FunSuite:
     assertEquals(load(reached.deepMerge(published).deepMerge(stated)),bothOrNeither)
     assertEquals(load(reached),bothOrNeither)
     assertEquals(load(reached.mapObject(_.add("manifestUrl",Json.Null))),bothOrNeither)
+    assertEquals(load(Json.obj()),bothOrNeither)
+    // What is no block states no kind: refused as every value of another type is.
+    List(Json.arr(),Json.fromInt(5),Json.fromString(manifestUrl)).foreach(other => assertEquals(load(other),refused("bad-envelope","DomainError","bad-envelope"),clue(other)))
     // The line is the same whatever the block holds: nothing of its values is in it.
     bothOrNeither.left.foreach(text => List("private-model-name","private-revision","384","127.0.0.1","query: ").foreach(value => assert(!text.contains(value),value)))
   }

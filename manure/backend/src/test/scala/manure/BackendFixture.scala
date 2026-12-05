@@ -287,11 +287,11 @@ object BackendFixture:
       auth = new Auth(config.users,config.accounts)
       artifacts = new Artifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,Gate.single(gate),NoFaults,wired)
       accounts = new Accounts(stores.metadata,auth,wired)
-      // No embedding service, whatever `config` names: the cases of a failed unit of a start are lexical.
-      embedding = new SearchEmbedding(None,config.embedding)
+      models <- embeddingService(config,SearchEmbedding.Watch.production,lines)
+      embedding = new SearchEmbedding(models,config.embedding)
       search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
       decision <- Resource.eval(Main.startup(config,true,None,files,stores.binding,accounts,artifacts,stores.search,embedding,lines))
-      _ <- embedding.bind(decision)
+      _ <- embedding.bind(decision).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
     yield Started(artifacts,search,new SearchWorker(stores.search.indexing,embedding.client,config.embedding),stores.metadata,accounts,embedding)
     def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = Main.buildResources(config,false,authority,SearchEmbedding.Watch.production,standardError).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] =
@@ -341,6 +341,11 @@ object BackendFixture:
     }
     def unbind: IO[Unit] = arrange(_.copy(binding=None))
     def imported(record: ImportedDestination): IO[Unit] = arrange(_.copy(destination=Some(record)))
+  /** The embedding service `config` names, as `serve` builds it for the services a fixture wires by hand: its failure is
+    * the `embedding` stage's, and `lines` is told each transition of its binding. */
+  private def embeddingService(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Option[EmbeddingService]] = config.embedding match
+    case None => Resource.pure[IO,Option[EmbeddingService]](None)
+    case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_)).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
   /** A start in memory, in `Main.buildResources`' order without the database: the claims on the root directories, the
     * embedding service the configuration names (`serve` only), the services over one `MemoryStore`, of which the start
     * is a client while it runs, then `Main.startup` and the binding of the embedding service. The services and the
@@ -355,9 +360,7 @@ object BackendFixture:
     files <- RootDirectories.resource(config,recover,process.lease)
     root = files.payload
     lease = files.lease
-    models <- config.embedding.filter(_ => recover) match
-      case None => Resource.pure[IO,Option[EmbeddingService]](None)
-      case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_)).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
+    models <- if recover then embeddingService(config,watch,lines) else Resource.pure[IO,Option[EmbeddingService]](None)
     embedding = new SearchEmbedding(models,config.embedding)
     gate <- Resource.eval(process.gate)
     _ <- store.client
