@@ -12,7 +12,8 @@ Markdown documents. No text is copied here.
 declares none. A server that the launcher started with a manifest of the native dimensions that are not sent, the
 shape of the manifest that states production's values, therefore answered `dimensions: 256` with 256 components
 under the 768 manifest's stamp, and `ready` passed. The launcher now declares the manifest's one width for every
-manifest and `ready` asks the started server for another width. With that, both runtimes refuse every other width.
+manifest, and `ready` asks the started server for another width and, where the manifest sends its dimensions, once
+without them. With the declaration both runtimes refused every other width that was asked for.
 The vectors of the two runtimes are not the same: they differ about ten thousand times more than two starts of one
 runtime do, and the ten nearest documents of a query are another set for 31 of 303 queries.
 
@@ -119,21 +120,68 @@ Two changes of `nix/pkg/chronicle/model-runtime.py` (commit `17c2311c1`):
    half the dimensions, at least 1). It fails only when the answer is `200` and holds a vector of another number of
    components than the manifest's dimensions, with a line that names the width asked, the components that came and
    the manifest's dimensions. Any other status, a `200` of the manifest's width, a `200` without a vector and no
-   answer within the request's bound pass: none of them is a vector of another width.
+   answer within the request's bound passed at that commit; since the review no answer is not ready (section 2.1).
 
 The launcher's test (`nix/tests/chronicle-model-runtime.py`) was changed first and failed on the unchanged launcher
 with 15 failures and 1 error, each for the missing declaration or the missing request; with the change its 33 cases
 pass, also in `checks.x86_64-linux.chronicle-models`.
 
 **How `ready` is bounded.** Health and the served name are asked until they answer or `readyTimeout` passes
-(`readinessTimeoutSeconds`, 600 by default; a request of that loop waits at most 5 seconds). The requests after
-them, for a server with a manifest, are outside that deadline: the manifest, the probe and now the request for
-another width each wait at most 60 seconds for the server. The unit's start is limited to `readinessTimeoutSeconds`
-and 30 seconds. So `ready` could already outlast the unit's limit, and the service manager then fails the start: a
-server that becomes healthy at the end of the 600 seconds and then lets every request wait its full 60 seconds
-reached about 730 seconds before and reaches about 790 now, against 630. On the servers of this run the whole of
-`ready` against a server that was up, five requests and the interpreter's start, took 0.17 to 0.31 seconds. No
-timeout was changed.
+(`readinessTimeoutSeconds`, 600 by default). The requests after them, for a server with a manifest, are outside
+that deadline: the manifest, the probe and the requests of the correction. Their 60 seconds bound each blocking
+socket operation of a request (the connection, the answer's head, each read of its body), not a request: by the
+meaning of that bound an answer whose head comes after 55 seconds and whose body 55 seconds later is read (not
+run). `ready` has no deadline of its own for these requests. What bounds the whole is its caller's: the unit's
+start is limited to `readinessTimeoutSeconds` and 30 seconds, and the service manager stops a start that is still
+waiting then. An earlier text of this section added
+the waits up to 790 seconds and called that the longest; it is no worst case and is withdrawn. On the servers of
+this run the whole of `ready` against a server that was up, five requests and the interpreter's start, took 0.17
+to 0.31 seconds. No timeout was changed.
+
+### 2.1 After the review
+
+A reviewer of another model family read the correction and recomputed section 4 from the saved vectors. Three
+changes of the launcher followed (commits `43e02b341` and `962235e26`), each with its expectation in the launcher's
+test failing first (7 failures and 3 errors on the launcher as it was; 38 cases pass now).
+
+1. **`ready` asks once more without `dimensions` when the manifest sends them.** A manifest can state the model's
+   native width wrongly: dimensions and native width 256, sent, Matryoshka `[256]`, for the model whose vectors have
+   768. The manifest's reader accepts it and so does the launcher, which cuts nothing for it; the probe that names
+   256 gets 256, the request for another width (128) is refused by the declaration of `[256]`, and a request that
+   names no dimensions gets 768 components under the manifest's stamp. `ready` passed (by the reviewer's reading;
+   the run below shows the 256 and the 768). It now asks for the probe text without `dimensions` too
+   and judges the answer as it judges the request for another width. For a manifest that sends no dimensions the
+   probe was that request already.
+2. **`attribute_map` is refused among the operator's overrides**, beside the three members the launcher derives: a
+   Transformers configuration reads one member under another's name through it, and with it vLLM would take its
+   widths from a member the launcher does not set (read in the sources by the reviewer; not run). The launcher
+   looks no further into the operator's overrides: what else they make of the model's configuration is the
+   operator's.
+3. **No answer is not ready.** Of the two last requests these are not ready: a `200` that holds a vector of another
+   width; no answer, which is none within the bound of a wait or a connection that ends without one ("the server
+   did not answer a request for 512 dimensions within the probe's bound"); a redirect, which `ready` follows for no
+   request. These pass: an answer of any other status, which is what vLLM gives under the declaration; a `200`
+   whose vectors have the manifest's width; a `200` that holds no vector. A manifest of one dimension with no other
+   Matryoshka width is asked for its own width, which shows nothing. Against a stub that answers everything but
+   the request for another width, `ready` as it was exited 0 after 60 seconds and now exits 1 after 60 seconds
+   with the line.
+
+The two last requests are a check by sample of the server that was started: one other width, and the request
+without `dimensions`. They do not show that every other width is refused. What makes vLLM refuse the other widths
+is the launcher's declaration.
+
+**On a GPU**, vLLM 0.34.0 and the launcher of `962235e26`, six starts, 49 checks, none failed:
+
+| Start | `ready` | A request without `dimensions` | A request with the manifest's `dimensions` |
+|---|---|---|---|
+| `today-768` (768, not sent) | exit 0 | `200`, the stamp, 768 | `200`, the stamp, 768; 512, 256 and 128 refused |
+| `sent-768` | exit 0 | `200`, the stamp, 768 | `200`, the stamp, 768 |
+| `sent-256` (256 of 768, sent: a true manifest) | exit 0 | `200`, the stamp, 256 | `200`, the stamp, 256 |
+| `unsent-128` | exit 0 | `200`, the stamp, 128 | not asked |
+| 256 called native and sent, Matryoshka `[256]`, through the launcher | **exit 1**: "the server answered a request without dimensions with a vector of 768 components, under a manifest of 256 dimensions" | `200`, the stamp, **768** | `200`, the stamp, 256 |
+| `today-768`, vLLM by hand with the arguments of before the correction | **exit 1**: "the server answered a request for 512 dimensions with a vector of 512 components, under a manifest of 768 dimensions" | `200`, the stamp, 768 | not asked |
+
+The misstated manifest is refused by nothing before `ready`: the server was started and stamped its answers.
 
 ## 3. The corrected launcher on a GPU
 
@@ -192,16 +240,18 @@ document vectors of a start were ordered for each of its 303 query vectors.
 | 0.34.0, two starts | 1.5e-7 | 1 − 1.4e-14 | 303 of 303 | 303 of 303 |
 | 0.32.0, with the declaration against without it | 1.6e-7 | 1 − 2.0e-14 | 303 of 303 | 303 of 303 |
 | 0.32.0 against 0.34.0 | **2.0e-3** | **0.999913** (1 − 8.7e-5) | **272 of 303** | **192 of 303** |
+| Mixed: queries of 0.34.0, documents of 0.32.0, against 0.32.0 alone | 2.0e-3 (the query vectors) | 0.999930 (the query vectors) | **280 of 303** | **229 of 303** |
 
-The last row is the same for each of the four pairs of a start of 0.32.0 and a start of 0.34.0. Beside it:
+The last two rows are the same for each of the four pairs of a start of 0.32.0 and a start of 0.34.0. The reviewer
+recomputed the rows from the saved vectors and found these numbers. The collection is 303 texts; larger
+collections were not measured. Beside the table:
 
 - Between the runtimes no vector of the 606 is identical; between two starts of one runtime 171 or 172 are.
 - Where the set of the ten nearest differs between the runtimes it differs in one document (9 of 10 shared, for 31
   queries); the nearest document is the same for all 303. The cosine of a query and a document differs by at most
   2.7e-3 between the runtimes, and the smallest gap between a query's tenth and eleventh cosine is 9.6e-7.
-- What an upgrade without embedding again would give, query vectors of 0.34.0 ranked against document vectors of
-  0.32.0, compared with 0.32.0's own ranking: the same set for 280 of 303 queries, the same order for 229, the
-  nearest document the same for all.
+- The mixed row is what an upgrade without embedding again would give: query vectors of 0.34.0 ranked against the
+  document vectors of 0.32.0, compared with 0.32.0's own ranking. The nearest document is the same for all 303.
 - On 0.34.0 the vectors of the server with the declaration and of the server without it (the start by hand of
   section 3) differ as two starts do: 1.0e-7 and 1.3e-7, the ten nearest the same for all 303 queries. The
   declaration does not change a vector that is asked for without `dimensions`.
@@ -225,7 +275,13 @@ model, one data type (`bfloat16`), 303 texts in English prose and code of one re
 ## 5. Not verified
 
 - The runtime as a deployment's own nixpkgs builds it; the container backend of the NixOS module.
-- `ready`'s new request against a server that lets it wait: the bound is the probe's, read and not run to its end.
+- `ready`'s last requests against a real server that lets them wait or answers them late: against a stub only (no
+  answer for 60 seconds: not ready). An answer whose parts each come within the bound of a wait is read, however
+  long the whole takes.
+- `attribute_map` among the overrides on a real vLLM: refused by the launcher before vLLM is started; what vLLM
+  would have made of it was read by the reviewer and not run. Other ways for an operator's overrides to change the
+  widths vLLM offers were not looked for.
+- Widths the last requests do not ask for: one other width is asked of a started server, not all.
 - The new request with a model that has no Matryoshka width (half the dimensions): by the test's stub only.
 - A start without the `embedding_size` override on 0.34.0, where vLLM's own value is now 768 by reading.
 - The 66 options new in 0.34.0, one by one, as second sources of the four owned options.
@@ -236,8 +292,9 @@ model, one data type (`bfloat16`), 303 texts in English prose and code of one re
 ## 6. Evidence
 
 The raw evidence is kept on the host that ran the starts and is not part of the repository: the outputs and the
-per-start server logs, manifests and configurations of the re-run (71 and 24 checks) and of the corrected launcher's
-run (59 checks); the line-by-line comparison with the 0.32.0 record's outputs; the sources' comparison and the option
-lists; the output of the launcher's test on the unchanged launcher; the scripts; the list of the 303 texts with its
+per-start server logs, manifests and configurations of the re-run (71 and 24 checks), of the corrected launcher's
+run (59 checks, and 12 of the added start of 0.32.0) and of the run after the review (49 checks); the line-by-line
+comparison with the 0.32.0 record's outputs; the sources' comparison and the option lists; the outputs of the
+launcher's test on the launcher as it was before each change; the scripts; the list of the 303 texts with its
 SHA-256 (`07a597e1…59eb`), the 606 vectors of each of the six starts, and the comparisons' output. The figures
 above are taken from it.
