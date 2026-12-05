@@ -7,7 +7,12 @@ and, beside it, the interval that resamples clusters of queries.
 The first judge (--judge) is the rule's: the conditions and the choice are read from its grades. Every further
 judge (--also NAME=KEY, repeated; KEY empty while the judge has no store) gives the same figures beside it, from its
 own view; a judge whose grading is not there yet shows as "not graded yet". The confirming measure (the target of a
-written query) uses no grade and is the same for every judge."""
+written query) uses no grade and is the same for every judge.
+
+Where pairs stayed without a grade after their further requests (A7 as amended, the plan's 12.7), the reading was
+made under each grade they could have: a figure that differs is printed with its least and most value ("+1.20 to
++1.31"), a condition is "yes" only if it holds under every grade, and the number of such pairs and the arms whose
+top lists hold them are printed first. A measure of which no query has a value is printed as that."""
 
 import argparse
 import os
@@ -20,19 +25,41 @@ RUNS = (("whole_corpus", "whole corpus"), ("reserved", "reserved run"))
 POINTS = benchmark_eval.POINTS
 
 
+NO_VALUE = "no query has a value"
+
+
+def points(value):
+    """A figure in points; one that differs with the grade of a pair without one as its least and most value."""
+    if isinstance(value, dict):
+        return "%+.2f to %+.2f" % (value["least"] * POINTS, value["most"] * POINTS)
+    return "%+.2f" % (value * POINTS)
+
+
+def count(value):
+    return "%d to %d" % (value["least"], value["most"]) if isinstance(value, dict) else "%d" % value
+
+
+def held(value):
+    return value["under_every_grade"] if isinstance(value, dict) else value
+
+
 def difference(row):
-    return "%+.2f (%+.2f to %+.2f; clustered %+.2f to %+.2f)" % tuple(row[key] * POINTS for key in ("difference", "low", "high", "clustered_low", "clustered_high"))
+    if row.get("no_query_has_a_value"):
+        return NO_VALUE
+    return "%s (%s to %s; clustered %s to %s)" % tuple(points(row[key]) for key in ("difference", "low", "high", "clustered_low", "clustered_high"))
 
 
 def marks(conditions):
-    return " ".join("%s %s" % (name[0].upper(), "yes" if conditions[name] else "no") for name in ("primary", "confirming", "guard"))
+    return " ".join("%s %s" % (name[0].upper(), "yes" if held(conditions[name]) else "no") for name in ("primary", "confirming", "guard"))
 
 
 NOT_GRADED = "not graded yet"
 
 
 def short(row):
-    return "%+.2f (%+.2f to %+.2f)" % tuple(row[key] * POINTS for key in ("difference", "low", "high"))
+    if row.get("no_query_has_a_value"):
+        return NO_VALUE
+    return "%s (%s to %s)" % tuple(points(row[key]) for key in ("difference", "low", "high"))
 
 
 def judge_cells(figures, model, width, label):
@@ -67,6 +94,9 @@ def main():
     figures = store.read_json(os.path.join(student, "judges", arguments.judge, "runs", arguments.run, "results", "student.json"))
     results = os.path.join(student, "runs", arguments.run, "results")
     print("Judge: %s." % figures["judge"])
+    missing = figures.get("pairs_without_a_grade", 0)
+    print("Pairs without a grade after their further requests: %d%s." % (missing, "" if not missing else " (the figures are given under %d assignments of the grades they could have; arms whose top lists hold them: %s)" % (
+        figures["assignments_measured"], "; ".join("%s: %s" % (run, ", ".join(arms)) for run, arms in figures["arms_the_pairs_touch"].items()))))
     others = []
     for item in arguments.also:
         name, _, key = item.partition("=")
@@ -87,16 +117,16 @@ def main():
                 print("| %s | " % model + " | ".join(difference(row[key]) for key, _ in MEASURES) + " | %s | %s |" % (marks(row["conditions"]), marks(row["conditions_on_the_clustered_interval"])))
             first = next((by_width[width][label] for by_width in figures["models"].values() if by_width[width][label] is not None), None)
             if first is not None:
-                print("\n" + "; ".join("%s: %d queries with a value in %d clusters, %d scored queries without one, baseline %.2f" % (
-                    name, first[key]["queries"], first[key]["clusters"], first[key]["scored_queries_without_a_value"], first[key]["baseline"] * POINTS) for key, name in MEASURES) + ".")
+                print("\n" + "; ".join("%s: %s" % (name, NO_VALUE) if first[key].get("no_query_has_a_value") else "%s: %s queries with a value in %s clusters, %s scored queries without one, baseline %s" % (
+                    name, count(first[key]["queries"]), count(first[key]["clusters"]), count(first[key]["scored_queries_without_a_value"]), points(first[key]["baseline"]).lstrip("+")) for key, name in MEASURES) + ".")
     print("\n**The same differences with a query without a value counted as zero for every arm (256 dimensions)**\n")
     print("| Model | R+T nDCG@10, whole corpus | H nDCG@10, whole corpus | R+T nDCG@10, reserved run |")
     print("|---|---:|---:|---:|")
     for model, by_width in figures["models"].items():
         whole, reserved = by_width["256"]["whole_corpus"], by_width["256"]["reserved"]
         if whole is not None and reserved is not None:
-            print("| %s | %+.2f | %+.2f | %+.2f |" % (model, whole["primary"]["difference_with_those_as_zero"] * POINTS, whole["guard"]["difference_with_those_as_zero"] * POINTS,
-                                                    reserved["primary"]["difference_with_those_as_zero"] * POINTS))
+            print("| %s | %s | %s | %s |" % tuple([model] + [NO_VALUE if row.get("no_query_has_a_value") else points(row["difference_with_those_as_zero"])
+                                                               for row in (whole["primary"], whole["guard"], reserved["primary"])]))
     without = "primary_without_the_queries_a_training_passage_holds"
     if any(without in by_width[width] for by_width in figures["models"].values() for width in by_width):
         print("\n**R+T nDCG@10 on the whole corpus without the %d scored queries whose text a training passage holds (A2): difference to eg2-768**\n" % figures["scored_queries_of_R_and_T_whose_text_a_training_passage_holds"])
@@ -108,8 +138,8 @@ def main():
                 print("| %s | " % model + " | ".join("" if row is None else difference(row) for width in ("256", "128")
                                                     for row in (by_width[width]["whole_corpus"]["primary"], by_width[width][without], by_width[width].get(only))) + " |")
         some = next(by_width["256"] for by_width in figures["models"].values() if by_width["256"].get(without))
-        print("\nWithout them: %d queries with a value in %d clusters%s." % (some[without]["queries"], some[without]["clusters"],
-                                                                         "" if not some.get(only) else "; those alone: %d in %d" % (some[only]["queries"], some[only]["clusters"])))
+        print("\nWithout them: %s queries with a value in %s clusters%s." % (count(some[without]["queries"]), count(some[without]["clusters"]),
+                                                                         "" if not some.get(only) else "; those alone: %s in %s" % (count(some[only]["queries"]), count(some[only]["clusters"]))))
     shares = figures["share_of_relevant_sessions_found"]
     print("\n**Share of a query's relevant sessions that the top ten holds (whole-corpus run, R and T): difference to eg2-768**\n")
     kinds = list(shares)
@@ -125,7 +155,7 @@ def main():
         print("| Recipe | Eligible | Mean primary difference at 256, whole corpus | The same on the reserved run | Why not |")
         print("|---|---|---:|---:|---|")
         for recipe, verdict in choice["recipes"].items():
-            numbers = tuple("" if verdict[key] is None else "%+.2f" % (verdict[key] * POINTS) for key in ("mean_primary", "mean_reserved_primary"))
+            numbers = tuple("" if verdict[key] is None else points(verdict[key]) for key in ("mean_primary", "mean_reserved_primary"))
             print("| %s | %s | %s | %s | %s |" % ((recipe, "yes" if verdict["eligible"] else "no") + numbers + ("; ".join(verdict["why_not"]),)))
         chosen = choice["chosen"]
         print("\nChosen: %s (recorded %s)." % ("none" if chosen is None else "%s, seed %d, delivered directory %s" % (chosen["recipe"], chosen["seed"], chosen["delivered_identity"]), choice["recorded_at"]))
