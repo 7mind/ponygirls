@@ -164,9 +164,12 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
       admitted = new AtomicInteger(0)
       second <- Deferred[IO, Unit]
       telemetry = new EmbeddingTelemetry {
-        def queued(purpose: EmbeddingPurpose): IO[Unit] = IO(admitted.incrementAndGet()).flatMap(n => IO.whenA(n == 2)(second.complete(()).void))
-        def started(purpose: EmbeddingPurpose): IO[Unit] = IO.unit
-        def finished(purpose: EmbeddingPurpose, outcome: ModelOutcome): IO[Unit] = IO.unit
+        def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.pure(new EmbeddingCall {
+          def queued: IO[Unit] = IO(admitted.incrementAndGet()).flatMap(n => IO.whenA(n == 2)(second.complete(()).void))
+          def started: IO[Unit] = IO.unit
+          def left: IO[Unit] = IO.unit
+          def ended(end: EmbeddingCallEnd): IO[Unit] = IO.unit
+        })
       }
       // One running request and one waiting: the second worker's request waits in the queue while the first is held.
       documents <- transport.embeddingClient(1, 1, telemetry)
