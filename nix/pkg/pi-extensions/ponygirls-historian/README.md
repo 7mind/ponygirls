@@ -85,7 +85,7 @@ state-first pane:
 The title's right side reads `on`/`off` and the scope that decides it, or
 `attention` when there is an error or an enabled Historian still lacks disclosure
 approval. Zero counters read as words; a non-zero counter carries its number
-(`2 pending`, `1 failed of 3 attempts`). An error is its own row, first in its
+(`2 pending`, `1 failed in a row`). An error is its own row, first in its
 group, and absent otherwise. Paths are home-relative, the project hash is
 shortened, a repository is named by its directory rather than its `.git`
 directory, and the Chronicle destination is shown as its host. `d` switches to
@@ -110,8 +110,10 @@ ownership remains fail-fast and exclusive.
 
 The `📜` badge shows enablement, `📜 writing` active work, `📜 !` a fault or requested ON awaiting approval. Click the badge or
 use `status` to distinguish requested enablement, backlog, provider drain,
-projection errors and coverage; `d` in that pane lists the coverage notices. After three failed attempts, use `on` in that
-root to retry; no silent provider fallback occurs.
+projection errors and coverage; `d` in that pane lists the coverage notices. A failed attempt is a fault until an
+attempt is validated: the activity reads the failures in a row and when the next attempt is due
+(`3 failed in a row · next attempt in 8m`). A session that waits while another session of the project uploads shows
+no fault. No silent provider fallback occurs.
 
 ## Chronicle summary uploads
 
@@ -146,6 +148,13 @@ stored credential pin without opening the bearer file. Missing or rotated
 credentials therefore do not prevent local summary publication.
 
 The delivery pump runs only while Pi is active, without model inference.
+The sessions of a project share one journal and one upload queue, and one of them delivers at a time: a session that
+finds another one delivering sends nothing in that pass and reports nothing. A session's own upload error describes
+its last pass: it ends when upload is OFF, when nothing is left to deliver for the configured binding or when unreadable
+upload settings can be read again, while a queued summary keeps the error of its last delivery. A delivery that
+the session aborted (OFF, a changed destination) leaves it neither an error nor a wait when it settles. Unreadable upload
+settings are `upload-settings-unavailable`, a failing journal store is `upload-storage-unavailable`, and an uploader
+lock that cannot be taken for another reason than its holder is `uploader-lock-unavailable`.
 `/historian off` stops new local capture/publication as before, but already-authorized queued
 summaries can still drain while Chronicle upload is ON. `/historian chronicle off`
 explicitly pauses upload and retains pending items. It cannot retract a request
@@ -308,7 +317,7 @@ coverage limitation, not implicit permission to disclose reconstructed history.
 
 ## Attempts and output validation
 
-`status` separates the current three-attempt retry streak (`Activity`) from durable
+`status` separates the current streak of failed attempts in a row (`Activity`) from durable
 per-session admission totals in the selected journal (`Attempts`); its details list
 the latest ten attempt receipts. Receipts retain attempt/batch
 identity, a context digest, provider/model/effort, objective version, audit times,
@@ -340,9 +349,31 @@ not decoding internals or universal semantic correctness. Claim-level citation
 instructions require literal sources and matching action results; structural
 validation still cannot prove entailment.
 
-The pinned Codex adapter does **not** send `maxTokens` as a wire limit. The worker's
-180-second deadline and streaming character bound remain operative safeguards;
-input reservation/output-token hints are not an enforced Codex generation cap.
+The worker sets no output limit of its own. A response is sized as for every other Pi request: by the model's own
+maximum, within what the context window leaves after the input. A batch whose estimated input leaves less than 8,192
+tokens of the context window (or less than the model's own maximum, when that is smaller) is refused as
+`context-capacity` before any request. A response that the provider ends at
+its output limit fails as `output-truncated`. The answer (text, and any block that is not reasoning) is bounded by
+48,000 characters while it streams and at completion; exceeding that cancels the request as `output-limit`. Reasoning
+is not bounded by characters. A request that takes longer than 600 seconds is cancelled as `deadline`.
+
+The pinned Codex adapter does **not** send an output limit on the wire. For it the
+600-second deadline and the answer's character bound are the operative safeguards.
+
+A batch holds at most 48 events. An attempt that fails as `output-truncated`, `output-limit` or
+`context-capacity` on a batch of more than one event did not fit: the next attempt follows at once with at most half
+as many events. That failure has its receipt and the status line `Batch limit: K of 48 events (an answer did not fit)`;
+it is not counted in the streak, sets no error and is not notified. Every committed batch doubles the limit again, up
+to 48, and applied settings restore it. With a single event such a failure counts like any other.
+
+Any other failed attempt, a `deadline` or a validated answer whose commit the journal rejects among them, is retried
+after 10 seconds, a second one in a row after 20 seconds, and from the third on every 10 minutes, for as long as
+evidence is pending and Historian is on. A validated and committed attempt, applied settings or a pass that finds
+Historian off end the streak with its error and its wait. A failure is notified when it starts a streak or differs
+from the failure before it; a repeated one updates the status only. The status text reads
+`failed attempts in a row: N; next attempt in 2m14s`, and the error row keeps the message of the last failure. An
+attempt whose receipt cannot be stored ends the session's attempts: the error row keeps the storage error, applied
+settings do not resume, and a restart of the session does.
 
 ## Evidence and limitations
 
@@ -359,7 +390,8 @@ input reservation/output-token hints are not an enforced Codex generation cap.
   accepted claims are retained; receipts keep refs/digests rather than duplicate
   batches. This is logical retention, **not guaranteed forensic erasure**.
 - Capture is paged, with at most 10,000 pending events; uncaptured cursors stay put.
-  Input/output/runtime/retry limits are explicit. No fixed freshness guarantee is
+  Input/output/runtime/retry limits are explicit. Failed attempts do not end a session's journaling, except one whose
+  receipt cannot be stored: evidence stays pending and is retried at the pace above. No fixed freshness guarantee is
   made under sustained backlog. Recent coverage notices are bounded to 100 per root.
 - Polling/backoff uses monotonic time. Source/recording timestamps are audit labels,
   not proof of causality or current external-system state.

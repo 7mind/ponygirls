@@ -8,7 +8,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { ModelRuntime, ModelRegistry, SessionManager } from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { HistorianWorker } from '../src/worker.ts';
-import { HistorianController } from '../src/controller.ts';
+import { WorkerFailure } from '../src/attempt.ts';
+import { HistorianController, STEADY_RETRY_MS } from '../src/controller.ts';
 import { DEFAULT_FOCUS, ENABLED_TYPE, PreferenceStore } from '../src/preferences.ts';
 import { JournalStore } from '../src/store.ts';
 import { evidenceFromEntry } from '../src/evidence.ts';
@@ -40,11 +41,11 @@ test('recovered failures remain visible after a successful retry and controller 
   const first = make(); t.after(() => first.dispose()); await first.reconcile();
   entries.push({ type: 'message', id: 'retry-accounting', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic experiment', timestamp: 1 } });
   await first.reconcile(); await new Promise(resolve => setImmediate(resolve));
-  assert.equal(calls, 1); assert.match(first.status(), /failed attempts: 1\/3/);
+  assert.equal(calls, 1); assert.match(first.status(), /failed attempts in a row: 1; next attempt in \d+s\n/);
   const later = performance.now() + 11000; t.mock.method(performance, 'now', () => later);
   await first.reconcile(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls, 2); assert.match(first.status(), /pending events: 0/);
-  assert.match(first.status(), /failed attempts: 0\/3/);
+  assert.match(first.status(), /failed attempts in a row: 0\n/);
   assert.match(first.status(), /Attempt totals: 2; validated: 1; failed: 1/);
   await first.dispose();
   const second = make(); t.after(() => second.dispose()); await second.reconcile();
@@ -280,7 +281,7 @@ test('observing global OFF cancels an admitted request before provider submissio
   assert.match(controller.status(), /Attempt totals: 1; validated: 0; failed: 0; recovered: 0; cancelled: 1/);
   const pending = new JournalStore(join(controller.directory, 'journal.sqlite'), dir);
   try {
-    const batch = JSON.stringify(pending.batch('root'));
+    const batch = JSON.stringify(pending.batch('root', MAX_BATCH_EVENTS));
     assert.match(batch, /AUTHORIZED_BEFORE_OFF/); assert.doesNotMatch(batch, /PRIVATE_AFTER_OFF/);
   } finally { pending.close(); }
   await controller.reconcile(); assert.match(controller.status(), /Activity: idle; pending events: 1/);
@@ -375,7 +376,7 @@ for (const renameFailure of [false, true]) test(`a committed projection recovers
   const store = new JournalStore(join(controller.directory, 'journal.sqlite'), dir);
   const e = evidenceFromEntry('root', 'root', { type: 'message', id: 'e', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Recover projection', timestamp: 1 } });
   store.capture('root', true, [], [e], []);
-  store.commit(store.batch('root'), [{ episodeId: null, expectedRevision: 0, title: 'RECOVERED_EPISODE', kind: 'experiment', status: 'ongoing', claims: [{ section: 'objective', basis: 'reported', text: 'Recover projection', evidence: [e.ref] }] }],
+  store.commit(store.batch('root', MAX_BATCH_EVENTS), [{ episodeId: null, expectedRevision: 0, title: 'RECOVERED_EPISODE', kind: 'experiment', status: 'ongoing', claims: [{ section: 'objective', basis: 'reported', text: 'Recover projection', evidence: [e.ref] }] }],
     { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null });
   store.close(); const journal = join(controller.directory, 'journal.md'); assert.equal(existsSync(journal), false);
   if (renameFailure) {
@@ -539,4 +540,208 @@ test('a message appended while the approval was withdrawn during a paused pass i
   assert.deepEqual(admitted, []);
   const approved = user('Said with approval'); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(admitted, [approved]);
+});
+
+const NO_METRICS = { responseChars: null, usage: null };
+const TEN_MINUTES_MS = 600000;
+/**
+ * A controller under a clock that moves only when the test says so; `pass` lets time go by, reconciles and lets an
+ * attempt settle. The clock counts whole milliseconds, so that sums and differences of waits are exact.
+ */
+function paced(t, run) {
+  const f = fixture(t); const notices = [];
+  f.ctx.ui.notify = text => notices.push(text);
+  t.mock.method(HistorianWorker.prototype, 'run', run);
+  let now = Math.ceil(performance.now()); t.mock.method(performance, 'now', () => now);
+  const controller = f.make(); t.after(() => controller.dispose());
+  const pass = async elapsedMs => { now += elapsedMs; await controller.reconcile(); await new Promise(resolve => setImmediate(resolve)); };
+  return { controller, entries: f.entries, notices, pass, preferences: f.preferences, defaults: f.defaults, make: f.make };
+}
+
+for (const code of ['output-truncated', 'output-limit', 'context-capacity']) test(`a batch whose answer does not fit (${code}) is halved at once and is no failure in a row; each commit doubles the limit`, async t => {
+  const sizes = [];
+  const { controller, entries, notices, pass } = paced(t, async batch => {
+    sizes.push(batch.evidence.length);
+    if (batch.evidence.length > 4) throw new WorkerFailure(code, NO_METRICS);
+    return scripted;
+  });
+  await pass(0);
+  for (let n = 0; n < 10; n++) entries.push(userEntry(`event-${n}`));
+  // No more time passes than the 100 ms after which a settled attempt schedules the next pass: nothing waits after a halving.
+  for (let n = 0; n < 8; n++) await pass(100);
+  const status = controller.statusSnapshot();
+  assert.deepEqual({ sizes, pending: status.pendingEvents, failures: status.failures, error: status.error, notices },
+    { sizes: [10, 5, 2, 4, 4], pending: 0, failures: 0, error: null, notices: [] });
+  assert.deepEqual({ failed: status.attempts.failed, validated: status.attempts.validated }, { failed: 2, validated: 3 });
+});
+
+test('after three failures in a row the next attempt is due ten minutes later, and so is each one after it', async t => {
+  let calls = 0;
+  const { entries, pass } = paced(t, async () => { calls++; throw new WorkerFailure('provider-error', NO_METRICS); });
+  await pass(0); entries.push(userEntry('retry-pace'));
+  await pass(0); assert.equal(calls, 1);
+  await pass(9999); assert.equal(calls, 1); await pass(1); assert.equal(calls, 2);
+  await pass(19999); assert.equal(calls, 2); await pass(1); assert.equal(calls, 3);
+  await pass(TEN_MINUTES_MS - 1); assert.equal(calls, 3, 'no attempt before ten minutes have passed');
+  await pass(1); assert.equal(calls, 4, 'one attempt once ten minutes have passed');
+  await pass(TEN_MINUTES_MS - 1); assert.equal(calls, 4); await pass(1); assert.equal(calls, 5);
+});
+
+test('the status shows the failures in a row and when the next attempt is due; a validated attempt clears both', async t => {
+  let failing = true;
+  const { controller, entries, pass } = paced(t, async () => { if (failing) throw new WorkerFailure('provider-error', NO_METRICS); return scripted; });
+  const shown = () => { const status = controller.statusSnapshot(); return { failures: status.failures, nextAttemptInMs: status.nextAttemptInMs, error: status.error }; };
+  const message = 'Historian provider returned an error; response body not retained';
+  await pass(0); entries.push(userEntry('retry-status'));
+  assert.match(controller.status(), /; failed attempts in a row: 0\n/);
+  assert.deepEqual(shown(), { failures: 0, nextAttemptInMs: null, error: null });
+  await pass(0);
+  assert.match(controller.status(), /; failed attempts in a row: 1; next attempt in 10s\n/);
+  assert.deepEqual(shown(), { failures: 1, nextAttemptInMs: 10000, error: message });
+  await pass(10000); await pass(20000);
+  assert.match(controller.status(), /; failed attempts in a row: 3; next attempt in 10m\n/);
+  assert.deepEqual(shown(), { failures: 3, nextAttemptInMs: TEN_MINUTES_MS, error: message });
+  await pass(TEN_MINUTES_MS - 134000);
+  assert.match(controller.status(), /; failed attempts in a row: 3; next attempt in 2m14s\n/);
+  assert.deepEqual(shown(), { failures: 3, nextAttemptInMs: 134000, error: message });
+  assert.ok(controller.status().includes(`\nError: ${message}\n`));
+  failing = false; await pass(134000);
+  assert.match(controller.status(), /pending events: 0\n.*; failed attempts in a row: 0\n/);
+  assert.deepEqual(shown(), { failures: 0, nextAttemptInMs: null, error: null });
+  assert.equal(Object.hasOwn(controller.statusSnapshot(), 'maxFailures'), false);
+});
+
+test('a failure is notified when it starts a streak or differs from the one before it, not when it repeats', async t => {
+  const codes = ['provider-error', 'provider-error', 'invalid-json', 'invalid-json'];
+  const { entries, notices, pass } = paced(t, async () => { const code = codes.shift(); if (code === undefined) return scripted; throw new WorkerFailure(code, NO_METRICS); });
+  await pass(0); entries.push(userEntry('first-streak'));
+  await pass(0); assert.deepEqual(notices, ['Historian: Historian provider returned an error; response body not retained']);
+  await pass(10000); assert.equal(notices.length, 1, 'the same failure again');
+  await pass(20000); assert.deepEqual(notices.slice(1), ['Historian: Historian response is not valid JSON; response body not retained']);
+  await pass(TEN_MINUTES_MS); assert.equal(notices.length, 2, 'the same failure again');
+  await pass(TEN_MINUTES_MS); assert.equal(notices.length, 2, 'a validated attempt is not notified');
+  codes.push('invalid-json'); entries.push(userEntry('second-streak'));
+  await pass(0); assert.equal(notices.length, 3, 'the failure that starts a new streak');
+});
+
+test('the wait after the third failure in a row is ten minutes', () => {
+  assert.equal(STEADY_RETRY_MS, TEN_MINUTES_MS);
+});
+
+test('the status names a reduced batch limit; applied settings restore the full limit', async t => {
+  const sizes = [];
+  const { controller, entries, pass } = paced(t, async batch => {
+    sizes.push(batch.evidence.length);
+    if (sizes.length === 1) throw new WorkerFailure('output-truncated', NO_METRICS);
+    return scripted;
+  });
+  await pass(0);
+  for (let n = 0; n < 10; n++) entries.push(userEntry(`event-${n}`));
+  await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.match(controller.status(), /; failed attempts in a row: 0\nBatch limit: 5 of 48 events \(an answer did not fit\)\n/);
+  assert.match(controller.status(), /Attempt totals: 1; validated: 0; failed: 1;/);
+  await controller.settingsChanged(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sizes, [10, 10]);
+  assert.match(controller.status(), /pending events: 0\n/); assert.doesNotMatch(controller.status(), /Batch limit/);
+});
+
+test('a single event whose answer does not fit is a failure in a row like any other', async t => {
+  const sizes = [];
+  const { controller, entries, notices, pass } = paced(t, async batch => { sizes.push(batch.evidence.length); throw new WorkerFailure('output-truncated', NO_METRICS); });
+  await pass(0); entries.push(userEntry('first'), userEntry('second'));
+  await pass(0); assert.deepEqual(notices, []);
+  await pass(0); assert.deepEqual(sizes, [2, 1]);
+  const status = controller.statusSnapshot(), message = 'Historian response truncated at the output token limit';
+  assert.deepEqual({ failures: status.failures, nextAttemptInMs: status.nextAttemptInMs, error: status.error, notices }, { failures: 1, nextAttemptInMs: 10000, error: message, notices: [`Historian: ${message}`] });
+  assert.match(controller.status(), /; failed attempts in a row: 1; next attempt in 10s\nBatch limit: 1 of 48 events \(an answer did not fit\)\n/);
+  await pass(9999); assert.deepEqual(sizes, [2, 1]); await pass(1); assert.deepEqual(sizes, [2, 1, 1]);
+});
+
+test('an attempt whose receipt cannot be finished schedules no retry', async t => {
+  let calls = 0;
+  const { controller, entries, pass } = paced(t, async () => { calls++; throw new WorkerFailure('provider-error', NO_METRICS); });
+  t.mock.method(JournalStore.prototype, 'finishAttempt', () => { throw new Error('Synthetic receipt storage failure'); });
+  await pass(0); entries.push(userEntry('receipt'));
+  await pass(0); await pass(TEN_MINUTES_MS);
+  const status = controller.statusSnapshot();
+  assert.deepEqual({ calls, failures: status.failures, nextAttemptInMs: status.nextAttemptInMs, error: status.error },
+    { calls: 1, failures: 1, nextAttemptInMs: null, error: 'Synthetic receipt storage failure' });
+  assert.match(controller.status(), /; failed attempts in a row: 1\n/);
+});
+
+test('a request that runs into the deadline is a failure in a row and keeps the batch limit, however many events the batch holds', async t => {
+  const sizes = [];
+  const { controller, entries, notices, pass } = paced(t, async batch => { sizes.push(batch.evidence.length); throw new WorkerFailure('deadline', NO_METRICS); });
+  await pass(0);
+  for (let n = 0; n < 10; n++) entries.push(userEntry(`event-${n}`));
+  await pass(0);
+  const status = controller.statusSnapshot(), message = 'Historian request deadline exceeded; provider drain is separate';
+  assert.deepEqual({ sizes, failures: status.failures, nextAttemptInMs: status.nextAttemptInMs, error: status.error, notices },
+    { sizes: [10], failures: 1, nextAttemptInMs: 10000, error: message, notices: [`Historian: ${message}`] });
+  assert.doesNotMatch(controller.status(), /Batch limit/);
+  await pass(9999); assert.deepEqual(sizes, [10]); await pass(1); assert.deepEqual(sizes, [10, 10]);
+});
+
+const PROVIDER_ERROR = 'Historian provider returned an error; response body not retained';
+
+test('a commit that the store rejects is a failure of the attempt, paced like any other, and no configuration fault', async t => {
+  const answers = ['no such episode', 'no such episode', 'valid']; let calls = 0;
+  const { controller, entries, notices, pass } = paced(t, async batch => {
+    calls++;
+    const proposal = { episodeId: null, expectedRevision: 0, title: 'Synthetic episode', kind: 'experiment', status: 'ongoing',
+      claims: [{ section: 'objective', basis: 'reported', text: 'Synthetic claim', evidence: [batch.evidence[0].ref] }] };
+    return { ...scripted, proposals: [answers.shift() === 'valid' ? proposal : { ...proposal, episodeId: 'no-such-episode', expectedRevision: 1 }] };
+  });
+  const shown = () => {
+    const status = controller.statusSnapshot();
+    return { calls, failures: status.failures, nextAttemptInMs: status.nextAttemptInMs, error: status.error, pending: status.pendingEvents, coverageNotices: status.coverageNotices, notices: [...notices] };
+  };
+  const message = 'Episode revision conflict; retry with current journal';
+  await pass(0); entries.push(userEntry('rejected-commit'));
+  const coverageNotices = controller.statusSnapshot().coverageNotices;
+  await pass(0);
+  const first = { calls: 1, failures: 1, nextAttemptInMs: 10000, error: message, pending: 1, coverageNotices, notices: [`Historian: ${message}`] };
+  assert.deepEqual(shown(), first);
+  await pass(100); await pass(9899);
+  assert.deepEqual(shown(), { ...first, nextAttemptInMs: 1 }, 'no second attempt before the first wait has passed');
+  await pass(1);
+  assert.deepEqual(shown(), { ...first, calls: 2, failures: 2, nextAttemptInMs: 20000 }, 'the same failure again is counted and not notified');
+  await pass(20000);
+  assert.deepEqual(shown(), { calls: 3, failures: 0, nextAttemptInMs: null, error: null, pending: 0, coverageNotices, notices: first.notices });
+  assert.match(controller.journal(), /Synthetic episode/);
+});
+
+test('a streak ends with its error when Historian is found off; switched on again from elsewhere it starts fresh', async t => {
+  let calls = 0;
+  const { controller, entries, notices, pass, preferences, defaults } = paced(t, async () => { calls++; throw new WorkerFailure('provider-error', NO_METRICS); });
+  const shown = () => { const status = controller.statusSnapshot(); return { enabled: status.enabled, failures: status.failures, nextAttemptInMs: status.nextAttemptInMs, error: status.error }; };
+  await pass(0); entries.push(userEntry('streak'));
+  await pass(0); assert.deepEqual(shown(), { enabled: true, failures: 1, nextAttemptInMs: 10000, error: PROVIDER_ERROR });
+  preferences.write({ ...defaults, enabled: false }); await pass(0);
+  assert.deepEqual(shown(), { enabled: false, failures: 0, nextAttemptInMs: null, error: null });
+  assert.match(controller.status(), /; failed attempts in a row: 0\n/);
+  preferences.write(defaults); await pass(0);
+  assert.deepEqual({ calls, notices: notices.length, ...shown() }, { calls: 2, notices: 2, enabled: true, failures: 1, nextAttemptInMs: 10000, error: PROVIDER_ERROR });
+});
+
+test('after a receipt that cannot be finished the session attempts nothing more and notifies nothing more, whatever the settings do, until it is restarted', async t => {
+  let calls = 0;
+  const { controller, entries, notices, pass, preferences, defaults, make } = paced(t, async () => { calls++; throw new WorkerFailure('provider-error', NO_METRICS); });
+  const finishing = t.mock.method(JournalStore.prototype, 'finishAttempt', () => { throw new Error('Synthetic receipt storage failure'); });
+  await pass(0); entries.push(userEntry('receipt'));
+  await pass(0); finishing.mock.restore();
+  const shown = () => { const status = controller.statusSnapshot(); return { calls, error: status.error, nextAttemptInMs: status.nextAttemptInMs, notices: [...notices] }; };
+  const blocked = { calls: 1, error: 'Synthetic receipt storage failure', nextAttemptInMs: null, notices: ['Historian: Synthetic receipt storage failure'] };
+  assert.deepEqual(shown(), blocked);
+  await controller.settingsChanged(); await pass(TEN_MINUTES_MS); await pass(TEN_MINUTES_MS);
+  assert.deepEqual(shown(), blocked, 'applied settings do not resume');
+  preferences.write({ ...defaults, enabled: false }); await pass(0);
+  assert.deepEqual(shown(), blocked, 'the error stays shown while Historian is off');
+  preferences.write(defaults); await pass(0); await pass(TEN_MINUTES_MS);
+  assert.deepEqual(shown(), blocked, 'off and on again from elsewhere does not resume');
+  await controller.dispose();
+  const restarted = make(); t.after(() => restarted.dispose());
+  await restarted.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2, 'a restarted session reopens the journal and attempts again');
+  assert.equal(restarted.statusSnapshot().error, PROVIDER_ERROR);
 });

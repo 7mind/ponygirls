@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JournalStore } from '../src/store.ts';
+import { MAX_BATCH_EVENTS } from '../src/model.ts';
 import { HistorianController } from '../src/controller.ts';
 import { PreferenceStore } from '../src/preferences.ts';
 
@@ -51,7 +52,7 @@ test('two OS processes publish into one journal without losing revisions or proj
   const store = new JournalStore(join(directory, 'journal.sqlite'), '/synthetic-project');
   try {
     assert.deepEqual(store.recent(10).map(r => r.owner).sort(), ['first', 'second']);
-    assert.equal(store.batch('first'), null); assert.equal(store.batch('second'), null);
+    assert.equal(store.batch('first', MAX_BATCH_EVENTS), null); assert.equal(store.batch('second', MAX_BATCH_EVENTS), null);
     const markdown = readFileSync(join(directory, 'journal.md'), 'utf8');
     assert.match(markdown, /first/); assert.match(markdown, /second/);
   } finally { store.close(); }
@@ -82,6 +83,6 @@ test('captured pending evidence survives an owner process dying before publicati
   const first = spawn('commit', 'pending'); assert.deepEqual(await first.ready, { ready: true });
   first.child.kill('SIGKILL'); await first.exited;
   const store = new JournalStore(join(directory, 'journal.sqlite'), '/synthetic-project');
-  try { assert.equal(store.batch('pending').evidence.length, 1); assert.deepEqual(store.recent(10), []); }
+  try { assert.equal(store.batch('pending', MAX_BATCH_EVENTS).evidence.length, 1); assert.deepEqual(store.recent(10), []); }
   finally { store.close(); }
 });

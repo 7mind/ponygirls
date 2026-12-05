@@ -163,11 +163,12 @@ test('the structured status agrees with the status text through failure, retry a
   entries.push({ type: 'message', id: 'retry-accounting', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic experiment', timestamp: 1 } });
   await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
   const failed = controller.statusSnapshot();
-  assert.match(controller.status(), /pending events: 1\n.*failed attempts: 1\/3/);
+  assert.match(controller.status(), /pending events: 1\n.*failed attempts in a row: 1; next attempt in \d+s\n/);
   // Two coverage notices: no subagent history feed in this fixture, and the activation boundary.
   assert.match(controller.status(), /\nCoverage: Subagent history feed unavailable; main-session evidence only; \S+ Activation\/attachment boundary: [^\n]*\n/);
-  assert.deepEqual({ pending: failed.pendingEvents, failures: failed.failures, max: failed.maxFailures, capturing: failed.capturing, notices: failed.coverageNotices },
-    { pending: 1, failures: 1, max: 3, capturing: true, notices: 2 });
+  assert.deepEqual({ pending: failed.pendingEvents, failures: failed.failures, capturing: failed.capturing, notices: failed.coverageNotices },
+    { pending: 1, failures: 1, capturing: true, notices: 2 });
+  assert.ok(failed.nextAttemptInMs > 0 && failed.nextAttemptInMs <= 10000, 'the wait of the first retry');
   assert.ok(controller.status().includes(`\nError: ${failed.error}\n`));
   assert.notEqual(failed.error, null);
   assert.equal(failed.lastCommit, null);
@@ -176,8 +177,8 @@ test('the structured status agrees with the status text through failure, retry a
   const recovered = controller.statusSnapshot();
   assert.match(controller.status(), /Attempt totals: 2; validated: 1; failed: 1; recovered: 1; cancelled: 0; interrupted: 0; running: 0/);
   assert.deepEqual(recovered.attempts, { total: 2, running: 0, validated: 1, failed: 1, cancelled: 0, interrupted: 0, recovered: 1 });
-  assert.deepEqual({ pending: recovered.pendingEvents, failures: recovered.failures, error: recovered.error, projection: recovered.projectionError, activity: recovered.activity },
-    { pending: 0, failures: 0, error: null, projection: null, activity: 'idle' });
+  assert.deepEqual({ pending: recovered.pendingEvents, failures: recovered.failures, wait: recovered.nextAttemptInMs, error: recovered.error, projection: recovered.projectionError, activity: recovered.activity },
+    { pending: 0, failures: 0, wait: null, error: null, projection: null, activity: 'idle' });
   assert.ok(controller.status().includes(`Last commit this runtime: ${recovered.lastCommit};`));
   assert.deepEqual(recovered.chronicle, { kind: 'ready', enabled: false, endpoint: '', uploading: false,
     queue: { pending: 0, stopped: 0, acknowledged: 0, otherDestinations: 0 }, error: null });
