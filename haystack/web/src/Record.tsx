@@ -7,7 +7,7 @@ import { drafts } from "./edit-drafts";
 import { Flights, NOWHERE, RECORD_READ_TIMEOUT_MS, shows, step, type ReadEffect, type ReadEvent, type Reads } from "./record-reads";
 import { UiIcon } from "./Masthead";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { browseHash, DEFAULT_SORT } from "./browse-state";
+import { browseHash, BY_RELEVANCE } from "./browse-state";
 import { appendFilter } from "./query-edit";
 import { focusMenu, menuKeys, useOverlay } from "./overlay";
 import { itemHash, originLabel, type Origin } from "./router";
@@ -56,7 +56,7 @@ function failureText(error: unknown): string {
   return error instanceof Error ? error.message : "unknown";
 }
 
-const browseQueryHash = (query: string) => browseHash({ query, sort: DEFAULT_SORT, migrationError: null }, "browse");
+const browseQueryHash = (query: string) => browseHash({ query, order: BY_RELEVANCE, migrationError: null }, "browse");
 /** The Browse route filtered by `field:value`; null when the value cannot be written as a query term. */
 function filterHash(field: string, value: string): string | null {
   const query = appendFilter("", field, value);

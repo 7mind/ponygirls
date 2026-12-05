@@ -46,7 +46,15 @@ This file records user-approved implementation decisions and deviations.
    static credentials/authorization and uncertain-write reconciliation. One
    explicit new replay digest; retain old rows and refuse cross-format identity.
    See [API](api.md), [config](../server/README.md), [assertion register](port-contract-inventory.md).
-10. **Retrieval approval.** Exact Boolean metadata browsing remains provider-free.
+10. **Retrieval approval.** Exact Boolean metadata browsing remains provider-free:
+    `search` calls no model, and neither does the unified search (`find`) for a
+    query without search text or in lexical mode. A `find` in semantic or hybrid
+    mode asks the embedding endpoint for one query vector for each distinct
+    embedding text. For a query without a directive the server chooses the mode
+    of the first page: hybrid where it offers it, and lexical with the reason
+    where it offers none or a query embedding fails. A mode that a directive or
+    a cursor names is served or refused, never replaced (2026-12-05, search
+    unification: [query.md](query.md) §7).
     Content retrieval defaults to hybrid when the server offers it (capability
     read); otherwise, or when a defaulted hybrid's query embedding is unavailable,
     clients fall back to lexical with a visible notice naming the reason. An

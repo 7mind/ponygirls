@@ -1,8 +1,9 @@
 # Search unification: one query string, two presentations
 
 Status: **approved by the owner on 2026-12-04 with every recommended option of §8 (D1 to D10) and with the
-mockups as shown; implementation in progress since 2026-12-05** (the owner lifted the hold of 2026-12-04 on
-the same day). §12 lists what has landed. Base commit of the plan `bcf3ffee9` (main, 2026-12-04).
+mockups as shown; all five units landed on local `main` on 2026-12-05** (the owner lifted the hold of
+2026-12-04 on the same day). §12 lists what landed, what was decided while building, and what was found and
+not changed. Nothing is pushed or deployed; D6's later step (the Haystack CLI and MCP tools) is not started. Base commit of the plan `bcf3ffee9` (main, 2026-12-04).
 
 Mockups of every interface change (twelve static pages, synthetic data, light theme): Manure artifact
 `651c4cf2992fe9107c58935210bc108a` ("Search unification mockups: Haystack, Manure, Blabber, Chronicle"); a
@@ -346,7 +347,57 @@ commit that landed. Nothing is pushed or deployed.
 | B1 Blabber: mode, kind, sender, archived rooms and the room as query terms | landed 2026-12-05 | merge `7e7525d7e` | `scripts/verify blabber` at `7e7525d7e`, exit 0: 5 member checks built (`blabber`, `blabber-browser` 137 cases, `blabber-contract-native` 140 cases, `blabber-hm-server`, `blabber-native` 8 cases; no failure, error or skip), 11 reused |
 | C1 Chronicle: List / Cards switch | landed 2026-12-05 | merge `30e163a00` | `scripts/verify chronicle` at `30e163a00`, exit 0: 4 member checks built (`chronicle`, `chronicle-web`, `chronicle-browser` 15 cases, `chronicle-account-e2e` 1 case; no failure, error or skip), 11 reused |
 | M1 Manure: Search view with cards | landed 2026-12-05 | merge `441cafb9d` | `scripts/verify manure` at `441cafb9d`, exit 0: 4 member checks built (`manure`, `manure-client`, `manure-backend` 53 suites with 928 cases, `manure-native` 96 suites with 452 cases; no failure, error or skip), 7 reused |
-| H1 Haystack server, H2 Haystack dashboard | in work; specification `docs/drafts/20261204-2350-haystack-find-spec.md` on branch `agent/su-haystack` | | |
+| H1 Haystack server and H2 Haystack dashboard, together | landed 2026-12-05 | merge `6cb8ea641` and commit `7a29e85a1` | `scripts/verify haystack` at `7a29e85a1`, exit 0: 7 member checks built (`haystack-jvm` 84 suites with 1280 cases, `haystack-clickhouse-jvm` 30 suites with 406 cases, `haystack-both-stores-jvm` 27 cases, `haystack-native` 44 cases, `haystack-clickhouse-native` 44 cases, `haystack-browser`, `haystack-migrate-store-vm`; no failure, error or skip), 14 reused |
+
+Details of H1 and H2 beyond §4. The specification is `docs/drafts/20261204-2350-haystack-find-spec.md` (every
+ruling is written into it); the reader's documents are `haystack/docs/query.md` §7, `haystack/docs/api.md`
+("Unified search"), `haystack/docs/browsing.md` and `haystack/server/README.md` (the measured cost on PostgreSQL
+and on ClickHouse). Decided while building, by the coordinator:
+- The server gained two routes, `POST /api/v1/find` and `POST /api/v1/find-analyze`. `search`, `retrieve`,
+  `query/analyze`, `complete`, `capabilities`, the CLI and the MCP tools are unchanged.
+- The directive is one unquoted token `mode:lexical|semantic|hybrid`, separated by the lexer's white space (space,
+  tab, LF, CR), at the top level, at most one. In the unified language a `mode:` token is never an attribute's
+  value: `tag: mode:lexical` is refused there; `tag:"mode:lexical"` is the tag.
+- A hit of the index must name a record and a revision the store holds; otherwise the answer fails. By words the
+  creator's and the current author's indexing preferences decide; by meaning the index's own rule decides.
+- One answer is read at one state: one repeatable-read transaction on PostgreSQL, one unit on ClickHouse.
+- A card or row shows at most one `Words` and one `Meaning` entry, one line each (different from two cards of the
+  mockups).
+- Dashboard: a list route holds either no column (relevance when the query has search text) or an explicit sort;
+  an answer in relevance order announces a change and is reloaded when the reader asks; a refused next page of a
+  query without a mode sends nothing and offers "Search again"; an edit never moves the directive; the edits
+  separate terms as the server's lexer does, and a query the server reads as blank has no terms; an old Search
+  link is migrated and says so; at phone widths the List / Cards switch stands in the shortcut row.
+
+On-demand check (not part of verify), run once on the landed commit: the Haystack CLI real-server leg
+(`npm run test:real` in `haystack/cli`) fails 2 of its 12 cases, and fails the same two with the same message on
+`main` before this work (`9569e70ee`): `retrieve` without a mode on a lexical-only server prints its notice on
+stderr, where `tests/real.acceptance.mjs:51` and `:65` expect an empty stderr.
+
+Found and not changed (for the owner to decide; none was introduced by this work unless it says so):
+1. The Haystack browser chain grew with H2: the Nix check `haystack-browser` took 290 s before and 352 s after,
+   against its 460 s deadline; the dev-shell runner about 360 s of its 420 s bound. Both bounds are unchanged.
+2. The CLI real-server leg above.
+3. `haystack/server/tests-current/http.test.mjs`, the existing case of the oversized envelope: `write EPIPE`
+   once in 13 native runs; the server answers 413 on the declared length and closes while the client writes.
+4. The pinned Baboon runtime's JSON codec narrows an integer beyond 32 bits in an `i32` member (`"limit":
+   4294967297` is read as 1 by `find`, `search` and `retrieve`).
+5. Haystack routes deliver a failure answer without the identity check that a success gets before delivery.
+6. The Haystack dashboard drops a superseded request's 401 before it is recognised as the session's end; shows
+   "All N records loaded" when the last page of a relevance-ordered chain reports a larger total after an insert
+   behind the cursor; offers a retry of the same cursor after `invalid-cursor`; takes an operator written without
+   a space before a parenthesis (`a OR(b)`) for one term in its edits; and its structural gate holds
+   `tag:<U+00A0>` incomplete although the server accepts it.
+7. `haystack/docs/browsing.md` names an environment variable `HAYSTACK_BROWSER_CHECK` that nothing reads, and
+   nothing reads `haystack/web/tests-browser/inventory.json`.
+8. Not measured: a hybrid find at 20 000 published records on ClickHouse; vectors of a real model's dimensions
+   (the PostgreSQL figures use four dimensions). On PostgreSQL at 20 000 records without a filter the index's
+   approximate scan returned 45 hits, so a nearest set held at most 45 records. No test pins that the PostgreSQL
+   transaction of a find is read-only.
+9. All four dashboards: at 390 px the shared masthead's navigation scrolls sideways without keeping the current
+   entry in view. Blabber: the member's room page overflows at 390 px for a room id of the greatest length.
+   Chronicle: `activity/Overview.tsx` writes the expression parameter's name as a literal. Manure: a response
+   released in the same browser task in which the address changed can render under the new address.
 
 Details of M1 beyond §5 (`manure/README.md`, `manure/docs/query.md`), decided while building, by the coordinator:
 - One section, one query bar, one parser and one request path serve Artifacts and Search; `#/search` changes what
