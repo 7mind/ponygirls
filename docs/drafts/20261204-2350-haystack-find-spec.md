@@ -674,7 +674,7 @@ where it is sent to `analyze` today, so that an invalid one is not applied **[C 
 | A column heading | first page, `preferRelevance` false, `sort` that column (again: the other direction) | |
 | List or Cards | the other route with the applied query: its first page, or the answer that view still holds for exactly that query (as after Back) | the same query, the same operation |
 | 503 with one of the two fixed messages, the query has a directive | nothing is sent | the refusal names the directive's mode and the message; loaded rows stay. "Search lexically instead" applies the query with the directive's value replaced by `lexical` |
-| The same on a next page of a query without directive | the first page again, without cursor, once: when a continuation of that restarted chain is refused too, the refusal is shown and nothing more is sent until the reader acts | the server answers lexically with the reason, or in hybrid mode again; rankings are not mixed |
+| The same on a next page of a query without directive | nothing is sent | the refusal is shown under the loaded rows with its message and "Search again", which asks for the first page without a cursor (the server then answers lexically with the reason, or in hybrid mode again). A page of another ranking is never appended, and nothing restarts by itself (ruled on 2026-12-05 in place of an automatic restart, which could repeat for as long as an embedding endpoint fails intermittently) |
 | Any other 503, 502, 504 | | an outage, as today |
 | `invalid-query` | | the spans as diagnostics on the applied text; nothing is shown as its result |
 
