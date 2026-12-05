@@ -25,6 +25,8 @@ const ARCHIVE = '#/archive', ACTIVITY = '#/activity', LAST = '#/mcp', HOME_LABEL
 const ARCHIVE_ROWS = 60, JOB_ROWS = 40, READING_PLACE = 300;
 // Positions are fractions of a pixel and a scroll offset is whole pixels: an edge may stand this far outside.
 const EDGE_TOLERANCE_PX = 1;
+// How long a wait of this script may last before it fails.
+const WAIT_MS = 10_000;
 let cases = 0;
 
 // The reply to every Activity read waits for releaseAttention(): the masthead takes the dot beside Activity from one.
@@ -39,7 +41,7 @@ class HeldAttention extends SearchFixture {
 }
 async function run(name, viewport, body) {
   const context = await browser.newContext({ viewport }), page = await context.newPage(), fixture = new HeldAttention(), errors = [];
-  page.setDefaultTimeout(10_000);
+  page.setDefaultTimeout(WAIT_MS);
   page.on('pageerror', error => errors.push(error.message));
   fixture.archiveRowCount = ARCHIVE_ROWS; fixture.activityJobs = Array.from({ length: JOB_ROWS }, (_, index) => fixture.jobAt(index));
   await fixture.install(page);
@@ -54,8 +56,22 @@ const documentScroll = page => page.evaluate(() => [window.scrollX, window.scrol
 const goTo = (page, hash) => page.evaluate(target => { location.hash = target; }, hash);
 // Two frames: what a frame's layout sets off (observers) has run when the next frame's callback does.
 const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-// Scrolls the document and returns once the page has been told of it (the router keeps the place of a history entry from scroll events).
-const scrollDocumentTo = (page, left, top) => page.evaluate(([x, y]) => new Promise(resolve => { window.addEventListener('scroll', resolve, { once: true }); window.scrollTo(x, y); }), [left, top]);
+const scrollRange = page => page.evaluate(() => [document.documentElement.scrollWidth - innerWidth, document.documentElement.scrollHeight - innerHeight]);
+/**
+ * Scrolls the document to `left`, `top` and returns once the page has been told of it (the router keeps the place of a history
+ * entry from scroll events). It first waits until the document can scroll that far (its rows may still be on their way), and it
+ * fails, saying what was missing, when the document cannot or when no scroll event follows.
+ */
+async function scrollDocumentTo(page, left, top) {
+  await page.waitForFunction(([x, y]) => document.documentElement.scrollWidth - innerWidth >= x && document.documentElement.scrollHeight - innerHeight >= y, [left, top])
+    .catch(async () => assert.fail(`the document cannot scroll to ${left}, ${top}: after ${WAIT_MS} ms its scroll range is ${await scrollRange(page)}`));
+  const missing = await page.evaluate(([x, y, wait]) => new Promise(resolve => {
+    const timer = setTimeout(() => resolve(`no scroll event within ${wait} ms of scrolling to ${x}, ${y}: the document is at ${scrollX}, ${scrollY}`), wait);
+    window.addEventListener('scroll', () => { clearTimeout(timer); resolve(null); }, { once: true });
+    window.scrollTo(x, y);
+  }), [left, top, WAIT_MS]);
+  if (missing !== null) assert.fail(missing);
+}
 async function load(page, address) {
   await page.goto(`${origin}/${PAGE}${address}`);
   await strip(page).getByRole('link', { name: HOME_LABEL, exact: true }).waitFor();
@@ -169,9 +185,11 @@ try {
     await jobs.locator('tbody tr[data-row-id]').first().waitFor();
     // Every column at its greatest width: the table is wider than the window.
     for (const resizer of await jobs.getByRole('separator').all()) { await resizer.focus(); await page.keyboard.press('End'); }
-    await scrollDocumentTo(page, await page.evaluate(() => document.documentElement.scrollWidth), READING_PLACE);
+    const [sideways] = await scrollRange(page);
+    assert.ok(sideways > 0, 'the widened table makes the document scroll sideways');
+    await scrollDocumentTo(page, sideways, READING_PLACE);
     const left = await documentScroll(page);
-    assert.ok(left[0] > 0 && left[1] === READING_PLACE, `the widened table makes the document scroll sideways: ${left}`);
+    assert.deepEqual(left, [sideways, READING_PLACE], 'the reader has scrolled to the table\'s end');
     await showAttention(page, fixture);
     assert.deepEqual(await documentScroll(page), left, 'the document is where the reader left the table');
   });
