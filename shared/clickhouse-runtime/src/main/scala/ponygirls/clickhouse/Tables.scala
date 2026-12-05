@@ -5,7 +5,7 @@ package ponygirls.clickhouse
 object ControlTable {
   /** The `not_stale` bound of the design: a block lands only within this many seconds of its unit's opening read. */
   val StaleSeconds = 60
-  /** Blocks whose tokens the table remembers (design 5.2, "I2 holds for every block that can still arrive"). */
+  /** Deduplication entries that the table remembers (design 5.2, "I2 holds for every block that can still arrive"). */
   val DeduplicationWindow = 100000
   /** The most blocks a second that are taken to land in `control`: the ceiling of [[covers]]. A block is one synced
     * `INSERT` into the slot after a head that its writer has read, so writers of the engine land one block for a
@@ -69,7 +69,7 @@ object ControlTable {
     * `staleSeconds`, or whose lease has ended. */
   def control(database: String, staleSeconds: Int): String = control(database, staleSeconds, DeduplicationWindow)
 
-  /** The same with a deduplication window of `window` blocks. Production's is [[DeduplicationWindow]] and nothing a
+  /** The same with a deduplication window of `window` entries. Production's is [[DeduplicationWindow]] and nothing a
     * service can reach makes a table with another: this statement is the package's own, for the suites that need a
     * token to leave the window after a few blocks ([[ClickHouseEngine.over]]).
     *
