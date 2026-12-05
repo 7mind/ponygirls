@@ -382,10 +382,12 @@ export class HistorianController {
       return authorized;
     })
       .then(result => {
+        // A delivery that this controller aborted is superseded: what it returns late does not describe the present.
+        if (request.signal.aborted) return;
         this.uploadError = result.error;
         this.uploadRetryAt = result.state === 'failed' ? performance.now() + RETRY_BASE_MS : 0;
         if (result.state === 'acknowledged') this.schedule(0);
-      }).catch(() => { this.uploadError = UPLOAD_STORAGE_UNAVAILABLE; this.uploadRetryAt = performance.now() + RETRY_BASE_MS; })
+      }).catch(() => { if (!request.signal.aborted) { this.uploadError = UPLOAD_STORAGE_UNAVAILABLE; this.uploadRetryAt = performance.now() + RETRY_BASE_MS; } })
       .finally(() => {
         release(); this.uploading = null;
         if (this.uploadRequest === request) this.uploadRequest = null;

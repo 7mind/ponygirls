@@ -13,6 +13,8 @@ import { JournalStore, acquireSessionLock } from '../src/store.ts';
 import { digest } from '../src/evidence.ts';
 import extension from '../index.ts';
 
+/** In `statuses`: the server leaves that request unanswered, so the delivery stays in flight. */
+const HOLD = 'hold';
 async function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'historian-controller-upload-'));
   const preferences = new PreferenceStore(join(directory, 'historian.json'));
@@ -26,6 +28,7 @@ async function fixture(t) {
     let payload = ''; for await (const chunk of req) payload += chunk;
     const parsed = JSON.parse(payload); received.push(parsed);
     const status = statuses.shift();
+    if (status === HOLD) return;
     if (status !== undefined) { res.statusCode = status; res.end(); return; }
     res.end(JSON.stringify({ requestId: parsed.requestId, revision: parsed.expectedRevision + 1, sessionId: '00000000-0000-4000-8000-000000000001', jobId: '00000000-0000-4000-8000-000000000002' }));
   });
@@ -228,4 +231,22 @@ test('an uploader lock that cannot be taken for another reason than its holder i
   unlinkSync(lock); await controller.reconcile();
   await eventually(() => controller.chronicleStatus().includes('acknowledged: 1'));
   assert.match(controller.chronicleStatus(), /Chronicle error: none/);
+});
+
+test('the late result of a delivery that the pass aborted is not this session\'s upload error and sets no wait', async t => {
+  const { controller, publish, received, statuses, directory } = await fixture(t);
+  const settings = new ChroniclePreferences(join(directory, 'historian-chronicle.json'));
+  await controller.enableChronicle(true, null);
+  statuses.push(HOLD); await publish('queued'); await controller.reconcile();
+  await eventually(() => received.length === 1);
+  assert.match(controller.chronicleStatus(), /Chronicle delivery: uploading/);
+  // The pass that publish() scheduled 100 ms ahead has run by now; the next one is ten seconds away.
+  await new Promise(resolve => setTimeout(resolve, 150));
+  settings.update(current => ({ ...current, enabled: false })); await controller.reconcile();
+  await eventually(() => controller.chronicleStatus().includes('Chronicle delivery: idle'));
+  assert.notEqual(controller.badge(), 'attention', 'the aborted request settled after the pass had cleared the error');
+  assert.match(controller.chronicleStatus(), /pending: 1;.*\nChronicle error: network-failed\n/, 'the store keeps what it recorded for the summary');
+  settings.update(current => ({ ...current, enabled: true })); await controller.reconcile();
+  await eventually(() => controller.chronicleStatus().includes('acknowledged: 1'));
+  assert.equal(received.length, 2);
 });
