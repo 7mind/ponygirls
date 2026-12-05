@@ -49,7 +49,9 @@
             MANURE_POSIX_STATIC = "${(pkgs.callPackage ./nix/pkg/manure/posix.nix { }).static}/lib";
           });
         devShells.chronicle = pkgs.mkShell ({
-          packages = [ chronicleTools.graal chronicleTools.baboon chronicleTools.sbt chronicleTools.postgres pkgs.nodejs_24 pkgs.python3 pkgs.git pkgs.pkg-config pkgs.zlib pkgs.openssl pkgs.stdenv.cc ]
+          packages = [ chronicleTools.graal chronicleTools.baboon chronicleTools.sbt chronicleTools.postgres pkgs.nodejs_24 pkgs.python3 pkgs.git pkgs.pkg-config pkgs.zlib pkgs.openssl pkgs.stdenv.cc
+            # `pdftotext` for manure/tests/browser/editable.mjs and viewers.mjs when they run in this shell; the manure-native check has it.
+            pkgs.poppler-utils ]
             # `unshare` and `ip` for the network namespaces of chronicle/web/tests-browser/run-all.mjs (CHRONICLE_BROWSER_NETNS).
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.util-linux pkgs.iproute2 ];
           JAVA_HOME = chronicleTools.graal.home;
@@ -89,6 +91,8 @@
           };
           ponygirls-pi-ui = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-ui/package.nix { inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-settings; };
           ponygirls-pi-settings = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-settings/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
+          ponygirls-pi-search = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
+          usearch-node = pkgs.callPackage ./nix/pkg/usearch-node/package.nix { };
           ponygirls-pi-extensions = pkgs.callPackage ./nix/pkg/pi-extensions/package.nix {
             inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings;
           };
@@ -392,6 +396,40 @@
             test "$(readlink ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/pi-settings)" = ${self.packages.${system}.ponygirls-pi-settings}
             touch $out
           '';
+          usearch-node = pkgs.runCommand "usearch-node-test" {
+            nativeBuildInputs = [ pkgs.nodejs ];
+          } ''
+            mkdir -p node_modules scratch
+            ln -s ${self.packages.${system}.usearch-node} node_modules/usearch
+            cp ${./nix/pkg/usearch-node/check.mjs} check.mjs
+            node check.mjs "$PWD/scratch"
+            touch $out
+          '';
+          ponygirls-pi-search = pkgs.runCommand "ponygirls-pi-search-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            EMBEDDING_MANIFEST_CASES = "${./shared/retrieval-core/src/test/resources/embedding-manifest-cases.json}";
+          } ''
+            export HOME=$TMPDIR
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-pi-search} ponygirls-pi-search
+            chmod -R u+w ponygirls-pi-search
+            cd ponygirls-pi-search
+            mkdir -p node_modules ../node_modules/@ponygirls
+            ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
+            ln -s ${self.packages.${system}.ponygirls-pi-search} ../node_modules/@ponygirls/pi-search
+            tsc -p tsconfig.json
+            mkdir -p "$out/node"
+            status=0
+            # NO_COLOR keeps ANSI sequences out of the JUnit XML. The gate rejects a failure, an error, a skip and a run
+            # without a test, which a bare node --test does not all do.
+            NO_COLOR=1 node --test --test-reporter=spec --test-reporter-destination=stdout \
+              --test-reporter=junit --test-reporter-destination="$out/node/ponygirls-pi-search.xml" \
+              tests/*.test.ts || status=$?
+            python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"
+            test "$status" -eq 0
+            cd ..
+            node --input-type=module -e 'import { openSearchIndex } from "@ponygirls/pi-search"; const index = openSearchIndex({ directory: null }); index.put({ key: "k", digest: "d", text: "HTTPServer" }); if (index.words("server", { kind: "all" }, { limit: 1, offset: 0 }).total !== 1) throw new Error("Compiled search import failed")'
+          '';
           ponygirls-model-picker = pkgs.runCommand "ponygirls-model-picker-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
@@ -691,6 +729,33 @@
             node --test tests/*.test.ts
             touch $out
           '';
+          ponygirls-chronicle = pkgs.runCommand "ponygirls-chronicle-test" {
+            # git: the extension takes the session's project from the repository's common directory.
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            # The packaged overview: the extension's entry is read inside it.
+            PI_CHRONICLE_PONY = "${self.packages.${system}.ponygirls-pi-extensions}/ponygirls-pony";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-chronicle} ponygirls-chronicle
+            # The project identity, shared with ponygirls-inbox and ponygirls-historian.
+            mkdir -p ponygirls-inbox/src
+            cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
+            chmod -R u+w ponygirls-chronicle
+            cd ponygirls-chronicle
+            mkdir -p node_modules/@earendil-works node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts
+            touch $out
+          '';
           ponygirls-bg-tasks =
             let
               pi = self.packages.${system}.pi-coding-agent;
@@ -881,6 +946,7 @@
           shared-clickhouse-modules = import ./nix/tests/shared-clickhouse-modules.nix { inherit pkgs nixpkgs inputs; };
           chronicle-modules = import ./nix/tests/chronicle-modules.nix { inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle; };
           chronicle-hm-server = import ./nix/tests/chronicle-hm-server.nix { inherit pkgs; chronicleModule = self.homeManagerModules.chronicleServer; };
+          embedding-server-hm-eval = import ./nix/tests/embedding-server-hm-eval.nix { inherit pkgs; embeddingServerModule = self.homeManagerModules.embeddingServer; };
           agentic-services-hm-eval = import ./nix/tests/agentic-services-hm-eval.nix { inherit pkgs inputs; agenticServicesModule = self.homeManagerModules.agenticServicesServer; };
           chronicle-models = import ./nix/tests/chronicle-models.nix { inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle; };
           manure-direct-jni = pkgs.callPackage ./nix/pkg/manure/direct-jni.nix { };
@@ -1010,6 +1076,7 @@
         homeManagerModules.chronicle = import ./nix/hm/chronicle.nix;
         homeManagerModules.chronicleServer = import ./nix/hm/chronicle-server.nix { mkChroniclePackage = self.lib.mkChroniclePackage; };
         homeManagerModules.agenticServicesServer = import ./nix/hm/agentic-services-server.nix { inherit inputs; };
+        homeManagerModules.embeddingServer = import ./nix/hm/embedding-server.nix;
         homeManagerModules.haystack = import ./nix/hm/haystack.nix;
         homeManagerModules.manure = import ./nix/hm/manure.nix;
         homeManagerModules.service-postgres = import ./nix/hm/service-postgres.nix;

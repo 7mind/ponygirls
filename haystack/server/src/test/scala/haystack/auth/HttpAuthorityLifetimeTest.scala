@@ -1,16 +1,16 @@
 package haystack.auth
 
-import cats.effect.{Deferred,IO}
+import cats.effect.{Deferred,IO,Resource}
 import cats.syntax.all.*
 import fs2.Stream
 import haystack.{api,domain}
 import haystack.application.ItemService
-import haystack.http.{ServerUnderTest,Wire}
+import haystack.http.{Http,LiveHub,ServerUnderTest,Wire}
 import haystack.retrieval.HaystackRetrieval
-import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
+import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,FailingStorage,FailurePoint,ItemRepository,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,StorageOperation,StoreFailures,StoreUnderTest,TestSupport}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
-import org.http4s.{Header,Method,Request,Status,Uri}
+import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.http4s.ember.client.EmberClientBuilder
 import org.http4s.ember.server.EmberServerBuilder
 import org.http4s.server.websocket.WebSocketBuilder2
@@ -214,6 +214,147 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
   }}
   }
 
+  // A failure is an answer too: where it follows a wait, the identity is checked once more before it is delivered, as
+  // before a result. Each case holds a request inside the server, after its admission, and lets it fail when released.
+  private val Absent="authority:absent"
+  private val Actor=Vector(ponygirls.auth.AccountJson.actor("alice"))
+  /** What a refused request says: its status and the code of its failure (`/mcp` answers a JSON-RPC error, whose
+    * message is the code). */
+  private def refusal(response:Response[IO]):IO[(Status,String)]=response.as[String].map { text=>
+    val answer=io.circe.parser.parse(text).fold(throw _,identity).hcursor
+    response.status->answer.get[String]("code").orElse(answer.downField("error").get[String]("message")).fold(throw _,identity)
+  }
+  /** `request` through `http`, held in the server from `entered` until `release`, while `meanwhile` runs: its refusal. */
+  private def heldRefusal(http:Http,request:Request[IO],entered:Deferred[IO,Unit],release:Deferred[IO,Unit],meanwhile:IO[Unit]):IO[(Status,String)]=
+    WebSocketBuilder2[IO].flatMap { ws=>(for{
+      held<-http.routes(ws).orNotFound(request).background
+      // On every exit, and before the request's fiber is ended: a wait that times out leaves no request held.
+      _<-Resource.onFinalize(release.complete(()).void)
+    }yield held).use { held=>for{
+      _<-entered.get.timeout(2.seconds)
+      _<-meanwhile
+      _<-release.complete(())
+      response<-held.flatMap(_.embedNever).timeout(5.seconds)
+      answer<-refusal(response)
+    }yield answer } }
+  /** A bearer issued to alice on `server`: its secret, and its revocation. */
+  private def issuedBearer(server:ServerUnderTest):IO[(String,IO[Unit])]=for{
+    signed<-signIn(server.accounts,"alice",AlicePassword,None)
+    owner<-server.accounts.resolve(RequestHeaders("ts.test:8445",cookie=Vector("__Host-haystack="+signed.session.secret)))
+    issued<-server.accounts.issue(owner,"held failure",Vector("api"),Actor)
+  }yield issued.secret->server.accounts.revoke(owner,issued.token.id,Actor)
+  /** The routes of `server` over a repository whose read of a current item says that it has ended and then waits. */
+  private def readHeld(server:ServerUnderTest,entered:Deferred[IO,Unit],release:Deferred[IO,Unit]):Http={
+    val repo=server.storage.items
+    server.routes(new ItemService(new ItemRepository {
+      export repo.{revision,history,allCurrent,commit,find}
+      def current(key:domain.ItemKey):IO[Option[domain.StoredItem]]=repo.current(key).flatTap(_=>entered.complete(()).void *> release.get)
+    },(_,_)=>IO.unit),server.retrieval)
+  }
+  /** `POST path` by `bearer` with a body that says when its reading begins, waits for `release` and then is `text`. */
+  private def heldBody(path:String,bearer:String,text:String,entered:Deferred[IO,Unit],release:Deferred[IO,Unit]):Request[IO]=
+    Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)).covary[IO])
+      .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+bearer),Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Accept"),"application/json, text/event-stream"))
+  private def getAbsent(credential:Header.Raw):Request[IO]=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/get")).withEntity(Wire.encode(api.GetRequest.codecJson,api.GetRequest(Absent,None)).noSpaces)
+    .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),credential,Header.Raw(CIString("Content-Type"),"application/json"))
+  // (whether the bearer is revoked while the request is held, how a case's name says so)
+  private val StandsOrRevoked=Vector((false,"the bearer stands"),(true,"the bearer is revoked meanwhile"))
+  StandsOrRevoked.foreach { (revoked,meanwhile)=>
+    check("a get of an absent item, held in its read: not-found while the bearer stands, unauthorized once it is revoked: "+meanwhile) { directory { dir=>
+      val auth=Auth.load(passwordConfig(dir))
+      run(adapter.store.use { store=>for{
+        server<-ServerUnderTest.start(store,auth,imperative)
+        (bearer,revoke)<-issuedBearer(server)
+        entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
+        answer<-heldRefusal(readHeld(server,entered,release),getAbsent(Header.Raw(CIString("Authorization"),"Bearer "+bearer)),entered,release,if(revoked)revoke else IO.unit)
+      }yield assertEquals(answer,if(revoked)Status.Unauthorized->"unauthorized" else Status.NotFound->"not-found")})
+    }}
+  }
+  check("a get of an absent item, held in its read, by a session whose store fails meanwhile: the failure of the identity's check is the answer") { directory { dir=>
+    val auth=Auth.load(passwordConfig(dir))
+    run(adapter.store.use { store=>for{
+      server<-ServerUnderTest.start(store,auth,imperative)
+      signed<-signIn(server.accounts,"alice",AlicePassword,None)
+      entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
+      answer<-heldRefusal(readHeld(server,entered,release),getAbsent(Header.Raw(CIString("Cookie"),"__Host-haystack="+signed.session.secret)),entered,release,store.loseSessions)
+    }yield assertEquals(answer,Status.ServiceUnavailable->"unavailable")})
+  }}
+  Vector("get"->"/api/v1/get","analyze"->"/api/v1/query/analyze","find-analyze"->"/api/v1/find-analyze","mcp"->"/mcp").foreach { (route,path)=>
+    StandsOrRevoked.foreach { (revoked,meanwhile)=>
+      check(s"a body that is no JSON, held before its bytes: bad-envelope while the bearer stands, unauthorized once it is revoked: $route, $meanwhile") { directory { dir=>
+        val auth=Auth.load(passwordConfig(dir))
+        run(adapter.store.use { store=>for{
+          server<-ServerUnderTest.start(store,auth,imperative)
+          (bearer,revoke)<-issuedBearer(server)
+          entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
+          answer<-heldRefusal(server.http,heldBody(path,bearer,"{",entered,release),entered,release,if(revoked)revoke else IO.unit)
+        }yield assertEquals(answer,if(revoked)Status.Unauthorized->"unauthorized" else Status.BadRequest->"bad-envelope")})
+      }}
+    }
+  }
+
+  // The failure of a check is the answer, and no later check replaces it. In these cases the account store fails at
+  // one check of a request whose bearer is revoked while its body is held.
+  private val LostConnection=ponygirls.runtime.JdbcFailure("database-unavailable",Some("08006"))
+  /** A started server over a storage of `store` that a case makes fail, with what arms its failures. */
+  private def failingServer(store:StoreUnderTest,auth:Auth):IO[(ServerUnderTest,StoreFailures)]=for{
+    failures<-IO(new StoreFailures)
+    storage=new FailingStorage(store.open(ServerUnderTest.Policy,None,IndexingPolicy.defaults),failures)
+    _<-storage.migrate(TestSupport.Activity)
+    accounts=new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts),()=>auth,imperative,IndexingPolicy.defaults)
+    _<-accounts.install(auth)
+    hub<-LiveHub.create
+    _<-storage.initializeProjection
+  }yield new ServerUnderTest(storage,accounts,hub,()=>auth,None)->failures
+  // (the route, its path, a body that it would dispatch)
+  private val Dispatched=Vector(("get","/api/v1/get",Wire.encode(api.GetRequest.codecJson,api.GetRequest(Absent,None))),
+    ("mcp","/mcp",io.circe.Json.obj("jsonrpc"->io.circe.Json.fromString("2.0"),"id"->io.circe.Json.fromInt(1),"method"->io.circe.Json.fromString("tools/list"))))
+  // (what the store does after the bearer was revoked, the account reads that pass before the one that fails, the answer)
+  private val ChecksAfterTheBody=Vector(
+    ("the check refuses the revoked bearer and the store fails after it",1,Status.Unauthorized->"unauthorized"),
+    ("the check fails with the store, which then answers again",0,Status.ServiceUnavailable->"unavailable"))
+  Dispatched.foreach { (route,path,valid)=>
+    ChecksAfterTheBody.foreach { (what,readsBeforeTheFailure,expected)=>
+      check(s"the failure of the check after the body is the answer, whatever a later check would say: $route, $what") { directory { dir=>
+        val auth=Auth.load(passwordConfig(dir))
+        run(adapter.store.use { store=>for{
+          (server,failures)<-failingServer(store,auth)
+          (bearer,revoke)<-issuedBearer(server)
+          entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
+          answer<-heldRefusal(server.http,heldBody(path,bearer,valid.noSpaces,entered,release),entered,release,
+            revoke *> failures.failAfter(StorageOperation.AccountRead,readsBeforeTheFailure,LostConnection,FailurePoint.Refused))
+        }yield assertEquals(answer,expected)})
+      }}
+    }
+  }
+
+  // A refusal that the request's head alone decides is no wait and has no check after it: the account store failing
+  // after the admission does not change the answer. The limit of a body and the most that is read of a refused one
+  // are stated as the contract has them.
+  private val BodyLimit=3*1024*1024
+  private val RefusedBodyBound=4L*BodyLimit
+  // (the declaration, the headers that make it)
+  private val RefusedOnTheHead=Vector(
+    "a length beyond what is read of a refused body"->Vector("Content-Length"->(RefusedBodyBound+1).toString),
+    "a length beyond the limit by a sender that expects 100 Continue"->Vector("Content-Length"->(BodyLimit+1L).toString,"Expect"->"100-continue"))
+  Vector("get"->"/api/v1/get","analyze"->"/api/v1/query/analyze","mcp"->"/mcp").foreach { (route,path)=>
+    RefusedOnTheHead.foreach { (declaration,declared)=>
+      check(s"a body refused on the request's head is too-large also when the account store fails after the admission: $route, $declaration") { directory { dir=>
+        val auth=Auth.load(passwordConfig(dir))
+        run(adapter.store.use { store=>for{
+          (server,failures)<-failingServer(store,auth)
+          (bearer,_)<-issuedBearer(server)
+          ws<-WebSocketBuilder2[IO]
+          headers=Vector("Host"->"ts.test:8445","Authorization"->("Bearer "+bearer),"Content-Type"->"application/json","Accept"->"application/json, text/event-stream")++declared
+          request=headers.foldLeft(Request[IO](Method.POST,Uri.unsafeFromString(path)))((request,header)=>request.putHeaders(Header.Raw(CIString(header._1),header._2)))
+          // The admission reads the account store once; its next read fails.
+          _<-failures.failAfter(StorageOperation.AccountRead,1,LostConnection,FailurePoint.Refused)
+          response<-server.http.routes(ws).orNotFound(request).timeout(5.seconds)
+          answer<-refusal(response)
+        }yield assertEquals(answer,Status.PayloadTooLarge->"too-large")})
+      }}
+    }
+  }
 }
 class MemoryHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(MemoryStorageAdapter)
 class PostgresHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(PostgresStorageAdapter)

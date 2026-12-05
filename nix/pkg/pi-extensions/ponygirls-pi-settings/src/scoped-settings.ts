@@ -93,6 +93,14 @@ export interface ScopedSettingFieldBase<T>
   extends ScopedSettingCodec<T> {
   readonly label: string;
   readonly description: string;
+
+  /**
+   * Where this field's value is stored in a scope, when that is not the
+   * scope's own target. Display only: the pane shows it in place of the
+   * scope's storage line while the field's row is selected. A scope left out
+   * shows the scope's own target, as a field without this member does.
+   */
+  readonly targets?: Readonly<Partial<Record<ScopedSettingsScope, string>>>;
 }
 
 export interface ScopedSettingBooleanField<T>
@@ -228,6 +236,9 @@ export interface ScopedSettingsRow {
 
   /** An unsaved change for this field is staged in the selected scope. */
   readonly staged: boolean;
+
+  /** The field's own storage target in the selected scope; absent where the scope's target applies. */
+  readonly target?: string;
 }
 
 export interface ScopedSettingsScopeState {
@@ -810,6 +821,9 @@ export class ScopedSettingsController<V extends object>
         key,
         'effective',
       );
+      const target = field.targets === undefined
+        ? undefined
+        : field.targets[this.selectedScope];
 
       return Object.freeze({
         id: key,
@@ -828,6 +842,7 @@ export class ScopedSettingsController<V extends object>
         origin: actual.origin,
         inactive: plainText(this.options.inactive(key, effective)),
         staged: this.drafts[this.selectedScope].has(key),
+        ...(target === undefined ? {} : { target: plainText(target) }),
       });
     });
 
