@@ -1102,10 +1102,10 @@ pulls leave are read by every read of a room's participants.
   the caller's identity row and the room's participants, the block and its read-back. **A post** is the opening
   read, the same statement for the room and its participants, a point read of the request row, the index's four
   statements for the message's source (one of them a staged `INSERT`), the block and its read-back: nine, where the
-  design counted eight to ten. Since the engine checks the floor of collection in every read and records a stage
+  design counted eight to ten. Since the engine checks the floor of collection at its reads and records a stage
   floor, a post is **eleven** (fifteen where the table says thirteen): the engine's statement that reads the
   recorded floor after the index's statement over the owners' preferences, and its own row where the unit records
-  the stage of the source's chunks (`ClickHouseStorageSuite` holds the list;
+  the stage of the source's chunks and the stage's age passes (`ClickHouseStorageSuite` holds the list;
   `shared/clickhouse-runtime/README.md`, "Collection"). The other operations send what the table says, and its
   times, which are of its counts, were not measured again. **A pull** is two units: the one that only reads its answer (the opening read, its
   participant's two rows and its room's two in one statement and, where messages lie above its cursor, one range of
@@ -1163,7 +1163,8 @@ columns, which its first unit sends, is followed by the engine's statement that 
 statement more a start (9 278 where the table below says 9 277), and a poll of the worker that finds nothing due is
 three statements where it was two (`ClickHouseSearchSuite` holds both lists). A source that is put gains that
 statement after the index's statement over the owners' preferences, and a unit that records the stage of a
-source's chunks reads the engine's own row once, as a post does ("An attach" above): a source that the figures
+source's chunks, whose age passes, reads the engine's own row, as a post does ("An attach" above): a source
+that the figures
 below count at five statements is six, with one more for its unit
 (`shared/clickhouse-runtime/README.md`, "Collection").
 
