@@ -21,6 +21,7 @@ const PRESET_PATHS = { Browse: "browse", Inbox: "inbox", Upstream: "upstream", "
 const WIDTHS = [1440, 1024, 390];
 const INVALID_QUERY_PREFIX = "bad:";
 const INVALID_SPAN = { message: "unexpected end of expression", start: 4, end: 5 };
+const FIND_PATH = "/api/v1/find";
 const HEIGHT = 900;
 
 const summary = (key, title, extra) => ({ key, project: key.split(":")[0], item: key.split(":")[1], revision: 1, title, docType: "fact", status: "actual", importance: "low",
@@ -52,9 +53,10 @@ const base = `http://127.0.0.1:${server.address().port}`;
 async function open(browser, { width, colorScheme }) {
   const context = await browser.newContext({ viewport: { width, height: HEIGHT }, colorScheme });
   const state = { signedIn: true, data: corpus(), searches: [], logouts: 0, dialogs: [], sockets: [], holds: [] };
-  // Defers the response to the next search of a list matching `match` until `release()`; `seen` resolves when it arrives.
-  state.hold = (match) => {
-    const hold = { match };
+  // Defers the response to the next request to `path` whose body matches `match` until `release()`; `seen` resolves when it
+  // arrives. A request released after the session ended is answered as any request of an ended session: 401.
+  state.hold = (path, match) => {
+    const hold = { path, match };
     hold.seen = new Promise((resolve) => { hold.arrived = resolve; });
     hold.released = new Promise((resolve) => { hold.release = resolve; });
     state.holds.push(hold);
@@ -66,12 +68,24 @@ async function open(browser, { width, colorScheme }) {
   });
   const json = (route, status, value) => route.fulfill({ status, contentType: "application/json", headers: { "Cache-Control": "no-store" }, body: JSON.stringify(value) });
   const notFound = (route) => json(route, 404, { error: { code: "not-found", message: "not-found" } });
+  const unauthorized = (route) => json(route, 401, { code: "unauthorized", message: "unauthorized", spans: [], currentRevision: null });
   await context.route(/\/api\//, async (route) => {
     const url = new URL(route.request().url());
     const body = route.request().method() === "POST" ? route.request().postDataJSON() : null;
     if (url.pathname === "/api/account/v1/logout") { state.logouts++; state.signedIn = false; await json(route, 200, { ok: true }); return; }
-    if (!state.signedIn) { await json(route, 401, { code: "unauthorized", message: "unauthorized", spans: [], currentRevision: null }); return; }
+    if (!state.signedIn) { await unauthorized(route); return; }
     const user = { id: USER, login: USER, displayName: "Operator", actor: "actor-op" };
+    /** Waits while a hold matches this request; resolves to whether the session ended meanwhile, which is then the answer. */
+    const heldToSessionEnd = async () => {
+      const hold = state.holds.find((candidate) => candidate.path === url.pathname && candidate.match(body));
+      if (hold === undefined) return false;
+      state.holds.splice(state.holds.indexOf(hold), 1);
+      hold.arrived();
+      await hold.released;
+      if (state.signedIn) return false;
+      await unauthorized(route);
+      return true;
+    };
     /** The page of the fixture's rows that `body` asks for, and the cursor of the next one. */
     const pageOf = () => {
       const rows = body.query.startsWith("linked-to:") ? [] : state.data[body.query] ?? [];
@@ -82,20 +96,15 @@ async function open(browser, { width, colorScheme }) {
     switch (url.pathname) {
       case "/api/v1/whoami": await json(route, 200, { userId: USER, userType: "human", tokenId: "browser", activityProjectId: "corporate-activity" }); return;
       // The masthead's Inbox count and the links of a record.
-      case "/api/v1/search": { const { rows, cursor } = pageOf(); await json(route, 200, { items: rows, cursor }); return; }
+      case "/api/v1/search": { if (await heldToSessionEnd()) return; const { rows, cursor } = pageOf(); await json(route, 200, { items: rows, cursor }); return; }
       // The lists. Every query of this fixture is one of attribute terms: the answer names no mode and is in column order.
-      case "/api/v1/find": {
+      case FIND_PATH: {
         state.searches.push(body);
         if (body.query.startsWith(INVALID_QUERY_PREFIX)) {
           await json(route, 400, { code: "invalid-query", message: "invalid query", spans: [INVALID_SPAN], currentRevision: null });
           return;
         }
-        const hold = state.holds.find((candidate) => candidate.match(body));
-        if (hold !== undefined) {
-          state.holds.splice(state.holds.indexOf(hold), 1);
-          hold.arrived();
-          await hold.released;
-        }
+        if (await heldToSessionEnd()) return;
         const { rows, cursor } = pageOf();
         await json(route, 200, { records: rows.map((row) => ({ summary: row, score: null, description: { text: "d", cut: false }, evidence: [] })), cursor,
           mode: null, defaulted: false, fallbackReason: null, relevanceOrdered: false, total: null, nearestPerText: null, pending: "0" });
@@ -103,9 +112,9 @@ async function open(browser, { width, colorScheme }) {
       }
       case "/api/v1/get": await json(route, 200, { key: body.key, revision: 1, document: { json: JSON.stringify({ title: `Title of ${body.key}`, description: "d", fields: {}, type: "fact", status: "actual", importance: "low", "human-attention": "cleared", links: [], tags: [] }) },
         metadata: { createdAt: "2026-11-17T21:00:00.000Z", createdBy: "agent", modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent" } }); return;
-      case "/api/v1/history": await json(route, 200, { revisions: [{ revision: 1, modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent", tokenId: "default" }] }); return;
-      case "/api/v1/complete": await json(route, 200, { suggestions: [] }); return;
-      case "/api/v1/find-analyze": await json(route, 200, { valid: true, spans: [] }); return;
+      case "/api/v1/history": if (await heldToSessionEnd()) return; await json(route, 200, { revisions: [{ revision: 1, modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent", tokenId: "default" }] }); return;
+      case "/api/v1/complete": if (await heldToSessionEnd()) return; await json(route, 200, { suggestions: [] }); return;
+      case "/api/v1/find-analyze": if (await heldToSessionEnd()) return; await json(route, 200, { valid: true, spans: [] }); return;
       case "/api/account/v1": await json(route, 200, { user, tokens: [], scopes: ["api"] }); return;
       default: await notFound(route);
     }
@@ -445,7 +454,7 @@ try {
       assert.equal(searchesOf((body) => body.query === invalid), invalidSearches, "the failed route is restored, not searched again");
       // An initial search left in flight is not kept: returning searches once more and renders its rows.
       const skills = (body) => body.query === "type:skill-draft" && body.cursor === null;
-      const held = state.hold(skills);
+      const held = state.hold(FIND_PATH, skills);
       await submit("type:skill-draft");
       await held.seen;
       await page.goBack();
@@ -463,7 +472,7 @@ try {
       await waitRows(page, PAGE);
       const settled = await records(page).locator("tbody tr").evaluateAll((rows) => rows.map((row) => row.dataset.rowId));
       const append = (body) => body.query === "" && body.cursor === String(PAGE);
-      const heldAppend = state.hold(append);
+      const heldAppend = state.hold(FIND_PATH, append);
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
       await heldAppend.seen;
       await submit("type:skill-draft");
@@ -482,8 +491,66 @@ try {
       await state.noNativeDialogs();
     } finally { await context.close(); }
   });
+  await check("shell: a 401 that answers a request superseded meanwhile ends the session: a search left by Back, the analysis of a query left for another list, a completion left with the query field, and the history and the incoming links of a record that was left", async () => {
+    /**
+     * A list on Browse; `leave` puts a request to `path` that matches `match` in flight and supersedes it without asking for
+     * anything else. Then the session ends and that request is answered: the sign-in page shows.
+     */
+    const superseded = async (what, path, match, leave) => {
+      const { context, page, state } = await open(browser, { width: 1440, colorScheme: "light" });
+      // Chromium reports a change of its network estimate shortly after a load, at which the dashboard replaces its live
+      // connection and reloads the list: no request but the held one may meet the ended session.
+      await context.addInitScript(() => { Object.defineProperty(Navigator.prototype, "connection", { get: () => undefined }); });
+      try {
+        await signIn(page, "#/browse");
+        await waitRows(page, PAGE);
+        const held = state.hold(path, match);
+        await leave(page, held);
+        state.signedIn = false;
+        const answered = page.waitForResponse((response) => new URL(response.url()).pathname === path && response.status() === 401);
+        held.release();
+        await answered;
+        await page.getByLabel("Username", { exact: true }).waitFor().catch(() => assert.fail(`${what}: the 401 was not taken for the session's end`));
+        assert.equal(await page.getByRole("banner").getByRole("link", { name: "Browse" }).count(), 0, `${what}: the signed-out masthead has no navigation`);
+        await state.noNativeDialogs();
+      } finally { await context.close(); }
+    };
+    const query = (page) => page.getByRole("combobox", { name: "Query", exact: true });
+    const openRecord = async (page, held) => {
+      await page.getByRole("button", { name: "notes:record-03", exact: true }).click();
+      await page.getByRole("heading", { name: "Title of notes:record-03", exact: true }).waitFor();
+      await held.seen;
+      await page.getByRole("button", { name: "Back to Browse", exact: true }).click();
+      await waitRows(page, PAGE);
+    };
+    // Back returns to the kept list of Browse, which asks nothing.
+    await superseded("a search left by Back", FIND_PATH, (body) => body.query === "type:skill-draft", async (page, held) => {
+      await query(page).fill("type:skill-draft");
+      await page.getByRole("button", { name: "Search", exact: true }).click();
+      await held.seen;
+      await page.goBack();
+      await waitRows(page, PAGE);
+    });
+    await superseded("the analysis of a query left for another list", "/api/v1/find-analyze", () => true, async (page, held) => {
+      await query(page).fill("type:skill-draft");
+      await page.getByRole("button", { name: "Search", exact: true }).click();
+      await held.seen;
+      await nav(page).getByRole("link", { name: "Inbox", exact: true }).click();
+      await page.getByRole("button", { name: "todo:review-00", exact: true }).waitFor();
+      await waitRows(page, PAGE);
+    });
+    await superseded("a completion left with the query field", "/api/v1/complete", (body) => body.query === "ty", async (page, held) => {
+      await query(page).click();
+      await query(page).pressSequentially("ty");
+      await held.seen;
+      await query(page).blur();
+      await frames(page);
+    });
+    await superseded("the history of a record that was left", "/api/v1/history", () => true, openRecord);
+    await superseded("the incoming links of a record that was left", "/api/v1/search", (body) => body.query.startsWith("linked-to:"), openRecord);
+  });
 } finally {
   if (browser !== undefined) await browser.close();
   await new Promise((resolve) => server.close(resolve));
 }
-assert.equal(results.length, 5);
+assert.equal(results.length, 6);

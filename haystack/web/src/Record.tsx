@@ -153,10 +153,10 @@ export function RecordPage({ itemKey, edit, origin, onBack, onEdit, onEditDone, 
         const still = () => shows(reads.current, key, item.revision);
         api.search(incomingQuery(item.key), { limit: INCOMING_LIMIT }).then(
           (page) => { if (still()) setIncoming({ kind: "loaded", items: page.items, more: page.cursor !== undefined }); },
-          (error: unknown) => { if (!still()) return; if (error instanceof AuthError) onAuthLost(); else setIncoming({ kind: "unavailable" }); });
+          (error: unknown) => { if (error instanceof AuthError) onAuthLost(); else if (still()) setIncoming({ kind: "unavailable" }); });
         api.history(key).then(
           (result) => { if (still()) setHistory({ kind: "loaded", revisions: result.revisions }); },
-          (error: unknown) => { if (!still()) return; if (error instanceof AuthError) onAuthLost(); else setHistory({ kind: "unavailable" }); });
+          (error: unknown) => { if (error instanceof AuthError) onAuthLost(); else if (still()) setHistory({ kind: "unavailable" }); });
         return;
       }
       case "fail": {
