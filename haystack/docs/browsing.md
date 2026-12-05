@@ -141,7 +141,9 @@ query itself, on a first batch, a later one or a reload, its diagnostics are
 shown on the query and the results are cleared. A link of the earlier Search view
 (`#/search?q=&mode=&project=&archived=`) is rewritten once into one visible
 query: the old text in parentheses, then `project:`, `archived:all` and `mode:`
-as terms. The old text was web-search syntax, and the query language can read
+as terms. An old text in which the query language reads a `mode:` term is not
+put into parentheses, where the server would refuse that term: the terms follow
+it. The old text was web-search syntax, and the query language can read
 it otherwise (`type:todo` is an attribute term, not two words): a link that
 carried a text shows a notice that it was made for the earlier Search and that
 its text is now read as a query; what the language refuses gets the server's

@@ -66,13 +66,14 @@ export function appendFilter(query: string, field: string, value: string): strin
 }
 
 /**
- * `terms` conjoined with the whole `body` in parentheses, the body as it is: a directive in it is not moved. null when
- * the body is no complete expression or the result passes the query limit.
+ * `terms` conjoined with `body`, the body as it is: after a body that holds a directive, nothing in parentheses
+ * (`afterDirectiveQuery`); otherwise with the whole body in parentheses. null when the body is no complete expression
+ * or the result passes the query limit.
  */
 export function conjoinTerms(body: string, terms: readonly string[]): string | null {
   if (!completeBody(body)) return null;
   const whole = withoutOuterSpace(body);
-  const next = [...(whole === "" ? [] : [`(${whole})`]), ...terms].join(" ");
+  const next = directiveOf(body) !== null ? terms.reduce(afterDirectiveQuery, body) : [...(whole === "" ? [] : [`(${whole})`]), ...terms].join(" ");
   return next.length <= MAX_QUERY ? next : null;
 }
 

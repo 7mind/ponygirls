@@ -127,6 +127,22 @@ test("J1: a conjoining edit of a query that holds a directive appends its term a
   assert.equal(toggleConjunct("deploy mode:lexical archived:true", "archived:true"), "deploy mode:lexical");
 });
 
+// R43 holds for every edit that conjoins, also for the terms an old Search link becomes (browse-state `readSearchState`).
+test("J1: terms conjoined with a body that holds a directive stand after the body, nothing in parentheses; a body without one is conjoined whole, in parentheses", () => {
+  assert.equal(conjoinTerms("mode:lexical needle", ["project:p"]), "mode:lexical needle project:p");
+  assert.equal(conjoinTerms("needle MODE:Hybrid", ["project:p", "archived:all"]), "needle MODE:Hybrid project:p archived:all");
+  assert.equal(conjoinTerms("mode:lexical needle ", ["project:p"]), "mode:lexical needle  project:p", "the body as it is, one space after it");
+  assert.equal(conjoinTerms("needle", ["project:p", "mode:lexical"]), "(needle) project:p mode:lexical");
+  assert.equal(conjoinTerms("a OR b", ["project:p"]), "(a OR b) project:p");
+  // What only looks like a directive is none: the body is conjoined whole.
+  for (const body of ["(a)mode:lexical", "tag:mode:lexical", '"mode:lexical" needle', "(needle mode:lexical)", `tag:x${"\u00a0"}mode:lexical`]) assert.equal(conjoinTerms(body, ["project:p"]), `(${body}) project:p`, body);
+  // Bodies the server refuses with their directive (D2, D3) are refused before and after.
+  assert.equal(conjoinTerms("a OR mode:lexical", ["project:p"]), "a OR mode:lexical project:p");
+  assert.equal(conjoinTerms("mode:lexical needle", ["mode:semantic"]), "mode:lexical needle mode:semantic");
+  assert.equal(conjoinTerms(`${"a".repeat(4080)} mode:lexical`, ["project:p"]), null, "past the query limit");
+  assert.equal(conjoinTerms('mode:lexical "unfinished', ["project:p"]), null, "an incomplete body is not composed");
+});
+
 test("J1: a query without a directive is edited as before: what only looks like one is no directive", () => {
   assert.equal(appendFilter("tag:x\u00a0mode:lexical", "project", "x"), '(tag:x\u00a0mode:lexical) project:"x"', "one tag value to the server");
   assert.equal(appendFilter('"mode:lexical" deploy', "project", "x"), '("mode:lexical" deploy) project:"x"', "a phrase");
