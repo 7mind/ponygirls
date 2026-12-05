@@ -79,6 +79,12 @@ The new marked provider directory does not adopt an old cluster. Migrate existin
 data explicitly before activation; retain existing credentials and do not point
 the provider at an unmarked production directory.
 
+One archive per database. More precisely: an archive's search path must hold no other archive's relations (for
+example a second archive in `public` behind an archive in a schema of its own). This is not supported, and a start
+does not check it: a start and the one-shot commands find some relations along the path (among them the tables that
+migration 021 removes, the migrations ledger and the jobs of `reseed-claim-order`, and the word-list index), and
+those would then be the other archive's.
+
 The backend remains loopback-only. The module does not open firewall ports. Without `proxy.acmeHost`, arrange TLS at the existing edge; the configured `publicUrl` must remain the exact browser Origin. Deliberately trusted private-network HTTP requires `allowInsecureHttp = true` and an `http://` `publicUrl`; it exposes credentials/data on the wire, keeps the backend loopback-only, and does not open firewall ports (see the server README). Standalone server JSON configuration is in `config.example.json`. All model endpoints are **full operation URLs**, not just `/v1` base URLs.
 
 ## Upgrading to the epoch layout
