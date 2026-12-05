@@ -13,6 +13,7 @@ names: no instruction file of the repository, no conversation.
 | S2a `unit-s2a-embedding-client.md` | The embedding client: manifest, space id, the HTTP service bound to a manifest | Every document of the shared manifest cases; any text; a service that answers wrongly, late or too much | Vectors made under a wrong identity or prefix rank badly and nothing fails; a credential in an error | Deterministic check and one reviewing model, two rounds at most |
 | S2b1 `unit-s2b1-vector-table.md` | Vectors in the store, and the exact vector search | Any vectors of a space's dimensions; documents replaced, removed and put again; an index emptied by a version change | A vector served for a text it was not made from, or an exact ranking that is not exact (the approximate index is measured against it); embeddings lost that were expensive to make | Deterministic check and one reviewing model, two rounds at most |
 | S2b2 `unit-s2b2-vector-graph.md` | The USearch graph over the stored vectors, with its file | Any stored vectors; scopes; documents replaced and removed; a graph file that is missing, foreign or of another process | A hit that is not a live chunk in scope under its own vector; a partial answer taken for a whole one; a session stalled by building | Deterministic check and one reviewing model, two rounds at most |
+| S6b `unit-s6b-embedding-user-service.md` | A Home Manager module that runs the packaged embedding runtime as user units | The options of the module; a host without root | A service that publishes another identity than configured, or that does not start; tried live when a host enables it | Deterministic checks and one reviewing model, two rounds at most |
 | S4 `unit-s4-archive-find.md` | `context_recall`: `find` through the index, and a word mode | Every branch and request the tool accepts today; sessions with and without a file; an index that is empty, partial, lost or failing | An extension that is on by default in every session: a model silently missing archived evidence, or a broken session; nobody reads the code line by line | Deterministic check and two reviewing models with separate questions (the equality with the scan; what happens to a session when the index fails), two rounds at most |
 
 S0 landed as merge `5f4b86a08`; what it established about the addon is `usearch-addon-facts.md`. S1 landed as merge
@@ -52,6 +53,14 @@ options, the user-service module for the embedding runtime and the status pane.
 | A unit does not push, and does not touch the main checkout or another worktree | Convention of this campaign; a push was not requested |
 
 ## 4. Agreed beforehand
+
+- **Who is trusted** (for every unit from S2c on, and for reviews of them): the code that calls a unit's
+  interface and the dependencies passed into it are this repository's own and keep to their types; processes of
+  the same user are trusted. Not trusted: the bytes a remote service answers with, files on disk written by
+  another version or left half-written, and other users of the host. A finding that needs a caller or a passed
+  dependency to break its type's contract (assigning to a read-only member, a getter that throws, an object
+  changed behind the unit's back) is recorded and does not block; a cheap change that makes such a case
+  impossible by construction is still welcome.
 
 - **A failed check** is read (`nix log`), corrected and run again; it is never run again unchanged until it passes.
 - **Exit of a review that does not converge** (S1): after the second round the unit stops; the coordinator narrows
