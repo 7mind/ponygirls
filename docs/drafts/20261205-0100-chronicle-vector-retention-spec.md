@@ -1123,10 +1123,10 @@ WITH batch AS MATERIALIZED (SELECT id FROM ch_chunks WHERE generation=? AND id>?
   holding AS MATERIALIZED (SELECT m.lo,m.hi FROM ch_sources s JOIN ch_generations p ON p.id=s.published
       JOIN ch_lineage_segments m ON m.lineage=p.lineage AND m.kind='piece' AND m.since<=p.lineage_version
         AND (m.until IS NULL OR m.until>p.lineage_version)
-    WHERE m.origin=?
-    UNION ALL SELECT -2147483648,2147483648 FROM ch_sources s WHERE s.published=?),
+    WHERE m.origin=?),
   kept AS MATERIALIZED (SELECT t.id FROM todo t
     WHERE EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation=?)
+      OR EXISTS(SELECT 1 FROM ch_sources s WHERE s.published=?)
       OR EXISTS(SELECT 1 FROM holding h WHERE t.ordinal>=h.lo AND t.ordinal<h.hi)),
   held AS MATERIALIZED (SELECT ch.id FROM ch_chunks ch JOIN todo t ON t.id=ch.id
     WHERE NOT EXISTS(SELECT 1 FROM kept k WHERE k.id=ch.id) FOR NO KEY UPDATE OF ch SKIP LOCKED),
@@ -1142,9 +1142,10 @@ SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),
 
 The three values are the batch's last chunk, as today, the number of chunks passed over, and the number of those
 that the rule kept (E2.R18). The three parameters after the batch's two are the unit's generation again: every
-chunk of `todo` is of it, so `holding` are the ordinals `[lo, hi)` of that one generation that published generations
-hold (the second part of `holding`, every ordinal an integer can be, where a source's `published` names the
-generation itself). `holding` to `cleared` are written once in the code and used by this unit and by the unit of
+chunk of `todo` is of it. So `holding` are the ordinals `[lo, hi)` of that one generation that published generations
+hold through segments, and the three conditions of `kept` are the rule's: the generation is staged; a source's
+`published` names it, and its chunks are that published generation's own; a published generation holds the chunk
+through a segment. `holding` to `cleared` are written once in the code and used by this unit and by the unit of
 E2.R7. `experiments/unit.sql` holds the statement as it was before E2.R18, without `holding` and `kept` and with
 the unit's other statements: the experiments of E2.R17 ran that form. The two CTEs read three tables that a unit
 does not write and take rows out of `held`; the cases of E2.R17 run the statement as it is.
