@@ -391,14 +391,17 @@ picks PostgreSQL: the wait for the database, the pool, the store of the commands
 own.
 
 On ClickHouse, not selectable (`manure.storage.clickhouse` in `src/main`; `StorageWiring` does not name it and nothing
-of `Main` reaches it): the first part of a second store, on the shared storage engine (`shared/clickhouse-runtime`),
-which is the two root ports. `ClickHouseRootBinding` and `ClickHouseRootMigration` keep the binding, the receipt of a
+of `Main` reaches it): the first parts of a second store, on the shared storage engine (`shared/clickhouse-runtime`).
+They are the two root ports, and the unit of work in which the members of `Metadata` will run, with the fence and the
+accounts (below, "The storage of a process that serves"). `ClickHouseRootBinding` and `ClickHouseRootMigration` keep
+the binding, the receipt of a
 root-identity migration and the record of an offline import as three rows of the engine's `control` table
 (`manure.root`), beside the layout's row and the number the store has for itself (`manure.layout`, `manure.store`);
 `ManureKinds` names every kind the store will have, `ManureRows` is the codec of the rows that are used, read
 strictly: by their bodies, and by their typed columns, of which a row holds nothing in those its kind does not use.
-Every unit of work is one unit of the engine, whose reads are one statement at one state; the storage sends no
-statement of its own. Every operation of the two ports first asks the engine which of its two tables are there
+Every unit of work of the two ports is one unit of the engine, whose reads are one statement at one state; the two
+ports send no statement of the storage's own. Every operation of the two ports first asks the engine which of its
+two tables are there
 (`engine.laidOut`). A database without the log, `control` (neither table, or `incarnation` alone, which a first start
 leaves that failed between the two), was never laid out: it is observed empty, is `migration-required` to the
 commands' views, and gets no table from either. An `incarnation` that stands alone and is not the engine's is another
@@ -412,15 +415,73 @@ landed first and fails the start `conflict-with-writer` (the design's 3.5; Postg
 exclusive unit of the commands that wrote is held to the head it read by the slot of its block; one that wrote nothing
 ends with a second read of the binding's row and the receipt's, and fails `conflict-with-writer` where either changed
 between its first read and that one. The Scaladoc of the two classes says what keeps each sentence of the ports and
-where the store cannot equal PostgreSQL. What an operator and the later slices go by:
+where the store cannot equal PostgreSQL.
+
+**The storage of a process that serves** (`ClickHouseStorage`, slice S2-M2a) composes, on one engine and under one
+lease of the payload root, the start-up port of a serving storage and the units of work of `Metadata`. Nothing
+extends `Metadata` yet: its members come as views of the unit, by groups of members, with the slices that build them.
+The accounts are built; an artifact's rows are next (S2-M2b).
+
+- **The start** (`ClickHouseStartup`, the storage's `binding`) is `RootBindingStore` over `ClickHouseRootBinding`,
+  with what the other parts of the store need of a start. `migrate` lays the store out and then makes the staged
+  tables of the search index. `initialize` is the same unit of the binding, the same code, with three things more in
+  it when the start's work has returned, inside the same entry of the root lease: the receipt's row is read and is the
+  one this port observed, or the unit fails `root-binding-changed`; the layout of the account kinds is recorded, or
+  found recorded; and the layout of the index's rows. The root is validated after them, and the binding, both
+  layouts and the mark of the start are one block. The unit holds its caller (below). When it has committed, the
+  storage has what the start accepted: the receipt's row, and the binding's row where the start's work asked for the
+  binding, by `adopt` or by `stored`; a start in a mode that enforces no binding asks for none and has none compared.
+  `ClickHouseRootBinding` by itself stays the port over the root's rows alone: it prepares neither the accounts nor
+  the index, and its unit lets a cancelled caller go.
+- **A unit of work** (`ClickHouseUnits`): `transaction` is the engine's `writeHolding` and `read` its `read`. The
+  work runs once, inside the root lease; the root is validated when the work begins and, in a unit that may write,
+  once more when the work has returned, before the unit's block is sent. Every unit is submitted to the engine alone.
+  What a unit read and wrote of the store's own rows is kept for the unit and no longer (`UnitRows`): a row is asked
+  of the store once, several keys and ranges are one statement, and a write of the unit replaces what the unit read.
+- **A unit that runs holds its caller**, as a transaction of PostgreSQL cannot be left once it runs. A caller that is
+  cancelled while its unit waits in the engine's queue withdraws it, and the unit never runs. One that is cancelled
+  once its unit runs is let go when the unit has been answered and not before: so the gate that the caller holds for
+  an artifact operation is not given back while the unit's work and its file work go on, and a file that the work
+  opened is still its caller's to close.
+- **The fence** (`RootFence`; owner decision Q301). Every unit that may write reads the two rows of `manure.root`
+  that say which payload root the store belongs to, the binding's and the receipt's, at its own head, and where they
+  are not what the start accepted it fails `root-binding-changed` (`StoreRefusal`) and writes nothing. The two rows
+  ride with the unit's first read of the store's rows, in its one statement; before any other first use (a write, a
+  range, a statement of the storage's own, the accounts) they are a statement of their own; and a unit whose work
+  returned without a use is judged then, before its block and its answer. A unit that only reads is not fenced: a
+  root-identity migration changes the form of the binding and never the root it names. A storage whose start has
+  not ended its unit of the binding has accepted nothing and runs no unit that may write. `ClickHouseStorage.fenced`
+  ends once a unit was refused; nothing consumes it yet, and the wiring that selects the store ends the process on it
+  (S2-M4).
+- **The accounts** of a unit (`accounts` of the unit's view) are Manure's one implementation of its account port
+  (`StoreAuthTxn`, `StoreAuthReads`) over the account library's storage of the unit's view
+  (`shared/service-auth-clickhouse`: `ClickHouseAccounts.writing`, `reading`), under the standard rules, as on
+  PostgreSQL: the account rows are read and written at the unit's head and are in the unit's one block with its other
+  rows. To ask a unit that may write for its accounts is a use of the unit: the fence is judged first. The creators'
+  part of the identity history of the imperative accounts is `CreatorCheck`: one statement with `LIMIT 1` over
+  `manure.listed` at the unit's snapshot, by the place of the creator in that kind's `a1` (the design's 3.2); the
+  storage of the artifacts writes those rows, and none exists before.
+- **What a unit costs**, in statements of the engine (`ClickHouseUnitsSuite` pins them; `ClickHouseUnitMeasurements`
+  prints them with their times): a unit that may write and uses nothing, 2 (its opening read, and the fence's two
+  rows when its work has returned); one that reads rows by their keys, 2 (the fence's rows ride); one that writes,
+  4 (the opening read, the fence's rows, the block, its read-back); a unit that only reads a row, 2. The creator
+  check is 2 more: the statement, and the floor's statement that the engine sends after a statement of an adapter's
+  own. The first unit of a process that may write pays the writer's registration once.
+- **Where a unit cannot equal PostgreSQL's**: it is bounded as a whole (the engine's 60 s from its opening read, the
+  work and its file work included: `unit-too-long`, with nothing of the unit existing) and changes one block of rows
+  at the most; its work holds the engine's one queue of writers, where a unit of PostgreSQL waits at the advisory
+  lock; a unit that only reads sees one state in all its calls and, with the shared lease, runs beside the units
+  that write; and the root is validated twice. `ClickHouseUnits`' Scaladoc says what keeps each sentence of the port.
+
+What an operator and the later slices go by:
 
 - **Stop every server of the store before a root command** (owner decision Q301). ClickHouse shows a service's user no
   connected client, so `plan-root-identity` and `migrate-root-identity` cannot refuse `migration-active-clients` on
   this store: a server that still runs on it is not seen. What takes the sample's place is the fence: once a receipt
   exists, a server whose start observed the store without it fails its next unit that may write
-  (`root-binding-changed`) and ends. The fence is part of the units of `Metadata` and comes with them (slice S2-M2),
-  before a configuration can select the store; it stops writes to the store and not file work that is already under
-  way, so the rule stands with it.
+  (`root-binding-changed`) and ends. The fence is built with the unit of work of `Metadata` (above; slice S2-M2a),
+  before a configuration can select the store, and the wiring that selects the store ends the process on its signal
+  (S2-M4); it stops writes to the store and not file work that is already under way, so the rule stands with it.
 - **The receipt has no guard of the store's own** (owner decision Q303). On PostgreSQL a trigger refuses every change
   of the receipt but `pending` to `applied`, and a missing or altered trigger refuses the commands. On ClickHouse the
   receipt is kept by the rules of the storage, which writes its key twice at the most and has no other write of it,
@@ -439,16 +500,18 @@ where the store cannot equal PostgreSQL. What an operator and the later slices g
 - **The store's own failures** are the engine's (`ponygirls.storage.StorageFailure` of the four classes,
   `ClickHouseFailure`) and `StoreRefusal`, with which the storage refuses where the ports say "the store's own
   failure" and PostgreSQL fails a statement or its ledger refuses: a store that `migrate` has not laid out, another
-  layout, a second receipt, a plan too large for a receipt, a `finish` without a receipt, a store without its number,
-  a store that is partly there. It is never a `DomainError`; where a port names a refusal by a code, that code is
+  layout (and a search index that a start's one unit cannot lay out), a second receipt, a plan too large for a
+  receipt, a `finish` without a receipt, a store without its number, a store that is partly there, and the fence's
+  `root-binding-changed`. It is never a `DomainError`; where a port names a refusal by a code, that code is
   raised (`root-binding-invalid`, `migration-receipt-invalid`, `migration-required`, `migration-plan-stale`). A
   refusal of the engine's admission is none of these: it is the shared runtime's `RuntimeFailure` with its code
   (`admission-full`, `admission-timeout`, `runtime-closed`), as on PostgreSQL, which the storage hands on untranslated
   because the service's callers know a refused admission by that type and those codes. The wiring that selects the
   store (slice S2-M4) says which of them are "the store's own" for a start's line.
 
-`Metadata`, the accounts, the search, the fence, the wiring's choice and the migration between the stores are the
-later slices' (`docs/drafts/20261202-0009-manure-clickhouse-design.md`, section 9).
+The members of `Metadata` beyond the accounts (an artifact's rows: S2-M2b; grants, removals in parts, values and
+edits, and the contracts on the leg: S2-M2c), the search, the wiring's choice and the migration between the stores
+are the later slices' (`docs/drafts/20261202-0009-manure-clickhouse-design.md`, section 9).
 
 In memory, for tests only (`src/test`): `MemoryStore` is the data of one deployment and
 `MemoryMetadata(store, root, config)` implements `Metadata` and `SearchStore` over it, projecting into
@@ -517,7 +580,19 @@ the mark of a start against a block that an earlier engine left on its way, held
 fault proxy; the unit's bound around a start's work, on a clock the case moves (the engine's `ManualPace`), with
 production's bound in a test of its own; a refusal of the engine's admission; the root replaced under a unit. No case
 is decided by real time and none sleeps. `ClickHouseRootMeasurements` beside it is no suite: run by hand, it prints
-the statements and the time of each unit. The suites whose names hold `ClickHouse` are no suites of `Test` and of no group of the PostgreSQL
+the statements and the time of each unit. Three suites hold the storage of a process that serves, each case on a
+database and a payload root of its own: `ClickHouseUnitsSuite` the unit of work (the fence at every unit that may
+write and at each kind of first use, the lease of both kinds around the work, the root replaced inside a unit, a
+caller cancelled after its unit opened a file, what a unit keeps of its rows with the statements counted, the
+unit's bound on a clock the case moves, a refusal of the engine's queue), `ClickHouseStartupSuite` the start-up port
+(what `migrate` and `initialize` prepare, the fence by what each kind of start accepted, the root replaced while
+the unit prepares, a start cancelled inside its unit, an index it cannot lay out) and `ClickHouseUnitAccountsSuite`
+the accounts in the unit and the creator check. `RootBindingClickHouseServingSuite` runs the contract's twelve cases
+on the start-up port of a serving storage as well (`ClickHouseServingLeg`). In these no case is decided by real
+time: a wait for the other side of a case has a guard of 20 s, as the engine's suites' waits have, which fails a
+case whose other side never comes. `ClickHouseUnitMeasurements` is no suite either: it prints the statements and the
+time of a start and of each kind of unit.
+The suites whose names hold `ClickHouse` are no suites of `Test` and of no group of the PostgreSQL
 lane: they run in the configuration `ClickHouseSuites`, by `manure/scripts/test-clickhouse.sh` (in the pinned shell,
 or with `--docker`), which owns a ClickHouse server for the run (`nix/tests/with-owned-clickhouse.py`); the check
 `manure-clickhouse-jvm`, a member of `verify-manure`, is that lane in the sandbox, and `manure/scripts/test.sh
