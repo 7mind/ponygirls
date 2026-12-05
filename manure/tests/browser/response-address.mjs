@@ -504,6 +504,30 @@ await check("an artifact's content is opened only from the artifact's own addres
     "public artifact answered under an account page: [] at #account/tokens"]);
 });
 
+await check("a manifest answered for a folder that does not exist corrects the address only while the address still names that folder: not an account page's, not another folder's", async (page) => {
+  const folders = artifactAddress(input.folders);
+  const missing = () => page.evaluate((hash) => { location.hash = hash; }, folders + "?path=missing");
+  const outcomes = [];
+  await hold(page, "GetManifest");
+  await missing();
+  await held(page);
+  await openAccountPage(page);
+  await page.evaluate(() => window.__answers.release());
+  await turnOver(page);
+  outcomes.push("under an account page: " + await page.evaluate(() => location.hash));
+  await hold(page, "GetManifest");
+  await missing();
+  await held(page);
+  await releaseAt(page, folders + "?path=docs");
+  await settled(page, "hashchange", page.waitForFunction(() => window.__answers.records.some((record) => record.hashchange !== undefined)));
+  outcomes.push("after the address went to another folder: " + await page.evaluate(() => location.hash));
+  assert.deepEqual(outcomes, ["under an account page: #account/tokens", "after the address went to another folder: " + folders + "?path=docs"]);
+  // The folder that was asked for is shown; and under its own address a folder that does not exist is corrected as before.
+  await page.getByRole("table", { name: "Content manifest" }).getByText("guide.md", { exact: true }).waitFor();
+  await missing();
+  await settled(page, "the corrected address", page.waitForFunction((hash) => location.hash === hash, folders));
+});
+
 await check("an answer released in the task that respells the address of its own route is rendered at once, and the list is not requested again", async (page) => {
   const before = async (rendered, hash) => {
     await settled(page, "hashchange", page.waitForFunction((wanted) => window.__answers.records.some((record) => record.hashchange === wanted), hash));

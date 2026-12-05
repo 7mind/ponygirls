@@ -285,7 +285,12 @@ export function createDetail(ctx, catalogue) {
       if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || id !== currentDetailId || !onPage(id)) { return; }
       if (!Array.isArray(body.files) || !body.files.every(function (file) { return typeof file.path === "string" && (file.kind === "file" || file.kind === "dir"); })) { throw new Error("bad-response"); }
       manifest = { id: id, files: body.files.slice().sort(function (a, b) { return a.path < b.path ? -1 : a.path > b.path ? 1 : 0; }) };
-      if (!folderExists(folder)) { folder = ""; replaceFolderRoute(); }
+      if (!folderExists(folder)) {
+        // The address is corrected only while it still names this artifact and the folder that does not exist.
+        var named = addressed(id) && routeFolder() === folder;
+        folder = "";
+        if (named) { replaceFolderRoute(); }
+      }
       renderManifest();
     }).catch(function (error) {
       if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || id !== currentDetailId || !onPage(id)) { return; }
