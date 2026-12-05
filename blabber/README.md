@@ -83,10 +83,15 @@ in {
   `insecureHttpOrigins`, `webRoot` (an absolute path or null), `listenAddress` (loopback only) and `port` (47333, not
   another service's). The combinations
   `check-config` refuses that do not depend on a secret (the embedding endpoint's size bounds among them) are refused
-  at evaluation.
+  at evaluation. `retrieval.embedding` takes either kind of identity ("Configuration", `retrieval`): the seven
+  options of the embedding space (declared), or `manifestUrl` with the seven left unset (reported). Both at once and
+  neither are refused at evaluation, and only the keys of the block's kind are rendered. The size bounds that follow
+  from the prefixes and the dimensions are held at evaluation for a declared identity alone; for a reported one the
+  server holds them at start. A changed identity of either kind is adopted at the server's next start, and every
+  retained message is embedded again ("Search", "The identity of the embedding service").
 - **No credential in a value.** `database.jdbcUrl` is `jdbc:postgresql://HOST[:PORT]/DATABASE` and
-  `retrieval.embedding.operationUrl` an http(s) URL, both without user information, query or fragment: the password
-  and the key come from `database.passwordFile` and `retrieval.embedding.credentialFile`. Another form is refused at
+  `retrieval.embedding.operationUrl` and `manifestUrl` http(s) URLs, all without user information, query or fragment:
+  the password and the key come from `database.passwordFile` and `retrieval.embedding.credentialFile`. Another form is refused at
   evaluation and never rendered (a query is refused although the server admits one: the module cannot tell a key from
   a parameter). Haystack's and Manure's modules leave this to their servers, which refuse such a JDBC URL at start;
   the shared model client refuses user information in an operation URL but admits a query.

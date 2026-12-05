@@ -228,6 +228,12 @@ Every other member is required in both kinds. A member without a value (`null`) 
 seven is `bad-envelope`, as before. A reported block whose manifest URL is of another origin than the operation's, or
 whose transport is outside its bounds, is refused there as well (`code=config`).
 
+From the Nix modules, the option `embedding` of `smind.services.manure` (NixOS) and of
+`smind.hm.services.agentic.manure` (Home Manager) takes either kind: the seven options of the space, or `manifestUrl`
+with the seven left unset. The modules refuse both at once, neither and some of the seven at evaluation, and render
+only the keys of the block's kind. A changed identity of either kind is adopted at the service's next start, and
+every artifact is embedded again (below).
+
 **A start adopts the manifest of its embedding service** (`serve`; the decision is stage `embedding`, after the schema
 and before the index is brought up). The service keeps a ledger of the manifests its index was built with (the shared
 index's table `pony_retrieval_manifests`, namespace `manure`). A start reads the adoption made last, then asks the
