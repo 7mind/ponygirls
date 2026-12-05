@@ -27,8 +27,9 @@ final case class ManifestDetails(name: String,weights: String,runtime: String,dt
   * '''The document''' (`embedding-manifest-v1`), a JSON object of exactly these members, in this order when written:
   * `format` (the text `embedding-manifest-v1`), `model`, `revision`, `dimensions`, `sendDimensions`, `queryPrefix`,
   * `documentPrefix`, `normalization`, and `details` (absent or null for none): an object of exactly `name`, `weights`,
-  * `runtime`, `dtype`, `pooling`, `maxInputTokens`, `nativeDimensions`, `matryoshka`. A member beyond these, a missing
-  * one, one of another type and a value outside the bounds below are refused: nothing of a manifest is guessed. */
+  * `runtime`, `dtype`, `pooling`, `maxInputTokens`, `nativeDimensions`, `matryoshka`. A whole number is written in
+  * digits only, without sign, fraction or exponent. A member beyond these, a missing one, one of another type and a
+  * value outside the bounds below are refused: nothing of a manifest is guessed. */
 final case class EmbeddingManifest(space: EmbeddingSpace,details: Option[ManifestDetails]) {
   def id: String = space.id
   /** The manifest's bounds: those of its space ([[EmbeddingSpace.validate]]), model and revision of at most
@@ -85,6 +86,9 @@ object EmbeddingManifest {
   private val identityMembers=List("format","model","revision","dimensions","sendDimensions","queryPrefix","documentPrefix","normalization")
   private val detailMembers=List("name","weights","runtime","dtype","pooling","maxInputTokens","nativeDimensions","matryoshka")
   private def refuse(detail: String): Nothing = throw RetrievalError("model-identity",detail)
+  /** A whole number of a document: a JSON number written in digits only. `768.0` and `7.68e2` are not, so that every
+    * reader takes the same documents and none has to decide what a fraction or an exponent means for a width. */
+  private def wholeNumber(value: Json): Option[Int] = value.asNumber.filter(_.toString.forall(digit => digit>='0' && digit<='9')).flatMap(_.toInt)
   private def check(ok: Boolean,detail: String): Unit = if(!ok) refuse(detail)
   /** The valid manifest of a document, else `model-identity` (never a text of the document). */
   def parse(document: Json): EmbeddingManifest = {
@@ -92,7 +96,7 @@ object EmbeddingManifest {
     def members(value: JsonObject,required: List[String],optional: List[String]): Unit =
       check(required.forall(value.contains) && value.keys.forall(key => required.contains(key) || optional.contains(key)),"the manifest's members are not those of its format")
     def text(value: JsonObject,name: String): String = value(name).flatMap(_.asString).getOrElse(refuse("a member of the manifest is no text"))
-    def whole(value: JsonObject,name: String): Int = value(name).flatMap(_.asNumber).flatMap(_.toInt).getOrElse(refuse("a member of the manifest is no whole number"))
+    def whole(value: JsonObject,name: String): Int = value(name).flatMap(wholeNumber).getOrElse(refuse("a member of the manifest is no whole number"))
     members(fields,identityMembers,List("details"))
     check(text(fields,"format")==Format,"the manifest is of another format")
     val sent=fields("sendDimensions").flatMap(_.asBoolean).getOrElse(refuse("a member of the manifest is no truth value"))
@@ -101,7 +105,7 @@ object EmbeddingManifest {
       val d=value.asObject.getOrElse(refuse("the manifest's details are no JSON object"))
       members(d,detailMembers,Nil)
       val widths=d("matryoshka").flatMap(_.asArray).getOrElse(refuse("the manifest's Matryoshka widths are no list"))
-        .map(_.asNumber.flatMap(_.toInt).getOrElse(refuse("a Matryoshka width of the manifest is no whole number"))).toList
+        .map(width => wholeNumber(width).getOrElse(refuse("a Matryoshka width of the manifest is no whole number"))).toList
       ManifestDetails(text(d,"name"),text(d,"weights"),text(d,"runtime"),text(d,"dtype"),text(d,"pooling"),whole(d,"maxInputTokens"),whole(d,"nativeDimensions"),widths)
     }
     val manifest=EmbeddingManifest(space,details)
