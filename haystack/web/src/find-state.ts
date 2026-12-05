@@ -36,18 +36,17 @@ export function refreshLimit(rows: number): number {
 
 /**
  * What a refusal with one of the server's fixed reasons leads to. `refused`: the query names the mode; it is never
- * replaced, and loaded rows stay. `restart`: a later page of a query that names none; the first page is asked again,
- * which the server answers lexically with the reason or in hybrid mode again, so that rankings are not mixed.
- * `stopped`: a later page of a chain that was `restarted` so already; the refusal is shown and nothing more is sent
- * until the reader acts. `outage`: a first page of a query that names none, which the server never refuses.
+ * replaced, and loaded rows stay. `continuation`: a later page of a query that names none; the refusal is shown under
+ * the loaded rows and nothing is asked by itself. The reader searches again from the first page, which the server
+ * answers lexically with the reason or in hybrid mode again: a page of another ranking is never appended.
+ * `outage`: a first page of a query that names none, which the server never refuses.
  */
-export type Refusal = { readonly kind: "refused"; readonly mode: DirectiveMode } | { readonly kind: "restart" } | { readonly kind: "stopped" } | { readonly kind: "outage" };
+export type Refusal = { readonly kind: "refused"; readonly mode: DirectiveMode } | { readonly kind: "continuation" } | { readonly kind: "outage" };
 
-export function afterRefusal(query: string, later: boolean, restarted: boolean): Refusal {
+export function afterRefusal(query: string, later: boolean): Refusal {
   const directive = directiveOf(query);
   if (directive !== null) return { kind: "refused", mode: directive.mode };
-  if (!later) return { kind: "outage" };
-  return restarted ? { kind: "stopped" } : { kind: "restart" };
+  return later ? { kind: "continuation" } : { kind: "outage" };
 }
 
 /**

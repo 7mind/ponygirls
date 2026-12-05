@@ -43,10 +43,11 @@ interface Continuation { cursor: string; limit: number }
  */
 type Load = { kind: "first"; recheck: Recheck | null } | { kind: "append"; continuation: Continuation } | { kind: "refresh"; rows: number };
 /**
- * The load whose failure is shown: its Retry repeats it. `refusal`: the server refused the mode the query names, with
- * one of its fixed reasons; no other mode was used.
+ * The load whose failure is shown: its Retry repeats it. `refusal`: the server refused the load with one of its fixed
+ * reasons, and no other mode was used; `mode` is the mode the query names, null for a later page of a query that
+ * names none, after which only a search from the first page goes on.
  */
-type Failure = { load: Load["kind"]; message: string; refusal: { mode: DirectiveMode; reason: string } | null };
+type Failure = { load: Load["kind"]; message: string; refusal: { mode: DirectiveMode | null; reason: string } | null };
 interface Anchor { key: string; top: number }
 type Diagnostic = { message: string; start: number; end: number };
 /**
@@ -202,10 +203,6 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
   const blockedSearchPointer = useRef(false);
   const pending = useRef<number | null>(null);
   const following = useRef<Continuation | undefined>(undefined);
-  // A refused later page of a query that names no mode restarts its chain with the first page, once: `restarting`
-  // marks that first page while it is asked for, `restarted` the chain it begins.
-  const restarting = useRef(false);
-  const restarted = useRef(false);
   const applied = useRef(initial);
   const table = useRef<HTMLTableElement>(null);
   const sentinel = useRef<HTMLDivElement>(null);
@@ -298,8 +295,6 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
     if (load.kind !== "append") setChanged(false);
     refreshing.current = load.kind === "refresh";
     if (load.kind === "first") {
-      restarted.current = restarting.current;
-      restarting.current = false;
       phase.current = "loading";
       setFound([]);
       setAnswer(null);
@@ -339,9 +334,6 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
       refreshing.current = false;
     } catch (err) {
       if (request !== sequence.current) return;
-      const refusal = err instanceof RetrievalUnavailable ? afterRefusal(state.query, next !== undefined, restarted.current) : null;
-      // A later page of a query that names no mode was refused: the first page again, so that rankings are not mixed.
-      if (refusal !== null && refusal.kind === "restart") { restarting.current = true; void run(state, { kind: "first", recheck: null }); return; }
       // A failed first search fails the route, and an announcement raised while it was pending goes with it; a failed
       // append or refresh keeps the settled rows and shows the error.
       if (load.kind === "first") { phase.current = "failed"; setChanged(false); }
@@ -363,13 +355,9 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
         setFailure({ load: "first", message: INVALID_QUERY, refusal: null });
         return;
       }
-      if (err instanceof RetrievalUnavailable && refusal !== null && refusal.kind === "refused") {
-        setFailure({ load: load.kind, message: `The server answered: ${err.reason}.`, refusal: { mode: refusal.mode, reason: err.reason } });
-        return;
-      }
-      // A later page of a restarted chain was refused again: the server's reason is shown, and the reader decides.
-      if (err instanceof RetrievalUnavailable && refusal !== null && refusal.kind === "stopped") {
-        setFailure({ load: load.kind, message: `The server answered: ${err.reason}.`, refusal: null });
+      const refusal = err instanceof RetrievalUnavailable ? afterRefusal(state.query, next !== undefined) : null;
+      if (err instanceof RetrievalUnavailable && refusal !== null && refusal.kind !== "outage") {
+        setFailure({ load: load.kind, message: `The server answered: ${err.reason}.`, refusal: { mode: refusal.kind === "refused" ? refusal.mode : null, reason: err.reason } });
         return;
       }
       setFailure({ load: load.kind, refusal: null,
@@ -569,7 +557,10 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
   const firstFailure = failure !== null && found.length === 0 ? failure : null;
   const laterFailure = failure !== null && found.length > 0 ? failure : null;
   // The mode the query names was refused for the first page: the refusal stands where the results would.
-  const refused = firstFailure !== null && firstFailure.refusal !== null ? firstFailure.refusal : null;
+  const refusedFirst = firstFailure !== null ? firstFailure.refusal : null;
+  const refused = refusedFirst !== null && refusedFirst.mode !== null ? { mode: refusedFirst.mode, reason: refusedFirst.reason } : null;
+  // The mode a refused later load names; null also for a later page of a query that names none.
+  const laterMode = laterFailure !== null && laterFailure.refusal !== null ? laterFailure.refusal.mode : null;
   const loadingFirst = busy && found.length === 0 && failure === null && !idle;
   const empty = !busy && failure === null && found.length === 0 && !idle;
   const inboxEmpty = empty && preset === "inbox" && appliedQuery === PRESETS.inbox.query;
@@ -601,12 +592,14 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
   const foot = found.length > 0 && (laterFailure !== null ? <div className="inline-notice foot-notice">
     <div className="notice notice-danger notice-row" role="alert" data-notice={laterFailure.refusal === null ? undefined : "unavailable"}><UiIcon name="alert" /><div className="grow">
       <span className="notice-title">{laterFailure.load === "refresh" ? `The changed ${noun} could not be loaded` : `The next ${noun} could not be loaded`}
-        {laterFailure.refusal === null ? "." : `: ${capitalized(laterFailure.refusal.mode)} search is unavailable.`}</span>
-      {" "}{laterFailure.message} The {records(found.length)} above {found.length === 1 ? "is" : "are"} kept{laterFailure.refusal === null ? "." : "; no other mode was used."}
+        {laterMode === null ? "." : `: ${capitalized(laterMode)} search is unavailable.`}</span>
+      {" "}{laterFailure.message} The {records(found.length)} above {found.length === 1 ? "is" : "are"} kept{laterMode === null ? "." : "; no other mode was used."}
       {laterFailure.load === "append" && " Automatic loading is paused."}
     </div>
     {laterFailure.refusal !== null && lexically !== null && <button type="button" className="btn btn-sm" onClick={() => searchLexically(lexically)}>Search lexically instead</button>}
-    <button type="button" className="btn btn-sm" onClick={() => retry(laterFailure.load)}>Retry loading {noun}</button></div>
+    {/* A later page of a query that names no mode was refused: the same page is not asked again; the first page is, by the reader. */}
+    {laterFailure.refusal !== null && laterMode === null ? <button type="button" className="btn btn-sm" onClick={() => retry("first")}>Search again</button>
+      : <button type="button" className="btn btn-sm" onClick={() => retry(laterFailure.load)}>Retry loading {noun}</button>}</div>
   </div> : continuation === undefined ? <div className="list-foot list-end" data-list-end="">End of list · {records(found.length)}</div>
     : <div ref={sentinel} className="list-foot">{busy && <span className="spinner" aria-hidden="true" />}{busy ? `Loading more ${noun}…` : `More ${noun} load as you scroll`}</div>);
 

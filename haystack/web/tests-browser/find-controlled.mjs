@@ -120,6 +120,10 @@ try {
   /** A view of `kind` (any by default) is shown and settled on `query`: its field holds it and nothing is in flight. */
   const showing = (page, query, kind = "section.browse, section.retrieve") => page.waitForFunction(([text, selector]) => [...document.querySelectorAll(selector)].some((view) =>
     view.getClientRects().length > 0 && view.getAttribute("aria-busy") === "false" && view.querySelector('input[role="combobox"]').value === text), [query, kind]);
+  /** A view of `kind` is shown and settled on `query` with `rows` rows or cards. */
+  const showingRows = (page, query, kind, rows) => page.waitForFunction(([text, selector, count]) => [...document.querySelectorAll(selector)].some((view) =>
+    view.getClientRects().length > 0 && view.getAttribute("aria-busy") === "false" && view.querySelector('input[role="combobox"]').value === text
+      && view.querySelectorAll("tbody tr[data-row-id], li[data-hit-key]").length === count), [query, kind, rows]);
   /**
    * A page on `hash`. `find`, `analyze` and `complete` answer the view's requests, which are recorded as the view made
    * them (`cursor` null: a first page); `change` sends a live change, `inbox` counts the reads that follow one.
@@ -316,13 +320,13 @@ try {
     assert.equal(await link("Cards").getAttribute("aria-current"), "true");
     assert.equal(await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Search", exact: true }).getAttribute("aria-current"), "page");
     await link("List").click();
-    await showing(page, text, "section.browse");
+    await showingRows(page, text, "section.browse", 3);
     assert.equal(hash(page), listHash({ q: text }), "the list of the cards' query is Browse");
     await page.evaluate(() => { location.hash = "#/inbox"; });
-    await showing(page, "human-attention:required", "section.browse");
+    await showingRows(page, "human-attention:required", "section.browse", 3);
     assert.equal(await link("Cards").getAttribute("href"), searchHash("human-attention:required"), "a preset's expression is the query it applies");
     await link("Cards").click();
-    await showing(page, "human-attention:required", "section.retrieve");
+    await showingRows(page, "human-attention:required", "section.retrieve", 3);
     assert.equal(hash(page), searchHash("human-attention:required"));
     await page.setViewportSize(MOBILE);
     await frames(page);
@@ -332,7 +336,7 @@ try {
     assert.ok(width >= MIN_QUERY_INPUT_PX, `the query input is ${width} px wide at 390 px`);
     assert.ok(await fits(page), "no horizontal overflow of the cards at 390 px");
     await link("List").click();
-    await showing(page, "human-attention:required", "section.browse");
+    await showingRows(page, "human-attention:required", "section.browse", 3);
     assert.deepEqual(await drawn(), [["sortline", ["List", "Cards"]]]);
     assert.ok(await fits(page), "no horizontal overflow of the list with its order control and the switch at 390 px");
     await done();
@@ -422,7 +426,7 @@ try {
     await done();
   });
 
-  await check("a refused next page: with a directive the loaded cards stay under the refusal, which offers the lexical search and a retry of the same page; without one the first page is asked again without a cursor", async () => {
+  await check("a refused next page: with a directive the loaded cards stay under the refusal, which offers the lexical search and a retry of the same page; without one the refusal is shown under the loaded rows and nothing is asked until Search again, which asks for the first page once, without a cursor", async () => {
     {
       const text = "mode:hybrid harbour";
       let refuse = true;
@@ -447,15 +451,28 @@ try {
     }
     {
       const text = "harbour";
-      const { page, requests, done } = await open(listHash({ q: text }), { find: (request, nth) => nth === 1
+      const { page, requests, live, done } = await open(listHash({ q: text }), { quietNetwork: true, find: (request, nth) => nth === 1
         ? { ...HYBRID, cursor: "second", records: several(0, PAGE, (n) => found(n, [MEANING], true)) }
         : request.cursor !== null ? { refusal: EMBEDDING_FAILED }
         : { ...HYBRID, mode: "Lexical", nearestPerText: undefined, fallbackReason: EMBEDDING_FAILED, total: 5, cursor: undefined, records: several(100, 5, (n) => found(n, [WORDS], true)) } });
       await settled(page, PAGE);
       await toEnd(page);
+      const refusal = notice(page, "unavailable");
+      await refusal.waitFor();
+      assert.match(await refusal.innerText(), new RegExp(`^The next records could not be loaded\\.\\s+The server answered: ${EMBEDDING_FAILED}\\. The 20 records above are kept\\.\\s+Automatic loading is paused\\.\\s+Search again$`));
+      assert.equal(await refusal.getAttribute("role"), "alert");
+      assert.deepEqual(await keys(page), several(0, PAGE, (n) => `ops:note-${String(n).padStart(3, "0")}`), "the loaded rows stay");
+      assert.equal(await notice(page, "lexical").count(), 0);
+      // The end of the list is in view again, and a changed record is taken: neither asks for anything.
+      await toEnd(page);
+      await live.change();
+      assert.deepEqual(requests, [first(text), first(text, { cursor: "second" })], "the refused page starts nothing by itself");
+      await pill(page).waitFor();
+      await refusal.getByRole("button", { name: "Search again", exact: true }).click();
       await notice(page, "lexical").waitFor();
       await settled(page, 5);
-      assert.deepEqual(requests, [first(text), first(text, { cursor: "second" }), first(text)], "the first page again, without a cursor");
+      await frames(page);
+      assert.deepEqual(requests, [first(text), first(text, { cursor: "second" }), first(text)], "Search again: the first page once, without a cursor");
       assert.deepEqual(await keys(page), several(100, 5, (n) => `ops:note-${n}`), "rankings are not mixed: the rows are those of the new answer");
       assert.equal(await notice(page, "lexical").innerText(), `Hybrid search is not available on this server: ${EMBEDDING_FAILED}; showing lexical results`);
       assert.equal(await notice(page, "unavailable").count(), 0);
@@ -608,7 +625,7 @@ try {
     }
   });
 
-  await check("the first verification of the connection is no event that qualifies for a retained answer; a view whose search failed asks again exactly once at a resynchronisation, also at the first one and when scrolled, and announces nothing; a refused later page restarts its chain once", async () => {
+  await check("the first verification of the connection is no event that qualifies for a retained answer; a view whose search failed asks again exactly once at a resynchronisation, also at the first one and when scrolled, and announces nothing; a server that refuses every continuation receives exactly the requests the reader's actions cause", async () => {
     const few = (answer) => ({ ...answer, total: answer.relevanceOrdered ? 3 : undefined, cursor: undefined, records: several(0, 3, (n) => found(n, [MEANING], answer.relevanceOrdered)) });
     {
       // Settle A, apply B, then the connection is verified for the first time, then Back.
@@ -652,25 +669,25 @@ try {
       // Every first page comes with a cursor; every continuation is refused.
       const { page, requests, done } = await open(listHash({ q: "harbour" }), { quietNetwork: true, find: (request) => request.cursor !== null ? { refusal: EMBEDDING_FAILED }
         : { ...HYBRID, total: 200, cursor: "second", records: several(0, PAGE, (n) => found(n, [MEANING], true)) } });
+      const refusal = notice(page, "unavailable");
+      const again = refusal.getByRole("button", { name: "Search again", exact: true });
+      const chain = [first("harbour"), first("harbour", { cursor: "second" })];
       await settled(page, PAGE);
       await toEnd(page);
-      await until(() => requests.length >= 3, "the chain restarts with its first page");
+      await refusal.waitFor();
+      await toEnd(page);
+      await frames(page);
+      assert.deepEqual(requests, chain, "the reader's scroll asked for the next page once");
+      await again.click();
+      await until(() => requests.length >= 3, "Search again asks for the first page");
       await settled(page, PAGE);
+      assert.equal(await refusal.count(), 0);
       await toEnd(page);
-      const stopped = shown(page).getByRole("alert").filter({ hasText: "The next records could not be loaded." });
-      await stopped.waitFor();
-      assert.match(await stopped.innerText(), new RegExp(`The server answered: ${EMBEDDING_FAILED}\\. The 20 records above are kept\\.\\s*Automatic loading is paused\\.`));
-      assert.deepEqual(requests, [first("harbour"), first("harbour", { cursor: "second" }), first("harbour"), first("harbour", { cursor: "second" })], "one restart");
+      await refusal.waitFor();
       await toEnd(page);
       await frames(page);
-      assert.equal(requests.length, 4, "nothing more is sent until the reader acts");
-      assert.equal((await keys(page)).length, PAGE, "the rows of the restarted chain stay");
-      await stopped.getByRole("button", { name: "Retry loading records", exact: true }).click();
-      await until(() => requests.length >= 5, "the reader asks for the page again");
-      await stopped.waitFor();
-      await frames(page);
-      assert.deepEqual(requests.at(-1), first("harbour", { cursor: "second" }));
-      assert.equal(requests.length, 5, "and it is not restarted a second time");
+      assert.deepEqual(requests, [...chain, ...chain], "each action of the reader caused one request, and the refusals none");
+      assert.equal((await keys(page)).length, PAGE);
       await done();
     }
   });
