@@ -65,6 +65,33 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
     def state(s: Started): IO[Option[IdentityState]] = s.embedding.binding.traverse(_.state)
     def adoptions: IO[List[(EmbeddingManifest,ManifestSource)]] = deployment.store.manifests.map(_.map(adopted => (adopted.manifest,adopted.source)))
 
+  /** The ports of a start with every unit of work counted while it is open. */
+  private final class OpenUnits:
+    private val open = new java.util.concurrent.atomic.AtomicInteger
+    private val most = new java.util.concurrent.atomic.AtomicInteger
+    /** How many units of work are open now, and the most that ever were at once. */
+    def now: IO[Int] = IO(open.get)
+    def peak: Int = most.get
+    private def counted[A](unit: IO[A]): IO[A] =
+      IO { most.accumulateAndGet(open.incrementAndGet(),math.max(_,_)); () }.bracket(_ => unit)(_ => IO { open.decrementAndGet(); () })
+    private def metadata(underlying: Metadata): Metadata = new Metadata:
+      def transaction[A](body: MetadataTxn => A): IO[A] = counted(underlying.transaction(body))
+      override def read[A](body: MetadataReads => A): IO[A] = counted(underlying.read(body))
+      override lazy val background: Metadata = metadata(underlying.background)
+    private def search(underlying: SearchStore): SearchStore = new SearchStore:
+      def transaction[A](body: SearchTxn => A): IO[A] = counted(underlying.transaction(body))
+      override def read[A](body: SearchReads => A): IO[A] = counted(underlying.read(body))
+      def indexing: RetrievalStore = underlying.indexing
+      def adopted(): IO[Option[AdoptedManifest]] = counted(underlying.adopted())
+      def adopt(manifest: EmbeddingManifest,source: ManifestSource,at: java.time.Instant): IO[Unit] = counted(underlying.adopt(manifest,source,at))
+      def open(profile: Option[RetrievalProfile]): IO[Unit] = underlying.open(profile)
+      def reproject(): IO[Unit] = counted(underlying.reproject())
+    private def binding(underlying: RootBindingStore): RootBindingStore = new RootBindingStore:
+      def observe(): IO[RootOwnershipState] = counted(underlying.observe())
+      def migrate(): IO[Unit] = counted(underlying.migrate())
+      def initialize(work: RootBindingUnit => Unit): IO[Unit] = counted(underlying.initialize(work))
+    def over(stores: StartStores): StartStores = StartStores(metadata(stores.metadata),search(stores.search),binding(stores.binding))
+
   protected def scene(body: Scene => IO[Unit]): Unit = leg.deployment.use { deployment => for
     credential <- IO.blocking(Files.writeString(deployment.config.dataDir.getParent.resolve("embedding-credential"),""))
     written <- Ref.of[IO,Vector[String]](Vector.empty)
@@ -408,6 +435,40 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
     yield () }
   }}
 
+  test("a start asks its embedding service what it serves once, with no unit of work of the store open") { scene { sc =>
+    val units = new OpenUnits
+    ControlledEmbedding.serving(manifest("v1",3)).use { service => for
+      seen <- Ref.of[IO,Vector[Int]](Vector.empty)
+      _ <- service.whenAsked(units.now.flatMap(open => seen.update(_ :+ open)))
+      _ <- sc.deployment.store.startOver(sc.reported(service),units.over,_ => IO.unit).use(_ => IO.unit)
+      asked <- seen.get
+      // The start's units of work were counted: the one that read the ledger before the question, and those after it.
+      _ <- IO { assertEquals(asked,Vector(0)); assert(units.peak > 0) }
+    yield () }
+  }}
+
+  test("queries and the indexing worker share the one client of the binding, with the admission bounds of the block: while its one call is at the service, a query and an indexing attempt are refused without reaching it") { scene { sc =>
+    val first = manifest("v1",3)
+    ControlledEmbedding.serving(first).use { service => sc.start(sc.reported(service),idle).use { s => for
+      _ <- sc.upload(s,"one")
+      release <- service.suspend
+      running <- sc.search(s,wire.SearchMode.Semantic).start
+      _ <- eventually("the query is at the service")(service.queries.map(_ == 1))
+      // One call at a time and none waiting (maxConcurrent 1, maxQueued 0): the next is model-busy.
+      second <- sc.search(s,wire.SearchMode.Hybrid).attempt
+      attempt <- s.worker.once().attempt
+      reached <- (service.queries,service.documents).tupled
+      _ <- release
+      page <- running.joinWithNever
+      _ <- IO {
+        unavailable(second)
+        assertEquals(attempt.left.toOption.collect { case error: RetrievalError => error.code },Some("model-busy"))
+        assertEquals(reached,(1,Vector.empty))
+        expect(page,Set.empty,Some(first.id),1L)
+      }
+    yield () } }
+  }}
+
   test("a start that meets a failure of the store at a unit of the manifests' ledger ends with the stage and the failure's code: after a refused unit nothing is adopted, and an adoption whose answer was lost is the one the next start keeps") { scene { sc =>
     val first = manifest("v1",3)
     val faults = new StoreFaults
@@ -473,6 +534,21 @@ final class EmbeddingIdentityPostgresSuite extends EmbeddingIdentityContract(Pos
       _ <- sc.adoptions.map(assertEquals(_,List((same,ManifestSource.Reported))))
       after <- (service.documents,indexed(sc.config,"pony_retrieval_jobs" :: published)).tupled
       _ <- IO(assertEquals(after,(embedded,rows)))
+    yield () }
+  }}
+
+  // PostgreSQL only: the profiles' rows are read with SQL.
+  test("an adoption is recorded before the index is brought up under its profile: a start whose adoption the store refused has registered no profile, and the next start registers it") { scene { sc =>
+    val faults = new StoreFaults
+    def profiles: IO[Long] = JdbcDatabase.resource(sc.config.database).use(_.transaction(c => Jdbc.rows(c,"SELECT count(*) FROM pony_retrieval_profiles")(_.getLong(1)).head))
+    ControlledEmbedding.serving(manifest("v1",3)).use { service => val config = sc.reported(service); for
+      // The unit after the one that reads the ledger: the adoption.
+      _ <- faults.fail("manifests",StorageFailure(StorageFailureClass.ConflictWithWriter,None),FaultPoint.Refused,1)
+      refused <- sc.deployment.store.startOver(config,s => StartStores(s.metadata,faults.search(s.search),s.binding),_ => IO.unit).use(_ => IO.unit).attempt
+      before <- profiles
+      _ <- sc.start(config,quick).use(_ => IO.unit)
+      after <- profiles
+      _ <- IO { assert(refused.isLeft); assertEquals((before,after),(0L,1L)) }
     yield () }
   }}
 
