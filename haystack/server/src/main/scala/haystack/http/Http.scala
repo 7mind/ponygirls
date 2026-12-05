@@ -202,11 +202,11 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
         IO.raiseError(Fault("unauthorized","password login required"))
       }
     }
-    // A logout that succeeds ends the credential on purpose and is answered without a check. One whose transaction
-    // fails is a failure that follows a wait: the session is checked before it is answered.
+    // A failure of the legacy logout is answered without a check of the identity after it: its transaction refuses
+    // by its own checks (a browser session of the captured authority), and a check after such a refusal could replace
+    // it with its own failure.
     case r @ POST -> Root / "api" / "v1" / "logout" =>handled {IO(version(r)) *> accounts.resolve(headers(r),mutate=true).flatMap { a=>
-      (accounts.logoutLegacy(a) *> hub.endSession(a.token).as(ok(api.Ack.codecJson,api.Ack(true)).putHeaders(Header.Raw(CIString("Set-Cookie"),Sessions.serialize(None,a.secureCookie)))))
-        .handleErrorWith(error=>revalidate(r,a,mutate=true).map(current=>labelled(failure(error),current)))
+      accounts.logoutLegacy(a) *> hub.endSession(a.token).as(ok(api.Ack.codecJson,api.Ack(true)).putHeaders(Header.Raw(CIString("Set-Cookie"),Sessions.serialize(None,a.secureCookie))))
     }}
     case r @ GET -> Root / "api" / "v1" / "whoami" =>handled {authedPure(r) { a=>ok(api.Identity.codecJson,Wire.identity(a.principal,getAuth().config.activityProjectId)) }}
     case r @ POST -> Root / "api" / "v1" / "get" =>handled {authed(r) { (_,raw)=>
