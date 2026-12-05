@@ -5,7 +5,8 @@
 // for a collector that works, or what it does instead: "disabled", "uninitialized", "unconfigured" (its
 // configuration file does not exist: the summary says so, every other command fails), "failed" (every command fails
 // with `code`), "old" (it does not know --summary), "garbage" (it prints something else), "partial" (a summary
-// without its queue), "flood" (`floodBytes` of output), "hang" (no answer). A run appends its start and its end
+// without its queue), "flood" (`floodBytes` of output in lines of 64 bytes, each with its number), "pour" (the
+// same, and then no end), "hang" (no answer). A run appends its start and its end
 // to `log` and writes its process id to `pidFile`, where they are not null.
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
@@ -31,8 +32,10 @@ if (world.mode === "unconfigured") {
   print({ configured: false });
   process.exit(0);
 }
-if (world.mode === "flood") {
-  await new Promise((resolve) => { process.stdout.write("x".repeat(world.floodBytes), resolve); });
+if (world.mode === "flood" || world.mode === "pour") {
+  const lines = Array.from({ length: world.floodBytes / 64 }, (_, index) => `${String(index).padStart(8, "0")} ${"x".repeat(54)}\n`);
+  await new Promise((resolve) => { process.stdout.write(lines.join(""), resolve); });
+  if (world.mode === "pour") await new Promise(() => { setInterval(() => {}, 1000); });
   process.exit(0);
 }
 if (world.mode === "garbage") {

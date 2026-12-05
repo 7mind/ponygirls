@@ -22,12 +22,16 @@ export const PROGRAM_ON_PATH = "chronicle-collector";
  * `spool-busy`; the bound lies above that, so that the code is what the user reads.
  */
 export const ANSWER_TIMEOUT_MS = 15_000;
-/** The longest answer taken, on stdout or stderr. The complete status of a long queue stays far below it. */
+/**
+ * The longest answer taken, on stdout or stderr; the program is ended there. A summary or a control's answer
+ * that long is refused. The complete status grows with the collector's history and is cut there instead.
+ */
 export const ANSWER_LIMIT_BYTES = 1024 * 1024;
 /** Characters of a failure's own words that are kept. */
 const REASON_LIMIT = 200;
 const SECOND_MS = 1000;
 const KILL = "SIGKILL";
+const LINE_FEED = 0x0a;
 /** What a question answers that was under way, or waiting its turn, when the session ended. */
 const ABANDONED: Unanswered = { kind: "failed", reason: "the Pi session ended" };
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
@@ -45,6 +49,8 @@ export interface ProgramOptions {
 
 /** How a run ended: with an exit status and what it printed, or without either. */
 type Run = { readonly kind: "exited"; readonly status: number; readonly stdout: string; readonly stderr: string } | Unanswered;
+/** What a run is when its output passed the bound; `within` is the output up to the bound. */
+type Overflow = (within: Buffer) => Run;
 
 /** The first line of what a program printed, without control characters and bounded. */
 function firstLine(printed: string): string {
@@ -67,7 +73,7 @@ export class ProgramCollector implements Collector {
 
   summary(path: string): Promise<SummaryAnswer> {
     return this.reading(async () => {
-      const run = await this.run(["--summary", path, "--json"]);
+      const run = await this.run(["--summary", path, "--json"], this.refused);
       if (run.kind !== "exited") return run;
       if (run.status !== 0) return this.failure(run);
       try {
@@ -85,7 +91,11 @@ export class ProgramCollector implements Collector {
 
   statusText(): Promise<TextAnswer> {
     return this.reading(async () => {
-      const run = await this.run(["--status"]);
+      // Over the bound the text is its whole lines within the bound, and a last line that says so.
+      const run = await this.run(["--status"], (within) => ({
+        kind: "exited", status: 0, stderr: "",
+        stdout: `${within.subarray(0, within.lastIndexOf(LINE_FEED) + 1).toString("utf8")}(cut at ${formatBytes(this.options.limitBytes)}; ${PROGRAM_ON_PATH} --status prints all of it)\n`,
+      }));
       if (run.kind !== "exited") return run;
       return run.status === 0 ? { kind: "text", text: run.stdout } : this.failure(run);
     });
@@ -97,7 +107,7 @@ export class ProgramCollector implements Collector {
   }
 
   private async control(command: readonly string[]): Promise<ControlsAnswer> {
-    const run = await this.run([...command, "--json"]);
+    const run = await this.run([...command, "--json"], this.refused);
     if (run.kind !== "exited") return run;
     if (run.status !== 0) return this.failure(run);
     try {
@@ -123,7 +133,10 @@ export class ProgramCollector implements Collector {
     return { kind: "failed", reason: said === "" ? `exit status ${run.status}` : `exit status ${run.status}: ${said}` };
   }
 
-  private run(args: readonly string[]): Promise<Run> {
+  private readonly refused: Overflow = () => ({ kind: "failed", reason: `the answer is longer than ${formatBytes(this.options.limitBytes)}` });
+
+  /** `overflow` decides what the run is when its standard output passes the bound; an error output that long is refused. */
+  private run(args: readonly string[], overflow: Overflow): Promise<Run> {
     const { program, timeoutMs, limitBytes } = this.options;
     return new Promise((resolve) => {
       let child: ChildProcessByStdio<null, Readable, Readable>;
@@ -162,16 +175,17 @@ export class ProgramCollector implements Collector {
       const abandon = (): void => { end(ABANDONED); };
       this.alive.add(abandon);
       const timer = setTimeout(() => { end({ kind: "failed", reason: `no answer within ${timeoutMs / SECOND_MS}s` }); }, timeoutMs);
-      const collect = (chunks: Buffer[]) => {
+      const collect = (chunks: Buffer[], over: Overflow) => {
         let taken = 0;
         return (chunk: Buffer): void => {
+          const room = limitBytes - taken;
           taken += chunk.length;
-          if (taken > limitBytes) end({ kind: "failed", reason: `the answer is longer than ${formatBytes(limitBytes)}` });
+          if (chunk.length > room) end(over(Buffer.concat([...chunks, chunk.subarray(0, room)])));
           else chunks.push(chunk);
         };
       };
-      child.stdout.on("data", collect(stdout));
-      child.stderr.on("data", collect(stderr));
+      child.stdout.on("data", collect(stdout, overflow));
+      child.stderr.on("data", collect(stderr, this.refused));
       child.on("error", (error: NodeJS.ErrnoException) => {
         settle(error.code === "ENOENT" ? { kind: "absent" } : { kind: "failed", reason: `the program cannot be started (${String(error.code)})` });
       });

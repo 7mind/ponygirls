@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { CollectorControls } from "../src/contract.ts";
 import { HEALTHY, type CollectorState } from "./fixtures.ts";
 
-export type FakeMode = "summary" | "disabled" | "uninitialized" | "unconfigured" | "failed" | "old" | "garbage" | "partial" | "flood" | "hang";
+export type FakeMode = "summary" | "disabled" | "uninitialized" | "unconfigured" | "failed" | "old" | "garbage" | "partial" | "flood" | "pour" | "hang";
 
 /** What the fake program answers from; see tests/fake-collector.mjs. */
 export interface FakeWorld {
