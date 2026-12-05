@@ -53,30 +53,30 @@ and the fold is taken of the whole text. The index and the query cut text with t
 
 **The word index** has one row a chunk: the words of the chunk and the words of its spaced form, a word as often as
 the list that holds it more often does (`HTTPServer` gives `httpserver`, `http`, `server`; `server` gives `server`
-once). The fold is taken of the whole chunk and of the whole spaced chunk. A word reaches FTS5 as the hexadecimal digits of its UTF-8 bytes under the `ascii` tokenizer, which can neither
-split nor drop such a token. A word of more than 255 bytes of UTF-8 (`MAX_WORD_BYTES`) is not indexed. No stemming,
-no stop words.
+once). The fold is taken of the whole chunk and of the whole spaced chunk. A word reaches FTS5 as the hexadecimal
+digits of its UTF-8 bytes under the `ascii` tokenizer, which can neither split nor drop such a token. A word of more
+than 255 bytes of UTF-8 (`MAX_WORD_BYTES`) is not indexed. No stemming, no stop words.
 
 **`words(query, scope, page)`.** Each longest run of word characters of the query, as written, is required: all of
-its words, or, where its parts are other words, all of its words or all of its parts. A run is folded on its own.
-A hit is a chunk; `score` is FTS5's BM25 with the sign turned, so higher is better; equal scores are ordered by key
-(by code point), then by start. `total` is the number of chunks in scope that match. A `SearchRefusal` with its `reason` is thrown, and no
-page returned, for: a query without a word character (`no-word`); a query word above the limit (`word-too-long`);
-a limit that is not a whole number from 1 to 100 (`limit-out-of-range`); an offset that is not a whole number from 0 (`offset-out-of-range`); an offset
-above 0 that is not below the total (`offset-beyond-total`). So an empty page has one meaning: no chunk in scope
-matches.
+its words, or, where its parts are other words, all of its words or all of its parts. A run is folded on its own. A
+hit is a chunk; `score` is FTS5's BM25 with the sign turned, so higher is better; equal scores are ordered by key (by
+code point), then by start. `total` is the number of chunks in scope that match. A `SearchRefusal` with its `reason`
+is thrown, and no page returned, for: a query without a word character (`no-word`); a query word above the limit
+(`word-too-long`); a limit that is not a whole number from 1 to 100 (`limit-out-of-range`); an offset that is not a
+whole number from 0 (`offset-out-of-range`); an offset above 0 that is not below the total (`offset-beyond-total`).
+So an empty page has one meaning: no chunk in scope matches.
 
 **Scope** restricts both searches to the documents whose keys it lists, inside SQLite. An `unnarrowed` answer
 stays `unnarrowed` under a scope.
 
-**The file.** A path is a file, whatever its name (`:memory:` in the working directory is a file of that name);
-only `path: null` is memory. Several connections and processes may open one file (WAL). Every call is one transaction, a mutating
-one a write transaction; `transaction(body)` makes the calls of `body` one transaction that takes effect as a whole
-or, when `body` throws, not at all. A call waits up to five seconds for another connection's write transaction and
-then fails with SQLite's error. The file records the version of its format, of the word rule and of the chunk rule.
-Opening a file of other versions empties it; the consumer puts its documents again. A connection whose file was
-emptied by a process of other versions fails each call with `IndexVersionChanged`. A database without a version
-record is not touched: opening it fails.
+**The file.** A path is a file, whatever its name (`:memory:` in the working directory is a file of that name); only
+`path: null` is memory. Several connections and processes may open one file (WAL). Every call is one transaction, a
+mutating one a write transaction; `transaction(body)` makes the calls of `body` one transaction that takes effect as
+a whole or, when `body` throws, not at all. A call waits up to five seconds for another connection's write
+transaction and then fails with SQLite's error. The file records the version of its format, of the word rule and of
+the chunk rule. Opening a file of other versions empties it; the consumer puts its documents again. A connection
+whose file was emptied by a process of other versions fails each call with `IndexVersionChanged`. A database without
+a version record is not touched: opening it fails.
 
 ## Where the fold differs from `TextFold`
 
