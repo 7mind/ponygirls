@@ -378,7 +378,7 @@ slot above its `prev`, and every slot between the two is a used-up hole. Given t
   stage: once such a version is gone from `control`, the stage is unnamed where no other version left there names
   it, and where it was opened before `T` its rows are a pass's to remove.
   That is as it should be: such a version is in no state from `F` on, so an earlier name
-  goes only when no snapshot at or above the recorded floor can use it, and a reader below that floor is refused,
+  goes only when no snapshot at or above the recorded floor can use it, and a reader below that floor is checked,
   at a read of `control` in the read's own statement and after a staged read by the floor's statement ("Every
   read checks the floor"). A naming version above `F`, and one that is the newest at or below `F` of its key,
   unless that is a delete (which a pass can remove once it is the only version of its key at or below `F`), stay,
@@ -402,7 +402,8 @@ So no pass deletes the rows of a stage that a snapshot at or above the recorded 
 between `F` and `C` no more than one above `C`. A version of the state at a head from `F` on is one that the
 `control` leg at `F` leaves; where it names a stage, the staged delete finds it in `control` and spares the
 stage. A later pass with a higher slot floor removes such a version only when it is in no state from that floor
-on, and a snapshot below that floor is refused from the moment the floor is recorded, which is before anything
+on, and a snapshot below that floor is given no rows of the store from the moment the floor is recorded, which is
+before anything
 goes by it. A name that is published after the staged delete was evaluated is, by the premise, of a block that
 lands above `C`, which the first case has. **Nothing promises that a stage stays for good**: a later pass with a
 higher stage floor can take its rows once no version left in `control` names it.
@@ -932,7 +933,8 @@ it is about to delete at the floor it recorded.
   its rows is followed by it, and `decode` is given the rows only afterwards: it sees no row of a snapshot that is
   refused. The floor is asked
   also where the server answered the first statement with more than the engine takes of an answer: its rows are
-  not read, and a snapshot below the floor is refused as that and not as a store that failed (`CollectionSuite`: a
+  not read, and where the floor's statement refuses the snapshot the read fails `unit-too-long`, not as a store
+  that failed (`CollectionSuite`: a
   statement whose answer is short while its row is there and long once a pass removed it, and a staged read of
   three rows, through an engine bounded at 40 bytes). And it is asked where the server answered the first
   statement with an error that is not the unit's end already: a statement can fail because of what a pass removed
