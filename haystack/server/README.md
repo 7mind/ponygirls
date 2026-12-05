@@ -569,8 +569,8 @@ percentile of 20 calls in milliseconds (of 5 where noted), one call after anothe
   generic plan answers, as said above: 2 of the 7 pages and 51 of the 56.
 - At 20 000 items 66 670 chunks are in scope and the pages are approximate: in the instrumented pass 0.15 to 0.6 s
   for the page's statement (median 0.36 s) and 0.39 to 0.73 s for the bounded count before it (median 0.43 s).
-  `type:fact` leaves 16 670 chunks, within the bound, so its page is exact, and its bounded count, which then counts
-  to the end, took 1.6 s of the find's 1.7 s.
+  `type:fact` leaves 16 670 chunks, within the bound, so its page is exact: 0.37 s there, after a bounded count of
+  1.6 s, which then counts to the end.
 - The find of eight search texts and a context the index cannot filter read 80 pages and took 56 s: the most a find
   reads.
 - What the approximate pages of this store return is the last case above: the timings are of finds whose pages may
