@@ -27,6 +27,7 @@ test("a reading without a summary is a quiet row that offers the pane only; one 
   const cases: readonly [Reading, string, string, string[]][] = [
     [{ kind: "none" }, "reading the collector's status", "settled", []],
     [{ kind: "absent", at: NOW }, "not installed", "settled", ["Collector: its command was not found in this session's environment"]],
+    [{ kind: "unconfigured", at: NOW }, "not installed", "settled", ["Collector: no collector configuration in this session's environment"]],
     [{ kind: "disabled", at: NOW }, "disabled", "settled", ["Collector: disabled in its configuration"]],
     [{ kind: "uninitialized", at: NOW }, "no collector state here", "settled", ["Collector: no state is visible here: it has not run yet, or a sandbox hides its state"]],
     [{ kind: "failed", reason: "spool-busy", at: NOW }, "status unreadable", "error", ["Error: spool-busy [error]"]],

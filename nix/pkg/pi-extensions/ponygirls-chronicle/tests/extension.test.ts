@@ -169,7 +169,7 @@ test("a project that cannot be determined fails the reading with the reason and 
   assert.deepEqual(s.errors, []);
 });
 
-for (const [mode, state] of [["absent", "not installed"], ["disabled", "disabled"], ["uninitialized", "no collector state here"]] as const) {
+for (const [mode, state] of [["absent", "not installed"], ["unconfigured", "not installed"], ["disabled", "disabled"], ["uninitialized", "no collector state here"]] as const) {
   test(`absence is quiet: a collector that is ${mode} is a settled row, and nothing is notified or reported`, async (t) => {
     const collector = new MemoryCollector();
     collector.mode = mode;

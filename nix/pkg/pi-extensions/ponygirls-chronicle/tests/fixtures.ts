@@ -54,7 +54,7 @@ export function reading(state: Partial<CollectorState>, controls: Partial<Collec
 
 export const COLLECTING: Reading = reading({}, {}, []);
 
-export type Mode = "summary" | "absent" | "disabled" | "uninitialized" | "failed";
+export type Mode = "summary" | "absent" | "unconfigured" | "disabled" | "uninitialized" | "failed";
 
 /**
  * The port answered from memory: a collector whose state, controls and configuration a test sets, with the
@@ -106,19 +106,24 @@ export class MemoryCollector implements Collector {
     return null;
   }
 
+  /** Without its configuration the collector answers the summary alone. */
+  private unconfigured(): Unanswered | null {
+    return this.mode === "unconfigured" ? { kind: "failed", reason: "config-read-failed" } : null;
+  }
+
   async summary(path: string): Promise<SummaryAnswer> {
     this.asked.push(`summary ${path}`);
     await this.answered("other");
     const unanswered = this.unanswered();
     if (unanswered !== null) return unanswered;
-    if (this.mode === "disabled" || this.mode === "uninitialized") return { kind: this.mode };
+    if (this.mode === "disabled" || this.mode === "uninitialized" || this.mode === "unconfigured") return { kind: this.mode };
     return { kind: "summary", summary: summaryFor(this.state, this.controls, this.configured, path) };
   }
 
   private async control(asked: string, change: (controls: CollectorControls) => CollectorControls): Promise<ControlsAnswer> {
     this.asked.push(asked);
     await this.answered("other");
-    const unanswered = this.unanswered();
+    const unanswered = this.unanswered() ?? this.unconfigured();
     if (unanswered !== null) return unanswered;
     if (this.mode === "disabled") return { kind: "failed", reason: "collector-disabled" };
     this.controls = change(this.controls);
@@ -143,7 +148,7 @@ export class MemoryCollector implements Collector {
   async statusText(): Promise<TextAnswer> {
     this.asked.push("status");
     await this.answered("status");
-    const unanswered = this.unanswered();
+    const unanswered = this.unanswered() ?? this.unconfigured();
     return unanswered === null ? { kind: "text", text: this.mode === "disabled" ? "Chronicle collector: disabled\n" : this.status } : unanswered;
   }
 }

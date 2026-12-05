@@ -2,7 +2,8 @@
 // file, as the contract of the real program states them. Usage: node fake-collector.mjs WORLD.json COMMAND…
 //
 // The file: { mode, code, delayMs, floodBytes, log, pidFile, state, controls, configured }. `mode` is "summary"
-// for a collector that works, or what it does instead: "disabled", "uninitialized", "failed" (every command fails
+// for a collector that works, or what it does instead: "disabled", "uninitialized", "unconfigured" (its
+// configuration file does not exist: the summary says so, every other command fails), "failed" (every command fails
 // with `code`), "old" (it does not know --summary), "garbage" (it prints something else), "partial" (a summary
 // without its queue), "flood" (`floodBytes` of output), "hang" (no answer). A run appends its start and its end
 // to `log` and writes its process id to `pidFile`, where they are not null.
@@ -25,6 +26,11 @@ if (world.pidFile !== null) writeFileSync(world.pidFile, String(process.pid));
 if (world.delayMs > 0) await new Promise((resolve) => { setTimeout(resolve, world.delayMs); });
 if (world.mode === "hang") await new Promise(() => { setInterval(() => {}, 1000); });
 if (world.mode === "failed") fail(world.code);
+if (world.mode === "unconfigured") {
+  if (command !== "--summary") fail("config-read-failed");
+  print({ configured: false });
+  process.exit(0);
+}
 if (world.mode === "flood") {
   await new Promise((resolve) => { process.stdout.write("x".repeat(world.floodBytes), resolve); });
   process.exit(0);
