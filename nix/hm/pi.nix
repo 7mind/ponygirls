@@ -513,8 +513,8 @@ in
         openai-codex. Null disables the managed model default.
         Written with journalRoot to historian-defaults.json, never to mutable
         historian.json. Global runtime and session selections take precedence.
-        Does not enable Historian or grant provider disclosure approval; use
-        /historian on after reviewing the effective selection.
+        Does not enable Historian: /historian on, /historian default on or a
+        trusted project's setting does.
       '';
     };
 
@@ -545,11 +545,11 @@ in
         Complete managed fallback destination for global Historian summary uploads.
         Null leaves historian-chronicle-defaults.json unmanaged. A non-null value
         writes only version, endpoint, tokenFile and collectorNamespace, never
-        enablement, an approval hash or a bearer secret. Runtime validates the
+        enablement, a token fingerprint or a bearer secret. Runtime validates the
         full destination; a writable global historian-chronicle.json completely
         overrides this fallback. No project-controlled upload configuration is read.
-        This does not enable capture, upload or provider disclosure; explicitly use
-        /historian chronicle on after reviewing the destination and credential.
+        This does not enable capture or upload: /historian chronicle on switches
+        uploads on and binds them to the token the file holds at that moment.
       '';
     };
 
