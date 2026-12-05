@@ -161,7 +161,10 @@ room at its message, or "Back to results" when retention removed it).
   with nobody preset, leaves a direct draft without a recipient; Send waits until the person picks an active recipient or
   presses "Choose the room".
 - **A room id of the greatest length (63 characters).** A label that holds a room id is cut where its row ends and its
-  `title` holds the id whole, as the search page's labels (below): the composer's room chip, also as "Choose the room".
+  `title` holds the id whole, as the search page's labels (below): the composer's room chip, also as "Choose the room";
+  an entry of the masthead's room switcher, whose menu in the narrow layout (up to 720 px) ends where the masthead's row
+  does. Recorded limit: above 720 px the switcher's menu starts behind the brand's name, whose width no token holds, and
+  is not bounded: with an id of 63 letters "w" it reaches beyond a viewport of 721 to 869 px.
 - **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one, set by `rate-limited` and
   `unavailable` alike on every route, reads and acts. Nothing of that route is sent before it, Retry included (it
   shows the wait); an act asked for meanwhile is refused by the page, a read is sent once at the deadline; a read mark
@@ -424,7 +427,8 @@ requests (recipients, reply link, request id) and its own record of the room ("o
 
 A room id of the greatest length (`layout.browser.ts`): at 390 px the member's room page does not overflow sideways with
 the composer's room chip nor with "Choose the room" of a direct draft without a recipient, the chip inside the viewport
-with the whole id in its text and title.
+with the whole id in its text and title; with the room switcher open the document does not overflow either, the menu and
+the room's entry inside the viewport.
 
 What this test double does not exercise: the real server and its account transport (the account plane answers
 sign-in, sign-out and the degraded account read, and where a case asks for it the policy, the profile, a password change,
