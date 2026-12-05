@@ -42,11 +42,12 @@ object EmbeddingLedger {
   /** The adoption saved last, in the caller's transaction: none before the first, and none where no start of this
     * release applied migration 037 yet. The ledger is looked for in the schema where a start makes its relations (the
     * first of the connection's search path, as `CREATE TABLE IF NOT EXISTS` looks), not along the path: a table of
-    * the name in a later schema is another archive's, and the start will make and read its own. Takes no lock. A row
-    * that the ledger did not write fails the read (`IllegalStateException`), and with it the start, until it is
-    * corrected by hand. */
+    * the name in a later schema is another archive's, and the start will make and read its own. The schema is found by
+    * its name as `current_schema()` gives it: a cast of that name to a namespace would read it as SQL text and fold
+    * it, and miss a schema whose name needs quoting. Takes no lock. A row that the ledger did not write fails the
+    * read (`IllegalStateException`), and with it the start, until it is corrected by hand. */
   def saved(c: Connection): Option[AdoptedManifest] =
-    if(Sql.one(c,"SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname=? AND relnamespace=current_schema()::regnamespace)",table)(_.getBoolean(1)).contains(true)) translated(ledger.on(c).current) else None
+    if(Sql.one(c,"SELECT EXISTS(SELECT 1 FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema())",table)(_.getBoolean(1)).contains(true)) translated(ledger.on(c).current) else None
   /** [[saved]] before the process has a pool: one transaction on a pool of its own, which opens one connection and is
     * closed with it. It is not the process's service pool, so the pool of the graph, opened later, is the process's
     * only one. A failure of the database leaves as a StorageFailure, as from every unit of the PostgreSQL adapters. */
@@ -77,10 +78,15 @@ object EmbeddingLedger {
     * the decision was made on, `resolution.saved`: when another process's start adopted since this process read the
     * ledger, the start fails, `conflict`, and nothing of it exists; the start made again reads the ledger anew and
     * decides on what it finds. Every writer of the ledger is a start and holds the start lock, so the comparison is
-    * exact. Then an adoption is written, at the database's clock; a kept and an unverified manifest write nothing. */
-  def record(c: Connection,resolution: EmbeddingResolution): Unit = translated {
-    Adoption.record(ledger.on(c),resolution.saved,resolution.decision,resolution.source,Sql.one(c,"SELECT clock_timestamp()")(_.getObject(1,classOf[OffsetDateTime]).toInstant).get)
+    * exact, in a transaction that reads the ledger as it is once the lock was given: READ COMMITTED, the level of a
+    * start's transaction. A connection of another level is refused before anything is read, `internal`
+    * ([[readCommitted]]): its snapshot could be older than its lock. Then an adoption is written, at the database's
+    * clock; a kept and an unverified manifest write nothing. */
+  def record(c: Connection,resolution: EmbeddingResolution): Unit = {
+    Check(c.getTransactionIsolation==Connection.TRANSACTION_READ_COMMITTED,"internal",readCommitted)
+    translated(Adoption.record(ledger.on(c),resolution.saved,resolution.decision,resolution.source,Sql.one(c,"SELECT clock_timestamp()")(_.getObject(1,classOf[OffsetDateTime]).toInstant).get))
   }
+  val readCommitted = "the ledger of embedding manifests is recorded in a read-committed transaction"
   /** The owners whose target is a profile of another embedding space than `manifest`'s, read once the start has given
     * every user a target: after this start they are as owners are after a start with a changed `embedding` block. */
   def stranded(c: Connection,manifest: EmbeddingManifest): Int =
@@ -99,7 +105,7 @@ final class EmbeddingIdentity(val resolution: EmbeddingResolution,val guard: Emb
   def manifest: EmbeddingManifest = resolution.manifest
   def source: ManifestSource = resolution.source
   /** The hold: the embedding service reports another manifest than the bound one (`IdentityState.Changed`). While it
-    * lasts no embedding request is sent and the indexing lanes claim nothing ([[Embedder.onHold]]). A service that
+    * lasts no embedding request is sent and the indexing lanes begin no claim ([[Embedder.onHold]]). A service that
     * cannot be asked (`Unverified`) is no hold. */
   def held: IO[Boolean] = state.map {
     case _: IdentityState.Changed => true

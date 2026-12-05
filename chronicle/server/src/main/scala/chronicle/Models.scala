@@ -52,7 +52,7 @@ trait Embedder {
   def query(owner: String,text: String): IO[List[Double]]
   /** Whether embedding is held: the embedding service reports another manifest than the one this embedder is bound to
     * ([[EmbeddingIdentity.held]]). While it is, a request of this embedder fails `model-identity` without being sent,
-    * and a worker lane claims nothing (Worker.step). An embedder that is bound to no service is never held. */
+    * and a worker lane begins no claim (Worker.step). An embedder that is bound to no service is never held. */
   def onHold: IO[Boolean] = IO.pure(false)
   private[chronicle] def documentsGuarded(owner: String,text: List[String],beforeDispatch: IO[Unit]): IO[List[List[Double]]] =
     beforeDispatch *> IO.defer(documents(owner,text))
@@ -809,9 +809,10 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     * claim: after an attempt nothing, or with `indexing.providerBackoff` its cool-down (Worker.LanePause); idle the idle
     * delay; after a failed claim the failure back-off. Under the waiting order lane 0 holds the large-job permit throughout
     * (`inLane` around the whole loop), its pause included. While embedding is held (Embedder.onHold: the embedding service
-    * reports another manifest than the bound one) the lane makes no claim and waits the idle delay: no job is charged for
-    * an attempt that could only fail, and the lane claims as before once the hold has ended. An attempt that was in
-    * flight when the hold began ends as its failed request ends it. */
+    * reports another manifest than the bound one) the lane makes no claim and waits the idle delay, and it claims as
+    * before once the hold has ended. The lane asks before each claim, and a claim that had begun when the hold began is
+    * completed and its attempt charged. So at the beginning of a hold at most one attempt per lane is charged: the job
+    * in flight, or the one whose claim had begun. */
   private[chronicle] def step(lane: Lane): IO[FiniteDuration] = embedder.onHold.flatMap {
     case true => IO.pure(idleDelay)
     case false => (claimOrder match {

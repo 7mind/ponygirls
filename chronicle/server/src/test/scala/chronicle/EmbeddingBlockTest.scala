@@ -5,7 +5,8 @@ import cats.effect.unsafe.implicits.global
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
-import ponygirls.retrieval.{EmbeddingCodec,EmbeddingManifest,EmbeddingService,HttpEmbeddingService,ManifestSource}
+import cats.syntax.all.*
+import ponygirls.retrieval.{EmbeddingCodec,EmbeddingManifest,EmbeddingService,HttpEmbeddingService,ManifestEvent,ManifestSource}
 import ponygirls.retrieval.postgres.PostgresManifestLedger
 import scala.concurrent.duration.*
 
@@ -99,6 +100,17 @@ final class EmbeddingBlockTest extends munit.FunSuite {
     // The dimensions keep their own refusal.
     assertEquals(refusal(declaring(_.copy(dimensions=4001))),("config","indexed embeddings require 1..4000 dimensions"))
   }
+  test("an identity one of whose four texts holds U+0000 is refused, declared where the file is read and reported where its manifest is resolved: Chronicle's catalogue cannot store it") {
+    val stored="the embedding identity's model, revision, queryPrefix and documentPrefix must not hold U+0000: Chronicle's catalogue of embedding spaces cannot store that character"
+    val held=List[EmbeddingConfig => EmbeddingConfig](_.copy(model="m\u0000"),_.copy(revision="\u0000r"),_.copy(queryPrefix="q\u0000q"),_.copy(documentPrefix="\u0000")).map(change => change(config.embedding))
+    held.foreach { embedding =>
+      // A manifest may hold the character: the limit is Chronicle's own.
+      val manifest=EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None); manifest.validate()
+      assertEquals(refusal(json(config,declared(config.copy(embedding=embedding)))),("config",stored))
+      val refused=intercept[DomainError](ConfigFile.parse(json(config,reported(config,manifestUrl))).resolved(manifest))
+      assertEquals((refused.code,refused.detail),("config",stored))
+    }
+  }
   test("the settings of a file are validated where it is read, with the same failure whether its identity is declared or reported") {
     val invalid=List[(String,Config => Config)](
       "duplicate users" -> (c => c.copy(users=c.users:+c.users.head)),
@@ -128,6 +140,13 @@ final class EmbeddingBlockTest extends munit.FunSuite {
   test("the production watch of a reported identity asks every 30 seconds with a deadline of 10 seconds, the shared service's") {
     assertEquals(EmbeddingIdentity.Watch.production,EmbeddingIdentity.Watch(30.seconds,10.seconds))
     assertEquals(EmbeddingIdentity.Watch.production,EmbeddingIdentity.Watch(HttpEmbeddingService.WatchInterval,HttpEmbeddingService.ManifestDeadline))
+  }
+  test("the transitions of a binding wait for the log in a queue of 64 that drops its oldest for a new one: an offer never waits for the log") {
+    assertEquals(Main.transitionBacklog,64)
+    val transitions=(1 to Main.transitionBacklog+3).toList.map(n => ManifestEvent.Restored("id-"+n): ManifestEvent)
+    // Nothing takes: every offer returns (the guard ends a queue whose offer waits), and the newest 64 are kept.
+    val waiting=Main.transitionQueue.flatMap(queue => transitions.traverse_(queue.offer).timeout(10.seconds) *> queue.tryTakeN(None)).unsafeRunSync()
+    assertEquals(waiting,transitions.drop(3))
   }
   test("the transport of the embedding service has the embedder's own bounds, and the largest request the embedder makes fits its request bound") {
     val access=EmbeddingAccess("http://127.0.0.1:1/v1/embeddings","/synthetic/credential",7,4096)

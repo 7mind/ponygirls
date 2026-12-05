@@ -105,6 +105,13 @@ object EmbeddingBlock {
   val nameBound = s"embedding.model and embedding.revision must be 1..${EmbeddingManifest.MaxNameLength} characters"
   val prefixBound = s"embedding.queryPrefix and embedding.documentPrefix must be at most ${EmbeddingManifest.MaxPrefixLength} characters"
   val textBound = s"embedding.model, revision, queryPrefix and documentPrefix must be Unicode text without a character of U+007F to U+009F, and their manifest at most ${EmbeddingManifest.MaxBytes} bytes"
+  /** The refusal of an identity that Chronicle's catalogue cannot store ([[catalogued]]). */
+  val storedBound = "the embedding identity's model, revision, queryPrefix and documentPrefix must not hold U+0000: Chronicle's catalogue of embedding spaces cannot store that character"
+  /** The start registers the identity's space in the catalogue of embedding spaces as `jsonb` (IndexProfiles), which
+    * has no U+0000: an identity one of whose four texts holds it is refused, `config`, declared in a file or reported
+    * by a manifest alike (a manifest may hold the character; the ledger of adopted manifests stores it). */
+  def catalogued(embedding: EmbeddingConfig): Unit =
+    Check(!List(embedding.model,embedding.revision,embedding.queryPrefix,embedding.documentPrefix).exists(_.contains('\u0000')),"config",storedBound)
   /** A declared identity is recorded in the ledger of adopted manifests as a manifest without details
     * ([[EmbeddingLedger]]), so it is within a manifest's bounds (`EmbeddingManifest.validate`): `config` otherwise,
     * with a message that names the bound and no value. A resolved identity is a manifest's, and so within them. */
@@ -225,9 +232,10 @@ final case class Config(listenHost: String, listenPort: Int, allowedOrigin: Stri
       .fold(invalid => throw DomainError("config",s"databaseLimits.$invalid"),identity)
   def profile: String = IndexProfileCatalog.current(this).preferred.profile
   def validate(): Unit = { validateSettings(); validateIdentity() }
-  /** The checks of the embedding identity, declared in the file or resolved by a start: the dimensions the index takes
-    * and the bounds of an embedding manifest ([[EmbeddingBlock.bounded]]). */
-  private[chronicle] def validateIdentity(): Unit = { SearchPolicy.dimensions(this); EmbeddingBlock.bounded(embedding) }
+  /** The checks of the embedding identity, declared in the file or resolved by a start: the dimensions the index takes,
+    * the bounds of an embedding manifest ([[EmbeddingBlock.bounded]]) and what the catalogue of embedding spaces
+    * stores ([[EmbeddingBlock.catalogued]]). */
+  private[chronicle] def validateIdentity(): Unit = { SearchPolicy.dimensions(this); EmbeddingBlock.bounded(embedding); EmbeddingBlock.catalogued(embedding) }
   /** Everything `validate` checks but the embedding identity. It reads no identity member of `embedding` (model,
     * revision, dimensions, `sendDimensions`, the prefixes), so the settings of a file whose identity is reported are
     * checked by it where the file is read, before an identity exists ([[ConfigFile.parse]]). */
