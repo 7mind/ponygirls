@@ -5,6 +5,7 @@ import io.circe.Json
 import java.nio.file.{Files,Path}
 import manure.storage.clickhouse.{ClickHouseRootBinding,ClickHouseRootMigration}
 import ponygirls.clickhouse.{ClickHouseEngine,Columns,EngineConfig,Engines,OwnedServer,Row,TestDatabase}
+import ponygirls.retrieval.{AdoptedManifest,EmbeddingManifest,ManifestSource}
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
@@ -62,6 +63,8 @@ object ClickHouseLeg extends StoreLeg:
 final class ClickHouseDeployment(val database: TestDatabase,val own: ClickHouseEngine) extends DeploymentStore:
   private def notYet[A](what: String,slice: String): IO[A] = IO.raiseError(NotOnClickHouseYet(what,slice))
   def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = Resource.eval(notYet("start of the service","S2-M3"))
+  def watching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Started] =
+    Resource.eval(notYet("start of the service under a watch of its embedding service","S2-M3"))
   def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] =
     Resource.eval(notYet("start of the service over a case's ports","S2-M3"))
   def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = notYet("`migrate CONFIG`","S2-M3")
@@ -73,6 +76,8 @@ final class ClickHouseDeployment(val database: TestDatabase,val own: ClickHouseE
   /** No table in the database: the engine's two are the store's schema, and nothing is stored without them. */
   def pristine: IO[Boolean] = IO.blocking(database.rows("SELECT count() AS tables FROM system.tables WHERE database = currentDatabase()").head.whole("tables") == 0)
   def contents: IO[AnyRef] = notYet("artifacts, receipts, grants, passwords or snapshots","S2-M2")
+  def manifests: IO[List[AdoptedManifest]] = notYet("ledger of the index's manifests","S2-M3")
+  def adopt(manifest: EmbeddingManifest,source: ManifestSource): IO[Unit] = notYet("ledger of the index's manifests","S2-M3")
   /** ClickHouse shows a service's user no client connected to the store: there is no second client to hold. */
   def client: Resource[IO,Unit] = Resource.eval(IO.raiseError(new NotOnClickHouseYet("ClickHouse shows a service's user no client connected to " +
     "the store, so this leg has no second client to hold: the cases of the sample stay the other stores', and the fence's cases stand in their place " +
