@@ -94,7 +94,8 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
       for
         before <- units.transaction { unit => unit.rows.put(row("a","before the receipt")); "written" }
         idle <- units.transaction(_ => "a work that uses nothing of its unit")
-        quiet <- IO.race(fence.refused,IO.unit)
+        // Asked without a wait: a signal that had ended and one that has not are not told apart by a race.
+        quiet <- IO(fence.signalled)
         _ <- begin(s)
         log <- IO.blocking(this.units(s))
         writing <- failed(units.transaction(_.rows.put(row("b","after the receipt"))))
@@ -106,7 +107,7 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
         read <- units.read(unit => (unit.rows.get(Password,"a").map(_.body),unit.rows.get(Password,"b")))
         after <- IO.blocking(this.units(s))
       yield
-        assertEquals((before,idle,quiet),("written","a work that uses nothing of its unit",Right(())),"the fence's signal ended before a unit was refused")
+        assertEquals((before,idle,quiet),("written","a work that uses nothing of its unit",false),"the fence's signal ended before a unit was refused")
         assertEquals(List(writing,reading,keeping,unused,looking),List.fill(5)(changed))
         assertEquals(changed.getMessage,"root-binding-changed")
         assertEquals((read,after),((Option("before the receipt"),None),log),"a refused unit wrote")

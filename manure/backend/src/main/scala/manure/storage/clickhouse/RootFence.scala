@@ -48,6 +48,9 @@ private[clickhouse] final class RootFence:
     * binding's than this process started on, and the process is to end, as it ends on the engine's fault
     * (`ClickHouseEngine.faulted`). The fence ends nothing itself: a service races this with its serving. */
   def refused: IO[Unit] = IO.fromCompletableFuture(IO(raised.thenApply[Unit](_ => ())))
+  /** Whether a unit was refused by the fence so far, which is what [[refused]] ends on: asked without a wait, for a
+    * suite that holds that the signal has not ended, as `ClickHouseEngine.holding` is for the suites. */
+  def signalled: Boolean = raised.isDone
 private[clickhouse] object RootFence:
   import ManureKinds.*
   val Binding: (String,String) = Root -> BindingKey

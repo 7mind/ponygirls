@@ -39,9 +39,13 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   *    does not, and has none compared).
   *  - '''The unit holds its caller''' (`engine.writeHolding`), where that port's own lets a cancelled caller go
   *    (`engine.write`). A start that is cancelled while its unit runs is let go only when the unit has been
-  *    answered: nothing of it is still on its way to the store when the caller goes on, to observe again or to end.
-  *    Such a start has given the fence nothing, and a storage whose start has not ended runs no unit of work that
-  *    may write.
+  *    answered: when its block is committed and read back, when the unit has failed, or, for a commit in doubt, at
+  *    the unit's deadline, where the answer is `outcome-unknown`. After the first two nothing of the start is on
+  *    its way to the store when the caller goes on. After `outcome-unknown` the block may still land, or its slot
+  *    be closed, while the engine resolves it: such a start is not decided for its caller by the hold, and what
+  *    decides its block for the store is the mark of the next start's unit ([[ClickHouseRootBinding]], "The mark of
+  *    a start"). A start that was cancelled has given the fence nothing, and a storage whose start has not ended
+  *    runs no unit of work that may write.
   *
   * Failures beside that port's. A store whose account kinds or whose index another layout wrote is refused by that
   * adapter's own refusal, as PostgreSQL's adapter passes the account library's on: `ponygirls.auth.AccountFailure`
