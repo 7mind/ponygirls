@@ -104,7 +104,7 @@ await check("at 390 px the current entry is in view after every navigation, also
   await page.mouse.click((edge.from + edge.to) / 2, edge.y);
   await assertCurrentInView(page, edge.label, `after a click on the edge of ${edge.label}`);
 
-  // The strip is the reader's to scroll: nothing brings it back while the current entry stays.
+  // The strip is the reader's to scroll: nothing brings it back until the next navigation.
   await goTo(page, FIRST);
   await assertCurrentInView(page, ENTRIES[FIRST], `after the address changed to ${FIRST}`);
   const end = await strip(page).evaluate((element) => { element.scrollLeft = element.scrollWidth; return element.scrollLeft; });

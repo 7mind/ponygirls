@@ -135,7 +135,7 @@ try {
     await page.mouse.click((edge.from + edge.to) / 2, edge.y);
     await assertCurrentInView(page, edge.label, `after a click on the edge of ${edge.label}`);
 
-    // The strip is the reader's to scroll: nothing brings it back while the current entry stays.
+    // The strip is the reader's to scroll: nothing brings it back until the next navigation.
     await goTo(page, ARCHIVE);
     await assertCurrentInView(page, ENTRIES[ARCHIVE], `after the address changed to ${ARCHIVE}`);
     const end = await strip(page).evaluate(element => { element.scrollLeft = element.scrollWidth; return element.scrollLeft; });
