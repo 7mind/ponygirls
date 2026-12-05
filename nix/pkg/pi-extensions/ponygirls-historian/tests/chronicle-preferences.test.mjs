@@ -9,8 +9,10 @@ import { acquireSessionLock } from '../src/store.ts';
 
 const pin = 'a'.repeat(64);
 const empty = { enabled: false, endpoint: '', tokenFile: '', collectorNamespace: '', tokenHash: null };
+/** No file, or a file without `enabled`: the global switch is not set. */
+const unset = { ...empty, enabled: null };
 const destination = { endpoint: 'https://chronicle.example/api/ingest', tokenFile: '/run/user/1000/chronicle-token', collectorNamespace: 'historian-installation-fixture' };
-const approved = { enabled: true, ...destination, tokenHash: pin };
+const uploadOn = { enabled: true, ...destination, tokenHash: pin };
 
 // Specified contracts: endpoint validation is blackbox/atomic; persistence and locks use an owned real filesystem.
 function fixture(t) {
@@ -57,19 +59,19 @@ test('Chronicle endpoints reject insecure remote routes, URL credentials and amb
 test('absent Chronicle preferences read OFF without creating directories, files or an installation ID', t => {
   const f = fixture(t);
   assert.equal(f.preferences.path, join(f.agentDir, 'historian-chronicle.json'));
-  assert.deepEqual(f.preferences.read(), empty);
-  assert.deepEqual(f.preferences.read(), empty);
+  assert.deepEqual(f.preferences.read(), unset);
+  assert.deepEqual(f.preferences.read(), unset);
   assert.equal(existsSync(f.agentDir), false);
 });
 
-test('managed Chronicle fallback is read-only, complete and never grants upload approval', t => {
+test('managed Chronicle fallback is read-only, complete and never switches upload on', t => {
   const f = fixture(t);
   const target = join(f.directory, 'managed.json');
   const bytes = `${JSON.stringify({ version: 1, ...destination, endpoint: 'https://chronicle.example' }, null, 2)}\n`;
   f.put(target, bytes);
   mkdirSync(f.agentDir);
   symlinkSync(target, f.managedPath);
-  assert.deepEqual(f.preferences.read(), { enabled: false, ...destination, tokenHash: null });
+  assert.deepEqual(f.preferences.read(), { enabled: null, ...destination, tokenHash: null });
   assert.equal(lstatSync(f.managedPath).isSymbolicLink(), true);
   assert.equal(readFileSync(target, 'utf8'), bytes);
   assert.equal(existsSync(f.preferences.path), false);
@@ -83,21 +85,21 @@ test('a writable global destination overrides the entire managed destination wit
   assert.deepEqual(f.preferences.read(), empty);
   f.put(f.managedPath, '{malformed managed data');
   assert.deepEqual(f.preferences.read(), empty, 'shadowed managed data must not affect local settings');
-  f.preferences.update(() => ({ ...approved, collectorNamespace: 'explicit-global' }));
+  f.preferences.update(() => ({ ...uploadOn, collectorNamespace: 'explicit-global' }));
   assert.equal(f.preferences.read().collectorNamespace, 'explicit-global');
 });
 
-test('project files cannot supply Chronicle routes, credentials, namespace or upload approval', t => {
+test('project files cannot supply Chronicle routes, credentials, namespace or the upload switch', t => {
   const f = fixture(t);
   const project = join(f.directory, 'project');
-  f.put(join(project, '.pi', 'historian-chronicle.json'), { version: 1, ...approved });
+  f.put(join(project, '.pi', 'historian-chronicle.json'), { version: 1, ...uploadOn });
   f.put(join(project, '.pi', 'historian-chronicle-defaults.json'), { version: 1, ...destination });
   const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
     import { ChroniclePreferences } from ${JSON.stringify(new URL('../src/chronicle-preferences.ts', import.meta.url).href)};
     console.log(JSON.stringify(new ChroniclePreferences(${JSON.stringify(f.preferences.path)}).read()));
   `], { cwd: project, encoding: 'utf8', timeout: 10000 });
   assert.equal(child.status, 0, child.stderr);
-  assert.deepEqual(JSON.parse(child.stdout), empty);
+  assert.deepEqual(JSON.parse(child.stdout), unset);
   assert.equal(existsSync(f.agentDir), false);
 });
 
@@ -106,25 +108,45 @@ test('malformed writable documents fail closed instead of inheriting managed des
   f.put(f.managedPath, { version: 1, ...destination });
   for (const raw of [
     '{', 'null', '[]', '7',
-    { version: 0, ...approved }, { version: 2, ...approved }, { version: '1', ...approved },
-    { version: 1, ...approved, extra: true },
-    ...Object.keys(approved).map(key => {
-      const value = { version: 1, ...approved };
+    { version: 0, ...uploadOn }, { version: 2, ...uploadOn }, { version: '1', ...uploadOn },
+    { version: 1, ...uploadOn, extra: true },
+    ...Object.keys(uploadOn).filter(key => key !== 'enabled').map(key => {
+      const value = { version: 1, ...uploadOn };
       delete value[key];
       return value;
     }),
-    { version: 1, ...approved, enabled: 'true' },
-    { version: 1, ...approved, endpoint: 5 },
-    { version: 1, ...approved, tokenFile: null },
-    { version: 1, ...approved, collectorNamespace: false },
-    { version: 1, ...approved, tokenHash: 12 },
-    { version: 1, ...approved, tokenHash: null },
+    { version: 1, ...uploadOn, enabled: 'true' },
+    { version: 1, ...uploadOn, enabled: null },
+    { version: 1, ...uploadOn, endpoint: 5 },
+    { version: 1, ...uploadOn, tokenFile: null },
+    { version: 1, ...uploadOn, collectorNamespace: false },
+    { version: 1, ...uploadOn, tokenHash: 12 },
+    { version: 1, ...uploadOn, tokenHash: null },
   ]) {
     f.put(f.preferences.path, raw);
     const bytes = readFileSync(f.preferences.path, 'utf8');
     assert.throws(() => f.preferences.read(), /Invalid Historian Chronicle preferences/, bytes);
     assert.equal(readFileSync(f.preferences.path, 'utf8'), bytes);
   }
+});
+
+test('a file without `enabled` holds a global switch that is not set, is written back without it and stays version 1; a file with it is read as before', t => {
+  const f = fixture(t);
+  const { enabled: _on, ...bound } = uploadOn;
+  f.put(f.preferences.path, { version: 1, ...bound });
+  assert.deepEqual(f.preferences.read(), { ...uploadOn, enabled: null });
+  const other = 'b'.repeat(64);
+  f.preferences.update(current => ({ ...current, tokenHash: other }));
+  assert.deepEqual(JSON.parse(readFileSync(f.preferences.path, 'utf8')), { version: 1, ...bound, tokenHash: other }, 'a rebinding leaves the switch not set');
+  f.preferences.update(current => ({ ...current, enabled: false }));
+  assert.deepEqual(JSON.parse(readFileSync(f.preferences.path, 'utf8')), { version: 1, ...uploadOn, enabled: false, tokenHash: other });
+  f.preferences.update(current => ({ ...current, enabled: null }));
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.preferences.path, 'utf8'))), ['version', 'endpoint', 'tokenFile', 'collectorNamespace', 'tokenHash']);
+  for (const before of [uploadOn, { ...uploadOn, enabled: false }, empty]) {
+    f.put(f.preferences.path, { version: 1, ...before });
+    assert.deepEqual(f.preferences.read(), before, 'a file written before the switch could be left out');
+  }
+  assert.throws(() => f.preferences.update(current => ({ ...current, enabled: 'true' })), /Chronicle enabled must be a boolean or null/);
 });
 
 test('managed Chronicle documents reject incomplete shapes, enablement, pins and unsupported versions', t => {
@@ -161,12 +183,12 @@ test('OFF accepts incomplete destinations but ON requires all destination fields
     assert.deepEqual(f.preferences.read(), partial);
   }
   for (const tokenHash of [null, '', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 'z'.repeat(64)]) {
-    assert.throws(() => f.preferences.update(() => ({ ...approved, tokenHash })), /Chronicle/);
+    assert.throws(() => f.preferences.update(() => ({ ...uploadOn, tokenHash })), /Chronicle/);
   }
-  f.preferences.update(() => approved);
-  assert.deepEqual(f.preferences.read(), approved);
+  f.preferences.update(() => uploadOn);
+  assert.deepEqual(f.preferences.read(), uploadOn);
   f.preferences.update(current => ({ ...current, enabled: false }));
-  assert.deepEqual(f.preferences.read(), { ...approved, enabled: false }, 'OFF retains the existing approval pin');
+  assert.deepEqual(f.preferences.read(), { ...uploadOn, enabled: false }, 'OFF retains the stored token fingerprint');
   f.preferences.update(current => ({ ...current, enabled: false, tokenHash: null }));
   assert.equal(f.preferences.read().tokenHash, null, 'reconfiguration can explicitly clear the pin');
 });
@@ -186,36 +208,36 @@ test('destination strings reject relative/store token paths and invalid namespac
     assert.throws(() => f.preferences.update(() => ({ ...empty, ...patch })), /Chronicle/, JSON.stringify(patch));
     assert.equal(existsSync(f.preferences.path), false);
   }
-  f.preferences.update(() => ({ ...approved, collectorNamespace: 'a'.repeat(256), tokenFile: '/nix/store-not-a-secret/token' }));
+  f.preferences.update(() => ({ ...uploadOn, collectorNamespace: 'a'.repeat(256), tokenFile: '/nix/store-not-a-secret/token' }));
   assert.equal(f.preferences.read().collectorNamespace.length, 256);
 });
 
 test('collector namespaces must contain Unicode scalar values rather than lone UTF-16 surrogates', t => {
   const f = fixture(t);
   for (const collectorNamespace of ['namespace-\ud800', 'namespace-\udc00', '\udc00\ud800']) {
-    assert.throws(() => f.preferences.update(() => ({ ...approved, collectorNamespace })), /Chronicle collector namespace/);
+    assert.throws(() => f.preferences.update(() => ({ ...uploadOn, collectorNamespace })), /Chronicle collector namespace/);
     assert.equal(existsSync(f.preferences.path), false);
   }
-  f.preferences.update(() => ({ ...approved, collectorNamespace: 'namespace-\ud83d\ude00' }));
+  f.preferences.update(() => ({ ...uploadOn, collectorNamespace: 'namespace-\ud83d\ude00' }));
   assert.equal(f.preferences.read().collectorNamespace, 'namespace-\ud83d\ude00');
 });
 
 test('the namespace bound counts UTF-16 code units rather than UTF-8 bytes', t => {
   const f = fixture(t);
   for (const collectorNamespace of ['é'.repeat(129), 'é'.repeat(256), '😀'.repeat(128)]) {
-    f.preferences.update(() => ({ ...approved, collectorNamespace }));
+    f.preferences.update(() => ({ ...uploadOn, collectorNamespace }));
     assert.equal(f.preferences.read().collectorNamespace, collectorNamespace);
   }
   const before = readFileSync(f.preferences.path, 'utf8');
-  assert.throws(() => f.preferences.update(() => ({ ...approved, collectorNamespace: '😀'.repeat(129) })), /Chronicle collector namespace/);
+  assert.throws(() => f.preferences.update(() => ({ ...uploadOn, collectorNamespace: '😀'.repeat(129) })), /Chronicle collector namespace/);
   assert.equal(readFileSync(f.preferences.path, 'utf8'), before);
 });
 
-test('the preferences layer never opens bearer files, even for approved ON configuration', t => {
+test('the preferences layer never opens bearer files, even for a complete ON configuration', t => {
   const f = fixture(t);
   const tokenDirectory = join(f.directory, 'not-a-readable-token-file');
   mkdirSync(tokenDirectory);
-  const value = { ...approved, tokenFile: tokenDirectory };
+  const value = { ...uploadOn, tokenFile: tokenDirectory };
   f.preferences.update(() => value);
   assert.deepEqual(f.preferences.read(), value);
   rmSync(tokenDirectory, { recursive: true });
@@ -229,11 +251,11 @@ test('updates write an exact private versioned document and atomically replace r
   mkdirSync(f.agentDir);
   symlinkSync(target, f.preferences.path);
   const before = readFileSync(target, 'utf8');
-  f.preferences.update(() => ({ ...approved, endpoint: 'https://CHRONICLE.example:443' }));
+  f.preferences.update(() => ({ ...uploadOn, endpoint: 'https://CHRONICLE.example:443' }));
   assert.equal(lstatSync(f.preferences.path).isSymbolicLink(), false);
   assert.equal(readFileSync(target, 'utf8'), before);
   assert.equal(statSync(f.preferences.path).mode & 0o777, 0o600);
-  assert.deepEqual(JSON.parse(readFileSync(f.preferences.path, 'utf8')), { version: 1, ...approved });
+  assert.deepEqual(JSON.parse(readFileSync(f.preferences.path, 'utf8')), { version: 1, ...uploadOn });
   assert.equal(readdirSync(f.agentDir).some(name => name.endsWith('.tmp')), false);
 });
 
@@ -243,7 +265,7 @@ test('updates re-read current global state and do not modify independent capture
   const captureBytes = '{"version":2,"enabled":true,"model":{"provider":"fixture"}}\n';
   f.put(capturePath, captureBytes);
   const release = acquireSessionLock(join(f.agentDir, 'historian'), 'global-preferences');
-  try { f.preferences.update(() => ({ ...approved, enabled: false })); }
+  try { f.preferences.update(() => ({ ...uploadOn, enabled: false })); }
   finally { release(); }
   const other = new ChroniclePreferences(f.preferences.path);
   other.update(current => ({ ...current, collectorNamespace: 'second-writer' }));
@@ -257,11 +279,11 @@ test('updates re-read current global state and do not modify independent capture
 
 test('invalid replacements and callback errors preserve the previous document and release the lock', t => {
   const f = fixture(t);
-  f.preferences.update(() => approved);
+  f.preferences.update(() => uploadOn);
   const before = readFileSync(f.preferences.path, 'utf8');
   for (const change of [
-    () => ({ ...approved, extra: 'unknown' }),
-    () => ({ ...approved, version: 1 }),
+    () => ({ ...uploadOn, extra: 'unknown' }),
+    () => ({ ...uploadOn, version: 1 }),
     () => ({ enabled: false }),
     () => undefined,
     () => { throw new Error('callback failed'); },
@@ -276,26 +298,26 @@ test('invalid replacements and callback errors preserve the previous document an
 
 test('snapshot and mutation callbacks must finish synchronously and reject promises or thenables', async t => {
   const f = fixture(t);
-  f.preferences.update(() => approved);
+  f.preferences.update(() => uploadOn);
   const before = readFileSync(f.preferences.path, 'utf8');
-  for (const result of [Promise.resolve(approved), Promise.reject(new Error('rejected promise')), { then(_resolve, reject) { reject(new Error('rejected thenable')); } }]) {
+  for (const result of [Promise.resolve(uploadOn), Promise.reject(new Error('rejected promise')), { then(_resolve, reject) { reject(new Error('rejected thenable')); } }]) {
     assert.throws(() => f.preferences.update(() => result), /synchronous callbacks/);
     assert.equal(readFileSync(f.preferences.path, 'utf8'), before);
   }
-  assert.throws(() => f.preferences.withSnapshot(async () => approved), /synchronous callbacks/);
+  assert.throws(() => f.preferences.withSnapshot(async () => uploadOn), /synchronous callbacks/);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.preferences.withSnapshot(() => 'released'), 'released');
 });
 
 test('a snapshot excludes concurrent settings changes in this process and returns the callback result', t => {
   const f = fixture(t);
-  f.preferences.update(() => approved);
+  f.preferences.update(() => uploadOn);
   const other = new ChroniclePreferences(f.preferences.path);
   assert.equal(f.preferences.withSnapshot(current => {
-    assert.deepEqual(current, approved);
+    assert.deepEqual(current, uploadOn);
     assert.throws(() => other.update(value => ({ ...value, enabled: false })), /Historian Chronicle settings lock timed out after 5000ms/);
     assert.throws(() => other.withSnapshot(() => undefined), /Historian Chronicle settings lock timed out after 5000ms/);
-    assert.deepEqual(other.read(), approved);
+    assert.deepEqual(other.read(), uploadOn);
     return 'canonical commit completed';
   }), 'canonical commit completed');
   other.update(current => ({ ...current, enabled: false }));
@@ -304,7 +326,7 @@ test('a snapshot excludes concurrent settings changes in this process and return
 
 test('a snapshot holds the same short cross-process lock as ON/OFF updates', { timeout: 15000 }, t => {
   const f = fixture(t);
-  f.preferences.update(() => approved);
+  f.preferences.update(() => uploadOn);
   f.preferences.withSnapshot(() => {
     const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
       import { ChroniclePreferences } from ${JSON.stringify(new URL('../src/chronicle-preferences.ts', import.meta.url).href)};
@@ -317,7 +339,7 @@ test('a snapshot holds the same short cross-process lock as ON/OFF updates', { t
       }
     `], { encoding: 'utf8', timeout: 10000 });
     assert.equal(child.status, 23, child.stderr);
-    assert.deepEqual(f.preferences.read(), approved);
+    assert.deepEqual(f.preferences.read(), uploadOn);
   });
   f.preferences.update(current => ({ ...current, enabled: false }));
   assert.equal(f.preferences.read().enabled, false);

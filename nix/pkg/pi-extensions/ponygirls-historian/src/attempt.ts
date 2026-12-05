@@ -8,6 +8,7 @@ export const FAILURE_MESSAGES = {
   'not-authenticated': 'Historian configured provider is not authenticated',
   'context-capacity': 'Historian batch exceeds configured model context capacity',
   'output-limit': 'Historian streaming response too large',
+  'output-truncated': 'Historian response truncated at the output token limit',
   'provider-error': 'Historian provider returned an error; response body not retained',
   'incomplete-response': 'Historian response incomplete',
   'tool-call': 'Historian attempted a tool call',

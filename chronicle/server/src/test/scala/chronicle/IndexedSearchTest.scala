@@ -191,6 +191,31 @@ class IndexedSearchTest extends munit.FunSuite {
     val privateOnly=index.search("a",query(SearchMode.Semantic),Some(vector(100,testDimensions)))
     assertEquals(privateOnly.total,corpusSize/100); assert(privateOnly.hits.forall(_.session.ownerId=="a"))
   }}
+  test("specified: the statement for many matches returns what the statement of today returns over 12,000 sessions of three owners in nontransitive groups, with and without a filter, in lexical and in hybrid mode") { corpus(testDimensions,corpusSize) { (config,db,archive,index) =>
+    val searches=new RankedSearches(config)
+    try {
+      val needle=emptyFilter.copy(project=Some("needle"))
+      def same(reader: String,text: String,mode: SearchMode,filter: SearchFilter=emptyFilter,offset: Int=0): SearchResult =
+        searches.same(reader,SearchQuery(text,mode,filter,resultSize,offset),vector=Option.when(mode==SearchMode.Hybrid)(vector(100,testDimensions))).toOption.get
+      // A rare word, a word of nearly every piece, a phrase, a negated term; a filter; a page further in.
+      val lexical=(for(reader <- List("a","b","c")) yield {
+        List("targetterm","\"commonterm synthetic\"").foreach(same(reader,_,SearchMode.Lexical))
+        same(reader,"commonterm",SearchMode.Lexical,offset=resultSize*3)
+        reader -> (same(reader,"commonterm",SearchMode.Lexical).total,same(reader,"synthetic -commonterm",SearchMode.Lexical).total,same(reader,"commonterm",SearchMode.Lexical,needle).total)
+      }).toMap
+      // The fixture's classes: reader `a` reads its own sessions and those of `b`; `b` reads everyone's.
+      def common(classes: Int => Boolean,project: Int => Boolean=_ => true): Int = (1 to corpusSize).count(i => classes(i%ownerClasses) && i%targetEvery!=0 && project(i))
+      def target(classes: Int => Boolean): Int = (1 to corpusSize).count(i => classes(i%ownerClasses) && i%targetEvery==0)
+      val (own,everyone)=((owner: Int) => owner==ownerA || owner==ownerB,(_: Int) => true)
+      assertEquals(lexical("a"),(common(own),target(own),common(own,_%needleTemplate==0)))
+      assertEquals(lexical("b"),(common(everyone),target(everyone),common(everyone,_%needleTemplate==0)))
+      assert(lexical("c")._1>lexical("a")._1 && lexical("c")._1<lexical("b")._1,lexical.toString)
+      for(reader <- List("a","b"); text <- List("targetterm","commonterm")) same(reader,text,SearchMode.Hybrid)
+      same("a","commonterm",SearchMode.Hybrid,needle)
+      searches.same("a",SearchQuery("-commonterm",SearchMode.Lexical,emptyFilter,resultSize,0),unindexable=true)
+    } finally searches.close()
+  }}
+
   test("Effectual-GoodCommunication: 2048-dimensional embeddings use halfvec HNSW while preserving float vectors and exact cosine scores") { corpus(2048,highDimensionCorpusSize) { (config,db,archive,index) =>
     val highQuery=query(SearchMode.Semantic)
     db.transaction { c =>
