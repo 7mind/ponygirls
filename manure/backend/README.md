@@ -188,14 +188,80 @@ client or model worker; semantic/hybrid requests return typed unavailable):
 }
 ```
 
-Every field required when configured; synthetic local example, not authorization
+Synthetic local example, not authorization
 to transmit existing/private data. `leaseSeconds` is explicitly bounded to 3..3600; the shared worker renews fenced leases during provider IO, so a finite provider deadline may exceed one lease.
 Only authenticated management search over ready/unexpired names+manifest paths is
 indexed; never credentials/grants/password hashes or payload/file bytes. A write of
 an artifact projects it and queues its indexing job in the same unit of work of the
 store (`MetadataTxn.put`; on PostgreSQL the same transaction); model calls happen only
-in explicit query/index worker paths, outside units of work. Profile identity pins
-endpoint/model/revision/dimensions/prefixes/normalization; rebuild never mixes spaces.
+in explicit query/index worker paths, outside units of work.
+
+**Two kinds of identity.** The block says in one of two ways what the embedding service serves, and one never stands
+in for the other. The seven members `model`, `revision`, `dimensions`, `sendDimensions`, `queryPrefix`,
+`documentPrefix` and `normalization` are the embedding space: with the corpus policy they are the profile of the index,
+and vectors of two spaces are never ranked together. The operation URL, the credential and the bounds are no part of
+it.
+
+- *Declared* (the example above): the block states all seven. Nothing is asked of the service about its identity and
+  no answer is checked for one; the space is within the bounds of a manifest (model and revision of at most 512
+  characters, prefixes of at most 1024, no character of U+007F to U+009F), else the configuration is refused.
+- *Reported*: the block states `manifestUrl` and none of the seven. The service publishes its manifest
+  (`embedding-manifest-v1`, `shared/model-http/README.md`) at that URL, which has the scheme, host and port of
+  `operationUrl` because the operation's credential is sent to it, and stamps every embedding answer with the
+  manifest's id. The prefixes, the dimensions and the revision are then the service's to state:
+
+```json
+{
+  "operationUrl":"http://127.0.0.1:8080/v1/embeddings",
+  "manifestUrl":"http://127.0.0.1:8080/v1/embedding-manifest",
+  "credentialFile":"/run/credentials/manure/embedding-token",
+  "deadlineMs":30000, "maxResponseBytes":4194304,
+  "maxBatch":8, "maxInputBytes":262144, "maxRequestBytes":4194304,
+  "maxConcurrent":1, "maxQueued":4, "batchSize":8,
+  "leaseSeconds":120, "pollIntervalMs":1000
+}
+```
+
+Every other member is required in both kinds. A member without a value (`null`) is not stated. A block that states
+`manifestUrl` and any of the seven, or neither, is refused where the configuration is read (`check-config` too):
+`code=embedding-identity`, with a message that names the keys and no value. A declared block that states some of the
+seven is `bad-envelope`, as before. A manifest URL of another origin than the operation's is refused when `serve`
+builds its embedding service (`stage=embedding code=config`), before the store is used.
+
+**A start adopts the manifest of its embedding service** (`serve`; stage `embedding`, after the schema and before the
+index is brought up). The service keeps a ledger of the manifests its index was built with (the shared index's table
+`pony_retrieval_manifests`, namespace `manure`). A start reads the adoption made last, then asks the embedding service
+what it serves, with no transaction open and bounded by 10 seconds (a declared service answers without a call), and
+decides:
+
+- the service reports the manifest adopted last: it is kept (`manure embedding manifest kept id=…`); nothing is
+  written and nothing is embedded again;
+- it reports another one, or none was adopted yet: it is adopted and recorded with its source (`reported` or
+  `declared`) and the time (`manure embedding manifest adopted id=… model=… revision=… dimensions=… replaced=…`). The
+  index is opened under its profile, and the projection at start queues an indexing job for every artifact whose
+  vectors are of another profile: no operator step, no rebuild command. Until the worker has embedded an artifact
+  again, semantic and hybrid answers leave it out and count it in `pending`; a vector of the earlier space is never
+  ranked; lexical search is complete throughout. After an adoption that replaced another manifest the start adds
+  `manure embedding manifest replaced: what the index holds under the earlier embedding space is embedded again`. A
+  deployment that changes from a declared block to a reported one whose manifest states the same seven values keeps
+  its space id: the manifest is kept and nothing is embedded again;
+- the service cannot be asked (not reachable, an answer that is no valid manifest): the start goes on with the
+  manifest adopted last, unverified (`manure embedding manifest unverified id=… code=…: the saved manifest stays
+  bound`), and no job is superseded. With nothing adopted yet the start fails (`stage=embedding
+  code=model-identity-unknown`): the service does not come up without semantic search instead. A configuration that
+  cannot be used (a credential file that cannot be read) fails the start itself (`code=config`).
+
+The rules a declared space is held to where the configuration is read hold for a reported one when the start has
+learned it: a reported manifest outside them is no valid manifest.
+
+**While the server runs** its embedding service stays bound to the adopted manifest. A reported service is asked again
+every 30 seconds, and at once after an answer that carried another stamp; an answer without the stamp of the bound
+manifest gives no vector. While the service reports another manifest (`manure embedding service reports another
+manifest bound=… reported=… …: embedding is held; restart to adopt`) the server holds: indexing attempts fail
+`model-identity` and are returned with their back-off, semantic and hybrid requests answer `search-unavailable` with
+`query embedding failed`, lexical search answers, and nothing published is changed. When the service reports the
+bound manifest again (`manure embedding manifest verified again id=…`), indexing and queries go on without a restart;
+a restart adopts the other manifest instead. These lines go to standard error, where the indexing events go.
 
 Process readiness: stdout `MANURE_READY {"apiOrigin":"...","port":12345,"pid":123}`
 after migration/reconciliation/bind. No credential or request data in diagnostics.
@@ -207,12 +273,14 @@ PG destination/write-boundary bindings before recovery. An old SQLite root or
 nonempty payload tree with empty/unimported PG metadata fails `migration-required`;
 there is no empty-catalogue adoption. `migrate CONFIG.json` runs schema/retrieval
 bootstrap only under physical-root claims: no HTTP, recovery, sweeper, model call
-or async indexing. It does not import SQLite or authorize subsequent activation.
+or async indexing. It builds no embedding service and asks none, whichever kind of identity the block has: it
+brings the index's tables up to date without a profile and neither reads nor writes the ledger of manifests; the
+profile's row and its vector index are `serve`'s to create, after it adopted. It does not import SQLite or authorize subsequent activation.
 
 `check-config CONFIG.json` parses the same current `Config` and prints
 `MANURE_CONFIG_OK` on success. It reads only the explicit config file (bounded
 1 MiB, strict UTF-8), never referenced credentials/native libraries/payload roots,
-and does not construct JDBC/model clients. Duplicate primary/alias hosts and
+and does not construct JDBC/model clients: a reported identity's manifest is not asked for. Duplicate primary/alias hosts and
 invalid typed settings fail without exposing values.
 
 First imported adoption additionally requires the converter's immutable
@@ -289,7 +357,15 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   work over the accounts, `index: RetrievalUnit` of `shared/retrieval-core` and the snapshots of the projected
   versions, and takes no part in that exclusion; `read[A](SearchReads => A)` is one that only reads, which both
   units of a query are (again as a `transaction` when the declared directory changed). `indexing: RetrievalStore` is the index as the indexing worker uses
-  it. `reproject()` is start-up's pass over every artifact (the `projection` stage).
+  it. `reproject()` is start-up's pass over every artifact (the `projection` stage). Start-up also has `adopted()`
+  (the manifest adopted last, in a unit that first brings the index's own tables up to date), `adopt(manifest,
+  source, at)` (one unit that records an adoption) and `open(profile)`: the index of a store has the profile a start
+  opens it under, once, and is not used before.
+- `SearchEmbedding(service, settings)` (`Search.scala`) is the embedding service of the server and what its start
+  makes of it: `adopt(store, lines)` reads the ledger, asks the service, decides (`Adoption.decide` of
+  `shared/model-http`), records an adoption and opens the index; `bind(decision)` binds the service to the manifest
+  for the life of the server. `client` is the one client of queries and of the worker, the binding's; `binding` is
+  where a status view reads the manifest in use, its source and its state.
 - `SearchProjection(config)` holds the rules, the same on every store: the chunks, attributes, audience, owners and
   version an artifact has in the index (`put`, `remove`), start-up's step for one artifact (`backfill`) and the
   snapshot a hit is delivered with (`pinned`), each over a `SearchTxn`. `Search(store: SearchStore, …)` and
@@ -302,9 +378,10 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   not at all. A store holds at most one binding: `adopt` writes one only into a store that has none, and nothing in
   the port replaces one. `Main.startup` is every start's path over the port, whichever store the wiring picked: the
   observation, the verification of the payload root against it (`RootOwnership.verify`, the imported payload's
-  inventory), the schema, then inside the unit of the binding the root identities once more, the adoption and the
+  inventory), the schema, the manifest of the embedding service and the opening of the index under it (stage
+  `embedding`), then inside the unit of the binding the root identities once more, the adoption and the
   comparison of the stored binding with the accepted one, byte for byte (`migration-required`), then recovery. A
-  `migrate` run takes the same path and adopts nothing.
+  `migrate` run takes the same path and adopts nothing: no payload root and no manifest.
 - `RootMigrationStore` (same file): the store as `plan-root-identity` and `migrate-root-identity` use it
   (`RootIdentityMigration`, which acquires it after the claims on the root directories). Every unit of work begins
   with the store's guard against another client and requires a binding. A store that shows who is connected refuses
@@ -330,7 +407,8 @@ PostgreSQL: `PostgresMetadata`, `PostgresReads` and `PostgresTxn` (`PostgresMeta
 helper `Jdbc` and the catalogue's SQL), over the transactions of `JdbcTransactions` (`JdbcTransactions.scala`);
 `PostgresAuthTxn` and `PostgresAuthReads` (`PostgresAuth.scala`), the account port over the library's store of the
 transaction's connection; `PostgresSearch` and `PostgresSearchStore`
-(`PostgresSearch.scala`): the index and `manure.search_versions` on the caller's connection, their bootstrap, a
+(`PostgresSearch.scala`): the index, the ledger of its manifests (`PostgresManifestLedger` on the shared index's own
+table) and `manure.search_versions` on the caller's connection, their bootstrap, a
 query's transaction on the request admission without the metadata lock, the worker's on the background admission,
 `reproject` in transactions of 1000 artifacts; `PostgresRootBinding` and `PostgresRootMigration`
 (`PostgresRootBinding.scala`) over the statements of `PostgresRootSql`: the observation and the unit of the binding as
@@ -344,7 +422,7 @@ own.
 
 In memory, for tests only (`src/test`): `MemoryStore` is the data of one deployment and
 `MemoryMetadata(store, root, config)` implements `Metadata` and `SearchStore` over it, projecting into
-`MemoryRetrieval` in the same serialized step; `MemoryRootBinding` and `MemoryRootMigration` implement the two root
+`MemoryRetrieval` in the same serialized step, with the store's `MemoryManifestLedger` as the ledger of manifests; `MemoryRootBinding` and `MemoryRootMigration` implement the two root
 ports over the same store, which also knows its clients. Their Scaladoc lists where they cannot equal PostgreSQL: one
 unit of work at a time, matching by whole words and its scores, always the exact semantic scan, a schema that is one
 flag, every client visible. The accounts are not written by hand: the store holds the account library's in-memory
