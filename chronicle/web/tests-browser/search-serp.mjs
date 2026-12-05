@@ -13,7 +13,7 @@ if (!process.env.PLAYWRIGHT_BROWSERS_PATH) throw new Error('Provisioned browsers
 const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), server: { host: '127.0.0.1', port: 0, watch: null }, logLevel: 'error' }); await server.listen();
 const origin = `http://127.0.0.1:${server.httpServer.address().port}`, PAGE = 'tests-browser/goal50.html';
 const browser = await chromium.launch({ headless: true }), results = [], errors = [], dialogs = [];
-const SEARCH_TEXT = 'mode:semantic source', FIRST_BATCH = 10, TOTAL_ROWS = 23, MASTHEAD_HEIGHT = 48, SCROLL_TOLERANCE = 2, SCROLLED_TO = 1500, STICKY_SLACK = 40;
+const SEARCH_TEXT = 'mode:semantic source', FIRST_BATCH = 10, TOTAL_ROWS = 23, MASTHEAD_HEIGHT = 48, SCROLL_TOLERANCE = 2, SCROLLED_TO = 1500, STICKY_SLACK = 40, HEAD_TAB_LIMIT = 40;
 const TITLE = index => `Search conversation ${index}`;
 async function scene(configure, { width = 1440, height = 1000, theme = 'light', text = SEARCH_TEXT, probe = false } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme }), page = await context.newPage(), fixture = new SearchFixture();
@@ -60,6 +60,19 @@ async function loadRows(page, count) {
 }
 const loadAll = page => loadRows(page, Number.POSITIVE_INFINITY);
 const expand = row => row.getByRole('button', { name: 'Context', exact: true }).click();
+// What Tab reaches from the query field while the focus stays in the head of Search (its query bar, its bar and its shortcut
+// row): each control's name, its part of the head and its box. The last entry is the first control beyond the head.
+async function tabThroughHead(page) {
+  const focused = () => page.evaluate(() => {
+    const element = document.activeElement, box = element.getBoundingClientRect(), head = { 'query bar': '.querybar', bar: '[data-view-bar]', 'shortcut row': '.filterbar' };
+    const part = Object.keys(head).find(name => element.closest(`main[aria-label="Search"] ${head[name]}`) !== null) ?? null;
+    return { name: element.getAttribute('aria-label') ?? element.textContent.trim(), part, left: box.left, right: box.right, top: box.top, bottom: box.bottom };
+  });
+  await input(page).focus();
+  const stops = [await focused()];
+  while (stops.at(-1).part !== null && stops.length <= HEAD_TAB_LIMIT) { await page.keyboard.press('Tab'); stops.push(await focused()); }
+  return stops;
+}
 const scrollers = page => page.evaluate(() => [...document.querySelectorAll('body *')].filter(element => {
   const style = getComputedStyle(element);
   return /(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight + 1 && element.getBoundingClientRect().height > 0;
@@ -613,6 +626,20 @@ try {
     const [status, group, info] = parts;
     assert.ok(status.bottom <= group.top && group.top === info.top && group.right <= info.left, `the counter's row is above the row of the switch and the info button: ${JSON.stringify(parts)}`);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'No horizontal document overflow');
+    await context.close();
+  });
+  for (const [width, height] of [[1440, 1000], [390, 844]]) await group(`focus order ${width}px: Tab goes through the query bar, the bar with the List / Cards switch and the shortcut row in the order in which their controls stand on the screen, before and after a submission`, async () => {
+    const { page, context } = await scene(undefined, { width, height });
+    // On the screen a control follows another when it stands to its right on the same row, or on a row below.
+    const follows = (previous, next) => next.top < previous.bottom && previous.top < next.bottom ? next.left >= previous.right : next.top >= previous.bottom;
+    for (const [state, reached] of [['before a submission', ['Search', 'List', 'Cards', 'Mine', 'Search syntax']], ['after a submission', ['Search', 'List', 'Cards', 'How these results were found', 'Mine', 'Search syntax']]]) {
+      if (state === 'after a submission') { await submit(page); await ready(page); }
+      const stops = await tabThroughHead(page), head = stops.slice(0, -1);
+      assert.equal(stops.at(-1).part, null, `${state}, Tab leaves the head of Search: ${JSON.stringify(stops.map(stop => stop.name))}`);
+      assert.deepEqual([...new Set(head.map(stop => stop.part))].sort(), ['bar', 'query bar', 'shortcut row'], `${state}, Tab goes through every part of the head`);
+      for (const name of reached) assert.equal(head.filter(stop => stop.name === name).length, 1, `${state}, Tab reaches ${name} once: ${JSON.stringify(head.map(stop => stop.name))}`);
+      assert.deepEqual(head.slice(1).flatMap((stop, index) => follows(head[index], stop) ? [] : [{ from: head[index], to: stop }]), [], `${state}, every control Tab reaches stands to the right of the one before it on its row, or on a row below`);
+    }
     await context.close();
   });
   assert.deepEqual(errors, []); assert.deepEqual(dialogs, [], 'no native dialogs');
