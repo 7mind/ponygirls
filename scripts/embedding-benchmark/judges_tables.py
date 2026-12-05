@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Prints, as Markdown and as aggregates only, what several judges make of one run of the benchmark: the first of
+--judges is the judge whose grades the rule is read by; each further judge gives the same figures beside it.
+
+    - for each judge the headline table: each arm's difference to the baseline with its interval, on the primary
+      (R+T, nDCG@10), the confirming (S, recall@10 of the target: without grades, so the same under every judge)
+      and the guard measure (H, nDCG@10), from the metrics file measure.py wrote in that judge's view of the run,
+      and for which arm the rule's three conditions would hold first by that judge's grades;
+    - each judge's grades of the run's pool: pairs, pairs without a grade, pairs by grade, the mean grade;
+    - for each pair of judges, over the pairs of the pool both graded: the share with the same grade, the share on
+      the same side of the relevance threshold (grade RELEVANT_GRADE or higher), and Cohen's kappa with linear and
+      with quadratic weights;
+    - for the pairs that the top list of exactly one arm holds (and of the arms of exactly one model), by that arm
+      (model): how many they are and each judge's mean grade of them, over the pairs every judge graded; a judge
+      that grades what only one arm found lower than the other judges do shows here.
+
+A judge is named by the key of its store (student_judge.py); its grades and its metrics are read from its view, the
+pool and the rankings from the run the views are of. Refused when the views' runs are not of one run directory, or
+when the metrics files are not of the same run, baseline, prompt and arms or differ on slice S. Standard output
+holds counts and figures: no query, no piece, no id.
+"""
+
+import argparse
+import os
+
+import benchmark_eval
+import measure
+import results_tables
+import store
+import student_judge
+
+GRADES = tuple(range(len(benchmark_eval.GAINS)))
+LINEAR, QUADRATIC = 1, 2
+
+
+# --- pure -----------------------------------------------------------------------------------------------------------
+
+def weighted_kappa(pairs, power):
+    """Cohen's weighted kappa of two gradings of the same items. `pairs`: [(grade of one, grade of the other)];
+    the weight of a disagreement is (the distance of the two grades / the largest distance) ** power: LINEAR or
+    QUADRATIC. None when there is no pair or when chance alone leaves no disagreement to expect (one of the two
+    gave one grade throughout and so did the other, the same)."""
+    if not pairs:
+        return None
+    span = GRADES[-1] - GRADES[0]
+    count = len(pairs)
+    first = [sum(1 for one, _ in pairs if one == grade) / count for grade in GRADES]
+    second = [sum(1 for _, other in pairs if other == grade) / count for grade in GRADES]
+    observed = sum((abs(one - other) / span) ** power for one, other in pairs) / count
+    expected = sum(first[one] * second[other] * (abs(one - other) / span) ** power for one in GRADES for other in GRADES)
+    return None if expected == 0 else 1 - observed / expected
+
+
+def agreement(pairs):
+    """How two gradings of the same items agree. `pairs`: [(grade of one, grade of the other)], both grades given."""
+    count = len(pairs)
+    return {"pairs": count,
+            "same_grade": sum(1 for one, other in pairs if one == other) / count if count else None,
+            "same_side": sum(1 for one, other in pairs if (one >= benchmark_eval.RELEVANT_GRADE) == (other >= benchmark_eval.RELEVANT_GRADE)) / count if count else None,
+            "kappa_linear": weighted_kappa(pairs, LINEAR), "kappa_quadratic": weighted_kappa(pairs, QUADRATIC)}
+
+
+def grades_summary(grades):
+    """Counts of one judge's grades of a set of pairs. `grades`: one value per pair; None: no grade."""
+    given = [grade for grade in grades if grade is not None]
+    return {"pairs": len(grades), "without_a_grade": len(grades) - len(given), "by_grade": [sum(1 for grade in given if grade == value) for value in GRADES],
+            "mean": sum(given) / len(given) if given else None}
+
+
+def model_of(arm):
+    """The model of an arm: what its name holds before the width or the stages ("eg2-128>768": "eg2")."""
+    return arm.split("-")[0]
+
+
+def sole_holders(holders):
+    """({arm: [pairs only that arm's top list holds]}, {model: [pairs only the arms of that model hold]}).
+    `holders`: {pair: set of the arms whose top list holds it}."""
+    by_arm, by_model = {}, {}
+    for pair, arms in holders.items():
+        if len(arms) == 1:
+            by_arm.setdefault(next(iter(arms)), []).append(pair)
+        models = {model_of(arm) for arm in arms}
+        if len(models) == 1:
+            by_model.setdefault(next(iter(models)), []).append(pair)
+    return by_arm, by_model
+
+
+def mean_grades(pairs, grades_by_judge):
+    """(how many of `pairs` every judge graded, each judge's mean grade over those; None for none).
+    `grades_by_judge`: [{pair: grade or None}] in the judges' order."""
+    graded = [pair for pair in pairs if all(grades.get(pair) is not None for grades in grades_by_judge)]
+    return len(graded), [sum(grades[pair] for pair in graded) / len(graded) if graded else None for grades in grades_by_judge]
+
+
+# --- reading --------------------------------------------------------------------------------------------------------
+
+def pool_of(run, slices):
+    """({slice: {(query id, piece): (query id, piece id)}}) of a run's pool: the keys only, no text is kept."""
+    return {name: {(pair["query_id"], pair["piece"]): (pair["query_id"], pair["piece_id"]) for pair in store.read_lines(os.path.join(run, "pool", name + ".jsonl"))}
+            for name in slices}
+
+
+def holders_of(run, slices, pool):
+    """{pair of the pool: set of the arms whose top list holds it}, over the scored queries' lists of every arm."""
+    holders = {}
+    for name in slices:
+        for arm, tops in measure.rankings_of(run, name).items():
+            for query_id, top in tops.items():
+                for _, piece, _ in top:
+                    holders.setdefault(pool[name][(query_id, piece)], set()).add(arm)
+    return holders
+
+
+def checked_metrics(metrics):
+    """Refused unless the metrics files are of one run, baseline, prompt, bootstrap and set of arms, and agree on
+    slice S, which has no grades."""
+    first = metrics[0]
+    for other in metrics[1:]:
+        for key in ("run", "baseline", "judge_prompt", "bootstrap"):
+            if other[key] != first[key]:
+                raise SystemExit("refused: the metrics files differ in %s" % key)
+        if other["slices"]["S"] != first["slices"]["S"]:
+            raise SystemExit("refused: the metrics files differ on slice S, which no judge grades")
+        for name in ("R+T", "H"):
+            if sorted(other["slices"][name]["all"]["ndcg"]) != sorted(first["slices"][name]["all"]["ndcg"]):
+                raise SystemExit("refused: the metrics files are not of the same arms")
+
+
+# --- printing -------------------------------------------------------------------------------------------------------
+
+def number(value, form):
+    return "–" if value is None else form % value
+
+
+def headline(label, result):
+    slices = result["slices"]
+    results_tables.differences("%s: difference to %s (95 %% interval); number of queries in the heading" % (label, result["baseline"]),
+                               [("R+T nDCG@10", slices["R+T"]["all"]["ndcg"]), ("S recall@10 of the target", slices["S"]["recall"]), ("H nDCG@10", slices["H"]["all"]["ndcg"])])
+    counts = result["counts"]
+    print("\nPairs %d, without a grade %d; queries left out for an ungraded pair %d; without nDCG: R+T %d, H %d." % (
+        sum(part["pairs"] for part in counts.values()), sum(part["pairs_ungraded"] for part in counts.values()), sum(part["left_out_for_an_ungraded_pair"] for part in counts.values()),
+        slices["R+T"]["all"]["ndcg_queries_without_a_value"], slices["H"]["all"]["ndcg_queries_without_a_value"]))
+    for family, name in (("widths", "widths"), ("two_stage", "two-stage arms")):
+        outcome = result["rule"][family]
+        print("By these grades, among the %s the three conditions hold first for: %s; primary and confirming disagree for: %s." % (
+            name, outcome["yields"] or "no arm", ", ".join(outcome["disagree"]) or "no arm"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--student-dir", required=True)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--slices", required=True, help="the graded slices, comma-separated, of R,T,H")
+    parser.add_argument("--judges", required=True, help="the keys of the judges' stores, comma-separated; the first is the judge the rule is read by")
+    arguments = parser.parse_args()
+    student = store.require_data_dir(arguments.student_dir)
+    judges, slices = arguments.judges.split(","), arguments.slices.split(",")
+    views = [student_judge.view_of(student, key) for key in judges]
+    runs = [os.path.join(view, "runs", arguments.run) for view in views]
+    if len({os.path.realpath(os.path.join(run, name)) for run in runs for name in ("pool", "rankings")}) != 2:
+        raise SystemExit("refused: the judges' views of %s are not of one run directory" % arguments.run)
+    metrics = [store.read_json(os.path.join(run, "results", "metrics.json")) for run in runs]
+    checked_metrics(metrics)
+    prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
+    run = runs[0]
+    pool = pool_of(run, slices)
+    holders = holders_of(run, slices, pool)
+    grades = [{(line["query_id"], line["piece_id"]): line["grade"] for line in store.read_lines(os.path.join(view, "judge", "grades.jsonl")) if line["prompt"] == prompt}
+              for view in views]
+    groups = [("all", slices)] + ([("R+T", ["R", "T"])] if "R" in slices and "T" in slices else []) + [(name, [name]) for name in slices]
+    pairs_of = {label: sorted({pair for name in members for pair in pool[name].values()}) for label, members in groups}
+
+    print("Run %s, slices %s. Judges, the first being the judge the rule is read by:\n" % (arguments.run, ", ".join(slices)))
+    for index, key in enumerate(judges):
+        print("- J%d: `%s`" % (index + 1, key))
+    for index, result in enumerate(metrics):
+        headline("J%d" % (index + 1), result)
+
+    print("\n**Each judge's grades of the pool**\n")
+    print("| Judge | Pairs | Without a grade | Grade 0 | Grade 1 | Grade 2 | Grade 3 | Mean grade | Grade %d or higher |" % benchmark_eval.RELEVANT_GRADE)
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for index, of_judge in enumerate(grades):
+        summary = grades_summary([of_judge.get(pair) for pair in pairs_of["all"]])
+        graded = summary["pairs"] - summary["without_a_grade"]
+        print("| J%d | %d | %d | %s | %s | %s |" % (index + 1, summary["pairs"], summary["without_a_grade"], " | ".join("%d" % count for count in summary["by_grade"]), number(summary["mean"], "%.3f"),
+                                                number(sum(summary["by_grade"][benchmark_eval.RELEVANT_GRADE:]) / graded if graded else None, "%.3f")))
+
+    print("\n**Agreement of each pair of judges, over the pairs both graded**\n")
+    print("| Judges | Pairs of | Pairs | Same grade | Same side of grade %d | Kappa, linear weights | Kappa, quadratic weights |" % benchmark_eval.RELEVANT_GRADE)
+    print("|---|---|---:|---:|---:|---:|---:|")
+    for one in range(len(judges)):
+        for other in range(one + 1, len(judges)):
+            for label, _ in groups:
+                both = [(grades[one].get(pair), grades[other].get(pair)) for pair in pairs_of[label]]
+                figures = agreement([(first, second) for first, second in both if first is not None and second is not None])
+                print("| J%d, J%d | %s | %d | %s | %s | %s | %s |" % (one + 1, other + 1, label, figures["pairs"], number(figures["same_grade"], "%.3f"), number(figures["same_side"], "%.3f"),
+                                                                 number(figures["kappa_linear"], "%.3f"), number(figures["kappa_quadratic"], "%.3f")))
+
+    by_arm, by_model = sole_holders(holders)
+    heading = " | ".join("J%d mean grade" % (index + 1) for index in range(len(judges)))
+    for title, table, order in (("Pairs that the top list of exactly one arm holds, by that arm", by_arm, [arm for arm in results_tables.ARM_ORDER if arm in by_arm]),
+                                ("Pairs that only the arms of one model hold, by that model", by_model, sorted(by_model))):
+        print("\n**%s: each judge's mean grade**\n" % title)
+        print("| Holder | Pairs | Graded by every judge | %s |" % heading)
+        print("|---|---:|---:|" + "---:|" * len(judges))
+        rows = [(name, table[name]) for name in order] + [("held by more than one", [pair for pair in holders if pair not in {only for pairs in table.values() for only in pairs}]),
+                                                          ("every pair of the pool", list(holders))]
+        for name, pairs in rows:
+            graded, means = mean_grades(pairs, grades)
+            print("| %s | %d | %d | %s |" % (name, len(pairs), graded, " | ".join(number(mean, "%.3f") for mean in means)))
+
+
+if __name__ == "__main__":
+    main()
