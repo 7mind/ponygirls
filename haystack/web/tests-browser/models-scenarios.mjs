@@ -23,8 +23,11 @@ const MIGRATED = "#/browse?q=project%3A%22notes%22";
  * (the loop writes there the minute that ended and the index as it is then, and the leg's last records were embedded
  * a moment ago), the loop's write, and a read by the page. It is a bound of this wait alone: no product deadline, and
  * nothing else in the leg waits for it. It is one deadline, from the first reading of the page to the reading that
- * shows the point: every wait in between is given what is left of it, and a reading that shows the point after it
- * is a failure as one that never shows it is.
+ * shows the point. What it bounds: the waits for the page, each of which is given what is left of it, and a point
+ * that shows late, which is a failure as one that never shows is. What it does not bound: a read of the page that
+ * takes no timeout (a count, the texts of the index line and of the tiles, those the failure's own text is made of
+ * among them). A page that stops answering such a read is ended by the bound of the whole browser run
+ * (haystack/scripts/test-browser.sh), as a failure of that run and not in this scenario's words.
  */
 const RECORDED_POINT_MS = 90000;
 
@@ -252,9 +255,9 @@ export async function modelsScenarios({ check, browser, password, configured, le
     const figures = () => outlet(page).locator(".models-index .index-figures > span").allInnerTexts();
     const all = [`${records} records embedded with this model`, "0 waiting", "0 failed", `of ${records} records`];
     const deadline = Date.now() + RECORDED_POINT_MS;
-    /** The failure of this wait, in its own words, with what the page reads now. */
+    /** The failure of this wait, in its own words, with what the page reads now: two reads that take no timeout and so are outside the bound. */
     const late = async () => assert.fail(`within ${RECORDED_POINT_MS / 1000} s (one minute boundary, the loop's write and a read) the index line reads ${JSON.stringify(all)} and the hour has a recorded point with a call; after ${Math.round((Date.now() - deadline + RECORDED_POINT_MS) / 1000)} s the line reads ${JSON.stringify(await figures())}, the tiles ${JSON.stringify(await outlet(page).locator(".models-tiles > .tile").allInnerTexts())}`);
-    /** One wait of the page, given what is left of the bound: that it ran out is this wait's failure, said as such. */
+    /** One wait of the page that takes a timeout, given what is left of the bound: that it ran out is this wait's failure, said as such. */
     const within = async (wait) => {
       const left = deadline - Date.now();
       if (left <= 0) await late();
@@ -283,7 +286,7 @@ export async function modelsScenarios({ check, browser, password, configured, le
       await within((timeout) => page.getByRole("menu", { name: "Account", exact: true }).getByRole("menuitem", { name: "Models", exact: true }).click({ timeout }));
       await within((timeout) => heading(page).waitFor({ timeout }));
     }
-    // The point is shown: in time, or this wait has failed like one that never showed it.
+    // The point is shown: in time, or this wait has failed like one that never showed it. The reads in between took no timeout.
     if (Date.now() > deadline) await late();
     assert.equal(await latency.locator("svg.chart .chart-empty").count(), 0);
     const calls = outlet(page).locator(".models-tiles > .tile").filter({ has: page.locator(".tile-label", { hasText: /^Calls$/ }) }).locator(".tile-value");

@@ -179,8 +179,10 @@ Models view".
   them again. A server that is killed loses what its memory held: the minute in progress, and the minutes that
   waited if the database was away, up to those ten.
 - A server that is told to stop finishes the unit of work it has in hand, then attempts once to write the minutes
-  that wait and the minute in progress, and waits 5 s for that; what is not written by then is lost. The 5 s are
-  the wait for that last write, not a bound of the stop.
+  that wait and the minute in progress, and waits 5 s for that. A write that is inside its transaction when the
+  5 s end is not waited for and can still commit, since the server lets a transaction that has begun finish before
+  it closes its database pool; what has not begun by then is lost. The 5 s are the wait for that last write, not a
+  bound of the stop.
 
 ## Known bounds (disclosed, never silent)
 
