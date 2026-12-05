@@ -59,8 +59,8 @@ object FindKernel {
       val current = items.iterator.map(item => item.key -> item).toMap
       plan.texts.map { text =>
         val context = AstNode.And(text.context)
-        Nearest.read(view, text, input.vectors(text.number), plan.includeArchived, input.now, input.bounds, _.map { key =>
-          current.get(key).fold(ContextVerdict.Absent)(item => if (holds(context, item)) ContextVerdict.Passes else ContextVerdict.Fails)
+        Nearest.read(view, text, input.vectors(text.number), plan.includeArchived, input.now, input.bounds, _.map { published =>
+          current.get(published.key).filter(_.revision >= published.revision).fold(ContextVerdict.Absent)(item => if (holds(context, item)) ContextVerdict.Passes else ContextVerdict.Fails)
         })
       }
     }
