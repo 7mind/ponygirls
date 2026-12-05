@@ -389,11 +389,17 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   private val Adoptions = "retrieval.manifest"
   private val FirstAdoption = "YmxhYmJlcg/0000000000000000001"
   private def credential(dir: Path): Path = Files.writeString(dir.resolve("embedding.credential"), "")
+  /** A search of the room for the word in `mode`: the status and the body as the wire carries them. */
+  private def search(port: Int, word: String, mode: api.SearchMode): (Int, Json) =
+    post(port, "search", Wire.encode(api.SearchRequest.codecJson, api.SearchRequest(word, mode, Some(Room), None, None, false, false, 0, 10)))
   /** The bodies a semantic search of the room finds for the word, and how many messages it counts as not embedded yet. */
   private def found(port: Int, word: String): (Int, List[String], Long) = {
-    val answer = post(port, "search", Wire.encode(api.SearchRequest.codecJson, api.SearchRequest(word, api.SearchMode.Semantic, Some(Room), None, None, false, false, 0, 10)))
+    val answer = search(port, word, api.SearchMode.Semantic)
     if (answer._1 != 200) (answer._1, Nil, 0L) else { val result = Wire.decode(api.SearchResult.codecJson, answer._2); (200, result.hits.map(_.message.body), result.pending) }
   }
+  /** What the wire carries for a search by meaning whose query could not be embedded, written out: the status, and
+    * the body's code and message as the frozen contract has them. */
+  private val QueryEmbeddingFailed = (503, io.circe.parser.parse("""{"code":"unavailable","message":"query embedding failed","reason":null}""").fold(throw _, identity))
 
   store.test("with an embedding endpoint that reports its identity and that nothing serves, on a store without a saved manifest: migrate lays the store out and ends with exit 0, for it asks no embedding service; serve does not come up: one failure line of the stage manifest with the code model-identity-unknown, and exit 1; no adoption is a row of the store") { case (dir, db) =>
     val (operationUrl, manifestUrl) = ManifestServer.nowhere()
@@ -437,6 +443,38 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         assertEquals((second.exited(ExitBound), second.errors(Serving), said(second)), (Some(0), Nil, List("blabber: " + ManifestEvent.Kept(manifest.id).line, "blabber: ready")))
         assertEquals((held(db, Adoptions), service.received(ManifestServer.DocumentPrefix).unsafeRunSync()), (Vector(FirstAdoption -> manifest.json.noSpaces), sent))
       } finally second.close()
+    } finally release.unsafeRunSync()
+  }
+
+  store.test("a serving process whose embedding service starts to report another manifest and to stamp its answers with it holds: through HTTP a semantic and a hybrid search are answered 503 with the code unavailable and the message \"query embedding failed\", no request for a vector reaches the service, and a lexical search is answered as before") { case (dir, db) =>
+    val port = freePort()
+    val body = "kestrel over the harbour"
+    val manifest = ManifestServer.manifest("checkpoint-1", ManifestServer.NativeDimensions)
+    val other = ManifestServer.manifest("checkpoint-2", ManifestServer.NativeDimensions)
+    val changed = "blabber: " + ManifestEvent.Changed(manifest.id, other).line
+    val (service, release) = ManifestServer.resource.allocated.unsafeRunSync()
+    try {
+      service.serve(manifest).unsafeRunSync()
+      val server = MainChild.start(dir, "serve", configuration(dir, section(db), port,
+        change = ManifestServer.configured(ManifestServer.reporting(service.operationUrl, service.manifestUrl, credential(dir)))))
+      try {
+        ready(server)
+        assertEquals((attach(port), say(port, body, "request-1")._1), (200, 200))
+        eventually("the message is embedded and found by meaning")(Option.when(found(port, "harbour") == (200, List(body), 0L))(()))
+        service.serve(other).unsafeRunSync()
+        // The first answer under the other manifest is refused by its stamp, and the binding asks its service at once.
+        assertEquals(search(port, "harbour", api.SearchMode.Semantic), QueryEmbeddingFailed)
+        eventually("the line of a service that reports another manifest")(Option.when(said(server).contains(changed))(()))
+        // The binding's state is `Changed` from that line on: both modes by meaning, and nothing is asked of the service.
+        val asked = service.received.unsafeRunSync()
+        assertEquals(search(port, "harbour", api.SearchMode.Semantic), QueryEmbeddingFailed)
+        assertEquals(search(port, "harbour", api.SearchMode.Hybrid), QueryEmbeddingFailed)
+        assertEquals(service.received.unsafeRunSync(), asked)
+        val lexical = search(port, "harbour", api.SearchMode.Lexical)
+        assertEquals((lexical._1, Wire.decode(api.SearchResult.codecJson, lexical._2).hits.map(_.message.body)), (200, List(body)))
+        server.terminate()
+        assertEquals((server.exited(ExitBound), server.errors(Serving), said(server)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready", changed)))
+      } finally server.close()
     } finally release.unsafeRunSync()
   }
 }

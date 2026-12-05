@@ -1,6 +1,6 @@
 package blabber
 
-import blabber.IndexStartContract.{Process, Store}
+import blabber.IndexStartContract.{Job, Process, Store}
 import blabber.retrieval.SearchIndex
 import blabber.storage.clickhouse.ClickHouseBlabberStorage
 import blabber.support.{ClickHouseAdapter, NoAccounts}
@@ -10,7 +10,7 @@ import ponygirls.auth.IndexingPolicy
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.Base64
-import ponygirls.clickhouse.{Columns, Row, TestDatabase}
+import ponygirls.clickhouse.{Columns, KeyRange, Row, TestDatabase}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestLedger, ManifestSource, RetrievalProfile}
 import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
 import scala.concurrent.duration.*
@@ -27,6 +27,9 @@ final class ClickHouseIndexStartSuite extends IndexStartContract {
   /** The kind of the row that holds the layout of an index, as it is in the store, and a number of a layout that
     * this binary does not know. */
   private val IndexLayoutKind = "retrieval.layout"
+  /** The kind of the rows of the index's jobs, one row a source, and more rows than a case leaves in one read. */
+  private val JobKind = "retrieval.job"
+  private val JobsRead = 1000
   private val UnknownLayout = "3"
   /** Every version of every row of a kind as the server holds them: a row that a unit wrote again is one more. */
   private def versions(database: TestDatabase, kind: String): IO[Vector[String]] = IO.blocking {
@@ -41,7 +44,15 @@ final class ClickHouseIndexStartSuite extends IndexStartContract {
         Process(ClickHouseBlabberStorage.opening(engine, Projection, IndexingPolicy.defaults, NoAccounts, ClickHouseAdapter.Shape), idle)
       }
       def history: IO[List[AdoptedManifest]] = ClickHouseAdapter.engine(database).use(_.read(ledger.history(_, ManifestLedger.MaxHistory)))
-      def jobs: IO[Vector[String]] = versions(database, "retrieval.job")
+      def jobs: IO[Vector[String]] = versions(database, JobKind)
+      /** The job rows as a unit of the engine reads them now: the id and the attempts of a row's body, the profile
+        * and the state of its columns. */
+      def indexing: IO[Vector[Job]] = ClickHouseAdapter.engine(database).use(_.read(_.range(KeyRange(JobKind, "", None, JobsRead, reverse = false)))).map(_.map { row =>
+        val body = io.circe.parser.parse(row.body).fold(throw _, _.hcursor)
+        Job(body.get[String]("id").fold(throw _, identity), row.columns.s1, row.columns.s2, body.get[Int]("attempts").fold(throw _, identity))
+      })
+      val queued = "queued"
+      val complete = "complete"
       def published: IO[Vector[String]] = versions(database, "retrieval.publication")
       /** This store keeps no row for a profile. */
       def profiles: IO[Int] = IO.pure(0)

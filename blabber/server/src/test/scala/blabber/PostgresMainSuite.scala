@@ -99,29 +99,45 @@ final class PostgresMainSuite extends munit.FunSuite {
     finally refused.close()
   }
 
+  private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
+  /** One request of the configured token of the service account `ci`: the status and the body. */
+  private def post(port: Int, operation: String, body: Json): (Int, Json) = {
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(30))
+      .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
+    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
+    answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$operation answered ${answer.statusCode} without JSON"), identity)
+  }
+  private val Room = "selection"
+  private val Session = "pi:m1"
+  private val Body = "kestrel over the harbour"
+  /** A search of the room for a word of the message, in `mode`: the status and the body as the wire carries them. */
+  private def search(port: Int, mode: api.SearchMode): (Int, Json) =
+    post(port, "search", Wire.encode(api.SearchRequest.codecJson, api.SearchRequest("harbour", mode, Some(Room), None, None, false, false, 0, 10)))
+  /** The bodies a semantic search of the room finds, and how many messages it counts as not embedded yet. */
+  private def found(port: Int): (Int, List[String], Long) = {
+    val answer = search(port, api.SearchMode.Semantic)
+    if (answer._1 != 200) (answer._1, Nil, 0L) else { val result = Wire.decode(api.SearchResult.codecJson, answer._2); (200, result.hits.map(_.message.body), result.pending) }
+  }
+  private def ready(server: MainChild.Child, deadline: Long): Unit = {
+    while (server.alive && !server.output.linesIterator.contains("blabber: ready") && System.nanoTime() < deadline) Thread.sleep(50)
+    assert(server.alive && server.output.linesIterator.contains("blabber: ready"), "the server did not come to its ready line: " + server.errors.mkString(" | "))
+  }
+  /** A session attaches and posts the message, and the worker of the process embeds it by itself: a semantic search
+    * finds it and counts nothing as pending. */
+  private def embedded(port: Int, deadline: Long): Unit = {
+    assertEquals(post(port, "attach", Wire.encode(api.AttachRequest.codecJson, api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1",
+      "anthropic/claude-sonnet-4-5", "medium"), "main", "", api.Accept.Room, None)))._1, 200)
+    assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, Body, None, "request-1")))._1, 200)
+    while (found(port) != (200, List(Body), 0L) && System.nanoTime() < deadline) Thread.sleep(50)
+    assertEquals(found(port), (200, List(Body), 0L))
+  }
+
   test("serve with an embedding endpoint that reports its identity says that it adopted the service's manifest, embeds a posted message under the manifest's prefix and answers a semantic search with it through HTTP; a second start says that it kept the manifest and finds the message without asking for its vector again") {
     val deadline = System.nanoTime() + ChatSuite.Bound.toNanos
     def left: FiniteDuration = (deadline - System.nanoTime()).max(0L).nanos
     val dir = temp.directory("blabber-postgres-main")
     PostgresAdapter.database(PostgresAdapter.config).use(_ => IO.unit).unsafeRunSync()
     val port = freePort()
-    val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
-    def post(operation: String, body: Json): (Int, Json) = {
-      val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(30))
-        .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
-      val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
-      answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$operation answered ${answer.statusCode} without JSON"), identity)
-    }
-    val (room, session, body) = ("selection", "pi:m1", "kestrel over the harbour")
-    /** The bodies a semantic search of the room finds, and how many messages it counts as not embedded yet. */
-    def found(): (Int, List[String], Long) = {
-      val answer = post("search", Wire.encode(api.SearchRequest.codecJson, api.SearchRequest("harbour", api.SearchMode.Semantic, Some(room), None, None, false, false, 0, 10)))
-      if (answer._1 != 200) (answer._1, Nil, 0L) else { val result = Wire.decode(api.SearchResult.codecJson, answer._2); (200, result.hits.map(_.message.body), result.pending) }
-    }
-    def ready(server: MainChild.Child): Unit = {
-      while (server.alive && !server.output.linesIterator.contains("blabber: ready") && System.nanoTime() < deadline) Thread.sleep(50)
-      assert(server.alive && server.output.linesIterator.contains("blabber: ready"), "the server did not come to its ready line: " + server.errors.mkString(" | "))
-    }
     val manifest = ManifestServer.manifest("checkpoint-1", ManifestServer.NativeDimensions)
     val (service, release) = ManifestServer.resource.allocated.unsafeRunSync()
     try {
@@ -129,26 +145,59 @@ final class PostgresMainSuite extends munit.FunSuite {
       val path = embedding(dir, port, ManifestServer.reporting(service.operationUrl, service.manifestUrl, credential(dir)))
       val first = MainChild.start(dir, "serve", path)
       try {
-        ready(first)
-        assertEquals(post("attach", Wire.encode(api.AttachRequest.codecJson, api.AttachRequest(room, session, api.AgentInfo("tester", "host-1.example", "pi", "m1",
-          "anthropic/claude-sonnet-4-5", "medium"), "main", "", api.Accept.Room, None)))._1, 200)
-        assertEquals(post("post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(room, session, Nil, body, None, "request-1")))._1, 200)
-        // The worker of the process embeds it by itself.
-        while (found() != (200, List(body), 0L) && System.nanoTime() < deadline) Thread.sleep(50)
-        assertEquals(found(), (200, List(body), 0L))
+        ready(first, deadline)
+        embedded(port, deadline)
         first.terminate()
         assertEquals((first.exited(left), first.errors(Serving), said(first)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready")))
       } finally first.close()
       val sent = service.received(ManifestServer.DocumentPrefix).unsafeRunSync()
-      assertEquals(sent, Vector(body))
+      assertEquals(sent, Vector(Body))
       val second = MainChild.start(dir, "serve", path)
       try {
-        ready(second)
-        assertEquals(found(), (200, List(body), 0L))
+        ready(second, deadline)
+        assertEquals(found(port), (200, List(Body), 0L))
         second.terminate()
         assertEquals((second.exited(left), second.errors(Serving), said(second)), (Some(0), Nil, List("blabber: " + ManifestEvent.Kept(manifest.id).line, "blabber: ready")))
         assertEquals(service.received(ManifestServer.DocumentPrefix).unsafeRunSync(), sent)
       } finally second.close()
+    } finally release.unsafeRunSync()
+  }
+
+  /** What the wire carries for a search by meaning whose query could not be embedded, written out: the status, and
+    * the body's code and message as the frozen contract has them. */
+  private val QueryEmbeddingFailed = (503, io.circe.parser.parse("""{"code":"unavailable","message":"query embedding failed","reason":null}""").fold(throw _, identity))
+
+  test("a serving process whose embedding service starts to report another manifest and to stamp its answers with it holds: through HTTP a semantic and a hybrid search are answered 503 with the code unavailable and the message \"query embedding failed\", no request for a vector reaches the service, and a lexical search is answered as before") {
+    val deadline = System.nanoTime() + ChatSuite.Bound.toNanos
+    def left: FiniteDuration = (deadline - System.nanoTime()).max(0L).nanos
+    val dir = temp.directory("blabber-postgres-main")
+    PostgresAdapter.database(PostgresAdapter.config).use(_ => IO.unit).unsafeRunSync()
+    val port = freePort()
+    val manifest = ManifestServer.manifest("checkpoint-1", ManifestServer.NativeDimensions)
+    val other = ManifestServer.manifest("checkpoint-2", ManifestServer.NativeDimensions)
+    val changed = "blabber: " + ManifestEvent.Changed(manifest.id, other).line
+    val (service, release) = ManifestServer.resource.allocated.unsafeRunSync()
+    try {
+      service.serve(manifest).unsafeRunSync()
+      val server = MainChild.start(dir, "serve", embedding(dir, port, ManifestServer.reporting(service.operationUrl, service.manifestUrl, credential(dir))))
+      try {
+        ready(server, deadline)
+        embedded(port, deadline)
+        service.serve(other).unsafeRunSync()
+        // The first answer under the other manifest is refused by its stamp, and the binding asks its service at once.
+        assertEquals(search(port, api.SearchMode.Semantic), QueryEmbeddingFailed)
+        while (!said(server).contains(changed) && System.nanoTime() < deadline) Thread.sleep(50)
+        assert(said(server).contains(changed), "the server did not say that its embedding service reports another manifest: " + said(server).mkString(" | "))
+        // The binding's state is `Changed` from that line on: both modes by meaning, and nothing is asked of the service.
+        val asked = service.received.unsafeRunSync()
+        assertEquals(search(port, api.SearchMode.Semantic), QueryEmbeddingFailed)
+        assertEquals(search(port, api.SearchMode.Hybrid), QueryEmbeddingFailed)
+        assertEquals(service.received.unsafeRunSync(), asked)
+        val lexical = search(port, api.SearchMode.Lexical)
+        assertEquals((lexical._1, Wire.decode(api.SearchResult.codecJson, lexical._2).hits.map(_.message.body)), (200, List(Body)))
+        server.terminate()
+        assertEquals((server.exited(left), server.errors(Serving), said(server)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready", changed)))
+      } finally server.close()
     } finally release.unsafeRunSync()
   }
 }
