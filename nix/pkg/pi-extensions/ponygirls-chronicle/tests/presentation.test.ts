@@ -1,14 +1,14 @@
 /** Behavioral-Active × Blackbox × Atomic; what a reading of the collector looks like on the /pony row, in the pane and as text. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { PONY_ENTER, checkPonySummary, type Fact } from "@ponygirls/pi-ui";
+import { PONY_ENTER, checkPonySummary, operatorDisplay, type Fact } from "@ponygirls/pi-ui";
 import type { ControlsAnswer } from "../src/collector.ts";
 import {
   ENTRY_ACTIONS, chronicleDetails, chronicleFacts, chronicleOverview, chronicleState, chronicleText, coverage, projectNotice, storedCoverage, uploadsNotice,
   type Notice, type ProjectControl,
 } from "../src/presentation.ts";
 import type { Reading } from "../src/readings.ts";
-import { COLLECTING, COUNTERS, HEALTHY, HOME, HOUR, MINUTE, NOW, PROJECT, reading } from "./fixtures.ts";
+import { COLLECTING, COUNTERS, HEALTHY, HOME, HOUR, MINUTE, NOW, PROJECT, reading, summaryFor } from "./fixtures.ts";
 
 const SHOWN = { now: NOW, home: HOME };
 const STATUS = { key: PONY_ENTER, label: "status", command: "chronicle" };
@@ -245,4 +245,26 @@ test("a control is answered with one sentence in the words of the extension's co
   assert.deepEqual(said(uploadsNotice("resume", absent)), ["Chronicle uploads were not resumed: the collector is not installed.", "error"]);
   assert.deepEqual(project("exclude", { kind: "failed", reason: "collector-disabled" }, { kind: "disabled", at: NOW }), ["~/work/example-project was not excluded from Chronicle: collector-disabled.", "error"]);
   assert.deepEqual(project("include", failed, unread), ["~/work/example-project was not included in Chronicle again: spool-busy.", "error"]);
+});
+
+// A directory may be named anything: an escape sequence in a name must not reach the terminal.
+test("a path that holds anything but printable ASCII is shown as the kit's escaped text, in the pane, the text form and the notices", () => {
+  const above = "/home/u/work/clear\x1b[2Jscreen";
+  const project = `${above}/pr\u00f6ject`;
+  const shown: Reading = { kind: "summary", summary: summaryFor(HEALTHY, { paused: false, exclusions: [above, "/srv/plain dir"] }, [], project), project, at: NOW };
+  const escapedAbove = operatorDisplay("~/work/clear\x1b[2Jscreen");
+  const escapedProject = operatorDisplay("~/work/clear\x1b[2Jscreen/pr\u00f6ject");
+  assert.equal(escapedAbove, '"~/work/clear\\u001b[2Jscreen"');
+  assert.deepEqual(paneFacts(shown)[2], [`Project: ${escapedProject}`, `Excluded: ${escapedAbove} · /srv/plain dir`]);
+  assert.equal(paneFacts(shown)[0]![1], `Uploads: on · this project is excluded with ${escapedAbove}`);
+  const done: ControlsAnswer = { kind: "controls", controls: { paused: false, exclusions: [above] } };
+  const texts = [
+    chronicleText(shown, SHOWN),
+    ...chronicleOverview(shown, SHOWN).facts.flat().flatMap((fact) => fact.value.map((segment) => segment.text)),
+    projectNotice("exclude", done, shown, project, HOME).text,
+    projectNotice("include", done, shown, project, HOME).text,
+    projectNotice("include", { kind: "failed", reason: "spool-busy" }, shown, project, HOME).text,
+  ];
+  for (const text of texts) assert.doesNotMatch(text, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/, JSON.stringify(text));
+  assert.equal(projectNotice("include", done, shown, project, HOME).text, `${escapedProject} is still excluded from Chronicle: ${escapedAbove} is excluded and covers it.`);
 });

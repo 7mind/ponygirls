@@ -145,4 +145,7 @@ nothing asks the collector.
 - Without the collector's program or configuration, with a disabled collector
   or without visible collector state the extension shows its quiet row,
   notifies nothing and keeps asking once a minute: the collector may appear.
+- A path that holds anything but printable ASCII (a control character, a
+  letter outside ASCII) is shown in the kit's escaped form, in quotes: a
+  directory's name cannot write to the terminal.
 - The extension registers no tool and adds nothing to the model's context.
