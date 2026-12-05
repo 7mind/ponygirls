@@ -83,9 +83,11 @@ in {
   `insecureHttpOrigins`, `webRoot` (an absolute path or null), `listenAddress` (loopback only) and `port` (47333, not
   another service's). The combinations
   `check-config` refuses that do not depend on a secret (the embedding endpoint's size bounds among them) are refused
-  at evaluation, with one exception: whether `manifestUrl` has the scheme, host and port of `operationUrl` is not
-  held at evaluation, and the server compares the two where it reads its configuration (`check-config`, which the
-  migrate unit runs first, and every start). `retrieval.embedding` takes either kind of identity ("Configuration",
+  at evaluation, except what only the server's reading of the embedding addresses finds: the module holds the form
+  of `operationUrl` and `manifestUrl` (http or https, no user information, query or fragment), not that each is a
+  URL the server can parse (a port that is no number, for one), nor that `manifestUrl` has the scheme, host and port
+  of `operationUrl`. The server checks both where it reads its configuration (`check-config`, which the migrate unit
+  runs first, and every start). `retrieval.embedding` takes either kind of identity ("Configuration",
   `retrieval`): the seven options of the embedding space (declared), or `manifestUrl` with the seven left unset
   (reported). Both at once and neither are refused at evaluation, and only the keys of the block's kind are rendered.
   The size bounds that follow from the prefixes and the dimensions are held at evaluation for a declared identity
