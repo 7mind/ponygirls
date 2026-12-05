@@ -4958,7 +4958,6 @@ and fail the engine's cases alone: the judgement made in every state (the statem
 marked as verified for a start (the two definitions a start reads), and a table that went between the two statements
 answered `store-layout` (its code). The 36 mutations of 17.11 are of the storage's main code, of which this round
 changed the Scaladoc alone.
-||||||| 4a03f15a3
 
 ## 18. Chronicle's raw files behind a port (slice F6b, 2026-12-04)
 
