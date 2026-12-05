@@ -1,0 +1,11 @@
+table_name	index_name	method	bytes
+ch_search_chunks	ch_search_hnsw_d768	hnsw	10487758848
+ch_search_chunks	ch_search_fts	gin	3297665024
+ch_chunks	ch_chunks_order	btree	1219387392
+ch_chunks	ch_chunks_generation_identity	btree	1198866432
+ch_chunks	ch_chunks_pkey	btree	654041088
+ch_search_chunks	ch_search_chunks_pkey	btree	254427136
+ch_index_checkpoints	ch_index_checkpoints_pkey	btree	92700672
+ch_search_chunks	ch_search_session	btree	92512256
+ch_index_checkpoints	ch_index_checkpoints_content	btree	51224576
+(9 rows)

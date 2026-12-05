@@ -9,7 +9,8 @@ again by the coordinator where the text says "checked"); **[D]** read in the dep
 `7c774bc`, which is a description and not the live state; **[L]** observed on a live service on 2026-12-05;
 **[P]** a production figure quoted from `docs/drafts/20261204-2000-chronicle-word-search-spec.md` (not measured
 again); **[V]** a figure published by the model's vendor; **[X]** measured in `ptx-experiments` in October 2026
-(another repository, another workload); **[I]** an inference, with its basis.
+(another repository, another workload); **[M]** measured by the assistant for this document; **[I]** an inference,
+with its basis.
 
 The survey reports are beside this file, in `20261205-0030-embedding-models/`: one per service
 (`survey-*.md`) and the reading of Chronicle's indexing code (`chronicle-reembed-feasibility.md`).
@@ -48,7 +49,8 @@ search. For our search we will need different benchmarks/tuning."
 - Live check **[L]**: a semantic hit of the team's Haystack and one of its Manure both carry the space id
   `dd7f554c…26be`. That is exactly the hash of `google/embeddinggemma-2`, that revision string, 768 dimensions,
   `sendDimensions=false`, the prefixes `task: search result | query: ` and `title: none | text: `. So Haystack,
-  Manure and (by its configuration **[D]**) Chronicle are on the same space today. (The `paddock` files read
+  Manure and Chronicle (all 12,350 published generations and both owners' targets are on that space **[M]**) embed
+  with the same model settings today. (The `paddock` files read
   configure no embedding for Haystack and Manure; where their live configuration comes from was not established.)
 
 ### 2.2 Haystack, Manure and Blabber already embed again when the configured identity changes
@@ -88,24 +90,47 @@ Read in all three and in both shared index adapters **[C]** (`PostgresRetrieval.
 
 ### 2.4 Where the vector bytes are
 
-- Shared PostgreSQL index: every vector twice (`pony_retrieval_accepted`, `pony_retrieval_chunks`), both untyped
-  `vector` columns of 4-byte floats, plus one partial HNSW index per dimension over `halfvec(d)` **[C]**.
-- Chronicle: every vector three times **[C]**: as JSON text in `ch_index_checkpoints`, in `ch_chunks.embedding`, in
-  `ch_search_chunks.embedding`; plus the HNSW index over `halfvec(d)`.
-- Computed for 5.8 million vectors, not measured **[I]**:
+Measured on the team's Chronicle database on 2026-12-05 00:33 UTC **[M]** (PostgreSQL 18.7; read-only, by the owner's
+answer to inbox question Q425; statements and outputs in `20261205-0030-embedding-models/production-readings/`).
+The database is 400.0 GiB.
 
-  | | 768 | 256 | 128 |
-  |---|---:|---:|---:|
-  | one table copy, 4-byte floats (4·d + 8 bytes each) | 17.9 GB | 6.0 GB | 3.0 GB |
-  | the vectors inside the HNSW index, 2-byte floats | 8.9 GB | 3.0 GB | 1.5 GB |
-  | one checkpoint copy as JSON text, before compression | 52 GB | 17 GB | 9 GB |
+| Relation | Rows | Heap | Out-of-line values | Indexes | Total |
+|---|---:|---:|---:|---:|---:|
+| `ch_chunks` (text, word list and vector of every piece) | 17.45 M (estimate) | 19.2 | 107.9 | 2.9 | 130.0 GiB |
+| `ch_index_checkpoints` (accepted work of indexing runs) | 0.82 M (counted) | 0.4 | 107.5 | 0.1 | 108.0 GiB |
+| `ch_search_chunks` (what search reads) | 5.94 M (estimate) | 3.9 | 30.8 | 13.2 | 47.9 GiB |
 
-  The text figure scales the repository's own measurement, 190 KiB for a part of 16 vectors of 1,024 dimensions
-  (`chronicle/README.md:510`): 11.6 bytes a component. The size of `ch_index_checkpoints` on production and how TOAST
-  compresses the text are not known here. Every rebuild adds another such copy, and none is ever deleted; if the
-  copies are as large as computed, removing them saves more than a dimension change.
-- The Haystack, Manure and Blabber corpora are small (Haystack: 278 records in the semantic window **[L]**); their
-  vector storage is negligible at any dimension. **The space and latency question is Chronicle's.**
+- Indexes of `ch_search_chunks`: the HNSW index `ch_search_hnsw_d768` 9.8 GiB, the text index 3.1 GiB.
+- Checkpoints, counted by stage: 639,068 embedding parts holding 145.9 GiB of JSON text, 103.4 GiB as stored (20 bytes
+  of text for each component); 185,572 annotation decisions in 0.17 GiB.
+- A stored vector of 768 4-byte components is 3,080 bytes, kept out of line and uncompressed. So, computed from the
+  row counts **[I]**: about 50 GiB of `ch_chunks` and about 17 GiB of `ch_search_chunks` are vectors.
+- `ch_chunks` has three times the rows of the search table: about 11.5 million of its rows are pieces that search no
+  longer serves (replaced generations and replaced ranges, kept so that an earlier view of a session stays readable).
+
+**Vectors take about 180 of the 400 GiB, and search reads 27 of them:**
+
+| Where | Size | Who reads it |
+|---|---:|---|
+| text copies in the checkpoints | 103 GiB | the publication of the same run; later only a run that publishes the session again from its start, to save an embedding call |
+| `ch_chunks.embedding` of pieces that search no longer serves | about 35 GiB | nothing |
+| `ch_chunks.embedding` of the pieces search serves | about 17 GiB | the next incremental publication of the session |
+| `ch_search_chunks.embedding` | about 17 GiB | the exact pass of every semantic search |
+| the HNSW index | 9.8 GiB | every semantic search |
+
+What this means for the request:
+
+- The largest saving needs no model change: **103 GiB**, a quarter of the database, is a text copy of vectors that
+  search never reads. The next largest, about 35 GiB, are vectors of pieces that search no longer serves.
+- A smaller dimension works on the remaining 44 GiB: 256 dimensions would save about 29 GiB of it, 128 about 37.
+- Embedding everything again under today's code would first *add* a checkpoint copy and a second set of chunk rows
+  (of the order of 50 GiB at 256 dimensions **[I]**), because nothing is removed. Removal has to come with the switch
+  or before it.
+
+The shared index of the other three services keeps every vector twice (`pony_retrieval_accepted`,
+`pony_retrieval_chunks`) plus one HNSW index per dimension **[C]**. Their corpora are small (Haystack: 278 records in
+the semantic window **[L]**); their vector storage is negligible at any dimension. **The space question is
+Chronicle's**; whether vector length limits its search latency is not measured (section 9).
 
 ### 2.5 What truncation is known to cost
 
@@ -151,8 +176,9 @@ EmbeddingGemma 2 is trained for 768, 512, 256 and 128 dimensions; a shortened ve
    service that reports its identity, the explicit record, and Chronicle.
 2. "Easy to switch" is decided in Chronicle: without a way to embed again without annotating again, a switch costs a
    re-annotation of 5.8 million passages and a browser confirmation per owner.
-3. Fewer dimensions change little unless the superseded vectors are also removed, and in Chronicle possibly less than
-   the checkpoint copy costs. Both need a measurement on production before a number is promised.
+3. Space: the measurement of 2.4 reverses the order of the levers. Removing copies of vectors that search never
+   reads frees about 138 GiB of Chronicle's 400 without any model change; a smaller dimension then saves 29 to 37 GiB
+   more. A model switch without that removal makes the database larger.
 4. 256 dimensions by truncation is a plausible first step; 128 is where distillation would have to earn its place.
    Neither is known for our queries: there is no benchmark of our own search beyond 12 questions on 25 synthetic
    sessions (`chronicle/eval/relevance/RESULTS.md`).
@@ -279,31 +305,51 @@ Chronicle implements it on its own tables.
   per reader); the refusal and the dashboard say that a model change is in progress and how far it is. The
   alternative, partial results with a count as in the other three services, contradicts "never a partial answer"
   and is wrong by inclusion for a negated semantic term of an archive expression: owner decision D2.
-- **The replaced generation's rows are removed** as an owner's rebuild removes them. Without this the 128 GB
-  table doubles during a change.
+- **The replaced generation's rows are removed** as an owner's rebuild removes them. Without this the 130 GiB
+  table grows at every change by everything search serves, about a third of it.
 - Costs read from the code, none measured: four passes over a session's source per job; one checkpoint write per 16
   vectors; 5.8 million insertions into the HNSW index; large sessions one at a time in one lane; the order is the
   claim order's (by source id by default), not "newest first". The search index for a new dimension is created
   inside the start transaction, over a 47 GB table.
 - At 5.8 million passages of about 1.4 KB **[P]** the embedding itself is a few GPU hours **[I]**; the pipeline
   around it decides the elapsed time, which is not estimated yet.
-- **One unknown can change the plan:** checkpoints written before the reuse bookkeeping existed (migration 027) carry
-  no content key. How many published generations rest on them is a count on production (D7). They can still be
-  matched by their position and input hash, which the specification of this unit has to show.
+- **Decisions without a content key are common [M]:** of 12,352 published sessions, 3,627 (29 %) rest at least
+  partly on annotation decisions written before the reuse bookkeeping existed (migration 027), 3,358 of them wholly;
+  80,790 of the 185,572 stored decisions have no content key. Matching by content key alone would leave those
+  sessions to "reuse or fail". The specification of this unit therefore has to match them another way: by the
+  window's position and the input hash recomputed for the earlier run, which holds no key that the new job cannot
+  derive. Until that is specified and tested, 29 % is the share of the archive that this unit cannot serve.
+- The claim order on production is `waiting` **[M]**: jobs are taken in the order of their waiting time, and new
+  sessions overtake a backlog of re-embedding jobs through the lanes kept for fresh work.
 - This unit touches files that the word-search campaign is changing now (`Search.scala`, `ArchiveIndex.scala`,
   shared `CandidateSql`). It starts after that campaign's release unit has landed, and its production rebuild should
   be planned together with that campaign's: both walk every passage.
 
-### 4.5 After a switch: removing what was superseded
+### 4.5 Removing what nothing reads
 
-A unit of its own: the accepted vectors of finished jobs and the generations, jobs, profile rows and per-dimension
-index of profiles that nothing targets any more (shared PostgreSQL adapter); embedding checkpoints of superseded runs
-and retired generations (Chronicle). Deleting rows makes space reusable inside PostgreSQL and does not shrink the
-files; shrinking them is a table rewrite and stays a manual, planned operation.
+The measurement of 2.4 makes this the first unit for space, before any model change, and a condition of every switch.
+
+- **Chronicle, embedding checkpoints (103 GiB).** A run's embedding parts are deleted when its generation is
+  published, and when the run ends for good without one; annotation decisions stay (0.17 GiB, and they are what
+  spares the annotation model). What is given up: a session that is published again from its start under the same
+  model embeds its pieces again instead of reading them back, which is local GPU time. The parts that exist today are
+  removed once, in bounded batches. Owner decision D9.
+- **Chronicle, pieces that search no longer serves (about 11.5 million rows: about 35 GiB of vectors, and about as
+  much text and word lists).** They exist so that an earlier view of a session (a revision and generation that a
+  search hit or a link named) stays readable; nothing bounds how long. Options: keep as today; keep the text and
+  drop only the vectors; remove the payload of generations replaced longer ago than a set time. Owner decision D8.
+- **Shared PostgreSQL index.** The accepted vectors of finished jobs, and the generations, jobs, profile rows and
+  per-dimension index of profiles that nothing targets any more.
+- **After a model switch**, per session: the replaced generation's rows, as an owner's rebuild removes them (4.4).
+
+Deleting rows makes the space reusable inside PostgreSQL; the files shrink only when a table is rewritten
+(`VACUUM FULL`, minutes for the checkpoint table once it is nearly empty, under a lock that stops indexing and not
+search). That step is an operator's, at a time the owner chooses.
 
 ## 5. Design, part 2: fewer dimensions
 
-Order: measure, then truncate if the measurement allows, then distil only if truncation is not enough.
+Order: remove what nothing reads (4.5), measure, then truncate if the measurement allows, then distil only if
+truncation is not enough.
 
 ### 5.1 A benchmark of our own search
 
@@ -392,41 +438,54 @@ One implementation for four dashboards, on the pattern of the account pages.
 | U2 | Model server: the middleware, the launcher's check, the NixOS module's manifest, a run against the real model on a local GPU (manifest, stamp, `dimensions`) | – | medium |
 | U3 U4 U5 | Haystack, Manure, Blabber: `manifestUrl`, adoption at start, hold, documents corrected | U1 | small each |
 | U6 | Chronicle: identity from the manifest, ledger, hold; switch behaviour unchanged | U1 | medium |
-| C0 | Chronicle: the specification of U7 (matching of earlier decisions, the new job kind, retarget at start, removal of replaced rows, what a reader is told meanwhile) | D2, D7's count | small |
-| U7 | Chronicle: embed again without annotating, as specified | U6, C0, the word-search release | large |
-| U8 | Removal of superseded vectors (shared adapter, Chronicle) | U3 to U7 | medium |
+| E1 | Chronicle: embedding checkpoints removed at publication, the existing ones removed once (4.5) | D9 | small to medium |
+| E2 | Chronicle: pieces that search no longer serves, as the owner decides (4.5) | D8 | medium |
+| C0 | Chronicle: the specification of U7 (matching of earlier decisions, with and without a content key; the new job kind; retarget at start; removal of replaced rows; what a reader is told meanwhile) | – | small |
+| U7 | Chronicle: embed again without annotating, as specified | U6, C0, E1, the word-search release | large |
+| U8 | Shared PostgreSQL index: removal of what nothing targets | U3 to U5 | small |
 | V1 | Shared: measurements, minute rows and their store, `/api/models/v1` | U1 | medium |
 | V2 | Shared web module with charts | mockups confirmed | medium |
 | V3 to V6 | Mounting in the four services and dashboards, browser tests | V1, V2 | small each |
-| B1 | Benchmark: export, queries, labels, harness | D3, D4 | medium |
-| B2 | Truncation arms, storage and latency at each dimension, the decision by the rule | B1 | small |
+| B1 | Benchmark: export, queries, labels, harness | – | medium |
+| B2 | Truncation arms, the index over a prefix, storage and latency at each dimension, the decision by the rule | B1 | small |
 | B3 | Distillation and its evaluation | B2 shows a gap | large |
 | R | Rollout in the team deployment (`paddock`): manifest, model server flags, the switch | separate request | – |
 
 - Every unit is verified with `scripts/verify <service>` (`all` for shared changes) on its final tree, reviewed, and
   merged into local `main` by the coordinator; nothing is pushed or deployed without a request.
-- U1 and U2 follow the owner's own description of item 1 and start now. V2 waits for the mockups' confirmation, B1
-  for D3 and D4, U7 for the word-search release.
+- U1, U2 and B1 are under way. V2 waits for the mockups' confirmation, E1 and E2 for D9 and D8, U7 for the
+  word-search release.
 
-## 8. Decisions asked of the owner
+## 8. Decisions of the owner
+
+Answered in the inbox on 2026-12-05:
+
+| | Question | Answer |
+|---|---|---|
+| D1 (Q420) | Build the identity as proposed; a running server whose model server reports another model holds until restart, or exits and rebuilds | "Build as proposed: hold until restart" |
+| D2 (Q421) | Chronicle during a model change: refuse semantic search until complete, or partial results with a count | "Refused until the reader's visible sessions are embedded again; the refusal and the dashboard show the progress" |
+| D3 (Q422) | The benchmark's data and GPUs | "Yes: the sample through the read API at a low rate, stored under /mnt/jade-locust/pshirshov/, GPUs 1 to 7;; - no need to use low rate actually" |
+| D4 (Q423) | Which model may read private text as judge and query writer | "Local models only, whatever the agreement" |
+| D5 (Q424) | The October general-purpose student as a comparison arm | "Yes, as a comparison arm only" |
+| D7 (Q425) | Three read-only readings of the production database | "The assistant takes the three readings read-only" (taken: 2.4, 4.4) |
+
+Open:
 
 | | Question | Recommended |
 |---|---|---|
-| D1 | When the model server reports another model while a service runs: hold until restart, or exit and rebuild at once | hold (4.3) |
-| D2 | Chronicle during a model change: semantic search refused for a reader until everything that reader sees is embedded again (today's rule, with progress shown), or partial results with a "not yet embedded" count | refused until complete (4.4) |
-| D3 | May the benchmark read a sample of the team's Chronicle and Haystack through the read API (low rate), and keep it under `/mnt/jade-locust/pshirshov/`; which GPUs of bigvm0 may be used | yes; GPUs 1 to 7 |
-| D4 | Judge and query writer: a local model only, or Tokenfactory as Chronicle's annotation already uses | local first; Tokenfactory if the local judge's agreement with a person is poor |
-| D5 | May the October general-purpose student be scored as a comparison arm (never deployed) | owner's call; costs one embedding run |
 | D6 | The mockups of the Models pages (published separately) | – |
-| D7 | Three read-only readings of the production database: sizes (`ch_index_checkpoints` by stage, `ch_chunks`, `ch_search_chunks`, their indexes), the number of published generations whose checkpoints have no content key, and the configured claim order: authorise the assistant, or run them | either |
+| D8 | Pieces that search no longer serves (about 11.5 million rows): keep as today; keep their text and drop their vectors; or remove the payload of generations replaced longer ago than a set time | drop the vectors, keep the text: nothing reads those vectors, and earlier views stay readable |
+| D9 | Embedding checkpoints (103 GiB): remove a run's parts when its generation is published, and the existing ones once | yes: the copy costs a quarter of the database and saves only local GPU time in a rare case |
 
 ## 9. Not verified
 
 - No server was started and no test run for this document; vLLM's behaviour is read from its source.
-- The production figures are quoted; the computed sizes of 2.4 are arithmetic, and the checkpoint figure assumes
-  uncompressed text.
+- The sizes of 2.4 are measured; the split of a table's out-of-line bytes into vectors and text is computed from row
+  counts, and the row counts of `ch_chunks` and `ch_search_chunks` are the planner's estimates. "5.8 million
+  passages" elsewhere in this document is quoted from the word-search specification.
 - That vector length matters for Chronicle's search latency is not shown by any measurement; the timeouts
   investigated in the word-search campaign were in text matching.
-- The live deployment's configuration was not read; only one Haystack hit's ids were.
+- Of the live deployment's configuration only Chronicle's claim order was read. The embedding space of Haystack and
+  of Manure was read from one search hit each; Chronicle's from its database.
 - The reading of Chronicle's indexing code (4.4) is one agent's; the coordinator read `IndexProfiles.scala`,
   `IndexCheckpoints.scala` and the worker's window code itself, not the publication code.
