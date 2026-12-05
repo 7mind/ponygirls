@@ -68,12 +68,14 @@ test('an index emptied for other text versions keeps its vectors: the same docum
       assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), []);
       nothingServed(vectors, query);
       assert.deepEqual(vectors.live(before.read.map((vector) => vector.id)), new Set(), 'no vector is served without its document');
+      assert.deepEqual(vectors.stored(before.read.map((vector) => vector.id)), []);
       assert.deepEqual(vectorSpaces(index), [{ space: OTHER_SPACE, vectors: 0 }, { space: SPACE, vectors: 0 }]);
 
       putDocuments(index);
       assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), [], 'nothing is to be embedded again');
       assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: CHUNKS.length, withVector: CHUNKS.length });
       assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH), before.read, 'the vectors and their ids are the ones stored before');
+      assert.deepEqual(vectors.stored(before.read.map((vector) => vector.id)), before.read);
       assert.deepEqual(vectors.exact(query, 100, EVERYWHERE), before.nearest);
       assert.deepEqual(vectorSpaces(index), [{ space: OTHER_SPACE, vectors: CHUNKS.length }, { space: SPACE, vectors: CHUNKS.length }]);
     });
@@ -152,7 +154,7 @@ test('an index of the store\'s earlier form gains the tables of the vectors and 
   // Back to the form before the vectors: without their tables and without the index of the chunks' starts.
   const database = new DatabaseSync(join(directory, DATABASE_FILE_NAME));
   try {
-    database.exec('DROP TABLE vector; DROP TABLE vector_space; DROP TABLE vector_version; DROP INDEX chunk_start;');
+    database.exec('DROP TABLE vector_graph; DROP TABLE vector; DROP TABLE vector_space; DROP TABLE vector_version; DROP INDEX chunk_start;');
     const objects = database.prepare("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'lit\\_%' ESCAPE '\\' AND name NOT LIKE 'words\\_%' ESCAPE '\\' ORDER BY name").all();
     assert.deepEqual(objects.map((row) => row['name']), EARLIER_FORM);
   } finally { database.close(); }
