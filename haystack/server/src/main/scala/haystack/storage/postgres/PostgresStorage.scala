@@ -54,9 +54,12 @@ final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, re
     PostgresRetrieval.migrate(c)
     PostgresStorage.manifests.on(c).current
   }
-  /** The unit is the transaction that initializes the index (its migrations, the profile's row, its vector index):
-    * `record` is given the ledger on that transaction's connection after the index is initialized, under the
-    * adapter's lock, which makes starts run one after another, and under the ledger's own once it adopts. */
+  /** The unit is the transaction that initializes the index (its migrations, the profile's row, its vector index).
+    * It begins under the schema lock with the check `migrate` made of the store's ledger, so a store that was
+    * retired while the start asked its embedding service is refused here as a fresh start refuses it, and a
+    * retirement that comes later waits until the transaction has ended. `record` is given the ledger on that
+    * transaction's connection after the index is initialized, under the adapter's lock, which makes starts run one
+    * after another, and under the ledger's own once it adopts. */
   def openIndex(record: ManifestLedger => Unit): IO[IO[Unit]] = items.openProjection(c => record(PostgresStorage.manifests.on(c)))
   /** One transaction of `database` that only reads, at one snapshot, for as long as `work` runs ([[PostgresExport]]):
     * it holds one connection of the pool and changes nothing, neither a row nor the layout. */
