@@ -1,0 +1,227 @@
+package ponygirls.retrieval.contract
+
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
+import ponygirls.retrieval.*
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.time.Instant
+import java.util.UUID
+
+/** What the contract of the ledger of adopted manifests asks of an implementation beyond the port. */
+private[retrieval] trait LedgerBackend {
+  /** A ledger store of `namespace` over the backend's durable rows: another object at each call, over the same rows. */
+  def ledger(namespace: String): ManifestLedgerStore
+}
+/** The in-memory ledger: rows of its own for each backend. */
+private[retrieval] final class MemoryLedgerBackend extends LedgerBackend {
+  private val rows=new MemoryManifestLedger.Rows
+  def ledger(namespace: String): ManifestLedgerStore = ManifestLedgerStores.memory(new MemoryManifestLedger(namespace,rows))
+}
+/** One namespace of a backend for one case, through the production seam. */
+private[retrieval] final class LedgerFixture(backend: LedgerBackend) {
+  val namespace="controlled-"+UUID.randomUUID().toString
+  /** Another store object over the same rows of the namespace. */
+  def open(): ManifestLedgerStore = backend.ledger(namespace)
+  val store: ManifestLedgerStore = open()
+  def unit[A](work: ManifestLedger => A): A = store.unit(work).unsafeRunSync()
+  def adopt(manifest: EmbeddingManifest,source: ManifestSource,at: Instant): AdoptedManifest = unit(_.adopt(manifest,source,at))
+  /** What the ledger holds: the current adoption and every adoption, the last one first. */
+  def held: (Option[AdoptedManifest],List[AdoptedManifest]) = unit(ledger => (ledger.current,ledger.history(ManifestLedger.MaxHistory)))
+  /** Another namespace of the same backend. */
+  def beside(): LedgerFixture = new LedgerFixture(backend)
+}
+private[retrieval] object LedgerFixtures {
+  val details=ManifestDetails("Controlled model","a"*64,"controlled-runtime 1.0","float32","mean",512,8,List(8,4,2))
+  /** A reported manifest: 4 dimensions of a model that computes 8. */
+  val first=EmbeddingManifest(EmbeddingSpace("controlled-fixture","immutable-v1",4,false,"query: ","document: ","cosine"),Some(details))
+  val second=revision(2)
+  /** A manifest of an id of its own for each `n`. */
+  def revision(n: Int): EmbeddingManifest = first.copy(space=first.space.copy(revision=s"immutable-v$n"))
+  val start=Instant.parse("2026-12-05T10:00:00.000001Z")
+}
+
+/** The ledger of adopted manifests, stated against the port ([[ManifestLedger]] in the units of work of a
+  * [[ManifestLedgerStore]]) and run on every implementation by a class in the module of that store's adapter. */
+abstract class ManifestLedgerContractTest extends munit.FunSuite {
+  import ControlledFixtures.refusal
+  import LedgerFixtures.*
+  import ManifestSource.{Declared,Reported}
+  /** The backend of a case; rows of its own at each call where the implementation has them to give. */
+  protected def backend(): LedgerBackend
+  protected def fixture(): LedgerFixture = new LedgerFixture(backend())
+  private def refused[A](run: => A): String = refusal(intercept[RetrievalError](run))
+
+  test("ML: before the first adoption there is no current manifest and no history") {
+    val f=fixture()
+    assertEquals(f.held,(None,Nil))
+    assertEquals(f.unit(_.history(1)),Nil)
+  }
+  test("ML: the first adoption is the answer, the current adoption and the whole history; its time is cut to the microsecond, never rounded up") {
+    val f=fixture()
+    val adopted=f.adopt(first,Reported,Instant.parse("2026-12-05T23:59:59.999999999Z"))
+    assertEquals(adopted,AdoptedManifest(first,Reported,Instant.parse("2026-12-05T23:59:59.999999Z")))
+    assertEquals(f.held,(Some(adopted),List(adopted)))
+    // A time of whole microseconds is kept as it is.
+    val exact=f.beside(); val kept=exact.adopt(first,Reported,start)
+    assertEquals(kept.adoptedAt,start)
+    assertEquals(exact.held,(Some(kept),List(kept)))
+  }
+  test("ML: a manifest of the current adoption's id is not adopted again: nothing is written and the answer is the current adoption, whatever details, source and time are passed") {
+    val f=fixture(); val held=f.adopt(first,Reported,start)
+    val declared=first.copy(details=None); val described=first.copy(details=Some(details.copy(runtime="another runtime",weights="b"*64)))
+    List((first,Reported,start.plusSeconds(1)),(declared,Declared,start.plusSeconds(2)),(described,Reported,start.minusSeconds(3))).foreach { (manifest,source,at) =>
+      assertEquals(manifest.id,first.id)
+      assertEquals(f.adopt(manifest,source,at),held)
+      assertEquals(f.held,(Some(held),List(held)))
+    }
+  }
+  test("ML: a manifest of another id becomes the current adoption, and the history lists the last adoption first") {
+    val f=fixture()
+    val one=f.adopt(first,Reported,start); val two=f.adopt(second,Reported,start.plusSeconds(60))
+    assertEquals(two,AdoptedManifest(second,Reported,start.plusSeconds(60)))
+    assertEquals(f.held,(Some(two),List(two,one)))
+  }
+  test("ML: a manifest that was current earlier is adopted anew, as it is given then") {
+    val f=fixture()
+    val one=f.adopt(first,Reported,start); val two=f.adopt(second,Reported,start.plusSeconds(60))
+    val again=first.copy(details=None)
+    val three=f.adopt(again,Declared,start.plusSeconds(120))
+    assertEquals(three,AdoptedManifest(again,Declared,start.plusSeconds(120)))
+    assertEquals(f.held,(Some(three),List(three,two,one)))
+    assertEquals((three.manifest.id,one.manifest.details),(one.manifest.id,Some(details)))
+  }
+  test("ML: the order is that of the adoptions and not of their times: an adoption with an earlier time than its predecessor's is the current one") {
+    val f=fixture()
+    val one=f.adopt(first,Reported,start); val two=f.adopt(second,Reported,start.minusSeconds(3600)); val three=f.adopt(revision(3),Reported,start.minusSeconds(60))
+    assertEquals(f.held,(Some(three),List(three,two,one)))
+  }
+  test("ML: a manifest comes back as it was given: every text and width of its details, and no details for a declared manifest") {
+    val f=fixture()
+    // Texts beyond ASCII and beyond the Basic Multilingual Plane, quotation marks, backslashes, control characters and NUL.
+    val reported=EmbeddingManifest(EmbeddingSpace("mod\u00e8le/\u6a21\u578b \"q\" \\ \ud83d\udc34","r\u00e9vision\ttab\nline\u0000nul",4,true,"  query:\u2028 ","","cosine"),
+      Some(ManifestDetails("Nom \"cit\u00e9\" \\ \u6a21\u578b\u0000\u007f\u0085","c"*64,"runtime\r\n2","bfloat16"," mean ",8192,768,List(768,512,4,256))))
+    val declared=EmbeddingManifest(EmbeddingSpace("declared/model","2026-12-05",1536,false,"","passage: ","cosine"),None)
+    val one=f.adopt(reported,Reported,start); val two=f.adopt(declared,Declared,start.plusSeconds(1))
+    assertEquals((one,two),(AdoptedManifest(reported,Reported,start),AdoptedManifest(declared,Declared,start.plusSeconds(1))))
+    assertEquals(f.held,(Some(two),List(two,one)))
+    assertEquals(f.held._2.map(_.manifest.details),List(None,reported.details))
+  }
+  test("ML: a manifest within its bounds is kept whatever the size of its document, also beyond the bound of a document read from text") {
+    val f=fixture()
+    // Every text at its greatest length, of characters that a document writes as six.
+    val name="\u0001"*EmbeddingManifest.MaxNameLength; val prefix="\u0001"*EmbeddingManifest.MaxPrefixLength
+    val large=EmbeddingManifest(EmbeddingSpace(name,name,4,false,prefix,prefix,"cosine"),Some(details.copy(name=name,runtime=name,dtype=name,pooling=name)))
+    assert(large.json.noSpaces.getBytes(UTF_8).length>EmbeddingManifest.MaxBytes)
+    val adopted=f.adopt(large,Reported,start)
+    assertEquals(adopted,AdoptedManifest(large,Reported,start))
+    assertEquals(f.held,(Some(adopted),List(adopted)))
+  }
+  test("ML: namespaces do not see each other") {
+    val f=fixture(); val other=f.beside()
+    val one=f.adopt(first,Reported,start)
+    assertEquals(other.held,(None,Nil))
+    val two=other.adopt(second,Declared,start.plusSeconds(1))
+    val same=other.adopt(first,Reported,start.plusSeconds(2))
+    assertEquals(f.held,(Some(one),List(one)))
+    assertEquals(other.held,(Some(same),List(same,two)))
+    assertEquals(same.adoptedAt,start.plusSeconds(2))
+  }
+  test("ML: a unit of work reads what it wrote: two adoptions of one unit are kept in their order") {
+    val f=fixture()
+    val (one,two,current,last,all)=f.unit { ledger =>
+      val one=ledger.adopt(first,Reported,start); val two=ledger.adopt(second,Reported,start.plusSeconds(1))
+      (one,two,ledger.current,ledger.history(1),ledger.history(2))
+    }
+    assertEquals((current,last,all),(Some(two),List(two),List(two,one)))
+    assertEquals(f.held,(Some(two),List(two,one)))
+  }
+  test("ML: a unit of work that throws after an adoption leaves nothing") {
+    val f=fixture()
+    intercept[IllegalStateException](f.unit { ledger => ledger.adopt(first,Reported,start); throw new IllegalStateException("controlled failure") })
+    assertEquals(f.held,(None,Nil))
+    val held=f.adopt(first,Reported,start)
+    val seen=new java.util.concurrent.atomic.AtomicReference(Option.empty[AdoptedManifest])
+    intercept[IllegalStateException](f.unit { ledger =>
+      ledger.adopt(second,Reported,start.plusSeconds(1)); ledger.adopt(revision(3),Reported,start.plusSeconds(2))
+      seen.set(ledger.current)
+      throw new IllegalStateException("controlled failure")
+    })
+    assertEquals(seen.get.map(_.manifest),Some(revision(3)))
+    assertEquals(f.held,(Some(held),List(held)))
+  }
+  test("ML: another store object over the same rows reads what the first wrote, and adopts after it") {
+    val f=fixture(); val one=f.adopt(first,Reported,start)
+    val other=f.open()
+    assertEquals(other.unit(ledger => (ledger.current,ledger.history(ManifestLedger.MaxHistory))).unsafeRunSync(),(Some(one),List(one)))
+    assertEquals(other.unit(_.adopt(first.copy(details=None),Declared,start.plusSeconds(1))).unsafeRunSync(),one)
+    val two=other.unit(_.adopt(second,Reported,start.plusSeconds(2))).unsafeRunSync()
+    assertEquals(f.held,(Some(two),List(two,one)))
+  }
+  test("ML: history gives the last adoptions, at most its limit; a limit outside 1 to MaxHistory is invalid") {
+    val f=fixture()
+    val outside=List(0,-1,Int.MinValue,ManifestLedger.MaxHistory+1,Int.MaxValue)
+    outside.foreach(limit => assertEquals(refused(f.unit(_.history(limit))),"invalid",limit.toString))
+    val adopted=(1 to 5).toList.map(n => f.adopt(revision(n),Reported,start.plusSeconds(n))).reverse
+    List(1,2,4,5,6,ManifestLedger.MaxHistory).foreach(limit => assertEquals(f.unit(_.history(limit)),adopted.take(limit),limit.toString))
+    outside.foreach(limit => assertEquals(refused(f.unit(_.history(limit))),"invalid",limit.toString))
+  }
+  test("ML: a manifest outside its bounds is model-identity and nothing is written, also when its id is the current adoption's") {
+    val f=fixture()
+    val outside=List(first.copy(space=first.space.copy(model="")),first.copy(space=first.space.copy(model="m"*(EmbeddingManifest.MaxNameLength+1))),
+      first.copy(space=first.space.copy(dimensions=3)),first.copy(space=first.space.copy(queryPrefix="\u0085")),first.copy(details=Some(details.copy(weights="A"*64))))
+    outside.foreach(manifest => assertEquals(refused(f.adopt(manifest,Reported,start)),"model-identity",manifest.toString))
+    assertEquals(f.held,(None,Nil))
+    val held=f.adopt(first,Reported,start)
+    val unbounded=first.copy(details=Some(details.copy(maxInputTokens=0)))
+    assertEquals(unbounded.id,first.id)
+    (unbounded::outside).foreach(manifest => assertEquals(refused(f.adopt(manifest,Reported,start.plusSeconds(1))),"model-identity",manifest.toString))
+    // A unit that adopts and is then refused leaves nothing either.
+    assertEquals(refused(f.unit { ledger => ledger.adopt(second,Reported,start.plusSeconds(2)); ledger.adopt(unbounded,Reported,start.plusSeconds(3)) }),"model-identity")
+    assertEquals(f.held,(Some(held),List(held)))
+  }
+  test("ML: a manifest with a text that UTF-8 cannot encode is model-identity and nothing is written") {
+    val f=fixture()
+    val unpaired="unpaired \ud800 surrogate"
+    List(first.copy(space=first.space.copy(model=unpaired)),first.copy(space=first.space.copy(documentPrefix=unpaired)),first.copy(details=Some(details.copy(name=unpaired)))).foreach { manifest =>
+      manifest.validate()
+      assertEquals(refused(f.adopt(manifest,Reported,start)),"model-identity")
+    }
+    assertEquals(f.held,(None,Nil))
+  }
+  test("ML: units of work that adopt one manifest at the same time make one adoption: each answers it, or fails by the store because another writer committed first") {
+    val f=fixture()
+    val Units=8
+    val outcomes=(1 to Units).toList.parTraverse(n => f.open().unit(_.adopt(first,Reported,start.plusSeconds(n))).attempt).unsafeRunSync()
+    val (current,history)=f.held
+    assertEquals(history.size,1)
+    assertEquals(current,history.headOption)
+    val answers=outcomes.collect { case Right(adopted) => adopted }
+    assert(answers.nonEmpty)
+    assertEquals(answers.distinct,history)
+    outcomes.collect { case Left(failure) => failure }.foreach {
+      case StorageFailure(StorageFailureClass.ConflictWithWriter,_) => ()
+      case other => throw other
+    }
+  }
+  test("ML: units of work that adopt different manifests at the same time are adoptions one after another: the history holds each one once, and the current one is its first") {
+    val f=fixture()
+    val Units=8
+    val outcomes=(1 to Units).toList.parTraverse(n => f.open().unit(_.adopt(revision(n),Reported,start.plusSeconds(n))).attempt).unsafeRunSync()
+    val (current,history)=f.held
+    val answers=outcomes.collect { case Right(adopted) => adopted }
+    assert(answers.nonEmpty)
+    assertEquals(history.toSet,answers.toSet)
+    assertEquals(history.size,answers.size)
+    assertEquals(current,history.headOption)
+    outcomes.collect { case Left(failure) => failure }.foreach {
+      case StorageFailure(StorageFailureClass.ConflictWithWriter,_) => ()
+      case other => throw other
+    }
+  }
+}
+/** The contract on the in-memory ledger. */
+class MemoryManifestLedgerContractTest extends ManifestLedgerContractTest {
+  protected def backend(): LedgerBackend = new MemoryLedgerBackend
+}
