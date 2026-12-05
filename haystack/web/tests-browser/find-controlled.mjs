@@ -23,6 +23,8 @@ const POLL_MS = 20;
 const NOT_CONFIGURED = "semantic retrieval is not configured; lexical-only capability";
 const EMBEDDING_FAILED = "query embedding failed";
 const MODIFIED = { field: "modified-at", direction: "desc" };
+/** The server's answer to a cursor it does not continue (HTTP 400; its message is the code with a space). */
+const INVALID_CURSOR = { fault: { status: 400, code: "invalid-cursor", message: "invalid cursor" } };
 
 const summary = (n, over) => ({ project: "ops", item: `note-${String(n).padStart(3, "0")}`, revision: 4, title: `Harbour note ${n}`, type: "fact", status: "actual",
   importance: "normal", humanAttention: "cleared", tags: ["staging", "deploy", "runbook"], modifiedAt: "2026-12-02T15:48:31Z", modifiedBy: "pavel-agent", ...over });
@@ -60,6 +62,7 @@ const vite = await createServer({ root, optimizeDeps: { include: ["react", "reac
           if ('refusal' in answer) throw new RetrievalUnavailable(answer.refusal);
           if ('outage' in answer) throw new NetworkError();
           if ('diagnostics' in answer) throw new ApiError(400, {code:'invalid-query', message:'invalid query', spans:answer.diagnostics});
+          if ('fault' in answer) throw new ApiError(answer.fault.status, {code:answer.fault.code, message:answer.fault.message, spans:[]});
           return answer;
         };
         createRoot(document.getElementById('root')).render(React.createElement(App));`;
@@ -476,6 +479,88 @@ try {
       assert.deepEqual(await keys(page), several(100, 5, (n) => `ops:note-${n}`), "rankings are not mixed: the rows are those of the new answer");
       assert.equal(await notice(page, "lexical").innerText(), `Hybrid search is not available on this server: ${EMBEDDING_FAILED}; showing lexical results`);
       assert.equal(await notice(page, "unavailable").count(), 0);
+      await done();
+    }
+  });
+
+  await check("a refused cursor: the loaded rows stay under the failure, which offers Search again and not the same page, in the list, on its route shown again, in the cards of a query that names its mode and after a reload of the loaded rows; Search again asks for the first page once, without a cursor", async () => {
+    const said = (what, loaded, paused) => new RegExp(`^The ${what} could not be loaded\\.\\s+Search failed: invalid cursor\\. The ${loaded} records above are kept\\.${paused ? "\\s+Automatic loading is paused\\." : ""}\\s+Search again$`);
+    const failed = (page) => shown(page).getByRole("alert").filter({ hasText: "could not be loaded" });
+    const offered = (page) => failed(page).getByRole("button").allInnerTexts();
+    {
+      const text = "harbour";
+      const { page, requests, live, done } = await open(listHash({ q: text }), { quietNetwork: true, find: (request) => request.query !== text ? { ...NO_TEXT, cursor: undefined, records: [found(300, [], false)] }
+        : request.cursor === null ? { ...HYBRID, cursor: "second", records: several(0, PAGE, (n) => found(n, [MEANING], true)) } : INVALID_CURSOR });
+      const chain = [first(text), first(text, { cursor: "second" })];
+      await settled(page, PAGE);
+      await toEnd(page);
+      await failed(page).waitFor();
+      assert.match(await failed(page).innerText(), said("next records", PAGE, true));
+      assert.deepEqual(await offered(page), ["Search again"], "the page of the refused cursor is not offered again");
+      assert.deepEqual(await keys(page), several(0, PAGE, (n) => `ops:note-${String(n).padStart(3, "0")}`), "the loaded rows stay");
+      // The end of the list is in view again, and a changed record is taken: neither sends the cursor again.
+      await toEnd(page);
+      await live.change();
+      assert.deepEqual(requests, chain, "the refused cursor was sent once");
+      // The route is left and shown again as it was kept: the same offer, and still no request.
+      await input(page).fill("type:fact");
+      await input(page).press("Enter");
+      await showingRows(page, "type:fact", "section.browse", 1);
+      await page.goBack();
+      await showingRows(page, text, "section.browse", PAGE);
+      assert.match(await failed(page).innerText(), said("next records", PAGE, true));
+      assert.deepEqual(await offered(page), ["Search again"]);
+      await toEnd(page);
+      await frames(page);
+      assert.deepEqual(requests, [...chain, first("type:fact")]);
+      await failed(page).getByRole("button", { name: "Search again", exact: true }).click();
+      await until(() => requests.length > chain.length + 1, "Search again asks for the first page");
+      await settled(page, PAGE);
+      assert.deepEqual(requests, [...chain, first("type:fact"), first(text)], "the first page once, without a cursor");
+      assert.equal(await failed(page).count(), 0);
+      await done();
+    }
+    {
+      // A query that names its mode: the mode was not refused, so no other one is offered.
+      const text = "mode:hybrid harbour";
+      const { page, requests, done } = await open(searchHash(text), { quietNetwork: true, find: (request) => request.cursor === null
+        ? { ...HYBRID, defaulted: false, cursor: "second", records: several(0, PAGE, (n) => found(n, [MEANING], true)) } : INVALID_CURSOR });
+      await settled(page, PAGE);
+      await toEnd(page);
+      await failed(page).waitFor();
+      assert.match(await failed(page).innerText(), said("next results", PAGE, true));
+      assert.deepEqual(await offered(page), ["Search again"]);
+      assert.equal(await notice(page, "unavailable").count(), 0);
+      await toEnd(page);
+      await frames(page);
+      assert.deepEqual(requests, [first(text), first(text, { cursor: "second" })]);
+      await failed(page).getByRole("button", { name: "Search again", exact: true }).click();
+      await until(() => requests.length > 2, "Search again asks for the first page");
+      await settled(page, PAGE);
+      assert.deepEqual(requests.at(-1), first(text));
+      await done();
+    }
+    {
+      // A reload of more rows than one page holds: the cursor of its second page is refused.
+      const loaded = 6 * PAGE, limit = 100;
+      const { page, requests, live, done } = await open(listHash({ q: "harbour" }), { quietNetwork: true, find: (request) => {
+        if (request.limit === limit && request.cursor !== null) return INVALID_CURSOR;
+        const from = request.cursor === null ? 0 : Number(request.cursor);
+        return { ...HYBRID, total: 200, cursor: String(from + request.limit), records: several(from, request.limit, (n) => found(n, [MEANING], true)) };
+      } });
+      for (let pages = 1; pages <= loaded / PAGE; pages++) { await settled(page, pages * PAGE); await toEnd(page); }
+      await settled(page, loaded + PAGE);
+      const before = requests.length;
+      await live.change();
+      await pill(page).click();
+      await failed(page).waitFor();
+      assert.match(await failed(page).innerText(), said("changed records", loaded + PAGE, false));
+      assert.deepEqual(await offered(page), ["Search again"]);
+      assert.deepEqual(requests.slice(before), [first("harbour", { limit }), first("harbour", { limit, cursor: String(limit) })]);
+      await failed(page).getByRole("button", { name: "Search again", exact: true }).click();
+      await settled(page, PAGE);
+      assert.deepEqual(requests.at(-1), first("harbour"), "the first page, with the limit of a first page");
+      assert.equal(requests.length, before + 3);
       await done();
     }
   });
