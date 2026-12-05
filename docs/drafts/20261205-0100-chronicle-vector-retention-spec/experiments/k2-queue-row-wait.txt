@@ -1,0 +1,28 @@
+# K2: the one row lock a unit waits for is its retirement row, before it holds any other: a purge that has deleted that row and is stopped at its last statement
+# Fixture: fixture-k2.sql. Each session is one psql connection; the offset is when it starts.
+
+## session helper, starts at 0 s
+    BEGIN; SELECT 'holds a row of S in ch_revisions (for update)' FROM ch_revisions WHERE session_id='aaaaaaaa-0000-0000-0000-000000000001' AND revision=1 FOR UPDATE; SELECT pg_sleep(3); COMMIT;
+
+## session purge, starts at 0.5 s: purge.sql for source aaaaaaaa-0000-0000-0000-000000000001
+
+## session probe, starts at 1.5 s
+    SET lock_timeout='500ms';
+    SELECT payload FROM ch_generation_retirements WHERE generation='dddddddd-0000-0000-0000-000000000001' FOR UPDATE;
+    \echo the first statement of a unit, with a lock timeout: sqlstate :SQLSTATE
+
+## session unit, starts at 2.2 s: a call of the generation's retirement: unit.sql with n=2500, hold=0, lock_timeout=-,
+## from the first chunk, again after each NEXT, until END or STOP
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    probe: ERROR:  canceling statement due to lock timeout
+    probe: CONTEXT:  while locking tuple (0,1) in relation "ch_generation_retirements"
+    probe: the first statement of a unit, with a lock timeout: sqlstate 55P03
+    helper: holds a row of S in ch_revisions (for update)
+    purge: ch_chunks 00000 at 0.0 s
+    purge: ch_generations 00000 at 0.0 s
+    purge: ch_jobs 00000 at 0.0 s
+    purge: ch_revisions 00000 at 2.5 s
+    purge: end of the transaction
+    unit: no retirement row: END
+    end: of G: chunks=0 search rows=0 vectors=0; word lists=0; chunks with a search row and no vector=0; queued: generation=0 range=none
