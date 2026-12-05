@@ -150,7 +150,7 @@ function expressionInput(input, list, change, compositionChange) {
     sessionEpoch: 0, authenticated: false, deleting: new Set(), accessMutations: new Map() }, domHelpers(document));
   var $ = ctx.$, setText = ctx.setText, element = ctx.element;
   var accountClient = createAccountClient({ fetch: fetch, requestTimeoutMs: ACCOUNT_REQUEST_TIMEOUT_MS, signal: null });
-  var detail = createDetail(ctx, { readRoute: readRoute, routeHash: routeHash, renderList: renderList, invalidateCatalogue: invalidateCatalogue,
+  var detail = createDetail(ctx, { readRoute: readRoute, routeIs: routeIs, routeHash: routeHash, renderList: renderList, invalidateCatalogue: invalidateCatalogue,
     failVisible: failVisible, backToList: backToList, showCatalogue: function () { showView(listView); }, suspendForDetail: suspendForDetail });
   var upload = createUpload(ctx, { showLoggedOut: showLoggedOut, reloadAfterUpload: reloadAfterUpload }, detail.copy);
   overlays.hydrateIcons(document);
@@ -281,6 +281,11 @@ function expressionInput(input, list, change, compositionChange) {
   }
   // The list view a route belongs to: its own for a list view, its origin for an artifact page, none (null) otherwise.
   function listOf(route) { return isList(route.view) ? route.view : route.id !== null ? artifactOrigin(route.id) : null; }
+  // An answer is accepted when the workspace's route at that moment is the route it was asked for (`asked`: a test of
+  // a route as readRoute gives it). While the address is one of the workspace, the address is that route: it changes
+  // before its hashchange is handled, and until then no generation tells that the route was left. Under an account
+  // page the workspace keeps its route (handleRoute): an answer of the current generation was asked for it.
+  function routeIs(asked) { return window.location.hash.startsWith(ACCOUNT_PREFIX) || asked(readRoute()); }
   // What loaded rows, a submission and a remembered list belong to: a presentation and an applied expression.
   function listKey(presentation, value) { return presentation + " " + JSON.stringify(value); }
   function appliedKey() { return listKey(listView, state); }
@@ -682,8 +687,8 @@ function expressionInput(input, list, change, compositionChange) {
     box.hidden = false;
   }
   function clearNotice() { $("list-notice").hidden = true; $("retry-list-button").hidden = true; }
+  // A failure that has no page of its own to show on: it is the list's notice.
   function failVisible(message) {
-    setText("detail-status", message);
     notice("danger", message, $("retry-list-button").hidden === false || listError);
   }
   function relative(time) {
@@ -1012,7 +1017,19 @@ function expressionInput(input, list, change, compositionChange) {
     var generation = intent.generation, epoch = intent.epoch, value = intent.value, cursor = intent.cursor;
     // The mode sent and the reason it replaces the default hybrid (null: no substitution).
     var sent = value.mode === "catalogue" ? null : intent.retrieval.mode, reason = value.mode === "catalogue" ? null : intent.retrieval.reason;
-    function stale() { return epoch !== ctx.sessionEpoch || generation !== listGeneration || readRoute().view !== intent.view; }
+    // Of another session or generation, or of a list the workspace has left (routeIs): another view, or another
+    // expression as the dashboard writes it (after a delete on an artifact's page the list's address is written from
+    // the applied expression, and one that only repeats a default is read back with its mode explicit). The read whose
+    // list was left is fenced here as the navigation that left it will fence it: a discarded answer settles nothing.
+    function stale() {
+      if (epoch !== ctx.sessionEpoch || generation !== listGeneration) { return true; }
+      if (routeIs(function (route) { return route.error === null && route.view === intent.view && serializeExpression(route.state) === serializeExpression(value); })) { return false; }
+      invalidateNavigation();
+      return true;
+    }
+    // Shows what the read brought, or its failure, in the step that judged the answer: between a judgement and a later
+    // step the address can change.
+    function settle() { pendingPage = null; pendingReset = false; renderList(); watchList(); }
     function search(mode) { return apiFetch(current.search(Object.assign({}, value, { mode: mode }), intent.limit)); }
     (value.mode === "catalogue" ? apiFetch(current.catalogue(cursor,value,intent.limit)) : search(sent).catch(function (error) {
       // A defaulted hybrid the server cannot run is re-run once lexically (not for a superseded read).
@@ -1044,6 +1061,7 @@ function expressionInput(input, list, change, compositionChange) {
         });
         summaries = Array.from(merged.values()); nextCursor = next;
       }
+      settle();
     }).catch(function (error) {
       if (stale()) { return; }
       listError = true;
@@ -1054,9 +1072,9 @@ function expressionInput(input, list, change, compositionChange) {
       notice("danger", reason !== null ? current.hybridUnavailable(reason) + ". The lexical search failed too (" + label + "); the applied query is unchanged. Retry when ready." :
         "The request failed (" + label + "). " + (rows > 0 ? "The loaded rows are kept." : "No alternate search was sent; the applied query is unchanged.") + " Retry when ready.", true,
         rows > 0 ? "More artifacts could not be loaded" : value.mode === "catalogue" ? "Artifacts could not be loaded" : "Retrieval failed");
+      settle();
     }).finally(function () {
       readBusy = false;
-      if (epoch === ctx.sessionEpoch && generation === listGeneration) { pendingPage = null; pendingReset = false; renderList(); watchList(); }
       pumpRead();
     });
   }
