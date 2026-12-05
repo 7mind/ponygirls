@@ -9,22 +9,31 @@ import java.util.UUID
   * then marks them pruned; deletes the epochs of purged sources; sweeps part uploads (expires passed leases, deletes the
   * staging of attempts that ended, deletes old terminal attempts); merges the fragment trigram index's pending list;
   * deletes the staged generations no run will continue; completes the retirement of replaced lineages, replaced
-  * generations' search rows, explicitly retired generations' derived rows and superseded ranges of search rows. Reads
+  * generations' search rows, explicitly retired generations' derived rows and superseded ranges of search rows; removes
+  * the embedding parts of ended runs with the references that name them ([[IndexCheckpoints]], ''What is kept''). Reads
   * of a session and of raw files never depend on it, and no hit of a search does (they join on the head's epoch and
   * count, and on the published generation); whether a semantic search is answered at all can, while the entries a
   * pass has not yet removed fill its scan's budget ([[StorageMaintenance]], ''Search''). Each
   * statement touches at most `rowsPerStatement` rows, the merge the pending list, in a transaction of its own on `db`
-  * (the server's: `Database.maintenance`, every transaction behind the publication gate).
+  * (the server's: `Database.maintenance`, every transaction behind the publication gate). The removal of embedding
+  * parts has bounds of its own, because a part is large (its vectors as text, out of line): a statement removes at most
+  * `partsPerStatement` parts, and a pass makes at most `statementsPerPass` such statements, so an archive that holds
+  * many parts of ended runs (the first passes of the release that began to remove them) loses them over many passes,
+  * a bounded amount of write-ahead log a pass; a pass that removed any logs their number in one line.
   *
   * How the port's guarantees are kept here: a writer's rows are passed by (`FOR UPDATE SKIP LOCKED`) or its source is
   * left for a later pass (the try of the source's ingest lock, `pg_try_advisory_xact_lock`); a retry and the sweep of a
   * staged generation meet on the job's row (`FOR SHARE OF j`); two retirements of one generation, lineage or range meet
-  * on its retirement row (`FOR UPDATE`); the delete guard of migration 024 refuses the deletion of a row below a count
+  * on its retirement row (`FOR UPDATE`); a removal of embedding parts locks no job and no source (a run that has ended
+  * stays ended) and waits for no row: a part, or a reference to one, that another transaction holds is passed by for a
+  * later pass (`IndexCheckpoints.removeEnded`); the delete guard of migration 024 refuses the deletion of a row below a count
   * of a revision of its epoch, behind the floors the sweeps compute; a merge that the statement timeout cuts off fails
   * the pass. The last statement of an abandoned staged generation's removal deletes its row of `ch_generations`, and
   * migration 009's trigger on that table advances the security epoch in that transaction: what the port says the
   * security epoch tells of `sweepStaged`. No other statement of a pass fires a trigger of the epochs. */
-final class PostgresMaintenance(db: Database) extends StorageMaintenance {
+final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int) extends StorageMaintenance {
+  /** The production bounds of the removal of embedding parts. */
+  def this(db: Database,logger: logstage.IzLogger) = this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass)
   import PostgresMaintenance.rowsPerStatement
   private def transaction[A](f: java.sql.Connection => A): IO[A] = IO.blocking(db.transaction(f))
   private def repeatWhile(step: IO[Boolean]): IO[Unit] = step.flatMap(more => if(more) repeatWhile(step) else IO.unit)
@@ -59,11 +68,27 @@ final class PostgresMaintenance(db: Database) extends StorageMaintenance {
     transaction(PassageStorage.stale).flatMap(_.traverse_(generation => transaction(PassageStorage.abandonIfStale(_,generation)))) *>
       transaction(PassageStorage.abandoned).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.deleteAbandoned(db,generation))))
   /** What a crash left of a switch's retirement (the worker retires right after its switch): replaced lineages (their
-    * generations queued, their tag rows), replaced and rebuilt generations, superseded ranges of search rows. */
+    * generations queued, their tag rows), replaced and rebuilt generations, superseded ranges of search rows. Then the
+    * embedding parts of ended runs, whichever way their runs ended. */
   def retire: IO[Unit] =
     transaction(PassageStorage.retiringLineages(_,None)).flatMap(_.traverse_(lineage => IO.blocking(PassageStorage.retireLineage(db,lineage)))) *>
       transaction(PassageStorage.retiring(_,None)).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.retire(db,generation)))) *>
-      transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo))))
+      transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)))) *>
+      removeEndedParts
+  /** The embedding parts of every ended run, the last work of a pass's last step (a failure of it keeps no other step
+    * from running): removal units (`IndexCheckpoints.removeEnded`) one after another, at most `statementsPerPass` of
+    * them, until one removes fewer parts than `partsPerStatement` (none are left, or it passed some over); the next
+    * pass goes on. A unit that fails changed nothing: it fails the step and is not made again within the pass. What
+    * the pass removed is logged in one line, also when a later unit of it failed. */
+  private def removeEndedParts: IO[Unit] = {
+    def logged(parts: Int,references: Int): IO[Unit] = IO.whenA(parts>0)(IO(logger.info(s"embedding parts removed parts=$parts references=$references")))
+    def units(left: Int,parts: Int,references: Int): IO[Unit] =
+      if(left==0) logged(parts,references)
+      else transaction(IndexCheckpoints.removeEnded(_,None,partsPerStatement)).handleErrorWith(failure => logged(parts,references) *> IO.raiseError(failure)).flatMap { removed =>
+        if(removed.parts==partsPerStatement) units(left-1,parts+removed.parts,references+removed.references) else logged(parts+removed.parts,references+removed.references)
+      }
+    units(statementsPerPass,0,0)
+  }
 
   def deletePurged: IO[Unit] =
     transaction(c => Sql.rows(c,"SELECT e.id,s.owner,s.source_key FROM ch_epochs e JOIN ch_sources s ON s.id=e.session_id WHERE s.tombstone ORDER BY e.id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
@@ -98,6 +123,14 @@ final class PostgresMaintenance(db: Database) extends StorageMaintenance {
 object PostgresMaintenance {
   /** Rows per statement: 10,000 fragment candidates take ≈ 114 ms and 45 MB of WAL on the archive copy. */
   val rowsPerStatement = 10000
+  /** Embedding parts per removal statement. A part of 16 vectors of 768 components is about 170 KB as stored, out of
+    * line in about 21 pages, each of which its removal changes once. Measured on the on-demand harness's cluster
+    * (`full_page_writes` on) right after a checkpoint, so that every changed page is written whole: a statement of 256
+    * such parts takes 0.1 to 0.3 s and writes 46 MB of WAL, about what `rowsPerStatement` is measured at; 0.5 to 0.7 s
+    * and 55 MB where the values are stored with lz4, which packs them less. */
+  val partsPerStatement = 256
+  /** Removal statements per pass: with a pass a minute, at most about 0.4 GB of WAL a minute. */
+  val statementsPerPass = 8
   /** The epoch row tables with their keys besides the epoch, the first key being the one ordered along the epoch. */
   private val rowTables = List("ch_epoch_fragments"->List("position","part"),"ch_epoch_records"->List("record_index","record_key"),"ch_epoch_raw"->List("byte_offset"),"ch_epoch_messages"->List("position"))
   /** The first message position, raw byte offset and record index of rows to delete: rows below them stay. */

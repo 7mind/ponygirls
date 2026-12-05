@@ -159,7 +159,7 @@ class MemoryPublication:
             if kind=='publication': result=self.metadata[sid]
             elif kind=='source': result=self.messages[sid]
             elif kind=='spans': result=self.spans[sid]
-            elif kind=='checkpoints': result=[{'stage':'Annotation','parts':1,'windows':1,'first':0,'last':0,'vectors':0}, {'stage':'Embedding','parts':math.ceil(self.metadata[sid]['pieceCount']/16),'windows':1,'first':0,'last':0,'vectors':self.metadata[sid]['pieceCount']}]
+            elif kind=='checkpoints': result=[{'stage':'Annotation','parts':1,'windows':1,'first':0,'last':0}]
             else: raise AssertionError('unsupported read statement')
         return json.dumps(result)
 

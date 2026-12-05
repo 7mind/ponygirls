@@ -30,7 +30,18 @@ final class CheckpointInputMismatch extends DomainError("internal","checkpoint i
   * writer is made again by its caller as it is, with the answer it holds, and then does what it would have done: no
   * model is called again for it. After any other failure the operation may have taken effect: its caller does not
   * make it again in place, and the job's next attempt reads what was written (accepted work is immutable and is
-  * found by `windowWork`; a reservation that was made stays spent). */
+  * found by `windowWork`; a reservation that was made stays spent).
+  *
+  * '''What is kept.''' A decision (the stage Annotation) is kept as long as its job. An embedding part is kept while
+  * its run can present a claim, and a store may remove it once the run has ''ended'': its job was given another run (a
+  * Complete job's retry, a confirmed owner rebuild), or is Complete (the run's generation was published), or is Failed
+  * at a revision below its source's head (superseded, or failed before its source moved on: no claim and no retry takes
+  * such a job). A run whose job is Queued or Running under it, or Failed at its source's head (a retry keeps the run),
+  * has not ended; a run that has ended stays ended. A reference is kept as long as the run that holds it has not ended,
+  * and with it the checkpoint it names: an embedding part that such a reference names is not removed, and a reference
+  * to an embedding part goes only with that part. A store removes what may go in its retirement
+  * ([[SessionArchive.retire]], [[StorageMaintenance.retire]]), and a run reads nothing of it afterwards: every read
+  * here is under a current claim, which an ended run never has again. */
 trait IndexCheckpoints {
   /** An authorization for one annotation call of the whole window (`indexing.annotationContinuations` off): a ledger
     * reserved for another input is an internal fault. */
@@ -62,10 +73,13 @@ trait IndexCheckpoints {
     * recorded as this run's reference at the key's coordinates; a confirmed owner rebuild's run takes no other run's work.
     * The publication never reads this way.
     *
-    * Reuse: a window's decision, or an embedding part, that another run accepted is taken instead of a model call when
-    * its input is the same content, by the key's content hash: for a decision the profile, the window's source fragments
-    * with their message positions and the passage carried into the window; for an embedding part the embedding space and
-    * the texts. A key without a content hash is never reused. Among several the published generation's is taken first (one
+    * Reuse: work that another run accepted is taken instead of a model call when its input is the same content, by the
+    * key's content hash; a key without a content hash is never reused. A decision's key carries one
+    * (`IndexCheckpoints.annotation`: the profile, the window's source fragments with their message positions and the
+    * passage carried into the window). An embedding part's key carries none (`IndexCheckpoints.embedding`), so a run
+    * takes another run's decision and never its embedding part: a run embeds what it publishes, and its parts go once it
+    * has ended (''What is kept''). PostgreSQL refuses the lookup for an embedding key that carries a content hash
+    * (`internal`). Among several the published generation's is taken first (one
     * accepted by the run of a version of the published lineage up to the published one, or one that the run of that
     * lineage's root took by reference), then the newest revision's. The reference names the exact checkpoint and the
     * output it held when it was taken; every later read of the run at these coordinates (`checkpoint`: a resumed job's,
@@ -77,9 +91,8 @@ trait IndexCheckpoints {
 }
 object IndexCheckpoints {
   val identity="accepted-index-work-v2"
-  /** The content hashes' identities: a window's decision by its profile and input, an embedding part by its space and texts. */
+  /** The identity of a decision's content hash: by its profile and input. */
   val windowReuse="window-reuse-v1"
-  val embeddingReuse="embedding-reuse-v1"
   def hash(value: Json): String = Wire.hash(value.noSpacesSortKeys)
   def key(claim: Claim,stage: IndexingStage,window: Int,part: Int,algorithm: String,input: Json): CheckpointKey =
     CheckpointKey(stage,window,part,hash(Json.arr(Json.fromString(identity),Json.fromString(claim.runId.toString),Json.fromString(claim.profile),
@@ -87,9 +100,10 @@ object IndexCheckpoints {
   /** A window's decision for `input` (its source and carry): equal inputs carry equal positions and texts. */
   def annotation(claim: Claim,window: Int,input: Json): CheckpointKey =
     key(claim,IndexingStage.Annotation,window,0,ProblemPassages.identity,input).copy(contentHash=Some(hash(Json.arr(Json.fromString(windowReuse),Json.fromString(claim.profile),input))))
-  /** An embedding part of a window's pieces: the embedder sees the space's document prefix and the texts only. */
+  /** An embedding part of a window's pieces: the embedder sees the space's document prefix and the texts only. Its key
+    * carries no content hash: no run takes another run's embedding part, so a part has no reader but its own run. */
   def embedding(claim: Claim,window: Int,part: Int,space: String,batch: List[Chunk]): CheckpointKey =
-    key(claim,IndexingStage.Embedding,window,part,space,CheckpointJson.chunks(batch)).copy(contentHash=Some(hash(Json.arr(Json.fromString(embeddingReuse),Json.fromString(space),Json.arr(batch.map(chunk => Json.fromString(chunk.text))*)))))
+    key(claim,IndexingStage.Embedding,window,part,space,CheckpointJson.chunks(batch))
   private def verified(row: ResultSet): Json = {
     val value=Sql.json(row,"value")
     Check(row.getString("output_hash")==hash(value),"internal","corrupt checkpoint output")
@@ -154,19 +168,91 @@ object IndexCheckpoints {
     Sql.one(c,"SELECT 1 FROM ch_reindex_members WHERE job_id=? AND run_id=? LIMIT 1",claim.jobId,claim.runId)(_ => true).nonEmpty
   /** Phase W on a miss (the caller found neither an own checkpoint nor a reference at the key's coordinates in the same
     * transaction): the reusable work for the key's content hash, recorded as the run's reference there; nothing for a
-    * rebuild's run. */
-  private[chronicle] def reuse(c: Connection,claim: Claim,key: CheckpointKey): Option[Json] =
+    * rebuild's run. An embedding key that carries a content hash is an internal fault: a reference recorded for it could
+    * name a part that a removal has selected, and `removeEnded` rests on no new reference to an embedding part. */
+  private[chronicle] def reuse(c: Connection,claim: Claim,key: CheckpointKey): Option[Json] = {
+    Check(key.stage!=IndexingStage.Embedding || key.contentHash.isEmpty,"internal","an embedding part is never taken from another run")
     key.contentHash.filterNot(_ => rebuilding(c,claim)).flatMap(reusable(c,claim.sessionId,claim.profile,(claim.jobId,claim.runId),key.stage,_)).map { found =>
       Sql.exec(c,"INSERT INTO ch_index_checkpoint_refs(job_id,run_id,stage,window_ordinal,part,input_hash,source_job,source_run,source_stage,source_window,source_part,output_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (coordinates(claim,key)++List[Sql.Param](key.inputHash,found.job,found.run,found.stage.toString,found.window,found.part,found.outputHash))*)
       found.value
     }
+  }
   /** A corrupt part is a fault, never discarded with the rest. */
   private[chronicle] def discard(c: Connection,claim: Claim,stage: IndexingStage,window: Int): Int = {
     Check(stage!=IndexingStage.Publication && window>=0,"internal","invalid checkpoint window")
     Sql.rows(c,"SELECT output_hash,value FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND stage=? AND window_ordinal=? FOR UPDATE",claim.jobId,claim.runId,stage.toString,window)(verified)
     Sql.exec(c,"DELETE FROM ch_index_checkpoint_refs WHERE job_id=? AND run_id=? AND stage=? AND window_ordinal=?",claim.jobId,claim.runId,stage.toString,window)+
       Sql.exec(c,"DELETE FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND stage=? AND window_ordinal=?",claim.jobId,claim.runId,stage.toString,window)
+  }
+  /** What one removal unit did: the embedding parts it removed, the references to them it removed, and the parts it
+    * selected and passed over because another transaction held a reference that names them. */
+  private[chronicle] final case class Removed(parts: Int,references: Int,passedOver: Int)
+  /** A run has ended (the port's ''What is kept''), of the stored rows: `job` names a row of ch_jobs, `source` the row
+    * of ch_sources joined to it, `run` the run of the row in question. Once true it is never false again: no statement
+    * writes an earlier run into a job, a Complete job leaves that state only with a new run, and a source's head only
+    * grows while nothing changes a Failed job below it. So a statement that finds a run ended on its snapshot acts on
+    * that without a lock on the job or the source, and no claim reads the run's rows meanwhile or afterwards. */
+  private def ended(job: String,source: String,run: String): String =
+    s"($job.run_id<>$run OR $job.state='Complete' OR ($job.state='Failed' AND $job.revision<$source.revision))"
+  /** The statement of a removal unit; `scope` narrows the parts it selects. `parts`: at most the bound (the parameter)
+    * of embedding parts of ended runs that no reference of a run that has not ended names, in the order of the index
+    * ch_index_checkpoints_embedding. What cannot be decided counts as not ended: the part of a job without its source
+    * row is not selected (the inner joins), and a reference whose job has no source row keeps the part it names
+    * (`rs.id IS NOT NULL` under `IS NOT TRUE`, over the outer joins). `refs`: the references that name those parts.
+    * Both lock their rows and pass by a row that another transaction holds (SKIP LOCKED), so the statement waits for no
+    * row lock: not for a purge inside its cascade, whose order is PostgreSQL's. `doomed`: the parts every reference to
+    * which is in `refs`; a part with a reference that could not be locked is passed over with all its references. The
+    * two deletions remove the doomed parts and exactly the references that name them. The foreign key from a reference
+    * to its part is checked at the statement's end, after both: it finds a row only where a reference was committed
+    * after the statement's snapshot (a process of an earlier release records one), and the statement then fails whole.
+    * The three numbers are [[Removed]]'s. */
+  private def removal(scope: String): String = s"""WITH parts AS MATERIALIZED (
+      SELECT k.job_id,k.run_id,k.window_ordinal,k.part
+      FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id JOIN ch_sources s ON s.id=j.session_id
+      WHERE k.stage='Embedding'$scope
+        AND ${ended("j","s","k.run_id")}
+        AND NOT EXISTS(SELECT 1 FROM ch_index_checkpoint_refs r LEFT JOIN ch_jobs rj ON rj.id=r.job_id
+            LEFT JOIN ch_sources rs ON rs.id=rj.session_id
+          WHERE r.source_job=k.job_id AND r.source_run=k.run_id AND r.source_stage=k.stage
+            AND r.source_window=k.window_ordinal AND r.source_part=k.part
+            AND (rs.id IS NOT NULL AND ${ended("rj","rs","r.run_id")}) IS NOT TRUE)
+      ORDER BY k.job_id,k.run_id,k.window_ordinal,k.part LIMIT ? FOR UPDATE OF k SKIP LOCKED),
+    refs AS MATERIALIZED (
+      SELECT r.job_id,r.run_id,r.window_ordinal,r.part,r.source_job,r.source_run,r.source_window,r.source_part
+      FROM ch_index_checkpoint_refs r JOIN parts d ON r.source_job=d.job_id AND r.source_run=d.run_id
+        AND r.source_window=d.window_ordinal AND r.source_part=d.part
+      WHERE r.source_stage='Embedding' FOR UPDATE OF r SKIP LOCKED),
+    doomed AS MATERIALIZED (
+      SELECT d.* FROM parts d WHERE NOT EXISTS(SELECT 1 FROM ch_index_checkpoint_refs r
+        WHERE r.source_job=d.job_id AND r.source_run=d.run_id AND r.source_stage='Embedding'
+          AND r.source_window=d.window_ordinal AND r.source_part=d.part
+          AND NOT EXISTS(SELECT 1 FROM refs x WHERE x.job_id=r.job_id AND x.run_id=r.run_id
+            AND x.window_ordinal=r.window_ordinal AND x.part=r.part))),
+    unnamed AS (DELETE FROM ch_index_checkpoint_refs r USING refs x, doomed d
+      WHERE r.job_id=x.job_id AND r.run_id=x.run_id AND r.stage='Embedding'
+        AND r.window_ordinal=x.window_ordinal AND r.part=x.part
+        AND x.source_job=d.job_id AND x.source_run=d.run_id
+        AND x.source_window=d.window_ordinal AND x.source_part=d.part RETURNING 1),
+    removed AS (DELETE FROM ch_index_checkpoints k USING doomed d
+      WHERE k.job_id=d.job_id AND k.run_id=d.run_id AND k.stage='Embedding'
+        AND k.window_ordinal=d.window_ordinal AND k.part=d.part RETURNING 1)
+    SELECT (SELECT count(*) FROM removed),(SELECT count(*) FROM unnamed),
+      (SELECT count(*) FROM parts)-(SELECT count(*) FROM doomed)"""
+  private val removalOfEveryRun=removal("")
+  private val removalOfOneRun=removal(" AND k.job_id=? AND k.run_id=?")
+  /** `removeEnded`'s statement. */
+  private[chronicle] def removalQuery(run: Option[(UUID,UUID)],bound: Int): ReadSources.Query = run match {
+    case None => ReadSources.Query(removalOfEveryRun,List(bound))
+    case Some((job,of)) => ReadSources.Query(removalOfOneRun,List(job,of,bound))
+  }
+  /** One removal unit, the only statement of its transaction (the caller's, on `Database.maintenance`): at most `bound`
+    * embedding parts of ended runs with the references that name them, of every job or of the `run` (job, run) alone.
+    * A unit that removes fewer parts than `bound` found no more or passed some over: its caller makes no further unit
+    * then, and a later call takes what is left. A unit that fails has changed nothing. */
+  private[chronicle] def removeEnded(c: Connection,run: Option[(UUID,UUID)],bound: Int): Removed = {
+    val query=removalQuery(run,bound)
+    Sql.one(c,query.sql,query.args*)(row => Removed(row.getInt(1),row.getInt(2),row.getInt(3))).get
   }
 }
 private[chronicle] object CheckpointJson {

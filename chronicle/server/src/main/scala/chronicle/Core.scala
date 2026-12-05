@@ -647,10 +647,12 @@ object ClaimOrderSetting {
   *    only together with the versions that continue it (an explicit rebuild's publication retires them all at once).
   *
   * '''Retirement.''' After a switch some of what the store keeps has no reader left: what made a replaced generation,
-  * or the pieces an incremental version wrote again, searchable; and the content of generations that a rebuild's
-  * publication retired. `retire` removes it, as the store's maintenance does for what `retire` left. Neither changes
-  * what a read of a session or of a raw file answers, nor a hit of a search; whether a semantic search is answered at
-  * all can depend on them ([[StorageMaintenance]], ''Search''). */
+  * or the pieces an incremental version wrote again, searchable; the content of generations that a rebuild's
+  * publication retired; and the embedding parts of the claim's run, which ended with its switch ([[IndexCheckpoints]],
+  * ''What is kept''). `retire` removes it, as the store's maintenance does for what `retire` left and for the embedding
+  * parts of the runs that ended without a switch. Neither changes what a read of a session or of a raw file answers,
+  * nor a hit of a search; whether a semantic search is answered at all can depend on them ([[StorageMaintenance]],
+  * ''Search''). */
 trait SessionArchive extends IndexCheckpoints with JobClaims {
   def knownProfiles: Set[String]
   /** With each revision it stores, the archive stores the revision's lexical projection, which the archive index's
@@ -709,8 +711,9 @@ trait SessionArchive extends IndexCheckpoints with JobClaims {
     * again that the parent is still published. */
   def publicationParent(claim: Claim): Option[PublicationParent]
   /** Removes what the switches of the claim's source left without a reader (''Retirement'' above; ingest-limits spec
-    * §5.2.4), in bounded steps. It may fail or be interrupted at any step and be repeated; the store's maintenance
-    * completes what it leaves. A store that keeps nothing of the kind does nothing. */
+    * §5.2.4), and the embedding parts of the claim's own run if that run has ended (those of a run that has not, a
+    * claim that did not switch among them, stay), in bounded steps. It may fail or be interrupted at any step and be
+    * repeated; the store's maintenance completes what it leaves. A store that keeps nothing of the kind does nothing. */
   def retire(claim: Claim): Unit
   /** Records a failure of the claim's attempt that is charged to it (FailureRecord.failure), with its code and, if given,
     * its stage: the job Failed when the attempt was its last (Jobs.attemptLimit) or the code is terminal; ended superseded
