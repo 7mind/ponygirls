@@ -11,7 +11,8 @@ import java.util.{Base64,UUID}
 /** PostgreSQL-only, every case, for two reasons that its cases share. Each runs through Application, which takes
   * Database and Auth until slice F5 and so has no in-memory leg. And most assert PostgreSQL's ranking, which the port
   * leaves to a backend (owner decision Q254): the order of rows that text operands selected (operand coverage, the
-  * nearest vector, a literal with a semantic match), and the reciprocal ranks as numeric text in a cursor of version 3.
+  * nearest vector, a word match with a semantic match), and the reciprocal ranks as numeric text in a cursor that names
+  * the rule, `postgres-words-1`.
   * What the port fixes of a relevance-ordered page runs on both stores in ArchiveIndexContract: its rows, count and
   * provenance are the column-ordered page's in every mode, its pages repeat and skip nothing, a preference without a
   * text operand that is not negated changes nothing, and its cursor names its rule and is refused by any other order or
@@ -130,18 +131,50 @@ class ArchiveRelevanceTest extends munit.FunSuite {
     assertEquals(score(third.nextCursor.get),reciprocal(f,3))
     assertEquals(first.total,4L)
   }}
-  test("Blackbox-GoodCommunication: hybrid keeps unindexed HEAD literals and fuses literal plus semantic evidence without a cutoff") { database { f =>
+  test("Blackbox-GoodCommunication: hybrid keeps unindexed HEADs by the words of their metadata and fuses word plus semantic evidence without a cutoff") { database { f =>
     val both=publish(f,"a",List("needle support"),List(List(0.0,1.0,0.0)),Some("2026-01-01T00:00:00Z"),"both")
     val nearest=publish(f,"a",List("opaque record"),List(List(1.0,0.0,0.0)),Some("2026-02-01T00:00:00Z"),"nearest")
-    val literal=f.archive.ingest("a",snapshot(List("needle fresh"),Some("2026-03-01T00:00:00Z"),"literal"))
+    val titled=f.archive.ingest("a",snapshot(List("fresh text"),Some("2026-03-01T00:00:00Z"),"needle notes"))
+    f.archive.ingest("a",snapshot(List("needle fresh"),Some("2026-04-01T00:00:00Z"),"unindexed text"))
     val q=query("needle")
     val page=call(f,q,"a")
-    assertEquals(page.rows.map(_.head.id),List(both,literal.sessionId,nearest))
-    assertEquals(page.rows.find(_.head.id==literal.sessionId).get.matchedView,Some(ContentView(1,None)))
-    assertEquals(page.rows.find(_.head.id==literal.sessionId).get.publishedView,None)
+    // A word and the second rank; then a word of the title and the first rank, equal, by recency. The head that holds
+    // the word only in its text, which is not published, is no row.
+    assertEquals(page.rows.map(_.head.id),List(both,titled.sessionId,nearest))
+    assertEquals(page.rows.find(_.head.id==titled.sessionId).get.matchedView,Some(ContentView(1,None)))
+    assertEquals(page.rows.find(_.head.id==titled.sessionId).get.publishedView,None)
     assertEquals(page.annChunkLimitPerOperand,Some(1000))
     assertEquals(page.textScope,ArchiveTextScope.BoundedCandidateSets)
     assertEquals(all(f,q.copy(limit=1),"a").map(_.head.id),page.rows.map(_.head.id))
+    // The scores, as the cursors of pages of one row carry them: 1/61 for the word beside 1/62 for the second rank;
+    // 1/61 for the word of a metadata value alone; 1/61 for the first rank alone.
+    val first=call(f,q.copy(limit=1),"a"); val second=call(f,q.copy(limit=1,cursor=first.nextCursor),"a")
+    assertEquals(score(first.nextCursor.get),f.db.transaction(c => Sql.one(c,"SELECT (0::numeric+1::numeric/(60+1)+1::numeric/(60+2))::text")(_.getString(1)).get))
+    assertEquals(score(second.nextCursor.get),reciprocal(f,1))
+    assertEquals(call(f,q.copy(limit=1,cursor=second.nextCursor),"a").rows.map(_.head.id),List(nearest))
+  }}
+  test("specified: a relevance cursor names its rule") { database { f =>
+    assertEquals((f.index.ranking.name,f.index.ranking.cursorVersion),(Some("postgres-words-1"),ArchiveRanking.namedCursorVersion))
+    publish(f,"a",List("one"),List(List(1.0,0.0,0.0)),None,"one"); publish(f,"a",List("two"),List(List(0.0,1.0,0.0)),None,"two")
+    (0 until 2).foreach(index => f.archive.ingest("a",snapshot(List("needle"),Some("2026-01-01T00:00:00Z"),s"needle $index")))
+    // In every mode a relevance cursor is version 4 and names the rule; the cursor without a name, which the release
+    // before the word search issued, is refused.
+    List("mode:lexical needle","needle").foreach { expression =>
+      val q=query(expression).copy(limit=1)
+      val cursor=call(f,q,"a").nextCursor.get
+      assertEquals((cursorJson(cursor).hcursor.get[Int]("version"),cursorJson(cursor).hcursor.get[String]("ranking")),(Right(4),Right("postgres-words-1")),expression)
+      assertEquals(call(f,q.copy(cursor=Some(cursor)),"a").rows.size,1,expression)
+      val unnamed=changeCursor(cursor)(_.mapObject(_.remove("ranking").add("version",Json.fromInt(ArchiveRanking.unnamed.cursorVersion))))
+      val refused=intercept[DomainError](call(f,q.copy(cursor=Some(unnamed)),"a"))
+      assertEquals(refused.code,"invalid",expression)
+    }
+    val semantic=query("mode:semantic needle").copy(limit=1)
+    val cursor=call(f,semantic,"a").nextCursor.get
+    val unnamed=changeCursor(cursor)(_.mapObject(_.remove("ranking").add("version",Json.fromInt(ArchiveRanking.unnamed.cursorVersion))))
+    assertEquals(intercept[DomainError](call(f,semantic.copy(cursor=Some(unnamed)),"a")).code,"invalid")
+    // A column-ordered cursor has no rule and stays version 2.
+    val column=call(f,query("mode:lexical needle").copy(limit=1,preferRelevance=false),"a").nextCursor.get
+    assertEquals((cursorJson(column).hcursor.get[Int]("version"),cursorJson(column).hcursor.downField("ranking").focus),(Right(2),None))
   }}
   test("Blackbox-GoodCommunication: relevance preserves Boolean membership and HEAD versus stale publication provenance in every mode") { database { f =>
     val original=publish(f,"a",List("needle first"),List(List(1.0,0.0,0.0)),Some("2026-01-01T00:00:00Z"),"first")
@@ -156,10 +189,12 @@ class ArchiveRelevanceTest extends munit.FunSuite {
       assertEquals(ranked.total,columns.total,s"$mode $body")
       assertEquals(ranked.rows.map(row => row.head.id->row.matchedView).toMap,columns.rows.map(row => row.head.id->row.matchedView).toMap,s"$mode $body")
     }
-    val literal=call(f,query("successor"),"a").rows.find(_.head.id==original).get
+    val literal=call(f,query("mode:lexical successor"),"a").rows.find(_.head.id==original).get
     val semantic=call(f,query("mode:semantic needle"),"a").rows.find(_.head.id==original).get
     assertEquals(literal.matchedView,Some(ContentView(2,None)))
     assertEquals(semantic.matchedView,Some(old.view))
+    // Hybrid selects the row through its window: the head's new text is not published.
+    assertEquals(call(f,query("successor"),"a").rows.find(_.head.id==original).get.matchedView,Some(old.view))
   }}
   test("Blackbox-GoodCommunication: text-free preferences keep requested column order and remain provider free while negation never boosts") { database { f =>
     f.archive.ingest("a",snapshot(List("needle"),None,"a"))
@@ -185,7 +220,7 @@ class ArchiveRelevanceTest extends munit.FunSuite {
     assertEquals(all(f,q.copy(limit=7),"a").map(_.head.id),expected.rows.map(_.head.id))
     assertEquals(all(f,q.copy(limit=50),"a").map(_.head.id),expected.rows.map(_.head.id))
     val first=call(f,q.copy(limit=1),"a")
-    assertEquals(cursorJson(first.nextCursor.get).hcursor.get[Int]("version"),Right(3))
+    assertEquals(cursorJson(first.nextCursor.get).hcursor.get[Int]("version"),Right(4))
     assertEquals(score(first.nextCursor.get),reciprocal(f,1))
     val columns=call(f,q.copy(preferRelevance=false,limit=1),"a")
     assertEquals(cursorJson(columns.nextCursor.get).hcursor.get[Int]("version"),Right(2))

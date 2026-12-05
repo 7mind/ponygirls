@@ -40,7 +40,8 @@ export function validateArchiveSearchPage(result: ArchiveSearchResult, cursor: s
       validateView(match.view); snippetAnchor(match.span);
       if (typeof match.operand !== 'string' || match.operand.length === 0 || (match.summary !== undefined && typeof match.summary !== 'string')) throw new Error('Invalid archive search operand or annotation.');
       if (match.kind === ArchiveMatchKind.Literal) {
-        if (!sameContentView(match.view, row.head.view) || match.summary !== undefined) throw new Error('Literal archive search evidence must retain its HEAD source pin.');
+        // A literal of mode:lexical is a place in a HEAD message; the place of a word in hybrid is in a piece of the published view.
+        if ((!sameContentView(match.view, row.head.view) && (row.publishedView === undefined || !sameContentView(match.view, row.publishedView))) || match.summary !== undefined) throw new Error('Literal archive search evidence must retain its HEAD or its published source pin.');
       } else if (match.kind !== ArchiveMatchKind.Semantic || row.publishedView === undefined || !sameContentView(match.view, row.publishedView)) throw new Error('Semantic archive search evidence must retain its published source pin.');
     }
   }
