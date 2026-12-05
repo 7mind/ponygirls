@@ -102,8 +102,11 @@ final class StreamedPublicationDifferentialTest extends munit.FunSuite {
         val archive=new PostgresArchive(db,config,layout)
         val receipt=archive.ingest("a",request())
         var claimed=Option.empty[Claim]
+        // The oracle is built where the worker retires, after its switch: the retirement removes the run's embedding parts.
+        var built=Option.empty[ProblemsPublication]
         val capturing=new ForwardingArchive(archive) {
           override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = { val value=super.claim(profiles,scope,lease,large); value.foreach(v => claimed=Some(v)); value }
+          override def retire(c: Claim): Unit = { built=Some(oracle(db,c,config)); super.retire(c) }
         }
         val worker=ModelFixtures.worker(capturing,new Scripted,new Vectors,config,logstage.IzLogger())
         // The first attempt stops at its second batch of chunks; the next one continues the same staged generation.
@@ -120,7 +123,7 @@ final class StreamedPublicationDifferentialTest extends munit.FunSuite {
         val view=archive.session("a",receipt.sessionId).view
         assertEquals(view.generationId,Some(staged._1),"the staged generation was resumed and published")
         val claim=claimed.get
-        val publication=oracle(db,claim,config)
+        val publication=built.getOrElse(fail("the worker did not retire after its switch"))
         assert(publication.chunks.size>PassageStorage.rowsPerBatch && publication.passages.size>8 && publication.context.nonEmpty)
         db.transaction { c =>
           List("ch_chunks","ch_problem_passages","ch_problem_spans","ch_context_spans","ch_problem_pieces","ch_generation_tags").foreach(table =>

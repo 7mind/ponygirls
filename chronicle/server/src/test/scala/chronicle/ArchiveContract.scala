@@ -636,7 +636,21 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     retirementQueue--=queued
     publications.retire(origins,kept,queued,published.get(session).flatMap(_._1.generationId))
   }
-  def retire(c: Claim): Unit = synchronized(retireSource(c.sessionId))
+  /** A run has ended (IndexCheckpoints, ''What is kept''; PostgreSQL decides the same of its stored rows,
+    * IndexCheckpoints.removeEnded): its job is gone, holds another run, is Complete, or is Failed below its source's
+    * head. Every job here has its source. */
+  private def ended(job: UUID,run: UUID): Boolean =
+    jobs.get(job).forall(j => j.claim.runId!=run || j.state==JobState.Complete || (j.state==JobState.Failed && j.claim.revision<headRevision(j.claim)))
+  /** The embedding parts of ended runs, of every run or of `run` (job, run) alone, removed with the references that
+    * name them; never a part that a reference of a run that has not ended names, and never a decision. One unit: this
+    * archive has no bound a call. */
+  private def removeEndedParts(run: Option[(UUID,UUID)]): Unit = {
+    val pinned=publications.named(referrer => !ended(referrer._1,referrer._2))
+    val removable=acceptedWork.keys.filter(slot => slot._3==IndexingStage.Embedding && run.forall(_==(slot._1,slot._2)) && ended(slot._1,slot._2) && !pinned(slot)).toSet
+    acceptedWork--=removable; publications.unnamed(removable)
+  }
+  /** The source's retirements, then the embedding parts of the claim's run if it has ended (PostgresArchive.retire). */
+  def retire(c: Claim): Unit = synchronized { retireSource(c.sessionId); removeEndedParts(Some((c.jobId,c.runId))) }
   def searchRows: SearchRows = synchronized(publications.searchRows)
   def publicationParent(c: Claim): Option[PublicationParent] = synchronized(publications.parent(c))
   /** What the publications read and change of this archive (MemoryPublications.Archive). */
@@ -816,8 +830,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def sweepUploads: cats.effect.IO[Unit] = step(memoryUploads.sweep())
   def tune: cats.effect.IO[Unit] = step(())
   def sweepStaged: cats.effect.IO[Unit] = step(publications.sweep())
-  /** Every source's retirements, completed (StorageMaintenance.retire). */
-  def retire: cats.effect.IO[Unit] = step(sources.values.foreach(h => retireSource(h.id)))
+  /** Every source's retirements, completed, and the embedding parts of every ended run (StorageMaintenance.retire). */
+  def retire: cats.effect.IO[Unit] = step { sources.values.foreach(h => retireSource(h.id)); removeEndedParts(None) }
 
   // ArchiveLifecycle. The first phase of PostgresLifecycle.start, statement for statement where a port can tell; the
   // later phases are PostgreSQL's own. Not kept here until the accounts are (slice F5): credentials' sessions, tokens,

@@ -241,7 +241,8 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
       val incrementalRows=plans.zip(sessions).map { case ((owner,_,_),session) => rows(f,published(f,owner,session)) }
       val incrementalAnswers=owned.toList.sortBy(_._1).map((owner,ids) => answers(f,owner,ids))
       pin()
-      // The same revisions published as roots (every window's accepted work reused: no model call).
+      // The same revisions published as roots (every window's decision reused: no annotation call; the pieces are
+      // embedded again, to the same vectors).
       annotator.calls.set(0)
       plans.zip(sessions).foreach { case ((owner,_,_),session) => f.incremental.retry(owner,job(f,session)) }
       drain(complete)
@@ -517,16 +518,16 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     // The rows around the tail, not the lineage's (before the history the table is small and a plan may scan it whole).
     val after=examined()
     assert(after<=16,s"segment rows examined: $before of the lineage's $base, with a history of 16,000 more $after")
-    // The same revision published whole takes the rebuild's accepted work (no model call): equal to the incremental version.
+    // The same revision published whole takes the rebuild's decisions (no annotation call): equal to the incremental version.
     annotator.calls.set(0)
     f.incremental.retry("a",job(f,session))
     drain(complete)
     assertEquals(annotator.calls.get,0)
     assertEquals(rows(f,published(f,"a",session)),incrementalRows)
-    // The reuse lookup of a checkpoint that 2,000 runs referenced (a recurring part across many versions) examines a
-    // bounded number of reference and generation rows, not its referrers.
+    // The reuse lookup of a checkpoint that 2,000 runs referenced (a recurring decision across many versions) examines
+    // a bounded number of reference and generation rows, not its referrers.
     val (checkpointJob,stage,content)=f.db.transaction(c => Sql.one(c,"""SELECT k.job_id,k.stage,k.content_hash FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id
-      WHERE j.session_id=? AND k.content_hash IS NOT NULL AND k.stage='Embedding' ORDER BY k.job_id,k.run_id,k.window_ordinal,k.part LIMIT 1""",session)(r => (uuid(r,1),r.getString(2),r.getString(3)))).get
+      WHERE j.session_id=? AND k.content_hash IS NOT NULL AND k.stage='Annotation' ORDER BY k.job_id,k.run_id,k.window_ordinal,k.part LIMIT 1""",session)(r => (uuid(r,1),r.getString(2),r.getString(3)))).get
     f.db.transaction { c =>
       Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs(job_id,run_id,stage,window_ordinal,part,input_hash,source_job,source_run,source_stage,source_window,source_part,output_hash)
         SELECT k.job_id,gen_random_uuid(),k.stage,100000+i,0,repeat('0',64),k.job_id,k.run_id,k.stage,k.window_ordinal,k.part,k.output_hash
