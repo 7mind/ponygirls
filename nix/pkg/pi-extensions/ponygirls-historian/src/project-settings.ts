@@ -29,7 +29,7 @@ import {
 import { SessionSettingsReader } from './session-settings.ts';
 import { acquireSettingsLock } from './store.ts';
 import type { ScopedSettingsScope } from '@ponygirls/pi-settings';
-import { assertHistorianTarget, candidateHistorianModel, checkedHistorianChanges, historianSettingsSnapshot,
+import { alteringHistorianChanges, assertHistorianTarget, candidateHistorianModel, checkedHistorianChanges, historianSettingsSnapshot,
   historianSparseMutation, previewHistorianSettings, type HistorianSettingsSnapshot } from './scoped-values.ts';
 
 export interface ProjectApplyResult {
@@ -292,8 +292,10 @@ export class ProjectSettings {
         commit(historianSparseMutation(changes));
         return;
       }
+      // A record that repeats what the session holds would move its position, which is part of the boundary key.
+      const altering = alteringHistorianChanges(snapshot.session, changes);
       // Native logging may leave a prefix on failure; it is not a transaction.
-      for (const change of changes) {
+      for (const change of altering) {
         if (change.key === 'enabled') continue;
         boundary();
         if (change.key === 'model') {
@@ -305,7 +307,7 @@ export class ProjectSettings {
         }
         boundary();
       }
-      for (const change of changes) {
+      for (const change of altering) {
         if (change.key !== 'enabled') continue;
         const data = sessionEnabledData(sessionId, change.op === 'inherit' ? null : change.value); boundary();
         this.pi.appendEntry(ENABLED_TYPE, data); boundary();
