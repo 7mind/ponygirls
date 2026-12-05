@@ -1,8 +1,9 @@
 package manure
 
-import cats.effect.IO
+import cats.effect.{IO,Resource}
 import cats.syntax.all.*
 import ponygirls.retrieval.*
+import scala.concurrent.duration.FiniteDuration
 import manure.{api => wire}
 import io.circe.Json
 
@@ -48,6 +49,25 @@ trait SearchStore:
     * more of the worker than its units in progress: one step of its job and one renewal of its lease. No artifact,
     * account or snapshot changes in such a unit. */
   def indexing: RetrievalStore
+  /** Start-up of a service whose embedding service says what it serves, after the schema and before [[opening]]:
+    * the adoption made last ([[ponygirls.retrieval.ManifestLedger.current]]), in one unit of work that first brings
+    * what the store keeps of the index up to date as far as that needs no profile, the ledger of the adopted manifests
+    * among it. It opens nothing, adopts nothing and changes no artifact. */
+  def adopted(): IO[Option[AdoptedManifest]]
+  /** Start-up, before [[RootBindingStore.initialize]]: what that unit of work opens the index of the artifacts
+    * under. It reads and writes nothing by itself. The unit of [[RootBindingStore.initialize]] then, after its `work`
+    * (the start's last check that the store is its payload root's) and atomic with it:
+    *  - `None`: opens the index without a profile; it serves lexical queries only, and nothing of the ledger is read
+    *    or written.
+    *  - an opening: makes the start's decision durable ([[IndexOpening.record]]: `conflict` when the ledger's current
+    *    adoption is no longer the one the decision was made on; an adoption is written, a kept and an unverified
+    *    manifest write nothing), then opens the index under the profile of the decision's manifest and brings it up.
+    *
+    * So a start that is refused in that unit or before it leaves the ledger and the profiles as they were. The index
+    * is not used before that unit (a fault, `IllegalStateException`), and it is opened once for the life of its
+    * service: again under the same profile changes nothing, under another one is a fault. What is embedded again
+    * after an adoption follows from the profile and from [[reproject]], never from the ledger. */
+  def opening(opening: Option[IndexOpening]): IO[Unit]
   /** Start-up, before the service serves: recomputes from every stored artifact what the store derives from it for
     * finding it, in the order of the ids and in bounded steps, each a unit of work of its own: what the catalogue
     * matches by, where the store keeps that beside the artifact, and [[SearchProjection.backfill]] (the stored
@@ -86,10 +106,20 @@ trait SearchTxn extends SearchReads:
   /** Puts `metadata` in the place of the snapshot of `version`; nothing for a version without one. */
   def replaceSnapshot(id: String,version: String,metadata: String): Unit
 
+/** What a start opens the index under: its decision about the manifest of its embedding service, the adoption that
+  * decision was made on (`saved`: what the start read before it asked the service), and the source and the time an
+  * adoption is recorded with. */
+final case class IndexOpening(saved: Option[AdoptedManifest],decision: Adoption,source: ManifestSource,at: java.time.Instant):
+  def profile: RetrievalProfile = SearchProjection.profile(decision.manifest)
+  /** Makes the decision durable in `ledger`, inside the unit of work that verifies the store and opens the index
+    * ([[ponygirls.retrieval.Adoption.record]]). */
+  def record(ledger: ManifestLedger): Unit = Adoption.record(ledger,saved,decision,source,at)
+
 object SearchProjection:
   // Eligibility does not change the deployed embedding profile or index format.
-  private[manure] def profile(config: Config): Option[RetrievalProfile] =
-    config.embedding.map(e => RetrievalProfile(e.endpoint.space,"manure-metadata-paths-v1"))
+  private val ProfilePolicy = "manure-metadata-paths-v1"
+  /** The profile of the index of a service that works under `manifest`. */
+  private[manure] def profile(manifest: EmbeddingManifest): RetrievalProfile = RetrievalProfile(manifest.space,ProfilePolicy)
 
 /** Management-only, explicitly metadata+manifest paths. No binary extraction,
   * dereferencing, HTML execution, passwords, token/grant/hash or secret fields.
@@ -197,6 +227,110 @@ final class Search(store: SearchStore, root: manure.storage.RootLease, config: C
     case error: RetrievalError => IO.raiseError(DomainError("search-unavailable",error.reason))
     case error => IO.raiseError(error)
   }
+
+/** The embedding service of a server for the server's life, and what the server's start makes of it: the manifest the
+  * index is opened under, and the binding that the one client of queries and of the indexing worker comes from.
+  *
+  * `service` is the embedding service the configuration names ([[SearchEmbedding.service]]) and `settings` its block;
+  * without either the server is lexical only: a configuration without the block, and a command that asks nothing of an
+  * embedding service (`migrate`).
+  *
+  * A start calls [[decide]] after the schema is brought up and [[bind]] when everything else of it is done. Between
+  * the two the start's unit of the payload root records the decision and opens the index, and everything stored is
+  * projected again, which is what queues the work when the profile changed. [[client]] is handed on before that (the
+  * services are wired before the start runs): a call of it before the start bound the service is a fault
+  * (`IllegalStateException`).
+  */
+final class SearchEmbedding(service: Option[EmbeddingService],settings: Option[EmbeddingSettings]):
+  private val configured = for
+    embedding <- service
+    block <- settings
+  yield (embedding,block)
+  private val bound = new java.util.concurrent.atomic.AtomicReference(Option.empty[(BoundEmbedding,EmbeddingClient)])
+  /** The bound service's client at each call: what [[client]] hands on before the start bound the service. */
+  private object Serving extends EmbeddingClient:
+    private def serving: IO[EmbeddingClient] =
+      IO(bound.get.getOrElse(throw new IllegalStateException("manure invariant: embedding is used before the start bound its service"))._2)
+    def documents(text: List[String]): IO[List[List[Double]]] = serving.flatMap(_.documents(text))
+    override def documents(text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = serving.flatMap(_.documents(text,admit))
+    def query(text: String): IO[List[Double]] = serving.flatMap(_.query(text))
+  /** The binding of the service to the manifest the index is opened under, from the end of the start on: its manifest,
+    * its source and its state are what a status view reads. None before that, and for a server without an embedding
+    * service. */
+  def binding: Option[BoundEmbedding] = bound.get.map(_._1)
+  /** The client of queries and of the indexing worker, with the admission bounds of the block; None for a server
+    * without an embedding service. Its calls are the binding's ([[ponygirls.retrieval.BoundEmbedding.client]]): they
+    * give no vector of another manifest than the bound one, and fail `model-identity` while the service reports
+    * another. */
+  val client: Option[EmbeddingClient] = configured.map(_ => Serving)
+  /** A start's decision about the manifest, told to the store as what its index is opened under
+    * ([[SearchStore.opening]]). Nothing is written here: the decision is made durable, and the index opened, by the
+    * start's unit of the payload root ([[RootBindingStore.initialize]]), after that unit made sure that the store is
+    * this root's, so that a start which is refused there or before leaves the ledger as it was.
+    *
+    * With a service: the adoption made last is read ([[SearchStore.adopted]]); the service is asked what it serves
+    * with no unit of work open, bounded by its own deadline (a declared one answers without a call);
+    * [[ponygirls.retrieval.Adoption.decide]] makes of the two a manifest that is kept, adopted or, when the service
+    * could not be asked, the saved one unverified. Every failure of the question is given to that decision as its
+    * code, an answer that is no valid manifest among them; `config` (a configuration that cannot be used, such as a
+    * credential that cannot be read) fails the start itself. With nothing saved and no answer the start fails
+    * `model-identity-unknown`. The opening carries the adoption that was read, the service's source and the time of
+    * [[SearchEmbedding.clock]]: the unit that records it refuses `conflict` when another start adopted meanwhile.
+    *
+    * Without a service nothing is asked or read: the index is opened without a profile, and the answer is None. */
+  def decide(store: SearchStore): IO[Option[IndexOpening]] = configured match
+    case None => store.opening(None).as(None)
+    case Some((embedding,_)) =>
+      val answered: IO[Either[String,EmbeddingManifest]] = embedding.current.attempt.flatMap {
+        case Right(manifest) => IO.pure(Right(manifest))
+        case Left(error: RetrievalError) if error.code != SearchEmbedding.Unusable => IO.pure(Left(error.code))
+        case Left(error) => IO.raiseError(error)
+      }
+      for
+        saved <- store.adopted()
+        answer <- answered
+        decision <- IO(Adoption.decide(saved,answer))
+        at <- SearchEmbedding.clock
+        opening = IndexOpening(saved,decision,embedding.source,at)
+        _ <- store.opening(Some(opening))
+      yield Some(opening)
+  /** Binds the service to the manifest of `decision` (that of [[decide]]'s answer) for the life of the resource:
+    * [[binding]] and the calls of [[client]] are of this binding from here on. Nothing for a server without an
+    * embedding service; a decision without a service, or a service without a decision, is a fault. */
+  def bind(decision: Option[Adoption]): Resource[IO,Unit] = (configured,decision) match
+    case (None,None) => Resource.unit
+    case (Some((embedding,block)),Some(made)) =>
+      embedding.bind(made.manifest,made.verified)
+        .evalMap(binding => binding.client(block.maxConcurrent,block.maxQueued,EmbeddingTelemetry.noop).map(serving => (binding,serving)))
+        .flatMap(made => Resource.make(IO(bound.set(Some(made))))(_ => IO(bound.set(None))))
+    case _ => Resource.raiseError[IO,Unit,Throwable](new IllegalStateException("manure invariant: a start's decision about the manifest and its embedding service do not go together"))
+object SearchEmbedding:
+  /** How often a binding of a reported identity asks its service what it serves, and how long one such question may
+    * take. */
+  final case class Watch(interval: FiniteDuration,deadline: FiniteDuration)
+  object Watch:
+    val production: Watch = Watch(HttpEmbeddingService.WatchInterval,HttpEmbeddingService.ManifestDeadline)
+  /** The clock of an adoption's time and of a binding's states. */
+  val clock: IO[java.time.Instant] = IO.realTimeInstant
+  /** The code of a failure of the service's answer that fails a start itself: the configuration cannot be used. */
+  private val Unusable = "config"
+  /** What a start says after an adoption that replaced another manifest: the consequence for the index, which the
+    * shared line of the adoption leaves to the service. The start does not know how many sources that is: the
+    * projection that queues them counts nothing. */
+  val EmbeddedAgain = "embedding manifest replaced: what the index holds under the earlier embedding space is embedded again"
+  /** What a start says of its decision once its unit of the payload root kept it: one line of the decision
+    * ([[ponygirls.retrieval.ManifestEvent]]) and, after an adoption that replaced another manifest,
+    * [[EmbeddedAgain]]. */
+  def lines(decision: Adoption): List[String] = decision match
+    case Adoption.Kept(manifest) => List(ManifestEvent.Kept(manifest.id).line)
+    case Adoption.Adopted(manifest,replaced) => ManifestEvent.Adopted(replaced.map(_.id),manifest).line :: replaced.toList.map(_ => EmbeddedAgain)
+    case Adoption.Unverified(manifest,code) => List(ManifestEvent.Unverified(manifest.id,code).line)
+  /** The embedding service `settings` names, of the kind its identity is: a declared one, or a reported one whose
+    * bindings ask it every `watch.interval` and tell `events` each transition of their state. `config` for a block
+    * the service refuses (a manifest URL of another origin than the operation's): nothing is bound then. */
+  def service(settings: EmbeddingSettings,watch: Watch,events: ManifestEvent => IO[Unit]): Resource[IO,EmbeddingService] = settings.identity match
+    case EmbeddingIdentity.Declared(space) => HttpEmbeddingService.declared(settings.transport.endpoint(space))
+    case EmbeddingIdentity.Reported(manifestUrl) => HttpEmbeddingService.reported(settings.transport,manifestUrl,watch.interval,watch.deadline,events,clock)
 
 /** Explicit durable indexing worker. It never runs on writes/serving, calls the
   * model outside units of work and commits each accepted batch under the source/run/
