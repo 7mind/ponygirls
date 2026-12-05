@@ -466,7 +466,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
   /** The production routes on the suite's database, with an Ingest bearer token of owner a. */
   private def routes(config: Config)(f: (HttpApp[IO],SnapshotAdmissionGraph,String) => IO[Unit]): Unit = database { (_,_,_) =>
     val production: Module=_root_.chronicle.plugins.ChroniclePlugin
-    val module=production.overriddenBy(new ModuleDef { make[Config].fromValue(config); make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO])); make[SnapshotAdmissionGraph] })
+    val module=production.overriddenBy(new ModuleDef { make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config)); make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO])); make[SnapshotAdmissionGraph] })
     ChronicleInjector().produceGet[SnapshotAdmissionGraph](module).use { graph => for {
       token <- IO.blocking {
         graph.services.database.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations CASCADE"); () })

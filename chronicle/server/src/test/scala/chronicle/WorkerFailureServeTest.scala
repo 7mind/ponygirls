@@ -32,7 +32,7 @@ final class WorkerFailureServeTest extends munit.FunSuite {
         }
         production: Module=_root_.chronicle.plugins.ChroniclePlugin
         module=production.overriddenBy(new ModuleDef {
-          make[Config].fromValue(config)
+          make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
           make[ProblemPassageAnnotator].fromValue(annotator)
           make[Worker.FailureBackoff].fromValue(ModelFixtures.failureBackoff)
