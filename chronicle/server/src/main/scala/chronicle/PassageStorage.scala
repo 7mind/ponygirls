@@ -24,9 +24,35 @@ object PassageStorage {
   /** Parallel search-row writers of the process (spec D15): two to three times one writer's HNSW insertions. They share
     * the connection pool (8 by default) with everything else, so all publications together use at most these. */
   val searchRowWriters = 4
-  /** Rows a statement deleting a generation's rows touches (search rows of a replaced generation, rows of an abandoned
-    * staged one). */
+  /** Rows a statement deleting a generation's rows touches (rows of an abandoned staged one, the rows of a generation
+    * that an explicit rebuild retired, tag rows). */
   val rowsPerStatement = 10000
+  /** Chunks a unit of a retirement of search rows works on (`retireStep` without payload, `retireRangeStep`): each loses
+    * its search row and, in the same statement, its vector (`unserve`). Clearing a vector writes a new version of the
+    * chunk's row and an entry in each of the three indexes of ch_chunks, whose keys are spread over the whole table (a
+    * piece's id is a name-based UUID). A generation's unit takes its chunks in the order of their ids, which is not the
+    * order in which they lie: in a generation much larger than a unit each chunk of the unit is on pages of its own, in
+    * every table the unit changes. Measured on rows of production's average sizes, a unit right after a checkpoint
+    * (vector-retention spec E2.R8, which computed 2,500 chunks for chunks that lie together and lowers the bound where
+    * a unit writes more than 96 MB of WAL): 2,500 chunks of a generation of 50,000 took ≈ 0.45 s and 97 to 106 MB;
+    * 1,250 take ≈ 0.2 s and 55 to 60 MB, and 1,250 chunks that are a whole generation ≈ 0.17 s and 32 MB. */
+  val vectorRowsPerStatement = 1250
+  /** A unit of a retirement of search rows from its CTE `held` on (migration 039; vector-retention spec E2.R6, E2.R7,
+    * E2.R17). The unit's statement defines `todo` before it: the ids of the unit's chunks that still have a vector or a
+    * search row. `held` are those of them that the statement could lock, `taken` the search rows of the held chunks
+    * that it could lock, `free` the held chunks that then have no search row (theirs is taken, or they had none). The
+    * taken search rows are deleted (their word lists go with them by the foreign key) and the free chunks lose their
+    * vectors, in the one statement: at no commit has a chunk a search row and no vector. A chunk or a search row that
+    * another transaction holds is passed over (`SKIP LOCKED`), so the statement waits for no row lock, and a unit, which
+    * holds its retirement's row by then, is in no cycle of row locks: not with a purge, not with the operator's script
+    * chronicle/scripts/clear-unserved-vectors.sql, not with another unit. The chunks passed over are those of `todo`
+    * that are not in `free`: they keep their search rows and their vectors. A chunk that has neither is not in `todo`,
+    * and is neither locked nor written. */
+  private val unserve = """held AS MATERIALIZED(SELECT ch.id FROM ch_chunks ch JOIN todo t ON t.id=ch.id FOR NO KEY UPDATE OF ch SKIP LOCKED),
+    taken AS MATERIALIZED(SELECT s.id FROM ch_search_chunks s JOIN held h ON h.id=s.id FOR UPDATE OF s SKIP LOCKED),
+    free AS MATERIALIZED(SELECT h.id FROM held h WHERE EXISTS(SELECT 1 FROM taken t WHERE t.id=h.id) OR NOT EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=h.id)),
+    deleted AS(DELETE FROM ch_search_chunks s USING taken t WHERE s.id=t.id),
+    cleared AS(UPDATE ch_chunks ch SET embedding=NULL FROM free f WHERE ch.id=f.id AND ch.embedding IS NOT NULL)"""
   /** Segment rows of the latest version of a lineage (parameters: lineage, kind, major, ordinal) whose ranges end after
     * (major, ordinal): open (`until` NULL) and switched (`since` set). Read through ch_lineage_segments_open, so the switch
     * examines the rows its own ranges (which extend to the end) overlap, never the lineage's history (closed rows, the
@@ -219,7 +245,10 @@ object PassageStorage {
 
   /** An abandoned staged generation deleted, a bounded statement per transaction. */
   def deleteAbandoned(db: Database,generation: UUID): Unit = while(db.transaction(deleteAbandonedStep(_,generation))) {}
-  /** A retired generation's search rows or derived rows deleted, a bounded statement per transaction. */
+  /** A retired generation's search rows deleted with the vectors of their chunks, or its derived rows, a bounded statement
+    * per transaction. The call ends when the retirement is done, or when a unit passed a chunk over: the retirement's row
+    * then stays, and the next call (the worker's next retirement of the source, the next maintenance pass) starts from
+    * the generation's first chunk again, reading the chunks that are done and locking none of them. */
   def retire(db: Database,generation: UUID): Unit = {
     var cursor=Option(Retirement.start)
     while(cursor.nonEmpty) cursor=db.transaction(retireStep(_,generation,cursor.get))
@@ -273,15 +302,26 @@ object PassageStorage {
     }
   }
   /** The parent's pieces (its member chunks) with ordinals in [from, until), in ordinal order, with their passage ordinals,
-    * vectors and source positions (an epoch revision's message positions). */
+    * vectors and source positions (an epoch revision's message positions). A piece without a vector (`unserved`) ends
+    * the read. */
   def members(c: Connection,parent: UUID,session: UUID,revision: Int,from: Long,until: Long): Vector[ProblemRows.Piece] = {
     val query=membersQuery(latest(c,parent),session,revision,from,until)
     Sql.rows(c,query.sql,query.args*) { r =>
       val chunk=Wire.decode(Chunk.codecJson,Sql.json(r,"value"))
-      val vector=r.getString(3).stripPrefix("[").stripSuffix("]").split(',').toVector.map(_.toDouble)
+      val vector=Option(r.getString(3)).getOrElse(unserved(c,parent,session)).stripPrefix("[").stripSuffix("]").split(',').toVector.map(_.toDouble)
       val span=chunk.spans match { case List(value) => value; case _ => throw DomainError("internal","a stored piece without its one source span") }
       ProblemRows.Piece(r.getInt(4),r.getInt(1),chunk,vector,ProblemPassages.SourceSpan(span.messageId,r.getInt(5),span.start,span.end))
     }.toVector
+  }
+  /** A piece that `members` selected has no vector (migration 039): a retirement took it with the piece's search row, so
+    * search no longer serves the piece. The source's published generation, read in the caller's transaction, tells
+    * which of two states that is. It is no longer the parent: the parent was replaced, and the attempt ends
+    * `stale-claim`, as when the parent is no longer its lineage's latest version (`latest`); the job's next attempt
+    * chooses its parent again. It is still the parent: a piece that search serves has lost its vector, which no
+    * statement of this release does, an internal fault. */
+  private def unserved(c: Connection,parent: UUID,session: UUID): Nothing = {
+    val published=Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",session)(r => Option(r.getObject(1,classOf[UUID]))).flatten
+    throw (if(published.contains(parent)) DomainError("internal","a published piece has no vector") else DomainError("stale-claim","the parent is no longer its source's published generation"))
   }
   /** The summary and tags of the parent's pieces (its member chunks) at `ordinals`, in their order. */
   def carried(c: Connection,parent: UUID,ordinals: Vector[Long]): Vector[ProblemRows.Final] = if(ordinals.isEmpty) Vector.empty else {
@@ -355,18 +395,26 @@ object PassageStorage {
     case Some(id) => Sql.rows(c,"SELECT origin,piece_lo FROM ch_search_retirements WHERE session_id=? ORDER BY origin,piece_lo",id)(r => (r.getObject(1,classOf[UUID]),r.getInt(2)))
     case None => Sql.rows(c,"SELECT origin,piece_lo FROM ch_search_retirements ORDER BY origin,piece_lo")(r => (r.getObject(1,classOf[UUID]),r.getInt(2)))
   }
-  /** A superseded range's search rows deleted, `rowsPerStatement` pieces per transaction. */
+  /** A superseded range's search rows deleted with the vectors of their chunks, `vectorRowsPerStatement` pieces per
+    * transaction. The call ends when the range is done, or when a unit passed a chunk over: the range's row then stays as
+    * that unit found it, and the next call starts from it again. */
   def retireRange(db: Database,origin: UUID,lo: Int): Unit = {
     var from=Option(lo)
     while(from.nonEmpty) from=db.transaction(retireRangeStep(_,origin,from.get))
   }
-  /** The search rows of the origin's pieces [lo, lo+rowsPerStatement) inside the pending range starting at `lo` deleted
-    * (their ids through ch_chunks (generation, ordinal)); the range shrinks, or goes once empty. Returns where it continues. */
+  /** One unit of a superseded range's retirement: the origin's pieces [lo, lo+vectorRowsPerStatement) inside the pending
+    * range starting at `lo` (found through ch_chunks (generation, ordinal)) lose their search rows and their vectors
+    * (`unserve`); the range shrinks, or goes once empty. Returns where the call continues; None when the range is done
+    * (its row deleted), and when the unit passed a chunk over: the range's row then stays as it was, neither shrunk nor
+    * deleted, for the next call. */
   def retireRangeStep(c: Connection,origin: UUID,lo: Int): Option[Int] =
     Sql.one(c,"SELECT piece_hi FROM ch_search_retirements WHERE origin=? AND piece_lo=? FOR UPDATE",origin,lo)(_.getInt(1)).flatMap { hi =>
-      val until=math.min(hi.toLong,lo.toLong+rowsPerStatement).toInt
-      Sql.exec(c,"DELETE FROM ch_search_chunks WHERE id IN(SELECT id FROM ch_chunks WHERE generation=? AND ordinal>=? AND ordinal<?)",origin,lo,until)
-      if(until<hi) { Sql.exec(c,"UPDATE ch_search_retirements SET piece_lo=? WHERE origin=? AND piece_lo=?",until,origin,lo); Some(until) }
+      val until=math.min(hi.toLong,lo.toLong+vectorRowsPerStatement).toInt
+      val passedOver=Sql.one(c,s"""WITH todo AS MATERIALIZED(SELECT ch.id FROM ch_chunks ch WHERE ch.generation=? AND ch.ordinal>=? AND ch.ordinal<?
+          AND (ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id))),
+        $unserve SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free)""",origin,lo,until)(_.getLong(1)).get
+      if(passedOver>0) None
+      else if(until<hi) { Sql.exec(c,"UPDATE ch_search_retirements SET piece_lo=? WHERE origin=? AND piece_lo=?",until,origin,lo); Some(until) }
       else { Sql.exec(c,"DELETE FROM ch_search_retirements WHERE origin=? AND piece_lo=?",origin,lo); None }
     }
   /** Generations being retired (ch_generation_retirements): of one source, or all. */
@@ -374,24 +422,33 @@ object PassageStorage {
     case Some(id) => Sql.rows(c,"SELECT r.generation FROM ch_generation_retirements r JOIN ch_generations g ON g.id=r.generation WHERE g.session_id=? ORDER BY r.generation",id)(_.getObject(1,classOf[UUID]))
     case None => Sql.rows(c,"SELECT generation FROM ch_generation_retirements ORDER BY generation")(_.getObject(1,classOf[UUID]))
   }
-  /** One bounded statement of a retirement: the next `rowsPerStatement` chunks of the generation after the cursor lose
-    * their search rows, or for an explicit rebuild's retirement (`payload`) the chunks themselves (their search rows and
-    * pieces with them); once no chunk is left, the passages' spans, the passages, Context spans and tags of a payload
-    * retirement, `rowsPerStatement` at a time. A cursor taken in a search-row retirement that a rebuild has since made a
-    * payload retirement starts again from the first chunk (the chunks behind it still exist). Returns where to continue,
-    * None when done (and the retirement row deleted). A generation that is published again (never by this release) or
-    * staged is not retired. */
+  /** One unit of a retirement. Of a search-row retirement: the next `vectorRowsPerStatement` chunks of the generation
+    * after the cursor lose their search rows and their vectors (`unserve`); a chunk whose search row an earlier release's
+    * unit deleted loses its vector too. Of an explicit rebuild's retirement (`payload`): the next `rowsPerStatement` chunks
+    * are deleted themselves (their search rows and pieces with them); once no chunk is left, the passages' spans, the
+    * passages, Context spans and tags, `rowsPerStatement` at a time. A cursor taken in a search-row retirement that a
+    * rebuild has since made a payload retirement starts again from the first chunk (the chunks behind it still exist).
+    * Returns where the call continues; None when the retirement is done (its row deleted), and when a unit of a
+    * search-row retirement passed a chunk over: the retirement's row then stays for the next call. So the row of a
+    * search-row retirement is deleted only by a call that walked every chunk of the generation and passed over none. A
+    * generation that is published again (never by this release) or staged is not retired: no row of it is changed. */
   def retireStep(c: Connection,generation: UUID,cursor: Retirement): Option[Retirement] =
     Sql.one(c,"SELECT r.payload,NOT EXISTS(SELECT 1 FROM ch_sources s WHERE s.published=r.generation) AND NOT EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation=r.generation) FROM ch_generation_retirements r WHERE r.generation=? FOR UPDATE",generation)(r => (r.getBoolean(1),r.getBoolean(2))) match {
       case None => None
       case Some((payload,retired)) =>
-        val deleted=if(payload) "DELETE FROM ch_chunks t USING batch b WHERE t.id=b.id" else "DELETE FROM ch_search_chunks t USING batch b WHERE t.id=b.id"
         val after=if(cursor.payload==payload) cursor.after else Retirement.start.after
-        val last=if(!retired) None else Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $rowsPerStatement),
-          deleted AS($deleted) SELECT id FROM batch ORDER BY id DESC LIMIT 1""",generation,after)(_.getObject(1,classOf[UUID]))
+        // The last chunk of the unit's batch, and the chunks of it that the unit passed over.
+        val (last,passedOver)=if(!retired) (None,0L)
+          else if(payload) (Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $rowsPerStatement),
+            deleted AS(DELETE FROM ch_chunks t USING batch b WHERE t.id=b.id) SELECT id FROM batch ORDER BY id DESC LIMIT 1""",generation,after)(_.getObject(1,classOf[UUID])),0L)
+          else Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $vectorRowsPerStatement),
+            todo AS MATERIALIZED(SELECT ch.id FROM ch_chunks ch JOIN batch b ON b.id=ch.id WHERE ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)),
+            $unserve SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),(SELECT count(*) FROM todo)-(SELECT count(*) FROM free)""",generation,after)(r =>
+            (Option(r.getObject(1,classOf[UUID])),r.getLong(2))).get
         def rest: Boolean = retired && payload && List("ch_problem_spans","ch_problem_passages","ch_context_spans","ch_generation_tags").exists(table =>
           Sql.exec(c,s"DELETE FROM $table WHERE ctid=ANY(ARRAY(SELECT ctid FROM $table WHERE generation=? LIMIT $rowsPerStatement))",generation)>0)
-        last.orElse(Option.when(rest)(after)).map(Retirement(_,payload)).orElse { Sql.exec(c,"DELETE FROM ch_generation_retirements WHERE generation=?",generation); None }
+        if(passedOver>0) None
+        else last.orElse(Option.when(rest)(after)).map(Retirement(_,payload)).orElse { Sql.exec(c,"DELETE FROM ch_generation_retirements WHERE generation=?",generation); None }
     }
 
   /** Generated tags are derived content: a visible publication that is not retired and not in a current format (a
