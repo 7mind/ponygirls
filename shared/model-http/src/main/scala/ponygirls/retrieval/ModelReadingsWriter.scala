@@ -29,7 +29,10 @@ object IndexProbe {
   * `writer`: this process's id among the writers of the store (`config` unless it is one,
   * [[ModelReadings.isWriter]]; [[ModelReadingsWriter.drawWriter]] draws one). `probe`: the index's state. `clock`:
   * the wall clock, which names the minutes. `sleep`: how the loop waits (in production `IO.sleep`). `report`: the
-  * service's log, told one line for each thing that went wrong: fixed texts, fixed codes and numbers.
+  * service's log, told one line for each thing that went wrong: fixed texts, numbers and codes. A code is the
+  * store's own for a failure of the store ([[ModelReadingsStore.failureCode]]), the code of a [[RetrievalError]],
+  * which that type's contract keeps safe for a log ("Safe codes/messages only: never include provider bodies,
+  * credentials or indexed content"), or `internal`; never a text of a failure.
   *
   * '''A pass''' begins at each minute boundary of `clock`, and not before: a loop that is woken early waits
   * again. It drains the recorder, asks the probe, writes; then settles and expires what is due.
@@ -45,17 +48,22 @@ object IndexProbe {
   *    first; a newer one beyond the bound drops the oldest, which is counted and told, and is a gap. `conflict` for
   *    a minute that was tried before says that it is stored. Nothing the store does fails the loop.
   *  - '''The hours.''' An hour is settled ([[ModelReadings.settle]]) once
-  *    [[ModelReadingsWriter.SettleLateness]] has passed after its end: by then every process has written its
-  *    minutes of it or dropped them. The first pass settles the hours of the kept minutes, from the day the
-  *    minutes' retention begins at: those another process settled are left as they are.
+  *    [[ModelReadingsWriter.SettleLateness]] has passed after its end: by then every process whose clock went
+  *    steadily has written its minutes of it or dropped them. Of its own minutes the loop knows it exactly: it
+  *    settles no hour while a minute of that hour, or of an earlier one, waits in it, however far its clock
+  *    stepped. The first pass settles the hours of the kept minutes, from the day the minutes' retention begins
+  *    at: those another process settled are left as they are.
   *  - '''The retention.''' Minutes are kept [[ModelReadingsWriter.MinutesKeptDays]] days and hours
   *    [[ModelReadingsWriter.HoursKeptDays]]; each bound is the start of the UTC day that many days back. The loop
   *    expires when it starts and when the day has changed, at most [[ModelReadingsWriter.ExpiryStepsAPass]] calls a
   *    pass, and goes on in the passes that follow while the store says that more is left.
   *
   * '''At its start''', before the first minute boundary, the loop settles and expires as a pass does. '''When it is
-  * cancelled''' it writes what the recorder holds as the minute in progress, and what waits, and gives up after
-  * [[ModelReadingsWriter.StopDeadline]]; a process that is killed loses what its memory held. */
+  * cancelled''' the unit of work it has in hand ends first, under the store's own bounds, as it does for every
+  * loop of a service. Then the loop writes what waits, takes what the recorder holds as the minute in progress
+  * and writes that: a minute that waits is never dropped for the minute in progress while the store takes it.
+  * [[ModelReadingsWriter.StopDeadline]] bounds what the stop writes so, and what is not written by then is lost;
+  * a process that is killed loses what its memory held. */
 final class ModelReadingsWriter(recorder: ModelRecorder,store: ModelReadingsStore,writer: String,probe: IndexProbe,clock: IO[Instant],
   sleep: FiniteDuration => IO[Unit],report: String => IO[Unit]) {
   import ModelReadingsWriter.*
@@ -74,7 +82,7 @@ final class ModelReadingsWriter(recorder: ModelRecorder,store: ModelReadingsStor
     effect.attempt.start.bracket(running => IO.race(running.joinWithNever,sleep(deadline)).map(_.left.toOption))(running => running.cancel.start.void)
 
   /** The index's readings of a minute: none where the probe gives none, failed, or was late. */
-  private def probed: IO[List[Reading]] = within(ProbeDeadline)(probe.state).flatMap {
+  private def probed: IO[List[Reading]] = within(ProbeDeadline)(IO.defer(probe.state)).flatMap {
     case Some(Right(Some(state))) if state.wellFormed => IO.pure(state.readings)
     case Some(Right(Some(_))) => told(s"$Lines index probe failed code=$OutOfBounds").as(Nil)
     case Some(Right(None)) => IO.pure(Nil)
@@ -117,17 +125,23 @@ final class ModelReadingsWriter(recorder: ModelRecorder,store: ModelReadingsStor
         }
   }
   /** Settles the hours that are due and not yet settled by this loop, from the first hour of the kept minutes on;
-    * stops at a failure, and the next pass goes on from the hour that failed. */
+    * stops at a failure, and the next pass goes on from the hour that failed. An hour is due when
+    * [[SettleLateness]] has passed after its end and no minute of it, or of an hour before it, waits in this loop:
+    * such a minute is stored or dropped first. */
   private def settled(state: Ref[IO,State],now: Instant): IO[Unit] = {
-    val due=Math.floorDiv(now.minusNanos(SettleLateness.toNanos).getEpochSecond,SecondsAnHour)-1
+    val late=Math.floorDiv(now.minusNanos(SettleLateness.toNanos).getEpochSecond,SecondsAnHour)-1
     val kept=minutesBound(now)/ModelReadings.MinutesAnHour
-    def from(hour: Long): IO[Unit] =
+    def from(hour: Long,due: Long): IO[Unit] =
       if(hour>due || hour>ModelReadings.LastHour) IO.unit
       else store.unit(_.settle(hour)).attempt.flatMap {
-        case Right(()) => state.update(_.copy(settleNext=Some(hour+1))) *> from(hour+1)
+        case Right(()) => state.update(_.copy(settleNext=Some(hour+1))) *> from(hour+1,due)
         case Left(error) => told(s"$Lines settle failed code=${code(error)}")
       }
-    state.get.flatMap(held => from(held.settleNext.fold(kept)(_.max(kept))))
+    state.get.flatMap { held =>
+      // The backlog is in the order of its minutes: its first is its oldest.
+      val waiting=held.backlog.headOption.map(oldest => Math.floorDiv(oldest.minute,ModelReadings.MinutesAnHour.toLong)-1)
+      from(held.settleNext.fold(kept)(_.max(kept)),waiting.fold(late)(_.min(late)))
+    }
   }
   /** Expires the minutes and the hours before their bounds when the loop has not done so for the day of `now`:
     * bounded calls, and the rest in the passes that follow. */
@@ -157,9 +171,11 @@ final class ModelReadingsWriter(recorder: ModelRecorder,store: ModelReadingsStor
   }
   /** A pass that went wrong in a way no step foresaw is told and ends; the loop goes on. */
   private def guarded(step: IO[Unit]): IO[Unit] = step.handleErrorWith(error => told(s"$Lines pass failed code=${code(error)}"))
-  /** The end of a process that stops in order: the minute in progress, and what waits, within [[StopDeadline]]. */
+  /** The end of a process that stops in order, within [[StopDeadline]]: what waits is written first, so that the
+    * minute in progress drops none of it while the store takes it; then the minute in progress is taken and
+    * written. */
   private def stopped(state: Ref[IO,State]): IO[Unit] =
-    within(StopDeadline)(guarded(clock.flatMap(now => taken(state,minuteOf(now),IO.pure(Nil)) *> written(state)))).void
+    within(StopDeadline)(guarded(written(state) *> clock.flatMap(now => taken(state,minuteOf(now),IO.pure(Nil))) *> written(state))).void
 
   /** The loop. It never ends by itself and nothing a store or a probe does fails it. */
   def run: IO[Nothing] = Ref.of[IO,State](State(None,Vector.empty,0L,None,None,0L)).flatMap { state =>

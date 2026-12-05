@@ -29,7 +29,7 @@ is counted in the minute in which it ended. Role and purpose are one of four pai
 | `…/texts`, `…/bytes` | counter | embedding | inputs of completed calls, and their bytes as UTF-8 with the prefix |
 | `…/input_tokens`, `…/usage_calls` | counter | all | tokens the provider reported for completed calls; the calls that reported |
 | `…/output_tokens` | counter | annotation | completion tokens, reported likewise |
-| `…/in_flight_max` | gauge of a process | all | the most calls that held a running slot at one moment of the minute |
+| `…/in_flight_max` | gauge of a process | all | the most calls that held a running slot at one moment of the minute (from `started` to `left`, 2.2) |
 | `…/wait` | histogram | all | from admission to the running slot, of every call that got one |
 | `…/request` | histogram | all | from the running slot to the end, of completed calls |
 | `…/total` | histogram | all | from admission to the end, of completed calls: the time the Latency chart shows |
@@ -146,13 +146,26 @@ enum EmbeddingCallEnd {
   case Failed(code: Option[String])                                  // the code of its RetrievalError; None for any other failure
 }
 /** The marks of one call of an embedding client, in their order: `queued` when the call is admitted and waits for a
-  * running slot, `started` when it holds one, `ended` once when the call is over, whichever way: a call refused
-  * before admission is told `ended` alone, one that left the queue without a slot `queued` and `ended`. Nothing
-  * follows `ended`. Numbers and fixed codes only: no URLs, owners, prompts, credentials, response bodies or vectors. */
-trait EmbeddingCall { def queued: IO[Unit]; def started: IO[Unit]; def ended(end: EmbeddingCallEnd): IO[Unit] }
-/** A mark never waits. A mark that fails loses that mark: the call goes on as if it had not been made. */
+  * running slot, `started` when it holds one, `left` when it gives the slot back, `ended` once when the call is
+  * over, whichever way: a call refused before admission is told `ended` alone, one that left the queue without a
+  * slot `queued` and `ended`. Nothing follows `ended`. Numbers and fixed codes only: no URLs, owners, prompts,
+  * credentials, response bodies or vectors. */
+trait EmbeddingCall {
+  def queued: IO[Unit]; def started: IO[Unit]
+  /** Told when a call that holds a running slot gives it back, before the slot is free for another call. */
+  def left: IO[Unit]
+  def ended(end: EmbeddingCallEnd): IO[Unit]
+}
+/** A mark neither waits nor cancels: it is a plain update of its implementation's own state. A mark that fails
+  * loses that mark; one that waits holds its call, and one that cancels cancels it. */
 trait EmbeddingTelemetry { def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] }
 ```
+
+- `left` was added after the review of step B1 (the coordinator amended its ruling): `ended` is told when the call
+  is over for its caller, which is after its running slot is free, so a recorder that counted a call in flight up
+  to `ended` could state more calls in flight than the client has slots. The client tells `left` inside the slot's
+  scope, on every path of a call that held one; the recorder counts a call in flight from `started` to `left`, and
+  to `ended` only where `left` was lost.
 
 - An end is one of three shapes: a size without a completed call and a code without a failure cannot be written.
   `ModelOutcome` is gone from `shared/` (nothing else there used it); `EmbeddingTelemetry.noop` stays, and
@@ -177,7 +190,8 @@ trait EmbeddingTelemetry { def call(purpose: EmbeddingPurpose): IO[EmbeddingCall
 
 - The whole call, the first `guard.before` included, runs inside the bracket of its marks
   (`marks(purpose).bracketCase`): the release tells `ended` with the outcome the caller is told. Findings 1 to 3 go; a deadline is `Failed` with
-  `model-timeout` always. `queued` (`:169`) and `started` (`:170`) stay where they are; the inner `finished` goes.
+  `model-timeout` always. `queued` (`:169`) and `started` (`:170`) stay where they are; the inner `finished` goes,
+  and in its place, inside the slot's scope, a finalizer tells `left`.
 - `texts` and `bytes` come from the bound check that encodes every input already (`:165`): it keeps the lengths
   it computes and adds them. The measurement makes no pass of its own over the texts.
 - `tokens`: a new `EmbeddingCodec.inputTokens(json): Option[Long]`, read beside `decode` in the answer's callback.
@@ -206,8 +220,9 @@ dozen atomic adds, a lookup among eleven names. Every add goes into arrays alloc
 made (`AtomicLongArray`); a duration's bucket is a binary search of 60 bounds. No lock, no wait, no allocation
 that grows with the request, no store call, no log line. The recorder catches what its own marks throw (a clock
 that throws or runs backwards, a number below zero, a mark after the end) and counts it (`faults`); its writer
-logs the count when it rose (a fixed text and a number). A drain leaves out a reading whose number is beyond what
-a reading may hold and counts it the same way: a missing number, never a wrong one. So the degradation is
+logs the count when it rose (a fixed text and a number). A number that would add up beyond a `Long` stays at the
+greatest one. A drain leaves out a reading whose number is beyond what a reading may hold, such a sum among them,
+and counts it the same way: a missing number, never a wrong one, and never one that came round to a small number. So the degradation is
 observable, and the client's guard (2.3) is the second line.
 
 ## 3. How it is stored
@@ -264,9 +279,11 @@ other loops, section 6); `migrate` and the other one-shot commands have none.
   writers; adds the processes' `in_flight_max` of a minute (an upper bound of the service's peak, exact for one
   process); and takes the index's reading of one writer a minute (the first by id): a gauge of the store is never
   added. Each process probes the index.
-- **A restart** is a new writer. A process that stops in order writes its partial minute and what waits, within
-  `StopDeadline` (5 s), without asking the probe; one that is killed loses what its memory held: at most the minute
-  in progress, and the backlog below if the store was down. What the recorder held is in the backlog from the
+- **A restart** is a new writer. A process that stops in order lets the unit of work it has in hand end (under the
+  store's own bounds), then writes what waits, takes its partial minute and writes it, without asking the probe;
+  `StopDeadline` (5 s) bounds what the stop writes so, and a minute that waits is not dropped for the partial one
+  while the store takes it. One that is killed loses what its memory held: at most the minute in progress, and the
+  backlog below if the store was down. What the recorder held is in the backlog from the
   moment it is drained, so a stop while the probe is asked loses nothing.
 - **A store outage**: a minute that could not be written waits in memory, at most `MaxBacklogMinutes` (10), each at
   most 87 readings; the oldest is dropped for a newer one, counted, and logged with the number dropped (the failed
@@ -275,7 +292,9 @@ other loops, section 6); `migrate` and the other one-shot commands have none.
   `conflict` at a minute's first write (another process under the same writer id, which no draw gives) and an
   `invalid` are logged and the minute is let go: neither can succeed later.
 - **The hours** (O1): the loop settles an hour once `SettleLateness` has passed after its end: 11 minutes, the
-  backlog's bound and one interval, when every process has written its minutes of the hour or dropped them. At
+  backlog's bound and one interval, when every process whose clock went steadily has written its minutes of the
+  hour or dropped them. Of its own minutes a loop knows it exactly: it settles no hour while a minute of that hour
+  or of an earlier one waits in it, however far its clock stepped. At
   its start it settles the due hours from the first kept minute on (at most 72 calls, each a unit of work; an hour
   that is settled is left as it is). A settling that fails is logged and made again in the next pass.
 - **The retention** (O2, O3): 3.5.
@@ -609,5 +628,5 @@ decided or changed one. "B1" and "B2": the step of part B that builds it.
 - **O12**: each of the owner's three points in one place, and the owner decided them: the figures are of the whole service, with no owner in any key (as built); every signed-in user may read, which is the mounting units' wiring of the plane's `authorized`; `earlier[].embedded` is a number where the ledger holds one and absent where it holds none, saved with the ledger's adoption row (the ledger's port is the coordinator's; B2).
 - **The prefixes**: the answer gives the two prefixes as texts, as the manifest states them, and a case of the plane's suite proves the JSON with texts that need escaping (B2).
 - **Named types** for the plane's inputs: no tuple and no bare function where a small type says what it is (B2).
-- **The telemetry interface**: the form of 2.2, an end of one of three shapes; `ModelOutcome` leaves `shared/`; `noop` and the client's signatures stay; the recorder's entry for the annotation role has a closed end in the same manner (B1).
+- **The telemetry interface**: the form of 2.2, an end of one of three shapes; `ModelOutcome` leaves `shared/`; `noop` and the client's signatures stay; the recorder's entry for the annotation role has a closed end in the same manner (B1). Amended after the review of B1: one more mark, `left`, told inside the running slot's scope, so that the calls in flight never exceed the client's slots.
 - **Migration numbers**: the shared adapter's fifth migration holds both tables; no number is written for Chronicle's own tables, which are the mounting unit's (B2).

@@ -23,7 +23,7 @@ class ModelRecorderTest extends munit.FunSuite {
   /** A call of documents through all its marks: `wait` in the queue, `request` in its slot. */
   private def completed(recorder: ModelRecorder,clock: Moved,wait: FiniteDuration,request: FiniteDuration,end: EmbeddingCallEnd): Unit =
     recorder.embedding.call(EmbeddingPurpose.Document).flatMap { call =>
-      call.queued *> IO(clock.pass(wait)) *> call.started *> IO(clock.pass(request)) *> call.ended(end)
+      call.queued *> IO(clock.pass(wait)) *> call.started *> IO(clock.pass(request)) *> call.left *> call.ended(end)
     }.unsafeRunSync()
 
   test("Recorder: a completed call is every number of its pair, and its wait and its request are the clock's, each in the count of the first bound it does not exceed") {
@@ -129,6 +129,47 @@ class ModelRecorderTest extends munit.FunSuite {
     recorder.embedding.call(EmbeddingPurpose.Query).flatMap(_.ended(EmbeddingCallEnd.Failed(Some("model-busy")))).unsafeRunSync()
     assertEquals(inFlight(),None)
   }
+  test("Recorder: a call is in flight from started to left: one that left its slot and was not told its end is not in flight, one that is told its end without left gives its slot back there, and a left without a start, a second left and a left after the end give nothing back") {
+    val clock=new Moved; val recorder=new ModelRecorder(clock)
+    def marks: EmbeddingCall = recorder.embedding.call(EmbeddingPurpose.Query).unsafeRunSync()
+    def peak(): Option[Long] = numbers(recorder.drain()).get("embedding/queries/in_flight_max")
+    // One call left its slot and waits for its end; the next has the slot: one in flight, never two.
+    val (one,two)=(marks,marks)
+    (one.queued *> one.started *> one.left *> two.queued *> two.started).unsafeRunSync()
+    assertEquals(peak(),Some(1L))
+    (one.ended(EmbeddingCallEnd.Completed(1,4,None)) *> two.left *> two.ended(EmbeddingCallEnd.Cancelled)).unsafeRunSync()
+    // The minute began with the second call in flight, and ends with none.
+    assertEquals((peak(),peak()),(Some(1L),None))
+    assertEquals(recorder.faults,0L)
+    // An end without left (the mark was lost) gives the slot back.
+    val lost=marks
+    (lost.queued *> lost.started *> lost.ended(EmbeddingCallEnd.Failed(None))).unsafeRunSync()
+    assertEquals((peak(),peak()),(Some(1L),None))
+    assertEquals(recorder.faults,0L)
+    // A left without a start is of a call that was never in flight: nothing is given back, and it is no fault.
+    val never=marks
+    (never.queued *> never.left *> never.ended(EmbeddingCallEnd.Cancelled)).unsafeRunSync()
+    val held=marks
+    (held.queued *> held.started).unsafeRunSync()
+    assertEquals((peak(),recorder.faults),(Some(1L),0L))
+    // A second left and a left after the end are faults, and give nothing back a second time: the call that holds its slot stays in flight.
+    val twice=marks
+    (twice.queued *> twice.started *> twice.left *> twice.left *> twice.ended(EmbeddingCallEnd.Cancelled) *> twice.left).unsafeRunSync()
+    assertEquals(recorder.faults,2L)
+    assertEquals(peak(),Some(2L))
+    assertEquals(peak(),Some(1L))
+    (held.left *> held.ended(EmbeddingCallEnd.Cancelled)).unsafeRunSync()
+    assertEquals((peak(),peak()),(Some(1L),None))
+  }
+  test("Recorder: the calls of the annotation model are in flight from started to left, as the embedding model's are") {
+    val clock=new Moved; val recorder=new ModelRecorder(clock)
+    def peak(): Option[Long] = numbers(recorder.drain()).get("annotation/annotation/in_flight_max")
+    val (one,two)=(recorder.annotation(AnnotationPurpose.Annotation).unsafeRunSync(),recorder.annotation(AnnotationPurpose.Annotation).unsafeRunSync())
+    (one.queued *> one.started *> one.left *> two.queued *> two.started).unsafeRunSync()
+    assertEquals(peak(),Some(1L))
+    (one.ended(AnnotationCallEnd.Completed(Some(3),Some(4))) *> two.left *> two.ended(AnnotationCallEnd.Cancelled)).unsafeRunSync()
+    assertEquals((peak(),peak(),recorder.faults),(Some(1L),None,0L))
+  }
   test("Recorder: calls that end on many fibers while drains go on are each counted once: the drains add up to the calls that were made") {
     val recorder=new ModelRecorder(MonotonicNanos.system)
     val Fibers=8; val Calls=4000
@@ -214,6 +255,61 @@ class ModelRecorderTest extends munit.FunSuite {
     completed(recorder,clock,Duration.Zero,1.second,EmbeddingCallEnd.Completed(1,ModelReadings.MaxValue,None))
     assertEquals(numbers(recorder.drain()).get("embedding/documents/bytes"),Some(ModelReadings.MaxValue))
     assertEquals(recorder.faults,2L)
+  }
+  test("Recorder: numbers that add up beyond a Long stay at its greatest and are left out as a fault: they never come round to a small number that looks like a reading") {
+    val clock=new Moved; val recorder=new ModelRecorder(clock)
+    // Thirty-two counts of 2^59 are 2^64, which a Long that wraps takes for nothing; one more token would make it 1.
+    val Huge=1L<<59
+    (1 to 32).foreach(_ => completed(recorder,clock,Duration.Zero,Duration.Zero,EmbeddingCallEnd.Completed(1,1,Some(Huge))))
+    completed(recorder,clock,Duration.Zero,Duration.Zero,EmbeddingCallEnd.Completed(1,1,Some(1L)))
+    val drained=numbers(recorder.drain())
+    assertEquals(drained.get("embedding/documents/input_tokens"),None)
+    assertEquals(recorder.faults,1L)
+    assertEquals((drained("embedding/documents/completed"),drained("embedding/documents/usage_calls"),drained("embedding/documents/bytes")),(33L,33L,33L))
+    // The cell was emptied with the drain: the next minute's tokens are its own.
+    completed(recorder,clock,Duration.Zero,Duration.Zero,EmbeddingCallEnd.Completed(1,1,Some(7L)))
+    assertEquals(numbers(recorder.drain()).get("embedding/documents/input_tokens"),Some(7L))
+    assertEquals(recorder.faults,1L)
+  }
+  test("Recorder: through the shared client a call is in flight while it holds its slot and no longer: with one slot, a call that is told its end late is not counted beside the call that has the slot after it") {
+    import cats.effect.Deferred
+    import org.http4s.{HttpApp,Response,Status}
+    import org.http4s.client.Client
+    val clock=new Moved; val recorder=new ModelRecorder(clock)
+    val credential=java.nio.file.Files.createTempFile("controlled-recorder-credential",".txt")
+    try {
+      val app: HttpApp[IO]=cats.data.Kleisli(_ => IO.pure(Response[IO](Status.Ok).withEntity("""{"data":[{"index":0,"embedding":[1,0,0]}]}""")))
+      val endpoint=EmbeddingEndpoint("http://localhost/fixture","controlled","immutable-v1",3,false,"doc:","query:","cosine",credential.toString,15.seconds,4096,4,4096,8192)
+      val peak=(for {
+        reached <- Deferred[IO,Unit]
+        gate <- Deferred[IO,Unit]
+        begun=new java.util.concurrent.atomic.AtomicInteger
+        // The recorder's marks, but the first call's end waits for the case. A mark that waits is the case's own (the
+        // contract forbids one): it holds the first call between the moment it gave its slot back and its end.
+        telemetry=new EmbeddingTelemetry {
+          def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = recorder.embedding.call(purpose).map { inner =>
+            val first=begun.incrementAndGet()==1
+            new EmbeddingCall {
+              def queued: IO[Unit] = inner.queued
+              def started: IO[Unit] = inner.started
+              def left: IO[Unit] = inner.left
+              def ended(end: EmbeddingCallEnd): IO[Unit] = IO.whenA(first)(reached.complete(()).void *> gate.get) *> inner.ended(end)
+            }
+          }
+        }
+        client <- EmbeddingClient.make(Client.fromHttpApp(app),endpoint,1,1,telemetry)
+        one <- client.query("one").start
+        _ <- reached.get
+        // The first call has its answer and its slot is free; the second takes the slot and ends.
+        _ <- client.query("two")
+        seen <- IO(numbers(recorder.drain()).get("embedding/queries/in_flight_max"))
+        _ <- gate.complete(())
+        _ <- one.joinWithNever
+      } yield seen).unsafeRunSync()
+      assertEquals(peak,Some(1L))
+      assertEquals(numbers(recorder.drain()).get("embedding/queries/completed"),Some(1L))
+      assertEquals(recorder.faults,0L)
+    } finally { java.nio.file.Files.delete(credential); () }
   }
   test("Recorder: through the shared client a call is measured by the recorder's clock and sized by the client; a recorder whose clock throws fails no call") {
     import org.http4s.{HttpApp,Response,Status}

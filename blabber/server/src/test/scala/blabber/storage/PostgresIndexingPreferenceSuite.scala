@@ -167,6 +167,7 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
         def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.pure(new EmbeddingCall {
           def queued: IO[Unit] = IO(admitted.incrementAndGet()).flatMap(n => IO.whenA(n == 2)(second.complete(()).void))
           def started: IO[Unit] = IO.unit
+          def left: IO[Unit] = IO.unit
           def ended(end: EmbeddingCallEnd): IO[Unit] = IO.unit
         })
       }

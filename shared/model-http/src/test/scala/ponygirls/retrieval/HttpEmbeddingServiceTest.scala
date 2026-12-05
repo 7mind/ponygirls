@@ -100,6 +100,7 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
     def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.pure(new EmbeddingCall {
       def queued: IO[Unit] = calls.update(_:+"queued")
       def started: IO[Unit] = calls.update(_:+"started")
+      def left: IO[Unit] = calls.update(_:+"left")
       def ended(end: EmbeddingCallEnd): IO[Unit] = calls.update(_:+s"ended-$end")
     })
   }

@@ -123,7 +123,8 @@ object EmbeddingCodec {
   val MaxTokenDigits = 18
   /** The input tokens an embedding answer reports: `usage.prompt_tokens` where it is a whole number written in at
     * most [[MaxTokenDigits]] digits, without sign, fraction or exponent. None for an answer without it and for any
-    * other value: what a provider says of its usage never fails a call. */
+    * other value: what a provider says of its usage never fails a call. A number of more digits is read as absent
+    * too, whether or not a `Long` holds it: no answer reports one. */
   def inputTokens(json: Json): Option[Long] =
     json.hcursor.downField("usage").downField("prompt_tokens").focus.flatMap(_.asNumber).map(_.toString)
       .filter(digits => digits.nonEmpty && digits.length<=MaxTokenDigits && digits.forall(digit => digit>='0' && digit<='9')).map(_.toLong)
@@ -142,16 +143,23 @@ enum EmbeddingCallEnd {
   case Failed(code: Option[String])
 }
 /** The marks of one call of an embedding client, in their order: `queued` when the call is admitted and waits for a
-  * running slot, `started` when it holds one, `ended` once when the call is over, whichever way: a call refused
-  * before admission (while its binding holds, for a bound of the request, by a full queue) is told `ended` alone, one
-  * that left the queue without a slot `queued` and `ended`. Nothing follows `ended`. Numbers and fixed codes only: no
-  * URLs, owners, prompts, credentials, response bodies or vectors. */
+  * running slot, `started` when it holds one, `left` when it gives the slot back, `ended` once when the call is
+  * over, whichever way: a call refused before admission (while its binding holds, for a bound of the request, by a
+  * full queue) is told `ended` alone, one that left the queue without a slot `queued` and `ended`. Nothing follows
+  * `ended`. Numbers and fixed codes only: no URLs, owners, prompts, credentials, response bodies or vectors. */
 trait EmbeddingCall {
   def queued: IO[Unit]
   def started: IO[Unit]
+  /** Told when a call that holds a running slot gives it back, before the slot is free for another call: however
+    * late a call is told its end, the calls between `started` and `left` are never more than the client's running
+    * slots. A call that never held one is not told it. A call that was cancelled as it got its slot may be told it
+    * without `started`. */
+  def left: IO[Unit]
   def ended(end: EmbeddingCallEnd): IO[Unit]
 }
-/** A mark never waits. A mark that fails loses that mark: the call goes on as if it had not been made. */
+/** A mark neither waits nor cancels: it is a plain update of its implementation's own state. A mark that fails
+  * loses that mark, and the call goes on as if it had not been made; one that waits holds its call, and one that
+  * cancels cancels it. */
 trait EmbeddingTelemetry {
   /** The marks of a call that begins now. */
   def call(purpose: EmbeddingPurpose): IO[EmbeddingCall]
@@ -161,6 +169,7 @@ object EmbeddingTelemetry {
   private[retrieval] val unmarked: EmbeddingCall = new EmbeddingCall {
     def queued: IO[Unit] = IO.unit
     def started: IO[Unit] = IO.unit
+    def left: IO[Unit] = IO.unit
     def ended(end: EmbeddingCallEnd): IO[Unit] = IO.unit
   }
   val noop: EmbeddingTelemetry = new EmbeddingTelemetry {
@@ -201,7 +210,9 @@ object EmbeddingClient {
       case Outcome.Canceled() => IO.pure(EmbeddingCallEnd.Cancelled)
     }
     /** The whole call runs between the marks of [[EmbeddingCall]], its first question to the guard included: whatever
-      * ends it, and wherever, `ended` is told once, with what the caller is told. */
+      * ends it, and wherever, `ended` is told once, with what the caller is told. `left` is told inside the scope of
+      * the running slot, so it precedes the slot's release on every path: an answer, a failure, a cancellation, the
+      * deadline. */
     private def call(purpose: EmbeddingPurpose,text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = marks(purpose).bracketCase { seen => guard.before *> IO.defer {
       val prefix=if(purpose==EmbeddingPurpose.Query) config.queryPrefix else config.documentPrefix
       val inputs=text.map(prefix+_)
@@ -217,11 +228,11 @@ object EmbeddingClient {
       RetrievalChecks(payload.noSpaces.getBytes(UTF_8).length<=config.maxRequestBytes,"invalid","embedding request byte bound")
       val admission=Resource.make(admitted.tryAcquire.flatMap(ok => if(ok) IO.unit else IO.raiseError(RetrievalError("model-busy","model admission queue full"))))(_ => admitted.release)
       admission.use { _ => told(seen.queued) *> running.permit.use { _ =>
-        told(seen.started) *> JsonHttp.credential(config.credentialFile).flatMap { key =>
+        (told(seen.started) *> JsonHttp.credential(config.credentialFile).flatMap { key =>
           guard.before *> admit *> JsonHttp.postChecked(client,config.operationUrl,key,config.deadline,config.maxResponseBytes,payload)(guard.answer) { json =>
             (EmbeddingCodec.decode(json,inputs.size,config.dimensions),EmbeddingCallEnd.Completed(inputs.size,bytes,EmbeddingCodec.inputTokens(json)))
           }
-        }
+        }).guarantee(told(seen.left))
       } }.timeoutTo(config.deadline,IO.raiseError(RetrievalError("model-timeout","model deadline exceeded")))
     } } { (seen,outcome) => end(outcome).flatMap(ended => told(seen.ended(ended))) }.map(_._1)
     def documents(text: List[String]): IO[List[List[Double]]] = documents(text,IO.unit)
