@@ -265,23 +265,28 @@ export class HistorianController {
             .then(result => {
               finish({ outcome: 'validated', failure: null, ...result.metrics });
               if (this.disposed || request.signal.aborted) return;
-              const committed = this.withAuthorization(key, () => {
+              // A commit that the journal rejects fails this attempt. Thrown inside the authorization it would pass for a
+              // fault of the configuration, which aborts the request and starts a capture boundary.
+              const commit = this.withAuthorization(key, (): { committed: true } | { committed: false; rejection: unknown } => {
                 let uploadObserved = false;
                 try {
-                  this.chroniclePreferences.withSnapshot(upload => {
-                    uploadObserved = true;
-                    const chronicle = upload.enabled ? approvedChronicleBinding(upload) : undefined;
-                    store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id, ...(chronicle === undefined ? {} : { chronicle }) });
-                  });
-                } catch (error) {
-                  if (uploadObserved) throw error;
-                  this.uploadError = UPLOAD_SETTINGS_UNAVAILABLE;
-                  store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id });
-                  if (result.proposals.length > 0) this.ctx.ui.notify('Historian summaries saved locally; Chronicle upload settings unavailable, so these revisions were not queued (no backfill).', 'error');
-                }
-                return true;
-              }) ?? false;
-              if (!committed) return;
+                  try {
+                    this.chroniclePreferences.withSnapshot(upload => {
+                      uploadObserved = true;
+                      const chronicle = upload.enabled ? approvedChronicleBinding(upload) : undefined;
+                      store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id, ...(chronicle === undefined ? {} : { chronicle }) });
+                    });
+                  } catch (error) {
+                    if (uploadObserved) throw error;
+                    this.uploadError = UPLOAD_SETTINGS_UNAVAILABLE;
+                    store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id });
+                    if (result.proposals.length > 0) this.ctx.ui.notify('Historian summaries saved locally; Chronicle upload settings unavailable, so these revisions were not queued (no backfill).', 'error');
+                  }
+                } catch (rejection) { return { committed: false, rejection }; }
+                return { committed: true };
+              });
+              if (commit === undefined) return;
+              if (!commit.committed) throw commit.rejection;
               this.projectMarkdown(store);
               this.lastCommit = new Date().toISOString(); this.failures = 0; this.error = null;
               this.batchLimit = Math.min(MAX_BATCH_EVENTS, this.batchLimit * 2);

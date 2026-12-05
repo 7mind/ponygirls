@@ -681,3 +681,30 @@ test('a request that runs into the deadline is a failure in a row and keeps the 
   assert.doesNotMatch(controller.status(), /Batch limit/);
   await pass(9999); assert.deepEqual(sizes, [10]); await pass(1); assert.deepEqual(sizes, [10, 10]);
 });
+
+test('a commit that the store rejects is a failure of the attempt, paced like any other, and no configuration fault', async t => {
+  const answers = ['no such episode', 'no such episode', 'valid']; let calls = 0;
+  const { controller, entries, notices, pass } = paced(t, async batch => {
+    calls++;
+    const proposal = { episodeId: null, expectedRevision: 0, title: 'Synthetic episode', kind: 'experiment', status: 'ongoing',
+      claims: [{ section: 'objective', basis: 'reported', text: 'Synthetic claim', evidence: [batch.evidence[0].ref] }] };
+    return { ...scripted, proposals: [answers.shift() === 'valid' ? proposal : { ...proposal, episodeId: 'no-such-episode', expectedRevision: 1 }] };
+  });
+  const shown = () => {
+    const status = controller.statusSnapshot();
+    return { calls, failures: status.failures, nextAttemptInMs: status.nextAttemptInMs, error: status.error, pending: status.pendingEvents, coverageNotices: status.coverageNotices, notices: [...notices] };
+  };
+  const message = 'Episode revision conflict; retry with current journal';
+  await pass(0); entries.push(userEntry('rejected-commit'));
+  const coverageNotices = controller.statusSnapshot().coverageNotices;
+  await pass(0);
+  const first = { calls: 1, failures: 1, nextAttemptInMs: 10000, error: message, pending: 1, coverageNotices, notices: [`Historian: ${message}`] };
+  assert.deepEqual(shown(), first);
+  await pass(100); await pass(9899);
+  assert.deepEqual(shown(), { ...first, nextAttemptInMs: 1 }, 'no second attempt before the first wait has passed');
+  await pass(1);
+  assert.deepEqual(shown(), { ...first, calls: 2, failures: 2, nextAttemptInMs: 20000 }, 'the same failure again is counted and not notified');
+  await pass(20000);
+  assert.deepEqual(shown(), { calls: 3, failures: 0, nextAttemptInMs: null, error: null, pending: 0, coverageNotices, notices: first.notices });
+  assert.match(controller.journal(), /Synthetic episode/);
+});
