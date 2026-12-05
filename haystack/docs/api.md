@@ -73,6 +73,13 @@ for the complete login/account/list/issue/revoke/logout contract, owner-bound
 The domain's generated version, audit IDs, bearer access and item policy are unchanged.
 Browser cookies authenticate only durable sessions, never configured/issued API tokens.
 
+## The dashboard's Models view
+
+`GET /api/models/v1` and `GET /api/models/v1/history/<range>` (`1h`, `24h`, `7d`, `30d`) answer the dashboard's page
+"Models" to a browser session; a bearer token is refused `unauthorized`. They are shared code behind Haystack's
+admission and no operation of the generated contract: the CLI and the MCP tools do not use them. A server on
+ClickHouse does not have them (`not-found`). See the server's README, "The Models view".
+
 ## Search, metadata and content retrieval
 
 Exact Boolean search retains [`query.md`](query.md), including archive-default
