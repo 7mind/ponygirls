@@ -126,7 +126,7 @@ holds no positive text atom. It may hold negated atoms. Children of an `Or` are 
 T0 of row 1 has `{type:fact, NOT status:archived}`; both texts of row 2 `{NOT status:archived}`; T0 of row 3
 `{NOT draft, NOT status:archived}`; both texts of row 4 `{archived:all}` (the `Or` and `deploy` hold positive atoms).
 
-**R11 (c5.2).** `N(T)` is defined by this reading, which every store must follow (`bounds` is `FindBounds`, R37;
+**R11 (c5.2).** `N(T)` is defined by this reading, which every store must follow (`bounds` is `FindBounds`, 11.1;
 production: 100 nearest, pages of 100):
 
 ```text
@@ -161,9 +161,10 @@ production.
 **R13 (c5.3).** At most the index's semantic window, `CandidatePolicy.rankingLimit(Semantic)` = 1000 records, is
 considered for one search text **[C `shared/retrieval-core/…/Retrieval.scala`]**: `total` never exceeds it, so the
 reading never asks beyond it. Where more indexed records are in the filters' scope, `N(T)` is chosen among the 1000
-nearest and can hold fewer than 100 although more would qualify. On PostgreSQL the window is exact up to 20 000
-published chunks and approximate above (`SemanticScan.Adaptive`, **[C `storage/postgres/PostgresStorage.scala`,
-`shared/retrieval-postgres/…/PostgresRetrieval.scala`]**). `query.md` must say both; the answer has no member for it.
+nearest and can hold fewer than 100 although more would qualify. On PostgreSQL the window is exact while at most
+20 000 published chunks are in the query's scope and approximate above (`SemanticScan.Adaptive`, **[C
+`storage/postgres/PostgresStorage.scala`; `shared/retrieval-postgres/README.md`]**). `query.md` must say both; the
+answer has no member for it.
 
 **R14 (c5.5).** `pending` of the answer is the largest `pending(T)` of the query's search texts, and 0 when no nearest
 set was read.
@@ -174,13 +175,15 @@ call of `EmbeddingClient.query` after the other, through `QueryVector(embedding,
 full]**, before the unit of work opens.
 
 **R16 (weight and cost of a page, c5.4).** A page carries each hit's chunk text, at most `retrieval.maxChunkBytes`
-bytes a hit (production 8 192). PostgreSQL and the in-memory index bound nothing here. On ClickHouse one answer of the
-engine is bounded at 64 MiB and a control character travels as six bytes **[C `shared/retrieval-clickhouse/README.md`
-"One answer is bounded"; `blabber/README.md` "a page of a search"]**: a page of 100 hits fits whatever the text while
-`maxChunkBytes` is at most 111 848, and with production's policy is at most 4.7 MiB **[I]** (open point O4). A
-semantic statement of the ClickHouse index over 1 050 published records took about 100 ms **[C that README]**; a find
-on ClickHouse also reads every current item, as `search` does **[C `haystack/server/README.md` "The exact search"]**.
-The cost of a find on PostgreSQL and on ClickHouse is to be measured **[S H1b, H1c]**.
+bytes a hit (8 192 by the modules' default **[C `nix/nixos/haystack.nix`]**). PostgreSQL and the in-memory index
+bound nothing here. On ClickHouse one answer of the engine is bounded at 64 MiB and a control character travels as
+six bytes **[C `shared/retrieval-clickhouse/README.md` "One answer is bounded"; `blabber/README.md` "a page of a
+search"]**: a page of 100 hits fits whatever the text while `maxChunkBytes` is at most about 111 000 (64 MiB over 100
+hits of six bytes a byte, less the other columns), and with the default of 8 192 is at most about 4.7 MiB **[I]**
+(open point O4). A semantic statement of the ClickHouse index over 1 050 published records took about 100 ms **[C
+that README, its measurements]**; a find on ClickHouse also reads every current item, as `search` does **[C
+`haystack/server/README.md` "The exact search"]**. The cost of a find on PostgreSQL and on ClickHouse is to be
+measured **[S H1b, H1c]**.
 
 **R17 (c5.6).** When the mode that answers is semantic or hybrid, a query must have at most `MaxSemanticTexts` = 8
 search texts and each embedding text at most `RetrievalUnit.MaxQueryLength` = 2048 UTF-16 units. Beyond either the
@@ -274,7 +277,8 @@ The two messages are `UnavailableReason.text` **[C `shared/retrieval-core/…/Re
 for `retrieve` keep doing it there.
 
 **R28 (c7.3).** A request with a cursor is answered in the cursor's mode, or refused as an explicit mode is; never
-substituted. The answer's `defaulted` is "the query has no directive", and its `fallbackReason` is the cursor's reason.
+substituted. For a query with search text the answer's `defaulted` is "the query has no directive", and its
+`fallbackReason` is the fixed message of the cursor's reason, absent when the reason is empty.
 The cursor is `invalid-cursor` when its mode is empty and the query has search text or the reverse; when the query has
 a directive of another mode; when the query has no directive and the mode is `semantic`; or when the reason is not
 empty although the mode is not `lexical` or the query has a directive, or empty although the mode is `lexical` and the
@@ -291,7 +295,7 @@ of the store: one unit of work that only reads, which holds the index's read vie
 | Store | How | Read |
 |---|---|---|
 | In memory | `MemoryRetrieval.read(view => …)`, the item rows read inside it: commits run inside `index.unit` and both take the index rows' lock, so no commit is in progress | **[C `storage/ItemRepository.scala` `MemoryItemRepository.unit`; `shared/retrieval-core/…/MemoryRetrieval.scala` `read`, `Rows.exclusive`]** |
-| PostgreSQL | one `database.transaction` whose first statement is `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`; the index through `PostgresRetrieval.reads(c)` on the same connection | the helper sets no isolation and runs no statement before the callback under its configured bounds **[C `shared/service-runtime/…/JdbcTransactionEngine.scala`, `run`, `limit`]**; `PostgresExport.open` does the same today **[C `storage/postgres/PostgresExport.scala`]**; the index's `search` takes no lock and its read-committed check is only in calls that write or hold a claim **[C `PostgresRetrieval.scala`, `lockedPreferenceEpoch`]** |
+| PostgreSQL | one `database.transaction` whose first statement is `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`; the index through `PostgresRetrieval.reads(c)` on the same connection | the helper sets no isolation and, under its configured bounds, runs no statement inside the transaction before the callback **[C `shared/service-runtime/…/JdbcTransactionEngine.scala`, `run`, `limit`]**; `PostgresExport.open` does the same today **[C `storage/postgres/PostgresExport.scala`]**; the index's `search` takes no lock and its read-committed check is only in calls that write or hold a claim **[C `PostgresRetrieval.scala`, `lockedPreferenceEpoch`]** |
 | ClickHouse | one `engine.read`; the index through `ClickHouseRetrieval.reads(view)`; the preferences through the same view | every read of a unit is of the state at the head it opened at **[C `storage/clickhouse/ClickHouseStorage.scala`, `ClickHouseItemRepository.scala` `search`; `shared/retrieval-clickhouse/…/ClickHouseRetrieval.scala` `reads`]** |
 
 In memory an account transaction takes only its own lock, and the index asks a preference at each use: a preference
@@ -382,7 +386,7 @@ session cookie, the identity checked again before delivery, `authed` **[C `http/
 | 400 | `invalid-query` | D1 to D3, D5, D6 and every diagnostic of the language, with spans |
 | 400 | `invalid-cursor` | R25, R28 |
 | 400 | `bad-envelope` | a body that is no `FindRequest`; `limit` outside 1 to 100; an invalid `sort`; a query parameter; another content type |
-| 401, 403, 429, 413 | as every route | credentials, origin, rate limit, a body beyond the envelope |
+| 400, 401, 403, 429, 413 | as every route | `version-mismatch`; credentials; origin; rate limit; a body beyond the envelope |
 | 503 | `unavailable` | the two fixed messages of R27; every failure of the store and every other failure, message `unavailable` |
 
 **R39 (members).** `records` in the answer's order, at most `limit`. `mode`, `defaulted`, `fallbackReason` by section 7.
@@ -419,14 +423,8 @@ final case class ParsedQuery(expression: Option[AstNode], directive: Option[Mode
 // Parser.parseUnified(query: String): ParsedQuery     the unified language (R1 to R3)
 // Parser.parseQuery(query: String): Option[AstNode]   the language of search, signature unchanged (R4)
 
-sealed trait FindNode
-object FindNode {
-  final case class And(children: Vector[FindNode]) extends FindNode
-  final case class Or(children: Vector[FindNode]) extends FindNode
-  final case class Not(child: AstNode) extends FindNode      // Browse's meaning in every mode
-  final case class Pred(pred: Predicate) extends FindNode
-  final case class Matches(text: Int) extends FindNode       // the search text of that number
-}
+sealed trait FindNode   // And(children: Vector[FindNode]) | Or(children: Vector[FindNode]) | Pred(pred: Predicate)
+                        // | Not(child: AstNode): Browse's meaning in every mode | Matches(text: Int): a search text's number
 final case class SearchText(number: Int, atoms: Vector[AstNode], embeddingText: String, context: Vector[AstNode], span: Span)
 final case class FindPlan(tree: FindNode, texts: Vector[SearchText], includeArchived: Boolean)
 object FindPlan {
@@ -451,11 +449,8 @@ object Nearest {
 }
 final case class FindInput(plan: FindPlan, mode: Option[RetrievalMode], vectors: Map[Int, List[Double]], order: FindOrder,
   after: Option[FindPosition], limit: Int, evidence: Boolean, now: Instant, bounds: FindBounds)
-enum EvidenceKind { case Words, Meaning }
-final case class Mark(start: Int, end: Int)
-final case class Evidence(kind: EvidenceKind, field: String, pointer: String, revision: Long, excerpt: String,
-  cutBefore: Boolean, cutAfter: Boolean, marks: Vector[Mark])
-final case class DescriptionStart(text: String, cut: Boolean)
+// EvidenceKind, Mark, Evidence, DescriptionStart: the members of FindEvidenceKind, FindMark, FindEvidence and
+// FindDescription of R37, with `revision: Long`
 object Evidence {
   val Chars = 240; val Lead = 60
   def words(document: ItemDocument, revision: Long, text: SearchText): Evidence               // R33, R34
@@ -516,7 +511,8 @@ projection.map(_.index.reads(view)), indexable) }`, `indexable` from `ClickHouse
 
 **PostgreSQL** (`PostgresItemRepository.find`; new object `PostgresFind` beside `PostgresSearch`). One transaction as
 R30; `PostgresFind` must refuse a connection that is not in a repeatable-read transaction, as
-`chronicle/…/ReindexCohort.scala` does **[C]**. Its statements, all with bound values only:
+`chronicle/…/ReindexCohort.scala` does **[C]** (that the driver reports a level set by a statement is for H1b to
+see, **[S H1b]**). Its statements, all with bound values only:
 
 1. For each search text, when the mode needs nearest sets: `Nearest.read` over `index.reads(c)`. `passes` is one
    statement a page:
@@ -547,7 +543,8 @@ ORDER BY page.score DESC, page.modified_at DESC, page.project_id COLLATE "C", pa
 ```
 
    The limit is `limit + 1`. `total` is read from the first row, which exists also for an empty page. The score is
-   read as a decimal and written by `Score.text`, not taken as PostgreSQL's text. In lexical mode there are no joins
+   read as a decimal and written by `Score.text`, not taken as PostgreSQL's text. In the template `lex_k` and `near_k`
+   stand for their expressions where a select list cannot name its own columns. In lexical mode there are no joins
    and no `near_k`; in semantic mode no `lex_k`. The column order is `PostgresSearch`'s statement with `<tree>` for its
    filter, the joins, the `lex_k` and `near_k` columns and the description column; it has no `selected` and no total.
 3. With evidence, for the page's records that get a `Words` entry: one statement that reads `document_text` of those
@@ -605,7 +602,8 @@ needs none of them.
 H2 uses one operation, `find`, for Browse, the four presets and Search, with the generated TypeScript codecs. It needs
 nothing of the server beyond sections 2, 6, 7, 9 and 10.
 
-**R41 (what it sends).** Every request: `query` the applied text exactly, `limit` 20, `sort` the route's column
+**R41 (what it sends).** Every request: `query` the applied text exactly, `limit` as today (20 a page; a reload of a
+loaded chain in pages of up to 100; a cursor binds the limit of its chain), `sort` the route's column
 (default `modified-at` `desc`), `preferRelevance`, `evidence` true, `cursor` null or the last answer's.
 
 | Interaction | Request | What the answer gives |
@@ -682,7 +680,8 @@ publishes them with the production worker (`HaystackRetrieval.worker(…).once`)
 scripted vectors by text, as `RetrievalCorpusContract` does **[C]**. Vectors are scripted so that the distances to a
 query vector differ by at least 0.001: the stores compute in different precisions and order nearly equal distances
 differently **[C `storage/MemoryStorage.scala`]**. Cases pass small bounds in `FindInput.bounds` (3 nearest, pages of
-2): a commit and its publication take about 0.3 s on ClickHouse **[C `haystack/server/README.md`]** and a case has
+2): a commit takes about 84 ms on ClickHouse and the worker's four units of a publication about 220 ms **[C
+`haystack/server/README.md`, `shared/retrieval-clickhouse/README.md`]**, and a case has
 60 s **[C `TestSupport.scala`, `ContractSuite`]**. One store is built once for the cases that only read. The HTTP
 cases are `FindHttpContract(adapter)` in `http/FindHttpTest.scala`, over three servers on one store (lexical-only,
 configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
@@ -791,7 +790,9 @@ Choices of this unit, each with the alternative not taken:
 
 ## 18. Mapping of the contract
 
-"ruled" marks a contract statement as ruled on 2026-12-05. Every statement is adopted; none is left open.
+"ruled" marks a contract statement as ruled on 2026-12-05. Every statement is adopted; none is left open. R1 to R5
+are in section 2, R6 in 3, R7 to R9 in 4, R10 to R17 in 5, R18 to R26 in 6, R27 to R29 in 7, R30 and R31 in 8, R32 to
+R36 in 9, R37 to R39 in 10, R40 in 11, R41 to R45 in 14.
 
 | Contract | Held by | Cases |
 |---|---|---|
@@ -838,4 +839,4 @@ Choices of this unit, each with the alternative not taken:
 | c9.4 score as decimal text | R20 | S1, K9, W7 |
 | c10 [design] request, answer, failures; model in place: confirmed with the members of R37 | R37 to R39 | W6, W7, T1 |
 | c11 what H2 needs | §14 | J1, J2 |
-| c12 the ten examples | K1, K4, K2, K3, K5, W4, K6 with W4, X3 with K7, W1 with W2, K11, in the contract's order | |
+| c12 the ten examples, in the contract's order | §15, the cases | K1; K4; K2; K3; K5; W4; K6 with W4; X3 with K7; W1 with W2; K11 |
