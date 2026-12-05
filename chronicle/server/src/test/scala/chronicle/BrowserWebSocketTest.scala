@@ -196,6 +196,38 @@ class BrowserWebSocketTest extends munit.FunSuite {
     } yield ()).unsafeRunSync()
   }
 
+  test("a search whose query embedding the hold refuses is answered embedding-held, and one whose answer is refused for its stamp unavailable with the stamp's sentence: never a result of another mode, and the socket stays open") {
+    (for {
+      refusal <- Ref.of[IO,DomainError](new EmbeddingHeld("model-identity","synthetic hold"))
+      embedder=new Embedder {
+        def query(owner: String,text: String): IO[List[Double]] = refusal.get.flatMap(IO.raiseError)
+        def documents(owner: String,text: List[String]): IO[List[List[Double]]] = immediateEmbedder.documents(owner,text)
+      }
+      tools <- McpTestFixtures.ordinaryTools
+      model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("not used")))
+      _ <- fixture(embedder,model,tools,identity).use { f => server(f).use { url =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
+          def search(mode: SearchMode): IO[Result] = socket.request(Operation.Search(SearchQuery("held",mode,SearchFilter(None,None,None,None,Nil),1,0)))
+          val vectorModes=List(SearchMode.Semantic,SearchMode.Hybrid)
+          for {
+            hello <- socket.request(Operation.Hello(List("1.9.0")))
+            _ <- IO(assert(hello.isInstanceOf[Result.Hello]))
+            held <- vectorModes.traverse(search)
+            _ <- refusal.set(DomainError("model-identity","synthetic refused stamp"))
+            stamp <- vectorModes.traverse(search)
+            words <- search(SearchMode.Lexical)
+            _ <- IO {
+              assertEquals(held,vectorModes.map(_ => Result.Error(Failure("embedding-held","semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected"))))
+              assertEquals(stamp,vectorModes.map(_ => Result.Error(Failure("unavailable","semantic and hybrid search failed: an answer of the embedding service does not carry the stamp of the model the index was built with; word search is not affected"))))
+              assert(words.isInstanceOf[Result.Search],words.toString)
+              assert(!socket.closed.isDone,"the socket stays open after the refusals")
+            }
+          } yield ()
+        }}
+      }}
+    } yield ()).unsafeRunSync()
+  }
+
   test("Effectual GoodCommunication specified: refresh preserves the open socket while heartbeats stay read-only and real expiry or revocation remains terminal") {
     List("expiry","revocation").foreach { boundary =>
       (for {

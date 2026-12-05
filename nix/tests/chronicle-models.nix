@@ -29,7 +29,7 @@ let
         apiKeyFile = "/run/secrets/${role}-api-key";
         maxModelLength = 8192;
       } // lib.optionalAttrs (role == "embedding") {
-        manifest = { name = "Example embedding model"; nativeDimensions = 2048; matryoshka = [ 2048 1024 ]; pooling = "mean"; };
+        manifest = { name = "Example embedding model"; nativeDimensions = 2048; matryoshka = [ 2048 1024 ]; pooling = "mean"; runtime = "vLLM 0.29.0 in its official image"; };
       });
     };
   };
@@ -69,6 +69,9 @@ let
   # manifest the managed server reports must have it.
   profile = evaluated.smind.services.chronicle.embedding;
   manifestId = builtins.hashString "sha256" (builtins.toJSON [ "embedding-space-v2" profile.model profile.revision profile.dimensions profile.sendDimensions profile.queryPrefix profile.documentPrefix "cosine" ]);
+  # Embedding roles of the native backend, each of its own package and runtime text.
+  versioned = pkgs.writeShellScriptBin "chronicle-embedding-runtime-0.34.0" "exit 1";
+  nativeEmbedding = { package, runtime }: (server { imports = [ managed ]; smind.services.chronicle.models.embedding = { backend = "native"; package = lib.mkForce package; manifest.runtime = lib.mkForce runtime; }; }).systemd.services.chronicle-model-embedding;
   operationalChange = invalid { smind.services.chronicle.models.embedding = { port = 48000; cudaVisibleDevices = [ "3" ]; readinessTimeoutSeconds = 15; apiKeyFile = "/run/secrets/rotated-key"; hfTokenFile = "/run/secrets/hf-token"; }; };
 in
 assert failures evaluated == [ ];
@@ -139,7 +142,7 @@ assert !(builtins.elem 47331 evaluated.networking.firewall.allowedTCPPorts);
 assert evaluated.smind.services.chronicle.models.annotation.image == "docker.io/vllm/vllm-openai@sha256:082ca6f035279109041ffd3fe0695cb568b29bc580b35c4f297a66a08b216c1b";
 assert disabled.smind.services.chronicle.models.annotation.package == null;
 pkgs.runCommandLocal "chronicle-models-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-  python ${./chronicle-model-runtime.py} ${../pkg/chronicle/model-runtime.py} ${lib.last (lib.splitString " " annotation.serviceConfig.ExecStart)} ${lib.last (lib.splitString " " embedding.serviceConfig.ExecStart)} ${manifestId}
+  python ${./chronicle-model-runtime.py} ${../pkg/chronicle/model-runtime.py} ${lib.last (lib.splitString " " annotation.serviceConfig.ExecStart)} ${lib.last (lib.splitString " " embedding.serviceConfig.ExecStart)} ${manifestId} ${lib.concatMapStringsSep " " (role: lib.last (lib.splitString " " (nativeEmbedding role).serviceConfig.ExecStart)) [ { package = stub; runtime = "vLLM 0.34.0"; } { package = versioned; runtime = "vLLM 0.34.0 of chronicle-embedding-runtime"; } ]}
   CHRONICLE_EMBEDDING_MANIFEST_MODULE=${../pkg/chronicle/embedding_manifest.py} EMBEDDING_MANIFEST_CASES=${../../shared/retrieval-core/src/test/resources/embedding-manifest-cases.json} python ${./test_embedding_manifest.py} -v
   touch "$out"
 ''
