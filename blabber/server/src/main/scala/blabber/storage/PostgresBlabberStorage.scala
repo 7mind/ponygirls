@@ -8,8 +8,9 @@ import java.nio.charset.StandardCharsets
 import java.sql.Connection
 import ponygirls.auth.{AccountSql, ConnectionTransactions, DeclaredInstallation, IdentityHistory, ImperativeAccountSql, IndexingPolicy, IndexingPreferenceSql,
   IndexingService, SharedAccountStorage}
-import ponygirls.retrieval.{EmbeddingSpace, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions, SemanticScan}
+import java.time.Instant
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, EmbeddingSpace, ManifestLedger, ManifestSource, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresRetrieval, RetrievalTransactions, SemanticScan}
 import ponygirls.runtime.{JdbcDatabase, Migration}
 import scala.util.Using
 
@@ -62,6 +63,23 @@ object PostgresBlabberStorage {
     * ranking window of a leg is the library's `CandidatePolicy.candidatesPerLeg`. */
   def index(policy: ProjectionPolicy, space: Option[EmbeddingSpace], indexing: IndexingPolicy): PostgresRetrieval =
     new PostgresRetrieval(SearchIndex.Namespace, space.map(RetrievalProfile(_, policy.id)), IndexingService.Blabber, indexing, SemanticScan.Exact)
+
+  /** The record of the manifests the index of `database` was built with: the library's own ledger
+    * (`pony_retrieval_manifests`) under the index's namespace. Each call is one transaction, and each first brings
+    * the library's tables up to date as the library's README orders a start (the preferences' lock of an
+    * account-controlled index, then the library's, then the ledger's: one order in every transaction), so that the
+    * read of a start finds the table whatever release laid the database out, and an adoption waits for a
+    * `migrate` beside it and it for the adoption. */
+  def manifests(database: JdbcDatabase): ManifestRecord = new ManifestRecord {
+    private val ledger = new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, SearchIndex.Namespace)
+    private def unit[A](work: ManifestLedger => A): IO[A] = database.transaction { c =>
+      IndexingPreferenceSql.initialize(c)
+      PostgresRetrieval.migrate(c)
+      work(ledger.on(c))
+    }
+    def current: IO[Option[AdoptedManifest]] = unit(_.current)
+    def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): IO[AdoptedManifest] = unit(_.adopt(manifest, source, at))
+  }
 
   /** Whether an account id appears in chat data (design 4.7): a room it created or archived, a participant, a message it
     * posted or caused, a recipient. One statement, so one state of the database. */

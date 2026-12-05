@@ -2,14 +2,14 @@ package blabber.storage.clickhouse
 
 import blabber.auth.{BlabberAuth, DeclaredIdRecords, Standing}
 import blabber.retrieval.{ProjectionPolicy, SearchIndex}
-import blabber.storage.{BlabberStorage, ChatStore}
+import blabber.storage.{BlabberStorage, ChatStore, ManifestRecord}
 import cats.effect.IO
-import java.time.Clock
+import java.time.{Clock, Instant}
 import ponygirls.auth.{DeclaredInstallation, IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.clickhouse.{ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
 import ponygirls.clickhouse.{ClickHouseEngine, KeyRange, ReadView, Row, WriteView}
-import ponygirls.retrieval.{EmbeddingSpace, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, PreferenceRows}
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, EmbeddingSpace, ManifestSource, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval, PreferenceRows}
 
 /** Blabber's storage in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the chat
   * rows ([[ClickHouseChatStore]], kinds `blabber.`), the shared account storage (`shared/service-auth-clickhouse`,
@@ -82,6 +82,18 @@ object ClickHouseBlabberStorage {
     new ClickHouseRetrieval(SearchIndex.Namespace, space.map(RetrievalProfile(_, policy.id)), ClickHouseRetrieval.CandidatesPerLeg, Some(
       PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Blabber), IndexingPreferenceLayout.key,
         IndexingPreferenceLayout.Enabled, IndexingPreferenceLayout.Epoch, indexing.defaultEnabled)))
+
+  /** The record of the manifests the index of the engine's database was built with: the adapter's ledger (rows of
+    * the kind `retrieval.manifest` in `control`) under the index's namespace, called as the adapter's README orders
+    * a start. `current` is a unit that only reads: it waits for no unit that writes. `adopt` is a unit of the
+    * engine that may write, in the process's queue of such units; where another process committed a unit first (a
+    * `migrate` beside a start) it fails `conflict-with-writer`, nothing of it exists and it may be made again. The
+    * rows are none of the index's kinds: its layout, its purges and a binary from before the ledger leave them. */
+  def manifests(engine: ClickHouseEngine): ManifestRecord = new ManifestRecord {
+    private val ledger = new ClickHouseManifestLedger(SearchIndex.Namespace)
+    def current: IO[Option[AdoptedManifest]] = engine.read(ledger.current)
+    def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): IO[AdoptedManifest] = ledger.units(engine).unit(_.adopt(manifest, source, at))
+  }
 
   /** Whether chat data has named the account id, in the state of `view`. */
   private def named(view: ReadView, id: String): Boolean = view.get(BlabberKinds.Identity, Keys.identity(id)).nonEmpty

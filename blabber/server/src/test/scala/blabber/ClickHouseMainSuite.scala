@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.http.Wire
-import blabber.support.MainChild
+import blabber.support.{MainChild, ManifestServer}
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
 import java.net.URI
@@ -9,6 +9,7 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, EngineConfig, Engines, OwnedServer, Row, TestDatabase}
+import ponygirls.retrieval.ManifestEvent
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -18,7 +19,9 @@ import scala.util.Using
   * A case's database is one of its own on the server the runner owns (the engine's fixture), named in the file as a
   * deployment names its own. What the storage does behind the ports has its own suites (the contract suites' ClickHouse
   * legs, `ClickHouseStorageSuite`); these cases hold that `Main` selects it and that a start proceeds and fails as a
-  * start on PostgreSQL does, with this store's codes. */
+  * start on PostgreSQL does, with this store's codes. And they hold that `Main` starts its index by the start code
+  * whose behaviour `ClickHouseIndexStartSuite` states: the lines and the exit of a start whose embedding endpoint
+  * reports its identity, its adoption as a row of the store, and a message embedded and found through HTTP. */
 final class ClickHouseMainSuite extends munit.FunSuite {
   /** The bound of a case of the ClickHouse leg (owner decision Q297); a case here is a few child JVMs and ends well
     * within it. */
@@ -379,5 +382,61 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         assertEquals((held(store, kind), committed(store)), (Vector(key -> "3"), 1L), name)
       } finally store.close()
     }
+  }
+
+  /** The kind of the rows of the store's record of adopted manifests, and the key of the first adoption of the
+    * namespace `blabber`, as they are in the store. */
+  private val Adoptions = "retrieval.manifest"
+  private val FirstAdoption = "YmxhYmJlcg/0000000000000000001"
+  private def credential(dir: Path): Path = Files.writeString(dir.resolve("embedding.credential"), "")
+  /** The bodies a semantic search of the room finds for the word, and how many messages it counts as not embedded yet. */
+  private def found(port: Int, word: String): (Int, List[String], Long) = {
+    val answer = post(port, "search", Wire.encode(api.SearchRequest.codecJson, api.SearchRequest(word, api.SearchMode.Semantic, Some(Room), None, None, false, false, 0, 10)))
+    if (answer._1 != 200) (answer._1, Nil, 0L) else { val result = Wire.decode(api.SearchResult.codecJson, answer._2); (200, result.hits.map(_.message.body), result.pending) }
+  }
+
+  store.test("with an embedding endpoint that reports its identity and that nothing serves, on a store without a saved manifest: migrate lays the store out and ends with exit 0, for it asks no embedding service; serve does not come up: one failure line of the stage manifest with the code model-identity-unknown, and exit 1; no adoption is a row of the store") { case (dir, db) =>
+    val (operationUrl, manifestUrl) = ManifestServer.nowhere()
+    val path = configuration(dir, section(db), freePort(), change = ManifestServer.configured(ManifestServer.reporting(operationUrl, manifestUrl, credential(dir))))
+    assertEquals(MainChild.run(dir, ExitBound, "check-config", path), (0, Nil, ""))
+    assertEquals(MainChild.run(dir, ExitBound, "migrate", path), (0, Nil, ""))
+    assertEquals(held(db, Layout), Vector(LayoutRow))
+    // The HTTP client of the embedding service logs through SLF4J, whose notices are the JVM's (`Serving`).
+    val refused = MainChild.start(dir, "serve", path)
+    try assertEquals((refused.exited(ExitBound), refused.errors(Serving), refused.output), (Some(1), List("blabber failure stage=manifest code=model-identity-unknown " +
+      "error=RetrievalError message=\"the embedding service did not report its manifest (model-transport) and none is saved\""), ""))
+    finally refused.close()
+    assertEquals(held(db, Adoptions), Vector.empty)
+  }
+
+  store.test("serve with an embedding endpoint that reports its identity says that it adopted the service's manifest, whose document is a row of the store, embeds a posted message under the manifest's prefix and answers a semantic search with it through HTTP; a second start says that it kept the manifest, records no adoption and finds the message without asking for its vector again") { case (dir, db) =>
+    val port = freePort()
+    val body = "kestrel over the harbour"
+    val manifest = ManifestServer.manifest("checkpoint-1", ManifestServer.NativeDimensions)
+    val (service, release) = ManifestServer.resource.allocated.unsafeRunSync()
+    try {
+      service.serve(manifest).unsafeRunSync()
+      val path = configuration(dir, section(db), port, change = ManifestServer.configured(ManifestServer.reporting(service.operationUrl, service.manifestUrl, credential(dir))))
+      val first = MainChild.start(dir, "serve", path)
+      try {
+        ready(first)
+        assertEquals(held(db, Adoptions), Vector(FirstAdoption -> manifest.json.noSpaces))
+        assertEquals((attach(port), say(port, body, "request-1")._1), (200, 200))
+        // The worker of the process embeds it by itself.
+        eventually("the message is embedded and found by meaning")(Option.when(found(port, "harbour") == (200, List(body), 0L))(()))
+        first.terminate()
+        assertEquals((first.exited(ExitBound), first.errors(Serving), said(first)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready")))
+      } finally first.close()
+      val sent = service.received(ManifestServer.DocumentPrefix).unsafeRunSync()
+      assertEquals(sent, Vector(body))
+      val second = MainChild.start(dir, "serve", path)
+      try {
+        ready(second)
+        assertEquals(found(port, "harbour"), (200, List(body), 0L))
+        second.terminate()
+        assertEquals((second.exited(ExitBound), second.errors(Serving), said(second)), (Some(0), Nil, List("blabber: " + ManifestEvent.Kept(manifest.id).line, "blabber: ready")))
+        assertEquals((held(db, Adoptions), service.received(ManifestServer.DocumentPrefix).unsafeRunSync()), (Vector(FirstAdoption -> manifest.json.noSpaces), sent))
+      } finally second.close()
+    } finally release.unsafeRunSync()
   }
 }
