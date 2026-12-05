@@ -1,7 +1,8 @@
 /**
  * Layout and accessibility (U15): the narrow layout's drawers (10a to 10c), both themes (11a, 11b) with the precedent's
  * text audit (no text below 12 px, contrast at least 4.5:1), no horizontal overflow, the keyboard in menus and the log
- * region; a room id of the greatest length (63 characters) in the composer's room chip.
+ * region; a room id of the greatest length (63 characters) in the composer's room chip and in the menu of the masthead's
+ * room switcher.
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -173,5 +174,21 @@ test("a room id of the greatest length at 390 px: the member's room page does no
     await choose.waitFor();
     same(await noOverflow(page), true, "with Choose the room the document does not overflow sideways");
     same([await choose.getAttribute("title"), await inside(choose)], [`Choose the room: everyone in ${room}`, true], "Choose the room keeps the whole id in its name and title, inside the viewport");
+  }, NARROW);
+});
+
+test("a room id of the greatest length at 390 px: with the masthead's room switcher open the document does not overflow sideways; the menu and the room's entry end inside the viewport, the entry's label cut, its text and title keeping the whole id", async () => {
+  const room = longId("switcher");
+  await world.join("alice", room);
+  await scene(world, "alice", "#/rooms", async ({ page }) => {
+    await page.getByRole("button", { name: /^Rooms/ }).click();
+    const menu = page.getByRole("menu", { name: "Switch room" });
+    // Found by its accessible name: the whole id.
+    const entry = menu.getByRole("menuitem", { name: room, exact: true });
+    await entry.waitFor();
+    same(await noOverflow(page), true, "with the switcher open the document does not overflow sideways");
+    const label = entry.locator(".truncate");
+    same([await inside(menu), await inside(entry), await text(label), await label.getAttribute("title")], [true, true, room, room],
+      "the menu and the entry end inside the viewport; the entry keeps the whole id in its text and title");
   }, NARROW);
 });
