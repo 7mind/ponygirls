@@ -28,8 +28,6 @@ export type HttpFetch = (url: string, request: HttpRequest) => Promise<HttpAnswe
 export type CredentialFileReader = (path: string, maxBytes: number) => Promise<Uint8Array>;
 
 export interface DeadlineTimer {
-  /** The milliseconds of a clock that never goes back. */
-  now(): number;
   /** Runs `action` once after `delayMs`, unless the returned function was called before. */
   schedule(delayMs: number, action: () => void): () => void;
 }

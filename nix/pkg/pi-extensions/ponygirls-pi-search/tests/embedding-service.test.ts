@@ -17,6 +17,8 @@ const DIMENSIONS = REPORTED.space.dimensions;
 const DECLARED: EmbeddingManifest = { space: REPORTED.space, details: null };
 const OTHER: EmbeddingManifest = { space: { ...REPORTED.space, revision: 'r2' }, details: REPORTED.details };
 const NO_CHANGE: Partial<EmbeddingConfiguration> = {};
+/** How long a test waits for a call that must end at once; a call that ends takes none of it. */
+const END_GUARD_MS = 10000;
 const float32 = (vector: readonly number[]): number[] => [...Float32Array.from(vector)];
 
 /** The service's model: each text has the vector of the number at its end; the entries come in the reverse order. */
@@ -493,7 +495,7 @@ test('a call whose signal is aborted when it is made ends as cancelled before an
   const untouched: EmbeddingDependencies = {
     fetch: async () => { called.push('fetch'); return answer(200, '', null); },
     readCredentialFile: async () => { called.push('readCredentialFile'); return new Uint8Array(0); },
-    timer: { now: () => { called.push('now'); return 0; }, schedule: () => { called.push('schedule'); return () => undefined; } },
+    timer: { schedule: () => { called.push('schedule'); return () => undefined; } },
   };
   const aborted = AbortSignal.abort();
   for (const configuration of [reportedConfiguration(NO_CHANGE), declaredConfiguration(NO_CHANGE)]) {
@@ -508,30 +510,50 @@ test('a call whose signal is aborted when it is made ends as cancelled before an
   assert.deepEqual(called, []);
 });
 
-test('an answer that arrives in time and whose processing crosses the deadline is late: the clock is asked before an outcome is given', async () => {
-  /** An answer whose body is given whole, after which `milliseconds` pass in which no timer can run. */
-  const crossing = (timer: ManualTimer, milliseconds: number, status: number): Answering => (request) => {
-    const body = new TextEncoder().encode(embeddingBody(inputsOf(request).map((text, index) => ({ index, embedding: vectorOf(numberAtEnd(text), DIMENSIONS) }))));
-    async function* received(): AsyncGenerator<Uint8Array> {
-      yield body;
-      timer.block(milliseconds);
-    }
-    return { status, headers: new Headers([['X-Embedding-Space', STAMP]]), body: received() };
-  };
-  const outcome = (milliseconds: number, status: number): Promise<Float32Array> => {
-    const timer = new ManualTimer();
-    const { dependencies } = scripted(crossing(timer, milliseconds, status));
-    return embeddingService(reportedConfiguration({ deadlineMs: 250 }), { ...dependencies, timer }).bound(REPORTED).query('text 1', NEVER_ABORTED);
-  };
-  assert.deepEqual([...await outcome(249, 200)], float32(vectorOf(1, DIMENSIONS)));
-  assert.deepEqual(await failureOf(outcome(250, 200)), { kind: 'deadline', deadlineMs: 250 });
-  assert.deepEqual(await failureOf(outcome(100000, 200)), { kind: 'deadline', deadlineMs: 250 });
-  const manifestTimer = new ManualTimer();
-  const asked = scripted(() => {
-    manifestTimer.block(MANIFEST_DEADLINE_MS);
-    return answer(200, manifestDocument(REPORTED), null);
+test('the manifest of a binding has no setter: an assignment to it throws, and what is sent stays that of the bound manifest', async () => {
+  const { dependencies, sent } = scripted(embedding(STAMP));
+  const embedder = embeddingService(reportedConfiguration(NO_CHANGE), dependencies).bound(REPORTED);
+  const writable: { manifest: EmbeddingManifest } = embedder;
+  assert.throws(() => { writable.manifest = { space: { ...REPORTED.space, queryPrefix: 'document: ' }, details: REPORTED.details }; }, TypeError);
+  assert.deepEqual([...await embedder.query('text 1', NEVER_ABORTED)], float32(vectorOf(1, DIMENSIONS)));
+  assert.equal(sent[0]?.body, JSON.stringify({ model: 'synthetic/model', input: ['query: text 1'], encoding_format: 'float' }));
+  assert.deepEqual(embedder.manifest, REPORTED);
+});
+
+test('a body beyond its bound ends the call at once as beyond the bound: nothing waits for the cleanup of the body, and nothing of it is the outcome', async () => {
+  let cleanedUp = false;
+  const { embedder } = reportedEmbedder({ maxResponseBytes: 16 }, (request) => {
+    // The cleanup of this body ends only when the request is aborted, and fails then.
+    const aborted = new Promise<void>((resolve) => { request.signal.addEventListener('abort', () => resolve()); });
+    const chunks: AsyncIterator<Uint8Array> = {
+      next: async () => ({ done: false, value: new Uint8Array(17) }),
+      return: async () => {
+        await aborted;
+        cleanedUp = true;
+        throw new Error(`the cleanup failed with ${request.headers.get('authorization')}`);
+      },
+    };
+    return { status: 200, headers: new Headers([['X-Embedding-Space', STAMP]]), body: { [Symbol.asyncIterator]: () => chunks } };
   });
-  assert.deepEqual(await failureOf(embeddingService(reportedConfiguration(NO_CHANGE), { ...asked.dependencies, timer: manifestTimer }).current(NEVER_ABORTED)), { kind: 'deadline', deadlineMs: MANIFEST_DEADLINE_MS });
+  // A call that waited for the cleanup would never end: the guard makes that a failure of this test.
+  let guard: NodeJS.Timeout | undefined;
+  const neverEnded = new Promise<never>((_resolve, reject) => { guard = setTimeout(() => reject(new Error('the call did not end')), END_GUARD_MS); });
+  try {
+    assert.deepEqual(await failureOf(Promise.race([embedder.query('text 1', NEVER_ABORTED), neverEnded])), { kind: 'response-bound', maxBytes: 16 });
+  } finally {
+    clearTimeout(guard);
+  }
+  await new Promise<void>((resolve) => { setImmediate(resolve); });
+  assert.equal(cleanedUp, true);
+});
+
+test('the checks of an answer have their order: a wrong stamp is the refusal though the body throws when it is touched', async () => {
+  const { embedder } = reportedEmbedder(NO_CHANGE, (request) => ({
+    status: 200,
+    headers: new Headers([['X-Embedding-Space', manifestId(OTHER)]]),
+    get body(): never { throw new Error(`the body was touched with ${request.headers.get('authorization')}`); },
+  }));
+  assert.deepEqual(await failureOf(embedder.query('text 1', NEVER_ABORTED)), { kind: 'stamp', stamp: 'other' });
 });
 
 /** The `Authorization` that reaches the service when the credential file holds `content`, or the failure. */
