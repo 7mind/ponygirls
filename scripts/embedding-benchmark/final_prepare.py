@@ -196,10 +196,14 @@ def queries(arguments):
     store.write_lines(os.path.join(run, "chronicle", "sessions.jsonl"), sessions)
     student_runs.link(os.path.join(theirs, "chronicle", "texts.jsonl"), os.path.join(run, "chronicle", "texts.jsonl"))
     student_runs.link(os.path.join(theirs, "haystack"), os.path.join(run, "haystack"))
-    for model in sorted(os.listdir(os.path.join(theirs, "vectors"))):
+    # The corpora's vectors of every model the unit's tuning run holds (the benchmark's and the unit's own): the
+    # corpus is the same export, so they are the same vectors; a model's query vectors are embedded anew.
+    scored = os.path.join(student, "runs", "tuning", "vectors")
+    for model in sorted(os.listdir(scored)):
         os.makedirs(os.path.join(run, "vectors", model), mode=0o700, exist_ok=True)
         for corpus in ("chronicle", "haystack"):
-            student_runs.link(os.path.join(theirs, "vectors", model, corpus), os.path.join(run, "vectors", model, corpus))
+            if os.path.exists(os.path.join(scored, model, corpus)):
+                student_runs.link(os.path.realpath(os.path.join(scored, model, corpus)), os.path.join(run, "vectors", model, corpus))
     prepared = store.read_json(os.path.join(theirs, "prepare.json"))
     records = store.read_lines(os.path.join(theirs, "haystack", "records.jsonl"))
     out = {"written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "run": arguments.run, "window": [LIMIT, WINDOW_END], "scan_written_at": record["written_at"],
