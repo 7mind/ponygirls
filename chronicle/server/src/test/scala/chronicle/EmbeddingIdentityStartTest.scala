@@ -154,6 +154,8 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
       def owners(): List[(String,Long)] = store.db.transaction(c => Sql.rows(c,"SELECT profile,epoch FROM ch_owner_targets ORDER BY owner")(r => (r.getString(1),r.getLong(2))))
       val kept=owners()
       assertEquals(kept.map(_._1).distinct,List(config.profile))
+      val annotated=stub.chatCalls.get
+      assert(annotated>0,"the session was annotated under the earlier profile")
       serving(file) { server =>
         // U7.R8: the adoption's line, no line of owners left behind, and the line of the retargeting's record: three
         // owners moved, and the one published session queued to be embedded again.
@@ -170,6 +172,8 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
           val again=db.transaction(c => Sql.one(c,"SELECT j.id FROM ch_jobs j WHERE j.session_id=? AND j.profile=?",receipt.sessionId,next.profile)(_.getObject(1,classOf[UUID]))).getOrElse(fail("no job under the adopted manifest's profile"))
           complete(store,again)
           assertEquals(db.transaction(c => Sql.one(c,"SELECT g.profile FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",receipt.sessionId)(_.getString(1))),Some(next.profile))
+          // U7.R13: it took the decision that the earlier publication was built from, and asked the annotation model nothing.
+          assertEquals(stub.chatCalls.get,annotated,"no annotation request for the session that is embedded again")
           List(SearchMode.Semantic,SearchMode.Hybrid,SearchMode.Lexical).foreach(mode => assertEquals(total(server.search(token,"archive",mode)),Right(1),mode.toString))
           // The owners' Activity reads and ingest are answered (b's session is none that a's token reads); a retry of
           // the earlier profile's job is refused, since it is no job of the owner's target (U7.R4); a switch's preview

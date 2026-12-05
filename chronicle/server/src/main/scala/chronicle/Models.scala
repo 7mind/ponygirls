@@ -266,31 +266,51 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     /** Windows this attempt accepted after kept answers, and windows it resumed from a stored partial (ANNOT2). */
     val continuedWindows=new java.util.concurrent.atomic.AtomicInteger(0)
     val resumedWindows=new java.util.concurrent.atomic.AtomicInteger(0)
-    /** The run's accepted work (its own or by reference), else the work another run accepted for an equal input, else
-      * `run`: a reused window reserves no annotation attempt and calls no model. */
-    private def work[A](key: CheckpointKey)(decode: Json => A)(run: => IO[A]): IO[A] = {
-      def decoded(value: Json): IO[A] = IO(decode(value)).handleErrorWith(_ => IO.raiseError(DomainError("internal","invalid accepted checkpoint payload")))
+    private def decoded[A](decode: Json => A,value: Json): IO[A] = IO(decode(value)).handleErrorWith(_ => IO.raiseError(DomainError("internal","invalid accepted checkpoint payload")))
+    /** An embedding part: the run's accepted work at the key's coordinates (`windowWork`), else `run`. */
+    private def work[A](key: CheckpointKey)(decode: Json => A)(run: => IO[A]): IO[A] =
       unit(claim,"windowWork")(archive.windowWork(claim,key)).flatMap {
-        case Some(WindowWork.Accepted(value)) => decoded(value)
-        case Some(WindowWork.Reused(value)) => IO(if(key.stage==IndexingStage.Annotation) { reusedDecisions.incrementAndGet(); () }) *> decoded(value)
+        case Some(WindowWork.Accepted(value)) => decoded(decode,value)
+        case Some(WindowWork.Reused(value)) => decoded(decode,value)
         case None => IO.defer(run)
       }
-    }
+    /** `run`, whose result is checkpointed. */
+    private def checkpointed[A](key: CheckpointKey,encode: A => Json)(run: => IO[A]): IO[A] =
+      IO.defer(run).flatTap(value => unit(claim,"checkpoint")(archive.checkpoint(claim,key,encode(value))))
     /** `work`, whose `run` result is checkpointed. */
-    def accepted[A](key: CheckpointKey)(decode: Json => A,encode: A => Json)(run: => IO[A]): IO[A] =
-      work(key)(decode)(IO.defer(run).flatTap(value => unit(claim,"checkpoint")(archive.checkpoint(claim,key,encode(value)))))
-    /** A window's decision and the authorization that accepted it (0: accepted earlier): its accepted work, else, with
-      * `indexing.annotationContinuations` (ANNOT2), the annotation chain's complete decision, stored with the accepting
+    def accepted[A](key: CheckpointKey)(decode: Json => A,encode: A => Json)(run: => IO[A]): IO[A] = work(key)(decode)(checkpointed(key,encode)(run))
+    /** A window's decision by the store's read of one (`windowDecision`; `published`: the window is of published
+      * content): the run's accepted work, else a decision that another run holds for the window's input, which
+      * reserves no annotation attempt and calls no model, else `run`. An expected window without a decision
+      * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R13: a window of published content
+      * of a job that embeds its session again under another embedding space) fails the window with
+      * [[UnmatchedDecision.code]], after one line that says what stood in the decision's place: `run` is not
+      * evaluated, so no annotation attempt is reserved and no request is sent. */
+    private def decided[A](key: CheckpointKey,index: Int,published: Boolean)(decode: Json => A)(run: => IO[A]): IO[A] =
+      unit(claim,"windowDecision")(archive.windowDecision(claim,key,published)).flatMap {
+        case WindowDecision.Accepted(value) => decoded(decode,value)
+        case WindowDecision.Reused(value) => IO(reusedDecisions.incrementAndGet()) *> decoded(decode,value)
+        case WindowDecision.Undecided => IO.defer(run)
+        case WindowDecision.Unmatched(compared) =>
+          val generation=compared.generation; val governingVersion=compared.governingVersion.fold("none")(_.toString)
+          val stored=compared.stored.word; val verified=compared.verified.word; val contentKey=compared.contentKey
+          IO(logger.warn(s"window decision unmatched jobId=${claim.jobId} fence=${claim.fence} windowOrdinal=$index totalWindows=$total publishedGeneration=$generation governingVersion=$governingVersion stored=$stored verified=$verified contentKey=$contentKey")) *>
+            failed(DomainError(UnmatchedDecision.code,"the published generation holds no decision that is verified for the window's input"),index,"annotation",0)
+      }
+    /** A window's decision and the authorization that accepted it (0: accepted earlier): what `decided` finds, else,
+      * with `indexing.annotationContinuations` (ANNOT2), the annotation chain's complete decision, stored with the accepting
       * authorization's continuations (`acceptAnnotation`, a paid write as the checkpoint it replaces); off, the answer to a
       * request for the whole window, validated in full, checkpointed. */
-    def decision(key: CheckpointKey,window: ProblemPassages.Window,state: ProblemPassages.State,index: Int): IO[(ProblemPassages.Decision,Int)] =
-      if(annotationContinuations) work(key)(json => (ProblemPassages.decode(window,state.carry.nonEmpty,json),0))(annotate(key,window,state,index).flatMap { (merged,attempt,continuations) =>
-        unit(claim,"acceptAnnotation")(archive.acceptAnnotation(claim,key,attempt,continuations,CheckpointJson.decision(merged))) *>
-          IO { if(continuations>0) { continuedWindows.incrementAndGet(); () } }.as((merged,attempt))
-      })
-      else accepted(key)(json => (ProblemPassages.decode(window,state.carry.nonEmpty,json),0),value => CheckpointJson.decision(value._1))(
-        annotate(key,index)(authorize => answers.observed(IndexingStage.Annotation)(problemAnnotator.annotateGuarded(claim.owner,window,state.carry,authorize))
-          .flatTap(value => IO(ProblemPassages.validate(window,state.carry.nonEmpty,value)))))
+    def decision(key: CheckpointKey,window: ProblemPassages.Window,state: ProblemPassages.State,index: Int,published: Boolean): IO[(ProblemPassages.Decision,Int)] =
+      decided(key,index,published)(json => (ProblemPassages.decode(window,state.carry.nonEmpty,json),0)) {
+        if(annotationContinuations) annotate(key,window,state,index).flatMap { (merged,attempt,continuations) =>
+          unit(claim,"acceptAnnotation")(archive.acceptAnnotation(claim,key,attempt,continuations,CheckpointJson.decision(merged))) *>
+            IO { if(continuations>0) { continuedWindows.incrementAndGet(); () } }.as((merged,attempt))
+        }
+        else checkpointed[(ProblemPassages.Decision,Int)](key,value => CheckpointJson.decision(value._1))(
+          annotate(key,index)(authorize => answers.observed(IndexingStage.Annotation)(problemAnnotator.annotateGuarded(claim.owner,window,state.carry,authorize))
+            .flatTap(value => IO(ProblemPassages.validate(window,state.carry.nonEmpty,value)))))
+      }
     def report(completed: Int): IO[Unit] = unit(claim,"progress") {
       Check(archive.progress(claim,completed,total),"stale-claim","indexing claim is no longer current")
     }
@@ -599,11 +619,18 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     * between windows only the passage state with its bounded carry is kept. A window whose input (source and carry) an
     * earlier run of the source accepted takes that run's decision by reference (§5.4): after an append, the windows
     * below the previous revision's last one. Its pieces the run embeds itself: an embedding part is its own run's alone,
-    * kept across the run's attempts and removed once the run has ended (IndexCheckpoints, ''What is kept''). */
+    * kept across the run's attempts and removed once the run has ended (IndexCheckpoints, ''What is kept'').
+    *
+    * Before the first window the attempt reads what its source publishes (`publishedContent`), once, and tells the
+    * read of each window's decision whether the window is of published content ([[PublishedContent.covers]]): for
+    * a job that embeds its session again under another embedding space those windows take the published decisions or
+    * fail the job, and never reach the annotation model
+    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R13). Whether the job is one, the store
+    * tells. Nothing but that value is kept of the publication. */
   private def indexWindows(claim: Claim,source: ProblemPassages.Source,total: Int,parent: Option[PublicationParent],answers: Worker.Answers): IO[Unit] = {
     val windows=new Windows(claim,total,answers)
     // A window reads its messages from the database.
-    def loop(state: ProblemPassages.State,index: Int): IO[Unit] = IO.blocking(source.next(state.nextSource)).flatMap {
+    def loop(published: Option[PublishedContent],state: ProblemPassages.State,index: Int): IO[Unit] = IO.blocking(source.next(state.nextSource)).flatMap {
       case None =>
         IO(Check(index==total,"internal","source window count changed")) *> IO {
           val decisions=windows.reusedDecisions.get
@@ -615,14 +642,14 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
       case Some(window) =>
         val input=Json.arr(window.sourceJson,state.carry.map(ProblemPassages.carryJson).getOrElse(Json.Null))
         val key=IndexCheckpoints.annotation(claim,index,input)
-        windows.decision(key,window,state,index).flatMap { (value,attempt) =>
+        windows.decision(key,window,state,index,published.exists(_.covers(window))).flatMap { (value,attempt) =>
           IO(ProblemPassages.accept(state,window,value)).handleErrorWith(_ => IO.raiseError(DomainError("internal","invalid accepted annotation state"))).flatMap { delta =>
-            windows.embed(delta,index,attempt) *> windows.report(index+1) *> loop(delta.state,index+1)
+            windows.embed(delta,index,attempt) *> windows.report(index+1) *> loop(published,delta.state,index+1)
           }
         }
     }
     val first=parent.fold(0)(_.cut.window)
-    windows.report(first) *> loop(parent.fold(ProblemPassages.State.start(claim.sessionId,claim.runId))(_.cut.state),first)
+    windows.report(first) *> unit(claim,"publishedContent")(archive.publishedContent(claim)).flatMap(loop(_,parent.fold(ProblemPassages.State.start(claim.sessionId,claim.runId))(_.cut.state),first))
   }
   /** Phase P and the switch (ingest-limits spec §5.2.4), then the retirement: of the replaced generation's search rows,
     * and of the run's own embedding parts, which nothing reads once the switch committed. The job is Complete once

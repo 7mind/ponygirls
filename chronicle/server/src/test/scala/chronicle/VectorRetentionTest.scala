@@ -906,4 +906,34 @@ final class VectorRetentionTest extends munit.FunSuite {
     assertEquals(f.published("a",session),version)
     assertEquals(f.broken,Nil)
   }}
+
+  test("U7.R16, U7.R17: a job of another embedding space publishes a root and replaces the lineage that its source published, by the switch and the retirement of every publication: afterwards every search row of the session is of the new generation and the deployment's profile; the replaced lineage's generations have no search row, no word list and no vector, and their passages, spans and chunks read as before by the view that named them; every chunk of the published generation has its vector and its search row; no retirement is left queued, and no pass named one that it left") { archive { f =>
+    // A lineage of two versions under the first profile.
+    val session=f.first("a",steady(70)); drain(f.worker)
+    f.revise("a",session,steady(140)); drain(f.worker)
+    val replaced=f.published("a",session)
+    val lineage=f.db.transaction(c => Sql.rows(c,"SELECT g.id FROM ch_generations g JOIN ch_generations p ON p.lineage=g.lineage WHERE p.id=? ORDER BY g.lineage_version",replaced)(uuid(_,1)))
+    assertEquals((lineage.size,lineage.last),(2,replaced))
+    val view=f.archive.session("a",session).view
+    val (read,held)=(reads(f,"a",session,view),lineage.map(f.chunks))
+    assert(held.flatten.nonEmpty && held.flatten.exists(_.served))
+    // The start under another embedding space, and a worker of that process whose annotation model refuses every
+    // call; its archive's retirement writes to the case's log, as the maintenance's does.
+    val changed=f.store.under(EmbeddingSpaceCases.space(f.config,"space-2"))
+    val refusing=new PublicationFixtures.Scripted(refusing=true)
+    drain(ModelFixtures.worker(new PostgresArchive(changed.db,changed.config,RevisionLayoutPolicy.production,f.log.logger),refusing,new Vectors,changed.config,logstage.IzLogger()))
+    f.retire()
+    val root=f.published("a",session)
+    assert(root!=replaced)
+    assertEquals(refusing.calls.get,0,"no annotation request")
+    assertEquals(f.db.transaction(c => Sql.one(c,"SELECT g.lineage=g.id,g.lineage_version,g.profile,(SELECT l.parent::text FROM ch_generation_lineage l WHERE l.generation=g.id) FROM ch_generations g WHERE g.id=?",root)(r =>
+      (r.getBoolean(1),r.getInt(2),r.getString(3),Option(r.getString(4))))),Some((true,0,changed.config.profile,None)),"a root of the deployment's profile")
+    assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT DISTINCT generation,profile FROM ch_search_chunks WHERE session_id=?",session)(r => (uuid(r,1),r.getString(2)))),List((root,changed.config.profile)))
+    assertEquals(lineage.map(f.chunks),held.map(_.map(_.unserved)),"the replaced lineage: no search row and no vector, the texts as they were")
+    assertEquals(f.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_search_words w JOIN ch_chunks ch ON ch.id=w.id JOIN ch_generations g ON g.id=ch.generation WHERE g.lineage=(SELECT lineage FROM ch_generations WHERE id=?)",replaced)(_.getInt(1))),Some(0),"no word list of the replaced lineage")
+    assertEquals(reads(f,"a",session,view),read,"the replaced publication reads as before by its view")
+    val pieces=f.chunks(root)
+    assertEquals((pieces.size,pieces.forall(_.served)),(140,true),"every chunk of the published generation has its vector and its search row")
+    assertEquals((f.queued,f.broken,f.warnings),(f.nothingQueued,Nil,Nil))
+  }}
 }

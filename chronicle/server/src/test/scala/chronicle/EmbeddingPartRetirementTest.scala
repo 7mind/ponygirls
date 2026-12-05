@@ -107,6 +107,32 @@ abstract class EmbeddingPartRetirementContract(adapter: StoreAdapter) extends mu
     assertEquals(List(failed,unfinished).map(receipt => accepted(receipt.jobId)),List((2,5),(2,5)),"the start removes no accepted work itself")
     removal()
     assertEquals(List(failed,unfinished).map(receipt => accepted(receipt.jobId)),List((2,0),(2,0)))
+    // U7.R14, U7.R30: the removal took the embedding parts of the run that the session's new job continues and none
+    // of its decisions. That job takes the two decisions which the ended run had accepted, asks the annotation model
+    // for the other two windows, and embeds every part itself.
+    def taken(from: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = Map((IndexingStage.Annotation,0,0)->(from,0,0),(IndexingStage.Annotation,1,0)->(from,1,0))
+    val next=ModelFixtures.worker(changed.archive,annotator,vectors,changed.config,new WorkerLog().logger)
+    assertEquals(calls(assert(next.once.unsafeRunSync(),"no job to claim")),(2,13))
+    val embedding=EmbeddingSpaceJobCases.job(changed,unfinished.sessionId)
+    assertEquals((changed.job(embedding).state,changed.references(embedding)),(JobState.Complete,taken(unfinished.jobId)))
+    // The failure that the start carried: once its owner retries it, it takes what the failed run had accepted alike.
+    val carried=EmbeddingSpaceJobCases.job(changed,failed.sessionId)
+    changed.retry(carried)
+    assertEquals(calls(assert(next.once.unsafeRunSync(),"no job to claim")),(2,13))
+    assertEquals((changed.job(carried).state,changed.references(carried)),(JobState.Complete,taken(failed.jobId)))
+  }}
+
+  test("N12: a job that embeds a session again under another embedding space reads no embedding part of the run that it continues: it embeds every piece itself and records no reference to a part, and that run's parts stay as they were until the removal takes them") { scene { s => import s.*
+    val unfinished=ingested(messages(0,202)); stoppedAtSixthPart(unfinished.jobId)
+    val changed=store.under(EmbeddingSpaceCases.space(config,"space-2"))
+    assertEquals(accepted(unfinished.jobId),(2,5))
+    val next=ModelFixtures.worker(changed.archive,annotator,vectors,changed.config,new WorkerLog().logger)
+    assertEquals(calls(assert(next.once.unsafeRunSync(),"no job to claim")),(2,13),"the two windows that the ended run had not decided, and every embedding part")
+    val embedding=EmbeddingSpaceJobCases.job(changed,unfinished.sessionId)
+    assertEquals((changed.job(embedding).state,changed.references(embedding).keySet.map(_._1)),(JobState.Complete,Set(IndexingStage.Annotation)))
+    assertEquals(accepted(unfinished.jobId),(2,5),"the parts of the ended run were not touched")
+    removal()
+    assertEquals(accepted(unfinished.jobId),(2,0))
   }}
 
   for(stopped <- List("among its windows","in its publication, whose staged generation the maintenance removes meanwhile"))
@@ -737,6 +763,15 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
   /** The index of the embedding parts in the schema where the connections of `db` make their relations: whether it is
     * valid, and none where that schema has none. */
   private def own(db: Database): Option[Boolean] = db.transaction(c => Sql.one(c,"SELECT i.indisvalid FROM pg_index i JOIN pg_class r ON r.oid=i.indexrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()",Database.embeddingPartIndex)(_.getBoolean(1)))
+
+  test("N12: where a second embedding space is registered the lookup still refuses an embedding key that carries a content hash, and the read of a window's decision refuses an embedding key") { database(Fixtures.config()) { (s,db) => import s.*
+    val changed=store.under(EmbeddingSpaceCases.space(config,"space-2"))
+    changed.archive.ingest("a",request(messages(0,3)))
+    val taken=ArchiveStateFixtures.claim(changed,"a")
+    val key=IndexCheckpoints.key(taken,IndexingStage.Embedding,0,0,"embedding-part-retirement",Json.fromString("one batch"))
+    assertEquals(intercept[DomainError](changed.archive.windowWork(taken,key.copy(contentHash=Some(IndexCheckpoints.hash(Json.fromString("one batch of texts")))))).code,"internal")
+    assertEquals(intercept[DomainError](changed.archive.windowDecision(taken,key,false)).code,"internal")
+  }}
 
   test("the gate looks where the start builds: an own table above the bound without its index refuses the start, naming its size, although the search path has another archive's valid index of the name behind it") { database(Fixtures.config()) { (s,db) => import s.*
     assertEquals((index(db),count(db,"SELECT pg_relation_size('public.ch_index_checkpoints')::int")),(Some(built),0),"the other archive: its index valid, its table empty")
