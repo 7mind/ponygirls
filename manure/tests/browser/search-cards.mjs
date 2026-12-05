@@ -208,7 +208,8 @@ if (input.stage === "provider") {
     assert.equal(facts[0], id);
     assert.match(facts[1], new RegExp(`^${input.showcase.files} files · \\d+ B$`));
     assert.match(facts[2], new RegExp(`^created \\w{3} \\d{1,2} by ${input.userId}$`));
-    assert.equal(facts[3], "never expires");
+    assert.equal(facts[3], `expires in ${input.showcase.expiresInDays} days`, "a time in words");
+    assert.match(await card.locator(".result-card-facts > span").nth(3).getAttribute("title"), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/, "the exact expiry is in the title");
     assert.match(await card.locator(".result-card-facts > span").nth(2).getAttribute("title"), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/, "the exact creation time is in the title");
     assert.deepEqual(await card.locator(".tag-list .chip").allTextContents(), input.showcase.tags);
     assert.equal(await card.locator(".result-card-provenance").textContent(), `${input.showcase.hostname} · ${input.showcase.projectPath}`);
@@ -222,6 +223,13 @@ if (input.stage === "provider") {
     const plain = cards(page).filter({ has: page.getByRole("link", { name: "cardfix-00 hayneedle", exact: true }) });
     assert.deepEqual(await plain.locator(".tag-list .chip").allTextContents(), ["cardfix"]);
     assert.equal(await plain.locator(".result-card-provenance").count(), 0);
+    assert.equal(await plain.locator(".result-card-facts > span").nth(3).textContent(), "never expires");
+    // The mark and the words of an expired artifact, which only expired:true lists.
+    await apply(page, "search", "expired:true tag:cardfix-expired");
+    await cardCount(page, 1);
+    assert.equal(await cards(page).locator(".result-card-title").textContent(), "cardfix-expired");
+    assert.equal(await cards(page).locator(".status").textContent(), "Expired");
+    assert.match(await cards(page).locator(".result-card-facts > span").nth(3).textContent(), /^expired \d+ minutes? ago$/);
     // The marks of an unfinished upload.
     await apply(page, "search", "state:uploading");
     await cardCount(page, 1);
@@ -392,17 +400,7 @@ if (input.stage === "provider") {
     await open();
     await page.locator("#detail-viewbar").getByRole("link", { name: "Back to search", exact: true }).click();
     await restored("after the page's back control");
-    // A reloaded artifact page has no origin: it belongs to Artifacts.
-    await open();
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await settled(page, "artifact page after reload", page.waitForFunction((id) => document.querySelector("#detail-list").textContent.includes(id), target));
-    assert.equal(await page.getByRole("navigation", { name: "Main navigation" }).locator('[aria-current="page"]').textContent(), "Artifacts");
-    assert.equal(await page.locator("#detail-back-button").textContent(), "Artifacts");
-    await page.locator("#detail-viewbar").getByRole("link", { name: "Back to artifacts", exact: true }).click();
-    await onRoute(page, "artifacts", LISTED);
-    await page.locator('[data-view="catalogue"]').waitFor({ state: "visible" });
     // Ranked cards come back without another search.
-    await openSearch(page);
     await apply(page, "search", "hayneedle");
     await cardCount(page, PUBLISHED);
     const ranked = (await searches(page)).length;
@@ -456,6 +454,19 @@ if (input.stage === "provider") {
   });
 
   await check("the switch carries the applied expression character for character and never a draft; each navigation entry keeps its own expression", async (page) => {
+    // The list's field shows an applied expression in its serialised spelling; the cards show that same string.
+    await query(page).fill("tag:cardfix access:public");
+    await query(page).press("Enter");
+    await statusIs(page, /^All 10 artifacts loaded$/);
+    assert.equal(await query(page).inputValue(), "access:public tag:cardfix");
+    await presentation(page, "Cards").click();
+    await onRoute(page, "search", "access:public tag:cardfix");
+    await cardCount(page, 10);
+    assert.equal(await query(page).inputValue(), "access:public tag:cardfix");
+    await presentation(page, "List").click();
+    await onRoute(page, "artifacts", "access:public tag:cardfix");
+    await statusIs(page, /^All 10 artifacts loaded$/);
+    assert.equal(await query(page).inputValue(), "access:public tag:cardfix");
     // Quotes, characters an address must encode, and text beyond the Basic Multilingual Plane.
     const spelled = 'mode:catalogue tag:"a b" hostname:h&x=1 project:"/w#y %z+q?" text:"q \\"x\\" ü 🦄\\\\"';
     await query(page).fill(spelled);
@@ -502,6 +513,116 @@ if (input.stage === "provider") {
     await cardCount(page, PAGE);
     assert.equal(await query(page).inputValue(), "tag:cardfix");
     assert.equal((await sent(page)).length, reads, "returning to a view's own expression shows its cards again without a request");
+  });
+
+  await check("an expression that is not empty but compiles to the defaults is the whole catalogue in Search, never the idle state: applied, by address, after a reload and Back", async (page) => {
+    const whole = "mode:catalogue";
+    const listed = async (label) => {
+      await searchView(page);
+      await cardCount(page, PAGE);
+      assert.equal(await page.getByRole("heading", { name: IDLE_HEADING, exact: true }).isVisible(), false, `not idle ${label}`);
+      assert.equal(await statusText(page), `${PAGE} loaded · more available`);
+      assert.equal(await summaryText(page), "Sorted by Created ↓");
+      assert.equal(await query(page).inputValue(), whole, `the field holds the catalogue as an expression ${label}`);
+    };
+    await openSearch(page);
+    await query(page).fill("sort:created_at");
+    await query(page).press("Enter");
+    await onRoute(page, "search", whole);
+    await listed("after applying sort:created_at");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await listed("after a reload");
+    await apply(page, "search", "state:uploading");
+    await cardCount(page, 1);
+    await page.goBack();
+    await onRoute(page, "search", whole);
+    await listed("after Back");
+    // The same expressions as an address a reader wrote.
+    for (const written of ["sort:created_at", "expired:false direction:desc"]) {
+      await page.goto(input.base + "/#/search?query=" + encodeURIComponent(written), { waitUntil: "domcontentloaded" });
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await listed(`at the address of ${written}`);
+    }
+    // The list entered by the switch shows that string too.
+    await presentation(page, "List").click();
+    await onRoute(page, "artifacts", whole);
+    await statusIs(page, new RegExp(`^${PAGE} loaded · more available$`));
+    assert.equal(await query(page).inputValue(), whole);
+  });
+
+  await check("an artifact page keeps the view it was opened from with its history entry: Back, its back control and a reload return there, and neither view's expression changes the other's", async (page, context) => {
+    const X = "tag:cardfix", Y = "access:public tag:cardfix";
+    const current = () => page.getByRole("navigation", { name: "Main navigation" }).locator('[aria-current="page"]').textContent();
+    const remembered = async (label) => new URLSearchParams((await nav(page, label).getAttribute("href")).split("?")[1]).get("query");
+    const shown = (id) => settled(page, "artifact page", page.waitForFunction((wanted) => !document.querySelector("#detail-section").hidden &&
+      document.querySelector("#detail-list").textContent.includes(wanted), id));
+    await apply(page, "artifacts", Y);
+    await statusIs(page, /^All 10 artifacts loaded$/);
+    await openSearch(page);
+    await apply(page, "search", X);
+    await cardCount(page, PAGE);
+    // From a card, to Artifacts by its navigation entry, and Back.
+    const card = await cards(page).nth(3).getAttribute("data-artifact-id");
+    await page.locator(`#result-cards a[data-action=details][data-artifact-id="${card}"]`).click();
+    await shown(card);
+    await nav(page, "Artifacts").click();
+    await onRoute(page, "artifacts", Y);
+    await statusIs(page, /^All 10 artifacts loaded$/);
+    const reads = (await sent(page)).length;
+    await page.goBack();
+    await shown(card);
+    assert.equal(await current(), "Search", "Back shows the artifact page of Search");
+    assert.equal(await page.locator("#detail-back-button").textContent(), "Search");
+    assert.equal(await remembered("Artifacts"), Y, "the artifact's expression is not Artifacts' own");
+    await page.locator("#detail-viewbar").getByRole("link", { name: "Back to search", exact: true }).click();
+    await onRoute(page, "search", X);
+    await cardCount(page, PAGE);
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.artifactId), card, "focus returns to the card");
+    assert.equal((await sent(page)).length, reads, "the cards of X are shown again without a request");
+    assert.equal(await remembered("Artifacts"), Y);
+    // The same from a row of the list.
+    await nav(page, "Artifacts").click();
+    await onRoute(page, "artifacts", Y);
+    await statusIs(page, /^All 10 artifacts loaded$/);
+    const row = await rows(page).nth(2).getAttribute("data-artifact-id");
+    await page.locator(`#artifact-list a[data-action=details][data-artifact-id="${row}"]`).click();
+    await shown(row);
+    assert.equal(await current(), "Artifacts");
+    await nav(page, "Search").click();
+    await onRoute(page, "search", X);
+    await cardCount(page, PAGE);
+    await page.goBack();
+    await shown(row);
+    assert.equal(await current(), "Artifacts", "Back shows the artifact page of Artifacts");
+    assert.equal(await page.locator("#detail-back-button").textContent(), "Artifacts");
+    assert.equal(await remembered("Search"), X, "the artifact's expression is not Search's own");
+    await page.locator("#detail-viewbar").getByRole("link", { name: "Back to artifacts", exact: true }).click();
+    await onRoute(page, "artifacts", Y);
+    await statusIs(page, /^All 10 artifacts loaded$/);
+    assert.equal(await rows(page).count(), 10);
+    assert.equal(await remembered("Search"), X);
+    // A reload keeps the origin, also after the page replaced its own entry for an open folder.
+    await nav(page, "Search").click();
+    await onRoute(page, "search", X);
+    await cardCount(page, PAGE);
+    const showcase = await cards(page).filter({ has: page.getByRole("link", { name: input.showcase.name, exact: true }) }).getAttribute("data-artifact-id");
+    await page.locator(`#result-cards a[data-action=details][data-artifact-id="${showcase}"]`).click();
+    await shown(showcase);
+    await page.locator('#detail-section a[data-folder="catalogue"]').first().click();
+    await settled(page, "folder in the address", page.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("path") === "catalogue"));
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await shown(showcase);
+    assert.equal(await current(), "Search", "a reloaded artifact page keeps its origin");
+    assert.equal(await page.locator("#detail-back-button").textContent(), "Search");
+    await page.locator("#detail-viewbar").getByRole("link", { name: "Back to search", exact: true }).click();
+    await onRoute(page, "search", X);
+    await cardCount(page, PAGE);
+    // The same address opened afresh has no origin: it belongs to Artifacts.
+    const tab = await context.newPage();
+    await tab.goto(`${input.base}/#/artifact/${showcase}?query=${encodeURIComponent(X)}`, { waitUntil: "domcontentloaded" });
+    await settled(tab, "artifact page in a new tab", tab.waitForFunction((wanted) => document.querySelector("#detail-list").textContent.includes(wanted), showcase));
+    assert.equal(await tab.getByRole("navigation", { name: "Main navigation" }).locator('[aria-current="page"]').textContent(), "Artifacts");
+    assert.equal(await tab.locator("#detail-back-button").textContent(), "Artifacts");
   });
 
   await check("the view bar holds the switch without horizontal overflow at 1440 px and at 390 px, in both views", async (page) => {

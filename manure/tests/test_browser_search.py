@@ -25,8 +25,9 @@ RECORDS = 30
 MAX_LIST_LIMIT = 40
 INDEXING_DEADLINE_S = 120
 SHOWCASE_NAME = '<img src=x onerror=alert(1)> hayneedle showcase'
+SHOWCASE_EXPIRES_IN_DAYS = 12
 SHOWCASE = {'name': SHOWCASE_NAME, 'tags': ['cardfix', 'hayneedle-tag', 'Release'], 'hostname': 'hayneedle-host',
-            'projectPath': '/work/hayneedle', 'files': 2}
+            'projectPath': '/work/hayneedle', 'files': 2, 'expiresInDays': SHOWCASE_EXPIRES_IN_DAYS}
 QUERY_PREFIX = 'query: '
 
 
@@ -56,9 +57,9 @@ class Fixture:
             self.close()
             raise
 
-    def upload(self, name, kind, visibility, files, *, tags, hostname, project_path, publish):
+    def upload(self, name, kind, visibility, files, *, tags, hostname, project_path, expires_in_s, publish):
         entries = [{'kind': 'file', 'path': path, 'size': len(blob), 'sha256': hashlib.sha256(blob).hexdigest()} for path, blob in sorted(files.items())]
-        artifact = self.client.init_upload(name, kind, visibility, entries, tags=tags, hostname=hostname, project_path=project_path)['artifact_id']
+        artifact = self.client.init_upload(name, kind, visibility, entries, expires_in_s, tags=tags, hostname=hostname, project_path=project_path)['artifact_id']
         if publish:
             for path, blob in sorted(files.items()):
                 self.client.put_chunk(artifact, path, 0, blob)
@@ -103,12 +104,18 @@ class SearchCardsTests(unittest.TestCase):
         cls.addClassCleanup(cls.fix.close)
         for index in range(RECORDS):
             cls.fix.upload(f'cardfix-{index:02} hayneedle', 'file', ('internal', 'external', 'public')[index % 3], {'note.txt': b'x'},
-                           tags=['cardfix'], hostname=None, project_path=None, publish=True)
+                           tags=['cardfix'], hostname=None, project_path=None, expires_in_s=None, publish=True)
         cls.fix.upload(SHOWCASE_NAME, 'dir', 'external', {'catalogue/hayneedle.bin': b'synthetic', 'docs/readme.md': b'# synthetic\n'},
-                       tags=SHOWCASE['tags'], hostname=SHOWCASE['hostname'], project_path=SHOWCASE['projectPath'], publish=True)
+                       tags=SHOWCASE['tags'], hostname=SHOWCASE['hostname'], project_path=SHOWCASE['projectPath'],
+                       expires_in_s=SHOWCASE_EXPIRES_IN_DAYS * 86400, publish=True)
         # Unfinished, with a tag, a hostname and a project path far wider than a narrow window.
         cls.fix.upload('cardfix-unfinished', 'file', 'internal', {'note.txt': b'x'}, tags=['cardfix-unfinished', 't' * 120],
-                       hostname='h' * 200, project_path='/' + 'p' * 300, publish=False)
+                       hostname='h' * 200, project_path='/' + 'p' * 300, expires_in_s=None, publish=False)
+        # Published and indexed like the others, then past its expiry: only expired:true lists it.
+        expired = cls.fix.upload('cardfix-expired', 'file', 'internal', {'note.txt': b'x'}, tags=['cardfix-expired'], hostname=None, project_path=None,
+                                 expires_in_s=None, publish=True)
+        cls.await_indexed(RECORDS + 2)
+        cls.fix.database.set_artifact_expiry(expired, int(time.time()) - 1)
         cls.await_indexed(RECORDS + 1)
 
     @classmethod
@@ -140,7 +147,7 @@ class SearchCardsTests(unittest.TestCase):
 
     def test_search_view_with_the_provider_available(self):
         before = self.query_calls()
-        report = self.run_stage(self.fix, 'provider', 9)
+        report = self.run_stage(self.fix, 'provider', 11)
         # The provider embedded a query only for a Search the browser sent in a semantic or hybrid mode: nothing reached it
         # for an address, a draft, a restored view or a lexical request.
         embedded = sum(check['embeddedSearches'] for check in report)
@@ -158,14 +165,15 @@ class SearchCardsTests(unittest.TestCase):
         self.addCleanup(self.await_indexed, RECORDS + 1)
         self.model.fail_documents = True
         self.addCleanup(setattr, self.model, 'fail_documents', False)
-        item = self.fix.upload('unindexed-item', 'file', 'internal', {'unindexed.txt': b'unindexed'}, tags=[], hostname=None, project_path=None, publish=True)
+        item = self.fix.upload('unindexed-item', 'file', 'internal', {'unindexed.txt': b'unindexed'}, tags=[], hostname=None, project_path=None,
+                               expires_in_s=None, publish=True)
         self.addCleanup(self.fix.client.delete, item)
         self.run_stage(self.fix, 'pending', 1)
 
     def test_without_a_provider_an_explicit_mode_is_refused_and_text_runs_lexically(self):
         fixture = Fixture(None)
         self.addCleanup(fixture.close)
-        fixture.upload('lexical hayneedle', 'file', 'internal', {'note.txt': b'x'}, tags=[], hostname=None, project_path=None, publish=True)
+        fixture.upload('lexical hayneedle', 'file', 'internal', {'note.txt': b'x'}, tags=[], hostname=None, project_path=None, expires_in_s=None, publish=True)
         self.run_stage(fixture, 'no-provider', 1)
 
 
