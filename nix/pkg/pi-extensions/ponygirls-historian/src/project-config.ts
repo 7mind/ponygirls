@@ -43,6 +43,7 @@ export interface ProjectOverrides {
   enabled?: boolean;
   model?: WorkerModel;
   focus?: string;
+  upload?: boolean;
 }
 
 export interface ProjectDocument extends ProjectOverrides {
@@ -58,7 +59,8 @@ export interface ProjectSnapshot {
   document: ProjectDocument | null;
 }
 
-export type ProjectChange =
+/** A change of what capture depends on. */
+export type CaptureChange =
   | { key: 'enabled'; op: 'set'; value: boolean }
   | { key: 'model'; op: 'set'; value: WorkerModel }
   | { key: 'focus'; op: 'set'; value: string }
@@ -66,6 +68,27 @@ export type ProjectChange =
       key: 'enabled' | 'model' | 'focus';
       op: 'inherit';
     };
+
+/** A change of the switch for Chronicle summary uploads. */
+export type UploadChange =
+  | { key: 'upload'; op: 'set'; value: boolean }
+  | { key: 'upload'; op: 'inherit' };
+
+export type ProjectChange = CaptureChange | UploadChange;
+
+export function isUploadChange(
+  change: ProjectChange,
+): change is UploadChange {
+  return change.key === 'upload';
+}
+
+const CHANGE_KEYS = ['enabled', 'model', 'focus', 'upload'] as const;
+
+/** The upload switch of a scope narrower than the global one. */
+export interface ScopedUpload {
+  enabled: boolean;
+  source: 'project' | 'session';
+}
 
 export interface ScopedConfiguration
   extends Omit<
@@ -76,6 +99,8 @@ export interface ScopedConfiguration
   modelSource: 'global' | 'project' | 'session';
   modelOrigin: ConfigurationSource;
   focusSource: ConfigurationSource;
+  /** The upload switch of the session, else of the trusted project; null where neither holds one and the global one decides. */
+  scopedUpload: ScopedUpload | null;
   projectSnapshot: ProjectSnapshot;
   boundaryKey: string;
 }
@@ -105,9 +130,9 @@ function nextProjectToken(clock: ProjectClock): string {
   return token(clock.token());
 }
 
-function boolean(value: unknown): boolean {
+function boolean(value: unknown, name: 'enabled' | 'upload'): boolean {
   if (typeof value !== 'boolean') {
-    throw new Error('Historian enabled must be boolean');
+    throw new Error(`Historian ${name} must be boolean`);
   }
   return value;
 }
@@ -121,6 +146,7 @@ export function validateProjectDocument(
     'enabled',
     'model',
     'focus',
+    'upload',
     'enabledGeneration',
     'revision',
   ]);
@@ -134,7 +160,7 @@ export function validateProjectDocument(
     revision: token(value.revision),
   };
   if (Object.hasOwn(value, 'enabled')) {
-    result.enabled = boolean(value.enabled);
+    result.enabled = boolean(value.enabled, 'enabled');
   }
   if (Object.hasOwn(value, 'model')) {
     result.model = parseModel(value.model);
@@ -142,48 +168,48 @@ export function validateProjectDocument(
   if (Object.hasOwn(value, 'focus')) {
     result.focus = text(value.focus, 'focus', 4000);
   }
+  if (Object.hasOwn(value, 'upload')) {
+    result.upload = boolean(value.upload, 'upload');
+  }
   return result;
 }
 
 export function validateProjectChanges(
   raw: unknown,
 ): readonly ProjectChange[] {
-  if (!Array.isArray(raw) || raw.length > 3) {
+  if (!Array.isArray(raw) || raw.length > CHANGE_KEYS.length) {
     throw new Error('Invalid Historian project changes');
   }
 
   const seen = new Set<string>();
   return raw.map((item): ProjectChange => {
     const value = object(item);
-    if (
-      value.key !== 'enabled' &&
-      value.key !== 'model' &&
-      value.key !== 'focus'
-    ) {
+    const key = CHANGE_KEYS.find(known => known === value.key);
+    if (key === undefined) {
       throw new Error('Invalid Historian project field');
     }
-    if (seen.has(value.key)) {
+    if (seen.has(key)) {
       throw new Error('Duplicate Historian project field');
     }
-    seen.add(value.key);
+    seen.add(key);
 
     if (value.op === 'inherit') {
       keys(value, ['key', 'op']);
-      return { key: value.key, op: 'inherit' };
+      return { key, op: 'inherit' };
     }
     if (value.op !== 'set') {
       throw new Error('Invalid Historian project operation');
     }
     keys(value, ['key', 'op', 'value']);
 
-    if (value.key === 'enabled') {
+    if (key === 'enabled' || key === 'upload') {
       return {
-        key: 'enabled',
+        key,
         op: 'set',
-        value: boolean(value.value),
+        value: boolean(value.value, key),
       };
     }
-    if (value.key === 'model') {
+    if (key === 'model') {
       return {
         key: 'model',
         op: 'set',
@@ -211,6 +237,9 @@ export function projectOverrides(
   if (document?.focus !== undefined) {
     result.focus = document.focus;
   }
+  if (document?.upload !== undefined) {
+    result.upload = document.upload;
+  }
   return result;
 }
 
@@ -236,8 +265,10 @@ export function changedProject(
       after.enabled = change.value;
     } else if (change.key === 'model') {
       after.model = change.value;
-    } else {
+    } else if (change.key === 'focus') {
       after.focus = change.value;
+    } else {
+      after.upload = change.value;
     }
   }
 
@@ -410,7 +441,22 @@ export function scopedConfiguration(
       ? defaults.enabledGeneration
       : null;
 
+  const scopedUpload: ScopedUpload | null =
+    session.upload !== null
+      ? { enabled: session.upload, source: 'session' }
+      : project.upload !== undefined
+        ? { enabled: project.upload, source: 'project' }
+        : null;
+
   const revisions = session.revisions;
+
+  // What capture depends on. Of the project file that is its identity, its trust and, where the project decides
+  // enablement, the token of that enablement. The upload switch is no part of it: neither its value in any scope,
+  // nor the revision token that every write of the project file renews, nor the position of its session record.
+  const projectEnabledGeneration =
+    enabledSource === 'project' && projectSnapshot.document !== null
+      ? projectSnapshot.document.enabledGeneration
+      : null;
 
   const boundaryKey = JSON.stringify([
     sessionId,
@@ -422,7 +468,8 @@ export function scopedConfiguration(
     modelOrigin,
     focus,
     focusSource,
-    projectSnapshot,
+    [projectSnapshot.project, projectSnapshot.target, projectSnapshot.trusted],
+    projectEnabledGeneration,
     revisions,
   ]);
 
@@ -436,6 +483,7 @@ export function scopedConfiguration(
     enabledGeneration,
     modelOrigin,
     focusSource,
+    scopedUpload,
     projectSnapshot,
     boundaryKey,
   };

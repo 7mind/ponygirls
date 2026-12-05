@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { sessionEnabled, sessionSetting } from '@ponygirls/pi-settings';
-import { DEFAULT_FOCUS, ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, effectivePreferences,
+import { DEFAULT_FOCUS, ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, UPLOAD_TYPE, effectivePreferences,
   sessionFocus, sessionModel } from '../src/preferences.ts';
 import { JournalEntries } from '../src/journal-entries.ts';
 import { SessionSettingsReader } from '../src/session-settings.ts';
@@ -31,6 +31,7 @@ function scanned(entries, sessionId) {
     enabled: sessionEnabled(entries, sessionId, ENABLED_TYPE), enabledRevision,
     model: sessionSetting(entries, sessionId, MODEL_TYPE, sessionModel),
     focus: sessionSetting(entries, sessionId, FOCUS_TYPE, sessionFocus),
+    upload: sessionEnabled(entries, sessionId, UPLOAD_TYPE),
     revisions: [...revisions].sort(([left], [right]) => left.localeCompare(right)),
   };
 }
@@ -44,7 +45,7 @@ test('the incremental reader agrees with the scan of the whole journal after eve
   j.setting(ENABLED_TYPE, { enabled: true }); agree('enabled');
   j.setting(MODEL_TYPE, { model: a }); j.setting(FOCUS_TYPE, { focus: 'Experiments only' }); j.setting(LEGACY_CONSENT_TYPE, { model: a });
   agree('two records and a consent record of an earlier build appended between two reads');
-  const settled = { enabled: true, enabledRevision: 2, model: a, focus: 'Experiments only', revisions: [[ENABLED_TYPE, 2], [FOCUS_TYPE, 4], [MODEL_TYPE, 3]] };
+  const settled = { enabled: true, enabledRevision: 2, model: a, focus: 'Experiments only', upload: null, revisions: [[ENABLED_TYPE, 2], [FOCUS_TYPE, 4], [MODEL_TYPE, 3]] };
   assert.deepEqual(reader.read(j.source), settled);
   j.setting(LEGACY_CONSENT_TYPE, { model: null }); j.setting(LEGACY_CONSENT_TYPE, {}); j.setting(LEGACY_CONSENT_TYPE, { model: 'no model' });
   j.record(LEGACY_CONSENT_TYPE, 'text'); j.record(LEGACY_CONSENT_TYPE, [{ sessionId: 'root' }]); j.record(LEGACY_CONSENT_TYPE, {});
@@ -55,6 +56,13 @@ test('the incremental reader agrees with the scan of the whole journal after eve
   j.setting(MODEL_TYPE, { model: null }); agree('an explicit null replaces the model and still moves its revision');
   j.setting(ENABLED_TYPE, { enabled: null }); agree('an explicit inherit keeps the position of its record');
   j.setting(FOCUS_TYPE, { focus: null }); agree('an explicit null focus');
+  j.setting(UPLOAD_TYPE, { enabled: true }); agree('the upload switch');
+  assert.deepEqual([reader.read(j.source).upload, reader.read(j.source).revisions.map(([customType]) => customType)], [true, [ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE]],
+    'its record has no revision: its position is no part of what capture observes');
+  j.record(UPLOAD_TYPE, { version: 1, sessionId: 'foreign', enabled: false }); agree('the upload record of another session is skipped');
+  j.setting(UPLOAD_TYPE, { enabled: null }); agree('an explicit inherit of the upload switch');
+  j.setting(UPLOAD_TYPE, { enabled: 'yes' }); agree('an invalid upload record is a fault');
+  j.setting(UPLOAD_TYPE, { enabled: false }); agree('repaired by a later record of its type');
 
   j.record(MODEL_TYPE, { version: 2, sessionId: 'root', model: a });
   assert.throws(() => reader.read(j.source)); agree('the newest model record of this session has another version');
@@ -99,8 +107,9 @@ test('the reader agrees with the scan after every step of a generated journal', 
     [MODEL_TYPE]: { valid: [{ model: a }, { model: b }, { model: null }], invalid: [{ model: { provider: '', id: 'a', thinking: 'off' } }, {}] },
     [FOCUS_TYPE]: { valid: [{ focus: 'First' }, { focus: 'Second' }, { focus: null }], invalid: [{ focus: '' }, { focus: 7 }] },
     [LEGACY_CONSENT_TYPE]: { valid: [{ model: a }, { model: b }, { model: null }], invalid: [{ model: 'a' }, {}] },
+    [UPLOAD_TYPE]: { valid: [{ enabled: true }, { enabled: false }, { enabled: null }], invalid: [{ enabled: 1 }, {}] },
   };
-  const GENERATED = [...TYPES, LEGACY_CONSENT_TYPE];
+  const GENERATED = [...TYPES, LEGACY_CONSENT_TYPE, UPLOAD_TYPE];
   const j = countedJournal('root'); let reader = new SessionSettingsReader(), faults = 0, restarts = 0, values = 0;
   for (let step = 0; step < 4000; step++) {
     const customType = GENERATED[below(GENERATED.length)], kind = below(100);

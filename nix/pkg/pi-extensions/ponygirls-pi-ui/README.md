@@ -15,6 +15,9 @@ Layout, wording, key-hint and command-line rules shared by all tools are in
   cancels unsaved drafts. Other scopes' drafts survive a successful scope Apply.
 - The panel shows explicit overrides, inherited values and effective origins.
   Untrusted project scope cannot be changed.
+- Under the rows the panel says where the selected tab is stored (`Applies to this
+  session only.`, `Saved to …`). A field that names its own storage target for
+  that scope replaces the line while its row is selected.
 - Mouse handling uses allocated layout height and current scroll position, including
   the first frame and resize. It participates in the host's press/release/click flow.
 

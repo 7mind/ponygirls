@@ -39,6 +39,7 @@ function chronicleValue(chronicle: HistorianChronicleStatus): FactSegment[] {
   if (chronicle.kind === 'unavailable') return [{ text: 'upload unavailable', state: 'error' }, { text: 'invalid settings', state: 'error' }];
   const upload = `upload ${chronicle.enabled ? 'on' : 'off'}`;
   const value: FactSegment[] = chronicle.endpoint === '' ? [{ text: upload }, { text: 'no destination' }] : [{ text: `${upload} → ${new URL(chronicle.endpoint).host}` }];
+  if (chronicle.source !== 'global') value.push({ text: chronicle.source === 'default' ? 'default' : `${chronicle.source} setting` });
   value.push(chronicle.uploading ? { text: 'uploading', state: 'running' } : { text: 'idle' });
   const queue = chronicle.queue;
   if (queue === null) return [...value, { text: 'queue unknown' }];
