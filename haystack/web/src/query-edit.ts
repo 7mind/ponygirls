@@ -4,7 +4,7 @@ const MAX_QUERY = 4096;
 /** Values written without quotes, as the server spells them in completions. */
 const BARE_VALUE = /^[A-Za-z0-9._~-]+$/;
 /**
- * What separates the terms of an expression: the white space of the server's lexer, and nothing else. ECMAScript's `\s`
+ * The white space of the server's lexer, which separates the tokens of an expression, and no other. ECMAScript's `\s`
  * has more (U+00A0 among them), which the server reads as part of a token: `tag:x<U+00A0>mode:lexical` is one tag value
  * there. Every edit and the completion's token use this one predicate.
  */
@@ -84,23 +84,103 @@ export function filterTerm(field: string, value: string): string {
 /** A top-level term and its place in the expression (UTF-16 offsets, the end exclusive). */
 interface Term { readonly text: string; readonly start: number; readonly end: number }
 
-/** Top-level terms of an expression: the lexer's white space outside JSON strings, parentheses and brackets separates them. */
+/** A token as the server's lexer cuts it (UTF-16 offsets, the end exclusive). */
+type TokenKind = "lparen" | "rparen" | "lbracket" | "rbracket" | "comma" | "colon" | "minus" | "op" | "quoted" | "word";
+interface Token { readonly kind: TokenKind; readonly start: number; readonly end: number }
+const PUNCTUATION: ReadonlyMap<string, TokenKind> = new Map([["(", "lparen"], [")", "rparen"], ["[", "lbracket"], ["]", "rbracket"], [",", "comma"], [":", "colon"], ["-", "minus"]]);
+const COMPARISON_START = "=<>!";
+/** Where the lexer ends a word: at its white space and at ten characters more. */
+const WORD_END = ' \t\n\r()"[],=<>!';
+
+/**
+ * The tokens of an expression: a port of the server's `Lexer.lex`, line by line
+ * (haystack/server/src/main/scala/haystack/query/Parser.scala, lines 20 to 51 at cff132175; the numbers below are its).
+ * It differs in one thing: where the lexer refuses the expression (a lone `!`, a string that is not closed or is no JSON
+ * string) the port yields the token it was reading, because an edit keeps every character of a draft.
+ */
+function tokensOf(query: string): Token[] {
+  const tokens: Token[] = [];
+  let i = 0;
+  while (i < query.length) {
+    const start = i, c = query[i]!;
+    const punctuation = PUNCTUATION.get(c);
+    if (lexerSpace(c)) i++;                                                                   // 25
+    else if (punctuation !== undefined) { i++; tokens.push({ kind: punctuation, start, end: i }); }   // 20, 26
+    else if (COMPARISON_START.includes(c)) {                                                  // 27
+      i++;
+      if (i < query.length && query[i] === "=" && c !== "=") i++;                             // 29
+      tokens.push({ kind: "op", start, end: i });                                             // 31; 30 refuses a lone `!`
+    } else if (c === '"') {                                                                   // 32
+      i++;
+      let escaped = false, closed = false;
+      while (i < query.length && !closed) {                                                   // 36
+        const d = query[i]!;
+        if (!escaped && d === '"') closed = true;                                             // 38
+        escaped = !escaped && d === "\\";                                                     // 39
+        i++;
+      }
+      tokens.push({ kind: "quoted", start, end: i });                                         // 44; 42 and 45 refuse the string
+    } else {
+      while (i < query.length && !WORD_END.includes(query[i]!)) i++;                          // 21, 49
+      tokens.push({ kind: "word", start, end: i });                                           // 50
+    }
+  }
+  return tokens;
+}
+
+/** A word token that is AND, OR or NOT, without case, is that operator to the server's parser wherever it stands (`keyword`, line 109). */
+const OPERATOR = /^(?:AND|OR|NOT)$/i;
+/** A word token `mode:…`, whatever its value (the parser's `modeToken`, line 122). */
+const MODE_TOKEN = /^mode:/i;
+
+/**
+ * Top-level terms of an expression, from its tokens. Tokens with none of the lexer's white space between them are one
+ * term, as typed (`tag:"a b"`, `field["/n"]>=3`, `-draft`), and brackets belong to their term with all they hold. Where
+ * the server's parser reads otherwise, its reading is taken:
+ * - an operator and a parenthesised group are terms of their own although nothing separates them from their
+ *   neighbours (`a OR(b)`, `"a"OR b`; lines 140 to 141, 164 to 165, 173 to 178);
+ * - a minus begins a term, since it negates what follows it (`"a"- b`; line 173), unless it follows a comparison, where
+ *   it is the sign of a number (line 221);
+ * - a name without a value takes the word or string after it as its value, whatever white space lies between, and that
+ *   value takes none itself (`tag: OR`; `value`, lines 192 to 198). A `mode:` token is never a value (line 196).
+ */
 function termsOf(query: string): Term[] {
   const terms: Term[] = [];
   if (blank(query)) return terms;
-  let start = -1, quoted = false, escaped = false, depth = 0;
-  const close = (end: number) => { if (start !== -1) terms.push({ text: query.slice(start, end), start, end }); start = -1; };
-  for (let index = 0; index < query.length; index++) {
-    const char = query[index]!;
-    if (escaped) escaped = false;
-    else if (quoted && char === "\\") escaped = true;
-    else if (char === '"') quoted = !quoted;
-    else if (!quoted && (char === "(" || char === "[")) depth++;
-    else if (!quoted && (char === ")" || char === "]")) depth--;
-    if (!quoted && depth === 0 && lexerSpace(char)) { close(index); continue; }
-    if (start === -1) start = index;
+  const tokens = tokensOf(query);
+  const text = (token: Token) => query.slice(token.start, token.end);
+  const operator = (token: Token) => token.kind === "word" && OPERATOR.test(text(token));
+  const takesValue = (name: Token, next: Token) => name.kind === "word" && text(name).indexOf(":") === name.end - name.start - 1 &&
+    (next.kind === "quoted" || (next.kind === "word" && !MODE_TOKEN.test(text(next))));
+  /** The token that closes what the token at `open` opens; the last token when none does. */
+  const closing = (open: number, opens: TokenKind, closes: TokenKind) => {
+    let depth = 0;
+    for (let index = open; index < tokens.length; index++) {
+      if (tokens[index]!.kind === opens) depth++;
+      else if (tokens[index]!.kind === closes && --depth === 0) return index;
+    }
+    return tokens.length - 1;
+  };
+  let first = 0;
+  while (first < tokens.length) {
+    let last = first;
+    if (tokens[first]!.kind === "lparen") last = closing(first, "lparen", "rparen");
+    else if (!operator(tokens[first]!)) {
+      let isValue = false;
+      for (;;) {
+        if (tokens[last]!.kind === "lbracket") last = closing(last, "lbracket", "rbracket");
+        const next = tokens[last + 1];
+        if (next === undefined) break;
+        const value: boolean = !isValue && takesValue(tokens[last]!, next);
+        if (!value && (next.start !== tokens[last]!.end || next.kind === "lparen" || operator(next) || (next.kind === "minus" && tokens[last]!.kind !== "op"))) break;
+        last++;
+        isValue = value;
+      }
+    }
+    const start = tokens[first]!.start, end = tokens[last]!.end;
+    terms.push({ text: query.slice(start, end), start, end });
+    first = last + 1;
   }
-  close(query.length);
   return terms;
 }
 
@@ -136,12 +216,14 @@ function directiveMode(term: string): DirectiveMode | null {
 
 /**
  * The directive of `query`, null when it has none. In every expression the server accepts, the directive is exactly
- * the one top-level term that matches `mode:(lexical|semantic|hybrid)` without case.
+ * the one top-level term that matches `mode:(lexical|semantic|hybrid)` without case and has the lexer's white space or
+ * an end of the expression on both sides: the server refuses one that touches another token (`readDirective`, line 132).
  */
 export function directiveOf(query: string): Directive | null {
+  const separated = (term: Term) => (term.start === 0 || lexerSpace(query[term.start - 1]!)) && (term.end === query.length || lexerSpace(query[term.end]!));
   for (const term of termsOf(query)) {
     const mode = directiveMode(term.text);
-    if (mode !== null) return { mode, start: term.start, end: term.end };
+    if (mode !== null && separated(term)) return { mode, start: term.start, end: term.end };
   }
   return null;
 }

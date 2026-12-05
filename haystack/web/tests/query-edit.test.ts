@@ -239,6 +239,110 @@ test("a term ends where the server's lexer ends it: a shortcut turned off leaves
   assert.equal(hasConjunct(`tag:x${NBSP}archived:true`, "archived:true"), false, "what stands after a no-break space is no term of its own");
 });
 
+// The server's lexer ends a word at fourteen characters (haystack/server/src/main/scala/haystack/query/Parser.scala,
+// `Lexer.lex`, `wordEnd`): the four separators and `(` `)` `"` `[` `]` `,` `=` `<` `>` `!`. Its parser takes a word token
+// that is AND, OR or NOT, without case, for the operator wherever it stands (`keyword`).
+test("an operator written directly before or after a parenthesis, a string or a bracket is the operator: a filter is conjoined with the whole query", () => {
+  // `a OR(b)` is a, OR, (b) to the server: without parentheses the filter would join the right-hand branch only.
+  assert.equal(toggleConjunct("a OR(b)", "archived:true"), "(a OR(b)) archived:true");
+  assert.equal(toggleConjunct("(a)OR b", "archived:true"), "((a)OR b) archived:true");
+  assert.equal(toggleConjunct("(a)OR(b)", "archived:true"), "((a)OR(b)) archived:true");
+  assert.equal(toggleConjunct('"a"OR b', "archived:true"), '("a"OR b) archived:true');
+  assert.equal(toggleConjunct('a OR"b"', "archived:true"), '(a OR"b") archived:true');
+  assert.equal(toggleConjunct('exists["/x"]OR b', "archived:true"), '(exists["/x"]OR b) archived:true');
+  assert.equal(toggleConjunct('tag:"a b"or type:fact', "archived:true"), '(tag:"a b"or type:fact) archived:true', "without case");
+  // A term of one branch is no filter of the query.
+  assert.equal(hasConjunct("a OR(b) archived:true", "archived:true"), false);
+  assert.equal(hasConjunct('"a"OR b archived:true', "archived:true"), false);
+  // `AND(deploy)`: the AND is the operator that joined the filter, and goes with it.
+  assert.equal(toggleConjunct("archived:true AND(deploy)", "archived:true"), "(deploy)");
+  assert.equal(toggleConjunct("(deploy)AND archived:true", "archived:true"), "(deploy)");
+  assert.equal(toggleConjunct('"deploy"AND archived:true', "archived:true"), '"deploy"');
+  // `"p"NOT archived:true`: the filter is negated, so the shortcut is off and does not take it out.
+  assert.equal(hasConjunct('"p"NOT archived:true', "archived:true"), false);
+  assert.equal(toggleConjunct('"p"NOT archived:true', "archived:true"), '"p"NOT archived:true archived:true');
+  assert.equal(hasConjunct("NOT(x) archived:true", "archived:true"), true, "the NOT negates the group, not the filter after it");
+  // A group is a term of its own: what stands directly before or after it is another one.
+  assert.equal(hasConjunct("archived:true(deploy)", "archived:true"), true);
+  assert.equal(toggleConjunct("archived:true(deploy)", "archived:true"), "(deploy)");
+  assert.equal(hasConjunct("(deploy)archived:true", "archived:true"), true);
+  assert.equal(hasConjunct("-(deploy)archived:true", "archived:true"), true, "the minus negates the group");
+});
+
+test("a word ends at each character at which the server's lexer ends it: an operator directly before one is the operator", () => {
+  /** A draft with OR directly before `end`, completed so that the structural gate lets it through. */
+  const drafts: ReadonlyArray<readonly [string, string]> = [
+    ["(", "a OR(b)"], ['"', 'a OR"b"'], ["[", 'a OR["b"]'], [",", "a OR,b"], ["=", "a OR=b"], ["<", "a OR<b"], [">", "a OR>b"], ["!", "a OR!b"],
+    [" ", "a OR b"], ["\t", "a OR\tb"], ["\n", "a OR\nb"], ["\r", "a OR\rb"],
+  ];
+  for (const [end, draft] of drafts) assert.equal(toggleConjunct(draft, "archived:true"), `(${draft}) archived:true`, `a word ends at ${JSON.stringify(end)}`);
+  // `)` and `]` end a word too, but no draft that has a top-level word directly before one is balanced: the gate refuses it.
+  for (const draft of ["a OR)b", "a OR]b"]) assert.equal(toggleConjunct(draft, "archived:true"), null, draft);
+  // At any other character the word goes on: `OR-b`, `OR:b`, `OR.b` and `OR` with a no-break space are words of text.
+  for (const draft of ["a OR-b", "a OR:b", "a OR.b", `a OR${NBSP}b`, "a ORb", "a ORDER b"]) assert.equal(toggleConjunct(draft, "archived:true"), `${draft} archived:true`, draft);
+  // An OR inside a string or a group is no operator of the top level.
+  for (const draft of ['"a OR(b)" c', "(a OR b) c", 'tag:"x OR y" c', '"a \\" OR(" c']) assert.equal(toggleConjunct(draft, "archived:true"), `${draft} archived:true`, draft);
+});
+
+test("what the server reads as one term stays one term to the edits: a shortcut turned off leaves it as typed", () => {
+  const kept = 'tag:"a b" field["/n"]>=3 modified-at>="2026-10-01T00:00:00Z" link:["depends-on", "p:i"] -draft -"old text" id:"p:i"';
+  assert.equal(toggleConjunct(`${kept} archived:true`, "archived:true"), kept);
+  assert.equal(toggleConjunct(`archived:true AND ${kept}`, "archived:true"), kept);
+  assert.equal(hasConjunct('tag:"archived:true"', "archived:true"), false);
+  assert.equal(hasConjunct('modified-by:"a b" archived:true', 'modified-by:"a b"'), true, "a term with a quoted value is one term");
+  assert.equal(toggleConjunct('modified-by:"a b" archived:true', 'modified-by:"a b"'), "archived:true");
+  // Terms are rejoined with one space, as before: an operator and its group are two terms (the same tokens to the server).
+  assert.equal(toggleConjunct("a NOT(b) archived:true", "archived:true"), "a NOT (b)");
+  assert.equal(toggleConjunct("a -(b) archived:true", "archived:true"), "a - (b)");
+});
+
+test("a minus negates the term after it wherever it stands, as to the server's parser: written directly after a string or a bracket it begins a term", () => {
+  assert.equal(hasConjunct('"x"- archived:true', "archived:true"), false, "negated");
+  assert.equal(toggleConjunct('"x"- archived:true', "archived:true"), '"x"- archived:true archived:true');
+  assert.equal(hasConjunct('exists["/a"]- archived:true', "archived:true"), false);
+  assert.equal(hasConjunct("-- archived:true", "archived:true"), false);
+  assert.equal(toggleConjunct("-- archived:true", "archived:true"), "-- archived:true archived:true");
+  assert.equal(toggleConjunct('archived:true "x"-y', "archived:true"), '"x" -y', "two terms, rejoined with one space");
+  // Inside a word a minus is a character of it, and after a comparison it is the sign of a number: no term begins there.
+  assert.equal(toggleConjunct("a-b archived:true", "archived:true"), "a-b");
+  assert.equal(toggleConjunct('field["/n"]>=-3 archived:true', "archived:true"), 'field["/n"]>=-3');
+  assert.equal(hasConjunct("type:todo -archived:true", "archived:true"), false);
+});
+
+test("a name written without its value takes the word or string after it, as the server's parser does: that value is no term, no operator and no filter", () => {
+  // `tag: archived:true` is a tag with the value "archived:true" to the server.
+  assert.equal(hasConjunct("tag: archived:true", "archived:true"), false);
+  assert.equal(toggleConjunct("tag: archived:true", "archived:true"), "tag: archived:true archived:true");
+  assert.equal(toggleConjunct("tag: AND archived:true", "archived:true"), "tag: AND", "the AND is the tag's value and stays with it");
+  assert.equal(toggleConjunct("tag: OR x", "archived:true"), "tag: OR x archived:true", "no disjunction: nothing needs parentheses");
+  assert.equal(hasConjunct("tag: NOT archived:true", "archived:true"), true, "the NOT is the tag's value and negates nothing");
+  assert.equal(toggleConjunct('type:\t"a b" archived:true', "archived:true"), 'type:\t"a b"', "the term keeps the white space before its value");
+  // The value takes no value itself: what follows it is the next term.
+  assert.equal(hasConjunct("tag: type: archived:true", "archived:true"), true);
+  assert.equal(toggleConjunct("tag: OR(x)", "archived:true"), "tag: OR(x) archived:true");
+  assert.equal(toggleConjunct('tag: "v"OR x', "archived:true"), '(tag: "v"OR x) archived:true', "after the value an operator is an operator");
+  // Only a word or a string is a value: a group, a negation or nothing leaves the name without one, as before.
+  assert.equal(hasConjunct("archived:true tag: (x)", "archived:true"), true);
+  assert.equal(toggleConjunct("tag: -x archived:true", "archived:true"), "tag: -x");
+  // In the unified language a mode: token is never a value (the server refuses `tag: mode:lexical`): it stays the directive's term.
+  assert.deepEqual(directiveOf("tag: mode:lexical"), { mode: "lexical", start: 5, end: 17 });
+  assert.equal(appendFilter("deploy tag: mode:lexical", "project", "x"), 'deploy tag: mode:lexical project:"x"');
+});
+
+test("J1: a mode: token is the directive only between the lexer's white space or the ends of the query (D7): beside a parenthesis or a string it is none", () => {
+  // The server refuses these three with "mode directive must be separated from other terms by spaces".
+  for (const query of ["(a)mode:lexical", "mode:lexical(a)", '"a"mode:lexical']) {
+    assert.equal(directiveOf(query), null, query);
+    assert.equal(directiveValueRange(query), null, query);
+    assert.equal(appendFilter(query, "project", "x"), `(${query}) project:"x"`, `no directive is held: ${query}`);
+  }
+  for (const query of ['mode:lexical"a"', 'exists["/a"]mode:lexical', 'mode:lexical["/a"]', "mode:lexical,", "mode:lexical=", "a OR(b)mode:hybrid"]) assert.equal(directiveOf(query), null, query);
+  // Separated by the lexer's white space it is the directive, whatever stands beyond the space.
+  assert.deepEqual(directiveOf("(a) mode:lexical (b)"), { mode: "lexical", start: 4, end: 16 });
+  assert.deepEqual(directiveOf('"a"\tmode:hybrid\n"b"'), { mode: "hybrid", start: 4, end: 15 });
+  assert.deepEqual(directiveOf("(a)mode:lexical b mode:hybrid"), { mode: "hybrid", start: 18, end: 29 }, "the token beside the parenthesis is none");
+});
+
 test("the token being completed ends where the server's lexer ends it: the directive is not completed inside a tag's value", () => {
   const query = `tag:x${NBSP}mode:s`;
   const range = completionRange(query, query.length, query.length);

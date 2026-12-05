@@ -475,6 +475,26 @@ try {
     await done();
   });
 
+  await check("an operator written directly before a parenthesis or after a string is the operator to the server and to a filter shortcut: the filter is conjoined with the whole query, and the list shows only what it selects", async () => {
+    const { page, done } = await open();
+    const input = query(page);
+    const mine = list(page).getByRole("button", { name: "Modified by me", exact: true });
+    for (const typed of ["memory OR(op)", '"hello memory"OR op']) {
+      // As typed the server reads a disjunction: the records of both branches.
+      await input.fill(typed);
+      await searchButton(page).click();
+      await counter(page).getByText("All 2 records loaded", { exact: true }).waitFor();
+      assert.deepEqual((await rowKeys(page)).sort(), ["mine:note", "ui:note"], typed);
+      assert.equal(await mine.getAttribute("aria-pressed"), "false");
+      await mine.click();
+      assert.equal(await input.inputValue(), `(${typed}) modified-by:op`);
+      await searchButton(page).click();
+      await counter(page).getByText("All 1 record loaded", { exact: true }).waitFor();
+      assert.deepEqual(await rowKeys(page), ["mine:note"], `the filter holds for both branches of ${typed}`);
+    }
+    await done();
+  });
+
   await check("Upstream and Skill drafts name the activity namespace their records are written to; other lists do not", async () => {
     const { page, done } = await open();
     const chip = list(page).getByText("namespace agent-activity", { exact: true });
