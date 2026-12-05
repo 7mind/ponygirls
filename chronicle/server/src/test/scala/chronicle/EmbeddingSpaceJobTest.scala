@@ -101,6 +101,7 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     val lane=new Lane(changed,"asked")
     assertEquals(lane.once(),(Nil,13),"no annotation request, and the 13 embedding parts of the 202 pieces")
     assertEquals(changed.job(embedding),JobRecord(JobState.Complete,1,None,None,0,None))
+    assertEquals(changed.evidence(embedding).reservations,0,"no annotation attempt reserved")
     assertEquals(lane.published(embedding),List(0->true,1->true,2->true,3->true))
     assert(root(lane,embedding,4),lane.lines(embedding).toString)
     assertEquals(changed.references(embedding),Map((decision,0,0)->(made.jobs(0),0,0),(decision,1,0)->(made.jobs(0),1,0),(decision,2,0)->(made.jobs(2),2,0),(decision,3,0)->(made.jobs(2),3,0)))
@@ -158,6 +159,7 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     for(((name,session,compared),generation) <- all.zip(generations)) {
       val failed=job(changed,session)
       failedUnmatched(changed,lane,failed,0,1,s"publishedGeneration=$generation governingVersion=0 $compared",name)
+      assertEquals(changed.evidence(failed).reservations,0,s"$name: no annotation attempt reserved")
       assertEquals((published(changed,session),changed.references(failed),lane.published(failed)),(generation,none,List(0->true)),name)
       assertEquals(statuses.get(failed),Some((JobState.Failed,Some(unmatchedCode),Some(IndexingFailureStage.Annotation))),name)
     }
@@ -169,6 +171,7 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(lane.once(),(Nil,0))
     val record=changed.job(again)
     assertEquals((record.state,record.error,record.stage),(JobState.Failed,Some(unmatchedCode),Some(IndexingStage.Annotation)))
+    assertEquals(changed.evidence(again).reservations,0,"the retry reserved no annotation attempt")
     assertEquals(lane.lines(again).count(_.startsWith("window decision unmatched")),2)
   }}
 
@@ -192,6 +195,33 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(changed.references(embedding),Map((decision,0,0)->(first.jobId,0,0),(decision,1,0)->(unfinished.jobId,1,0),(decision,2,0)->(unfinished.jobId,2,0)))
     assert(root(lane,embedding,5),lane.lines(embedding).toString)
     assertEquals(summaries(changed,"a",first.sessionId),List("goal s0","goal s64","goal s128","goal s192","goal s256"))
+  }}
+
+  test("U7.R11's step 1 after a worker stopped in the middle of phase W: a run of a job of another space that recorded its reference to the published decision of window 0 and went no further is claimed again; the next worker reads that reference as the run's accepted work, takes the other window from the publication, and sends no annotation request") { store { s =>
+    val earlier=new Lane(s,"goal")
+    val first=s.archive.ingest("a",request(messages(0,128)))
+    assertEquals(earlier.once()._1,List("s0","s64"))
+    val before=read(s,"a",first.sessionId)
+    val changed=s.under(space(s.config,"space-2"))
+    val embedding=job(changed,first.sessionId)
+    // The attempt that stopped: the read of the publication and of the decision of window 0, as a worker makes them.
+    val stopped=claim(changed,"a",lease)
+    val (window,x)=inputs(messages(0,128),"goal").head
+    val content=changed.archive.publishedContent(stopped).getOrElse(fail("the job reads its source's publication"))
+    changed.archive.windowDecision(stopped,annotation(stopped,0,x),content.covers(window)) match {
+      case WindowDecision.Reused(_) => ()
+      case other => fail(s"the published decision of window 0 was to be taken: $other")
+    }
+    assertEquals((stopped.jobId,changed.references(embedding)),(embedding,Map((decision,0,0)->(first.jobId,0,0))))
+    changed.advance((lease+1).seconds)
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.once(),(Nil,8),"no annotation request, and the 8 embedding parts of the 128 pieces")
+    assertEquals((lane.claim(embedding).runId,changed.job(embedding).state,changed.evidence(embedding).reservations),(stopped.runId,JobState.Complete,0),"the same run, and no annotation attempt reserved")
+    assertEquals(lane.published(embedding),List(0->true,1->true))
+    // Window 0 was the run's own accepted work; window 1 was taken from the publication.
+    assert(lane.lines(embedding).exists(_.matches(s"windows accepted jobId=$embedding fence=\\d+ totalWindows=2 reusedDecisions=1")),lane.lines(embedding).toString)
+    assertEquals(changed.references(embedding),Map((decision,0,0)->(first.jobId,0,0),(decision,1,0)->(first.jobId,1,0)))
+    assertEquals(read(changed,"a",first.sessionId),before,"the passages, summaries and tags of what was published stay")
   }}
 
   test("N29, and the two windows at the end of the published revision: published content keeps its published decisions where the owner's retry had decided every window again, where the unfinished job of a head ahead had decided the published last window again, and where a superseded job holds another decision under a content hash while the published one has none; the window whose last fragment is of the last published message is expected, and the one with a fragment of the next message is not") { store { s =>
