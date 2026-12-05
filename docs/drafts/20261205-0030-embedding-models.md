@@ -260,15 +260,24 @@ At start, before the index is opened:
 2. Ask the service, with a bound on the wait.
    - The same: go on.
    - Another one, or none saved: record it as adopted. The index is opened under its profile, and the projection at
-     start queues everything to be embedded again (the existing mechanism of 2.2). One log line names both
-     identities and the number of sources.
+     start queues everything to be embedded again (the existing mechanism of 2.2: Haystack, Manure and Blabber.
+     Chronicle's start queues no job; what it does after an adoption is 4.4). One log line names both identities
+     and the number of sources.
    - Not reachable: go on with the saved manifest, marked unverified. Without a saved one the service runs lexical
      only. *Why the saved manifest matters here:* a start during an outage of the model server must not be read as
      "no profile", which would supersede every job.
 3. While the service runs, a watcher asks again every 30 s, and every embedding response is checked against the bound
    manifest. When the service reports another identity, the server **holds**: document embedding stops, semantic and
-   hybrid queries answer `unavailable` (clients that chose the mode by default fall back to lexical, as they do
-   today), status and log say "the embedding service serves another model; restart to rebuild". A restart adopts.
+   hybrid queries are answered as each service answers a query whose embedding failed, status and log say "the
+   embedding service serves another model; restart to rebuild". A restart adopts.
+   *As built (corrected 2026-12-05; the first version of this sentence said that clients which chose the mode by
+   default fall back to lexical "as they do today", which is not true of every client):* Haystack, Manure and Blabber
+   answer with their existing reason of a failed query embedding, and Haystack's unified search answers a first page
+   without a mode directive lexically, with that reason. Chronicle answers `unavailable` with a fixed message that
+   says word search is not affected; its command-line client falls back to lexical for a defaulted hybrid search
+   only on the three codes of a transport failure (`chronicle/cli/src/errors.ts`), so during a hold such a search is
+   refused and the user asks for `--mode lexical`. Whether that client should fall back during a hold as well is
+   put to the owner with the questions of the model-change specification.
 
 *Why hold instead of rebuilding at once:* an unintended change of the model server (a wrong rollout) then costs
 nothing: put the old model back and everything continues, no vector was replaced. A deliberate switch is one more
@@ -279,6 +288,17 @@ The ledger is a small port with three implementations (in memory, PostgreSQL, Cl
 Chronicle implements it on its own tables.
 
 ### 4.4 Chronicle
+
+*Corrected on 2026-12-05 by the specification of this unit
+(`docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md`, its section 13, checked by two reviewers);
+where this section and that document differ, that document holds.* Four statements below are wrong as first written:
+the publication's validation is of a decision's shape and of the text's bytes, and does not tie a decision to its
+content (the matching rule does that, by a hash of the window's input); a decision without a content key can be
+matched by the recomputed input hash **except** where its run accepted it under a profile id of the retired "model
+identity v1", which no stored row names any more (at most about 2,650 to 3,627 published sessions; not counted);
+the existing per-reader check would refuse for ever for a session that fails or has no job, so it is replaced, not
+kept; and decisions that an unfinished job had accepted and not published must be taken by its successor as well,
+which the first version of this section did not consider.
 
 - The catalog's profile is built from the adopted manifest instead of the configuration.
 - **An embedding-space change never calls the annotation model.** Passages, summaries and tags of what is published
