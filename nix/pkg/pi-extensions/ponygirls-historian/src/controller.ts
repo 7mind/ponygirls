@@ -458,7 +458,7 @@ export class HistorianController {
       const upload = effectiveUpload(config.scopedUpload, settings);
       const binding = configuredChronicleBinding(settings);
       const status = this.store === null ? null : this.store.chronicleStatus(binding);
-      return `Chronicle upload: ${upload.enabled ? 'ON' : 'OFF'} (${upload.source} setting; new commits only)\n` +
+      return `Chronicle upload: ${upload.enabled ? 'ON' : 'OFF'} (${upload.source === 'default' ? 'default' : `${upload.source} setting`}; new commits only)\n` +
         `Chronicle destination: ${settings.endpoint || 'unconfigured'}\n` +
         `Chronicle delivery: ${this.uploading === null ? 'idle' : 'uploading'}; pending: ${status === null ? 'unknown (journal not open)' : status.pending}; stopped: ${status === null ? 'unknown' : status.stopped}; acknowledged: ${status === null ? 'unknown' : status.acknowledged}; paused/other destinations: ${status === null ? 'unknown' : status.otherDestinations}\n` +
         `Chronicle error: ${this.uploadErrorBy(config, settings) ?? (status === null ? null : status.error) ?? 'none'}\n` +

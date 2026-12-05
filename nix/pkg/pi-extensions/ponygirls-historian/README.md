@@ -115,8 +115,9 @@ Zero counters read as words; a non-zero counter carries its number
 (`2 pending`, `1 failed in a row`). An error is its own row, first in its
 group, and absent otherwise. Paths are home-relative, the project hash is
 shortened, a repository is named by its directory rather than its `.git`
-directory, and the Chronicle destination is shown as its host, followed by the
-scope that decides the upload switch when that is not the global one
+directory, and the Chronicle destination is shown as its host, followed by what
+decides the upload switch when that is not the global scope: `session setting`,
+`project setting`, or `default` while no scope sets it
 (`upload on → chronicle.example · project setting`). `d` switches to
 the complete status text (full paths and identifiers, setting origins, every
 counter, the latest attempt receipts, coverage notices and the standing
@@ -182,7 +183,8 @@ OFF and inherit read no token file. The fingerprint
 identifies the credential of the destination and binds queued summaries to it. It is
 not the secret bearer; the bearer itself is never written to the preferences file.
 `chronicle status` and the status text name the scope that decides
-(`Chronicle upload: ON (project setting; new commits only)`).
+(`Chronicle upload: ON (project setting; new commits only)`), or `default` while
+no scope sets the switch (`Chronicle upload: OFF (default; new commits only)`).
 
 Upload covers only **episode revisions that a session commits while its upload switch
 is effectively on**, across active and future project journals. There is no journal scanner, historical

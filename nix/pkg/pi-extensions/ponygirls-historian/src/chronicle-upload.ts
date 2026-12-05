@@ -57,11 +57,12 @@ export function resolveChronicleBinding(settings: ChroniclePreferencesValue): Ch
 export function configuredChronicleBinding(settings: ChroniclePreferencesValue): ChronicleBinding | null {
   return settings.tokenHash === null ? null : boundConfiguration(settings, settings.tokenHash);
 }
-/** The upload switch as it applies to a session, and the scope that decides it. */
-export interface EffectiveUpload { enabled: boolean; source: ScopedUpload['source'] | 'global' }
-/** The narrowest scope that holds the switch decides: the session, a trusted project, the global settings; off where none holds it. */
+/** The upload switch as it applies to a session, and the scope that decides it; `default` where no scope holds it. */
+export interface EffectiveUpload { enabled: boolean; source: ScopedUpload['source'] | 'global' | 'default' }
+/** The narrowest scope that holds the switch decides: the session, a trusted project, the global settings; off by default where none holds it. */
 export function effectiveUpload(scoped: ScopedUpload | null, settings: ChroniclePreferencesValue): EffectiveUpload {
-  return scoped ?? { enabled: settings.enabled ?? false, source: 'global' };
+  if (scoped !== null) return scoped;
+  return settings.enabled === null ? { enabled: false, source: 'default' } : { enabled: settings.enabled, source: 'global' };
 }
 /** What switching uploads on stores in the global settings, at whichever scope it is switched: the destination bound to the token its file holds now. */
 export function bindChronicleDestination(settings: ChroniclePreferencesValue): ChronicleBinding {

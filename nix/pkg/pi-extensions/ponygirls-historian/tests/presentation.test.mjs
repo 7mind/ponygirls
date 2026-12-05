@@ -243,3 +243,9 @@ test('a waiting retry follows the failures in a row, in the error colour, in the
 test('a wait is written as the conventions write durations, rounded up to whole seconds', () => {
   assert.deepEqual([1, 8000, 59001, 134000, 599000, 600000, 3900000].map(formatDuration), ['1s', '8s', '1m', '2m14s', '9m59s', '10m', '1h05m']);
 });
+
+test('review 5: the Chronicle fact says `default` when no scope sets the upload switch', () => {
+  const unset = endpoint => fact({ ...quiet, chronicle: { ...quiet.chronicle, enabled: false, source: 'default', endpoint } }, 'Chronicle');
+  assert.equal(unset('https://chronicle.example/api/ingest'), 'upload off → chronicle.example · default · idle · nothing pending');
+  assert.equal(unset(''), 'upload off · no destination · default · idle · nothing pending');
+});

@@ -128,7 +128,7 @@ const effective = session => { const { enabled, source } = session.controller.st
 test('U1: the session decides, else the trusted project, else the global switch, else off; an untrusted project does not count', async t => {
   const f = await fixture(t); f.destination();
   const root = f.session('root'), other = f.session('other');
-  assert.deepEqual([effective(root), Object.hasOwn(f.stored(), 'enabled')], [[false, 'global'], false], 'no scope holds the switch');
+  assert.deepEqual([effective(root), Object.hasOwn(f.stored(), 'enabled')], [[false, 'default'], false], 'no scope holds the switch');
   await root.apply('global', [ON]);
   assert.deepEqual([effective(root), f.stored().enabled], [[true, 'global'], true]);
   await root.apply('project', [OFF]);
@@ -147,7 +147,7 @@ test('U1: the session decides, else the trusted project, else the global switch,
   await root.apply('global', [OFF]);
   assert.deepEqual([effective(root), f.stored().enabled], [[false, 'global'], false]);
   await root.apply('global', [INHERIT]);
-  assert.deepEqual([effective(root), Object.hasOwn(f.stored(), 'enabled'), f.stored().version], [[false, 'global'], false, 1], 'inherit at the global scope leaves `enabled` out of the file');
+  assert.deepEqual([effective(root), Object.hasOwn(f.stored(), 'enabled'), f.stored().version], [[false, 'default'], false, 1], 'inherit at the global scope leaves `enabled` out of the file');
   assert.deepEqual(root.records(), [UPLOAD_TYPE, UPLOAD_TYPE, UPLOAD_TYPE]);
   assert.deepEqual(root.entries.map(entry => entry.data), [true, false, null].map(enabled => ({ version: 1, sessionId: 'root', enabled })));
 });
@@ -157,13 +157,13 @@ test('U1/U8: a project file and a session journal written by hand are read; a ma
   const { collectorNamespace, endpoint, tokenFile } = (f.destination(), f.stored()); unlinkSync(f.chronicle.path);
   writeFileSync(join(f.agentDir, 'historian-chronicle-defaults.json'), JSON.stringify({ version: 1, endpoint, tokenFile, collectorNamespace }));
   const root = f.session('root');
-  assert.deepEqual(effective(root), [false, 'global']);
+  assert.deepEqual(effective(root), [false, 'default']);
   mkdirSync(join(f.cwd, '.pi'));
   const uuid = n => `00000000-0000-4000-8000-00000000000${n}`;
   writeFileSync(f.projectFile, JSON.stringify({ version: 1, enabledGeneration: uuid(1), revision: uuid(2), upload: true }));
   assert.deepEqual(effective(root), [true, 'project']);
   writeFileSync(f.projectFile, JSON.stringify({ version: 1, enabledGeneration: uuid(1), revision: uuid(3), focus: 'A file of an earlier build' }));
-  assert.deepEqual(effective(root), [false, 'global']);
+  assert.deepEqual(effective(root), [false, 'default']);
   root.pi.appendEntry(UPLOAD_TYPE, { version: 1, sessionId: 'root', enabled: true });
   root.pi.appendEntry(UPLOAD_TYPE, { version: 1, sessionId: 'another-session', enabled: false });
   assert.deepEqual(effective(root), [true, 'session']);
@@ -208,7 +208,7 @@ test('U2: OFF and inherit read no token file in any scope', async t => {
   for (const scope of SCOPES) await root.apply(scope, [ON]);
   const bound = f.stored().tokenHash; unlinkSync(f.token);
   for (const scope of SCOPES) { await root.apply(scope, [OFF]); await root.apply(scope, [INHERIT]); }
-  assert.deepEqual([effective(root), f.stored().tokenHash, Object.hasOwn(f.stored(), 'enabled')], [[false, 'global'], bound, false]);
+  assert.deepEqual([effective(root), f.stored().tokenHash, Object.hasOwn(f.stored(), 'enabled')], [[false, 'default'], bound, false]);
 });
 
 test('U3: project OFF under a global ON commits without queueing; the status names the scope that decides', async t => {
@@ -250,7 +250,7 @@ test('U4: a session whose upload is off does not deliver what another session qu
   assert.match(root.controller.chronicleStatus(), /Chronicle delivery: idle; pending: 1;/);
   await root.apply('session', [OFF]); release();
   for (let pass = 0; pass < 3; pass++) { await other.pass(); await root.pass(); }
-  assert.match(other.controller.chronicleStatus(), /^Chronicle upload: OFF \(global setting; new commits only\)\nChronicle destination: \S+\nChronicle delivery: idle; pending: 1; stopped: 0; acknowledged: 0;/);
+  assert.match(other.controller.chronicleStatus(), /^Chronicle upload: OFF \(default; new commits only\)\nChronicle destination: \S+\nChronicle delivery: idle; pending: 1; stopped: 0; acknowledged: 0;/);
   assert.deepEqual([f.received.length, other.controller.statusSnapshot().chronicle.error, other.controller.badge()], [0, null, 'idle'], 'no session of the project has uploads on: the summary stays queued');
   await other.apply('session', [ON]);
   await eventually(() => other.controller.chronicleStatus().includes('acknowledged: 1'));
@@ -303,7 +303,7 @@ test('U6: an Apply of a capture setting with the switch saves the capture settin
   root.pi.appendEntry = (customType, data) => { if (customType === UPLOAD_TYPE) throw new Error('Synthetic journal failure'); append(customType, data); };
   await assert.rejects(root.apply('session', [ON, FOCUS]),
     /^Error: The other settings of this Apply were saved; Chronicle upload was not: Synthetic journal failure$/);
-  assert.deepEqual([root.records(), root.controller.effective().focus, effective(root)], [[FOCUS_TYPE], FOCUS.value, [false, 'global']]);
+  assert.deepEqual([root.records(), root.controller.effective().focus, effective(root)], [[FOCUS_TYPE], FOCUS.value, [false, 'default']]);
   await assert.rejects(root.apply('session', [ON]), /^Error: Synthetic journal failure$/, 'alone, the switch fails as itself');
   root.pi.appendEntry = append;
   await root.apply('session', [ON, { key: 'focus', op: 'inherit' }]);
@@ -387,4 +387,17 @@ test('review 3: `upload-binding-required` in the status follows the settings rea
   assert.deepEqual(shown(), ['upload-binding-required', 'upload-binding-required', 'upload-binding-required', 'attention']);
   await b.apply('session', [ON]);
   assert.deepEqual(shown(), [null, 'none', 'none', 'idle'], 'another session bound the destination again');
+});
+
+test('review 5: with no scope setting the switch, OFF is the default, not a global setting, in the status text and the structured status', async t => {
+  const f = await fixture(t); f.destination();
+  const root = f.session('root');
+  assert.deepEqual(effective(root), [false, 'default']);
+  assert.match(root.controller.chronicleStatus(), /^Chronicle upload: OFF \(default; new commits only\)\n/);
+  assert.match(root.controller.status(), /\nChronicle upload: OFF \(default; new commits only\)\n/);
+  await root.apply('global', [OFF]);
+  assert.deepEqual(effective(root), [false, 'global']);
+  assert.match(root.controller.chronicleStatus(), /^Chronicle upload: OFF \(global setting; new commits only\)\n/);
+  await root.apply('global', [INHERIT]);
+  assert.deepEqual(effective(root), [false, 'default']);
 });
