@@ -1291,7 +1291,7 @@ that prefix are of the first measurement, before a page was two ranges), outside
 The static executable (`nix build .#haystack.nativeArtifact`, `nix/pkg/services/native.nix`) holds this storage
 without a flag or reachability metadata of its own: the engine and the two adapters reach the server through the
 JDK's HTTP client, and nothing of them is found by reflection or read as a resource. The check
-`haystack-clickhouse-native` runs the transport suite against it on ClickHouse ("Tests"): the 42 cases of the
+`haystack-clickhouse-native` runs the transport suite against it on ClickHouse ("Tests"): the 46 cases of the
 PostgreSQL lane, none changed. What `ClickHouseMainTest` holds of a child JVM was observed of the executable by hand
 (probes, not suites), with the same lines and exit codes: `migrate` and a second `migrate`; requests answered `503`
 while the ClickHouse server is killed, and served again once it is back, the first write after one more `503`; a
@@ -2089,7 +2089,7 @@ nix build .#checks.x86_64-linux.haystack-clickhouse-provisioned-jvm    # the che
 ```
 
 **The native executable's lane** is the transport suite ("Executable acceptance runner" below), the same seven files
-and 42 cases as on PostgreSQL, none changed, against servers whose configuration selects ClickHouse, each on a
+and 46 cases as on PostgreSQL, none changed, against servers whose configuration selects ClickHouse, each on a
 database of its own on a ClickHouse server the runner owns; "The ClickHouse lane" there says how it is selected and
 what its fixture does.
 
@@ -2288,7 +2288,7 @@ installed, and a lane whose store cannot be had fails.
   whose URL the owner's marker file names (`$PONYGIRLS_OWNED_CLICKHOUSE_ROOT/.owned-test-only`) is accepted, and
   the fixture refuses before it creates or asks anything. Its test is `tests-current/clickhouse-lane-interlock.mjs`
   (every refusal, and that a refused server is sent nothing), which the runner runs before the suite. It is not a
-  case of the suite: both lanes count the same 42 cases.
+  case of the suite: both lanes count the same 46 cases.
 - **A server's store, to a case,** is its configuration's `database`: one case starts a second process on the first
   one's store by copying that member. On this lane the member of the fixture's configuration object is the
   `clickhouse` section; it is not written to the file.
