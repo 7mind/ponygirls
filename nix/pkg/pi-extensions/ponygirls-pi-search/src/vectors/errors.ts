@@ -10,7 +10,6 @@ export type VectorRefusalReason =
   | { readonly kind: 'k-out-of-range'; readonly k: number; readonly minimum: number; readonly maximum: number }
   | { readonly kind: 'limit-out-of-range'; readonly limit: number; readonly minimum: number; readonly maximum: number }
   | { readonly kind: 'id-out-of-range'; readonly id: number }
-  | { readonly kind: 'read-in-transaction' }
   | { readonly kind: 'space-not-storable'; readonly cause: 'unpaired-surrogate' | 'null-character' | 'too-long' | 'dimensions' }
   | { readonly kind: 'space-of-other-dimensions'; readonly id: string; readonly dimensions: number; readonly held: number };
 
@@ -33,7 +32,6 @@ function describe(reason: VectorRefusalReason): string {
     case 'k-out-of-range': return `k ${reason.k} is not a whole number from ${reason.minimum} to ${reason.maximum}`;
     case 'limit-out-of-range': return `the limit ${reason.limit} is not a whole number from ${reason.minimum} to ${reason.maximum}`;
     case 'id-out-of-range': return `the id ${reason.id} is not a whole number`;
-    case 'read-in-transaction': return 'vectors are not read with their ids inside a transaction, which may be taken back';
     case 'space-not-storable': return `the space cannot be stored: ${reason.cause}`;
     case 'space-of-other-dimensions': return `the space ${reason.id} is held with ${reason.held} dimensions, not ${reason.dimensions}`;
   }

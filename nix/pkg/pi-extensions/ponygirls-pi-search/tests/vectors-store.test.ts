@@ -208,26 +208,17 @@ for (const place of places()) {
     assert.deepEqual(vectors.exact((ofCat[0] as ChunkVector).vector, 10, EVERYWHERE).map((hit) => hit.chunk), [ofDog]);
   }));
 
-  test(`${place.name}: vectors are not read with their ids inside a transaction, so no id of a vector taken back is known to anyone`, () => withIndex(place, (index) => {
+  test(`${place.name}: read inside a transaction returns the committed vectors`, () => withIndex(place, (index) => {
     const { chunks } = putCorpus(index);
     const vectors = openVectors(index, SPACE);
-    const given = vectorsFor(new Random(10), chunks);
-    vectors.put(given.slice(0, 2));
-    const kept = vectors.read(0, MAX_VECTOR_BATCH).map((stored) => stored.id);
-    assert.throws(() => index.transaction(() => {
-      vectors.put(given.slice(2, 5));
-      assert.deepEqual(refusal(() => vectors.read(0, MAX_VECTOR_BATCH)), { kind: 'read-in-transaction' });
-      assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: 7, withVector: 5 }, 'what carries no id is read as ever');
-      assert.deepEqual(vectors.exact((given[3] as ChunkVector).vector, 1, EVERYWHERE)[0]?.chunk, chunks[3]);
-      assert.deepEqual(vectors.live(kept), new Set(kept));
-      throw new RangeError('given up');
-    }), RangeError);
-    assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH).map((stored) => stored.id), kept, 'the vectors of the transaction were taken back');
-    vectors.put(given.slice(5));
-    const now = vectors.read(0, MAX_VECTOR_BATCH);
-    assert.deepEqual(now.map((stored) => stored.chunk), [...chunks.slice(0, 2), ...chunks.slice(5)]);
-    assert.ok(now.slice(2).every((stored) => stored.id > Math.max(...kept)));
-    assert.deepEqual(vectors.live(now.map((stored) => stored.id)), new Set(now.map((stored) => stored.id)));
+    vectors.put(vectorsFor(new Random(10), chunks));
+    const committed = vectors.read(0, MAX_VECTOR_BATCH);
+    assert.equal(committed.length, 7);
+    index.transaction(() => {
+      assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH), committed);
+      assert.deepEqual(vectors.read((committed[3] as StoredVector).id, 2), committed.slice(4, 6));
+      assert.deepEqual(vectors.live(committed.map((stored) => stored.id)), new Set(committed.map((stored) => stored.id)));
+    });
   }));
 
   test(`${place.name}: read gives the vectors by ascending id above the one named, and live the ids still served`, () => withIndex(place, (index) => {

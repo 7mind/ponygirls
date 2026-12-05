@@ -128,11 +128,11 @@ component is stored as the nearest 2-byte float, little-endian. `read` and `exac
 so a vector read back is the stored one, not the one given, and its length is 1 only to the precision of 2-byte
 floats. A platform that is not little-endian is refused.
 
-**Ids.** A stored vector has an id that is assigned once, ascending over all spaces of an index, and never used
-again. A second vector for a chunk deletes the first and gets a new id, so an id never comes to mean another vector.
-The highest id given is carried over when the vectors are removed for other versions. A transaction that is taken
-back takes its ids back with it, and they are given again; no one has seen them, because `read`, the only call that
-returns an id, is refused inside a transaction (`read-in-transaction`).
+**Ids.** Ids ascend over all spaces of an index, and the id of a committed vector is never given to another
+vector, also when the vectors are removed for other versions: the highest id given is carried over. A second vector
+for a chunk deletes the first and gets a new id. What a transaction sees of its own writes, ids included, is undone
+with it when it is taken back, so a caller that keeps an id, such as the builder of an index over the vectors, reads
+it from committed state.
 
 **`put(vectors)`** stores one vector for each chunk named, all or none, also inside a transaction of the caller's
 that goes on after a refusal. A `VectorRefusal` with its `reason` is thrown, and nothing stored, for: more than
@@ -150,8 +150,8 @@ scores by key (by code point), then start. `k` is 1 to 100 (`k-out-of-range`). I
 1,024 by ascending id inside one read transaction, and keeps only the best `k` between pages.
 
 **`read(afterId, limit)`** returns up to `limit` (1 to 1,024) live stored vectors of the space with an id above
-`afterId`, ids ascending, each with its chunk. It is refused inside a transaction (above, Ids). **`live(ids)`**
-returns those of `ids` that are the id of a live vector of the space; anything else in `ids` is left out.
+`afterId`, ids ascending, each with its chunk. **`live(ids)`** returns those of `ids` that are the id of a live
+vector of the space; anything else in `ids` is left out.
 
 **Spaces.** A space is named by its id (a string under the bounds of a key) and has one number of dimensions. It is
 held from its first `put` until it is dropped. `openVectors` writes nothing; it refuses a space that the index holds

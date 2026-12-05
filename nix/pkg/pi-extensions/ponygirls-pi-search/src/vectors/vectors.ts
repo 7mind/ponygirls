@@ -28,8 +28,7 @@ export interface Vectors {
   counts(scope: Scope): VectorCounts;
   /** The `k` chunks in scope nearest to `query` by cosine. Exact: every vector in scope is compared. */
   exact(query: Float32Array, k: number, scope: Scope): readonly VectorHit[];
-  /** The stored vectors of live chunks with an id above `afterId`, ids ascending: what a graph index is built from.
-   *  Refused inside a transaction, which may still be taken back: an id that was read is an id that stays. */
+  /** The stored vectors of live chunks with an id above `afterId`, ids ascending: what a graph index is built from. */
   read(afterId: number, limit: number): readonly StoredVector[];
   /** Of `ids`, those that are still the vector of a chunk of the index. */
   live(ids: readonly number[]): ReadonlySet<number>;
@@ -212,7 +211,6 @@ class StoredVectors implements Vectors {
   }
 
   read(afterId: number, limit: number): readonly StoredVector[] {
-    if (this.store.database.isTransaction) throw new VectorRefusal({ kind: 'read-in-transaction' });
     if (!Number.isSafeInteger(afterId)) throw new VectorRefusal({ kind: 'id-out-of-range', id: afterId });
     requireLimit(limit);
     return this.store.reading(() => this.pageAll.all(this.spaceRow(), afterId, limit).map((row) => ({
