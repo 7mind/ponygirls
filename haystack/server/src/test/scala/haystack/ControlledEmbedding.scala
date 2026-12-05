@@ -23,6 +23,7 @@ final class ControlledEmbedding extends AutoCloseable {
   import ControlledEmbedding.*
   private val served = new AtomicReference(Option.empty[Answer])
   private val next = new AtomicReference(Option.empty[Answer])
+  private val interposed = new AtomicReference(Option.empty[() => Unit])
   private val asked = new ConcurrentLinkedQueue[String]
   private val questions = new AtomicInteger
   private val workers = Executors.newCachedThreadPool()
@@ -39,6 +40,9 @@ final class ControlledEmbedding extends AutoCloseable {
   /** The service serves `manifest` from the next request of the embedding operation on, that request included: what a
     * model server does that is replaced between two requests of a caller. Until then it serves what it served. */
   def serveFromNextRequest(manifest: EmbeddingManifest): Unit = next.set(Some(Answer(manifest.json.noSpaces, manifest.space.dimensions, manifest.id)))
+  /** Before the next request for the manifest is answered, `effect` runs to its end, once: what happens in a store
+    * while a start waits for its embedding service. */
+  def beforeNextManifest(effect: () => Unit): Unit = interposed.set(Some(effect))
   /** From now on the service publishes `document` as its manifest, whatever that text is, and answers the operation
     * with vectors of `dimensions` under `stamp`. */
   def report(document: String, dimensions: Int, stamp: String): Unit = served.set(Some(Answer(document, dimensions, stamp)))
@@ -58,7 +62,7 @@ final class ControlledEmbedding extends AutoCloseable {
   private def answer(exchange: HttpExchange): Unit = {
     val path = exchange.getRequestURI.getPath
     val body = new String(exchange.getRequestBody.readAllBytes(), UTF_8)
-    if (path == ManifestPath) questions.incrementAndGet()
+    if (path == ManifestPath) { questions.incrementAndGet(); interposed.getAndSet(None).foreach(_()) }
     if (path == OperationPath) next.getAndSet(None).foreach(replacement => served.set(Some(replacement)))
     // Away: the exchange is closed without response headers, which closes the connection.
     served.get.foreach { serving =>

@@ -23,8 +23,8 @@ import scala.jdk.CollectionConverters.*
 
 /** A server's embedding identity from its configuration to its queries, on each store a server keeps its state in:
   * the start as `Main.serveOwned` makes it (`migrate` of the storage the configuration states, [[EmbeddingStart]],
-  * the storage of the adopted manifest's profile, its projection, the binding), the production retrieval and worker
-  * over it, and the production routes. The configuration is a file read by `Config.load`; the embedding service is
+  * the storage of the decided manifest's profile, which opens its index and records the decision in one unit of work,
+  * the rest of its projection, the binding), the production retrieval and worker over it, and the production routes. The configuration is a file read by `Config.load`; the embedding service is
   * [[ControlledEmbedding]], which the server reaches over HTTP as it reaches a model server. The worker is the
   * production one, asked for one poll at a time, so that a case sees the index between two jobs.
   *
@@ -59,15 +59,17 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
   /** What the embedding service is asked for one item: its title and its description, a chunk each. */
   private def chunks(titles: String*): List[String] = (titles.toList ++ titles.map(_ => "d")).sorted
 
-  /** What a case has: a directory for its files, a controlled embedding service and an empty store. */
-  private final class World(val dir: Path, val service: ControlledEmbedding, val store: StoreUnderTest)
+  /** What a case has: a directory for its files, a controlled embedding service, an empty store, and every line its
+    * starts and their bindings said, in their order. */
+  private final class World(val dir: Path, val service: ControlledEmbedding, val store: StoreUnderTest, val said: Ref[IO, List[String]])
   private def world: Resource[IO, World] = for {
     dir <- Resource.make(IO.blocking(Files.createTempDirectory("haystack-embedding-start-"))) { dir => IO.blocking {
       val paths = Files.walk(dir); try paths.iterator.asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)) finally paths.close()
     } }
     service <- Resource.fromAutoCloseable(IO(new ControlledEmbedding))
     store <- adapter.store
-  } yield new World(dir, service, store)
+    said <- Resource.eval(Ref.of[IO, List[String]](Nil))
+  } yield new World(dir, service, store, said)
 
   private val files = new AtomicInteger
   /** The section `retrieval` of a complete configuration file whose embedding block reaches the case's service, with
@@ -90,9 +92,9 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
   /** A serving process over the case's store: what its start decided, its storage, its binding, its retrieval, and
     * what it said. */
   private final class Server(val start: EmbeddingStart, val storage: HaystackStorage, val embedding: ServingEmbedding, val retrieval: HaystackRetrieval,
-      said: Ref[IO, List[String]], failed: Ref[IO, List[IndexingEvent]]) {
+      said: IO[List[String]], failed: Ref[IO, List[IndexingEvent]]) {
     /** The lines of the start and of the binding, in their order. */
-    def lines: IO[List[String]] = said.get
+    def lines: IO[List[String]] = said
     /** What the worker reported of its attempts. */
     def failures: IO[List[IndexingEvent]] = failed.get
     def state: IO[IdentityState] = embedding.binding.state
@@ -107,16 +109,20 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     def queued: IO[Boolean] = storage.background.claim(30, EndOfTime).map(_.nonEmpty)
   }
   /** A start of a server with the configuration `config` over the case's store, in the order of `Main.serveOwned`,
-    * and the server until the resource ends. `now` is the reading of its clock. */
-  private def serving(world: World, config: RetrievalConfig, timing: EmbeddingStart.Timing, now: Instant): Resource[IO, Server] = for {
-    said <- Resource.eval(Ref.of[IO, List[String]](Nil))
+    * and the server until the resource ends. `now` is the reading of its clock. `recording` is what the storage is
+    * given for the unit that opens its index: the start's own record, unless a case puts something around it. */
+  private def serving(world: World, config: RetrievalConfig, timing: EmbeddingStart.Timing, now: Instant, recording: EmbeddingStart => ManifestLedger => Unit): Resource[IO, Server] = for {
+    before <- Resource.eval(world.said.get.map(_.size))
     failed <- Resource.eval(Ref.of[IO, List[IndexingEvent]](Nil))
-    _ <- Resource.eval(world.store.open(config.policy, Main.stated(config), indexing).migrate(Activity))
-    start <- EmbeddingStart(config, world.store.manifests, timing, IO.pure(now), line => said.update(_ :+ line)).map(_.getOrElse(fail("the configuration has no embedding block")))
-    storage = world.store.open(config.policy, Some(start.profile), indexing)
-    _ <- Resource.eval(storage.initializeProjection)
+    stated = world.store.serving(config.policy, Main.stated(config), indexing)
+    _ <- Resource.eval(stated.migrate(Activity))
+    start <- EmbeddingStart(config, stated.saved, timing, IO.pure(now), line => world.said.update(_ :+ line)).map(_.getOrElse(fail("the configuration has no embedding block")))
+    storage = world.store.serving(config.policy, Some(start.profile), indexing)
+    _ <- Resource.eval(storage.openIndex(recording(start)).flatMap(projection => start.opened *> projection))
     embedding <- start.bound
-  } yield new Server(start, storage, embedding, new HaystackRetrieval(config.policy, Some(start.profile), storage.index, storage.background, Some(embedding.client), config.batchSize), said, failed)
+  } yield new Server(start, storage, embedding, new HaystackRetrieval(config.policy, Some(start.profile), storage.index, storage.background, Some(embedding.client), config.batchSize),
+    world.said.get.map(_.drop(before)), failed)
+  private def serving(world: World, config: RetrievalConfig, timing: EmbeddingStart.Timing, now: Instant): Resource[IO, Server] = serving(world, config, timing, now, _.record)
   /** A lexical-only server over the case's store that commits the three items and ends: what a deployment without
     * the block holds. */
   private def lexicalOnly(world: World, config: RetrievalConfig): IO[Unit] = {
@@ -429,6 +435,49 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     } yield ()
   }
 
+  check("a start records its adoption in the unit of work that opens its index: a start that fails in that unit after the record leaves no adoption and says nothing, and the next start adopts as the first would have") { world =>
+    val config = reported(world)
+    val failure = new IllegalStateException("the unit that opens the index fails after the record")
+    for {
+      _ <- IO(world.service.serve(First))
+      failed <- serving(world, config, Unwatched, T1, start => ledger => {
+        start.record(ledger)
+        // Inside the unit the adoption is there; it goes with the unit.
+        assertEquals(ledger.current, Some(AdoptedManifest(First, ManifestSource.Reported, T1)))
+        throw failure
+      }).use_.attempt
+      _ = assertEquals(failed, Left(failure))
+      left <- (world.store.adoptions, world.said.get).tupled; _ = assertEquals(left, (Nil, Nil))
+      _ <- serving(world, config, Unwatched, T2).use { server => for {
+        lines <- server.lines; _ = assertEquals(lines, List(ManifestEvent.Adopted(None, First).line))
+        adoptions <- world.store.adoptions; _ = assertEquals(adoptions, List(AdoptedManifest(First, ManifestSource.Reported, T2)))
+      } yield () }
+    } yield ()
+  }
+
+  check("a start whose saved adoption was replaced while it asked its embedding service fails conflict, writes nothing and says nothing, whether it would have adopted or kept; the next start decides on what it finds") { world =>
+    val config = reported(world)
+    /** While the next start asks the service, another process adopts `manifest`. */
+    def meanwhile(manifest: EmbeddingManifest, at: Instant): Unit = world.service.beforeNextManifest(() => run(world.store.adopt(manifest, ManifestSource.Reported, at)))
+    val conflict = ("RetrievalError", "conflict")
+    for {
+      _ <- IO(world.service.serve(First))
+      // Nothing was saved when the start read, and it would adopt.
+      _ = meanwhile(Revised, T1)
+      adopting <- refusal(serving(world, config, Unwatched, T2).use_); _ = assertEquals(adopting, conflict)
+      left <- (world.store.adoptions, world.said.get).tupled; _ = assertEquals(left, (List(AdoptedManifest(Revised, ManifestSource.Reported, T1)), Nil))
+      // The next start finds the other adoption and replaces it with what its service reports.
+      _ <- serving(world, config, Unwatched, T2).use(_.lines.map(assertEquals(_, List(ManifestEvent.Adopted(Some(Revised.id), First).line, EmbeddingStart.EmbeddedAgain))))
+      // The saved manifest is the reported one, and the start would keep it.
+      _ = meanwhile(Wider, T3)
+      keeping <- refusal(serving(world, config, Unwatched, T3).use_); _ = assertEquals(keeping, conflict)
+      history = List(AdoptedManifest(Wider, ManifestSource.Reported, T3), AdoptedManifest(First, ManifestSource.Reported, T2), AdoptedManifest(Revised, ManifestSource.Reported, T1))
+      held <- (world.store.adoptions, world.said.get.map(_.size)).tupled; _ = assertEquals(held, (history, 2))
+      _ <- serving(world, config, Unwatched, T3.plusSeconds(1)).use(_.lines.map(assertEquals(_, List(ManifestEvent.Adopted(Some(Wider.id), First).line, EmbeddingStart.EmbeddedAgain))))
+      adoptions <- world.store.adoptions; _ = assertEquals(adoptions, AdoptedManifest(First, ManifestSource.Reported, T3.plusSeconds(1)) :: history)
+    } yield ()
+  }
+
   check("the check of a declared space against the rest of the configuration is made of a reported manifest at the start, with the same fault and before anything is recorded: a chunk of the corpus policy's size with the document prefix before it is an input within the operation's bound") { world =>
     // The corpus policy of the fixture cuts chunks of 4096 bytes.
     val longest = 4096 + ControlledEmbedding.DocumentPrefix.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
@@ -527,7 +576,7 @@ final class ClickHouseEmbeddingStartTest extends EmbeddingStartContract(ClickHou
       val target = store.target(policy, None, IndexingPolicy.defaults)
       for {
         empty <- target.importState; _ = assertEquals(empty, ImportState.Empty)
-        _ <- store.manifests.adopt(adopted.manifest, adopted.source, adopted.adoptedAt)
+        _ <- store.adopt(adopted.manifest, adopted.source, adopted.adoptedAt)
         state <- target.importState; _ = assertEquals(state, ImportState.Occupied)
         begun <- target.beginImport(Activity, source, "start").attempt
         _ = assertEquals(begun.left.toOption.collect { case TransferRefused(refusal) => refusal }, Some(TransferRefusal.TargetOccupied))

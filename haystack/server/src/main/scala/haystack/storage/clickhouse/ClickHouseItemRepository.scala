@@ -218,16 +218,24 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * back is the items of its unit that had something to do, up to
     * [[ClickHouseItemRepository.ProjectionItems]] less one, anywhere in its page: they stay unprojected at every
     * start until the fault is gone. */
-  def initializeProjection(): IO[Unit] = projection.fold(IO.unit) { shared =>
+  def initializeProjection(): IO[Unit] = openProjection(_ => ()).flatten
+  /** `initializeProjection` in two parts. The effect is the first page, decided again as every page is: `opened` is
+    * given the view of its unit, once in each unit that decides it, after the layout's row was read and the store
+    * found a server's to project. What it puts is in the unit's block with the page's projections, and what it
+    * throws fails the unit, which then writes nothing. The answer is the pages after the first. */
+  def openProjection(opened: WriteView => Unit): IO[IO[Unit]] = projection.fold(IO.pure(IO.unit)) { shared =>
     /** One unit: the page of at most `rows` items after `after`. Where the next page begins and how many items it
       * may hold; none when no item follows. */
     def page(after: String, rows: Int): IO[Option[(String, Int)]] = engine.write { view =>
       // A store in the middle of an import is not a server's to project: its first unit says so.
       // Nor is a store that was left for the store it was filled from: the one read of the layout's row says both.
-      if (after.isEmpty) view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
-        case Some(HaystackKinds.ImportingLayout) => throw Fault("config", StoreImport.UnfinishedText)
-        case Some(body) if HaystackKinds.retiredLayout(body) => throw ClickHouseStorage.left(view)
-        case _ => ()
+      if (after.isEmpty) {
+        view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
+          case Some(HaystackKinds.ImportingLayout) => throw Fault("config", StoreImport.UnfinishedText)
+          case Some(body) if HaystackKinds.retiredLayout(body) => throw ClickHouseStorage.left(view)
+          case _ => ()
+        }
+        opened(view)
       }
       val read = ItemRow.page(view, after, rows, pageBytes)
       val index = shared.index.on(view)
@@ -253,8 +261,9 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     def decided(after: String, rows: Int, refused: Int): IO[Option[(String, Int)]] = page(after, rows).recoverWith {
       case failure if refused < ConflictRepeats && StorageFailure.classOf(failure).contains(StorageFailureClass.ConflictWithWriter) => decided(after, (rows / 2).max(1), refused + 1)
     }
-    def loop(after: String, rows: Int): IO[Unit] = decided(after, rows, 0).flatMap(_.fold(IO.unit)(loop(_, _)))
-    loop("", ProjectionItems)
+    def loop(after: String, rows: Int): IO[Unit] = decided(after, rows, 0).flatMap(following)
+    def following(next: Option[(String, Int)]): IO[Unit] = next.fold(IO.unit)(loop(_, _))
+    decided("", ProjectionItems, 0).map(following)
   }
 }
 object ClickHouseItemRepository {
