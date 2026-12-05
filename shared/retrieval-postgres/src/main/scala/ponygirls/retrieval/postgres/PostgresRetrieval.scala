@@ -552,7 +552,14 @@ CREATE TABLE pony_retrieval_parked_chunks(namespace text NOT NULL,source_id text
   val v4 = """
 CREATE TABLE pony_retrieval_manifests(namespace text NOT NULL,ordinal bigint NOT NULL,id text NOT NULL,document text NOT NULL,source text NOT NULL,adopted_at timestamptz NOT NULL,PRIMARY KEY(namespace,ordinal));
 """
-  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4)
+  /** The stored readings of the models of a namespace: minutes, settled hours, and the last reading of the index
+    * under each adoption ([[PostgresModelReadings]]). */
+  val v5 = """
+CREATE TABLE pony_retrieval_model_minutes(namespace text NOT NULL,minute bigint NOT NULL,writer text NOT NULL,series text NOT NULL,value bigint NOT NULL,total bigint NOT NULL,buckets bigint[] NOT NULL,PRIMARY KEY(namespace,minute,writer,series));
+CREATE TABLE pony_retrieval_model_hours(namespace text NOT NULL,hour bigint NOT NULL,series text NOT NULL,value bigint NOT NULL,greatest bigint NOT NULL,minutes integer NOT NULL,total bigint NOT NULL,buckets bigint[] NOT NULL,PRIMARY KEY(namespace,hour,series));
+CREATE TABLE pony_retrieval_model_adoptions(namespace text NOT NULL,id text NOT NULL,adopted_at timestamptz NOT NULL,minute bigint NOT NULL,sources bigint NOT NULL,embedded bigint NOT NULL,pending bigint NOT NULL,failed bigint NOT NULL,PRIMARY KEY(namespace,id,adopted_at));
+"""
+  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5)
   /** Brings the adapter's tables up to date on `c`, a transaction of the caller: one advisory lock until the
     * transaction ends, one ledger of checksummed migrations. */
   def migrate(c: Connection): Unit = {
