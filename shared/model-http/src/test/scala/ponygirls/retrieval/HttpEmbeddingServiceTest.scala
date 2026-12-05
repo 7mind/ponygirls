@@ -26,6 +26,7 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
   private val beyondTheCase=1.hour
   private val shortInterval=20.millis
   private val manifestDeadline=2.seconds
+  private val maxResponseBytes=65536
   private val stamp=CIString(EmbeddingService.SpaceHeader)
   private val vector="""{"data":[{"index":0,"embedding":[1,0,0]}]}"""
 
@@ -78,7 +79,7 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
     def all: IO[List[ManifestEvent]] = events.get
   }
   private def reading(n: Long): Instant = Instant.ofEpochSecond(n)
-  private def transport(server: Served,credential: Path): EmbeddingTransport = EmbeddingTransport(server.operationUrl,credential.toString,3.seconds,65536,16,16384,262144)
+  private def transport(server: Served,credential: Path): EmbeddingTransport = EmbeddingTransport(server.operationUrl,credential.toString,3.seconds,maxResponseBytes,16,16384,262144)
   private def scenarioWith[A](watch: FiniteDuration,deadline: FiniteDuration,credential: Path)(test: (Served,Told,EmbeddingService) => IO[A]): A = (for {
     server <- served
     told <- Resource.eval((Ref.of[IO,List[ManifestEvent]](Nil),Ref.of[IO,Long](0L)).mapN(new Told(_,_)))
@@ -212,6 +213,18 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
       refused *> accepted *> timings *> server.all.map(asked => assertEquals(asked,Nil))
     }.unsafeRunSync()
   }
+  test("Reported: a transport outside its own bounds is config at construction, before anything is bound or asked") {
+    served.use { server =>
+      val valid=transport(server,emptyCredential)
+      List(valid.copy(credentialFile=""),valid.copy(deadline=Duration.Zero),valid.copy(deadline=1.day+1.second),valid.copy(maxResponseBytes=0),valid.copy(maxBatch=0),
+        valid.copy(maxBatch=1025),valid.copy(maxInputBytes=0),valid.copy(maxRequestBytes=0)).traverse { outside =>
+        HttpEmbeddingService.reported(outside,server.manifestUrl,shortInterval,manifestDeadline,_ => IO.unit,IO.realTimeInstant).use(_ => IO.unit).attempt
+      }.flatMap(constructed => server.all.map { asked =>
+        constructed.foreach(result => assertEquals(failure(result).code,"config"))
+        assertEquals(asked,Nil)
+      })
+    }.unsafeRunSync()
+  }
 
   test("Bound: a client sends the manifest's prefixes, model and dimensions to the operation URL and accepts the stamped answer") {
     List(false,true).foreach { send =>
@@ -336,6 +349,41 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
       } }
     } yield () }
   }
+  test("Bound: a call admitted before the binding became Changed may reach the service once; its answer is refused model-identity by its stamp and gives no vector") {
+    scenario(shortInterval) { (server,_,service) => for {
+      entered <- Deferred[IO,Unit]
+      release <- Deferred[IO,Unit]
+      _ <- server.manifest(reports(bound)) *> server.embedding(stamped(vector,bound.id))
+      _ <- service.bind(bound,true).use { binding => for {
+        client <- binding.client(1,0,EmbeddingTelemetry.noop)
+        admitted <- client.documents(List("fixture"),entered.complete(()) *> release.get).attempt.start
+        _ <- eventually("the call is in its admission")(entered.tryGet.map(_.nonEmpty))
+        unsent <- server.embeddings
+        _ <- server.manifest(reports(other)) *> server.embedding(stamped(vector,other.id))
+        _ <- eventually("the binding is Changed")(binding.state.map(reportsOf(_).nonEmpty))
+        _ <- release.complete(())
+        result <- admitted.joinWithNever
+        sent <- server.embeddings
+      } yield {
+        assertEquals(unsent,Nil)
+        assertEquals(failure(result).code,"model-identity")
+        assert(sent.size<=1,sent.size)
+      } }
+    } yield () }
+  }
+  /** Bodies that a client refuses for themselves, with the code of that refusal. */
+  private val unreadable=List(
+    ("no JSON","no vectors","model-json"),
+    ("beyond the bound of an answer",vector+" "*(maxResponseBytes+1-vector.length),"model-response-bound"))
+  for {
+    (body,text,own) <- unreadable
+    (stamping,stamps,code) <- List(("without the stamp",Nil,"model-identity"),("with another stamp",List(other.id),"model-identity"),("with the bound stamp",List(bound.id),own))
+  } test(s"Bound: an answer $stamping whose body is $body fails $code: the stamp is checked before the body is read") {
+    scenario(beyondTheCase) { (server,_,service) => for {
+      _ <- server.manifest(reports(bound)) *> server.embedding(stamped(text,stamps*))
+      result <- service.bind(bound,true).use(_.client(1,0,EmbeddingTelemetry.noop).flatMap(_.query("fixture").attempt))
+    } yield assertEquals(failure(result).code,code) }
+  }
   test("Bound: when the service reports the bound manifest again the binding is Verified and its calls succeed") {
     scenario(shortInterval) { (server,told,service) => for {
       _ <- server.manifest(reports(other)) *> server.embedding(stamped(vector,bound.id))
@@ -390,7 +438,7 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
       } }
     } yield () }
   }
-  test("Bound: a manifest outside its bounds is not bound (model-identity), nor any under bounds of the transport that no endpoint can have (config); nothing is asked") {
+  test("Bound: a manifest outside its bounds is not bound (model-identity) and nothing is asked; admission limits that no client can have are config") {
     scenario(shortInterval) { (server,_,service) => for {
       _ <- server.manifest(reports(bound))
       unbound <- List(bound.space.copy(revision=""),bound.space.copy(queryPrefix="q"*(EmbeddingManifest.MaxPrefixLength+1)),bound.space.copy(dimensions=1))
@@ -403,13 +451,6 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
       assertEquals(asked,Nil)
       assertEquals(failure(limits).code,"config")
     } }
-    served.use { server =>
-      HttpEmbeddingService.reported(transport(server,emptyCredential).copy(maxBatch=0),server.manifestUrl,shortInterval,manifestDeadline,_ => IO.unit,IO.realTimeInstant)
-        .use(_.bind(bound,true).use(_ => IO.unit).attempt <* IO.sleep(shortInterval*5)).flatMap(unusable => server.all.map { asked =>
-          assertEquals(failure(unusable).code,"config")
-          assertEquals(asked,Nil)
-        })
-    }.unsafeRunSync()
   }
 
   test("Watch: events are told once for each transition, with the ids of the bound and the reported manifest, and none while nothing changes") {

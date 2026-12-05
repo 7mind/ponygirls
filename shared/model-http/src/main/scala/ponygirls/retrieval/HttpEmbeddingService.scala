@@ -66,11 +66,13 @@ object HttpEmbeddingService {
     * when it reports the bound manifest after either. It is told nothing of the state a binding starts in, and nothing
     * while a question confirms the state. A sink that fails loses that event: the state is kept, and the watch goes on.
     *
-    * `config` when a URL is no full HTTP URL, the two differ in origin, or the interval or the deadline is not
-    * positive. The other bounds of `transport` are checked when a manifest is bound. */
+    * `config` when `transport` is outside its own bounds ([[EmbeddingTransport.validate]]), the manifest URL is no
+    * full HTTP URL or differs from the operation's in origin, or the interval or the deadline is not positive: a
+    * service refuses its configuration before anything is bound. */
   def reported(transport: EmbeddingTransport,manifestUrl: String,watchInterval: FiniteDuration,manifestDeadline: FiniteDuration,events: ManifestEvent => IO[Unit],clock: IO[Instant]): Resource[IO,EmbeddingService] =
     Resource.eval(IO {
       RetrievalChecks(watchInterval>Duration.Zero && manifestDeadline>Duration.Zero,"config","invalid manifest watch interval/deadline")
+      transport.validate()
       RetrievalChecks(origin(JsonHttp.operationUri(manifestUrl))==origin(JsonHttp.operationUri(transport.operationUrl)),"config","the manifest URL is not of the embedding operation's origin")
     }).flatMap(_ => JsonHttp.client(transport.deadline.max(manifestDeadline))).map(http => new Reported(transport,manifestUrl,watchInterval,manifestDeadline,events,clock,http))
 
@@ -107,10 +109,10 @@ object HttpEmbeddingService {
         manifest
       }
     }.adaptError { case RetrievalError("model-json",_,_) => RetrievalError("model-identity","the manifest is no JSON") }
-    /** `model-identity` for a manifest outside its bounds ([[EmbeddingManifest.validate]]), `config` for bounds of
-      * the transport that no endpoint can have ([[EmbeddingEndpoint.validate]]): nothing is bound and nothing is
-      * watched. So a binding can make its clients. A manifest without details can be bound: the saved one of an
-      * identity that was declared before. */
+    /** `model-identity` for a manifest outside its bounds ([[EmbeddingManifest.validate]]): nothing is bound and
+      * nothing is watched. The endpoint its clients are made for, the manifest's space and the transport together,
+      * is checked as well ([[EmbeddingEndpoint.validate]], `config`), so a binding can make its clients. A manifest
+      * without details can be bound: the saved one of an identity that was declared before. */
     def bind(manifest: EmbeddingManifest,verified: Boolean): Resource[IO,BoundEmbedding] = for {
       binding <- Resource.eval(for {
         _ <- IO { manifest.validate(); transport.endpoint(manifest.space).validate() }
