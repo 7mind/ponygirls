@@ -57,7 +57,7 @@ export class Readings {
     void this.refresh();
   }
 
-  /** Ends the schedule; a reading under way is dropped when it arrives. */
+  /** Ends the schedule: from now on nothing asks the collector, and a reading under way is dropped when it arrives. */
   stop(): void {
     this.stopped = true;
     this.disarm();
@@ -128,6 +128,8 @@ export class Readings {
   }
 
   private async read(): Promise<Reading> {
+    // A reading can come to its turn after the session ended: it waited behind one, or it follows a control.
+    if (this.stopped) return this.reading;
     const reading = await this.ask();
     if (this.stopped) return this.reading;
     this.reading = reading;

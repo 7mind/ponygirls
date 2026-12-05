@@ -192,3 +192,25 @@ test("the schedule's timer does not keep the process alive", async () => {
     readings.stop();
   }
 });
+
+// The session ends while the collector is slow: the reading of the start is under way, the opened pane's reading
+// and the one that follows a control wait behind it.
+test("after the stop no reading asks the collector: one that waited behind the reading under way is not started", async (t) => {
+  const s = schedule(t, RESOLVED);
+  s.collector.hold();
+  s.readings.start();
+  await settled();
+  const close = s.readings.watch(() => {});
+  const afterControl = s.readings.refresh();
+  await settled();
+  assert.deepEqual(s.collector.asked, [ASKED]);
+  s.readings.stop();
+  s.collector.release();
+  await settled();
+  assert.deepEqual(s.collector.asked, [ASKED], "the reading that waited was not started");
+  assert.deepEqual(await afterControl, { kind: "none" }, "it answers with what was held");
+  assert.deepEqual(await s.readings.refresh(), { kind: "none" });
+  close();
+  await settled();
+  assert.deepEqual(s.collector.asked, [ASKED], "nor is one that is asked for after the stop");
+});
