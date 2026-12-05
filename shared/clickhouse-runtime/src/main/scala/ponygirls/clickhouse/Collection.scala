@@ -13,13 +13,12 @@ import scala.concurrent.duration.*
   *   store's. A pass also holds the horizon it uses to at least twice the stale bound of the `control` its engine
   *   started on, which is the unit duration or, under shorter units, production's 60 s ([[Collector]])
   * @param stagingHorizon how long after a stage's stamp a unit of this engine may open that still records the stage
-  *   ([[StageTooOld]]), and what a pass of this engine chooses its stage floor by, unless the store records a longer
-  *   one, which the pass then uses: its stamp less the staging horizon and less the
-  *   longer of the staging horizon and the stale bound of the `control` its engine started on
-  *   ([[Collector.unnamedBefore]]), twice the staging horizon wherever that is at least the table's bound, two hours
-  *   in production. At least twice a unit's duration. An hour in production. Two engines over a store need not
-  *   agree on it: an engine whose staging horizon is longer than a pass's is refused a stage below the stage floor
-  *   that the pass recorded, and stages its rows again
+  *   ([[StageTooOld]]), and what a pass of this engine chooses the candidate for its stage floor by, unless the store
+  *   records a longer one, which the pass then uses: its stamp less the staging horizon and less the longer of the
+  *   staging horizon and the stale bound of the `control` its engine started on ([[Collector.unnamedBefore]]). At
+  *   least twice a unit's duration. An hour in production. Two engines over a store need not agree on it: an engine
+  *   whose staging horizon is longer than a pass's is refused a stage below the stage floor that the pass recorded,
+  *   in a unit whose head has that floor, and stages its rows again
   * @param versionsPerDelete the target by which a pass sizes its buckets, and no bound on what one delete judges: a
   *   pass divides the keys of `control`, by a hash of kind and key, into as many buckets as the row versions at or
   *   below the floor need at this many a bucket, one at the least and `buckets` at the most, and sends its deletes
@@ -52,7 +51,7 @@ final case class CollectionLimits(horizon: FiniteDuration, stagingHorizon: Finit
 }
 object CollectionLimits {
   private val Longest = 30.days
-  /** A floor ten minutes behind the server's clock, as the Chronicle design proposes (its 3.2, and the owner's "up
+  /** A horizon of ten minutes, as the Chronicle design proposes (its 3.2, and the owner's "up
     * to a day and ten minutes" of Q-C4); stages recorded by a unit whose opening read is within an hour of the
     * stage's stamp (3.4). */
   val production: CollectionLimits = CollectionLimits(10.minutes, 1.hour, 1000000L, 64, 10.minutes, 100.millis, 8)
@@ -166,12 +165,12 @@ object Floor {
   *   slot every time, as the pass read it afterwards, which is then `floorAfter` too; 0 for a store that has none
   * @param floorAfter the recorded floor the pass removed at: `floorBefore` when no header above it had a stamp older
   *   than the horizon, or another writer kept taking the slot of the floor's unit
-  * @param horizon the horizon the floor was chosen by: the store's, when it is longer than the configuration's
+  * @param horizon the horizon the pass went by: the store's, when it is longer than the configuration's
   * @param floorConflicts how often another writer's commit took the slot of the unit that moves the floor
-  * @param superseded row versions removed because a newer version at or below the floor supersedes them, by kind
-  * @param tombstones deletes removed because they were the only version of their key at or below the floor, by kind
-  * @param headers headers removed, all below the floor
-  * @param staged rows removed from staged tables because nothing names their stage, by table
+  * @param superseded row versions that a newer version at or below the floor supersedes, counted as gone, by kind
+  * @param tombstones deletes that were the only version of their key at or below the floor, counted as gone, by kind
+  * @param headers headers below the floor, counted as gone
+  * @param staged rows of the stages that nothing names, opened before the stage floor, counted as gone, by table
   * @param stageFloor the stage floor the pass removed staged rows below, an instant of the server's clock in
   *   milliseconds: the one its own unit recorded, or the one that was recorded before where the pass collects no
   *   staged table or its unit lost its slot every time; 0 for a store that has none. It is this pass's, and not the
@@ -530,9 +529,9 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * failed one, where its reason names one. */
   private def waiting(table: String): (Long, Long, Option[Int]) =
     one(Collecting.unfinished(table))(record => (record.whole("unfinished"), record.whole("failed"), Some(record.whole("code").toInt).filter(_ > 0)))
-  /** Waits until the server's list shows no unfinished delete of `table`, this pass's or another's. A delete that the
-    * server could not finish is ended at once, with every delete behind it that the server failed with it: it would
-    * keep every later delete of the table from ending (observed), and is tried again by the next pass. Each such
+  /** One wait for the server's list to show no unfinished delete of `table`, this pass's or another's; what it
+    * answers is the rule below. A delete that the server could not finish would keep every later delete of the
+    * table from ending (observed), and a wait ends the failed ones as that rule says. Each such
     * wait decides at each look at the list, in this order. A failed delete, where this wait has ended none: the
     * failed ones are ended, and the list is looked at again at once. After a delete was ended: `Ended`, at a look
     * that shows no failed delete or that comes [[CollectionLimits.deleteWait]] or more after the wait began. With
@@ -567,7 +566,8 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
   }
 
   /** The deletes of one table, in order: each is counted by its own condition, sent when the count is not nothing,
-    * and waited for before the next. Stops at a delete that was ended or is still running. */
+    * and waited for before the next. Stops at a wait that answers `Ended` or `Running` ([[quiet]]), the wait before
+    * the first delete among them. */
   private final class Table(name: String) {
     var ended: Option[Collected.Ended] = None
     var running = false
@@ -613,8 +613,8 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
 
   private def merge(one: Map[String, Long], other: Map[String, Long]): Map[String, Long] = other.foldLeft(one) { case (sum, (name, count)) => sum.updated(name, sum.getOrElse(name, 0L) + count) }
 
-  /** The deletes of `control` at `floor`: for each bucket the superseded versions and then, when that delete has
-    * ended, the deletes left alone; then the headers below the floor. */
+  /** The deletes of `control` at `floor`, sent as [[Table]] sends them: for each bucket the superseded versions and
+    * then the deletes left alone; then the headers below the floor. */
   private def control(floor: Long): (Map[String, Long], Map[String, Long], Long, Table) = {
     val table = new Table(Collecting.Control)
     var (superseded, tombstones, headers) = (Map.empty[String, Long], Map.empty[String, Long], 0L)
