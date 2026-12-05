@@ -135,7 +135,8 @@ and untouched lists, which searches a route keeps (only settled ones), the sessi
 end when a 401 answers a request that was superseded meanwhile (a search, an analysis,
 a completion, a record's history, incoming links and link targets) or the read of a
 link's target, and not when it answers a request of a session that another account's has
-replaced in the document, the account
+replaced in the document, that a list which went with the session applies no late analysis
+of its draft, the account
 outlet over a kept list and module-owned sign-out, and no native dialogs. Needs `HAYSTACK_CHROMIUM` and a prior `npm run build`.
 
 ## Browse

@@ -609,8 +609,36 @@ try {
     await replaced("a completion left with the query field", async (page, query) => { await query.blur(); await frames(page); });
     await replaced("a completion still awaited", async () => {});
   });
+  await check("shell: a list that is gone accepts nothing: the answer to the analysis of a draft, arriving after a 401 ended the session and the list with it, does not write the draft to the address", async () => {
+    const { context, page, state } = await open(browser, { width: 1440, colorScheme: "light" });
+    // As above: no request but the held ones is in flight when the session ends.
+    await context.addInitScript(() => { Object.defineProperty(Navigator.prototype, "connection", { get: () => undefined }); });
+    try {
+      await signIn(page, "#/browse");
+      await waitRows(page, PAGE);
+      const query = page.getByRole("combobox", { name: "Query", exact: true });
+      const completion = state.hold("/api/v1/complete", (body) => body.query === "ty");
+      const analysis = state.hold("/api/v1/find-analyze", (body) => body.query === "ty");
+      await query.click();
+      await query.pressSequentially("ty");
+      await completion.seen;
+      await page.getByRole("button", { name: "Search", exact: true }).click();
+      await analysis.seen;
+      const address = new URL(page.url()).hash;
+      state.session = null;
+      completion.release();
+      await page.getByLabel("Username", { exact: true }).waitFor();
+      const answered = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/find-analyze");
+      analysis.release();
+      await answered;
+      await frames(page);
+      assert.equal(new URL(page.url()).hash, address, "the list that is gone did not apply the draft whose analysis it had asked for");
+      assert.equal(state.searches.filter((body) => body.query === "ty").length, 0, "and searched nothing");
+      await state.noNativeDialogs();
+    } finally { await context.close(); }
+  });
 } finally {
   if (browser !== undefined) await browser.close();
   await new Promise((resolve) => server.close(resolve));
 }
-assert.equal(results.length, 7);
+assert.equal(results.length, 8);
