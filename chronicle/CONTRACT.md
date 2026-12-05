@@ -352,7 +352,8 @@ Literal evidence is binary, not a graded full-text score. Lexical AND matches
 can all tie and therefore retain recency order; OR can reward matching more
 operands. Semantic noise is ordered, not removed. RRF scores are not confidence
 and have no acceptance threshold. Dashboard Lexical substring retrieval remains
-distinct from MCP's published-passage websearch/RRF algorithm.
+distinct from MCP's published-passage websearch/RRF algorithm; Dashboard Hybrid
+and MCP read the same word lists.
 
 Column ordering retains version2 opaque cursors. Relevance uses version4 with
 the name of the store's ranking (`postgres-words-1`), exact numeric score text
