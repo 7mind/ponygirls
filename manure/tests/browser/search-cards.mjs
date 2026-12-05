@@ -155,8 +155,12 @@ if (input.stage === "provider") {
     assert.equal(await query(page).inputValue(), example);
     assert.equal(await page.evaluate(() => document.activeElement.id), "filter-text");
     await page.getByText("Draft changed — press Enter to apply").waitFor();
+    // A draft that does not parse is diagnosed as in the list; typing changes neither the address nor what is requested.
+    await query(page).fill("tag:");
+    assert.equal(await page.locator("#query-diagnostic").textContent(), "Expected a value immediately after the colon.");
     await query(page).fill("");
     await query(page).pressSequentially("tag:cardfix hayneedle");
+    assert.equal(await page.locator("#query-diagnostic").isHidden(), true);
     assert.equal(await page.evaluate(() => location.hash), "#/search", "a draft does not change the address");
     assert.equal((await sent(page)).length, before, "entering the idle view, an example and typing send no list or search request");
     // The address alone: after a reload, when the session and the capabilities are known, nothing is requested either.
@@ -262,6 +266,13 @@ if (input.stage === "provider") {
     assert.deepEqual(shown.map((card) => card.evidence), answer.hits.map((hit) => hit.evidence.map((entry) => ["Matched", evidenceLine(entry)])), "one line per matched field");
     assert.equal(await page.locator("#result-cards img, #result-cards script").count(), 0, "evidence and names are text, never markup");
     assert.equal(await cards(page).first().locator(".result-card-evidence .chip").textContent(), "Matched");
+    // Typing over shown results sends nothing and keeps them.
+    const typed = (await sent(page)).length;
+    await query(page).pressSequentially(" tag:cardfix more words");
+    await page.getByText("Draft changed — press Enter to apply").waitFor();
+    assert.equal((await sent(page)).length, typed, "typing sends no request");
+    assert.equal(await cards(page).count(), PUBLISHED);
+    assert.equal(await statusText(page), `${PUBLISHED} hits · hybrid`);
     // This server reports one evidence entry per hit; the wire allows several. An answer rewritten in the page shows each
     // on its own line: a name match without its text (the title is that text), every other field with its text or path.
     await page.evaluate(() => { window.__cards.evidence = [
@@ -482,6 +493,7 @@ if (input.stage === "provider") {
     const reads = (await sent(page)).length;
     await nav(page, "Artifacts").click();
     await onRoute(page, "artifacts", phrase);
+    await noticeIs(page, WAITS);
     assert.equal(await query(page).inputValue(), phrase);
     await nav(page, "Upload").click();
     await page.getByRole("heading", { name: "Upload", exact: true }).waitFor();
@@ -519,6 +531,11 @@ if (input.stage === "provider") {
     await query(page).fill("hayneedle changed draft");
     await page.getByText("Draft changed — press Enter to apply").waitFor();
     await fits("Search with a changed draft");
+    await apply(page, "search", "state:uploading");
+    await cardCount(page, 1);
+    await fits("Search with a state mark and a tag, a hostname and a project path wider than the window");
+    await apply(page, "search", "hayneedle");
+    await cardCount(page, PUBLISHED);
     await presentation(page, "List").click();
     await statusIs(page, new RegExp(`^${PAGE} hits · hybrid$`));
     await fits("Artifacts with ranked rows");
