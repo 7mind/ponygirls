@@ -11,11 +11,12 @@ names: no instruction file of the repository, no conversation.
 | S0 `unit-s0-usearch-addon.md` | The USearch Node addon as a Nix package that an extension can import | The pinned Node on the flake's systems | Low: a check loads it or does not | The coordinator runs the unit's check |
 | S1 `unit-s1-text-index.md` | The package `@ponygirls/pi-search`: store, word rule, chunks, literal candidates, ranked word search | Any JavaScript string as text, literal and query | A model-facing tool silently missing text it should find; nobody reads the code line by line | Deterministic check and one reviewing model, two rounds at most |
 | S2a `unit-s2a-embedding-client.md` | The embedding client: manifest, space id, the HTTP service bound to a manifest | Every document of the shared manifest cases; any text; a service that answers wrongly, late or too much | Vectors made under a wrong identity or prefix rank badly and nothing fails; a credential in an error | Deterministic check and one reviewing model, two rounds at most |
+| S2b1 `unit-s2b1-vector-table.md` | Vectors in the store, and the exact vector search | Any vectors of a space's dimensions; documents replaced, removed and put again; an index emptied by a version change | A vector served for a text it was not made from, or an exact ranking that is not exact (the approximate index is measured against it); embeddings lost that were expensive to make | Deterministic check and one reviewing model, two rounds at most |
 | S4 `unit-s4-archive-find.md` | `context_recall`: `find` through the index, and a word mode | Every branch and request the tool accepts today; sessions with and without a file; an index that is empty, partial, lost or failing | An extension that is on by default in every session: a model silently missing archived evidence, or a broken session; nobody reads the code line by line | Deterministic check and two reviewing models with separate questions (the equality with the scan; what happens to a session when the index fails), two rounds at most |
 
-S0 landed as merge `5f4b86a08`; what it established about the addon is `usearch-addon-facts.md`. Still to be
-briefed, in this order of dependence: S2b the vector
-table and the USearch index with its file protocol; S2c the semantic and hybrid legs with background embedding;
+S0 landed as merge `5f4b86a08`; what it established about the addon is `usearch-addon-facts.md`. S1 landed as merge
+`ac10c5280`. Still to be briefed, in this order of dependence: S2b2 the USearch index over the stored vectors,
+with its file; S2c the semantic and hybrid legs with background embedding;
 S3 the Historian tool; S5 the experiment that decides whether archived output is embedded; S6 the Home Manager
 options, the user-service module for the embedding runtime and the status pane.
 
