@@ -1,13 +1,14 @@
 /**
  * Layout and accessibility (U15): the narrow layout's drawers (10a to 10c), both themes (11a, 11b) with the precedent's
  * text audit (no text below 12 px, contrast at least 4.5:1), no horizontal overflow, the keyboard in menus and the log
- * region.
+ * region; a room id of the greatest length (63 characters) in the composer's room chip.
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import type { Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 import { openWorld, type World } from "./harness.ts";
-import { main, roster, same, scene, timeline, until } from "./scenes.ts";
+import { composer, fillIn, picker } from "./participants.ts";
+import { main, message, roster, same, scene, text, timeline, until } from "./scenes.ts";
 
 let world: World;
 const MIN_TEXT_PX = 12, MIN_CONTRAST = 4.5;
@@ -55,12 +56,17 @@ function textAudit({ minPx, minContrast }: { minPx: number; minContrast: number 
   return { checked, problems };
 }
 
+const noOverflow = (page: Page): Promise<boolean> => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+/** Whether what `locator` names lies inside the viewport, from its left edge to its right one. */
+const inside = (locator: Locator): Promise<boolean> =>
+  locator.evaluate((element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.left >= 0 && box.right <= innerWidth; });
+
 async function audit(page: Page, what: string): Promise<void> {
   const result = await page.evaluate(textAudit, { minPx: MIN_TEXT_PX, minContrast: MIN_CONTRAST });
   assert.ok(result.checked > 20, `${what}: the audit saw the page (${result.checked} texts)`);
   // The problems name classes and sizes, never text.
   same(result.problems, [], `${what}: text size and contrast (${result.problems.join("; ")})`);
-  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${what}: no horizontal overflow`);
+  assert.ok(await noOverflow(page), `${what}: no horizontal overflow`);
 }
 
 for (const colorScheme of ["light", "dark"] as const) {
@@ -137,4 +143,35 @@ test("A3: narrow, the account button keeps its accessible name and opens its men
     await page.keyboard.press("Enter");
     await page.getByRole("menu", { name: "Account" }).waitFor();
   }, { width: 390, height: 844 });
+});
+
+/** The greatest length of a room id (R28; `ROOM_ID` of src/participation.ts). */
+const ROOM_ID_CHARS = 63;
+/** A room id of the greatest length without a place where a line could break; `tag` tells the cases' rooms apart. */
+const longId = (tag: string): string => tag.padEnd(ROOM_ID_CHARS, "w");
+const NARROW = { width: 390, height: 844 };
+
+test("a room id of the greatest length at 390 px: the member's room page does not overflow sideways, neither with the composer's room chip nor with Choose the room of a direct draft without a recipient; either ends inside the viewport, its label cut, its text and title keeping the whole id", async () => {
+  const room = longId("chip");
+  await world.join("alice", room);
+  await world.join("bob", room);
+  const posted = await world.say("bob", room, "words in a room with a long id");
+  await scene(world, "alice", `#/room/${room}`, async ({ page }) => {
+    await message(page, posted).waitFor();
+    const chip = composer(page).locator(".to-room");
+    await chip.waitFor();
+    same(await noOverflow(page), true, "with the room chip the document does not overflow sideways");
+    same([await text(chip), await chip.getAttribute("title"), await inside(chip)], [`Room: everyone in ${room}`, `Room: everyone in ${room}`, true],
+      "the room chip keeps the whole id in its text and title, inside the viewport");
+    // P2: the last recipient removed leaves a direct draft without one, which offers the room as a button.
+    await fillIn(picker(page), "bob");
+    await page.getByRole("option", { name: /^bob\/human/ }).waitFor();
+    await picker(page).press("Enter");
+    await composer(page).getByRole("button", { name: "Remove bob/human from recipients" }).click();
+    // Found by its accessible name: the whole id.
+    const choose = composer(page).getByRole("button", { name: `Choose the room: everyone in ${room}`, exact: true });
+    await choose.waitFor();
+    same(await noOverflow(page), true, "with Choose the room the document does not overflow sideways");
+    same([await choose.getAttribute("title"), await inside(choose)], [`Choose the room: everyone in ${room}`, true], "Choose the room keeps the whole id in its name and title, inside the viewport");
+  }, NARROW);
 });
