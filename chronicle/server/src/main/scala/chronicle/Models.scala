@@ -11,7 +11,7 @@ import io.circe.Json
 import java.util.UUID
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.duration.*
-import ponygirls.retrieval.{JsonHttp,EmbeddingCodec,RetrievalError}
+import ponygirls.retrieval.{JsonHttp,EmbeddingCodec,EmbeddingGuard,RetrievalError}
 
 object Fragments {
   val maxBytes = 2048
@@ -50,6 +50,10 @@ object IndexingBudget {
 trait Embedder {
   def documents(owner: String,text: List[String]): IO[List[List[Double]]]
   def query(owner: String,text: String): IO[List[Double]]
+  /** Whether embedding is held: the embedding service reports another manifest than the one this embedder is bound to
+    * ([[EmbeddingIdentity.held]]). While it is, a request of this embedder fails `model-identity` without being sent,
+    * and a worker lane begins no claim (Worker.step). An embedder that is bound to no service is never held. */
+  def onHold: IO[Boolean] = IO.pure(false)
   private[chronicle] def documentsGuarded(owner: String,text: List[String],beforeDispatch: IO[Unit]): IO[List[List[Double]]] =
     beforeDispatch *> IO.defer(documents(owner,text))
   private[chronicle] def queryGuarded(owner: String,text: String,beforeDispatch: IO[Unit]): IO[List[Double]] =
@@ -74,18 +78,30 @@ final class ModelHttp(client: Client[IO],telemetry: ModelTelemetry,admission: Mo
   def this(client: Client[IO],telemetry: ModelTelemetry,admission: ModelAdmission) = this(client,telemetry,admission,ModelHttp.Statuses.untyped)
   def post(context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json): IO[Json] =
     postDecoded(context,endpoint,credentialFile,timeout,maxBytes,payload)(identity)
-  def postDecoded[A](context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit]=IO.unit)(decode: Json => A): IO[A] = IO.defer {
+  def postDecoded[A](context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit]=IO.unit)(decode: Json => A): IO[A] =
+    admitted(context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,EmbeddingGuard.none)(decode)
+  /** `postDecoded` for the embedding request, which passes the guard of the process's embedding identity
+    * (`EmbeddingGuard`) in the two places its contract names. `guard.before` is asked when the call begins, and again
+    * when the call holds its admission and its credential, before `beforeDispatch`: a failure there fails the call,
+    * `beforeDispatch` does not run and nothing is sent. `guard.answer` is given the headers of an answer of a
+    * successful status before anything of its body is read (`JsonHttp.postCheckedF`): a failure fails the call,
+    * whatever the body holds, and nothing of the answer is decoded or counted as usage. Either failure leaves as a
+    * DomainError of the guard's code, `model-identity`. */
+  def postGuarded[A](context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit],guard: EmbeddingGuard)(decode: Json => A): IO[A] =
+    guard.before.adaptError { case error: RetrievalError => DomainError(error.code,error.detail) } *> admitted(context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,guard)(decode)
+  private def admitted[A](context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit],guard: EmbeddingGuard)(decode: Json => A): IO[A] = IO.defer {
     admission.request(context.purpose).use { _ =>
       // Typed statuses only (`indexing.providerBackoff` on): a Ref for the response's status, set as the exchange starts.
       // Untyped, the exchange is the one before: the client itself, and no Ref.
       if(statuses.typed) Ref.of[IO,Option[Int]](None).flatMap { status =>
-        postDecoded(Client[IO](request => client.run(request).evalTap(response => status.set(Some(response.status.code)))),Some(status),context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch)(decode)
+        exchanged(Client[IO](request => client.run(request).evalTap(response => status.set(Some(response.status.code)))),Some(status),context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,guard)(decode)
       }
-      else postDecoded(client,None,context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch)(decode)
+      else exchanged(client,None,context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,guard)(decode)
     }
   }
-  /** The exchange of `postDecoded` over `via`; `status`: the typed mode's response status. */
-  private def postDecoded[A](via: Client[IO],status: Option[Ref[IO,Option[Int]]],context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit])(decode: Json => A): IO[A] =
+  /** The exchange of `postDecoded` and of `postGuarded` over `via`; `status`: the typed mode's response status. With
+    * `EmbeddingGuard.none` both checks pass always, and the exchange is `JsonHttp.postF`'s. */
+  private def exchanged[A](via: Client[IO],status: Option[Ref[IO,Option[Int]]],context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit],guard: EmbeddingGuard)(decode: Json => A): IO[A] =
     Ref.of[IO,ProviderUsage](ProviderUsage.unknown).flatMap { usage =>
       Resource.makeCase(telemetry.begin(context)) { (ticket,exit) =>
         val outcome=exit match {
@@ -98,7 +114,7 @@ final class ModelHttp(client: Client[IO],telemetry: ModelTelemetry,admission: Mo
         JsonHttp.credential(credentialFile).flatMap { credential =>
           // Admission and credential I/O can wait. Recheck here, without keeping JDBC resources across dispatch.
           // This is the authorization point, not a guarantee of recall once dispatch is authorized.
-          beforeDispatch *> JsonHttp.postF(via,endpoint,credential,timeout.seconds,maxBytes,payload) { json =>
+          guard.before *> beforeDispatch *> JsonHttp.postCheckedF(via,endpoint,credential,timeout.seconds,maxBytes,payload)(guard.answer) { json =>
             usage.set(ProviderUsage.parse(json,context.purpose)).as(json).map(decode)
           }
         }
@@ -137,7 +153,14 @@ object AnnotationRequestPolicy {
       }
     }
 }
-final class OpenAIEmbedder(http: ModelHttp,config: Config) extends Embedder {
+/** Chronicle's embedding requests: the prefixes, the dimensions and the model of the configuration's `embedding`, which
+  * is the space of `identity`'s manifest (`internal` otherwise: the process was wired with another identity than the
+  * one it was resolved to), and every request through `identity`'s guard ([[ModelHttp.postGuarded]]): an answer that
+  * does not carry the stamp of the bound manifest gives no vector, for an indexing batch and for a query alike, and
+  * while the embedding service reports another manifest no request is sent. */
+final class OpenAIEmbedder(http: ModelHttp,config: Config,identity: EmbeddingIdentity) extends Embedder {
+  Check(identity.manifest.id==EmbeddingSpaceDescriptor.from(config.embedding).id,"internal","the embedder's identity is not the embedding space of its configuration")
+  override def onHold: IO[Boolean] = identity.held
   def documents(owner: String,text: List[String]): IO[List[List[Double]]] = documentsGuarded(owner,text,IO.unit)
   override private[chronicle] def documentsGuarded(owner: String,text: List[String],beforeDispatch: IO[Unit]): IO[List[List[Double]]] =
     embed(ModelCallContext(owner,ModelWorkload.IndexEmbedding),text.map(config.embedding.documentPrefix+_),beforeDispatch)
@@ -146,14 +169,28 @@ final class OpenAIEmbedder(http: ModelHttp,config: Config) extends Embedder {
     embed(ModelCallContext(owner,ModelWorkload.QueryEmbedding),List(config.embedding.queryPrefix+text),beforeDispatch).map(_.head)
   private def embed(context: ModelCallContext,text: List[String],beforeDispatch: IO[Unit]): IO[List[List[Double]]] = {
     val cfg = config.embedding
-    Check(text.forall(_.getBytes(UTF_8).length <= 16384),"invalid","embedding input bound including prefix")
-    Check(text.nonEmpty && text.size<=16,"invalid","embedding batch bound")
+    Check(text.forall(_.getBytes(UTF_8).length <= OpenAIEmbedder.maxInputBytes),"invalid","embedding input bound including prefix")
+    Check(text.nonEmpty && text.size<=OpenAIEmbedder.maxBatch,"invalid","embedding batch bound")
     val payload=EmbeddingCodec.payload(cfg.model,text,cfg.dimensions,cfg.sendDimensions)
-    http.postDecoded(context,cfg.endpoint,cfg.credentialFile,cfg.timeoutSeconds,cfg.maxResponseBytes,payload,beforeDispatch)(identity).map { json =>
+    http.postGuarded(context,cfg.endpoint,cfg.credentialFile,cfg.timeoutSeconds,cfg.maxResponseBytes,payload,beforeDispatch,identity.guard)(json => json).map { json =>
       try EmbeddingCodec.decode(json,text.size,cfg.dimensions)
       catch { case error: RetrievalError => throw DomainError(error.code,error.detail) }
     }
   }
+}
+object OpenAIEmbedder {
+  /** The most inputs of one request, and the most bytes of one input as UTF-8, its prefix included. */
+  val maxBatch = 16
+  val maxInputBytes = 16384
+  /** The most bytes a JSON text takes for one byte of an input: a control character, one byte, is written `\u00xx`. */
+  private val escapedBytesPerByte = 6
+  /** What a request holds beside its inputs' texts: the member names, the model's name (a manifest's bound, escaped),
+    * the dimensions and the punctuation of the inputs. */
+  private val envelopeBytes = 16384
+  /** A bound that the largest request Chronicle makes fits in: a full batch of inputs of the most bytes, every byte
+    * escaped, and the envelope. It is the request bound of the transport the embedding service is given
+    * ([[EmbeddingIdentity.transport]]); this embedder bounds its requests by the two bounds above. */
+  val maxRequestBytes: Int = maxBatch*maxInputBytes*escapedBytesPerByte+envelopeBytes
 }
 final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnotator,embedder: Embedder,config: Config,profiles: IndexProfileCatalog,admission: ModelAdmission,logger: logstage.IzLogger,failureBackoff: Worker.FailureBackoff,snapshots: SnapshotAdmission,leases: Worker.Leases,coolDown: Worker.CoolDown,repeats: StoreUnits.Repeats) {
   def this(archive: SessionArchive,problemAnnotator: ProblemPassageAnnotator,embedder: Embedder,config: Config,profiles: IndexProfileCatalog,admission: ModelAdmission,logger: logstage.IzLogger,failureBackoff: Worker.FailureBackoff,snapshots: SnapshotAdmission,leases: Worker.Leases,coolDown: Worker.CoolDown) =
@@ -772,14 +809,21 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   /** One iteration of `lane` (its claim of the waiting order, else today's) and how long the lane then waits before its next
     * claim: after an attempt nothing, or with `indexing.providerBackoff` its cool-down (Worker.LanePause); idle the idle
     * delay; after a failed claim the failure back-off. Under the waiting order lane 0 holds the large-job permit throughout
-    * (`inLane` around the whole loop), its pause included. */
-  private[chronicle] def step(lane: Lane): IO[FiniteDuration] = (claimOrder match {
-    case ClaimOrderMode.SourceId => iteration
-    case ClaimOrderMode.Waiting(bulkLanes) => laneIteration(ClaimLane.of(lane.index,bulkLanes))
-  }).flatMap {
-    case Worker.Iteration.Processed(attempt) => if(providerBackoff) paused(lane,attempt) else IO.pure(Duration.Zero)
-    case Worker.Iteration.Idle => IO.pure(idleDelay)
-    case Worker.Iteration.ClaimFailed => IO.pure(failureBackoff.delay)
+    * (`inLane` around the whole loop), its pause included. While embedding is held (Embedder.onHold: the embedding service
+    * reports another manifest than the bound one) the lane makes no claim and waits the idle delay, and it claims as
+    * before once the hold has ended. The lane asks before each claim, and a claim that had begun when the hold began is
+    * completed and its attempt charged. So at the beginning of a hold at most one attempt per lane is charged: the job
+    * in flight, or the one whose claim had begun. */
+  private[chronicle] def step(lane: Lane): IO[FiniteDuration] = embedder.onHold.flatMap {
+    case true => IO.pure(idleDelay)
+    case false => (claimOrder match {
+      case ClaimOrderMode.SourceId => iteration
+      case ClaimOrderMode.Waiting(bulkLanes) => laneIteration(ClaimLane.of(lane.index,bulkLanes))
+    }).flatMap {
+      case Worker.Iteration.Processed(attempt) => if(providerBackoff) paused(lane,attempt) else IO.pure(Duration.Zero)
+      case Worker.Iteration.Idle => IO.pure(idleDelay)
+      case Worker.Iteration.ClaimFailed => IO.pure(failureBackoff.delay)
+    }
   }
   private def paused(lane: Lane,attempt: Worker.Attempt): IO[FiniteDuration] = IO(lane.pause.after(attempt)).flatMap { change =>
     val index=lane.index

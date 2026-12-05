@@ -37,7 +37,7 @@ final class RawStreamTest extends munit.FunSuite {
   private def routes(f: (Browser,RawStreamGraph,String) => IO[Unit]): Unit = database { (config,_,_) =>
     val production: Module=_root_.chronicle.plugins.ChroniclePlugin
     val module=production.overriddenBy(new ModuleDef {
-      make[Config].fromValue(config); make[org.http4s.client.Client[IO]].fromValue(org.http4s.client.Client.fromHttpApp[IO](HttpApp.notFound[IO]))
+      make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config)); make[org.http4s.client.Client[IO]].fromValue(org.http4s.client.Client.fromHttpApp[IO](HttpApp.notFound[IO]))
       make[RawStream.Policy].fromValue(RawStream.Policy(window,window,1)); make[RawStreamGraph]
     })
     ChronicleInjector().produceGet[RawStreamGraph](module).use { graph => for {

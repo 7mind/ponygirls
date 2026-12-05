@@ -9,7 +9,8 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * (the vector index of the configured dimensions); `startupCandidateIndexBytes` is the largest heap a start builds the
   * candidate index on; `startupWordRows` and `startupWordHeads` are the most search rows and sources of an archive whose
   * word lists a start builds itself; `startupEmbeddingPartIndexBytes` is the largest heap of accepted work a start
-  * builds the index of the embedding parts on.
+  * builds the index of the embedding parts on. `identity` is the embedding identity the process is built under, and
+  * `told` receives what the start settled about it with the ledger of adopted manifests (below).
   *
   * How the port's guarantees are kept here. The first phase and the last are one transaction each; the middle one, the
   * backfill, is a transaction that checks and can refuse the start, then one committed transaction for each batch of
@@ -31,12 +32,23 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * The first phase also makes the objects of the word lists (migration 036; the word-search specification
   * docs/drafts/20261204-2000-chronicle-word-search-spec.md, R25 to R29) and, on an archive within `startupWordRows` and
   * `startupWordHeads`, the lists and their index; a larger archive whose lists are not built refuses the start with the
-  * operator's script (`wordLists`). An earlier release serves unchanged on a database that has them. */
-final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) extends ArchiveLifecycle {
-  def this(db: Database,config: Config,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int) =
-    this(db,config,startupCandidateIndexBytes,startupWordRows,startupWordHeads,Database.startupEmbeddingPartIndexBytes)
-  def this(db: Database,config: Config,startupCandidateIndexBytes: Long) = this(db,config,startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads)
-  def this(db: Database,config: Config) = this(db,config,Database.startupCandidateIndexBytes)
+  * operator's script (`wordLists`). An earlier release serves unchanged on a database that has them.
+  *
+  * The first phase runs at READ COMMITTED, which it sets itself before it takes the start lock: what it reads after the
+  * lock is what the starts before it committed, under any default level of the database or the role.
+  *
+  * The first phase also keeps the ledger of adopted manifests (migration 037, [[EmbeddingLedger]]): before the
+  * declaration's profiles are registered it records the decision `identity` carries ([[EmbeddingLedger.record]]): an
+  * adoption is written, a kept and an unverified manifest write nothing. The ledger must still hold the adoption the
+  * decision was made on: a start that finds another one, because another process's start adopted meanwhile, fails,
+  * `conflict`, and leaves nothing; the start made again decides on what it finds. `told` receives the lines of the
+  * decision after the whole start succeeded, as `report` receives its own; an adoption that leaves owners on a
+  * profile of another embedding space says so in a second line. An earlier release ignores the table. */
+final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) extends ArchiveLifecycle {
+  def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int) =
+    this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,Database.startupEmbeddingPartIndexBytes)
+  def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long) = this(db,config,identity,told,startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads)
+  def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit) = this(db,config,identity,told,Database.startupCandidateIndexBytes)
   private def migrate(c: Connection,name: String): Unit = {
     val stream=getClass.getResourceAsStream(s"/$name")
     Check(stream!=null,"config","missing migration resource")
@@ -134,7 +146,14 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     * fails reports none (its first transaction, the fill's, may have rolled back). */
   def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = {
     var filled=Option.empty[String]
+    var settled=Option.empty[EmbeddingLedger.Settled]
+    // The index of the dimensions, the profiles and the ledger are of one identity: the one the process was resolved to.
+    Check(identity.manifest.id==EmbeddingSpaceDescriptor.from(config.embedding).id,"internal","the start's embedding identity is not the embedding space of its configuration")
     db.transaction { c =>
+    // The first phase reads what earlier starts committed once it has the start lock (the ledger of adopted manifests:
+    // EmbeddingLedger.record). It states the level it needs before its first statement, whatever the default of the
+    // database or the role is; the runtime's reset at the next borrow gives the connection its default back.
+    c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
     Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
     requireCandidateIndex(c,startupCandidateIndexBytes)
     requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
@@ -154,6 +173,7 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     IndexingPreferenceSql.initialize(c)
     migrate(c,"032_indexing_eligibility.sql")
     migrate(c,"033_claim_order.sql")
+    migrate(c,"037_embedding_manifests.sql")
     migrate(c,"038_embedding_part_index.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
@@ -161,6 +181,8 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     AnnotationPartials.supersededAtStart(c)
     val dimensions=SearchPolicy.dimensions(config)
     Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ch_search_hnsw_d$dimensions ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec($dimensions)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$dimensions")
+    // The ledger of adopted manifests, before the space of the manifest is registered.
+    EmbeddingLedger.record(c,identity)
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
     declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
     val configured=declaration.users
@@ -191,6 +213,12 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     wordLists(c)
     StaticTokens.reconcile(c,declaration.tokens)
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users ON CONFLICT DO NOTHING",declaration.profiles.preferred.profile)
+    // After an adoption: the owners whose target stays a profile of another embedding space, every user having a target now.
+    val stranded=identity.decision match {
+      case ponygirls.retrieval.Adoption.Adopted(manifest,_) => EmbeddingLedger.stranded(c,manifest)
+      case _ => 0
+    }
+    settled=Some(EmbeddingLedger.Settled(identity.decision,stranded))
     }
     ArchiveProjection.backfill(db)
     db.transaction { c =>
@@ -200,6 +228,7 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
       migrate(c,"017_head_literal_candidates.sql")
     }
     filled.foreach(report)
+    settled.foreach(_.lines.foreach(told))
   }
   /** Under the start lock (ClaimOrderSeed.reseed takes it first). */
   def reseedClaimOrder(): ClaimOrderReseed = db.transaction(ClaimOrderSeed.reseed)
@@ -209,13 +238,14 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
 object PostgresLifecycle {
   /** A one-shot command's archive: its lifecycle on a pool of its own (Database.command: the process's service pool in
     * the compatible sizing, opened on use, so a migration beside a serving process stays within the role's headroom),
-    * with what `config` declares. Closing it closes the pool. */
+    * with what `config` declares, under the embedding identity `config` was resolved to; `told` as the lifecycle's.
+    * Closing it closes the pool. */
   final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration) extends AutoCloseable {
     def close(): Unit = db.close()
   }
-  def command(config: Config): Command = {
+  def command(config: Config,identity: EmbeddingResolution,told: String => Unit): Command = {
     val catalog=IndexProfileCatalog.current(config)
     val db=Database.command(config,catalog)
-    new Command(db,new PostgresLifecycle(db,config),ArchiveDeclaration.of(config,catalog))
+    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog))
   }
 }

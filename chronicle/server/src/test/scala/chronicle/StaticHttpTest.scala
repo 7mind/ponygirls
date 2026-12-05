@@ -37,8 +37,9 @@ class StaticHttpTest extends munit.FunSuite {
     fixture.use { dir =>
       EmberClientBuilder.default[IO].build.use { client =>
         val production: Module=_root_.chronicle.plugins.ChroniclePlugin
+        val config=Fixtures.config()
         val module=production.overriddenBy(new ModuleDef {
-          make[Config].fromValue(Fixtures.config())
+          make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
           make[org.http4s.client.Client[IO]].fromValue(client)
           make[Http.WebRoot].fromValue(Http.WebRoot(Some(dir.toString)))
         })
