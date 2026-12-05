@@ -1159,7 +1159,7 @@ class Harness:
         if SCALE != 1:
             config.update(maxRawReadBytes=int(BODY_BYTES * SCALE), maxIndexingBudgetBytes=self.budget)
         config['annotation'].update(endpoint=self.stub.origin + '/v1/chat/completions', credentialFile=str(root / 'empty-credential'), model='stub-annotation',
-                                    revision='upload-bounds', requestPolicy='strict-json-schema', timeoutSeconds=900, maxResponseBytes=1048576)
+                                    revision='upload-bounds', requestPolicy=dict(identity='strict-json-schema:responseTokens2048', responseTokens=2048, body={}), timeoutSeconds=900, maxResponseBytes=1048576)
         config['embedding'].update(endpoint=self.stub.origin + '/v1/embeddings', credentialFile=str(root / 'empty-credential'), model='stub-embedding',
                                    revision='upload-bounds', dimensions=DIMENSIONS, sendDimensions=False, timeoutSeconds=60, maxResponseBytes=4 * MiB)
         self.config.write_text(json.dumps(config))
@@ -1996,7 +1996,9 @@ def incremental_append(h, big, session, previous):
     count too), the model calls, the WAL. The work bound W is the tail (window K and the added pieces) plus the pieces of the
     passage open at the cut that the append rewrote: the stub's one passage spans the session and never changes its summary
     or tags, so none may be rewritten (H's bound, tail + the whole open passage, would be the session here). Every write and
-    model call within W; the publication incremental (every attempt's logged kind; the next version of the lineage). Readers:
+    model call within W; the chunk rows updated are those whose vectors the retirement cleared, the parent's pieces that the
+    version superseded (its window K and what the append rewrote; within W, since the append adds pieces); the publication
+    incremental (every attempt's logged kind; the next version of the lineage). Readers:
     the marker absent before and found after by lexical search with its chunk from the new tail at revision 3; the chunk page
     at the new end equals the new generation's last pieces; the prefix (chunk pages below window K, a rare literal's hits)
     unchanged; semantic and hybrid search, CLI and MCP, find the session first by a chunk the append wrote and by one of the
@@ -2051,12 +2053,16 @@ def incremental_append(h, big, session, previous):
         heap = h.server.gc_peaks(began, ended)
         tail, added_windows = int(new['pieces']) - first_ordinal, int(new['lastWindow']) - int(old['lastWindow'])
         work = tail + rewritten
+        # The retirement clears the vectors of the parent's pieces that the version superseded (migration 039), one chunk
+        # update each: the parent's pieces of window K and those of the open passage that the version wrote again.
+        superseded = int(old['pieces']) - first_ordinal + rewritten
 
         def total(*tables, kinds=('ins', 'upd', 'dele')):
             return sum(writes[table][kind] for table in tables for kind in kinds)
         bounds = [('annotation calls (added windows + window K)', calls['annotation'], added_windows + 1),
                   ('embedding inputs (the pieces embedded + one per semantic probe)', calls['inputs'], work + len(probes)),
-                  ('chunk inserts', total('ch_chunks', kinds=('ins',)), work), ('chunk updates and deletes', total('ch_chunks', kinds=('upd', 'dele')), work),
+                  ('chunk inserts', total('ch_chunks', kinds=('ins',)), work),
+                  ('chunk updates and deletes (the vectors of the parent\'s superseded pieces, cleared by the retirement)', total('ch_chunks', kinds=('upd', 'dele')), superseded),
                   ('search row inserts (HNSW insertions)', total('ch_search_chunks', kinds=('ins',)), work),
                   ('search row updates and deletes (retirement)', total('ch_search_chunks', kinds=('upd', 'dele')), work),
                   ('piece link inserts', total('ch_problem_pieces', kinds=('ins',)), work),
