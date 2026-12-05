@@ -140,6 +140,10 @@ trait StoreUnderTest {
   /** An adoption made by the shared ledger itself, in a unit of work of its own, below the storage's ports: what the
     * start of another process leaves. */
   def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): IO[Unit] = throw new UnsupportedOperationException("this store keeps no ledger of manifests")
+  /** Every indexing job the store holds for Haystack's index as the store itself names it, read below the ports: a
+    * text for each row, in a fixed order. Equal texts before and after mean that no job was written, superseded,
+    * replaced by an equal one or added. */
+  def jobs: IO[Vector[String]] = throw new UnsupportedOperationException("this store's jobs are not read below its ports")
 }
 /** A backend of the suites that run on both stores: an abstract suite takes one, and a `Memory...` and a `Postgres...`
   * class give it [[MemoryStorageAdapter]] and [[PostgresStorageAdapter]]. */
@@ -255,6 +259,9 @@ object PostgresStorageAdapter extends StorageAdapter {
     override def serving(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): PostgresStorage = PostgresStorage(database, policy, profile, indexing)
     override def adoptions: IO[List[AdoptedManifest]] = database.transaction(c => ledger.on(c).history(ManifestLedger.MaxHistory))
     override def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): IO[Unit] = database.transaction(c => ledger.on(c).adopt(manifest, source, at)).void
+    /** The rows of the adapter's table of jobs, every column: id, source, epoch, profile, run, state, fence, attempts,
+      * lease, earliest retry, preference epoch. */
+    override def jobs: IO[Vector[String]] = database.transaction(c => Sql.rows(c, "SELECT j::text FROM pony_retrieval_jobs j ORDER BY id")(_.getString(1)))
     /** Counted by the database, as the account module's own PostgreSQL leg counts them: a trigger on the imperative
       * users' table moves a sequence for each row inserted, updated or deleted, which a rollback does not undo. The
       * first call puts the trigger in place: what a case compares was written after a call. */
@@ -441,6 +448,11 @@ object ClickHouseStorageAdapter extends StorageAdapter {
     override def serving(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): ClickHouseStorage = open(policy, profile, indexing)
     override def adoptions: IO[List[AdoptedManifest]] = engine.read(ledger.history(_, ManifestLedger.MaxHistory))
     override def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): IO[Unit] = ledger.units(engine).unit(_.adopt(manifest, source, at)).void
+    /** Every version of every row of the index's jobs and of its queue of the jobs that can be claimed, read straight
+      * from the table: a job that a unit wrote again, as it was or otherwise, has a version more. */
+    override def jobs: IO[Vector[String]] = IO.blocking(db.rows(
+      "SELECT concat(kind, ' ', key, ' seq=', toString(seq), ' deleted=', toString(deleted), ' ', body, ' ', s1, ' ', s2, ' ', toString(n1), ' ', toString(n2), ' ', toString(t1)) AS line " +
+        "FROM control WHERE kind IN ('retrieval.job', 'retrieval.due') ORDER BY kind, key, seq").map(_.text("line")))
     /** Below the ports, as PostgreSQL loses its table: the statement that reads a session fails on its way to the
       * server, and the engine fails the unit `store-unavailable`. */
     def loseSessions: IO[Unit] = IO(wire.getOrElse(throw new IllegalStateException("this store's engine has no observed wire")).loseSessions())

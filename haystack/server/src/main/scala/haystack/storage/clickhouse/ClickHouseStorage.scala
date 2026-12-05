@@ -94,8 +94,9 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     * the layout of the index is `migrate`'s. */
   def saved: IO[Option[AdoptedManifest]] = engine.read(ClickHouseStorage.manifests.current)
   /** The staged tables of the index, then the unit of the projection's first page: the first unit of a start that
-    * writes rows of the index under the storage's profile, and the one that refuses a store in the middle of an
-    * import or left for another. `record` is given the ledger over that unit's view after those refusals, so an
+    * writes rows of the index under the storage's profile, and the one that refuses a store that is not a server's
+    * to write, by its layout's row as `migrate` does: in the middle of an import, left for another, or of a layout
+    * that is not this binary's. `record` is given the ledger over that unit's view after those refusals, so an
     * adoption is in the unit's block with the page's projections, or nowhere. Nothing makes the starts of two
     * processes run one after another on this store: of two such units that read the same head, the one that loses
     * its slot fails `conflict-with-writer` and is decided again, on a ledger that then holds what the other wrote. */
@@ -189,6 +190,8 @@ object ClickHouseStorage {
       PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Haystack), IndexingPreferenceLayout.key, IndexingPreferenceLayout.Enabled,
         IndexingPreferenceLayout.Epoch, indexing.defaultEnabled)))
 
+  /** What a start is told of a store whose layout's row no build of this binary's knowledge wrote. */
+  private[clickhouse] val UnknownLayout = "unknown database migration"
   /** The ledger of the manifests adopted for Haystack's index: the index's namespace. */
   private val manifests = new ClickHouseManifestLedger(HaystackStorage.IndexNamespace)
 
@@ -209,7 +212,7 @@ object ClickHouseStorage {
   /** What a server is told of such a store: the configuration fault that names the store it was left for, by the
     * origin its import's row holds (a store is left by `retireImport` only, which requires that row). */
   private[clickhouse] def left(view: ReadView): Fault =
-    Fault("config", ImportMarker.read(view).map(_.source.origin).filter(_.matches(Origin)).fold("unknown database migration")(StoreImport.retiredText))
+    Fault("config", ImportMarker.read(view).map(_.source.origin).filter(_.matches(Origin)).fold(UnknownLayout)(StoreImport.retiredText))
   /** The import the unit's state is in the middle of; a store that was left is in the middle of none. */
   private def importing(view: ReadView): ImportMarker = {
     if (retired(view)) throw TransferRefused(TransferRefusal.NotImporting)
@@ -227,7 +230,7 @@ object ClickHouseStorage {
       case Some(body) if body == HaystackKinds.PreviousLayout.toString => view.put(current)
       case Some(body) if body == HaystackKinds.ImportingLayout => throw Fault("config", StoreImport.UnfinishedText)
       case Some(body) if HaystackKinds.retiredLayout(body) => throw left(view)
-      case Some(_) => throw Fault("config", "unknown database migration")
+      case Some(_) => throw Fault("config", UnknownLayout)
     }
   }
   /** Whether the unit's state has no row of a kind the storage keeps: of Haystack's own, of the accounts, of the index

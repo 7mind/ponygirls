@@ -202,7 +202,10 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * state. No later page asks again: an import begins only on a store that holds nothing, so a store in which the
     * first page found an item beside a layout that is not an import's will never be in the middle of one, and a
     * first page that found no item is the last. A start pays one statement for it (a row by its key), whatever the
-    * store holds; a first page that is decided again reads the row again, as it reads everything again.
+    * store holds; a first page that is decided again reads the row again, as it reads everything again. The same
+    * read refuses, as `migrate` does, a store that was left for the one it was filled from and a row of a layout
+    * that is not this binary's (another build laid the store out after `migrate` had found it this one's): the unit
+    * that opens the index is the one that makes sure the store is a server's to write.
     *
     * '''What a failure leaves.''' A unit is whole or absent, and each item is with its projection in the unit that
     * read it. A start that ends at any point, by this process or by the store, leaves the pages whose units
@@ -227,12 +230,14 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     /** One unit: the page of at most `rows` items after `after`. Where the next page begins and how many items it
       * may hold; none when no item follows. */
     def page(after: String, rows: Int): IO[Option[(String, Int)]] = engine.write { view =>
-      // A store in the middle of an import is not a server's to project: its first unit says so.
-      // Nor is a store that was left for the store it was filled from: the one read of the layout's row says both.
+      // A store in the middle of an import is not a server's to project: its first unit says so. Nor is a store that
+      // was left for the store it was filled from, or one of another layout: the one read of the layout's row says all.
       if (after.isEmpty) {
         view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
           case Some(HaystackKinds.ImportingLayout) => throw Fault("config", StoreImport.UnfinishedText)
           case Some(body) if HaystackKinds.retiredLayout(body) => throw ClickHouseStorage.left(view)
+          // Any other row than this binary's: another build laid the store out since `migrate` found it this one's.
+          case Some(body) if body != HaystackKinds.LayoutVersion.toString => throw Fault("config", ClickHouseStorage.UnknownLayout)
           case _ => ()
         }
         opened(view)

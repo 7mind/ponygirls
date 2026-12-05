@@ -153,8 +153,14 @@ embedding service and adopt nothing.
    A credential file that cannot be read fails the start whatever is saved (`stage=embedding code=config`).
 4. The index is opened under the profile of that manifest and the corpus policy (stage `projection`), and **the
    decision is recorded in the unit of work that opens it**: on PostgreSQL the transaction that initializes the
-   index, on ClickHouse the unit of the projection's first page, which is also the one that refuses a store in the
-   middle of a migration. A start that fails or is refused there leaves the record as it was. The record must still
+   index, on ClickHouse the unit of the projection's first page. That unit first makes sure once more that the store
+   is a server's to write, as `migrate` did before the service was asked: on PostgreSQL it reads the ledger of
+   migrations under the schema lock, which a retirement takes too, so a retirement has either committed and is read
+   or waits until the index is open; on ClickHouse it reads the layout's row. A store that was retired, is in the
+   middle of a migration or was laid out by another build in between is refused with the code and the text of
+   `migrate`'s refusal (`haystack failure stage=projection code=config error=Fault message="the store was migrated
+   to … and retired: …"`, or `"unknown database migration"`), before anything of the index is written. A start that
+   fails or is refused in that unit leaves the record as it was. The record must still
    hold the adoption the decision was made on: where another process adopted while the service was asked, the unit
    writes nothing and the start ends
    `haystack failure stage=embedding code=conflict error=RetrievalError message="conflict"`, exit 1; the next start
@@ -1143,7 +1149,11 @@ waits for the service. A first start that is interrupted loses nothing: the unit
 next start reads their items and projects the rest ("The projection at a start"). Then every read and write
 answers as before, sessions and tokens are valid, and a request that is sent again under its id answers its
 recorded outcome. A lexical `retrieve` answers from the start; with an embedding endpoint the worker embeds every
-item again, and a semantic or hybrid query counts the items not yet published as `pending`. The `database` section
+item again, and a semantic or hybrid query counts the items not yet published as `pending`. With a reported
+embedding identity that first start makes the ClickHouse store's first adoption, since the record of manifests is
+not carried: it needs its embedding service to answer, and ends `stage=embedding code=model-identity-unknown`
+otherwise, where a start on the PostgreSQL store would have gone on unverified with its saved manifest; with a
+declared identity nothing is asked. The `database` section
 may stay in the file: a server uses the selected store only.
 
 **Going back** is a command, `haystack-server revert-store CONFIG.json`, with the same file of both sections and

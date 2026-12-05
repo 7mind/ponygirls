@@ -56,6 +56,9 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
   private val Titles = Vector("p:harbour" -> "harbour notes", "p:meadow" -> "meadow notes", "p:orchard" -> "orchard notes")
   /** The item a case commits after the others. */
   private val Late = "p:late" -> "late harbour notes"
+  /** The item a case commits while the binding holds. Its key is before the late item's: of two due jobs a claim
+    * takes the one of the first source by id. */
+  private val Held = "p:held" -> "held orchard notes"
   /** What the embedding service is asked for one item: its title and its description, a chunk each. */
   private def chunks(titles: String*): List[String] = (titles.toList ++ titles.map(_ => "d")).sorted
 
@@ -133,6 +136,25 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
   private def indexed(world: World, config: RetrievalConfig, now: Instant): IO[Unit] = serving(world, config, Unwatched, now).use { server =>
     Titles.traverse_(server.commit(_, _)) *> server.drained.map(assertEquals(_, Titles.size))
   }
+
+  /** The late item committed and its job claimed once and returned as after a failed attempt, due again at once:
+    * what a server leaves unfinished. The claim, by which the job is known. */
+  private def unfinished(server: Server): IO[WorkClaim] = for {
+    _ <- server.commit(Late._1, Late._2)
+    claim <- server.storage.background.claim(30, Instant.EPOCH).map(_.getOrElse(fail("the late item has a job")))
+    _ = assertEquals((claim.sourceId, claim.attempt), (Late._1, 1))
+    returned <- server.storage.background.unit(_.fail(claim, Instant.EPOCH)); _ = assertEquals(returned, Some(Instant.EPOCH.plusNanos(RetrievalUnit.retryDelay(1).toNanos)))
+  } yield claim
+  /** The job that `left` was a claim of is still the one job of the late item, at its second attempt: its id, its
+    * run, its epoch and its profile are that claim's. A job that was superseded and queued again would be another
+    * one at its first attempt. The worker then completes it. */
+  private def completed(server: Server, left: WorkClaim): IO[Unit] = for {
+    again <- server.storage.background.claim(30, Instant.EPOCH.plusSeconds(60)).map(_.getOrElse(fail("the returned job is due")))
+    _ = assertEquals((again.jobId, again.run, again.epoch, again.profile, again.sourceId, again.attempt, again.fence > left.fence), (left.jobId, left.run, left.epoch, left.profile, Late._1, 2, true))
+    _ <- server.storage.background.unit(_.fail(again, Instant.EPOCH))
+    jobs <- server.drained; _ = assertEquals(jobs, 1)
+    queued <- server.queued; _ = assertEquals(queued, false)
+  } yield ()
 
   private def eventually(what: String)(holds: IO[Boolean]): IO[Unit] = {
     def poll: IO[Unit] = holds.flatMap(reached => if (reached) IO.unit else IO.sleep(10.millis) *> poll)
@@ -363,30 +385,37 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     } yield ()
   }
 
-  check("the switch of a deployment from a declared identity to a reported one with the same values embeds nothing: the start keeps the manifest, records nothing, queues no job and computes no vector, and binds the manifest the service reports") { world =>
+  check("the switch of a deployment from a declared identity to a reported one with the same values embeds nothing: the start keeps the manifest, records nothing, computes no vector and leaves every job as it was, a job returned after a failed attempt among them, which is then completed as the job it was; it binds the manifest the service reports") { world =>
     for {
       _ <- IO(world.service.serve(First))
-      _ <- indexed(world, declared(world, First.space), T1)
+      left <- serving(world, declared(world, First.space), Unwatched, T1).use { server =>
+        Titles.traverse_(server.commit(_, _)) *> server.drained.map(assertEquals(_, 3)) *> unfinished(server)
+      }
+      jobs <- world.store.jobs; _ = assertEquals(jobs.isEmpty, false)
       computed = world.service.documents
       _ <- serving(world, reported(world), Unwatched, T2).use { server => for {
         lines <- server.lines; _ = assertEquals(lines, List(ManifestEvent.Kept(First.id).line))
         adoptions <- world.store.adoptions; _ = assertEquals(adoptions, List(AdoptedManifest(EmbeddingManifest(First.space, None), ManifestSource.Declared, T1)))
+        // No row of a job or of the queue was written by the start: nothing superseded, nothing queued anew.
+        after <- world.store.jobs; _ = assertEquals(after, jobs)
         state <- server.state
         _ = assertEquals((state, server.embedding.binding.manifest, server.embedding.binding.source), (IdentityState.Verified(T2), First, ManifestSource.Reported))
-        due <- server.once; _ = assertEquals(due, false)
-        found <- ranked(server, RetrievalMode.Semantic, Titles.map(_._1).toSet, 0L, First); _ = assertEquals(found.hits.head.id, "p:harbour")
-        queued <- server.queued; _ = assertEquals(queued, false)
+        found <- ranked(server, RetrievalMode.Semantic, Titles.map(_._1).toSet, 1L, First); _ = assertEquals(found.hits.head.id, "p:harbour")
         _ = assertEquals(world.service.documents, computed)
+        _ <- completed(server, left)
+        _ <- ranked(server, RetrievalMode.Semantic, Titles.map(_._1).toSet + Late._1, 0L, First)
+        _ = assertEquals(world.service.documents.drop(computed.size).sorted, chunks(Late._2))
       } yield () }
     } yield ()
   }
 
-  check("that switch while the embedding service cannot be reached: the saved manifest stays bound, unverified, and the start says so; nothing is recorded, no job is superseded and none is added, and lexical queries answer; when the service answers, the binding is verified and says so, and the job that waited is embedded") { world =>
+  check("that switch while the embedding service cannot be reached: the saved manifest stays bound, unverified, and the start says so; nothing is recorded, every job is left as it was, a job returned after a failed attempt among them, and lexical queries answer; when the service answers, the binding is verified and says so, and that job is completed as the job it was") { world =>
     for {
       _ <- IO(world.service.serve(First))
-      _ <- serving(world, declared(world, First.space), Unwatched, T1).use { server =>
-        Titles.traverse_(server.commit(_, _)) *> server.drained.map(assertEquals(_, 3)) *> server.commit(Late._1, Late._2)
+      left <- serving(world, declared(world, First.space), Unwatched, T1).use { server =>
+        Titles.traverse_(server.commit(_, _)) *> server.drained.map(assertEquals(_, 3)) *> unfinished(server)
       }
+      jobs <- world.store.jobs; _ = assertEquals(jobs.isEmpty, false)
       computed = world.service.documents
       _ = world.service.leave()
       _ <- serving(world, reported(world), Watched, T2).use { server => for {
@@ -396,6 +425,8 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
         state <- server.state
         _ = assertEquals((state, server.embedding.binding.manifest, server.embedding.binding.source), (IdentityState.Unverified(T2), EmbeddingManifest(First.space, None), ManifestSource.Reported))
         adoptions <- world.store.adoptions; _ = assertEquals(adoptions, List(AdoptedManifest(EmbeddingManifest(First.space, None), ManifestSource.Declared, T1)))
+        // No row of a job or of the queue was written by the start: nothing superseded, nothing queued anew.
+        after <- world.store.jobs; _ = assertEquals(after, jobs)
         _ <- unavailable(server, RetrievalMode.Semantic)
         _ <- lexical(server, Titles.map(_._1).toSet + Late._1)
         _ = world.service.serve(First)
@@ -403,9 +434,8 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
         verified <- server.state; _ = assertEquals(verified, IdentityState.Verified(T2))
         // What the first server published is served as it is, and the one job it left is the only one.
         _ <- ranked(server, RetrievalMode.Semantic, Titles.map(_._1).toSet, 1L, First)
-        jobs <- server.drained; _ = assertEquals(jobs, 1)
+        _ <- completed(server, left)
         _ <- ranked(server, RetrievalMode.Semantic, Titles.map(_._1).toSet + Late._1, 0L, First)
-        queued <- server.queued; _ = assertEquals(queued, false)
         _ = assertEquals(world.service.documents.drop(computed.size).sorted, chunks(Late._2))
       } yield () }
     } yield ()
@@ -495,7 +525,7 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     } yield ()
   }
 
-  check("while a server runs and its embedding service starts to report another manifest and to stamp its answers with it, the binding holds and says so: an indexing attempt fails and is returned with its back-off, semantic and hybrid queries are unavailable with the reason of a failed query embedding, the MCP tool's default mode answers lexically with its notice, lexical queries answer, and what is published stays; once the service reports the bound manifest again the binding says so, queries answer and the returned job is embedded, without a restart; a restart while the service reports the other manifest adopts it") { world =>
+  check("while a server runs and its embedding service starts to report another manifest and to stamp its answers with it, the binding holds and says so: the indexing attempt whose answer carries the other stamp fails and is returned with its back-off, an attempt that comes due during the hold fails so without a request to the service, semantic and hybrid queries are unavailable with the reason of a failed query embedding, the MCP tool's default mode answers lexically with its notice, lexical queries answer, and what is published stays; once the service reports the bound manifest again the binding says so, queries answer and both returned jobs are embedded, without a restart; a restart while the service reports the other manifest adopts it") { world =>
     val config = reported(world)
     val published = Titles.map(_._1).toSet
     val held = ManifestEvent.Changed(First.id, Revised).line
@@ -536,6 +566,20 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
         _ = assert(defaulted._2.linesIterator.contains("notice: " + notice) && defaulted._2.linesIterator.exists(_.startsWith("p:harbour r1 title /title score ")), defaulted._2)
         chosen <- routes.tool("mode" -> Json.fromString("semantic")); _ = assertEquals((chosen._1, chosen._2), (true, "error unavailable: " + EmbeddingFailed))
         _ = assertEquals(world.service.inputs.size, sent)
+        // An indexing attempt that comes due while the binding holds: the job of an item committed now. The attempt
+        // fails without a request to the service, and the job is returned with its back-off, as the first one was.
+        _ <- server.commit(Held._1, Held._2)
+        during <- IO.realTimeInstant
+        heldAttempt <- server.once.attempt
+        _ = assertEquals(heldAttempt.left.toOption.collect { case refused: RetrievalError => refused.code }, Some("model-identity"))
+        attempts <- server.failures
+        heldRetry = attempts match {
+          case List(first, IndexingEvent.AttemptFailed("haystack", key, 1, Some(at), "model-identity")) if key == Held._1 && List(first) == failures => at
+          case other => fail(s"expected the failed attempt of the item committed during the hold, returned with its back-off, after the first, got $other")
+        }
+        _ = assert(!heldRetry.isBefore(during.plusMillis(RetrievalUnit.retryDelay(1).toMillis)), s"$heldRetry is no back-off after $during")
+        _ = assertEquals(world.service.inputs.size, sent)
+        _ <- lexical(server, published + Late._1 + Held._1)
         // The watch goes on asking, and the binding holds for as long as the service reports the other manifest.
         questions = world.service.manifestQuestions
         _ <- eventually("the watch asked again")(IO(world.service.manifestQuestions >= questions + 3))
@@ -544,18 +588,22 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
         _ <- told(server, lines :+ ManifestEvent.Restored(First.id).line)
         restored <- server.state; _ = assertEquals(restored, IdentityState.Verified(T1))
         // What was published before is served as it is: nothing of it was embedded again.
-        found <- ranked(server, RetrievalMode.Semantic, published, 1L, First); _ = assertEquals(found.hits.head.id, "p:harbour")
+        found <- ranked(server, RetrievalMode.Semantic, published, 2L, First); _ = assertEquals(found.hits.head.id, "p:harbour")
         answered <- routes.retrieve(api.RetrievalMode.Hybrid); _ = assertEquals(answered, (Status.Ok, Right(published)))
-        _ <- eventually("the returned job is embedded after its back-off")(server.once)
-        later <- IO.realTimeInstant; _ = assert(!later.isBefore(retry), s"the job was claimed at $later, before $retry")
-        _ <- ranked(server, RetrievalMode.Semantic, published + Late._1, 0L, First)
-        _ = assertEquals(world.service.documents.drop(computed.size).sorted, (chunks(Late._2) ++ chunks(Late._2)).sorted)
-        failed <- server.failures; _ = assertEquals(failed, failures)
+        // Both returned jobs are embedded, each after its back-off and not before: the one whose answer was refused,
+        // and the one that was attempted during the hold, whose texts reach the service now for the first time.
+        _ <- eventually("a returned job is embedded after its back-off")(server.once)
+        _ <- eventually("the other returned job is embedded after its back-off")(server.once)
+        later <- IO.realTimeInstant; _ = assert(!later.isBefore(retry) && !later.isBefore(heldRetry), s"the jobs were claimed by $later, before $retry or $heldRetry")
+        _ <- ranked(server, RetrievalMode.Semantic, published + Late._1 + Held._1, 0L, First)
+        _ = assertEquals(world.service.documents.drop(computed.size).sorted, (chunks(Late._2) ++ chunks(Late._2) ++ chunks(Held._2)).sorted)
+        failed <- server.failures; _ = assertEquals(failed, attempts)
+        queued <- server.queued; _ = assertEquals(queued, false)
       } yield () }
       _ = world.service.serve(Revised)
       _ <- serving(world, config, Unwatched, T2).use { server => for {
         lines <- server.lines; _ = assertEquals(lines, List(ManifestEvent.Adopted(Some(First.id), Revised).line, EmbeddingStart.EmbeddedAgain))
-        _ <- ranked(server, RetrievalMode.Semantic, Set.empty, 4L, Revised)
+        _ <- ranked(server, RetrievalMode.Semantic, Set.empty, 5L, Revised)
       } yield () }
       adoptions <- world.store.adoptions
       _ = assertEquals(adoptions, List(AdoptedManifest(Revised, ManifestSource.Reported, T2), AdoptedManifest(First, ManifestSource.Reported, T1)))

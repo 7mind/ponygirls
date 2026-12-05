@@ -10,7 +10,8 @@ import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.Path
 import java.time.Duration as JavaDuration
-import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, OwnedServer, TestDatabase}
+import haystack.storage.clickhouse.HaystackKinds
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, EngineConfig, OwnedServer, Row, TestDatabase}
 import ponygirls.retrieval.{EmbeddingManifest, ManifestEvent, ManifestLedger, ManifestSource}
 import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
 import ponygirls.retrieval.postgres.PostgresManifestLedger
@@ -48,6 +49,14 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
     /** An adoption of `manifest` as reported, made by the shared ledger in a unit of work of its own: what the start
       * of another process leaves. */
     def adopt(manifest: EmbeddingManifest): IO[Unit]
+    /** From now on the store is no server's to write, by what the store itself holds: what a cut-over, or another
+      * build's start, leaves beside a server that is starting. */
+    def carryAway: IO[Unit]
+    /** The message a start on such a store is refused with, as a pattern. */
+    def carriedAway: String
+    /** What the store holds of an opened index: the names of what the unit that opens one writes besides an
+      * adoption. */
+    def opened: IO[List[String]]
   }
   protected def held: Resource[IO, Held]
 
@@ -91,22 +100,40 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
     } finally server.close()
   }
 
+  private val files = new java.util.concurrent.atomic.AtomicInteger
+  /** A complete configuration of `store` with the reported block of `service`, in a file of its own, and the port it
+    * listens on: a free one at each call. */
+  private def configured(dir: Path, store: Held, service: ControlledEmbedding): (Path, Int) = {
+    val port = Using.resource(new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")))(_.getLocalPort)
+    val block = Json.obj("operationUrl" -> Json.fromString(service.operationUrl), "manifestUrl" -> Json.fromString(service.manifestUrl),
+      "credentialFile" -> Json.fromString(write(dir, "embedding.credential", "")), "deadlineMs" -> Json.fromInt(5000), "maxResponseBytes" -> Json.fromInt(1048576),
+      "maxBatch" -> Json.fromInt(16), "maxInputBytes" -> Json.fromInt(8192), "maxRequestBytes" -> Json.fromInt(1048576))
+    val own = Vector("listenPort" -> Json.fromInt(port), "auth/cookieSecure" -> Json.False, "auth/allowedHosts" -> Json.arr(Json.fromString("127.0.0.1")),
+      "auth/allowedOrigins" -> Json.arr(Json.fromString(s"http://127.0.0.1:$port")), "auth/insecureHttpOrigins" -> Json.arr(), "retrieval/embedding" -> block)
+    val path = dir.resolve(s"service-${files.incrementAndGet()}.json")
+    java.nio.file.Files.writeString(path, store.selected(own.foldLeft(valid(dir)) { case (json, (member, value)) => set(json, member, value) }).noSpaces)
+    path -> port
+  }
+
+  test(s"a store that stops being a server's to write while a start asks its embedding service is refused by the unit that opens the index, with the code and the text a fresh start is refused with: exit 1, nothing adopted, nothing of an index opened, nothing said [$label]") {
+    directory { dir => held.use { store => IO.blocking { Using.resource(new ControlledEmbedding) { service =>
+      service.serve(First)
+      // `migrate` of this start finds the store a server's; the store is carried away while the manifest is asked for.
+      service.beforeNextManifest(() => store.carryAway.unsafeRunSync())
+      val overtaken = start(dir, Vector.empty, "serve", configured(dir, store, service)._1.toString)
+      val refused = try { assertEquals((overtaken.exited(ExitBound), overtaken.output), (Some(1), "")); overtaken.errors(Serving) } finally overtaken.close()
+      val line = "haystack failure stage=projection code=config error=Fault message=\"" + store.carriedAway + "\""
+      assert(refused.size == 1 && refused.head.matches(line), refused.toString)
+      assertEquals((service.manifestQuestions, store.adoptions.unsafeRunSync(), store.opened.unsafeRunSync()), (1, Nil, Nil))
+      // A fresh start is refused by `migrate`, before it asks anything, with the same code and text.
+      assertEquals(child(dir, Vector.empty, ExitBound, "serve", configured(dir, store, service)._1.toString), (1, refused.map(_.replace("stage=projection", "stage=migrate")), ""))
+      assertEquals((service.manifestQuestions, store.adoptions.unsafeRunSync(), store.opened.unsafeRunSync()), (1, Nil, Nil))
+    } } }.unsafeRunSync() }
+  }
+
   test(s"with a reported identity migrate lays the store out and asks nothing of the embedding service; serve: with nothing saved and the embedding service away the start ends in the stage embedding with model-identity-unknown and exit 1; with the service there it adopts the manifest and says so, embeds what is written and answers semantic queries under the manifest's space; the next start keeps the manifest and embeds nothing; when the service reports another manifest the running server says that it holds, refuses semantic queries and answers lexical ones; the start after that adopts the other manifest, says that the index is embedded again, and embeds it; a start during which another process adopts ends in the stage embedding with conflict and exit 1, having written and said nothing [$label]") {
     directory { dir => held.use { store => IO.blocking { Using.resource(new ControlledEmbedding) { service =>
-      val files = new java.util.concurrent.atomic.AtomicInteger
-      /** A complete configuration of this store with the reported block of the case's service, in a file of its own,
-        * and the port it listens on: a free one at each call. */
-      def configuration(): (Path, Int) = {
-        val port = Using.resource(new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")))(_.getLocalPort)
-        val block = Json.obj("operationUrl" -> Json.fromString(service.operationUrl), "manifestUrl" -> Json.fromString(service.manifestUrl),
-          "credentialFile" -> Json.fromString(write(dir, "embedding.credential", "")), "deadlineMs" -> Json.fromInt(5000), "maxResponseBytes" -> Json.fromInt(1048576),
-          "maxBatch" -> Json.fromInt(16), "maxInputBytes" -> Json.fromInt(8192), "maxRequestBytes" -> Json.fromInt(1048576))
-        val own = Vector("listenPort" -> Json.fromInt(port), "auth/cookieSecure" -> Json.False, "auth/allowedHosts" -> Json.arr(Json.fromString("127.0.0.1")),
-          "auth/allowedOrigins" -> Json.arr(Json.fromString(s"http://127.0.0.1:$port")), "auth/insecureHttpOrigins" -> Json.arr(), "retrieval/embedding" -> block)
-        val path = dir.resolve(s"service-${files.incrementAndGet()}.json")
-        java.nio.file.Files.writeString(path, store.selected(own.foldLeft(valid(dir)) { case (json, (member, value)) => set(json, member, value) }).noSpaces)
-        path -> port
-      }
+      def configuration(): (Path, Int) = configured(dir, store, service)
       val both = List("p:harbour", "p:meadow")
       def found(port: Int, under: EmbeddingManifest): Boolean = retrieve(port, api.RetrievalMode.Semantic) match {
         case (200, Right((sources, 0L))) if sources.map(_._1).sorted == both => assertEquals((sources.head._1, sources.map(_._2).distinct), ("p:harbour", List(Some(under.id)))); true
@@ -182,6 +209,16 @@ final class PostgresEmbeddingMainTest extends EmbeddingMain("postgres") {
       }
       def adopt(manifest: EmbeddingManifest): IO[Unit] =
         database.transaction(c => new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, HaystackStorage.IndexNamespace).on(c).adopt(manifest, ManifestSource.Reported, java.time.Instant.now())).void
+      // A cut-over's last step on the source: the store is retired for the one that holds what it held.
+      private val successor = "http://clickhouse.test:8123/haystack"
+      def carryAway: IO[Unit] = haystack.storage.postgres.Migrations.retire(database, haystack.storage.Retirement.of(successor, "the content of the case"))
+      val carriedAway: String = java.util.regex.Pattern.quote(s"the store was migrated to $successor at ") + "[0-9TZ:-]+" + java.util.regex.Pattern.quote(" and retired: start the server on that store, or go back with revert-store")
+      // The profile's row and the vector index of its dimensions: what the transaction that initializes an index writes.
+      def opened: IO[List[String]] = database.transaction { c =>
+        def texts(sql: String): List[String] = Using.resource(c.createStatement())(statement => Using.resource(statement.executeQuery(sql)) { rows =>
+          Iterator.continually(rows).takeWhile(_.next()).map(_.getString(1)).toList })
+        texts("SELECT 'profile ' || id FROM pony_retrieval_profiles") ++ texts("SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'pony_retrieval_hnsw_d%'")
+      }
     }
   }
 }
@@ -203,6 +240,17 @@ final class ClickHouseEmbeddingMainTest extends EmbeddingMain("clickhouse") {
       def adopt(manifest: EmbeddingManifest): IO[Unit] = ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).use { engine =>
         new ClickHouseManifestLedger(HaystackStorage.IndexNamespace).units(engine).unit(_.adopt(manifest, ManifestSource.Reported, java.time.Instant.now())).void
       }
+      // Another build's start on the store: the layout's row holds a number this binary does not know.
+      def carryAway: IO[Unit] = ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).use { engine =>
+        engine.write(_.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, (HaystackKinds.LayoutVersion + 1).toString, Columns.empty)))
+      }
+      val carriedAway: String = "unknown database migration"
+      // The index's own layout row is `migrate`'s, written before a start asks its embedding service.
+      private val LayoutKind = "retrieval.layout"
+      // The rows of the index's other kinds in the store's control table, whatever version: a store without items has
+      // none before a first page committed, and none after one that was refused.
+      def opened: IO[List[String]] = IO.blocking(db.rows(
+        s"SELECT concat(kind, ' ', key) AS line FROM control WHERE kind IN (${ponygirls.retrieval.clickhouse.ClickHouseRetrieval.Kinds.filterNot(_ == LayoutKind).map("'" + _ + "'").mkString(", ")}) ORDER BY kind, key, seq").map(_.text("line")).toList)
     }
   }
 }
