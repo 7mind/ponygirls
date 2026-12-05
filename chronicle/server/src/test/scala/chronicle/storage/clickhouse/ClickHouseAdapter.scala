@@ -83,6 +83,10 @@ object ClickHouseFixture {
   /** The suites' configuration, for a storage whose case gives none. */
   lazy val config: Config = Fixtures.config()
 
+  /** The engine's statement that follows each statement of the storage's own and each staged read. */
+  val Floor = "floor"
+  /** The engine's read of the server's clock for the stages of a staging call outside a unit, one for the call. */
+  val Clock = "clock"
   /** What a statement of the engine is, by its text and its parameters: the names the cases of a unit's cost use. */
   /** The text of a statement as it was sent. */
   def text(request: WireRequest): String = request.query.toMap.getOrElse("query", new String(request.body, UTF_8))
@@ -95,6 +99,10 @@ object ClickHouseFixture {
     else if (text.startsWith("SELECT ifNull((SELECT seq FROM control")) "opening read"
     else if (text == "INSERT INTO control FORMAT JSONEachRow") "block"
     else if (text.startsWith("SELECT groupArray(commit_id)")) "read-back"
+    // The engine's statement after a staged read and after a statement of the storage's own: the recorded floor
+    // of collection against the unit's head. And the server's clock, read once for the stages of a staging call outside a unit.
+    else if (text.startsWith("SELECT (SELECT throwIf(max(n1) > {head:UInt64}, {snapshot_collected:String})")) Floor
+    else if (text.startsWith("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp")) Clock
     else if (text.startsWith("SELECT arrayMap(link -> link.1, links) AS slots")) "chain page"
     else if (parameters.contains("param_kind") && parameters.contains("param_key")) s"key of ${parameters("param_kind")}"
     else if (parameters.contains("param_kind") && parameters.contains("param_limit")) s"range of ${parameters("param_kind")}"
@@ -333,6 +341,14 @@ object ClickHouseAdapter extends StoreAdapter {
     * restart), flag off". */
   override def caseLease(own: Int, declared: Option[FiniteDuration]): Int =
     declared.fold(own)(bound => Math.toIntExact(Math.ceilDiv(caseBound(bound).toNanos, java.util.concurrent.TimeUnit.SECONDS.toNanos(1))))
+  /** The longest wait of a contract case for what its own run does, on this leg (decided by the integrator under the
+    * owner's decision Q394, as the lease above is by his Q387): the bound that the leg declares for the case, as
+    * [[caseBound]] gives it here; the case's own wait where the leg declares none. So such a wait is not shorter than
+    * the bound declared for the case, and a wait that ends by its time has outlasted the bound (it began after the
+    * case did): a run that is only slow is failed by the case's bound on this leg, and by no wait inside it. Asked by
+    * `ClaimOrderLargeContract`, "T5 worker run". */
+  override def caseWait(own: FiniteDuration, declared: Option[FiniteDuration]): FiniteDuration =
+    declared.fold(own)(bound => FiniteDuration(caseBound(bound).toNanos, java.util.concurrent.TimeUnit.NANOSECONDS).toCoarsest)
 }
 
 /** One started store for one case. What a case arranges or observes beside the ports is read and written through the
@@ -539,6 +555,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def endInvitation(invitation: UUID): Unit = later("OwnerMutations", "A5")
   // Uploads (A6).
   def uploads(config: Config, policy: UploadPolicy): UploadStore = later("UploadStore", "A6")
+  def raws(windowBytes: Int): RawStore = later("RawStore", "A6")
   def uploadRecord(upload: UUID): Option[UploadRecord] = later("UploadStore", "A6")
   def stagedMessages(upload: UUID): Int = later("UploadStore", "A6")
   def liveUploads(owner: String): Int = later("UploadStore", "A6")

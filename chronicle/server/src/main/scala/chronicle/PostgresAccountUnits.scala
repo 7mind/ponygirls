@@ -30,12 +30,15 @@ final class PostgresAccountUnits(private[chronicle] val db: Database) extends Ac
   def write[A](work: AccountUnit => A): A = db.transaction(c => work(joined(c)))
   def read[A](work: AccountReading => A): A = db.transaction(c => work(new PostgresAccountUnits.Reading(c)))
   /** The unit of the transaction its caller runs on `c`: for the PostgreSQL code that judges a credential inside a
-    * transaction of its own (a raw window, the run authority, until those have their port). No member of the port.
-    * Nothing is committed, rolled back or closed here. */
+    * transaction of its own (the run authority, until it has its port). No member of the port. Nothing is committed,
+    * rolled back or closed here. */
   private[chronicle] def joined(c: Connection): AccountUnit = new PostgresAccountUnits.Joined(c,db.profiles.preferred.profile)
-  /** The view of a unit that only reads, of the transaction its caller runs on `c`: for a unit that only reads of
-    * another port on this database, which judges its caller in it (PostgresOwnerMutations: a plan, a rebuild's
-    * status). No member of the port. Nothing is committed, rolled back or closed here. */
+  /** The view of a unit that only reads, on the transaction its caller runs on `c`: the view that [[read]] gives its
+    * work, which has no call that writes or excludes whatever it is tested for. For the PostgreSQL adapter of a port
+    * that has a credential judged inside the transaction of one of its reads (the raw store's reads of a browser
+    * session, PostgresRawStore; a plan and a rebuild's status of the owner's mutations, PostgresOwnerMutations). Its
+    * statements are those of the same reads in a unit that may write. No member of the port. Nothing is committed,
+    * rolled back or closed here. */
   private[chronicle] def reading(c: Connection): AccountReading = new PostgresAccountUnits.Reading(c)
 }
 private object PostgresAccountUnits {

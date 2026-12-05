@@ -21,8 +21,8 @@ import scala.concurrent.duration.*
   *   the pulls, of which at most one waits there whatever it holds. One beyond those that wait fails
   *   `admission-full` (a request: `503`), and one that waited `queueTimeout` fails `admission-timeout`.
   * @param pulls how many pulls the storage holds at once between the beginning of a pull and the end of its step:
-  *   those that read their answer and those whose answer waits for a step. A pull beyond them fails
-  *   `admission-full` before it reads, and nothing of it exists.
+  *   those that read their answer and those whose answer waits for a step, in the line of its participant or in
+  *   the queue ([[PullSteps]]). A pull beyond them fails `admission-full` before it reads, and nothing of it exists.
   * @param background the admission of the units that only read which the storage's `background` store makes (the
   *   live hints' reads, retention's read of the room ids): `maxActive` of them are in the engine at once, running or
   *   waiting there for a reader's place; `maxQueued` more wait for one of these places, in the order in which they

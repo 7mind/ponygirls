@@ -268,6 +268,11 @@ ClickHouseEngine.resource(EngineConfig.production(Endpoint(uri, database, user, 
 ClickHouseStorage(engine, policy, profile, indexingPolicy): HaystackStorage                    // as PostgresStorage(database, …)
 ```
 
+A store that was laid out before the engine's `control` had the server's check of the head is refused at the
+start (`stage=migrate code=store-layout`), and no upgrade is built: an operator of a test store has an
+administrator of the server drop the store's tables and starts the server again, whose start lays the store out;
+nothing of the old store is carried over (`shared/clickhouse-runtime/README.md`, "The tables it starts on").
+
 It composes three parts over that one engine (`shared/clickhouse-runtime`), each of which opens no unit of work inside
 another's: the items (`ClickHouseItemRepository`), the accounts (`shared/service-auth-clickhouse`) and the index
 (`shared/retrieval-clickhouse`, bound to the accounts' preference rows by `IndexingPreferenceLayout`).
@@ -419,7 +424,7 @@ a transaction, two advisory locks and its constraints.
 | A committed preference decides every later query, claim and free-text atom | The index reads the preference rows in its statements, the item search in its unit, each at its snapshot |
 | `migrate`: the layout and the activity project, or both verified; a refused call changes nothing for a reader; of concurrent calls one takes effect | The tables are made by repeatable statements and stay; the layout of Haystack's kinds, the layout of the account kinds and the binding are one unit, which a refusal leaves unwritten. A second process fails `conflict-with-writer` and, called again, finds the work done |
 | `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then the items in key order, page by page, each page one unit: at most 1 000 items and 8 MiB of them, read by two ranges of keys with a limit, and what the index holds of them by two more. The unit writes the projections the index does not hold, 32 items at the most, and a page with more to do ends there ("The projection at a start"). A unit that changes nothing takes no slot. The first page's unit reads the store's layout row before its items and refuses a store in the middle of an import, as `migrate` does |
-| `background`: with one capacity, requests wait behind no more of the worker than its units in progress | One queue of units that write: `background` is `index`. The worker polls by `background.claim`, the store's own claim: a look for a due job in a unit that only reads, outside that queue, and a unit in it only for a job the look found due. A poll that finds no job holds the queue for nothing (`shared/retrieval-clickhouse/README.md`, "The worker's poll") |
+| `background`: with one capacity, requests wait behind no more of the worker than its units in progress | One queue of units that write: `background` is `index`. The worker polls by `background.claim`, the store's own claim: a look for a due job in a unit that only reads, outside that queue, and a unit in it only for a job the look found due. A poll that finds no job does not enter that queue (`shared/retrieval-clickhouse/README.md`, "The worker's poll") |
 | Durable when the effect ends | The engine's statement: the block was acknowledged and read back and the table syncs every part; a crash of the server process leaves a unit whole or absent. Power loss was not tested |
 | Failures of the store | The engine's, passed on as they are: the four classes as `StorageFailure`; `store-unavailable` and `store-fault` (`ClickHouseFailure`) and the queue's and the admission's (`RuntimeFailure`) without a class. The routes answer `unit-too-large` `413 too-large` and each of the others `503 unavailable`; a serving process ends on `store-fault`; `index.failureCode` names all of them |
 
@@ -492,7 +497,8 @@ the contract cases run on such stores, and an import refuses one as a store that
   here, also when the two named different items, and its request is answered `503 unavailable`; sent again it is
   decided anew. With one process for a database no request is refused so.
 - **In a process every unit that writes waits for the one before it**: item commits, account transactions (a sign-in
-  holds the queue for one password derivation, `shared/service-auth-clickhouse`), the worker's steps and polls. The
+  holds the queue for one password derivation, `shared/service-auth-clickhouse`), the worker's steps, and its polls
+  that find a job due (a poll that finds none is a unit that only reads, outside the queue). The
   design accepts 10 to 25 such units a second (Q261); an item commit took 88 ms here.
 - **After a restart of the ClickHouse server the first unit of a process that writes fails `store-unavailable`**
   (the engine registers its writer again): one `503`, nothing written, and the same request sent again commits. Reads
@@ -717,6 +723,20 @@ The same run, the routes in process (`Http` over `ServerUnderTest`), a configure
 a store of 1 000 items written through the routes. Median, 90th percentile in brackets, milliseconds; the statements
 of a ClickHouse unit were counted on the engine's wire.
 
+The table's times and its counts are of before the engine checked the floor of collection in every read and
+recorded a stage floor (`shared/clickhouse-runtime/README.md`, "Every read checks the floor", "The stage floor").
+Since then the engine sends a statement of its own, which reads the recorded floor, after each statement over
+declared tables and after each read of staged rows (a read of a key or of a range of keys carries the check in
+itself), and a unit that records a stage reads the engine's own row once. The two routes whose units do either
+send more than the table says; **counted on the engine's wire** through the routes on this engine (one request of
+each, a store of fifteen items, the index lexical-only): `put` is **12** statements (the opening read, the
+recorded write, the item, the index's source, the owners' preferences and the floor's statement after them, the
+chunks' `INSERT`, the engine's row, the index's job, the identity, the block, its read-back), and `retrieve` of
+ten hits is **34** in two units (3 in the first: the opening read, the query, the floor's; 31 in the second: the
+opening read and for each hit the source, the owners' preferences and the floor's). The other rows are as they
+were. The times were not measured again: they are of the counts in the table, and the engine's README has what
+the added statements cost where they were measured.
+
 | Request | PostgreSQL | ClickHouse | Statements on ClickHouse |
 |---|---|---|---|
 | `put`: an item commit with its projection (1 000 of them) | 6.6 (9.1) | 84 (97) | 10: the opening read, the recorded write, the item, the index's source, the owners' preferences, the chunks' `INSERT`, the index's job, the identity, the block, its read-back |
@@ -730,12 +750,16 @@ of a ClickHouse unit were counted on the engine's wire.
 
 - A statement costs 5 to 7 ms here whatever it returns (the engine's and the adapters' READMEs measured the same), so
   a unit that only reads costs its statements. An item commit is seven reads and three statements that write or
-  confirm: the chunks' `INSERT` and the block, both synced, and the block's read-back.
+  confirm: the chunks' `INSERT` and the block, both synced, and the block's read-back (nine reads since the
+  engine reads the floor after the statement over the owners' preferences, and its own row where the unit records
+  the chunks' stage: 12 statements, counted).
 - A query of the index pays for its hits one by one: `HaystackRetrieval.search` asks the index whether each hit may be
   delivered (`visible`), and the ClickHouse index answers each from a point read and a statement over the owners'
   preferences, about 27 ms a hit: 21 of the 23 statements of a page of 10 hits. Asking the preferences of a set of
   owners once in a unit that only reads would leave 12; one statement for the hits of a page, fewer. Not built: it is
-  the index adapter's.
+  the index adapter's. (With the engine's read of the floor after each statement over declared tables these are 31
+  of the 34 statements, and asking the preferences once would leave two more than the 12, the floor's after the
+  query and after that one statement.)
 - A page of items asks the server for two ranges of keys, and the server reads on from the key in each part of the
   table and stops when it has the rows, but in whole granules of 8 192 rows, bodies included (the table is the
   engine's, and every read of it goes so: a point read too). Measured for a batch of 32 at the start of the store,

@@ -255,11 +255,14 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
     s.enable("b")
     assertEquals(refusal(auth.browser(cookie)),sessionRefused)
   }}
-  on(StorePart.Accounts)("an activation that is refused for an id or a login that a projection row holds ends its unit, whether or not the work catches the refusal: a later use of the unit by that work fails, also of the library's store and sessions that the unit gave it before, the unit's call answers what the work returned, and nothing of the unit exists, not the row it disabled before, not an advance of the security epoch, not a row of the offered id; an activation of a free id and login takes effect with its unit") { store { s =>
+  // Each use the work makes of its unit after the refusal reaches the store: only such a use is promised to fail.
+  on(StorePart.Accounts)("an activation that is refused for an id or a login that a projection row holds ends its unit, whether or not the work catches the refusal: a later use of the unit by that work fails, also of the library's store and sessions that the unit gave it before, the unit's call raises the store's failure where the work caught the refusal and returned, and nothing of the unit exists, not the row it disabled before, not an advance of the security epoch, not a row of the offered id; an activation of a free id and login takes effect with its unit") { store { s =>
     val security=s.epochs.security()
     val (fresh,another,taken)=(username(),username(),username())
     def refused(id: String,login: String): Unit = {
-      val answer=s.accounts.write { unit =>
+      // What the work saw before it returned: the unit's call raises, and answers nothing of it.
+      var seen=Option.empty[String]
+      val raised=intercept[StorageFailure](s.accounts.write { unit =>
         val credential=unit.taken("b").getOrElse(fail("the user has a projection row"))
         assert(unit.updated("b",credential,false))
         // What the unit gave the work before the refusal: the library's store, and the library's sessions over it.
@@ -270,9 +273,10 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
         val code=intercept[AccountFailure](unit.activated(id,login,credential)).code
         val later=List[() => Any](() => unit.enabled("a"),() => unit.updated("c",credential,false),() => unit.accounts.tokens("a"),() => borrowed.tokens("a"),
           () => sessions.sessionOwner(Wire.secret())).map(use => scala.util.Try(use()).isFailure)
-        s"the work went on after $code; its later uses of the unit failed: ${later.mkString(", ")}"
-      }
-      assertEquals(answer,"the work went on after username-unavailable; its later uses of the unit failed: true, true, true, true, true",s"an activation of $id with the login $login")
+        seen=Some(s"the work went on after $code; its later uses of the unit failed: ${later.mkString(", ")}")
+      })
+      assertEquals(seen,Some("the work went on after username-unavailable; its later uses of the unit failed: true, true, true, true, true"),s"an activation of $id with the login $login")
+      assertEquals(raised.failureClass,StorageFailureClass.Fault,s"the unit's call after a refused activation of $id with the login $login")
       assertEquals((s.accounts.read(unit => (unit.enabled("b"),unit.enabled("c"),unit.login(fresh),unit.login(another))),s.queue.owners("b").enabled,s.epochs.security()),((true,true,None,None),true,security),
         s"after the unit of a refused activation of $id with the login $login")
     }

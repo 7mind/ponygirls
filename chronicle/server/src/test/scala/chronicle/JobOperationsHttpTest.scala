@@ -302,7 +302,8 @@ class JobOperationsHttpTest extends munit.FunSuite {
     val (secret,id)=f.operator("a")
     val authenticated=f.auth.bearer(secret)
     def taken(): Option[String] = f.services.database.transaction { c =>
-      try { Sql.rows(c,"SELECT 1 FROM ponygirls_account_tokens WHERE id=? FOR UPDATE NOWAIT",id.toString)(_ => ()); None } catch { case failure: java.sql.SQLException => Some(failure.getSQLState) }
+      val probing=c.setSavepoint() // A refused lock must not leave the unit failed: a failed unit raises (owner decision Q397).
+      try { Sql.rows(c,"SELECT 1 FROM ponygirls_account_tokens WHERE id=? FOR UPDATE NOWAIT",id.toString)(_ => ()); None } catch { case failure: java.sql.SQLException => c.rollback(probing); Some(failure.getSQLState) }
     }
     assertEquals(taken(),None,"nothing holds the row before the mutation")
     val holder=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
