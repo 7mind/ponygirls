@@ -956,7 +956,7 @@ says how, and what it cannot guarantee).
 
 The contract suites take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
-accounts, uploads, search, Find, the context of a message) and is a case of the backends that have them. This store
+accounts, uploads, search, Find, the context of a message, the raw files) and is a case of the backends that have them. This store
 has the content, the jobs, the publications, Find and the context of a message, so the contracts of the first table
 have a leg here, which runs their cases of those parts with the assertions of the other two legs. A registration
 that waits needs the account plane (A5: sharing, an owner's indexing choice, a purge, a retry, a rebuild), uploads
@@ -1017,7 +1017,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 
 The ClickHouse lane: 46 suites, 460 cases: 33 legs of 31 contracts with 329 cases, and 13 suites of the storage alone with 131.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications. Registrations that wait, by part (one that waits for two counts for each): Accounts 90, Search 1, Uploads 4.
-Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RebuildRetirementContract`, `SearchIndexContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
+Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchIndexContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
 over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
