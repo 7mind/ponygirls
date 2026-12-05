@@ -35,4 +35,16 @@ class AdoptionTest extends munit.FunSuite {
     assert(ManifestEvent.Changed(first.id,second).line.contains("restart to adopt"))
     assert(!ManifestEvent.Adopted(None,second).line.contains("query:"))
   }
+  test("AD: a transport's bounds are the endpoint's for the same members, checked without a space") {
+    import scala.concurrent.duration.*
+    val transport=EmbeddingTransport("http://127.0.0.1:1/v1/embeddings","/run/credentials/embedding",30.seconds,1048576,16,16384,1048576)
+    transport.validate()
+    transport.endpoint(first.space).validate()
+    List(transport.copy(operationUrl="not a url"),transport.copy(operationUrl="http://user@127.0.0.1:1/v1/embeddings"),transport.copy(credentialFile=""),
+      transport.copy(deadline=Duration.Zero),transport.copy(deadline=2.days),transport.copy(maxResponseBytes=0),transport.copy(maxBatch=0),
+      transport.copy(maxBatch=1025),transport.copy(maxInputBytes=0),transport.copy(maxRequestBytes=0)).foreach { invalid =>
+      assertEquals(intercept[RetrievalError](invalid.validate()).code,"config")
+    }
+    assert(!transport.toString.contains("127.0.0.1") && !transport.toString.contains("credentials"))
+  }
 }
