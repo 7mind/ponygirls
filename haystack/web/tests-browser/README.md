@@ -146,10 +146,10 @@ and a routed live socket, no backend) and drives the masthead's navigation at 39
 scrolls sideways. The current entry stands inside the part of the strip that shows after a load of each of the six
 addresses, before and after the Inbox count arrives, and after every navigation (by address, Back and Forward, the
 brand link, a click on an entry of which only an edge shows, and one that keeps the entry current: a record opened
-from Archive and the way back). The reader's own scrolling of the strip stays until the next navigation. Only the
-strip is scrolled for it: the document keeps its place when the account page is left, and when the count arrives
-while a record's wide table is scrolled sideways. Needs `HAYSTACK_CHROMIUM` and a prior `npm run build`. It also runs
-in `test:browser`.
+from Archive and the way back), and when the window becomes that narrow (a phone turned upright). The reader's own
+scrolling of the strip stays until the next navigation. Only the strip is scrolled for it: the document keeps its
+place when the account page is left, and when the count arrives while a record's wide table is scrolled sideways.
+Needs `HAYSTACK_CHROMIUM` and a prior `npm run build`. It also runs in `test:browser`.
 
 ## Browse
 

@@ -320,6 +320,8 @@ function expressionInput(input, list, change, compositionChange) {
     // An entry wider than the strip shows its start.
     strip.scrollLeft += Math.min(before, Math.max(beyond, 0));
   }
+  // The same when the strip's own box changes: a window that becomes narrow (a phone turned) makes it scroll without any marking.
+  new ResizeObserver(showCurrentNav).observe($("main-nav"));
   // Each navigation entry (and the brand, for the catalogue) returns to the expression last applied in its own view, not
   // to an empty one; the presentation switch leads to the other view with the applied expression.
   function updateListLinks() {

@@ -1,7 +1,8 @@
 // The masthead's navigation at 390 px over the real API, where it is a strip that scrolls sideways: the current entry stands
 // inside the part of the strip that shows after a load and after every navigation, the strip is the only thing that is
-// scrolled for it, and the reader's own scrolling of the strip is left alone. At 360 px, where the strip is narrower than
-// an entry, the entry shows from its start.
+// scrolled for it, and the reader's own scrolling of the strip is left alone until the next navigation. A window that
+// becomes that narrow brings the entry into view as well. At 360 px, where the strip is narrower than an entry, the entry
+// shows from its start.
 // Runnable alone: `node masthead-nav.mjs < payload.json` (payload from test_browser_masthead_nav.py).
 // Credentials arrive over stdin and never appear in the output.
 import assert from "node:assert/strict";
@@ -14,7 +15,7 @@ const input = JSON.parse(raw);
 const { chromium } = createRequire(path.join(input.core, "package.json"))("playwright-core");
 const browser = await chromium.launch({ executablePath: input.browser, args: ["--no-sandbox", "--no-proxy-server", `--host-resolver-rules=${input.resolver}`] });
 const results = [];
-const PHONE = { width: 390, height: 844 }, NARROW_PHONE = { width: 360, height: 800 };
+const PHONE = { width: 390, height: 844 }, PHONE_TURNED = { width: PHONE.height, height: PHONE.width }, NARROW_PHONE = { width: 360, height: 800 };
 // The entries in the strip's order, by address.
 const ENTRIES = { "#/artifacts": "Artifacts", "#/search": "Search", "#/upload": "Upload", "#/cli": "CLI" };
 const FIRST = "#/artifacts", LAST = "#/cli", ACCOUNT_PAGE = "#account/tokens";
@@ -26,6 +27,8 @@ const EDGE_TOLERANCE_PX = 1;
 const strip = (page) => page.getByRole("navigation", { name: "Main navigation", exact: true });
 const documentScroll = (page) => page.evaluate(() => [window.scrollX, window.scrollY]);
 const goTo = (page, hash) => page.evaluate((target) => { location.hash = target; }, hash);
+// Two frames: what a frame's layout sets off (observers) has run when the next frame's callback does.
+const frames = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const listed = (page) => page.getByText(`End of list · ${input.records} artifacts`, { exact: true }).waitFor();
 async function signIn(page, address) {
   await page.goto(input.base + "/" + address, { waitUntil: "domcontentloaded" });
@@ -106,7 +109,7 @@ await check("at 390 px the current entry is in view after every navigation, also
   await assertCurrentInView(page, ENTRIES[FIRST], `after the address changed to ${FIRST}`);
   const end = await strip(page).evaluate((element) => { element.scrollLeft = element.scrollWidth; return element.scrollLeft; });
   assert.ok(end > 0, "the strip scrolls");
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await frames(page);
   assert.equal(await strip(page).evaluate((element) => element.scrollLeft), end, "the strip stays where the reader scrolled it");
 
   // Only the strip is scrolled. The account page covers the catalogue and no entry is current; leaving it makes Artifacts
@@ -131,6 +134,17 @@ await check("at 390 px the current entry is in view after every navigation, also
   await goTo(page, `${FIRST}?query=tag%3A${TAG}`);
   await page.waitForFunction((tag) => document.querySelector("#filter-text").value.includes(tag), TAG);
   await assertCurrentInView(page, ENTRIES[FIRST], "after an expression was applied by address in the catalogue");
+});
+
+await check("a phone turned upright, whose window becomes 390 px wide and makes the strip scroll, brings the current entry into view", PHONE_TURNED, async (page) => {
+  await signIn(page, LAST);
+  await currentIs(page, ENTRIES[LAST]);
+  assert.equal(await strip(page).evaluate((element) => element.scrollWidth - element.clientWidth), 0, "turned on its side the window shows every entry");
+  await page.setViewportSize(PHONE);
+  await page.waitForFunction((width) => innerWidth === width, PHONE.width);
+  await frames(page);
+  await assertCurrentInView(page, ENTRIES[LAST], "after the window became 390 px wide");
+  assert.deepEqual(await documentScroll(page), [0, 0], "the document stays at its start");
 });
 
 await check("at 360 px, where the strip is narrower than an entry, the current entry shows from its start, and marking it again leaves the strip where it is", NARROW_PHONE, async (page) => {
