@@ -130,8 +130,10 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       val texts=(0 until 40).map(i => s"source-$i").toList; val failedText="source-32"
       def configured(batchSize: Int): Config = f.config.copy(indexing=f.config.indexing.copy(embeddingBatchSize=batchSize))
       val published=ListBuffer.empty[ProblemsPublication]
+      // The job's embedding parts where its publication starts: once it has switched, its run's parts are removed.
+      val grouped=ListBuffer.empty[Int]
       val archive=new ForwardingArchive(f.opened()) {
-        override def publishProblems(c: Claim,p: ProblemRows): Boolean = { published+=ProblemsPublication.collect(p); super.publishProblems(c,p) }
+        override def publishProblems(c: Claim,p: ProblemRows): Boolean = { grouped+=f.acceptedParts(c.jobId,IndexingStage.Embedding); published+=ProblemsPublication.collect(p); super.publishProblems(c,p) }
       }
       var annotations=0; var failed=false; val batches=ListBuffer.empty[List[String]]
       val model=new ScriptedAnnotator {
@@ -154,7 +156,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       val tight=configured(current).copy(maxIndexingBudgetBytes=IndexingBudget.window(texts.size,0,f.config.embedding.dimensions).toLong)
       assert(worker(archive,tight,model,embedding,ModelFixtures.failureBackoff,log.logger).once.unsafeRunSync())
       assertEquals(batches.toList,texts.grouped(current).toList,"the window is embedded again, under the current batch size")
-      assertEquals(f.acceptedParts(receipt.jobId,IndexingStage.Embedding),texts.grouped(current).size,"no part of the other grouping remains")
+      assertEquals(grouped.toList,List(texts.grouped(current).size),"no part of the other grouping remains where the publication starts")
+      assertEquals(f.acceptedParts(receipt.jobId,IndexingStage.Embedding),0,"the published run's embedding parts are removed after its switch")
       assertEquals(archive.session("a",receipt.sessionId).indexedRevision,Some(1)); assertEquals(annotations,1)
       val audit=log.lines.filter(_.startsWith("accepted work discarded")); assertEquals(audit.size,1)
       assert(audit.head.matches(s"accepted work discarded jobId=${receipt.jobId} fence=[0-9]+ windowOrdinal=0 totalWindows=1 stage=embedding discardedParts=${texts.indexOf(failedText)/stored} currentParts=${texts.grouped(current).size} embeddingBatchSize=$current"),audit.head)

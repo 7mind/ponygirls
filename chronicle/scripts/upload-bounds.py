@@ -2046,7 +2046,7 @@ def incremental_append(h, big, session, previous):
         kinds = re.findall(r'^I \S+ .*publication started jobId=(?:\w+=)?' + job + r' .*?publication=(?:\w+=)?(\w+)', log, re.M)
         started_at = re.findall(r'^I (\S+) .*publication started jobId=(?:\w+=)?' + job + r' ', log, re.M)
         switched = re.findall(r'^I (\S+) .*publication switched jobId=(?:\w+=)?' + job + r' .*?seconds=(?:\w+=)?(\d+)', log, re.M)
-        accepted = re.findall(r'windows accepted jobId=(?:\w+=)?' + job + r' .*?totalWindows=(?:\w+=)?(\d+) reusedDecisions=(?:\w+=)?(\d+) reusedEmbeddingParts=(?:\w+=)?(\d+)', log)
+        accepted = re.findall(r'windows accepted jobId=(?:\w+=)?' + job + r' .*?totalWindows=(?:\w+=)?(\d+) reusedDecisions=(?:\w+=)?(\d+)', log)
         epoch = lambda at: datetime.datetime.fromisoformat(at).timestamp()  # the server logs local time, as this process reads it
         heap = h.server.gc_peaks(began, ended)
         tail, added_windows = int(new['pieces']) - first_ordinal, int(new['lastWindow']) - int(old['lastWindow'])
