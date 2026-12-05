@@ -5,6 +5,7 @@ import java.time.Clock
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicInteger,AtomicReference}
 import ponygirls.retrieval.{AdoptedManifest,Adoption,EmbeddingManifest,ManifestEvent,ManifestSource}
+import ponygirls.retrieval.postgres.PostgresManifestLedger
 import ponygirls.runtime.StartFailure
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters.*
@@ -337,6 +338,115 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
         }
         assertEquals(store.db.transaction(EmbeddingLedger.saved).map(_.manifest.id),Some(manifest(other).id),"the other archive's ledger is as it was")
       } finally { store.db.transaction(c => Sql.exec(c,s"DROP SCHEMA $schema CASCADE")); () }
+    }
+  }
+  test("the ledger is found in a schema whose name needs quoting: the saved adoption is read in a schema with an upper-case letter in its name, a schema of the folded name beside it or not, and the second decision keeps") {
+    // The ledger's own part of two starts. A whole start in such a schema is refused before its ledger, by the lookup
+    // of migration 034 (`current_schema()::regnamespace`), which is not this unit's.
+    scenario(identity) { (config,store,stub) =>
+      val schema="Tenant_"+UUID.randomUUID().toString.replace("-","")
+      def quoted(name: String): String = "\""+name+"\""
+      store.db.transaction(c => Sql.exec(c,"CREATE SCHEMA "+quoted(schema)))
+      try {
+        // The path names the schema as SQL writes such a name, in double quotes (%22 in a URL's parameter).
+        val scoped=config.copy(jdbcUrl=config.jdbcUrl+(if(config.jdbcUrl.contains("?")) "&" else "?")+"currentSchema=%22"+schema+"%22,public")
+        Using.resource(Fixtures.database(scoped,catalog(config))) { db =>
+          assertEquals(db.transaction(c => Sql.one(c,"SELECT current_schema()")(_.getString(1))),Some(schema))
+          val own=EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding),None)
+          def decided(): EmbeddingResolution = EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved))
+          // Before migration 037 made the table there: none saved, whatever the later schema of the path holds.
+          assertEquals(store.db.transaction(EmbeddingLedger.saved).map(_.manifest.id),Some(own.id))
+          assertEquals(db.transaction(EmbeddingLedger.saved),None)
+          db.transaction(c => Sql.exec(c,PostgresManifestLedger.definition(EmbeddingLedger.table)))
+          val first=decided(); assertEquals(first.decision,Adoption.Adopted(own,None))
+          db.transaction(c => EmbeddingLedger.record(c,first))
+          assertEquals(db.transaction(EmbeddingLedger.saved).map(_.manifest.id),Some(own.id))
+          val second=decided(); assertEquals(second.decision,Adoption.Kept(own))
+          db.transaction(c => EmbeddingLedger.record(c,second))
+          assertEquals(db.transaction(c => Sql.one(c,"SELECT n.nspname FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.oid='ch_embedding_manifests'::regclass")(_.getString(1))),Some(schema))
+          // With a schema of the folded name beside it, which a cast of the name to a namespace would find instead.
+          store.db.transaction(c => Sql.exec(c,"CREATE SCHEMA "+quoted(schema.toLowerCase(java.util.Locale.ROOT))))
+          val third=decided(); assertEquals(third.decision,Adoption.Kept(own))
+          db.transaction(c => EmbeddingLedger.record(c,third))
+          assertEquals(ledger(db),List((own.id,"declared",false)))
+        }
+      } finally { store.db.transaction { c => Sql.exec(c,"DROP SCHEMA "+quoted(schema)+" CASCADE"); Sql.exec(c,"DROP SCHEMA IF EXISTS "+quoted(schema.toLowerCase(java.util.Locale.ROOT))+" CASCADE") }; () }
+    }
+  }
+  /** A published archive as the release before the ledger left it (the state of every deployment before this release:
+    * profiles and a space registered, the owners' targets, a published generation with its vectors, and no table
+    * `ch_embedding_manifests`), started directly with a declared block or with a reported one whose manifest states
+    * the same seven values. */
+  private def startedOnAPublishedArchive(reportedBlock: Boolean): Unit = scenario(identity) { (config,store,stub) =>
+    val stated=EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding),None); val served=manifest(config)
+    assertEquals(served.id,stated.id)
+    val token=readToken(store.db,config,"a")
+    serving(declaredFile(config)) { server =>
+      val receipt=store.postgres.ingest("a",Fixtures.snapshot()); complete(store,receipt.jobId)
+      assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(1))
+    }
+    withoutLedger(store.db)
+    def ledgerTable(): Option[Boolean] = store.db.transaction(c => Sql.one(c,"SELECT to_regclass('ch_embedding_manifests') IS NOT NULL")(_.getBoolean(1)))
+    def migrated(): Option[Int] = store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_schema_migrations WHERE version=37")(_.getInt(1)))
+    assertEquals((ledgerTable(),migrated()),(Some(false),Some(0)))
+    val before=archived(store.db)
+    // The state the case is about: something of each kind is there.
+    assert(List("profiles","spaces","targets","generations","jobs","vectors").forall(before(_).nonEmpty),before.toString)
+    assert(before("published").exists(!_.endsWith(" none")) && before("vector index").exists(_.startsWith(s"ch_search_hnsw_d${config.embedding.dimensions} ")),before.toString)
+    assert(registered(store.db)._1.contains(stated.id) && registered(store.db)._2.contains(config.profile))
+    stub.serve(served)
+    val (file,adopted,row)=if(reportedBlock) (reportedFile(config,stub),served,(served.id,"reported",true)) else (declaredFile(config),stated,(stated.id,"declared",false))
+    serving(file) { server =>
+      assertEquals(manifestLines(server.startLines),List(ManifestEvent.Adopted(None,adopted).line),"one adoption, and no owner left on another space")
+      before.keys.toList.sorted.foreach(part => assertEquals(archived(store.db)(part),before(part),part))
+      assertEquals(ledger(store.db),List(row))
+      assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(1))
+      assertEquals(stub.manifestCalls.get>0,reportedBlock)
+    }
+    before.keys.toList.sorted.foreach(part => assertEquals(archived(store.db)(part),before(part),part))
+    assertEquals((ledger(store.db),ledgerTable(),migrated()),(List(row),Some(true),Some(1)))
+  }
+  test("a published archive of the release before the ledger, started with today's declared block: the profiles, the spaces, the targets, the published generation, the jobs, the vectors and the vector index are as they were, and the ledger holds one adoption of the archive's embedding space") {
+    startedOnAPublishedArchive(reportedBlock=false)
+  }
+  test("a published archive of the release before the ledger, started directly with a reported block whose manifest states the same seven values: the same rows, the same vector index, no job, and one adoption of that id") {
+    startedOnAPublishedArchive(reportedBlock=true)
+  }
+  test("a model without a document prefix: a reported manifest whose document prefix is empty is adopted, and its space verifies where ingest and semantic search verify it") {
+    scenario(config => config.copy(embedding=config.embedding.copy(documentPrefix=""))) { (config,store,stub) =>
+      withoutLedger(store.db)
+      val served=manifest(config)
+      assertEquals((served.space.queryPrefix,served.space.documentPrefix),("query: ",""))
+      stub.serve(served)
+      val token=readToken(store.db,config,"a")
+      serving(reportedFile(config,stub)) { server =>
+        assertEquals(manifestLines(server.startLines),List(ManifestEvent.Adopted(None,served).line))
+        assertEquals(ledger(store.db),List((served.id,"reported",true)))
+        val inputs=stub.embeddingRequests.size
+        // Ingest verifies the owner's target space, the worker embeds the passages as they are, and search verifies it.
+        val receipt=store.postgres.ingest("a",Fixtures.snapshot()); complete(store,receipt.jobId)
+        assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(1))
+        assertEquals(total(server.search(token,"archive",SearchMode.Hybrid)),Right(1))
+        val sent=stub.embeddingRequests.asScala.toList.drop(inputs).flatMap(body => Wire.parse(body).hcursor.get[List[String]]("input").toOption.get)
+        assert(sent.exists(_.startsWith("query: ")) && sent.exists(!_.startsWith("query: ")) && !sent.exists(_.startsWith("passage: ")),sent.map(_.take(24)).toString)
+      }
+    }
+  }
+  test("a start's decision is recorded in a read-committed transaction: a connection of another isolation level is refused before anything is read, and nothing is written") {
+    scenario(identity) { (config,store,stub) =>
+      val b=manifest(revised(config,"b-"+UUID.randomUUID()))
+      val saved=store.db.transaction(EmbeddingLedger.saved)
+      val resolution=EmbeddingResolution(saved,Adoption.decide(saved,Right(b)),ManifestSource.Reported)
+      assertEquals(resolution.decision,Adoption.Adopted(b,saved.map(_.manifest)))
+      val before=ledger(store.db)
+      List(java.sql.Connection.TRANSACTION_REPEATABLE_READ,java.sql.Connection.TRANSACTION_SERIALIZABLE).foreach { level =>
+        val refused=intercept[DomainError](store.db.transaction { c => c.setTransactionIsolation(level); EmbeddingLedger.record(c,resolution) })
+        assertEquals((refused.code,refused.detail),("internal","the ledger of embedding manifests is recorded in a read-committed transaction"),level.toString)
+        assertEquals(ledger(store.db),before,level.toString)
+      }
+      // At the level of a start's transaction the same decision is recorded.
+      store.db.transaction(c => EmbeddingLedger.record(c,resolution))
+      assertEquals(ledger(store.db).map(_._1),before.map(_._1):+b.id)
     }
   }
 }

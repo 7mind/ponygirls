@@ -11,7 +11,7 @@ import java.net.http.{HttpClient,HttpRequest,HttpResponse}
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
-import ponygirls.retrieval.{EmbeddingManifest,ManifestDetails}
+import ponygirls.retrieval.{Adoption,EmbeddingManifest,ManifestDetails,ManifestSource}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -96,8 +96,19 @@ object IdentityCases extends munit.Assertions {
     } finally { System.setOut(originalOut); System.setErr(originalErr) }
   }
 
-  /** A serving server of a case: its port, the lines of its log, and the claims its worker's lanes made. */
-  final class Running(val port: Int,logged: ConcurrentLinkedQueue[String],val claims: AtomicInteger) {
+  /** The server's own embedder, with the answers `held` counted that its lanes were given when they asked before a
+    * claim (Embedder.onHold; Worker.step is its one caller). Every request is the inner embedder's. */
+  private final class AskedEmbedder(inner: Embedder,held: AtomicInteger) extends Embedder {
+    def documents(owner: String,text: List[String]): IO[List[List[Double]]] = inner.documents(owner,text)
+    def query(owner: String,text: String): IO[List[Double]] = inner.query(owner,text)
+    override def onHold: IO[Boolean] = inner.onHold.flatTap(answer => IO { if(answer) held.incrementAndGet(); () })
+    override private[chronicle] def documentsGuarded(owner: String,text: List[String],beforeDispatch: IO[Unit]): IO[List[List[Double]]] = inner.documentsGuarded(owner,text,beforeDispatch)
+    override private[chronicle] def queryGuarded(owner: String,text: String,beforeDispatch: IO[Unit]): IO[List[Double]] = inner.queryGuarded(owner,text,beforeDispatch)
+  }
+  /** A serving server of a case: its port, the lines of its log, the claims its worker's lanes made, and how often a
+    * lane that asked before a claim was told that embedding is held (`heldAnswers`: a lane told so makes no claim in
+    * that iteration). */
+  final class Running(val port: Int,logged: ConcurrentLinkedQueue[String],val claims: AtomicInteger,val heldAnswers: AtomicInteger) {
     def lines: List[String] = logged.asScala.toList
     /** The lines of the archive's start, as the server logs them once it listens. */
     def startLines: List[String] = lines.filter(_.startsWith("chronicle start ")).map(_.stripPrefix("chronicle start "))
@@ -120,13 +131,17 @@ object IdentityCases extends munit.Assertions {
   }
   /** Chronicle's server from `file` on, through its own stages (`Main.served`: the wait for the database, the identity,
     * the graph, the archive's start, serving with its worker), under the cases' watch. The graph is the production one
-    * but for: the logger, which keeps the lines; the worker's archive, which counts the lanes' claims; and the lanes'
-    * pause after a failed job, the fixtures' short one. `use` runs once the server listens and has logged its start; the server is stopped
-    * afterwards, and a server that ends before it listens fails the case with what ended it. */
-  def serving[A](file: ConfigFile)(use: Running => A): A = serving(file,watch)(use)
+    * but for: the logger, which keeps the lines; the worker's archive, which counts the lanes' claims; the embedder,
+    * the server's own with the lanes' questions counted; and the lanes' pause after a failed job, the fixtures' short
+    * one. `use` runs once the server listens and has logged its start; the server is stopped afterwards, and a server
+    * that ends before it listens fails the case with what ended it. */
+  def serving[A](file: ConfigFile)(use: Running => A): A = served(file,watch,true)(use)
   /** [[serving]] under another watch than the cases'. */
-  def serving[A](file: ConfigFile,watched: EmbeddingIdentity.Watch)(use: Running => A): A = {
-    val logged=new ConcurrentLinkedQueue[String](); val claims=new AtomicInteger(0); val port=new AtomicInteger(0)
+  def serving[A](file: ConfigFile,watched: EmbeddingIdentity.Watch)(use: Running => A): A = served(file,watched,true)(use)
+  /** [[serving]] without workers, as `serve-standby` serves. */
+  def standby[A](file: ConfigFile)(use: Running => A): A = served(file,watch,false)(use)
+  private def served[A](file: ConfigFile,watched: EmbeddingIdentity.Watch,workersEnabled: Boolean)(use: Running => A): A = {
+    val logged=new ConcurrentLinkedQueue[String](); val claims=new AtomicInteger(0); val port=new AtomicInteger(0); val heldAnswers=new AtomicInteger(0)
     (for {
       listening <- Deferred[IO,Int]
       logger=logstage.IzLogger(Log.Level.Info,List(new izumi.logstage.api.logger.LogSink {
@@ -141,17 +156,18 @@ object IdentityCases extends munit.Assertions {
       module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
         make[logstage.IzLogger].fromValue(logger)
         make[Worker.FailureBackoff].fromValue(ModelFixtures.failureBackoff)
+        make[Embedder].from { (http: ModelHttp,config: Config,identity: EmbeddingIdentity) => new AskedEmbedder(new OpenAIEmbedder(http,config,identity),heldAnswers): Embedder }
         make[WorkerArchive].from { (db: Database,config: Config,layout: RevisionLayoutPolicy) => WorkerArchive(new ForwardingArchive(new PostgresArchive(db.background,config,layout)) {
           override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = { claims.incrementAndGet(); super.claim(profiles,scope,lease,large) }
           override def claimInLane(profiles: Set[String],scope: ClaimScope,lease: Int,lane: ClaimLane): ClaimOutcome = { claims.incrementAndGet(); super.claimInLane(profiles,scope,lease,lane) }
         })}
       })
-      server <- Main.served(file,true,watched,module).start
+      server <- Main.served(file,workersEnabled,watched,module).start
       listened <- IO.race(listening.get,server.join).timeout(bound).flatMap {
         case Left(listened) => IO.pure(listened)
         case Right(outcome) => IO.raiseError(new AssertionError(s"the server ended before it listened: $outcome; its lines: ${logged.asScala.mkString(" | ")}"))
       }.onError(_ => server.cancel)
-      result <- IO.blocking(use(new Running(listened,logged,claims))).guarantee(server.cancel)
+      result <- IO.blocking(use(new Running(listened,logged,claims,heldAnswers))).guarantee(server.cancel)
     } yield result).unsafeRunSync()
   }
 
@@ -188,8 +204,35 @@ object IdentityCases extends munit.Assertions {
   def registered(db: Database): (List[String],List[String]) = db.transaction { c =>
     (Sql.rows(c,"SELECT id FROM ch_embedding_spaces ORDER BY id")(_.getString(1)),Sql.rows(c,"SELECT profile FROM ch_index_profiles ORDER BY profile")(_.getString(1)))
   }
-  /** A database as before any start of this release adopted a manifest: no ledger table. */
-  def withoutLedger(db: Database): Unit = { db.transaction(c => Sql.exec(c,"DROP TABLE IF EXISTS ch_embedding_manifests")); () }
+  /** The archive's start of another process than a case's server, on a pool of its own (one JVM holds one server, whose
+    * runtime refuses a second service pool, so no command of `Main` runs beside it): a process built under `of` that
+    * read the adoption saved last and whose embedding service answered the manifest of `of`. What it told of the
+    * ledger. */
+  def startedBeside(of: Config): List[String] = {
+    val catalog=IndexProfileCatalog.current(of)
+    Using.resource(new Database(of,catalog)) { db =>
+      val saved=db.transaction(EmbeddingLedger.saved); val told=new ConcurrentLinkedQueue[String]()
+      new PostgresLifecycle(db,of,EmbeddingResolution(saved,Adoption.decide(saved,Right(manifest(of))),ManifestSource.Reported),line => { told.add(line); () }).start(ArchiveDeclaration.of(of,catalog),_ => ())
+      told.asScala.toList
+    }
+  }
+  /** A database as the release before the ledger left it: no ledger table, and migration 037 not recorded. */
+  def withoutLedger(db: Database): Unit = { db.transaction { c => Sql.exec(c,"DROP TABLE IF EXISTS ch_embedding_manifests"); Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=37") }; () }
+  /** What a start must leave as it is of an archive whose identity it keeps or adopts under the same id: the rows of
+    * the profiles, the embedding spaces, the owners' targets, the generations and what each source has published, every
+    * job's row, every stored vector, and the relation that is the vector index of the dimension. */
+  def archived(db: Database): Map[String,List[String]] = db.transaction { c =>
+    def rows(sql: String): List[String] = Sql.rows(c,sql)(_.getString(1))
+    Map(
+      "profiles" -> rows("SELECT to_jsonb(p)::text FROM ch_index_profiles p ORDER BY p.profile"),
+      "spaces" -> rows("SELECT to_jsonb(s)::text FROM ch_embedding_spaces s ORDER BY s.id"),
+      "targets" -> rows("SELECT to_jsonb(t)::text FROM ch_owner_targets t ORDER BY t.owner"),
+      "generations" -> rows("SELECT to_jsonb(g)::text FROM ch_generations g ORDER BY g.id"),
+      "published" -> rows("SELECT s.id::text||' '||coalesce(s.published::text,'none') FROM ch_sources s ORDER BY s.id"),
+      "jobs" -> rows("SELECT to_jsonb(j)::text FROM ch_jobs j ORDER BY j.id"),
+      "vector index" -> rows("SELECT r.relname||' '||r.oid::text||' '||r.relfilenode::text FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname LIKE 'ch\\_search\\_hnsw\\_d%' AND n.nspname=current_schema() ORDER BY r.relname"))++
+      Map("vectors" -> (rows("SELECT 'search:'||id::text||embedding::text FROM ch_search_chunks ORDER BY id")++rows("SELECT 'chunk:'||id::text||embedding::text FROM ch_chunks ORDER BY id")))
+  }
   /** A case on the suite's database, started with the fixture's configuration (its model endpoints the stub's, its
     * port chosen by the server) and emptied, with the stub. */
   def scenario(adjust: Config => Config)(run: (Config,PostgresStore,ProviderStub) => Unit): Unit =

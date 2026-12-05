@@ -125,9 +125,9 @@ object Main extends IOApp {
     * The lines of the start, the ledger's decision among them, go to the service log once the server listens: a start
     * that fails prints only its failure. The transitions of the binding (the service reports another manifest, cannot
     * be asked, reports the bound manifest again) are logged from the end of the start on, one line each as they
-    * happen; those before it are logged then. */
+    * happen; those before it are logged then ([[transitionQueue]]). */
   private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module): IO[ExitCode] =
-    Queue.unbounded[IO,ManifestEvent].flatMap { events =>
+    transitionQueue.flatMap { events =>
       val started=new java.util.concurrent.ConcurrentLinkedQueue[String]()
       val line: String => Unit = text => { started.add(text); () }
       identified(file,watch,events.offer).use { found => found.bound(line).use { identity =>
@@ -145,6 +145,12 @@ object Main extends IOApp {
         })
       } }
     }.as(ExitCode.Success)
+  /** The most transitions of a binding that wait for the service log. */
+  val transitionBacklog = 64
+  /** Where the transitions of a binding wait for the service log: a queue of [[transitionBacklog]] that, when full,
+    * drops its oldest transition for a new one. The watch never waits for the log, and a log that stalls loses the
+    * oldest transitions, never the binding's state. */
+  private[chronicle] def transitionQueue: IO[Queue[IO,ManifestEvent]] = Queue.circularBuffer[IO,ManifestEvent](transitionBacklog)
   /** The transitions of the embedding identity's binding in the service log (`ManifestEvent.line`: ids, fixed codes and a
     * manifest's escaped model and revision), as warnings but for the return to the bound manifest. */
   private def transitions(events: Queue[IO,ManifestEvent],logger: logstage.IzLogger): IO[Nothing] = events.take.flatMap { event =>
