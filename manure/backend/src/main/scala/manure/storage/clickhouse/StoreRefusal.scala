@@ -38,7 +38,9 @@ object StoreRefusal:
     case NotLaidOut extends Reason("store-not-laid-out")
     /** The store's layout row is not this build's ([[ManureKinds.LayoutVersion]]). `RootBindingStore.migrate`: "A
       * store whose recorded history is not a prefix of this build's is refused by the store's own failure"; and no
-      * unit of this storage that reads the layout goes on over rows another layout wrote. */
+      * unit of this storage that reads the layout goes on over rows another layout wrote. So is a store whose search
+      * index holds more jobs of its layout before the queue than the start's one unit of the binding lays out
+      * ([[ClickHouseStartup]]): no build of this storage wrote them. */
     case OtherLayout extends Reason("store-layout-unknown")
     /** `RootMigrationUnit.begin`: "Refused by the store's own failure when the store has a receipt already, whatever
       * its plan and state". */
