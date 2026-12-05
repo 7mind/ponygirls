@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Prints, as Markdown and as aggregates only, what several judges make of one run of the benchmark: the first of
---judges is the judge whose grades the rule is read by; each further judge gives the same figures beside it.
+--views is the judge whose grades the rule is read by; each further one gives the same figures beside it. A view
+may also be a second pass of a judge over the same pairs (a store of another directory): its agreement with the
+judge's own grades is then the judge's agreement with itself.
 
     - for each judge the headline table: each arm's difference to the baseline with its interval, on the primary
       (R+T, nDCG@10), the confirming (S, recall@10 of the target: without grades, so the same under every judge)
       and the guard measure (H, nDCG@10), from the metrics file measure.py wrote in that judge's view of the run,
-      and for which arm the rule's three conditions would hold first by that judge's grades;
+      and for which arm the rule's three conditions would hold first by that judge's grades; then the primary
+      measure's differences of every judge side by side;
     - each judge's grades of the run's pool: pairs, pairs without a grade, pairs by grade, the mean grade;
     - for each pair of judges, over the pairs of the pool both graded: the share with the same grade, the share on
       the same side of the relevance threshold (grade RELEVANT_GRADE or higher), and Cohen's kappa with linear and
@@ -15,8 +18,9 @@
       that grades what only one arm found lower than the other judges do shows here. Given for the whole pool and
       for each group of slices.
 
-A judge is named by the key of its store (student_judge.py); its grades and its metrics are read from its view, the
-pool and the rankings from the run the views are of. Refused when the views' runs are not of one run directory, or
+A view is given as <label>=<directory of the view> (student_judge.py: <student-dir>/judges/<key>); its grades and
+its metrics are read from it, the pool and the rankings from the run the views are of. Refused when the views' runs
+are not of one run directory, or
 when the metrics files are not of the same run, baseline, prompt and arms or differ on slice S. Standard output
 holds counts and figures: no query, no piece, no id.
 """
@@ -28,7 +32,6 @@ import benchmark_eval
 import measure
 import results_tables
 import store
-import student_judge
 
 GRADES = tuple(range(len(benchmark_eval.GAINS)))
 LINEAR, QUADRATIC = 1, 2
@@ -149,14 +152,15 @@ def headline(label, result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--student-dir", required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--slices", required=True, help="the graded slices, comma-separated, of R,T,H")
-    parser.add_argument("--judges", required=True, help="the keys of the judges' stores, comma-separated; the first is the judge the rule is read by")
+    parser.add_argument("--views", required=True, help="<label>=<view directory>, comma-separated; the first is the judge the rule is read by")
     arguments = parser.parse_args()
-    student = store.require_data_dir(arguments.student_dir)
-    judges, slices = arguments.judges.split(","), arguments.slices.split(",")
-    views = [student_judge.view_of(student, key) for key in judges]
+    labels, views = zip(*(entry.split("=", 1) for entry in arguments.views.split(",")))
+    if len(set(labels)) != len(labels):
+        raise SystemExit("refused: two views have one label")
+    views = [store.require_data_dir(view) for view in views]
+    slices = arguments.slices.split(",")
     runs = [os.path.join(view, "runs", arguments.run) for view in views]
     if len({os.path.realpath(os.path.join(run, name)) for run in runs for name in ("pool", "rankings")}) != 2:
         raise SystemExit("refused: the judges' views of %s are not of one run directory" % arguments.run)
@@ -171,33 +175,37 @@ def main():
     groups = [("all", slices)] + ([("R+T", ["R", "T"])] if "R" in slices and "T" in slices else []) + [(name, [name]) for name in slices]
     pairs_of = {label: sorted({pair for name in members for pair in pool[name].values()}) for label, members in groups}
 
-    print("Run %s, slices %s. Judges, the first being the judge the rule is read by:\n" % (arguments.run, ", ".join(slices)))
-    for index, key in enumerate(judges):
-        print("- J%d: `%s`" % (index + 1, key))
-    for index, result in enumerate(metrics):
-        headline("J%d" % (index + 1), result)
+    print("Run %s, slices %s. Views, the first being the judge the rule is read by:\n" % (arguments.run, ", ".join(slices)))
+    for label, view in zip(labels, views):
+        print("- %s: `%s`" % (label, os.path.join(os.path.basename(os.path.dirname(os.path.dirname(view))), os.path.basename(os.path.dirname(view)), os.path.basename(view))))
+    for label, result in zip(labels, metrics):
+        headline(label, result)
+    results_tables.differences("Primary measure, R+T nDCG@10, by judge: difference to %s (95 %% interval); number of queries in the heading" % metrics[0]["baseline"],
+                               [(label, result["slices"]["R+T"]["all"]["ndcg"]) for label, result in zip(labels, metrics)])
+    results_tables.differences("Guard measure, H nDCG@10, by judge: difference to %s (95 %% interval); number of queries in the heading" % metrics[0]["baseline"],
+                               [(label, result["slices"]["H"]["all"]["ndcg"]) for label, result in zip(labels, metrics)])
 
     print("\n**Each judge's grades of the pool**\n")
     print("| Judge | Pairs | Without a grade | Grade 0 | Grade 1 | Grade 2 | Grade 3 | Mean grade | Grade %d or higher |" % benchmark_eval.RELEVANT_GRADE)
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for index, of_judge in enumerate(grades):
+    for label, of_judge in zip(labels, grades):
         summary = grades_summary([of_judge.get(pair) for pair in pairs_of["all"]])
         graded = summary["pairs"] - summary["without_a_grade"]
-        print("| J%d | %d | %d | %s | %s | %s |" % (index + 1, summary["pairs"], summary["without_a_grade"], " | ".join("%d" % count for count in summary["by_grade"]), number(summary["mean"], "%.3f"),
+        print("| %s | %d | %d | %s | %s | %s |" % (label, summary["pairs"], summary["without_a_grade"], " | ".join("%d" % count for count in summary["by_grade"]), number(summary["mean"], "%.3f"),
                                                 number(sum(summary["by_grade"][benchmark_eval.RELEVANT_GRADE:]) / graded if graded else None, "%.3f")))
 
     print("\n**Agreement of each pair of judges, over the pairs both graded**\n")
     print("| Judges | Pairs of | Pairs | Same grade | Same side of grade %d | Kappa, linear weights | Kappa, quadratic weights |" % benchmark_eval.RELEVANT_GRADE)
     print("|---|---|---:|---:|---:|---:|---:|")
-    for one in range(len(judges)):
-        for other in range(one + 1, len(judges)):
+    for one in range(len(labels)):
+        for other in range(one + 1, len(labels)):
             for label, _ in groups:
                 both = [(grades[one].get(pair), grades[other].get(pair)) for pair in pairs_of[label]]
                 figures = agreement([(first, second) for first, second in both if first is not None and second is not None])
-                print("| J%d, J%d | %s | %d | %s | %s | %s | %s |" % (one + 1, other + 1, label, figures["pairs"], number(figures["same_grade"], "%.3f"), number(figures["same_side"], "%.3f"),
+                print("| %s, %s | %s | %d | %s | %s | %s | %s |" % (labels[one], labels[other], label, figures["pairs"], number(figures["same_grade"], "%.3f"), number(figures["same_side"], "%.3f"),
                                                                  number(figures["kappa_linear"], "%.3f"), number(figures["kappa_quadratic"], "%.3f")))
 
-    heading = " | ".join("J%d mean grade" % (index + 1) for index in range(len(judges)))
+    heading = " | ".join("%s mean grade" % label for label in labels)
     for label, _ in groups:
         of_group = set(pairs_of[label])
         by_arm, by_model = sole_holders({pair: arms for pair, arms in holders.items() if pair in of_group})
@@ -205,7 +213,7 @@ def main():
                                     ("Pairs that only the arms of one model hold, by that model", by_model, sorted(by_model))):
             print("\n**%s; pairs of %s: each judge's mean grade**\n" % (title, label))
             print("| Holder | Pairs | Graded by every judge | %s |" % heading)
-            print("|---|---:|---:|" + "---:|" * len(judges))
+            print("|---|---:|---:|" + "---:|" * len(labels))
             sole = {pair for pairs in table.values() for pair in pairs}
             rows = [(name, table[name]) for name in order] + [("held by more than one", sorted(of_group - sole)), ("every pair", sorted(of_group))]
             for name, pairs in rows:
