@@ -320,6 +320,31 @@ test('GoodCommunication CLI missing or malformed selected config fails without s
   } finally { rmSync(dir, { recursive: true }); }
 });
 
+test('GoodCommunication --summary answers that no collector is configured when the configuration file is absent; every other failure of the read, and every other command, keeps config-read-failed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chronicle-summary-unconfigured-'));
+  try {
+    const home = join(dir, 'home'), configHome = join(dir, 'config'), directory = join(configHome, 'chronicle'), defaultPath = join(directory, 'collector.json');
+    const failed = { status: 1, stdout: '', stderr: '{"code":"config-read-failed"}\n' };
+    const ended = (argv: string[]): unknown => { const { status, stdout, stderr } = invoke(home, configHome, argv, dir); return { status, stdout, stderr }; };
+    // The default path and an explicit one; the text names the path it looked at, control characters written out.
+    const forged = join(dir, 'missing\nforged.json');
+    for (const [selected, path, shown] of [[[], defaultPath, defaultPath], [['--config', forged], forged, join(dir, 'missing\\u000aforged.json')]] as const) {
+      assert.deepEqual(ended([...selected, '--summary', '.', '--json']), { status: 0, stdout: '{"configured":false}\n', stderr: '' }, path);
+      assert.deepEqual(ended([...selected, '--summary', '.']), { status: 0, stdout: `Chronicle collector: not configured (no configuration file at ${shown})\n`, stderr: '' }, path);
+      for (const command of [['--status'], ['--status', '--json'], ['--exclusions'], ['--pause'], ['--once'], []]) assert.deepEqual(ended([...selected, ...command]), failed, `${path} ${command.join(' ')}`);
+      // A usage error is decided before the configuration is looked for.
+      assert.equal(invoke(home, configHome, [...selected, '--summary'], dir).status, 2);
+    }
+    assert.deepEqual(readdirSync(dir), []);
+    // A configuration that exists and cannot be read or parsed is a failure for --summary too.
+    mkdirSync(directory, { recursive: true });
+    for (const place of [() => writeFileSync(defaultPath, 'SYNTHETIC_INVALID_CONFIG'), () => { rmSync(defaultPath); mkdirSync(defaultPath); }]) {
+      place();
+      for (const form of [['--summary', '.'], ['--summary', '.', '--json']]) assert.deepEqual(ended(form), failed, form.join(' '));
+    }
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
 test('GoodCommunication CLI never uses default config to recover malformed explicit arguments', () => {
   const dir = mkdtempSync(join(tmpdir(), 'chronicle-config-arguments-'));
   try {
