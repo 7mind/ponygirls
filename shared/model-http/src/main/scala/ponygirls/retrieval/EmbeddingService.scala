@@ -211,9 +211,19 @@ object Adoption {
     * decision is written with `source` and `at`; a kept and an unverified one write nothing.
     *
     * The comparison is exact where the unit holds what makes starts run one after another (on PostgreSQL the index
-    * adapter's lock, which a transaction holds from `PostgresRetrieval.migrate` on, or a service's own start lock).
-    * Where nothing does, two units that adopt at once are still told apart by the store (the later one fails), and a
-    * unit that writes nothing does not see an adoption committed after it read. */
+    * adapter's lock, which a transaction holds from `PostgresRetrieval.migrate` on, or a service's own start lock)
+    * and reads the ledger as it is after that lock was given: on PostgreSQL a transaction at READ COMMITTED, the
+    * level the services' units of work run at. A transaction whose snapshot is older than its lock (REPEATABLE READ
+    * and above) compares against the ledger as it was before. Where nothing makes starts run one after another, two
+    * units that adopt at once are still told apart by the store (the later one fails), and a unit that writes
+    * nothing does not see an adoption committed after it read.
+    *
+    * The ledger orders starts; it does not bind processes that run. A process that became ready before another
+    * start adopted a different manifest stays bound to its own: its calls are refused as soon as its service
+    * answers under the other one, and its state becomes `Changed` ([[BoundEmbedding]]). So where more than one
+    * process of a service runs on one store, the ledger's current adoption can differ from a running process's
+    * binding; neither accepts a vector of the other's manifest, and each start targets what the index holds at its
+    * own profile, so that indexing can wait for the restart of the process that holds. */
   def record(ledger: ManifestLedger,saved: Option[AdoptedManifest],decision: Adoption,source: ManifestSource,at: Instant): Unit = {
     RetrievalChecks(ledger.current==saved,"conflict","the manifest ledger changed while the embedding service was asked")
     decision match {
