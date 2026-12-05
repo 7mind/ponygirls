@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { ConnectionIndicator } from "./Live";
 import { focusMenu, menuKeys, useOverlay } from "./overlay";
 import { originLabel, type Origin } from "./router";
@@ -83,11 +83,33 @@ export interface NavState { active: Origin | null; inbox: { count: number; more:
 /** Browse, then ranked Search next to it, then the other presets. */
 const NAV_ORDER: readonly Origin[] = ["browse", "search", "inbox", "upstream", "skills", "archive"];
 
+/** Scrolls the navigation strip, and only the strip, as far as it takes for its current entry to stand inside the part that shows (`scrollIntoView` scrolls the document as well, wherever a wide table has let the reader scroll it sideways). */
+function showCurrentEntry(strip: HTMLElement): void {
+  const entry = strip.querySelector('[aria-current="page"]');
+  if (entry === null) return;
+  const shownFrom = strip.getBoundingClientRect().left + strip.clientLeft, box = entry.getBoundingClientRect();
+  // How far the entry starts before the shown part (negative) and ends beyond it (positive), in the whole pixels of a scroll offset.
+  const before = Math.floor(box.left - shownFrom), beyond = Math.ceil(box.right - shownFrom - strip.clientWidth);
+  // An entry wider than the strip shows its start.
+  strip.scrollLeft += Math.min(before, Math.max(beyond, 0));
+}
+
 /** `models`: whether the server has a Models view, which the user menu then offers. */
 export function Masthead({ identity, nav, models }: { identity: Identity; nav: NavState; models: boolean }) {
+  const strip = useRef<HTMLElement>(null);
+  // Where the navigation does not fit it is a strip that scrolls sideways (components.css). Its current entry is brought into view
+  // when the strip is rendered, when another entry becomes current and when the count beside Inbox moves the entries behind it.
+  // The address is not followed: a navigation that keeps the entry current leaves the strip where the reader scrolled it.
+  useLayoutEffect(() => showCurrentEntry(strip.current!), [nav.active, nav.inbox?.count, nav.inbox?.more]);
+  // Also when the strip's own box changes: a window that becomes narrow (a phone turned) makes the strip scroll without a navigation.
+  useLayoutEffect(() => {
+    const shown = strip.current!, resized = new ResizeObserver(() => showCurrentEntry(shown));
+    resized.observe(shown);
+    return () => resized.disconnect();
+  }, []);
   return <header className="masthead">
     <Brand />
-    <nav className="nav" aria-label="Main navigation">{NAV_ORDER.map((origin) => {
+    <nav ref={strip} className="nav" aria-label="Main navigation">{NAV_ORDER.map((origin) => {
       const count = origin === "inbox" && nav.inbox !== null && nav.inbox.count > 0 ? nav.inbox : null;
       return <a key={origin} href={`#/${origin}`} aria-current={nav.active === origin ? "page" : undefined}
         aria-describedby={count === null ? undefined : "inbox-count-description"}>

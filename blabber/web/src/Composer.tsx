@@ -154,12 +154,14 @@ export function Composer({ room, account, limits, part, participants, paced, off
     else if (event.key === "Escape" && reply !== null) { event.preventDefault(); actions.cancelReply(); }
   };
 
-  // P2: a direct draft without recipients is not the room; the room is chosen explicitly.
+  // P2: a direct draft without recipients is not the room; the room is chosen explicitly. A label that holds the room id
+  // is cut where the row ends; its title holds the id whole.
+  const roomLabel = `Room: everyone in ${room}`, chooseLabel = `Choose the room: everyone in ${room}`;
   const roomChip = restricted
     ? <span className="chip to-room is-unavailable" aria-disabled="true" title={`Not available: ${R14_REASON}`}><UiIcon name="hash" small />Room: not available for a reply to a direct message</span>
     : draft.direct
-      ? <button type="button" className="chip to-room to-room-choose" onClick={actions.chooseRoom}><UiIcon name="hash" small />Choose the room: everyone in {room}</button>
-      : <span className="chip chip-accent to-room"><UiIcon name="hash" small />Room: everyone in {room}</span>;
+      ? <button type="button" className="chip to-room to-room-choose" title={chooseLabel} onClick={actions.chooseRoom}><UiIcon name="hash" small /><span className="truncate">{chooseLabel}</span></button>
+      : <span className="chip chip-accent to-room" title={roomLabel}><UiIcon name="hash" small /><span className="truncate">{roomLabel}</span></span>;
   const placeholder = full ? `At most ${limits.recipients} recipients` : restricted ? `Add a participant of ${listNames(parties)}` : draft.to.length > 0 ? "Add another recipient" : "Add a recipient to send directly";
   const option = (candidate: Candidate): ReactNode => {
     const participant = candidate.participant;

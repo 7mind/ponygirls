@@ -15,6 +15,8 @@ const haystackRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 let port;
 let stateDir;
 let stateOwnership;
+// quick-ui.sh runs its PostgreSQL on the port this far above its own and refuses to start unless it can listen on both.
+const PREVIEW_POSTGRES_PORT_OFFSET = 100;
 for (;;) {
   const socket = http.createServer();
   await new Promise((resolve) => socket.listen(0, "127.0.0.1", resolve));
@@ -22,6 +24,8 @@ for (;;) {
   await new Promise((resolve) => socket.close(resolve));
   const candidateState = path.resolve(haystackRoot, "..", "debug", "haystack-ui", String(candidate));
   if (candidate >= 65436) continue;
+  const companion = http.createServer();
+  if (!await new Promise((resolve) => { companion.once("error", () => resolve(false)); companion.listen(candidate + PREVIEW_POSTGRES_PORT_OFFSET, "127.0.0.1", () => companion.close(() => resolve(true))); })) continue;
   try {
     stateOwnership = await reservePreviewState(candidateState, path.resolve(haystackRoot, ".."));
     port = candidate; stateDir = candidateState; break;
@@ -87,6 +91,11 @@ try {
   }
   if (cachedShell) await page.getByRole("alert").filter({ hasText: "Server unreachable" }).waitFor();
   assert.ok((await ctx.cookies(base)).find((value) => value.name === cookie.name).value === cookie.value, "failed refresh must retain the cookie");
+  // Chromium loads a failed page again by itself (1 s after the failure, then 5 s and 30 s later); such a load, answered
+  // by the restarted preview and shown while the page.goto below is under way, interrupts it. The tab therefore leaves
+  // the failed page before the preview is started again, and waits for Chromium's error page before it does: that page
+  // comes a moment after page.reload() failed and interrupts a page.goto sent before it.
+  if (!cachedShell) { await page.waitForURL("chrome-error://chromewebdata/"); await page.goto("about:blank"); }
   const second = await startPreview();
   const who = await ctx.request.get(`${base}/api/v1/whoami`);
   assert.equal(who.status(), 200, "restarting quick-ui.sh must accept the existing cookie");

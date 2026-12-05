@@ -608,6 +608,10 @@ if (input.stage === "provider") {
     await onRoute(page, "search", X);
     await cardCount(page, PAGE);
     const showcase = await cards(page).filter({ has: page.getByRole("link", { name: input.showcase.name, exact: true }) }).getAttribute("data-artifact-id");
+    // Another artifact than the showcase. Cards of one second stand in the order of their ids, so the showcase can be any
+    // of the first cards, the one that `card` names among them.
+    const other = (await cards(page).evaluateAll((nodes) => nodes.map((node) => node.dataset.artifactId))).find((id) => id !== showcase);
+    assert.ok(other, "the cards hold another artifact than the showcase");
     await page.locator(`#result-cards a[data-action=details][data-artifact-id="${showcase}"]`).click();
     await shown(showcase);
     await page.locator('#detail-section a[data-folder="catalogue"]').first().click();
@@ -623,7 +627,7 @@ if (input.stage === "provider") {
     await page.locator(`#result-cards a[data-action=details][data-artifact-id="${showcase}"]`).click();
     await shown(showcase);
     assert.deepEqual(await page.evaluate(() => history.state), { origin: "search", artifact: showcase });
-    await page.evaluate((other) => history.replaceState({ origin: "search", artifact: other }, "", location.href), card);
+    await page.evaluate((other) => history.replaceState({ origin: "search", artifact: other }, "", location.href), other);
     await page.reload({ waitUntil: "domcontentloaded" });
     await shown(showcase);
     assert.equal(await current(), "Artifacts", "an origin recorded for another artifact is none");

@@ -20,6 +20,10 @@ const run=(args,env,input)=>start(args,env,input).done;
 const runHuman=(args,input)=>startProcess(args,{},input,false).done;
 function human(r){assert.equal(r.code,0,r.stderr);assert.equal(r.stderr,'');return r.stdout;}
 function ok(r){assert.equal(r.code,0,r.stderr);assert.equal(r.stderr,'');return JSON.parse(r.stdout);}
+// What `retrieve` without a mode prints on stderr against a server that offers lexical search only.
+const LexicalNotice='Notice: Hybrid search is not available on this server: semantic retrieval is not configured; lexical-only capability; showing lexical results\n';
+// A success whose stderr is exactly `notice`: its stdout.
+function noticed(r,notice){assert.equal(r.code,0,r.stderr);assert.equal(r.stderr,notice);return r.stdout;}
 function fault(r,exit,code){assert.equal(r.code,exit,r.stderr);assert.equal(r.stdout,'');assert.equal(JSON.parse(r.stderr).error.code,code);}
 before(async()=>{assert.equal(process.env.HAYSTACK_OWNED_TEST_DB,'1');home=await mkdtemp(path.join(os.tmpdir(),'haystack-cli-real-'));f=await fixture();});
 after(async()=>{await f?.stop();if(f?.dir)await rm(f.dir,{recursive:true,force:true});if(home)await rm(home,{recursive:true,force:true});});
@@ -48,7 +52,7 @@ test('real exact browse cursors/sort, analysis/completion/values and retrieval p
  assert.equal(ok(await run(['search','--project','cli','--sort','key','--direction','asc','--limit','1','--all'])).result.items.length,3);
  fault(await run(['search','--project','cli','--sort','key','--direction','asc','--limit','2','--cursor',first.result.cursor]),2,'invalid-cursor');
  assert.equal(ok(await run(['analyze','type:fact'])).result.valid,true);assert.ok(Array.isArray(ok(await run(['complete','type:'])).result.suggestions));assert.ok(ok(await run(['values','type'])).result.values.includes('fact'));
- const result=ok(await run(['retrieve','quartz','--project','cli'])).result;assert.equal(result.countScope,'ExactMatches');assert.equal(typeof result.total,'string');assert.ok(result.sources.length>0);assert.equal(result.sources[0].key,'cli:one');assert.equal(result.sources[0].revision,5);assert.ok(result.sources[0].policy);
+ const result=JSON.parse(noticed(await run(['retrieve','quartz','--project','cli']),LexicalNotice)).result;assert.equal(result.countScope,'ExactMatches');assert.equal(typeof result.total,'string');assert.ok(result.sources.length>0);assert.equal(result.sources[0].key,'cli:one');assert.equal(result.sources[0].revision,5);assert.ok(result.sources[0].policy);
  for(const mode of ['semantic','hybrid'])fault(await run(['retrieve','quartz','--mode',mode]),6,'unavailable');
 });
 test('real password session/account/one-time token/revoke survive server restart',async()=>{
@@ -62,7 +66,7 @@ test('real human views decode documents and label receipts, provenance and accou
  assert.match(human(await runHuman(['whoami'],'')),/^User: bot\nType: agent\nToken: default/);
  const item=human(await runHuman(['get','cli:human'],''));assert.match(item,/Title: distinctive zebra/);assert.match(item,/Description:\n  quartz protocol recovery/);assert.match(item,/Fields \(JSON\):/);for(const n of ['9007199254740993','0.10','1e2','-0'])assert.ok(item.includes(n));assert.match(item,/Modified: .* by bot/);assert.ok(!item.includes('"json"'));
  assert.match(human(await runHuman(['history','cli:human'],'')),/Revision 1.*bot.*default/);assert.match(human(await runHuman(['search','--project','cli'],'')),/Modified: .* by bot/);assert.match(human(await runHuman(['values','type'],'')),/  - fact/);assert.match(human(await runHuman(['pending'],'')),/No pending writes\./);
- const retrieved=human(await runHuman(['retrieve','quartz','--project','cli'],''));for(const label of ['ExactMatches:','Generation:','Policy:','Pointer:','UTF16 span:'])assert.ok(retrieved.includes(label));
+ const retrieved=noticed(await runHuman(['retrieve','quartz','--project','cli'],''),LexicalNotice);for(const label of ['ExactMatches:','Generation:','Policy:','Pointer:','UTF16 span:'])assert.ok(retrieved.includes(label));
  const pass=path.join(home,'password');assert.match(human(await runHuman(['login','alice','--password-file',pass],'')),/Signed in: Alice/);assert.match(human(await runHuman(['account'],'')),/Account: alice/);assert.match(human(await runHuman(['status'],'')),/Session: authenticated/);assert.match(human(await runHuman(['token','list'],'')),/browser.*configured.*active/);
  const file=path.join(home,'human-token');const issued=human(await runHuman(['token','issue','--name','human-display','--secret-file',file],''));assert.match(issued,/Token issued:/);assert.match(issued,/Secret: saved/);assert.ok(!issued.includes((await readFile(file,'utf8')).trim()));const id=ok(await run(['token','list'])).result.tokens.find(token=>token.name==='human-display').id;assert.ok(human(await runHuman(['token','revoke',id],'')).includes('Token revoked: '+id));
 });
