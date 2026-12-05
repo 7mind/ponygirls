@@ -94,8 +94,8 @@ object Main extends IOApp {
     * [[EmbeddingIdentity]]). */
   private final class Identified(val config: Config,val resolution: EmbeddingResolution,val bound: (String => Unit) => Resource[IO,EmbeddingIdentity])
   /** The stages between the configuration's read and what is built from it, for every command that builds the archive.
-    * A declared block: the wait for the database, and in the stage `identity` the configuration the block states;
-    * nothing is asked. A reported block: its embedding service, acquired in the stage `config` for the life of the
+    * A declared block: the wait for the database, and in the stage `identity` the adoption saved last and the
+    * configuration the block states, whose manifest the decision keeps or adopts; nothing is asked. A reported block: its embedding service, acquired in the stage `config` for the life of the
     * resource (what the acquisition refuses of the block, [[ConfigFile.parse]] refused where the file was read); the
     * wait for the database; and the stage `identity`, which reads the adoption saved last, asks the service with no
     * transaction open, decides and gives the configuration under the decided manifest ([[EmbeddingIdentity.resolve]]).
@@ -104,9 +104,10 @@ object Main extends IOApp {
   private def identified(file: ConfigFile,watch: EmbeddingIdentity.Watch,events: ManifestEvent => IO[Unit]): Resource[IO,Identified] = {
     val waited=awaitDatabase(file.jdbcConfig,file.databaseStartWait)
     file.embedding match {
-      case EmbeddingBlock.Declared(embedding) => Resource.eval(waited *> stage("identity",IO {
+      case EmbeddingBlock.Declared(embedding) => Resource.eval(waited *> stage("identity",IO.blocking {
         val config=file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None))
-        new Identified(config,EmbeddingResolution.declared(config),told => Resource.pure(EmbeddingIdentity.declared(config,told)))
+        val resolution=EmbeddingResolution.declared(config,EmbeddingLedger.saved(file.jdbcConfig,file.databaseLimits))
+        new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told)))
       }))
       case reported: EmbeddingBlock.Reported =>
         EmbeddingIdentity.service(reported,watch,events).adaptError(StartFailure.staged("config")).evalMap { service =>

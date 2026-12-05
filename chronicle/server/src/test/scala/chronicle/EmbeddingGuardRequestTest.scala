@@ -56,7 +56,7 @@ final class EmbeddingGuardRequestTest extends munit.FunSuite {
     val http=ModelFixtures.http(Client.fromHttpApp(HttpApp.notFound[IO]),config)
     val other=config.copy(embedding=config.embedding.copy(revision="another-space"))
     assertEquals(intercept[DomainError](new OpenAIEmbedder(http,config,ModelFixtures.declared(other))).code,"internal")
-    def bound(state: IdentityState): OpenAIEmbedder = new OpenAIEmbedder(http,config,new EmbeddingIdentity(EmbeddingResolution.declared(config),EmbeddingGuard.none,IO.pure(state),_ => ()))
+    def bound(state: IdentityState): OpenAIEmbedder = new OpenAIEmbedder(http,config,new EmbeddingIdentity(EmbeddingResolution.declared(config,None),EmbeddingGuard.none,IO.pure(state),_ => ()))
     val now=Instant.parse("2026-12-05T00:00:00Z")
     assertEquals(List(IdentityState.Declared,IdentityState.Verified(now),IdentityState.Unverified(now),IdentityState.Changed(IdentityCases.manifest(other),now)).map(state => bound(state).onHold.unsafeRunSync()),
       List(false,false,false,true))

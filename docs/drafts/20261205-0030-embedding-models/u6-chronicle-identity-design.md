@@ -35,19 +35,20 @@ A stage `identity` of `Main` between `database-wait` and `wiring` (`Main.identif
    (`HttpEmbeddingService.check`: a transport outside its bounds, a manifest URL of another origin). The block's
    `HttpEmbeddingService.reported` is then acquired here for the life of the process.
 2. `database-wait`.
-3. `identity` (`EmbeddingIdentity.resolve`), for a reported block: the saved adoption is read in one transaction on a
-   pool of its own (one connection, closed before the graph opens the service pool): none when
-   `to_regclass('ch_embedding_manifests')` is null, else the ledger's `current`. Then, with no transaction open,
-   `service.current`, bounded by the manifest's deadline; every failure is its code, but `config`, which fails the
-   start. `Adoption.decide`; `file.resolved`. With nothing saved and no answer: `stage=identity
-   code=model-identity-unknown`. A declared block asks nothing and reads nothing: its manifest is the block's.
+3. `identity`: the saved adoption is read in one transaction on a pool of its own (one connection, closed before the
+   graph opens the service pool): none when `to_regclass('ch_embedding_manifests')` is null, else the ledger's
+   `current`. For a reported block (`EmbeddingIdentity.resolve`), then, with no transaction open, `service.current`,
+   bounded by the manifest's deadline; every failure is its code, but `config`, which fails the start.
+   `Adoption.decide`; `file.resolved`. With nothing saved and no answer: `stage=identity
+   code=model-identity-unknown`. A declared block asks nothing: its manifest is the block's, kept or adopted by the
+   same decision.
 4. A process that serves binds the service to the manifest (`EmbeddingIdentity.bound`) for its life.
 5. `wiring`, `migrate`, `serve`, from the resolved `Config` and the identity.
 
-What is carried on: `EmbeddingResolution(manifest, source, answer)`, for the archive's start (`answer`: what the
-service answered, or the code of why it could not be asked); and `EmbeddingIdentity(resolution, guard, state, told)`,
-the one value the graph takes beside `Config` (`told`: where the start tells what it settled).
-`EmbeddingIdentity.declared(config, told)` is the declared one.
+What is carried on: `EmbeddingResolution(saved, decision, source)`, for the archive's start (`saved`: the adoption
+the decision was made on); and `EmbeddingIdentity(resolution, guard, state, told)`, the one value the graph takes
+beside `Config` (`told`: where the start tells what it settled). `EmbeddingIdentity.declared(resolution, told)` is
+the declared one.
 
 Rejected, placement B: the identity as a component of the graph, from which `Config` is derived. The one-shot
 commands have no graph and most suites build the archive from a `Config`, so the resolution must be a function
@@ -77,42 +78,52 @@ shared definition but for `IF NOT EXISTS` (a test holds the two equal), and ledg
 `PostgresManifestLedger("ch_embedding_manifests", "chronicle")`.
 
 `PostgresLifecycle` is constructed with the resolution and `told`. In its first transaction, under the start lock
-(`71393721`) and before the profiles are registered, `EmbeddingLedger.settle` **decides again**, from the adoption
-the ledger holds then and the answer the process got before it was built:
+(`71393721`) and before the profiles are registered, `EmbeddingLedger.record` makes the decision durable with the
+shared `Adoption.record(ledger, saved, decision, source, at)` (the coordinator's ruling of 2026-12-05, in place of
+part A's "every start calls `adopt`"):
 
-| The process was answered | The ledger holds | The start |
-|---|---|---|
-| a manifest | the same one | keeps it; writes nothing |
-| a manifest | another one, or none | adopts the answered one; the line names what it replaced |
-| nothing | the manifest the process is built under | unverified; writes nothing |
-| nothing | another manifest (another process's start adopted it after this process read the ledger) | fails, `embedding-manifest-adopted-meanwhile`; nothing of the start exists |
+- the ledger's current adoption must still be `saved`; when another process's start adopted since the identity stage
+  read it, the start fails, `stage=migrate code=conflict`, and nothing of it exists (the ledger, the profiles and
+  the index of the dimension are as they were). An unverified start so never adopts again a manifest that another
+  start replaced. The start made again reads the ledger anew and decides on what it finds;
+- then an `Adopted` decision is written, at the database's clock; a kept and an unverified one write nothing.
 
-So the index is never opened under a manifest that the ledger does not name, and two processes that start together
-on one manifest both start. After an adoption the start counts the owners whose target is a profile of another
-embedding space and says so in a second line (ruling 7.7). The lines go to `told`, not to the port's `report`, whose
-contract (one line) and suites are unchanged; `Main` logs both among the start's lines, and `migrate` prints both.
-The ledger's lock is of two keys, another key space than Chronicle's `7139372x`. `ArchiveDeclaration` and
-`storage/clickhouse` are untouched; that store keeps no ledger.
+Every writer of the ledger is a start and holds the start lock, so the comparison is exact. After an adoption the
+start counts the owners whose target is a profile of another embedding space and says so in a second line (ruling
+7.7). The lines go to `told`, not to the port's `report`, whose contract (one line) and suites are unchanged; `Main`
+logs both among the start's lines, and `migrate` prints both. The ledger's lock is of two keys, another key space
+than Chronicle's `7139372x`. `ArchiveDeclaration` and `storage/clickhouse` are untouched; that store keeps no ledger.
+
+Fixtures and tools start through `Database.initialize`, which reads the ledger and decides for the declared identity
+of its configuration at each call, as a process does; a store's lifecycle of the contract suites does the same.
+
+`EmbeddingLedger.saved` looks for the ledger in the schema where the start makes its relations (`current_schema()`),
+not along the search path: with a path of two schemas, a ledger in the later one is another archive's, and the start
+makes and reads its own. The full run found this (suites that give a store a schema of its own before `public`).
 
 ## 5. Tests
 
 - `EmbeddingBlockTest` (no database): the two kinds; the refused blocks; a declared identity outside a manifest's
   bounds; the settings' failures alike for both kinds; `validateSettings` on an identity that every identity check
-  refuses; the production watch; the transport's bounds and the largest request; the service's refusals; migration
-  037 against the shared definition.
+  refuses; the production watch; the transport's bounds and the largest request; the service's refusals, where the
+  service is built and where the file is read (`HttpEmbeddingService.check`); migration 037 against the shared
+  definition.
 - `EmbeddingGuardRequestTest` (no database): where `postGuarded` asks the guard and what a refusal leaves undone;
   the embedder's wiring check and `onHold` by state.
 - `EmbeddingIdentityStartTest` (PostgreSQL, `Main.served` and `Main.run` against `ProviderStub`, which serves
   `/manifest` and stamps): the first and the second start; the manifest's deadline; declared to reported with the
-  same values, and unreachable at that start; a changed manifest with the refusals of a changed block and the
-  rebuild; nothing saved and unreachable; configuration failures; `migrate` and `reseed-claim-order`; the start's
-  decision in its transaction, with another start's adoption meanwhile.
+  same values, unreachable at that start, and back to the declared block; a changed manifest with the refusals of a
+  changed block and the rebuild; nothing saved and unreachable; configuration failures; `migrate` and
+  `reseed-claim-order`; another start's adoption between the identity stage's read and the start's transaction
+  (`conflict`, through `migrate` and for every kind of decision), and the start made again; an archive in a schema
+  of its own before another archive's on the search path.
 - `EmbeddingHoldTest` (PostgreSQL, one lane, claims and embedding requests counted): the hold and its end; answers
   without the stamp; a service that cannot be asked.
 - Existing suites: 25 bindings of `EmbeddingIdentity` beside `make[Config]` in 22 files
   (`ModelFixtures.declared(config)`); seven constructions of `OpenAIEmbedder` through `ModelFixtures.embedder`; two
-  constructions of `PostgresLifecycle`. One assertion changed (`ClaimOrderMigrationTest`, the lines of `migrate`) and
-  one arrangement (`McpSourceBoundaryTest`, a descriptor outside a manifest's bounds is planted by SQL).
+  constructions of `PostgresLifecycle`, each with the adoption read first. One assertion changed
+  (`ClaimOrderMigrationTest`, the lines of `migrate`) and one arrangement (`McpSourceBoundaryTest`, a descriptor
+  outside a manifest's bounds is planted by SQL).
 
 ## 6. The rulings, applied
 
@@ -121,15 +132,13 @@ against the definition. 7.4 a declared identity outside the bounds is refused wh
 `Config`, with the two conditions tested. 7.6 every code but `config`. 7.7 Chronicle's own consequence line. 7.8 the
 embedder's bounds are named and are the transport's. 7.9 the call stays, no case. 7.10 the line was merged first.
 `reseed-claim-order` resolves the identity and settles nothing. Search maps the guard's refusal to `unavailable`.
+`HttpEmbeddingService.check` where a reported block is read. `Adoption.record` in the start's transaction.
 
 ## 7. Where the build left the accepted design
 
-1. **The start decides in its transaction** instead of calling `adopt` at every start (part A) or failing whenever
-   the ledger changed after the read (the ruling's "simplest correct behaviour"). Reasons: a declared identity then
-   needs no read before the start, so a `Config` alone gives its identity (the fixtures and 22 suites bind it without
-   a database read at a moment that could go stale); and two processes that start together on a fresh database with
-   the same reported manifest both start, where the simpler rule fails the second. The start still fails in the one
-   case in which no consistent state can be reached.
+1. **`Adoption.record` in place of part A's unconditional `adopt`** (the coordinator's ruling, after the build had
+   first decided again inside the transaction). A declared identity therefore reads the ledger before its start as a
+   reported one does, and two processes that start together and adopt fail one of them once, with `conflict`.
 2. **The start's lines of the ledger go to a sink of their own** (`told`), not to `report`: the port's contract says
    one line, and the contract suite compares the lines of every store.
 3. **`Embedder.onHold`**, not a state on `Worker`: the worker asks the component that knows, and its four
