@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -161,14 +162,23 @@ class ManifestLaunchTests(unittest.TestCase):
         self.credentials.mkdir()
         (self.credentials / "api-key").write_text("sensitive-runtime-key")
         self.launcher = self.root / "vllm"
-        self.launcher.write_text(f"#!{sys.executable}\n" + "import importlib,json,os,sys\n"
+        # REPLACED_MANIFEST: a file the stub copies over the manifest before it takes the middleware, as a file
+        # replaced after the launcher's check and before vLLM's read would be.
+        self.launcher.write_text(f"#!{sys.executable}\n" + "import importlib,json,os,shutil,sys\n"
+                                 "if 'REPLACED_MANIFEST' in os.environ:\n"
+                                 "    shutil.copyfile(os.environ['REPLACED_MANIFEST'], os.environ['CHRONICLE_EMBEDDING_MANIFEST'])\n"
                                  "module, name = sys.argv[sys.argv.index('--middleware') + 1].rsplit('.', 1)\n"
                                  "serving = getattr(importlib.import_module(module), name)(None)\n"
                                  "print(json.dumps({'args': sys.argv[1:], 'key': os.environ.get('VLLM_API_KEY'), 'manifest': os.environ['CHRONICLE_EMBEDDING_MANIFEST'],\n"
-                                 "                  'path': os.environ['PYTHONPATH'], 'stamp': serving.stamp[1].decode(), 'guarded': serving.key is not None}))\n")
+                                 "                  'digest': os.environ['CHRONICLE_EMBEDDING_MANIFEST_SHA256'], 'path': os.environ['PYTHONPATH'],\n"
+                                 "                  'stamp': serving.stamp[1].decode(), 'guarded': serving.key is not None}))\n")
         self.launcher.chmod(0o700)
         self.manifest = self.root / "manifest.json"
         self.vllm = self.root / "vllm.yaml"
+        self.served = {"served-model-name": "served-model"}
+        # What the launcher's configuration names beside the manifest's two files, and the stub's further environment.
+        self.overrides = {}
+        self.environment = {}
 
     def document(self, **changes):
         details = {"name": "Synthetic model", "weights": runtime.identity(self.spec), "runtime": "stub", "dtype": "bfloat16", "pooling": "mean",
@@ -177,21 +187,20 @@ class ManifestLaunchTests(unittest.TestCase):
                     "queryPrefix": "query prefix of the launch test: ", "documentPrefix": "document prefix of the launch test: ", "normalization": "cosine", "details": details}
         return {**document, **changes}
 
-    def launch(self, document, vllm, python_path=None):
+    def launch(self, document, vllm):
         if document is not None:
             self.manifest.write_text(document if isinstance(document, str) else json.dumps(document))
         self.vllm.write_text(vllm if isinstance(vllm, str) else json.dumps(vllm))
         configuration = self.root / "runtime.json"
         configuration.write_text(json.dumps({"weights": self.spec, "root": str(self.target.parent), "executable": str(self.launcher), "vllmConfig": str(self.vllm),
-                                             "manifest": {"document": str(self.manifest), "middleware": str(middleware_path)}}))
-        environment = dict(os.environ, CREDENTIALS_DIRECTORY=str(self.credentials), VLLM_API_KEY="untrusted-ambient", CHRONICLE_EMBEDDING_MANIFEST="/untrusted/ambient.json")
+                                             "manifest": {"document": str(self.manifest), "middleware": str(middleware_path), "hfOverrides": self.overrides}}))
+        environment = dict(os.environ, CREDENTIALS_DIRECTORY=str(self.credentials), VLLM_API_KEY="untrusted-ambient", CHRONICLE_EMBEDDING_MANIFEST="/untrusted/ambient.json",
+                           CHRONICLE_EMBEDDING_MANIFEST_SHA256="0" * 64)
         environment.pop("PYTHONPATH", None)
-        if python_path is not None:
-            environment["PYTHONPATH"] = python_path
-        return subprocess.run([sys.executable, runtime.__file__, "serve", str(configuration)], env=environment, capture_output=True, text=True)
+        return subprocess.run([sys.executable, runtime.__file__, "serve", str(configuration)], env={**environment, **self.environment}, capture_output=True, text=True)
 
-    def started(self, document, vllm, python_path=None):
-        result = self.launch(document, vllm, python_path)
+    def started(self, document, vllm):
+        result = self.launch(document, vllm)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         return json.loads(result.stdout)
 
@@ -200,7 +209,7 @@ class ManifestLaunchTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (1, ""), "vLLM must not be started")
         self.assertEqual(len(result.stderr.splitlines()), 1)
         self.assertRegex(result.stderr, "^Chronicle model runtime failed: .*" + fault)
-        for text in ("revision-of-the-launch-test", "prefix of the launch test", "sensitive-runtime-key"):
+        for text in ("revision-of-the-launch-test", "prefix of the launch test", "sensitive-runtime-key", "smuggled"):
             self.assertNotIn(text, result.stderr)
 
     def options(self, started, option):
@@ -209,69 +218,145 @@ class ManifestLaunchTests(unittest.TestCase):
         return json.loads(arguments[arguments.index(option) + 1]) if option in arguments else None
 
     def test_a_manifest_of_the_native_dimensions_adds_the_middleware_its_environment_and_nothing_else(self):
-        served = {"served-model-name": "served-model", "hf-overrides": {"vision_config": None}}
-        started = self.started(self.document(), served)
+        started = self.started(self.document(), self.served)
         self.assertEqual(started["args"], ["serve", str(self.target), "--config", str(self.vllm), "--middleware", "embedding_manifest.Serving"])
         self.assertEqual(started["manifest"], str(self.manifest))
+        self.assertEqual(started["digest"], hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+        # The digest is of the file's bytes, whatever way the document is written in them.
+        written = json.dumps(dict(reversed(self.document().items())), indent=2) + "\n"
+        self.assertEqual(self.started(written, self.served)["digest"], hashlib.sha256(written.encode()).hexdigest())
         self.assertEqual(started["path"], str(middleware_path.parent))
         descriptor = ["embedding-space-v2", "served-model", "revision-of-the-launch-test", 768, False, "query prefix of the launch test: ", "document prefix of the launch test: ", "cosine"]
         self.assertEqual(started["stamp"], hashlib.sha256(json.dumps(descriptor, separators=(",", ":")).encode()).hexdigest())
         self.assertEqual((started["key"], started["guarded"]), ("sensitive-runtime-key", True))
-        self.assertEqual(self.started(self.document(), served, "/inherited/modules")["path"], str(middleware_path.parent) + os.pathsep + "/inherited/modules")
+        self.environment = {"PYTHONPATH": "/inherited/modules"}
+        self.assertEqual(self.started(self.document(), self.served)["path"], str(middleware_path.parent) + os.pathsep + "/inherited/modules")
+        self.environment = {}
         self.assertEqual(self.started(self.document(), {"served_model_name": ["an-alias", "served-model"]})["args"][-2:], ["--middleware", "embedding_manifest.Serving"])
         (self.credentials / "api-key").write_text("")
-        started = self.started(self.document(), served)
+        started = self.started(self.document(), self.served)
         self.assertEqual((started["key"], started["guarded"]), (None, False))
 
-    def test_sent_and_fewer_dimensions_are_declared_to_vllm_beside_the_configurations_own_settings(self):
-        own = {"served-model-name": "served-model", "hf_overrides": {"vision_config": None, "audio_config": None}, "pooler-config": {"pooling_type": "MEAN"}}
+    def test_sent_and_fewer_dimensions_are_declared_to_vllm_with_the_overrides_the_launchers_configuration_names(self):
         cases = [(768, False, None, None), (768, True, [768], None), (512, True, [512], 512), (256, True, [256], 256), (256, False, [256], 256), (128, False, [128], 128)]
-        for dimensions, sent, declared, cut in cases:
-            with self.subTest(f"{dimensions} sent={sent}"):
-                document = self.document(dimensions=dimensions, sendDimensions=sent)
-                self.assertEqual(runtime.dimension_settings(document), ({} if declared is None else {"matryoshka_dimensions": declared, "embedding_size": 768}, {} if cut is None else {"dimensions": cut}))
-                started = self.started(document, own)
-                self.assertEqual(self.options(started, "--hf-overrides"), None if declared is None else {"vision_config": None, "audio_config": None, "matryoshka_dimensions": declared, "embedding_size": 768})
-                self.assertEqual(self.options(started, "--pooler-config"), None if cut is None else {"pooling_type": "MEAN", "dimensions": cut})
-                self.assertEqual(started["args"][:6], ["serve", str(self.target), "--config", str(self.vllm), "--middleware", "embedding_manifest.Serving"])
-        started = self.started(self.document(dimensions=256), {"served-model-name": "served-model"})
-        self.assertEqual((self.options(started, "--hf-overrides"), self.options(started, "--pooler-config")), ({"matryoshka_dimensions": [256], "embedding_size": 768}, {"dimensions": 256}))
+        for own in ({}, {"vision_config": None, "audio_config": None}):
+            self.overrides = own
+            for dimensions, sent, declared, cut in cases:
+                with self.subTest(f"{dimensions} sent={sent} overrides={sorted(own)}"):
+                    document = self.document(dimensions=dimensions, sendDimensions=sent)
+                    derived = {} if declared is None else {"matryoshka_dimensions": declared, "embedding_size": 768}
+                    self.assertEqual(runtime.dimension_settings(document), (derived, {} if cut is None else {"dimensions": cut}))
+                    started = self.started(document, self.served)
+                    self.assertEqual(self.options(started, "--hf-overrides"), {**own, **derived} or None)
+                    self.assertEqual(self.options(started, "--pooler-config"), None if cut is None else {"dimensions": cut})
+                    self.assertEqual(started["args"][:6], ["serve", str(self.target), "--config", str(self.vllm), "--middleware", "embedding_manifest.Serving"])
         native = self.document(dimensions=256, details=dict(self.document()["details"], nativeDimensions=256, matryoshka=[]))
         self.assertEqual(runtime.dimension_settings(native), ({}, {}))
 
+    def test_the_overrides_of_the_recorded_gpu_run_reach_vllm_as_the_arguments_it_received_then(self):
+        # The run of 2026-12-05 had vision_config and audio_config as null in the vLLM file. For the three manifests
+        # that declare a width the launcher's arguments were these to the letter; for the first the two overrides were
+        # the file's own and are now this argument.
+        self.overrides = {"vision_config": None, "audio_config": None}
+        prefix = ["serve", str(self.target), "--config", str(self.vllm), "--middleware", "embedding_manifest.Serving", "--hf-overrides"]
+        recorded = [(768, False, ['{"audio_config": null, "vision_config": null}']),
+                    (768, True, ['{"audio_config": null, "embedding_size": 768, "matryoshka_dimensions": [768], "vision_config": null}']),
+                    (256, True, ['{"audio_config": null, "embedding_size": 768, "matryoshka_dimensions": [256], "vision_config": null}', "--pooler-config", '{"dimensions": 256}']),
+                    (128, False, ['{"audio_config": null, "embedding_size": 768, "matryoshka_dimensions": [128], "vision_config": null}', "--pooler-config", '{"dimensions": 128}'])]
+        for dimensions, sent, arguments in recorded:
+            with self.subTest(f"{dimensions} sent={sent}"):
+                self.assertEqual(self.started(self.document(dimensions=dimensions, sendDimensions=sent), self.served)["args"], prefix + arguments)
+
     def test_a_manifest_that_is_not_one_a_server_reports_of_these_weights_and_this_model_is_refused(self):
-        served = {"served-model-name": "served-model"}
         declared = self.document()
         del declared["details"]
-        self.refused("no details", declared, served)
-        self.refused("no JSON", json.dumps(self.document())[:-1], served)
-        self.refused("neither native nor a Matryoshka width", self.document(dimensions=300), served)
+        self.refused("no details", declared, self.served)
+        self.refused("no JSON", json.dumps(self.document())[:-1], self.served)
+        self.refused("neither native nor a Matryoshka width", self.document(dimensions=300), self.served)
         self.manifest.unlink()
-        self.refused("cannot be read", None, served)
-        self.refused("other weights", self.document(details=dict(self.document()["details"], weights="b" * 64)), served)
+        self.refused("cannot be read", None, self.served)
+        self.refused("other weights", self.document(details=dict(self.document()["details"], weights="b" * 64)), self.served)
         for other in ({"served-model-name": "another-model"}, {"served-model-name": ["another-model"]}, {"host": "127.0.0.1"}):
             self.refused("another model", self.document(), other)
-
-    def test_a_vllm_configuration_that_could_make_the_server_disagree_with_the_manifest_is_refused(self):
-        served = {"served-model-name": "served-model"}
         self.refused("must be JSON", self.document(), "served-model-name: served-model\n")
-        self.refused("must be a JSON object", self.document(), [served])
-        for key in ({"api-key": "second-key"}, {"api_key": ["second-key"]}, {"api-key": None}):
-            self.refused("the credential alone", self.document(), {**served, **key})
-        for dimensions in ({"hf-overrides": {"matryoshka_dimensions": [256]}}, {"hf_overrides": {"is_matryoshka": True}}, {"hf-overrides": {"embedding_size": 768}},
-                           {"pooler-config": {"dimensions": 256}}, {"pooler_config": {"dimensions": 768}}):
-            for document in (self.document(), self.document(dimensions=256, sendDimensions=True)):
-                self.refused("must not set Matryoshka dimensions, an embedding size or pooler dimensions", document, {**served, **dimensions})
-        self.refused("names an option twice", self.document(), {**served, "hf-overrides": {}, "hf_overrides": {}})
-        self.refused("must be JSON objects", self.document(), {**served, "hf-overrides": "vision_config"})
-        self.refused("must be JSON objects", self.document(), {**served, "pooler-config": None})
+        self.refused("must be a JSON object", self.document(), [self.served])
+        self.refused("names an option twice", self.document(), {**self.served, "max-model-len": 8192, "max_model_len": 4096})
 
-    def test_the_configuration_must_say_whether_a_manifest_is_served(self):
-        self.vllm.write_text(json.dumps({"served-model-name": "served-model"}))
+    def test_the_file_replaced_after_the_launchers_check_is_not_served(self):
+        replaced = self.root / "replaced.json"
+        replaced.write_text(json.dumps(self.document(model="another-model", details=dict(self.document()["details"], weights="b" * 64))))
+        self.environment = {"REPLACED_MANIFEST": str(replaced)}
+        result = self.launch(self.document(), self.served)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(result.stderr, "Embedding manifest refused: the manifest file is not the one that was checked (its SHA-256 is another)\n")
+        self.assertEqual(json.loads(self.manifest.read_text())["model"], "another-model")
+        replaced.write_text(json.dumps(self.document()))
+        self.assertEqual(self.started(self.document(), self.served)["digest"], hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+
+    def test_a_vllm_configuration_is_no_second_source_of_the_four_options_in_any_spelling(self):
+        spellings = {
+            "hf-overrides": [{"hf-overrides": {"matryoshka_dimensions": [128]}}, {"hf_overrides": {"is_matryoshka": True}}, {"hf-overrides": {}},
+                             {"hf-overrides.matryoshka_dimensions": "[128]"}, {"hf_overrides.matryoshka_dimensions": "[128]"}, {"hf-over.matryoshka_dimensions": "[128]"},
+                             {"hf-overrides.matryoshka_dimensions+": "128"}, {"hf-o": {"is_matryoshka": True}}, {"h": {"embedding_size": 128}}],
+            "pooler-config": [{"pooler-config": {"dimensions": 128}}, {"pooler_config": {"use_activation": False}}, {"pooler-config.dimensions": 128},
+                              {"pooler_config.use_activation": False}, {"pooler_c": {"use_activation": False}}, {"pool": {"dimensions": 128}}, {"p": {"dimensions": 128}}],
+            "api-key": [{"api-key": "smuggled-key"}, {"api_key": ["smuggled-key"]}, {"api-key": None}, {"api-key": False}, {"api-ke": "smuggled-key"},
+                        {"api_k": "smuggled-key"}, {"api": "smuggled-key"}, {"a": "smuggled-key"}],
+            "middleware": [{"middleware": ["smuggled.Middleware"]}, {"middle": ["smuggled.Middleware"]}, {"m": ["smuggled.Middleware"]}],
+        }
+        self.assertEqual(sorted(spellings), sorted(runtime.OWNED_OPTIONS))
+        for option, configurations in spellings.items():
+            for configuration in configurations:
+                for document in (self.document(), self.document(dimensions=256, sendDimensions=True)):
+                    with self.subTest(f"{configuration} dimensions={document['dimensions']}"):
+                        (key,) = configuration
+                        self.refused(f"the launcher alone sets {option}, .*: key {re.escape(repr(key))}$", document, {**self.served, **configuration})
+
+    def test_an_option_of_the_vllm_configuration_is_a_key_and_nothing_else(self):
+        with_a_value = [({"api-key=smuggled-key": True}, "api-key"), ({"api_ke=smuggled-key": True}, "api_ke"), ({"hf-overrides.matryoshka_dimensions=[128]": True}, "hf-overrides.matryoshka_dimensions"),
+                        ({"host=smuggled-host": True}, "host"), ({"port=47999": 1}, "port")]
+        for configuration, shown in with_a_value:
+            with self.subTest(configuration):
+                self.refused(f"carries no value after '=': key {re.escape(repr(shown))}$", self.document(), {**self.served, **configuration})
+        as_options = [{"allowed-origins": ["[]", "--api-key", "smuggled-key"]}, {"enforce-eager": "--api-key=smuggled-key"}, {"host": "--api-key=smuggled-key"},
+                      {"enforce-eager": "--pooler_config.dimensions=128"}, {"trust-remote-code": "-api-key=smuggled-key"}, {"allowed-methods": ["-tp", 2]},
+                      {"max-model-len": "-1e3"},
+                      # vLLM would take this one for a value (it holds a space and begins no option of vLLM's); the
+                      # launcher does not know vLLM's options, and takes no value with a dash in front but a number.
+                      {"chat-template": "- smuggled text"}]
+        for configuration in as_options:
+            with self.subTest(configuration):
+                (key,) = configuration
+                self.refused(f"no value of the vLLM configuration may read as an option: key {re.escape(repr(key))}$", self.document(), {**self.served, **configuration})
+        self.refused("may read as an option: key 'served-model-name'$", self.document(), {"served-model-name": ["served-model", "--hf-overrides.matryoshka_dimensions=[128]"]})
+        # The last key's `true` would have vLLM take the launcher's --middleware for the member's value and start without it.
+        for configuration in ({"served-model-name": ["served-model"], "default-chat-template-kwargs.enable_thinking": True}, {**self.served, "compilation_config.mode": True}):
+            with self.subTest(configuration):
+                self.refused(f"has a value of its own, not true: key {re.escape(repr(list(configuration)[-1]))}$", self.document(), configuration)
+        allowed = {"host": "127.0.0.1", "port": 47332, "runner": "pooling", "dtype": "bfloat16", "max-model-len": -1, "gpu_memory_utilization": 0.1, "seed": "-7",
+                   "enforce-eager": True, "trust-remote-code": False, "allowed-origins": ["-", "-0.5", "https://example.org"], "compilation-config.mode": "none",
+                   "default-chat-template-kwargs.enable_thinking": False, "default-chat-template-kwargs.names": [True],
+                   "compilation_config": {"cudagraph_mode": "--none"}, "api-server-count": 1, "model-impl": "vllm", "hf-token": None, "chat-template": "name - of a template"}
+        self.assertEqual(self.started(self.document(), {**self.served, **allowed})["args"][-2:], ["--middleware", "embedding_manifest.Serving"])
+
+    def test_the_launchers_configuration_names_the_manifest_or_none_and_its_overrides_are_not_what_it_derives(self):
+        for name in runtime.DIMENSION_OVERRIDES:
+            self.overrides = {"vision_config": None, name: "smuggled"}
+            for document in (self.document(), self.document(dimensions=256)):
+                self.refused(f"must not set what the launcher derives from it: {name}$", document, self.served)
+        for other in (["vision_config"], "vision_config", None):
+            self.overrides = other
+            self.refused("must be a JSON object", self.document(), self.served)
         configuration = self.root / "runtime.json"
-        configuration.write_text(json.dumps({"weights": self.spec, "root": str(self.target.parent), "executable": str(self.launcher), "vllmConfig": str(self.vllm)}))
-        result = subprocess.run([sys.executable, runtime.__file__, "serve", str(configuration)], env=dict(os.environ, CREDENTIALS_DIRECTORY=str(self.credentials)), capture_output=True, text=True)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", "Chronicle model runtime failed (KeyError)\n"))
+        launched = [sys.executable, runtime.__file__, "serve", str(configuration)]
+        environment = dict(os.environ, CREDENTIALS_DIRECTORY=str(self.credentials))
+        self.vllm.write_text(json.dumps(self.served))
+        self.manifest.write_text(json.dumps(self.document()))
+        base = {"weights": self.spec, "root": str(self.target.parent), "executable": str(self.launcher), "vllmConfig": str(self.vllm)}
+        for incomplete in (base, {**base, "manifest": {"document": str(self.manifest), "middleware": str(middleware_path)}}):
+            configuration.write_text(json.dumps(incomplete))
+            result = subprocess.run(launched, env=environment, capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", "Chronicle model runtime failed (KeyError)\n"))
 
 
 class ContainerTests(unittest.TestCase):
@@ -296,7 +381,7 @@ class ContainerTests(unittest.TestCase):
         self.assertNotIn("--privileged", command)
         self.assertEqual(command[-4:], [config["image"], config["helper"], "serve", "/store/runtime.json"])
         self.assertEqual(command.count("--volume"), 6)
-        config["manifest"] = {"document": "/store/manifest.json", "middleware": "/store/manifest-middleware/embedding_manifest.py"}
+        config["manifest"] = {"document": "/store/manifest.json", "middleware": "/store/manifest-middleware/embedding_manifest.py", "hfOverrides": {"vision_config": None}}
         reporting = runtime.container_command(config, "/store/runtime.json", 12345, 12346, [44, 303], "/run/model/credentials")
         self.assertEqual([argument for argument in reporting if argument not in command],
                          ["/store/manifest.json:/store/manifest.json:ro", "/store/manifest-middleware/embedding_manifest.py:/store/manifest-middleware/embedding_manifest.py:ro"])
@@ -374,7 +459,9 @@ class ContainerTests(unittest.TestCase):
         loader = importlib.util.spec_from_file_location("embedding_manifest", named["middleware"])
         module = importlib.util.module_from_spec(loader)
         loader.loader.exec_module(module)
-        manifest = module.load(named["document"])
+        self.assertEqual(sorted(named), ["document", "hfOverrides", "middleware"])
+        self.assertEqual(named["hfOverrides"], {})
+        manifest = module.reported(module.read(named["document"]))
         self.assertEqual(manifest.id, emitted_manifest_id)
         document = manifest.document
         vllm = json.loads(Path(emitted_embedding_config["vllmConfig"]).read_text())
@@ -387,8 +474,9 @@ class ContainerTests(unittest.TestCase):
         arguments, environment = runtime.manifest_launch(emitted_embedding_config, emitted_embedding_config["weights"])
         self.assertEqual(arguments, ["--middleware", "embedding_manifest.Serving"])
         self.assertEqual(environment["CHRONICLE_EMBEDDING_MANIFEST"], named["document"])
+        self.assertEqual(environment["CHRONICLE_EMBEDDING_MANIFEST_SHA256"], runtime.digest(Path(named["document"])))
         command = runtime.container_command(emitted_embedding_config, "/store/runtime.json", 12345, 12346, [44, 303], "/run/model/credentials")
-        for path in named.values():
+        for path in (named["document"], named["middleware"]):
             self.assertIn(f"{path}:{path}:ro", command)
 
 
