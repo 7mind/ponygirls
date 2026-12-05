@@ -3,6 +3,7 @@ import test from 'node:test';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { PLAIN_THEME } from '@ponygirls/pi-ui';
 import { historianOverview, historianStatusView, styleHistorianStatus, styleHistorianJournal } from '../src/presentation.ts';
+import { formatDuration } from '../src/duration.ts';
 
 const theme = { fg: (color, text) => `<${color}>${text}</${color}>`, bold: text => `<bold>${text}</bold>` };
 test('status separates groups and gives errors, coverage and enabled state distinct semantics', () => {
@@ -39,7 +40,7 @@ Model origin: managed
 Focus source: default
 Model: openai-codex/gpt-6.1-sol (medium) (global)
 Activity: idle; pending events: 0
-Last commit this runtime: none; failed attempts: 0/3
+Last commit this runtime: none; failed attempts in a row: 0
 Chronicle upload: ON (private global settings; new commits only)
 Chronicle destination: https://chronicle.example/api/ingest
 Chronicle delivery: idle; pending: 0; stopped: 0; acknowledged: 0; paused/other destinations: 0
@@ -55,7 +56,7 @@ const quiet = Object.freeze({
   kind: 'ready', enabled: false, enabledSource: 'global', disclosureApproved: true,
   model: { provider: 'openai-codex', id: 'gpt-6.1-sol', thinking: 'medium' },
   project: '/home/u/work/flakes/ponygirls/.git', journal: `/home/u/.pi/agent/historian/projects/${HASH}/journal.md`, projectDigest: HASH,
-  capturing: false, coverageNotices: 0, activity: 'idle', pendingEvents: 0, lastCommit: null, failures: 0, maxFailures: 3,
+  capturing: false, coverageNotices: 0, activity: 'idle', pendingEvents: 0, lastCommit: null, failures: 0, nextAttemptInMs: null,
   chronicle: { kind: 'ready', enabled: true, endpoint: 'https://chronicle.example/api/ingest', uploading: false,
     queue: { pending: 0, stopped: 0, acknowledged: 0, otherDestinations: 0 }, error: null },
   attempts: { total: 0, running: 0, validated: 0, failed: 0, cancelled: 0, interrupted: 0, recovered: 0 },
@@ -132,7 +133,7 @@ test('zero counters collapse into words and non-zero counters carry their number
   assert.equal(fact(busy, 'Chronicle'), 'upload on → chronicle.example · uploading · 3 pending · 1,200 acknowledged · 2 for other destinations');
   assert.equal(fact(busy, 'Attempts'), '5 this session · 3 validated · 1 failed · 1 recovered · 1 running');
   assert.match(plain(busy, 120)[0], / on · session ──$/);
-  assert.equal(fact(failing, 'Activity'), 'journaling · 2 pending · last commit 2m ago · 1 failed of 3 attempts');
+  assert.equal(fact(failing, 'Activity'), 'journaling · 2 pending · last commit 2m ago · 1 failed in a row');
   assert.equal(fact(failing, 'Chronicle'), 'upload on → chronicle.example · uploading · 3 pending · 1 stopped · 1,200 acknowledged · 2 for other destinations');
   assert.equal(fact({ ...busy, coverageNotices: 1 }, 'State'), 'on (session setting) · capturing this session · 1 coverage notice');
   assert.equal(fact({ ...quiet, activity: 'draining' }, 'Activity'), 'cancelled, waiting for provider drain · nothing pending · no commits this run');
@@ -147,7 +148,7 @@ test('an error is its own fact in the error colour, first in its group, and abse
   assert.ok(lines[1].includes(colored('error', 'Historian provider returned an error; response body not retained')));
   assert.ok(lines[2].includes(colored('error', 'EACCES: permission denied, open journal.md')));
   assert.ok(lines[8].includes(colored('error', 'upload-storage-unavailable')));
-  assert.ok(lines.some(line => line.includes(colored('error', '1 failed of 3 attempts'))));
+  assert.ok(lines.some(line => line.includes(colored('error', '1 failed in a row'))));
   assert.ok(lines.some(line => line.includes(colored('warning', '1 stopped'))));
   for (const status of [quiet, busy]) {
     const calm = view(status, COLORS).render(400).join('\n');
@@ -216,4 +217,19 @@ test('the /pony overview repeats the pane\'s state with every error first, then 
   assert.deepEqual(oneError.facts[0].map(fact => fact.label), ['Error', 'State', 'Activity']);
   assert.deepEqual(historianOverview({ kind: 'fault', message: 'Invalid historian preferences' }, HOME, NOW), { state: { text: 'attention', state: 'attention' },
     facts: [[{ label: 'Error', value: [{ text: 'Invalid historian preferences', state: 'error' }] }]] });
+});
+
+test('a waiting retry follows the failures in a row, in the error colour, in the pane and in the /pony overview', () => {
+  const waiting = { ...failing, activity: 'idle', failures: 3, nextAttemptInMs: 480000 };
+  assert.equal(fact(waiting, 'Activity'), 'idle · 2 pending · last commit 2m ago · 3 failed in a row · next attempt in 8m');
+  assert.equal(fact({ ...waiting, nextAttemptInMs: 462000 }, 'Activity'), 'idle · 2 pending · last commit 2m ago · 3 failed in a row · next attempt in 7m42s');
+  const lines = view(waiting, COLORS).render(400);
+  assert.ok(lines.some(line => line.includes(colored('error', '3 failed in a row')) && line.includes(colored('error', 'next attempt in 8m'))));
+  const activity = historianOverview({ ...waiting, projectionError: null, chronicle: quiet.chronicle }, HOME, NOW).facts[0].find(row => row.label === 'Activity');
+  assert.deepEqual(activity.value.slice(-2), [{ text: '3 failed in a row', state: 'error' }, { text: 'next attempt in 8m', state: 'error' }]);
+  assert.doesNotMatch(fact(busy, 'Activity'), /failed|next attempt/);
+});
+
+test('a wait is written as the conventions write durations, rounded up to whole seconds', () => {
+  assert.deepEqual([1, 8000, 59001, 134000, 599000, 600000, 3900000].map(formatDuration), ['1s', '8s', '1m', '2m14s', '9m59s', '10m', '1h05m']);
 });

@@ -132,10 +132,11 @@ export class JournalStore {
       if (previous === null || JSON.stringify(previous.gaps) !== JSON.stringify(state.gaps)) this.db.exec('UPDATE projection SET dirty=1');
     });
   }
-  batch(owner: string): Batch | null {
+  batch(owner: string, limit: number): Batch | null {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_BATCH_EVENTS) throw new Error('Invalid batch limit');
     const state = this.state(owner);
     if (state === null || !state.enabled) return null;
-    const rows = this.db.prepare('SELECT e.body FROM queue q JOIN evidence e ON e.ref=q.ref WHERE q.owner=? AND q.processed=0 ORDER BY q.seq LIMIT ?').all(owner, MAX_BATCH_EVENTS);
+    const rows = this.db.prepare('SELECT e.body FROM queue q JOIN evidence e ON e.ref=q.ref WHERE q.owner=? AND q.processed=0 ORDER BY q.seq LIMIT ?').all(owner, limit);
     const evidence: Evidence[] = []; let chars = 0;
     for (const row of rows) {
       const e = JSON.parse(String(row.body)) as Evidence;

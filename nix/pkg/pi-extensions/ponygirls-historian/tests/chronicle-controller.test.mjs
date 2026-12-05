@@ -111,7 +111,7 @@ test('invalid upload settings deny export without discarding local summaries or 
   writeFileSync(join(directory, 'historian-chronicle.json'), '{');
   await publish('local-with-invalid-upload');
   assert.match(controller.journal(), /Summary revision 1/);
-  assert.match(controller.status(), /failed attempts: 0\/3/);
+  assert.match(controller.status(), /failed attempts in a row: 0\n/);
   assert.match(controller.chronicleStatus(), /unavailable/); assert.equal(received.length, 0);
 });
 

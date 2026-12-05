@@ -1,6 +1,7 @@
 import { basename, dirname } from 'node:path';
 import { FactsView, formatAgo, formatCount, homeRelative, shortId, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
 import type { AttemptSummary } from './attempt.ts';
+import { formatDuration } from './duration.ts';
 import type { HistorianChronicleStatus, HistorianStatus } from './controller.ts';
 
 export function styleHistorianStatus(text: string, theme: UiTheme): string {
@@ -83,7 +84,10 @@ export function historianFacts(status: HistorianStatus, home: string, nowMs: num
     : status.activity === 'draining' ? { text: 'cancelled, waiting for provider drain', state: 'running' } : { text: 'idle' },
     { text: status.pendingEvents === 0 ? 'nothing pending' : counted(status.pendingEvents, 'pending') },
     { text: status.lastCommit === null ? 'no commits this run' : `last commit ${formatAgo(Date.parse(status.lastCommit), nowMs)}` }];
-  if (status.failures > 0) activity.push({ text: `${formatCount(status.failures)} failed of ${formatCount(status.maxFailures)} attempts`, state: 'error' });
+  if (status.failures > 0) {
+    activity.push({ text: `${formatCount(status.failures)} failed in a row`, state: 'error' });
+    if (status.nextAttemptInMs !== null) activity.push({ text: `next attempt in ${formatDuration(status.nextAttemptInMs)}`, state: 'error' });
+  }
 
   return {
     state: attention ? ATTENTION : { text: `${enabled} · ${status.enabledSource}`, state: enabledState },
