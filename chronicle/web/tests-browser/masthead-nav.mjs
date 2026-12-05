@@ -1,6 +1,7 @@
 // The masthead's navigation at 390 pixels, where it is a strip that scrolls sideways (redesign spec §3.1 shell): the current
-// entry stands inside the part of the strip that shows after a load and after every navigation, the strip is the only thing
-// that is scrolled for it, and the reader's own scrolling of the strip is left alone.
+// entry stands inside the part of the strip that shows after a load, after every navigation and when the window becomes that
+// narrow, the strip is the only thing that is scrolled for it, and the reader's own scrolling of the strip is left alone
+// until the next navigation.
 // Behavioral-Active Blackbox / Good Communication: real React app, scripted Chronicle server (SearchFixture).
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +17,7 @@ const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
 const browser = await chromium.launch({ headless: true });
 // The production transport deadlines: the short-deadline harness reconnects under host load, which clears views by design.
 const PAGE = 'tests-browser/live-archive.html';
-const PHONE = { width: 390, height: 844 };
+const PHONE = { width: 390, height: 844 }, PHONE_TURNED = { width: PHONE.height, height: PHONE.width };
 // The entries in the strip's order, by address.
 const ENTRIES = { '#/archive': 'Archive', '#/search': 'Search', '#/activity': 'Activity', '#/access': 'Access', '#/mcp': 'MCP' };
 const ARCHIVE = '#/archive', ACTIVITY = '#/activity', LAST = '#/mcp', HOME_LABEL = 'Search', ACCOUNT_PAGE = '#account/tokens', JOBS = '#/activity/jobs';
@@ -36,8 +37,8 @@ class HeldAttention extends SearchFixture {
   }
   releaseAttention() { this.#released = true; for (const reply of this.#held.splice(0)) reply(); }
 }
-async function run(name, body) {
-  const context = await browser.newContext({ viewport: PHONE }), page = await context.newPage(), fixture = new HeldAttention(), errors = [];
+async function run(name, viewport, body) {
+  const context = await browser.newContext({ viewport }), page = await context.newPage(), fixture = new HeldAttention(), errors = [];
   page.setDefaultTimeout(10_000);
   page.on('pageerror', error => errors.push(error.message));
   fixture.archiveRowCount = ARCHIVE_ROWS; fixture.activityJobs = Array.from({ length: JOB_ROWS }, (_, index) => fixture.jobAt(index));
@@ -51,6 +52,8 @@ async function run(name, body) {
 const strip = page => page.getByRole('navigation', { name: 'Main navigation', exact: true });
 const documentScroll = page => page.evaluate(() => [window.scrollX, window.scrollY]);
 const goTo = (page, hash) => page.evaluate(target => { location.hash = target; }, hash);
+// Two frames: what a frame's layout sets off (observers) has run when the next frame's callback does.
+const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 // Scrolls the document and returns once the page has been told of it (the router keeps the place of a history entry from scroll events).
 const scrollDocumentTo = (page, left, top) => page.evaluate(([x, y]) => new Promise(resolve => { window.addEventListener('scroll', resolve, { once: true }); window.scrollTo(x, y); }), [left, top]);
 async function load(page, address) {
@@ -83,7 +86,7 @@ async function assertCurrentInView(page, label, when) {
 
 try {
   for (const [address, label] of Object.entries(ENTRIES)) {
-    await run(`390 px, after a load of ${address} its entry is in view, before and after the attention dot arrives`, async ({ page, fixture }) => {
+    await run(`390 px, after a load of ${address} its entry is in view, before and after the attention dot arrives`, PHONE, async ({ page, fixture }) => {
       await load(page, address);
       await assertCurrentInView(page, label, 'after the load, before the attention dot');
       await showAttention(page, fixture);
@@ -92,7 +95,7 @@ try {
     });
   }
 
-  await run('390 px, after every navigation the current entry is in view, only the strip is scrolled for it, and the reader\'s scrolling of the strip stays', async ({ page, fixture }) => {
+  await run('390 px, after every navigation the current entry is in view, only the strip is scrolled for it, and the reader\'s scrolling of the strip stays', PHONE, async ({ page, fixture }) => {
     await load(page, ARCHIVE);
     await showAttention(page, fixture);
     await assertCurrentInView(page, ENTRIES[ARCHIVE], 'after the load');
@@ -121,7 +124,7 @@ try {
     await assertCurrentInView(page, ENTRIES[ARCHIVE], `after the address changed to ${ARCHIVE}`);
     const end = await strip(page).evaluate(element => { element.scrollLeft = element.scrollWidth; return element.scrollLeft; });
     assert.ok(end > 0, 'the strip scrolls');
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await frames(page);
     assert.equal(await strip(page).evaluate(element => element.scrollLeft), end, 'the strip stays where the reader scrolled it');
 
     // Only the strip is scrolled. The account page covers the Archive and no entry is current; leaving it makes Archive
@@ -138,7 +141,7 @@ try {
     assert.deepEqual(await documentScroll(page), [0, READING_PLACE], 'the document is where the reader left the list: only the strip was scrolled');
   });
 
-  await run('390 px, a navigation that keeps the entry current brings it into view again where the reader had scrolled the strip away', async ({ page, fixture }) => {
+  await run('390 px, a navigation that keeps the entry current brings it into view again where the reader had scrolled the strip away', PHONE, async ({ page, fixture }) => {
     await load(page, ACTIVITY);
     await showAttention(page, fixture);
     await assertCurrentInView(page, ENTRIES[ACTIVITY], 'after the load');
@@ -149,7 +152,18 @@ try {
     await assertCurrentInView(page, ENTRIES[ACTIVITY], `after the address changed to ${JOBS}`);
   });
 
-  await run('390 px, the document is not moved when the attention dot arrives while the reader has scrolled a widened Jobs table sideways', async ({ page, fixture }) => {
+  await run('a phone turned upright, whose window becomes 390 px wide and makes the strip scroll, brings the current entry into view', PHONE_TURNED, async ({ page, fixture }) => {
+    await load(page, LAST);
+    await showAttention(page, fixture);
+    assert.equal(await strip(page).evaluate(element => element.scrollWidth - element.clientWidth), 0, 'turned on its side the window shows every entry');
+    await page.setViewportSize(PHONE);
+    await page.waitForFunction(width => innerWidth === width, PHONE.width);
+    await frames(page);
+    await assertCurrentInView(page, ENTRIES[LAST], 'after the window became 390 px wide');
+    assert.deepEqual(await documentScroll(page), [0, 0], 'the document stays at its start');
+  });
+
+  await run('390 px, the document is not moved when the attention dot arrives while the reader has scrolled a widened Jobs table sideways', PHONE, async ({ page, fixture }) => {
     await load(page, JOBS);
     const jobs = page.getByRole('main', { name: 'Activity', exact: true }).getByRole('region', { name: 'Jobs', exact: true });
     await jobs.locator('tbody tr[data-row-id]').first().waitFor();
@@ -161,6 +175,6 @@ try {
     await showAttention(page, fixture);
     assert.deepEqual(await documentScroll(page), left, 'the document is where the reader left the table');
   });
-  assert.equal(cases, Object.keys(ENTRIES).length + 3);
+  assert.equal(cases, Object.keys(ENTRIES).length + 4);
   console.log(`PASS ${cases} masthead navigation cases`);
 } finally { await browser.close(); await server.close(); }

@@ -148,6 +148,12 @@ function MainNavigation({ current, attention, route }: { current: NavView | null
   // The navigation is a strip that scrolls sideways where it does not fit (components.css): after every navigation (the router's
   // route, also one that keeps `current`), and when the dot beside Activity moves the entries behind it. What the reader scrolls in between stays.
   useLayoutEffect(() => showCurrentEntry(strip.current!), [route, current, dot]);
+  // And when the strip's own box changes: a window that becomes narrow (a phone turned) makes the strip scroll without a navigation.
+  useLayoutEffect(() => {
+    const shown = strip.current!, resized = new ResizeObserver(() => showCurrentEntry(shown));
+    resized.observe(shown);
+    return () => resized.disconnect();
+  }, []);
   return <nav ref={strip} className="nav" aria-label="Main navigation">{NAV_ITEMS.map(item => <NavLink key={item.view} view={item.view} label={item.label} current={current === item.view} attention={item.view === 'activity' ? attention : null}/>)}</nav>;
 }
 function Brand() {

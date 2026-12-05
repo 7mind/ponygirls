@@ -1,7 +1,8 @@
 // Behavioral blackbox: the built dashboard (web/dist) in pinned Chromium against a controlled API (page routes and a
 // routed live socket), not a backend. The masthead's navigation at 390 pixels, where it is a strip that scrolls sideways:
-// the current entry stands inside the part of the strip that shows after a load and after every navigation, the strip
-// is the only thing that is scrolled for it, and the reader's own scrolling of the strip is left alone.
+// the current entry stands inside the part of the strip that shows after a load, after every navigation and when the
+// window becomes that narrow, the strip is the only thing that is scrolled for it, and the reader's own scrolling of
+// the strip is left alone until the next navigation.
 // Runs alone: HAYSTACK_CHROMIUM=/abs/chrome node tests-browser/masthead-nav.mjs (after `npm run build`).
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -15,7 +16,7 @@ assert.ok(typeof executablePath === "string" && executablePath.startsWith("/"), 
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain" };
 const USER = "op";
-const PHONE = { width: 390, height: 844 };
+const PHONE = { width: 390, height: 844 }, PHONE_TURNED = { width: PHONE.height, height: PHONE.width };
 // One page of a list: taller than the window, so the document scrolls.
 const ROWS = 20;
 const INBOX = 3;
@@ -43,9 +44,9 @@ const server = http.createServer(async (request, response) => {
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 
-/** One signed-in page at phone width with the controlled API. The answer to the masthead's Inbox count waits for `inbox.release()`. */
-async function open(browser) {
-  const context = await browser.newContext({ viewport: PHONE });
+/** One signed-in page with the controlled API. The answer to the masthead's Inbox count waits for `inbox.release()`. */
+async function open(browser, viewport) {
+  const context = await browser.newContext({ viewport });
   const inbox = {};
   inbox.released = new Promise((resolve) => { inbox.release = resolve; });
   const json = (route, status, value) => route.fulfill({ status, contentType: "application/json", headers: { "Cache-Control": "no-store" }, body: JSON.stringify(value) });
@@ -110,6 +111,8 @@ async function load(page, address) {
   if (address !== "search") await rows(page);
 }
 const goTo = (page, hash) => page.evaluate((target) => { location.hash = target; }, hash);
+// Two frames: what a frame's layout sets off (observers) has run when the next frame's callback does.
+const frames = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 /** The reader scrolls the strip back to its start; fails unless that leaves the current entry cut. */
 async function scrollStripToStart(page) {
   await strip(page).evaluate((element) => { element.scrollLeft = 0; });
@@ -119,8 +122,8 @@ async function scrollStripToStart(page) {
 
 let browser;
 const results = [];
-async function check(name, run) {
-  const { context, page, inbox, errors } = await open(browser);
+async function check(name, viewport, run) {
+  const { context, page, inbox, errors } = await open(browser, viewport);
   try {
     await run(page, inbox);
     assert.deepEqual(errors, [], "no page errors");
@@ -132,7 +135,7 @@ try {
   browser = await chromium.launch({ executablePath, args: ["--no-sandbox"] });
 
   for (const address of Object.keys(ENTRIES)) {
-    await check(`masthead navigation at 390 px: after a load of #/${address} its entry is in view, before and after the Inbox count arrives`, async (page, inbox) => {
+    await check(`masthead navigation at 390 px: after a load of #/${address} its entry is in view, before and after the Inbox count arrives`, PHONE, async (page, inbox) => {
       await load(page, address);
       await assertCurrentInView(page, ENTRIES[address], "after the load, before the Inbox count");
       inbox.release();
@@ -142,7 +145,7 @@ try {
     });
   }
 
-  await check("masthead navigation at 390 px: after every navigation the current entry is in view, only the strip is scrolled for it, and the reader's scrolling of the strip stays", async (page, inbox) => {
+  await check("masthead navigation at 390 px: after every navigation the current entry is in view, only the strip is scrolled for it, and the reader's scrolling of the strip stays", PHONE, async (page, inbox) => {
     inbox.release();
     await load(page, "browse");
     await assertCurrentInView(page, ENTRIES.browse, "after the load");
@@ -167,7 +170,7 @@ try {
 
     // The strip is the reader's to scroll: nothing brings it back while the current entry stays.
     await strip(page).evaluate((element) => { element.scrollLeft = 0; });
-    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await frames(page);
     assert.equal(await strip(page).evaluate((element) => element.scrollLeft), 0, "the strip stays where the reader scrolled it");
 
     // Only the strip is scrolled. The account page covers the list and no entry is current; leaving it makes Archive current
@@ -185,7 +188,7 @@ try {
     assert.deepEqual(await documentScroll(page), left, "the document is where the reader left the list: only the strip was scrolled");
   });
 
-  await check("masthead navigation at 390 px: a navigation that keeps the entry current brings it into view again where the reader had scrolled the strip away", async (page, inbox) => {
+  await check("masthead navigation at 390 px: a navigation that keeps the entry current brings it into view again where the reader had scrolled the strip away", PHONE, async (page, inbox) => {
     inbox.release();
     await load(page, "archive");
     await strip(page).locator(".count").waitFor();
@@ -202,7 +205,19 @@ try {
     await assertCurrentInView(page, ENTRIES.archive, "after the way back to Archive");
   });
 
-  await check("masthead navigation at 390 px: the document is not moved when the Inbox count arrives while the reader has scrolled a record's wide table sideways", async (page, inbox) => {
+  await check("masthead navigation: a phone turned upright, whose window becomes 390 px wide and makes the strip scroll, brings the current entry into view", PHONE_TURNED, async (page, inbox) => {
+    inbox.release();
+    await load(page, "archive");
+    await strip(page).locator(".count").waitFor();
+    assert.equal(await strip(page).evaluate((element) => element.scrollWidth - element.clientWidth), 0, "turned on its side the window shows every entry");
+    await page.setViewportSize(PHONE);
+    await page.waitForFunction((width) => innerWidth === width, PHONE.width);
+    await frames(page);
+    await assertCurrentInView(page, ENTRIES.archive, "after the window became 390 px wide");
+    assert.deepEqual(await documentScroll(page), [0, 0], "the document stays at its start");
+  });
+
+  await check("masthead navigation at 390 px: the document is not moved when the Inbox count arrives while the reader has scrolled a record's wide table sideways", PHONE, async (page, inbox) => {
     await page.goto(`${base}/#/item/${encodeURIComponent(WIDE_RECORD)}`);
     await page.getByRole("heading", { name: `Title of ${WIDE_RECORD}`, exact: true }).waitFor();
     await page.getByRole("table").waitFor();
@@ -217,4 +232,4 @@ try {
   if (browser !== undefined) await browser.close();
   await new Promise((resolve) => server.close(resolve));
 }
-assert.equal(results.length, Object.keys(ENTRIES).length + 3);
+assert.equal(results.length, Object.keys(ENTRIES).length + 4);
