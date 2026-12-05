@@ -72,23 +72,55 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val remaining= !checked && Sql.one(c,s"SELECT 1 FROM ch_generations WHERE NOT retired AND (passage_format IS NULL OR passage_format NOT IN ${GenerationRows.formatsSql}) LIMIT 1")(_ => true).nonEmpty
     Check(!remaining,"migration-required","generations that are not retired remain in an old publication format; retire them with the legacy-retirement procedure before starting this release")
   }
-  /** Migration 017 builds [[Database.candidateIndex]] inside the start's transaction only on a heap of at most `inlineBytes`;
-    * above it a missing index, and an invalid one (an interrupted concurrent build) at any size, refuse the start with the
-    * operator's psql commands. */
+  /** What a gate of an index that a start builds decides on: the state of the index `index` (`valid`, `invalid`,
+    * `missing`) and the bytes of the main relation of the table `table` (0 where there is none). Both are looked for in
+    * the schema where a start makes its relations (the first of the connection's search path, as `CREATE TABLE IF NOT
+    * EXISTS` and `CREATE INDEX IF NOT EXISTS` look), not along the path: a relation of the name in a later schema is
+    * another archive's. The schema is found by its name as `current_schema()` gives it, as [[EmbeddingLedger.saved]]
+    * finds it. The read of the size locks the table for as long as it reads and keeps no lock: it waits for a
+    * transaction that holds the table exclusively. */
+  private def indexAndHeap(c: Connection,index: String,table: String): (String,Long) = {
+    val own="FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()"
+    Sql.one(c,s"SELECT coalesce((SELECT CASE WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=(SELECT r.oid $own)),'missing'),coalesce((SELECT pg_relation_size(r.oid) $own),0)",index,table)(r => (r.getString(1),r.getLong(2))).get
+  }
+  /** Migration 017 builds [[Database.candidateIndex]] inside the start's transaction only on a heap that this gate measures
+    * at most `inlineBytes`; above it a missing index, and an invalid one (an interrupted concurrent build) at any size, refuse
+    * the start with the operator's psql commands. The bound is of the heap as measured: on a first application of
+    * migration 017 that migration's own backfill of `head_candidate` comes between the measure and the build, and the
+    * heap at the build can be larger (on a reviewer's fixture 319,488 bytes for 163,840 measured). Asked three times. The first phase's ask, before its first migration, and the last
+    * phase's first, after the start lock, keep nothing of the table: a start they refuse has neither waited for an
+    * operator's concurrent build of the index nor disturbed it. Either can answer `valid` for an index whose drop
+    * commits while its read of the size waits for the table, so the last phase asks once more under the table's
+    * `SHARE` lock, which it holds from there to its end: between that ask and the build no other transaction drops
+    * the index, leaves it invalid or grows the table. The last phase sets READ COMMITTED itself, as the first does: each
+    * of its asks reads what is committed when it is made, not what was when the phase began to wait for the start
+    * lock. The lock is the one migration 017 takes at its first statement on the table (`CREATE INDEX IF NOT EXISTS`
+    * takes it whether or not the index exists), now before that migration's read of the schema ledger; on a first
+    * application of 017 it comes before the migration's own exclusive locks on `ch_users`, `ch_sources`,
+    * `ch_revisions` and the table, and is upgraded while held: there a writer that holds `ch_users` and then writes
+    * the table, beside the start that holds the table and waits for `ch_users`, is a deadlock that the earlier order
+    * let both finish. Where row 17 is recorded its wait is the one 017 had: for the table's writers, and for an
+    * operator's concurrent build, reindex or drop of any index of the table, within the statement timeout; PostgreSQL
+    * can find a deadlock between such a build and the waiting start and end one of the two (docs/operations.md,
+    * "Upgrading to the epoch layout"). */
   private def requireCandidateIndex(c: Connection,inlineBytes: Long): Unit = {
-    val (index,bytes)=Sql.one(c,"SELECT coalesce((SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index WHERE indexrelid=to_regclass(?)),'missing'),coalesce(pg_relation_size(to_regclass('ch_archive_fragments')),0)",Database.candidateIndex)(r => (r.getString(1),r.getLong(2))).get
+    val (index,bytes)=indexAndHeap(c,Database.candidateIndex,"ch_archive_fragments")
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
     Check(index!="invalid","migration-required",s"index ${Database.candidateIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.candidateIndex}; ${Database.candidateIndexBuild};")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_archive_fragments has $bytes bytes, more than the $inlineBytes a start builds index ${Database.candidateIndex} on; before starting this release, $psql ${Database.candidateIndexBuild};")
   }
   /** Migration 038 builds [[Database.embeddingPartIndex]] inside the start's transaction only on a heap of at most
     * `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing index, and an invalid one (an
-    * interrupted concurrent build) at any size, refuse the start with the operator's psql commands. Asked before the
-    * start's first migration, so a refused start has taken no table. The heap is therefore measured before the start's
-    * locks, and not again under them: the bound is a threshold of cost, and a heap that grows across it while the
-    * start waits for its locks is built inline at about the bound's size. */
+    * interrupted concurrent build) at any size, refuse the start with the operator's psql commands. Asked twice, under
+    * the start lock both times. The first ask, before the start's first migration, refuses a start before it has
+    * taken a table. The second, immediately before migration 038, applies the rule to what is there then: an index
+    * dropped or left invalid, and a heap grown across the bound, since the first refuse the start by it, and its
+    * transaction rolls back, with what its migrations did. A drop of the index can complete after the first ask only
+    * until migration 010's `ALTER TABLE`, which every start runs and which holds the table exclusively to the end of
+    * the start's transaction. That lock, which is not the gate's, keeps a drop out between the second ask and the
+    * build: without it what remains there is two consecutive statements of one transaction. */
   private def requireEmbeddingPartIndex(c: Connection,inlineBytes: Long): Unit = {
-    val (index,bytes)=Sql.one(c,"SELECT coalesce((SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index WHERE indexrelid=to_regclass(?)),'missing'),coalesce(pg_relation_size(to_regclass('ch_index_checkpoints')),0)",Database.embeddingPartIndex)(r => (r.getString(1),r.getLong(2))).get
+    val (index,bytes)=indexAndHeap(c,Database.embeddingPartIndex,"ch_index_checkpoints")
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
     Check(index!="invalid","migration-required",s"index ${Database.embeddingPartIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.embeddingPartIndex}; ${Database.embeddingPartIndexBuild};")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_index_checkpoints has $bytes bytes, more than the $inlineBytes a start builds index ${Database.embeddingPartIndex} on; before starting this release, $psql ${Database.embeddingPartIndexBuild};")
@@ -174,6 +206,8 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"032_indexing_eligibility.sql")
     migrate(c,"033_claim_order.sql")
     migrate(c,"037_embedding_manifests.sql")
+    // Again: the index can have been dropped, and the heap have grown, since the first ask.
+    requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
     migrate(c,"038_embedding_part_index.sql")
     migrate(c,"039_chunk_vector_nullable.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
@@ -223,8 +257,13 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     }
     ArchiveProjection.backfill(db)
     db.transaction { c =>
+      // As the first phase: the level this phase needs, whatever the default of the database or the role is.
+      c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
       Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
       // Again: the backfill since the first check can have grown the table.
+      requireCandidateIndex(c,startupCandidateIndexBytes)
+      // And again under the lock migration 017 takes first on the table: what this ask finds, the build finds.
+      Sql.exec(c,"LOCK TABLE ch_archive_fragments IN SHARE MODE")
       requireCandidateIndex(c,startupCandidateIndexBytes)
       migrate(c,"017_head_literal_candidates.sql")
     }

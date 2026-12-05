@@ -5,7 +5,6 @@
 { lib, pkgs }:
 let
   inherit (lib) mkOption types;
-  profileVersion = "chronicle-vllm-profile-v1";
   loopback = "127.0.0.1";
   # How much longer than the readiness check's own wait a unit may take to start.
   startMarginSeconds = 30;
@@ -29,10 +28,11 @@ rec {
   };
   # `spaceSource`: where the module that declares these options takes the manifest's embedding space from.
   manifestOptions = spaceSource: {
-    name = mkOption { type = types.str; description = "The model's name for people, in the manifest the server reports. Everything else of the manifest is derived: the space from ${spaceSource} and the generated revision, the details from the weights, the runtime, dtype and maxModelLength."; };
+    name = mkOption { type = types.str; description = "The model's name for people, in the manifest the server reports. Everything of the manifest but this block's options is derived: the space from ${spaceSource} and the generated revision, the details from the weights, dtype and maxModelLength."; };
     nativeDimensions = mkOption { type = types.ints.positive; description = "The width the model computes. Fewer embedding dimensions than these make the server cut every vector to them and normalise it."; };
     matryoshka = mkOption { type = types.listOf types.ints.positive; description = "The widths the model was trained to be cut to, each by keeping the leading components and normalising; empty for a model trained for none. Embedding dimensions other than the native ones must be one of them. The server is told the embedding dimensions as its one width, whatever this list holds; the unit's readiness check asks the started server for the first of these widths that is not the embedding dimensions (without one, for half the embedding dimensions and at least 1, so that a model of one dimension is asked for its own width), and once without dimensions where they are sent with a request. A vector of another width than the embedding dimensions in an answer, no answer and a redirect fail the start; a refusal, a vector of the embedding dimensions and an answer without a vector pass. This is a check by sample: what makes the server refuse other widths is that it is told its one width."; };
     pooling = mkOption { type = types.str; description = "The pooling of the model's vectors as the manifest states it, for example mean. It describes the model; it configures nothing."; };
+    runtime = mkOption { type = types.str; description = "The runtime as the manifest states it for people, for example vLLM 0.34.0. It describes the server; it configures nothing."; };
   };
 
   outsideStore = path: !(lib.hasPrefix builtins.storeDir (toString path));
@@ -51,22 +51,33 @@ rec {
   weights = model: { inherit (model) repository revision files; };
   # The members of an embedding space that a configuration states; `source` holds them among others.
   space = source: { inherit (source) dimensions sendDimensions queryPrefix documentPrefix; };
-  # Everything that decides what a server answers; the generated revision holds its digest, so that a change of any
-  # member is another revision.
-  profileIdentity = { weights, runtime, dtype, enforceEager, maxModelLength, trustRemoteCode, tensorParallelSize, runner, defaultChatTemplateKwargs, embeddingProfile }@members: { version = profileVersion; } // members;
-  generatedRevision = identity: "${identity.weights.revision}:${profileVersion}:${builtins.hashString "sha256" (builtins.toJSON identity)}";
+  # What a generated revision is a hash of, under a label that names its content. The annotation role's holds its
+  # runtime: the image's reference, or the native package's store path. The embedding role's holds none and has a
+  # label of its own: its revision names an embedding space, by the weights and what changes the vectors by design,
+  # and a changed image or package of the embedding runtime leaves that name as it is. The unchanged name does not
+  # show that the changed runtime's vectors fit an index the earlier one built: the comparison of the two runtimes
+  # (chronicle/scripts/compare-embedding-runtimes.py) is run for that.
+  profileLabels = { annotation = "chronicle-vllm-profile-v1"; embedding = "chronicle-embedding-profile-v2"; };
+  # The members of a role's identity; the generated revision holds their digest, so that a change of any member is
+  # another revision.
+  profileIdentity = {
+    annotation = { weights, runtime, dtype, enforceEager, maxModelLength, trustRemoteCode, tensorParallelSize, runner, defaultChatTemplateKwargs, embeddingProfile }@members: { version = profileLabels.annotation; } // members;
+    embedding = { weights, dtype, enforceEager, maxModelLength, trustRemoteCode, tensorParallelSize, runner, defaultChatTemplateKwargs, embeddingProfile }@members: { version = profileLabels.embedding; } // members;
+  };
+  generatedRevision = identity: "${identity.weights.revision}:${identity.version}:${builtins.hashString "sha256" (builtins.toJSON identity)}";
 
   # embedding-manifest-v1, what the server reports of itself. `space`: as `space` takes it. `details`: the values of
-  # manifestOptions. The `weights` of its details are the launcher's identity of the list.
-  manifestDocument = { model, revision, space, details, weights, runtime, dtype, maxInputTokens }: {
+  # manifestOptions, the runtime's text for people among them. The `weights` of its details are the launcher's
+  # identity of the list.
+  manifestDocument = { model, revision, space, details, weights, dtype, maxInputTokens }: {
     format = "embedding-manifest-v1";
     inherit model revision;
     inherit (space) dimensions sendDimensions queryPrefix documentPrefix;
     normalization = "cosine";
     details = {
-      inherit (details) name pooling nativeDimensions matryoshka;
+      inherit (details) name pooling runtime nativeDimensions matryoshka;
       weights = builtins.hashString "sha256" (builtins.toJSON weights);
-      inherit runtime dtype maxInputTokens;
+      inherit dtype maxInputTokens;
     };
   };
   # How the launcher's configuration names the manifest of the file `document`.

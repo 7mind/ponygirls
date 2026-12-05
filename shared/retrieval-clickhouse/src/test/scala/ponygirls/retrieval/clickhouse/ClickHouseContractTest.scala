@@ -33,3 +33,6 @@ class ClickHouseSemanticWindowTest extends SemanticWindowTest with OnClickHouse 
   // The index ranks through the port only: its semantic leg is the exact scan, which the case states by itself.
   protected def ranking(f: IndexFixture, vector: List[Double]): Option[List[String]] = None
 }
+/** The shared index's probe on ClickHouse (`ClickHouseRetrieval.probe`): the cases the in-memory index and PostgreSQL
+  * run. What only this store has of it is in `ClickHouseIndexProbeSuite`. */
+class ClickHouseIndexProbeContract extends IndexProbeContract with OnClickHouse

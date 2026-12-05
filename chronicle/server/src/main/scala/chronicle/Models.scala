@@ -74,6 +74,11 @@ object ModelHttp {
 /** A non-2xx answer of a model endpoint (`model-http`, the detail JsonHttp gives it) with the status its response carried:
   * the provider back-off classifies by this value, never by the text. */
 final class ModelHttpStatus(val status: Int,detail: String) extends DomainError("model-http",detail)
+/** The refusal of the embedding identity's guard when a call begins or has its turn (`EmbeddingGuard.before`): the
+  * binding is held, its service reporting another manifest than the bound one, and nothing was sent. `code` and
+  * `detail` are the guard's (`model-identity`), so a job's error and every reader of a code have what they had; Search
+  * tells a hold from an answer refused for its stamp by this type alone ([[Application.embeddingHeld]]). */
+final class EmbeddingHeld(code: String,detail: String) extends DomainError(code,detail)
 final class ModelHttp(client: Client[IO],telemetry: ModelTelemetry,admission: ModelAdmission,statuses: ModelHttp.Statuses) {
   def this(client: Client[IO],telemetry: ModelTelemetry,admission: ModelAdmission) = this(client,telemetry,admission,ModelHttp.Statuses.untyped)
   def post(context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json): IO[Json] =
@@ -86,9 +91,12 @@ final class ModelHttp(client: Client[IO],telemetry: ModelTelemetry,admission: Mo
     * `beforeDispatch` does not run and nothing is sent. `guard.answer` is given the headers of an answer of a
     * successful status before anything of its body is read (`JsonHttp.postCheckedF`): a failure fails the call,
     * whatever the body holds, and nothing of the answer is decoded or counted as usage. Either failure leaves as a
-    * DomainError of the guard's code, `model-identity`. */
+    * DomainError of the guard's code, `model-identity`, and detail; a failure of `guard.before`, in either place, is
+    * an [[EmbeddingHeld]], and a failure of `guard.answer` is none. */
   def postGuarded[A](context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit],guard: EmbeddingGuard)(decode: Json => A): IO[A] =
-    guard.before.adaptError { case error: RetrievalError => DomainError(error.code,error.detail) } *> admitted(context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,guard)(decode)
+    held(guard) *> admitted(context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,guard)(decode)
+  /** `guard.before`, whose refusal is the hold. */
+  private def held(guard: EmbeddingGuard): IO[Unit] = guard.before.adaptError { case error: RetrievalError => new EmbeddingHeld(error.code,error.detail) }
   private def admitted[A](context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit],guard: EmbeddingGuard)(decode: Json => A): IO[A] = IO.defer {
     admission.request(context.purpose).use { _ =>
       // Typed statuses only (`indexing.providerBackoff` on): a Ref for the response's status, set as the exchange starts.
@@ -114,7 +122,7 @@ final class ModelHttp(client: Client[IO],telemetry: ModelTelemetry,admission: Mo
         JsonHttp.credential(credentialFile).flatMap { credential =>
           // Admission and credential I/O can wait. Recheck here, without keeping JDBC resources across dispatch.
           // This is the authorization point, not a guarantee of recall once dispatch is authorized.
-          guard.before *> beforeDispatch *> JsonHttp.postCheckedF(via,endpoint,credential,timeout.seconds,maxBytes,payload)(guard.answer) { json =>
+          held(guard) *> beforeDispatch *> JsonHttp.postCheckedF(via,endpoint,credential,timeout.seconds,maxBytes,payload)(guard.answer) { json =>
             usage.set(ProviderUsage.parse(json,context.purpose)).as(json).map(decode)
           }
         }
