@@ -985,8 +985,11 @@ registered, nothing of the three changes.
 
 **U7.R11. Phase W's read of a decision.** `IndexCheckpoints` gains one operation, the read of a window's decision,
 which is given the window's index, its input and whether the window is of published content (U7.R13), beside the
-claim's key. `windowWork` stays the read of an embedding part. A decision is read in one unit of work under the
-claim's authority, as `windowWork` is (`Database.scala:644-649`).
+claim's key. `windowWork` is not changed, for any key: it stays the worker's read of an embedding part, and the
+cases and doubles that call it with a decision's key find today's reuse (amended after the build plan, section 14,
+B1; the sentence read "`windowWork` stays the read of an embedding part"). The decision's read is a member beside
+it, which the worker calls for a decision. A decision is read in one unit of work under the claim's authority, as
+`windowWork` is (`Database.scala:644-649`).
 
 **Where no profile of the claim's policy and descriptor is registered on another embedding space than the
 claim's (no second distinct space of its annotation identity), the read is that of the release before U7 and
@@ -1838,7 +1841,11 @@ values of these settings were not read.
 - the search rows: each is an insertion into a vector index that grows from empty to 5.9 million entries;
 - lane 0: every session of more than 100 windows, one after the other. How many there are was not read;
 - new sessions, which the fresh lanes take first (4.1);
-- a hold (7.1) and the back-offs of a failing service.
+- a hold (7.1) and the back-offs of a failing service;
+- the back-off after a failed job (added after the build plan, section 14, B2): a job that fails for a decision
+  that cannot be matched (4.9: at most about 2,650 to 3,627 sessions on the team's database) makes its lane wait
+  `FailureBackoff.production`, 2 s, before its next claim (`Models.scala`, the worker's loop): at most about two
+  hours of waiting in all, spread over the lanes.
 
 Until the last session that a reader can see is published, that reader's semantic and hybrid searches are refused
 (U7.R19). On the team's database every reader sees most of the archive (two owners, **[M 06]**), so the refusal
@@ -2837,6 +2844,21 @@ line's head was merged for it once more (the header).
 | K23 | K18's sentence narrowed (review A-4, point 2): the first start of U7 is the change if the profile it resolves selects an owner under U7.R1 | The sentence and the order of the preconditions are the coordinator's, in section 0, section 1, 3.2 (twice), 8.5, U7.R28, O9 and O12; the row of K18 above points here |
 | K24 | U7.R32 leaves U7 (review A-4, point 3): the count before a change is a unit of its own | 8.6 with the requirement, its choices C14 and C15, its cases N31 to N33, its row of 10.2 and its mutations W1 to W5 are in 15.1, under the reviewer's points. U7.R28 keeps the count as the first precondition of performing a change, in the coordinator's words; sections 0, 1, 2.1, 3.2, 4.9, 6.3, 8.5, O1, O6, O12 and 12 point to 15.1; U7.R24 and U7.R27 no longer name it |
 | K25 | U7.R33 leaves U7 (review A-4, point 4): the command-line client's fallback is a unit of its own; the owner's decision Q444 stands | 6.8 with the requirement, its choice C16, its cases N34 to N36, its row of 10.2 and its mutations F1 to F5 are in 15.2, under the reviewer's point and the observation about `main`. U7.R22 answers `unavailable` again, with its sentence and its progress (6.2, 6.5); sections 0, 1, 2.4, 9, 10, O11 and 12 point to 15.2 or no longer name it |
+
+**After the build plan** (2026-12-05; `docs/drafts/20261205-0030-embedding-models/u7-build-plan.md`, its section 4;
+the coordinator's rulings). The plan compared the document with the tree after four more units had landed and
+found sixteen differences; two change a sentence here, and no requirement:
+
+| | What it is | What changed |
+|---|---|---|
+| B1 | The plan's D10: cases of three contracts (their ClickHouse legs too) and 18 test doubles call `windowWork` with a decision's key and expect today's reuse, and `WindowReuseContract` is to hold unchanged (10.2) | U7.R11's sentence on `windowWork`: it is not changed for any key; the decision's read is a member beside it |
+| B2 | The plan's D14: a failed job's lane waits the failure back-off | 8.2 lists it |
+
+The other differences are rulings on the build and on the test fixtures and change no sentence of this document:
+the citations are read by their text (the lines moved); the fixtures of the PostgreSQL suites kept the profile
+registry from case to case, so "one space registered" was no state a case had, and their reset now removes what
+a case registered; five more existing cases than the two named in 6 assert what U7 replaces and are rewritten
+with the requirement's number beside each changed assertion.
 
 After the closing pass: the requirements of U7 are U7.R1 to U7.R31; the negative cases N1 to N30; the mutations
 M1 to M36 without M31 and M33, S1 to S11 and T1 to T15; the choices C1 to C13 without C5; the points put to the

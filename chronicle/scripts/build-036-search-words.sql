@@ -173,9 +173,10 @@ DECLARE
 BEGIN
   LOOP
     BEGIN
+      -- The lists get the batch's bounds too: a merge anti-join otherwise reads every list below the batch, each batch.
       WITH batch AS (SELECT s.id FROM ch_search_chunks s WHERE s.id > last_id AND s.id < until_id
-          AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id) ORDER BY s.id LIMIT batch_rows
-          FOR KEY SHARE OF s SKIP LOCKED),
+          AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id AND w.id > last_id AND w.id < until_id)
+          ORDER BY s.id LIMIT batch_rows FOR KEY SHARE OF s SKIP LOCKED),
       written AS (INSERT INTO ch_search_words(id,generation,session_id,revision,profile,ordinal,words)
         SELECT s.id,s.generation,s.session_id,s.revision,s.profile,ch.ordinal,ch_passage_words(ch.value)
         FROM batch b JOIN ch_search_chunks s ON s.id = b.id JOIN ch_chunks ch ON ch.id = s.id ON CONFLICT DO NOTHING)
@@ -183,8 +184,8 @@ BEGIN
     EXCEPTION WHEN OTHERS THEN
       SELECT string_agg(b.id::text, ' ' ORDER BY b.id) INTO outside
       FROM (SELECT s.id FROM ch_search_chunks s WHERE s.id > last_id AND s.id < until_id
-          AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id) ORDER BY s.id LIMIT batch_rows
-          FOR KEY SHARE OF s SKIP LOCKED) b
+          AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id AND w.id > last_id AND w.id < until_id)
+          ORDER BY s.id LIMIT batch_rows FOR KEY SHARE OF s SKIP LOCKED) b
         JOIN ch_chunks ch ON ch.id = b.id
       WHERE (jsonb_typeof(ch.value->'text') = 'string' AND jsonb_typeof(ch.value->'summary') = 'string'
         AND (ch.value->'tags' IS NULL OR jsonb_typeof(ch.value->'tags') = 'array')) IS NOT TRUE;
@@ -203,7 +204,7 @@ SELECT current_setting('build036.batches') AS b_batches \gset
 \echo BUILD036.batches|:b_batches
 \if :b_confined
 SELECT count(*) AS b_range_without FROM ch_search_chunks s WHERE s.id > :'from'::uuid AND s.id < :'until'::uuid
-  AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id) \gset
+  AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id AND w.id > :'from'::uuid AND w.id < :'until'::uuid) \gset
 \echo BUILD036.range.search_rows_without_list|:b_range_without
 \echo BUILD036.result|range-complete
 \quit
