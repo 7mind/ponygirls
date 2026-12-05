@@ -62,8 +62,8 @@ configuration excludes it, no key lifts that and none is offered; the
 ```
 
 `d` shows the collector's complete status text (queue entries, diagnostics,
-roots) as it was when the pane opened. It is asked for only when the collector
-answered with a summary: asking for the complete status creates the
+roots), fetched once per opening of the pane. It is asked for only after the
+collector answered with a summary: asking for the complete status creates the
 collector's state where there is none. Without a summary the details say in
 one sentence why there is no status. The pane has no action keys.
 
