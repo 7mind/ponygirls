@@ -725,6 +725,21 @@ try {
       assert.equal(hash(page), searchHash(chosen));
       assert.equal(await modeLine(page).innerText(), "Mode lexical (chosen) · records containing every word");
       assert.deepEqual(requests, [first(migrated), first(migrated), first(chosen)], "Back and Forward show the answers the view holds");
+      // Forward to the migrated query: it is applied again, left by Back and returned to by Forward.
+      await input(page).fill(migrated);
+      await input(page).press("Enter");
+      await showingRows(page, migrated, "section.retrieve", 1);
+      await page.goBack();
+      await showingRows(page, chosen, "section.retrieve", 2);
+      await page.goForward();
+      await showingRows(page, migrated, "section.retrieve", 1);
+      assert.equal(hash(page), searchHash(migrated));
+      assert.equal(await input(page).inputValue(), migrated);
+      assert.equal(await modeLine(page).innerText(), "Mode semantic (chosen) · the 100 nearest in meaning");
+      assert.equal(await notice(page, "earlier-search").count(), 0);
+      assert.deepEqual(requests, [first(migrated), first(migrated), first(chosen), first(migrated)], "one request for the Search; Back and Forward show the answers the view holds");
+      await page.goBack();
+      await showingRows(page, chosen, "section.retrieve", 2);
       await page.reload();
       await showingRows(page, chosen, "section.retrieve", 2);
       assert.equal(await input(page).inputValue(), chosen, "a reload restores the chosen query");

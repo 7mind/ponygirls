@@ -151,6 +151,8 @@ try {
   /** A notice by its role and its kind: the lexical, the pending and the earlier-Search notice are statuses, a refusal is an alert. */
   const status = (page, kind) => shown(page).getByRole("status").and(shown(page).locator(`[data-notice="${kind}"]`));
   const refusalNotice = (page) => shown(page).getByRole("alert").and(shown(page).locator('[data-notice="unavailable"]'));
+  /** Any notice of a kind, whatever its role: for a check that none is shown. */
+  const noticed = (page, kind) => shown(page).locator(`[data-notice="${kind}"]`);
   /** The announcement of a change: a control inside a live status. */
   const pill = (page) => shown(page).getByRole("status").getByRole("button", { name: "Records changed · Show", exact: true });
   const orderGroup = (page) => shown(page).getByRole("group", { name: "Result order", exact: true });
@@ -275,8 +277,8 @@ try {
     assert.deepEqual(await sorted(page), [], "no column is marked under a relevance-ordered answer");
     assert.deepEqual(await order(page), [["Relevance", "true"], ["Modified", "false"]]);
     assert.deepEqual(await finds(), [first("harbour")]);
-    assert.equal(await status(page, "lexical").count(), 0);
-    assert.equal(await status(page, "pending").count(), 0, "every record in scope is published");
+    assert.equal(await noticed(page, "lexical").count(), 0);
+    assert.equal(await noticed(page, "pending").count(), 0, "every record in scope is published");
     const matches = rows(page).locator("tbody tr .rec-match");
     assert.equal(await matches.count(), PAGE, "one line a row: its first reason");
     // The mode as a term, from the keyboard: the dashboard's completion of the directive.
@@ -294,7 +296,7 @@ try {
     assert.equal(hash(page), listHash({ q: lexical }));
     assert.equal(await modeLine(page).innerText(), "Mode lexical (chosen) · records containing every word");
     assert.equal(await counter(page).innerText(), `${LEXICAL} records · ${PAGE} loaded`);
-    assert.equal(await status(page, "lexical").count(), 0, "a chosen lexical search is no fallback");
+    assert.equal(await noticed(page, "lexical").count(), 0, "a chosen lexical search is no fallback");
     assert.ok((await matches.allInnerTexts()).every((line) => line.startsWith("Words · ")), "every row is found by its words");
     assert.deepEqual(await matches.first().locator("mark").allInnerTexts().then((marks) => marks.map((mark) => mark.toLowerCase())), ["harbour"]);
     // The inserter selects the value of the directive the draft holds: typing replaces it.
@@ -454,7 +456,7 @@ try {
     assert.equal(await counter(page).innerText(), "Not loaded");
     assert.equal(await modeLine(page).count(), 0);
     assert.deepEqual(await keys(page), []);
-    assert.equal(await status(page, "lexical").count(), 0);
+    assert.equal(await noticed(page, "lexical").count(), 0);
     assert.equal(await shown(page).getByText("Records could not be loaded").count(), 0, "a refusal is no outage");
     await frames(page);
     assert.deepEqual(await finds(), [first(refused)], "the query's mode is requested exactly, once, never substituted");
@@ -465,8 +467,8 @@ try {
     assert.equal(await input(page).inputValue(), "mode:lexical harbour");
     assert.equal(hash(page), listHash({ q: "mode:lexical harbour" }));
     assert.equal(await modeLine(page).innerText(), "Mode lexical (chosen) · records containing every word");
-    assert.equal(await status(page, "lexical").count(), 0, "a chosen lexical search has no fallback notice");
-    assert.equal(await refusal.count(), 0);
+    assert.equal(await noticed(page, "lexical").count(), 0, "a chosen lexical search has no fallback notice");
+    assert.equal(await noticed(page, "unavailable").count(), 0);
     await done();
   });
 
@@ -511,7 +513,7 @@ try {
       await refusal.waitFor();
       assert.match(await refusal.innerText(), new RegExp(`^Semantic search is unavailable\\s+The server answered: ${EMBEDDING_FAILED}\\. No other mode was used\\.\\s+Search lexically instead$`));
       assert.deepEqual(await keys(page), []);
-      assert.equal(await status(page, "lexical").count(), 0, "a mode the query names is not replaced");
+      assert.equal(await noticed(page, "lexical").count(), 0, "a mode the query names is not replaced");
       await frames(page);
       assert.deepEqual(await finds(), [first(refused)], "one request, in the mode the query names");
       await refusal.getByRole("button", { name: "Search lexically instead", exact: true }).click();
@@ -521,7 +523,7 @@ try {
       assert.equal(hash(page), searchHash("harbour mode:lexical"));
       assert.equal(await modeLine(page).innerText(), "Mode lexical (chosen) · records containing every word");
       assert.equal(await counter(page).innerText(), `${LEXICAL} records · ${PAGE} loaded`);
-      assert.equal(await status(page, "lexical").count(), 0);
+      assert.equal(await noticed(page, "lexical").count(), 0);
       await done();
     } finally { await stub.start(); }
   });
@@ -538,7 +540,7 @@ try {
         await refusal.waitFor();
         assert.match(await refusal.innerText(), new RegExp(`^The next results could not be loaded: Hybrid search is unavailable\\.\\s+The server answered: ${EMBEDDING_FAILED}\\. The ${PAGE} records above are kept; no other mode was used\\.\\s+Automatic loading is paused\\.\\s+Search lexically instead\\s+Retry loading results$`));
         assert.equal((await keys(page)).length, PAGE, "the loaded cards stay");
-        assert.equal(await status(page, "lexical").count(), 0, "a mode the query names is not replaced");
+        assert.equal(await noticed(page, "lexical").count(), 0, "a mode the query names is not replaced");
         await toEnd(page);
         await frames(page);
         const asked = await finds();
@@ -549,7 +551,7 @@ try {
         await answered(page, "Hybrid", VISIBLE);
         assert.deepEqual((await finds())[2], asked[1], "the same page again");
         assert.equal(new Set(await keys(page)).size, VISIBLE);
-        assert.equal(await refusal.count(), 0);
+        assert.equal(await noticed(page, "unavailable").count(), 0);
         // The same query once more, and its next page refused again: this time the reader takes the lexical search.
         await searchButton(page).click();
         await answered(page, "Hybrid", PAGE);
@@ -562,7 +564,7 @@ try {
         assert.equal(await input(page).inputValue(), lexically);
         assert.equal(hash(page), searchHash(lexically));
         assert.equal(await modeLine(page).innerText(), "Mode lexical (chosen) · records containing every word");
-        assert.equal(await refusal.count(), 0);
+        assert.equal(await noticed(page, "unavailable").count(), 0);
         const all = await finds();
         assert.equal(all.length, 6, "one request for each action of the reader");
         assert.ok(isDeepStrictEqual(all[3], first(chosen)) && later(all[4], chosen));
@@ -581,7 +583,7 @@ try {
         await refusal.waitFor();
         assert.match(await refusal.innerText(), new RegExp(`^The next records could not be loaded\\.\\s+The server answered: ${EMBEDDING_FAILED}\\. The ${PAGE} records above are kept\\.\\s+Automatic loading is paused\\.\\s+Search again$`));
         assert.deepEqual(await keys(page), loaded, "the loaded rows stay");
-        assert.equal(await status(page, "lexical").count(), 0);
+        assert.equal(await noticed(page, "lexical").count(), 0);
         await toEnd(page);
         await frames(page);
         const asked = await finds();
@@ -597,7 +599,7 @@ try {
         assert.notDeepEqual(loaded, replaced, "the hybrid page that was shown had another order");
         assert.equal(await status(page, "lexical").innerText(), lexicalNotice(EMBEDDING_FAILED));
         assert.equal(await counter(page).innerText(), `${LEXICAL} records · ${PAGE} loaded`);
-        assert.equal(await refusal.count(), 0);
+        assert.equal(await noticed(page, "unavailable").count(), 0);
         await done();
       } finally { await stub.start(); }
     }
@@ -625,7 +627,7 @@ try {
     const text = "project:lamp lighthouse";
     const { page, done, finds } = await open(configured.base, listHash({ q: text }), { quietNetwork: false });
     await answered(page, "Hybrid", 1);
-    assert.equal(await status(page, "pending").count(), 0);
+    assert.equal(await noticed(page, "pending").count(), 0);
     const hold = stub.hold((document) => document.includes("fresh-marker"));
     try {
       await put(configured, "lamp:second", { title: "Lighthouse relay fresh-marker" });
@@ -636,7 +638,7 @@ try {
       await pill(page).click();
       await answered(page, "Hybrid", 2);
       assert.deepEqual(await finds(), [first(text), first(text)], "Show reloads the loaded rows");
-      assert.equal(await pill(page).count(), 0);
+      assert.equal(await shown(page).getByRole("button", { name: "Records changed · Show", exact: true }).count(), 0);
       assert.deepEqual((await keys(page)).sort(), ["lamp:first", "lamp:second"]);
       assert.equal(await counter(page).innerText(), "All 2 records loaded");
       assert.equal(await status(page, "pending").innerText(), "1 record is not yet indexed for semantic search; results may be incomplete");
@@ -651,6 +653,14 @@ try {
       assert.equal(await input(page).inputValue(), unmatched);
       assert.equal(await status(page, "pending").innerText(), "1 record is not yet indexed for semantic search; results may be incomplete");
       assert.equal(await region(page).locator('[data-empty="no-matches"]').getByRole("heading", { name: "No matching records", exact: true }).count(), 1, "the pending notice stands beside the empty result");
+      assert.equal(await counter(page).innerText(), "No matches");
+      // The same in the cards.
+      await presentation(page, "Cards").click();
+      await showing(page, CARDS, unmatched, 0);
+      await answered(page, "Hybrid", 0);
+      assert.equal(hash(page), searchHash(unmatched));
+      assert.equal(await status(page, "pending").innerText(), "1 record is not yet indexed for semantic search; results may be incomplete");
+      assert.equal(await cards(page).locator('[data-empty="no-matches"]').getByRole("heading", { name: "No matching records", exact: true }).count(), 1, "also in the cards");
       assert.equal(await counter(page).innerText(), "No matches");
       await done();
     } finally { hold.release(); }
