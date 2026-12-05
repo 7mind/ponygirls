@@ -74,9 +74,8 @@ What production does beside this first pass, and the benchmark does not (lines a
 - **A short candidate statement is run again.** `SemanticLeg.complete` (`SemanticLeg.scala:50–61`): a leg is short
   when it returns fewer rows than the smaller of the window and the reader's visible set (lines 43 and 54). It is
   then run again: exactly when the visible set is at most `exactScanChunks` (20,000; line 56), else through the
-  index under the second pass's budgets (`SemanticLegBudget.production`, line 17: up to 1,000,000 index entries, 64
-  times `work_mem`, 5 s); a leg that is still short is refused, `unavailable` (line 60), never answered in
-  part.
+  index under the second pass's budgets (`SemanticLegBudget.production`, line 17: up to 1,000,000 index entries,
+  64 times `work_mem`, 5 s); a leg that is still short is refused, `unavailable` (line 60), never answered in part.
 
 Left out, because a table of vectors cannot carry it:
 
@@ -203,8 +202,9 @@ Blocks: ann768 43,299 and 51,294; ann256 45,405 and 53,405; ann128 50,944 and 58
 
 - Observed: the agreement of `ann768` is unchanged by the window (81.85 at 500, 1,000 and 2,000) and that of
   `ann256` nearly unchanged (80.18, 80.20, 80.20); `ann128` gains from a larger window (68.75, 70.93, 72.86). Why
-  the first two do not gain was not established. The reviewer read in pgvector 0.8.7's code that a scan in `strict_order` can discard a row it
-  finds later that is nearer than rows already returned; this report did not test that as the cause.
+  the first two do not gain was not established. The reviewer read in pgvector 0.8.7's code that a scan in
+  `strict_order` can discard a row it finds later that is nearer than rows already returned; this report did not
+  test that as the cause.
 - The blocks grow with the window, by less than its factor: for `ann768` the candidate statement's blocks are 1.82
   times as many at 1,000 as at 500 and 1.84 times as many at 2,000 as at 1,000. One query of 1,435 got fewer
   candidates than the window from `ann768` at each of the three windows (350; section 2).
