@@ -55,10 +55,15 @@ already-consumed cursor because of concurrent changes, a record can be missed
 or met twice until the list is searched again. Duplicate record keys are merged
 rather than displayed twice.
 
-A failed next-batch request preserves loaded rows and the continuation cursor.
-Automatic loading stops until **Retry loading records** is selected; failures
-never trigger an automatic retry loop. Responses from superseded searches or
-sort orders cannot replace or append to the active result set.
+A failed next-batch request preserves the loaded rows, and automatic loading
+stops: no failure triggers a request by itself. What goes on from it depends on
+the failure. After an outage, and after the refusal of a mode the query names,
+**Retry loading records** asks for the same batch again with the kept
+continuation cursor. After the refusal of a batch of a query that names no mode
+the same batch is not offered again: **Search again** asks for the query from
+its first result (see "Search text, modes and the cards"). Responses from
+superseded searches or sort orders cannot replace or append to the active
+result set.
 
 ## Search text, modes and the cards
 
@@ -90,8 +95,9 @@ rewrites the term to `mode:lexical` in the visible query and applies it. When a
 later batch is refused, a query that names its mode keeps the loaded results
 under the same refusal, which also offers to load that batch again; a query
 that names none keeps them under the server's reason and **Search again**,
-which asks for the query from its first result. Nothing is asked by itself, and
-a batch of another ranking is never appended. While
+which asks for the query from its first result and replaces the results with
+that answer's. The refusal itself sends nothing, and a batch of another ranking
+is never appended. While
 records are not yet indexed, "N records are not yet indexed for semantic
 search; results may be incomplete" is shown.
 

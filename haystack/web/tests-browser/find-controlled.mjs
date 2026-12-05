@@ -695,8 +695,10 @@ try {
   await check("an old Search link becomes one visible query, once: the old text in parentheses, project, archived and the mode as terms; one that cannot be composed runs nothing and says so", async () => {
     const migrated = "(harbour notes) project:ops archived:all mode:semantic";
     {
+      const chosen = "mode:lexical harbour";
       const { page, requests, done } = await open(`#/search?${new URLSearchParams({ q: "harbour notes", mode: "semantic", project: "ops", archived: "true" })}`,
-        { find: () => ({ ...HYBRID, mode: "Semantic", defaulted: false, total: 1, cursor: undefined, records: [found(0, [MEANING], true)] }) });
+        { find: (request) => request.query === chosen ? { ...HYBRID, mode: "Lexical", defaulted: false, nearestPerText: undefined, total: 2, cursor: undefined, records: several(0, 2, (n) => found(n, [WORDS], true)) }
+          : { ...HYBRID, mode: "Semantic", defaulted: false, total: 1, cursor: undefined, records: [found(0, [MEANING], true)] } });
       await settled(page, 1);
       assert.equal(hash(page), searchHash(migrated), "the address is rewritten to the route of the query");
       assert.equal(await notice(page, "earlier-search").count(), 1);
@@ -704,6 +706,30 @@ try {
       assert.deepEqual(requests, [first(migrated)]);
       assert.equal(await modeLine(page).innerText(), "Mode semantic (chosen) · the 100 nearest in meaning");
       assert.equal(await shown(page).getByRole("group", { name: "Search mode" }).count() + await shown(page).getByRole("checkbox").count(), 0, "no control beside the field");
+      // A reload reads the rewritten address: the same query and mode, asked again; it is no link of the earlier Search.
+      await page.reload();
+      await showingRows(page, migrated, "section.retrieve", 1);
+      assert.equal(hash(page), searchHash(migrated));
+      assert.deepEqual(requests, [first(migrated), first(migrated)]);
+      assert.equal(await modeLine(page).innerText(), "Mode semantic (chosen) · the 100 nearest in meaning");
+      assert.equal(await notice(page, "earlier-search").count(), 0);
+      // Back and Forward between the migrated query and a query that names its mode restore each with its answer.
+      await input(page).fill(chosen);
+      await input(page).press("Enter");
+      await showingRows(page, chosen, "section.retrieve", 2);
+      await page.goBack();
+      await showingRows(page, migrated, "section.retrieve", 1);
+      assert.equal(await modeLine(page).innerText(), "Mode semantic (chosen) · the 100 nearest in meaning");
+      await page.goForward();
+      await showingRows(page, chosen, "section.retrieve", 2);
+      assert.equal(hash(page), searchHash(chosen));
+      assert.equal(await modeLine(page).innerText(), "Mode lexical (chosen) · records containing every word");
+      assert.deepEqual(requests, [first(migrated), first(migrated), first(chosen)], "Back and Forward show the answers the view holds");
+      await page.reload();
+      await showingRows(page, chosen, "section.retrieve", 2);
+      assert.equal(await input(page).inputValue(), chosen, "a reload restores the chosen query");
+      assert.equal(await modeLine(page).innerText(), "Mode lexical (chosen) · records containing every word");
+      assert.deepEqual(requests.at(-1), first(chosen));
       await done();
     }
     {

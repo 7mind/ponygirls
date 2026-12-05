@@ -856,13 +856,13 @@ export const scenarios = [
 
       const fault = { status: 500, contentType: "application/json", body: JSON.stringify({ code: "internal", message: "search-unavailable", spans: [], currentRevision: null }) };
       ({ ctx, page } = await open(env));
-      await page.route("**/api/v1/search", (route) => route.request().postDataJSON().limit === 20 ? route.fulfill(fault) : route.continue());
+      await page.route("**/api/v1/find", (route) => route.fulfill(fault));
       await gotoBrowse(page, env);
       await shown(page).getByRole("alert").waitFor();
       await shot(page, "error-1440", "fulfill the list's search with HTTP 500", ["[role=alert]"]);
       await ctx.close();
       ({ ctx, page } = await open(env));
-      await page.route("**/api/v1/search", (route) => route.request().postDataJSON().cursor ? route.fulfill(fault) : route.continue());
+      await page.route("**/api/v1/find", (route) => route.request().postDataJSON().cursor ? route.fulfill(fault) : route.continue());
       await gotoBrowse(page, env);
       await atEnd(page);
       await shown(page).getByRole("button", { name: "Retry loading records", exact: true }).waitFor();
@@ -870,7 +870,10 @@ export const scenarios = [
       await shot(page, "append-error-1440", "first batch loads, the next batch fails (HTTP 500); scroll to the end", ["[role=alert]"]);
       await ctx.close();
       ({ ctx, page } = await open(env));
+      // The list (find) and the masthead's count (search) are both answered by an empty page.
       await page.route("**/api/v1/search", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [], cursor: null }) }));
+      await page.route("**/api/v1/find", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ records: [], cursor: null, mode: null, defaulted: false,
+        fallbackReason: null, relevanceOrdered: false, total: null, nearestPerText: null, pending: "0" }) }));
       await gotoBrowse(page, env, "#/inbox");
       await shown(page).getByRole("heading", { name: "Inbox zero", exact: true }).waitFor();
       await shot(page, "inbox-empty-1440", "open #/inbox with every search answered by an empty page", [".empty"]);
@@ -878,7 +881,7 @@ export const scenarios = [
       ({ ctx, page } = await open(env));
       let release;
       const held = new Promise((resolve) => { release = resolve; });
-      await page.route("**/api/v1/search", async (route) => { if (route.request().postDataJSON().limit === 20) await held; await route.continue(); });
+      await page.route("**/api/v1/find", async (route) => { await held; await route.continue(); });
       await page.goto(`${env.base}/#/browse`);
       await page.locator("section.browse [data-skeleton]").first().waitFor();
       await shot(page, "loading-1440", "hold the list's first search", ["[data-skeleton]"]);
