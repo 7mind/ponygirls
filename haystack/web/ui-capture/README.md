@@ -21,7 +21,9 @@ selected server on a free loopback port, seeds 640 synthetic records (962 revisi
 long Markdown/code fields, links, archived and `human-attention: required` items) through the public API,
 then drives pinned Chromium (headless) via `playwright-core`. Everything is removed on exit.
 Retrieval runs with the loopback stub embedding endpoint of `../tests-browser/embedding-stub.mjs` (deterministic
-vectors, no external network); the `retrieve` scenario (Search view) stops and holds it for its fallback and pending states.
+vectors, no external network); the `find` scenario (the unified search as a list and as cards) holds it for its pending
+and earlier-revision states and stops it for its fallback and refusal states. Which records the stub puts nearest in
+meaning says nothing about the quality of a ranking.
 
 Output: `NN-page-state-viewport[-dark][-full].png` (the `shell` scenario names its shots like the mockup
 shots instead, e.g. `haystack-browse-dark-1440.png`, through `rec.shot(…, { file })`), `index.md` (one line per file: what + how reached,
@@ -38,7 +40,8 @@ named scenarios; note that `index.md`/`manifest.json` then list only those shots
 
 Observed at 0f0f00a7: the default run (every scenario) stalls in `browse` (it still drives the pre-redesign
 selectors; no shot after `07-boot-unreachable`). The scenarios written for the redesign are `shell`, `browse-h2`,
-`browse-fin` (filters applied, offline warning), `record`, `edit` and `retrieve` (Search); use
+`browse-fin` (filters applied, offline warning), `record`, `edit` and `find` (the states of the unified search that
+its mockups show, at 1440 and 390 pixels; `HAYSTACK_CAPTURE_ONLY=find`); use
 
 ```sh
 HAYSTACK_UI_CAPTURE_SKIP_BUILD=1 HAYSTACK_CAPTURE_ONLY=shell,browse-h2,browse-fin,record,edit \

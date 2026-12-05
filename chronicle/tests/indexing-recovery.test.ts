@@ -166,7 +166,7 @@ test('native annotation budgets survive claims/restart and owner retry retains c
     users: [{ id: 'owner', login: 'owner', passwordHashFile: join(directory, 'password'), enabled: true }],
     staticTokens: [{ id: randomUUID(), userId: 'owner', name: 'synthetic-ingest', scopes: ['Ingest'], tokenFile: join(directory, 'token') }],
     maxBodyBytes: 8_388_608, maxFiles: 4, maxFileBytes: 4_194_304, maxMessages: 1000, sessionTtlSeconds: 3600,
-    annotation: { ...endpoint, endpoint: `http://127.0.0.1:${address.port}/chat/completions`, requestPolicy: 'glm-max-reasoning' },
+    annotation: { ...endpoint, endpoint: `http://127.0.0.1:${address.port}/chat/completions`, requestPolicy: { identity: 'glm-max-reasoning:responseTokens65536', responseTokens: 65536, body: { chat_template_kwargs: { reasoning_effort: 'max' } } } },
     embedding: { ...endpoint, endpoint: `http://127.0.0.1:${address.port}/embeddings`, dimensions: 3, queryPrefix: '', documentPrefix: '', sendDimensions: false },
     indexing: { annotationSessions: 1, embeddingRequests: 1, embeddingBatchSize: 16 },
   };
