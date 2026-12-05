@@ -28,6 +28,12 @@ export const SELECT_VECTOR_VERSION = 'SELECT stored_form, chunk_rule FROM vector
 
 /** A document put under a key takes away the vectors made from another text of that key. */
 export const DELETE_VECTORS_OF_OTHER_DIGESTS = 'DELETE FROM vector WHERE key = ? AND digest <> ?';
+/** The vectors that were kept for a text that the index did not hold, and are live again now that it is put again.
+ *  They are deleted and stored anew, in the order of their ids, so that each has a new id: an id is live once, and
+ *  whoever read up to an id has missed nothing below it. */
+export const SELECT_VECTORS_OF_DOCUMENT = 'SELECT space, start, length, value FROM vector WHERE key = ? AND digest = ? ORDER BY id';
+export const DELETE_VECTORS_OF_DOCUMENT = 'DELETE FROM vector WHERE key = ? AND digest = ?';
+export const INSERT_VECTOR = 'INSERT INTO vector(space, key, digest, start, length, value) VALUES(?, ?, ?, ?, ?, ?)';
 /** A document removed takes its vectors with it. */
 export const DELETE_VECTORS_OF_KEY = 'DELETE FROM vector WHERE key = ?';
 
