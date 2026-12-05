@@ -25,12 +25,15 @@ import java.util.UUID
   * on its retirement row (`FOR UPDATE`); a unit of a retirement of search rows passes by the chunks and the search rows
   * that another transaction holds (`SKIP LOCKED`: a purge, the operator's script that clears unserved vectors, a unit
   * of another retirement) and leaves its retirement queued for a later pass, so it waits for no row lock while it holds
-  * one; the delete guard of migration 024 refuses the deletion of a row below a count
+  * one; such a unit changes nothing of a chunk whose generation is staged or that a source's published generation holds
+  * (`PassageStorage.unserve`: "It never removes committed content" does not rest on what was queued), and a pass
+  * that meets a retirement naming such chunks leaves it queued and says so in one warning line (`retire`); the
+  * delete guard of migration 024 refuses the deletion of a row below a count
   * of a revision of its epoch, behind the floors the sweeps compute; a merge that the statement timeout cuts off fails
   * the pass. The last statement of an abandoned staged generation's removal deletes its row of `ch_generations`, and
   * migration 009's trigger on that table advances the security epoch in that transaction: what the port says the
   * security epoch tells of `sweepStaged`. No other statement of a pass fires a trigger of the epochs. */
-final class PostgresMaintenance(db: Database) extends StorageMaintenance {
+final class PostgresMaintenance(db: Database,logger: logstage.IzLogger) extends StorageMaintenance {
   import PostgresMaintenance.rowsPerStatement
   private def transaction[A](f: java.sql.Connection => A): IO[A] = IO.blocking(db.transaction(f))
   private def repeatWhile(step: IO[Boolean]): IO[Unit] = step.flatMap(more => if(more) repeatWhile(step) else IO.unit)
@@ -67,11 +70,16 @@ final class PostgresMaintenance(db: Database) extends StorageMaintenance {
   /** What a crash left of a switch's retirement (the worker retires right after its switch): replaced lineages (their
     * generations queued, their tag rows), replaced and rebuilt generations, superseded ranges of search rows; each
     * search row goes with its chunk's vector. A retirement of search rows whose unit passed a chunk over (a row that
-    * another transaction held) stays queued, and the next pass takes it up from its row. */
+    * another transaction held) stays queued, and the next pass takes it up from its row. So does one whose unit met
+    * chunks that a staged or a published generation holds (`PassageStorage.unserve`): no writer of this release queues
+    * such a retirement, the unit changed nothing of those chunks, and the pass says so in one warning line for the
+    * retirement (`PassageStorage.Kept.warning`: its key and the number of the chunks that the unit met) and goes on
+    * to the next. The line comes again with every pass until the queued row is looked at. */
   def retire: IO[Unit] =
     transaction(PassageStorage.retiringLineages(_,None)).flatMap(_.traverse_(lineage => IO.blocking(PassageStorage.retireLineage(db,lineage)))) *>
-      transaction(PassageStorage.retiring(_,None)).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.retire(db,generation)))) *>
-      transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo))))
+      transaction(PassageStorage.retiring(_,None)).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.retire(db,generation)).flatMap(warn))) *>
+      transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)).flatMap(warn)))
+  private def warn(kept: Option[PassageStorage.Kept]): IO[Unit] = kept.traverse_ { value => val line=value.warning; IO(logger.warn(s"$line")) }
 
   def deletePurged: IO[Unit] =
     transaction(c => Sql.rows(c,"SELECT e.id,s.owner,s.source_key FROM ch_epochs e JOIN ch_sources s ON s.id=e.session_id WHERE s.tombstone ORDER BY e.id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))

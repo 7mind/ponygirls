@@ -38,7 +38,7 @@ object ChroniclePlugin extends PluginDef {
   make[Embedder].from[OpenAIEmbedder]
   make[Worker.FailureBackoff].fromValue(Worker.FailureBackoff.production)
   make[Worker.Leases].fromValue(Worker.Leases.production)
-  make[WorkerArchive].from { (db: Database,config: Config,layout: RevisionLayoutPolicy) => WorkerArchive(new PostgresArchive(db.background,config,layout)) }
+  make[WorkerArchive].from { (db: Database,config: Config,layout: RevisionLayoutPolicy,logger: logstage.IzLogger) => WorkerArchive(new PostgresArchive(db.background,config,layout,logger)) }
   make[Worker].from { (archive: WorkerArchive,annotator: ProblemPassageAnnotator,embedder: Embedder,config: Config,profiles: IndexProfileCatalog,
       admission: ModelAdmission,logger: logstage.IzLogger,backoff: Worker.FailureBackoff,snapshots: SnapshotAdmission,leases: Worker.Leases) =>
     new Worker(archive.archive,annotator,embedder,config,profiles,admission,logger,backoff,snapshots,leases)
@@ -67,7 +67,7 @@ object ChroniclePlugin extends PluginDef {
   make[UploadStore].from[PostgresUploads]
   make[RawStream.Policy].fromValue(RawStream.Policy.production)
   make[RawStream]
-  make[StorageMaintenance].from { (db: Database) => new PostgresMaintenance(db.maintenance) }
+  make[StorageMaintenance].from { (db: Database,logger: logstage.IzLogger) => new PostgresMaintenance(db.maintenance,logger) }
   make[EpochMaintenance].fromResource[EpochMaintenanceResource]
   make[BrowserRpc]
   make[Http]

@@ -31,7 +31,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
   /** Runs one pass of the maintenance loop with `interval`: answers its first wait and returns once it waits again. */
   private def maintenancePass(db: Database,interval: FiniteDuration): FiniteDuration = (for {
     sleeps <- Queue.unbounded[IO,(FiniteDuration,Deferred[IO,Unit])]
-    waited <- EpochMaintenance.resource(new PostgresMaintenance(db),logstage.IzLogger(),interval,duration => Deferred[IO,Unit].flatMap(gate => sleeps.offer(duration -> gate) *> gate.get)).use { _ =>
+    waited <- EpochMaintenance.resource(new PostgresMaintenance(db,logstage.IzLogger()),logstage.IzLogger(),interval,duration => Deferred[IO,Unit].flatMap(gate => sleeps.offer(duration -> gate) *> gate.get)).use { _ =>
       sleeps.take.timeout(10.seconds).flatMap { case (duration,gate) => gate.complete(()) *> sleeps.take.timeout(60.seconds).as(duration) }
     }
   } yield waited).unsafeRunSync()
@@ -137,7 +137,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
   // deletes them (and, before any pass, the next writer after the head: the case above).
   test("what an ended attempt staged stays past the committed counts of its epoch, the attempt its tail's owner and not cleaned, until sweepUploads: after an abort and after a failed commit, of an append and of a new source, through every other step of a pass") { database { (config,db,archive) =>
     val uploads=new PostgresUploads(db,config,UploadPolicy.production)
-    val steps=new PostgresMaintenance(db)
+    val steps=new PostgresMaintenance(db,logstage.IzLogger())
     val head=header(3)++pi("u1","s","user","question",1)
     val answer=pi("a1","u1","assistant","answer",2)
     val (kept,other)=(source(),source())

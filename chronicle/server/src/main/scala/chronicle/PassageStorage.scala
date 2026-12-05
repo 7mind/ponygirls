@@ -37,18 +37,40 @@ object PassageStorage {
     * a unit writes more than 96 MB of WAL): 2,500 chunks of a generation of 50,000 took ≈ 0.45 s and 97 to 106 MB;
     * 1,250 take ≈ 0.2 s and 55 to 60 MB, and 1,250 chunks that are a whole generation ≈ 0.17 s and 32 MB. */
   val vectorRowsPerStatement = 1250
-  /** A unit of a retirement of search rows from its CTE `held` on (migration 039; vector-retention spec E2.R6, E2.R7,
-    * E2.R17). The unit's statement defines `todo` before it: the ids of the unit's chunks that still have a vector or a
-    * search row. `held` are those of them that the statement could lock, `taken` the search rows of the held chunks
+  /** A unit of a retirement of search rows from its CTE `holding` on (migration 039; vector-retention spec E2.R6, E2.R7,
+    * E2.R17, E2.R18). The unit's statement defines `todo` before it: the chunks of the unit, all of one generation, that
+    * still have a vector or a search row, each with its ordinal. The fragment takes that generation three times as a
+    * parameter, after the parameters of `todo`.
+    *
+    * The rule of every erasure (E2.R18): on the statement's snapshot, nothing of a chunk is changed while its
+    * generation is staged, or while a source's published generation holds it. `holding` are the ordinals [lo, hi) of
+    * the unit's generation that published generations hold, read once a statement as a reader reaches a piece: from
+    * the sources' `published` pointers to their generations, then to the piece segments of each one's lineage that are
+    * valid at its version and name the unit's generation as their origin (found through ch_lineage_segments (origin,
+    * ...)), and to each one's own chunks (every ordinal an integer can be, where a `published` names the unit's
+    * generation). Nothing is assumed of the source that a generation, the origin of a segment or a published
+    * generation belongs to: `ch_sources.published` has no foreign key, and a segment names any two generations.
+    * `kept` are the chunks of `todo` that the rule holds back. The statement does not lock them, and they keep their
+    * search rows and their vectors. The server queues a retirement only for what a switch replaced, so `kept` is empty
+    * unless a retirement was queued for what it must not name: the unit erases nothing for that, and the call that ran
+    * it returns the retirement and the number (`Kept`).
+    *
+    * `held` are the other chunks of `todo` that the statement could lock, `taken` the search rows of the held chunks
     * that it could lock, `free` the held chunks that then have no search row (theirs is taken, or they had none). The
     * taken search rows are deleted (their word lists go with them by the foreign key) and the free chunks lose their
     * vectors, in the one statement: at no commit has a chunk a search row and no vector. A chunk or a search row that
     * another transaction holds is passed over (`SKIP LOCKED`), so the statement waits for no row lock, and a unit, which
     * holds its retirement's row by then, is in no cycle of row locks: not with a purge, not with the operator's script
     * chronicle/scripts/clear-unserved-vectors.sql, not with another unit. The chunks passed over are those of `todo`
-    * that are not in `free`: they keep their search rows and their vectors. A chunk that has neither is not in `todo`,
-    * and is neither locked nor written. */
-  private val unserve = """held AS MATERIALIZED(SELECT ch.id FROM ch_chunks ch JOIN todo t ON t.id=ch.id FOR NO KEY UPDATE OF ch SKIP LOCKED),
+    * that are not in `free`, the kept ones among them: they keep their search rows and their vectors. A chunk that has
+    * neither is not in `todo`, and is neither locked nor written. */
+  private val unserve = """holding AS MATERIALIZED(SELECT m.lo,m.hi FROM ch_sources s JOIN ch_generations p ON p.id=s.published
+        JOIN ch_lineage_segments m ON m.lineage=p.lineage AND m.kind='piece' AND m.since<=p.lineage_version AND (m.until IS NULL OR m.until>p.lineage_version)
+      WHERE m.origin=?
+      UNION ALL SELECT -2147483648,2147483648 FROM ch_sources s WHERE s.published=?),
+    kept AS MATERIALIZED(SELECT t.id FROM todo t WHERE EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation=?)
+      OR EXISTS(SELECT 1 FROM holding h WHERE t.ordinal>=h.lo AND t.ordinal<h.hi)),
+    held AS MATERIALIZED(SELECT ch.id FROM ch_chunks ch JOIN todo t ON t.id=ch.id WHERE NOT EXISTS(SELECT 1 FROM kept k WHERE k.id=ch.id) FOR NO KEY UPDATE OF ch SKIP LOCKED),
     taken AS MATERIALIZED(SELECT s.id FROM ch_search_chunks s JOIN held h ON h.id=s.id FOR UPDATE OF s SKIP LOCKED),
     free AS MATERIALIZED(SELECT h.id FROM held h WHERE EXISTS(SELECT 1 FROM taken t WHERE t.id=h.id) OR NOT EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=h.id)),
     deleted AS(DELETE FROM ch_search_chunks s USING taken t WHERE s.id=t.id),
@@ -248,14 +270,29 @@ object PassageStorage {
   /** A retired generation's search rows deleted with the vectors of their chunks, or its derived rows, a bounded statement
     * per transaction. The call ends when the retirement is done, or when a unit passed a chunk over: the retirement's row
     * then stays, and the next call (the worker's next retirement of the source, the next maintenance pass) starts from
-    * the generation's first chunk again, reading the chunks that are done and locking none of them. */
-  def retire(db: Database,generation: UUID): Unit = {
-    var cursor=Option(Retirement.start)
-    while(cursor.nonEmpty) cursor=db.transaction(retireStep(_,generation,cursor.get))
+    * the generation's first chunk again, reading the chunks that are done and locking none of them. Returns what the
+    * unit that ended the call kept for a staged or a published generation (`Kept`): None unless the retirement names
+    * what it must not, which the caller is to report. */
+  def retire(db: Database,generation: UUID): Option[Kept] = {
+    var step=Step(Option(Retirement.start),None)
+    while(step.next.nonEmpty) step=db.transaction(retireStep(_,generation,step.next.get))
+    step.kept
   }
   /** Where a retirement continues: after chunk id `after`, valid for the kind of retirement (`payload`) it was taken in. */
   final case class Retirement(after: UUID,payload: Boolean)
   object Retirement { val start: Retirement = Retirement(new UUID(0L,0L),false) }
+  /** What a unit of a retirement of search rows kept (vector-retention spec E2.R18): `chunks` of the unit are of a staged
+    * generation or held by a source's published generation (`unserve`), at most `vectorRowsPerStatement`. The unit
+    * changed nothing of them, their retirement stays queued, and no later call gets past them: `retirement` is its key
+    * as it stays (the generation; the origin and the range of pieces). No writer of the server queues such a
+    * retirement, so each one is a fault of whatever queued it, which the pass that ran the unit makes visible. */
+  final case class Kept(retirement: String,chunks: Long) {
+    /** The one line with which the pass that ran the unit says so: ids and counts only. */
+    def warning: String = s"search row retirement left queued: it names chunks that a staged or a published generation holds $retirement chunks=$chunks"
+  }
+  /** What a unit of a retirement returns: `next`, where the call continues (None: the call ends, because the retirement
+    * is done or the unit passed a chunk over); `kept`, set when chunks that the unit passed over are kept. */
+  final case class Step[+A](next: Option[A],kept: Option[Kept])
 
   /** P1 rows of a batch, in the order their references need. */
   def writePassages(c: Connection,generation: UUID,rows: Seq[ProblemRows.Passages]): Unit = {
@@ -397,25 +434,31 @@ object PassageStorage {
   }
   /** A superseded range's search rows deleted with the vectors of their chunks, `vectorRowsPerStatement` pieces per
     * transaction. The call ends when the range is done, or when a unit passed a chunk over: the range's row then stays as
-    * that unit found it, and the next call starts from it again. */
-  def retireRange(db: Database,origin: UUID,lo: Int): Unit = {
-    var from=Option(lo)
-    while(from.nonEmpty) from=db.transaction(retireRangeStep(_,origin,from.get))
+    * that unit found it, and the next call starts from it again. Returns what the unit that ended the call kept for a
+    * staged or a published generation (`Kept`): None unless the range names what it must not, which the caller is to
+    * report. */
+  def retireRange(db: Database,origin: UUID,lo: Int): Option[Kept] = {
+    var step=Step(Option(lo),None)
+    while(step.next.nonEmpty) step=db.transaction(retireRangeStep(_,origin,step.next.get))
+    step.kept
   }
   /** One unit of a superseded range's retirement: the origin's pieces [lo, lo+vectorRowsPerStatement) inside the pending
     * range starting at `lo` (found through ch_chunks (generation, ordinal)) lose their search rows and their vectors
     * (`unserve`); the range shrinks, or goes once empty. Returns where the call continues; None when the range is done
     * (its row deleted), and when the unit passed a chunk over: the range's row then stays as it was, neither shrunk nor
-    * deleted, for the next call. */
-  def retireRangeStep(c: Connection,origin: UUID,lo: Int): Option[Int] =
-    Sql.one(c,"SELECT piece_hi FROM ch_search_retirements WHERE origin=? AND piece_lo=? FOR UPDATE",origin,lo)(_.getInt(1)).flatMap { hi =>
+    * deleted, for the next call. A range has no guard of its own: what keeps a range that names pieces of a staged
+    * generation, or pieces that a published generation holds, from erasing them is the rule of `unserve`, of whose
+    * chunks the unit changes nothing and returns the number. */
+  def retireRangeStep(c: Connection,origin: UUID,lo: Int): Step[Int] =
+    Sql.one(c,"SELECT piece_hi FROM ch_search_retirements WHERE origin=? AND piece_lo=? FOR UPDATE",origin,lo)(_.getInt(1)).fold(Step(Option.empty[Int],None)) { hi =>
       val until=math.min(hi.toLong,lo.toLong+vectorRowsPerStatement).toInt
-      val passedOver=Sql.one(c,s"""WITH todo AS MATERIALIZED(SELECT ch.id FROM ch_chunks ch WHERE ch.generation=? AND ch.ordinal>=? AND ch.ordinal<?
+      // The chunks of the unit that it passed over, and those of them that it kept for a staged or a published generation.
+      val (passedOver,kept)=Sql.one(c,s"""WITH todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch WHERE ch.generation=? AND ch.ordinal>=? AND ch.ordinal<?
           AND (ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id))),
-        $unserve SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free)""",origin,lo,until)(_.getLong(1)).get
-      if(passedOver>0) None
-      else if(until<hi) { Sql.exec(c,"UPDATE ch_search_retirements SET piece_lo=? WHERE origin=? AND piece_lo=?",until,origin,lo); Some(until) }
-      else { Sql.exec(c,"DELETE FROM ch_search_retirements WHERE origin=? AND piece_lo=?",origin,lo); None }
+        $unserve SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",origin,lo,until,origin,origin,origin)(r => (r.getLong(1),r.getLong(2))).get
+      if(passedOver>0) Step(None,Option.when(kept>0)(Kept(s"origin=$origin pieceLo=$lo pieceHi=$hi",kept)))
+      else if(until<hi) { Sql.exec(c,"UPDATE ch_search_retirements SET piece_lo=? WHERE origin=? AND piece_lo=?",until,origin,lo); Step(Some(until),None) }
+      else { Sql.exec(c,"DELETE FROM ch_search_retirements WHERE origin=? AND piece_lo=?",origin,lo); Step(None,None) }
     }
   /** Generations being retired (ch_generation_retirements): of one source, or all. */
   def retiring(c: Connection,session: Option[UUID]): List[UUID] = session match {
@@ -431,24 +474,29 @@ object PassageStorage {
     * Returns where the call continues; None when the retirement is done (its row deleted), and when a unit of a
     * search-row retirement passed a chunk over: the retirement's row then stays for the next call. So the row of a
     * search-row retirement is deleted only by a call that walked every chunk of the generation and passed over none. A
-    * generation that is published again (never by this release) or staged is not retired: no row of it is changed. */
-  def retireStep(c: Connection,generation: UUID,cursor: Retirement): Option[Retirement] =
+    * generation that is published again (never by this release) or staged is not retired: no row of it is changed, and
+    * its retirement's row goes. That guard is of the generation itself. The rule of `unserve` adds, in the statement
+    * that erases, what the guard does not ask: whether a published generation of the same or of another lineage or
+    * source still holds pieces of this one through a segment (a published descendant holds its parent's pieces so).
+    * Of such pieces the unit changes nothing; it returns their number (`Kept`), and the retirement's row stays. */
+  def retireStep(c: Connection,generation: UUID,cursor: Retirement): Step[Retirement] =
     Sql.one(c,"SELECT r.payload,NOT EXISTS(SELECT 1 FROM ch_sources s WHERE s.published=r.generation) AND NOT EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation=r.generation) FROM ch_generation_retirements r WHERE r.generation=? FOR UPDATE",generation)(r => (r.getBoolean(1),r.getBoolean(2))) match {
-      case None => None
+      case None => Step(None,None)
       case Some((payload,retired)) =>
         val after=if(cursor.payload==payload) cursor.after else Retirement.start.after
-        // The last chunk of the unit's batch, and the chunks of it that the unit passed over.
-        val (last,passedOver)=if(!retired) (None,0L)
+        // The last chunk of the unit's batch, the chunks of it that the unit passed over, and those of them that it kept
+        // for a staged or a published generation.
+        val (last,passedOver,kept)=if(!retired) (None,0L,0L)
           else if(payload) (Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $rowsPerStatement),
-            deleted AS(DELETE FROM ch_chunks t USING batch b WHERE t.id=b.id) SELECT id FROM batch ORDER BY id DESC LIMIT 1""",generation,after)(_.getObject(1,classOf[UUID])),0L)
+            deleted AS(DELETE FROM ch_chunks t USING batch b WHERE t.id=b.id) SELECT id FROM batch ORDER BY id DESC LIMIT 1""",generation,after)(_.getObject(1,classOf[UUID])),0L,0L)
           else Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $vectorRowsPerStatement),
-            todo AS MATERIALIZED(SELECT ch.id FROM ch_chunks ch JOIN batch b ON b.id=ch.id WHERE ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)),
-            $unserve SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),(SELECT count(*) FROM todo)-(SELECT count(*) FROM free)""",generation,after)(r =>
-            (Option(r.getObject(1,classOf[UUID])),r.getLong(2))).get
+            todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch JOIN batch b ON b.id=ch.id WHERE ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)),
+            $unserve SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),(SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",generation,after,generation,generation,generation)(r =>
+            (Option(r.getObject(1,classOf[UUID])),r.getLong(2),r.getLong(3))).get
         def rest: Boolean = retired && payload && List("ch_problem_spans","ch_problem_passages","ch_context_spans","ch_generation_tags").exists(table =>
           Sql.exec(c,s"DELETE FROM $table WHERE ctid=ANY(ARRAY(SELECT ctid FROM $table WHERE generation=? LIMIT $rowsPerStatement))",generation)>0)
-        if(passedOver>0) None
-        else last.orElse(Option.when(rest)(after)).map(Retirement(_,payload)).orElse { Sql.exec(c,"DELETE FROM ch_generation_retirements WHERE generation=?",generation); None }
+        if(passedOver>0) Step(None,Option.when(kept>0)(Kept(s"generation=$generation",kept)))
+        else Step(last.orElse(Option.when(rest)(after)).map(Retirement(_,payload)).orElse { Sql.exec(c,"DELETE FROM ch_generation_retirements WHERE generation=?",generation); None },None)
     }
 
   /** Generated tags are derived content: a visible publication that is not retired and not in a current format (a
