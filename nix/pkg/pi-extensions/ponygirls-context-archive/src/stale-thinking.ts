@@ -34,10 +34,11 @@ function notBlank(value: unknown): boolean {
   return typeof value === "string" && value.trim().length > 0;
 }
 /**
- * Whether pi sends the item to the API as a thinking block: a redacted one, or one with a signature. An unsigned one
- * goes out as visible text when it has text, and pi leaves a blank one out itself.
+ * Whether the item is a thinking block the rule takes: a redacted one, or one with a signature. An unsigned thinking
+ * item is left alone whatever pi does with it: pi sends it as visible text, or for a model that accepts an empty
+ * signature as a thinking block with an empty signature, or not at all when it is blank.
  */
-function isSentThinking(item: unknown): boolean {
+function isRedactedOrSigned(item: unknown): boolean {
   return record(item) && item.type === THINKING && (item.redacted === true || notBlank(item.thinkingSignature));
 }
 /** Whether pi sends the item whatever becomes of the thinking blocks beside it: a tool call, or text that is not blank. */
@@ -117,9 +118,9 @@ function sightings(branch: SessionEntry[], wanted: ReadonlySet<number>): Map<num
  * before the answer. The walked part begins at the entry the latest compaction keeps first. The rule goes by what
  * the branch holds, not by the API's own check: a block written before a report may be one the API still accepts.
  *
- * Only an `anthropic-messages` answer of a finished turn is stripped, never the last answer, and only of what pi
- * sends as a thinking block. An answer that would keep neither a tool call nor text is not touched: pi sends nothing
- * of such an answer, and holds a system update that stands before it back until the next answer it sends.
+ * Only an `anthropic-messages` answer of a finished turn is stripped, never the last answer, and only of its thinking
+ * items that are redacted or signed. An answer that would keep neither a tool call nor text is not touched: pi sends
+ * nothing of such an answer, and holds a system update that stands before it back until the next answer it sends.
  *
  * Nothing given is written to: a message of the request may be the session's own, frozen, or in the list twice. The
  * result is `messages` itself when nothing is stripped. Otherwise it is another array, with a copy of the answer
@@ -135,7 +136,7 @@ export function stripStaleThinking(branch: SessionEntry[], messages: AgentMessag
   for (let index = 0; index < turnStart; index++) {
     const answer = messages[index];
     if (index !== lastAnswer && isAnswer(answer) && isPlainData(answer) && answer.api === ANTHROPIC_API && typeof answer.timestamp === "number" &&
-        Array.isArray(answer.content) && answer.content.some(isSentThinking) && answer.content.some(isSentBesides)) candidates.push({ index, answer });
+        Array.isArray(answer.content) && answer.content.some(isRedactedOrSigned) && answer.content.some(isSentBesides)) candidates.push({ index, answer });
   }
   if (candidates.length === 0) return messages;
   const found = sightings(branch, new Set(candidates.map(({ answer }) => answer.timestamp)));
@@ -144,7 +145,7 @@ export function stripStaleThinking(branch: SessionEntry[], messages: AgentMessag
     const sighting = found.get(answer.timestamp);
     if (sighting === undefined || sighting === null || !sighting.stale) continue;
     if (stripped === messages) stripped = messages.slice();
-    stripped[index] = { ...answer, content: answer.content.filter((item) => !isSentThinking(item)) };
+    stripped[index] = { ...answer, content: answer.content.filter((item) => !isRedactedOrSigned(item)) };
   }
   return stripped;
 }
