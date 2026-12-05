@@ -4,8 +4,8 @@
  *
  * The collector is not part of Pi. The extension reaches it only by running the collector's command-line
  * program, asynchronously, and shows the last answer it got. Without the program or its configuration, with a
- * disabled collector or without visible collector state it shows a quiet row and says nothing. It registers no tool and adds nothing
- * to the prompt.
+ * disabled collector or without visible collector state it shows a quiet row and says nothing. It registers no
+ * tool and adds nothing to the prompt.
  *
  * Wire-up: loaded when nix/hm/pi.nix lists it in `programs.pi.settings.extensions`.
  */
