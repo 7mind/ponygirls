@@ -3,7 +3,9 @@
 the one store of grades of all runs: a pair (query, piece) is graded once under a prompt and never again; a pair
 that is in the store is not sent to the model. An answer without a grade is stored as such (grade null) and counted.
 
-The store holds grades of one prompt only: a store with grades of another prompt is refused.
+The store holds grades of one prompt only: a store with grades of another prompt is refused. It is also bound to
+one export of the corpora (judge/exports.json, written with the first grade): a grade is found again by the key of
+its piece, which for a Haystack chunk holds nothing of the content, so a run made of another export is refused.
 
 Needs vLLM and one GPU (never GPU 0 of this host). Everything written is private.
 """
@@ -31,9 +33,15 @@ def main():
     run = os.path.join(data, "runs", arguments.run)
     os.makedirs(os.path.join(data, "judge"), mode=0o700, exist_ok=True)
     prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
+    exports = store.read_json(os.path.join(run, "prepare.json"))["exports"]
+    exports_path = os.path.join(data, "judge", "exports.json")
     earlier, grades = store.open_appended(os.path.join(data, "judge", "grades.jsonl"))
     if any(line["prompt"] != prompt for line in earlier):
         raise SystemExit("refused: the store holds grades of another prompt")
+    if not earlier and not os.path.exists(exports_path):
+        store.write_json(exports_path, exports)
+    if not os.path.exists(exports_path) or store.read_json(exports_path) != exports:
+        raise SystemExit("refused: the store of grades was made on other exports than this run's")
     graded = {(line["query_id"], line["piece_id"]) for line in earlier}
     todo, seen = [], set()
     for name in arguments.slices.split(","):

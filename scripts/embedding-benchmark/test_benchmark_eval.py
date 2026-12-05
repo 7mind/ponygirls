@@ -151,9 +151,72 @@ class Measures(unittest.TestCase):
         self.assertEqual(rules.kept_share(list(range(10)) + [99], [99]), 0.0)
         self.assertIsNone(rules.kept_share([], [1]))
 
-    def test_literal_holding_ignores_case_and_the_amount_of_white_space(self):
-        self.assertTrue(rules.holds_literally("the Copper\n   Bridge fell", "copper bridge"))
-        self.assertFalse(rules.holds_literally("copper and bridge", "copper bridge"))
+    def test_folded_holding_ignores_case_and_the_amount_of_white_space_and_exact_holding_nothing(self):
+        self.assertTrue(rules.holds_folded("the Copper\n   Bridge fell", "copper bridge"))
+        self.assertFalse(rules.holds_folded("copper and bridge", "copper bridge"))
+        self.assertFalse(rules.holds_exactly("the Copper\n   Bridge fell", "copper bridge"))
+        self.assertFalse(rules.holds_exactly("the copper  bridge fell", "copper bridge"))
+        self.assertTrue(rules.holds_exactly("the copper bridge fell", "copper bridge"))
+
+
+class Pool(unittest.TestCase):
+    def test_a_unit_has_the_highest_grade_any_ranking_s_piece_of_it_got(self):
+        graded = {"a": [(1, 1), (2, 0)], "b": [(1, 3), (3, 2)], rules.RANDOM_ARM: [(2, 1), (9, 0)]}
+        self.assertEqual(sorted(rules.pool_grades(graded)), [0, 1, 2, 3])
+
+    def test_a_hit_of_the_control_alone_counts_in_the_ideal_and_in_the_control_s_score(self):
+        graded = {"a": [(1, 0), (2, 0)], rules.RANDOM_ARM: [(7, 3), (8, 0)]}
+        pool = rules.pool_grades(graded)
+        self.assertEqual(sorted(pool), [0, 0, 0, 3])
+        self.assertEqual(rules.ndcg([grade for _, grade in graded[rules.RANDOM_ARM]], pool), 1.0)
+        self.assertEqual(rules.recall([grade for _, grade in graded[rules.RANDOM_ARM]], pool), 1.0)
+        self.assertEqual(rules.ndcg([grade for _, grade in graded["a"]], pool), 0.0)
+        self.assertEqual(rules.recall([grade for _, grade in graded["a"]], pool), 0.0)
+
+    def test_no_ranking_the_control_included_scores_above_one(self):
+        cases = [{"a": [(1, 1)], rules.RANDOM_ARM: [(2, 3), (3, 3), (1, 0)]},
+                 {"a": [(1, 3), (2, 2), (3, 1)], "b": [(3, 3), (1, 0)], rules.RANDOM_ARM: [(4, 2), (5, 3)]},
+                 {"a": [(unit, 2) for unit in range(10)], rules.RANDOM_ARM: [(unit, 3) for unit in range(10, 20)]}]
+        for graded in cases:
+            pool = rules.pool_grades(graded)
+            for units in graded.values():
+                self.assertLessEqual(rules.ndcg([grade for _, grade in units], pool), 1.0)
+                self.assertLessEqual(rules.recall([grade for _, grade in units], pool), 1.0)
+
+
+class Gate(unittest.TestCase):
+    def test_a_pair_counts_once_however_many_rankings_hold_it(self):
+        slots = [(("q", 1), 2)] * 5 + [(("q", 2), None)] * 3 + [(("r", 1), 0)]
+        self.assertEqual(rules.pair_counts(slots), (3, 1))
+        self.assertEqual(rules.pair_counts([]), (0, 0))
+
+    def test_the_gate_divides_by_pairs_not_by_the_places_they_hold(self):
+        # 100 pairs: 99 graded ones in five rankings each, one ungraded in one ranking. Of the 496 places 0.2 % are
+        # ungraded, below the bound; of the pairs 1 %, above it.
+        slots = [((query, 0), 1) for query in range(99) for _ in range(5)] + [((99, 0), None)]
+        pairs, ungraded = rules.pair_counts(slots)
+        self.assertEqual((len(slots), pairs, ungraded), (496, 100, 1))
+        self.assertLess(ungraded / len(slots), rules.MAX_UNGRADED_SHARE)
+        self.assertTrue(rules.too_many_ungraded(pairs, ungraded))
+
+    def test_the_bound_is_half_a_percent_of_the_pairs_and_is_itself_allowed(self):
+        self.assertFalse(rules.too_many_ungraded(18903, 94))
+        self.assertTrue(rules.too_many_ungraded(18903, 95))
+        self.assertFalse(rules.too_many_ungraded(200, 1))
+        self.assertTrue(rules.too_many_ungraded(199, 1))
+        self.assertFalse(rules.too_many_ungraded(0, 0))
+
+
+class Exports(unittest.TestCase):
+    def test_the_identity_changes_with_a_revision_a_piece_count_or_a_record(self):
+        sessions, records = [["s1", 3, "g1", 10], ["s2", 1, "g2", 0]], [["p:a", 4], ["p:b", 1]]
+        identity = rules.exports_identity(sessions, records)
+        self.assertEqual(identity, rules.exports_identity([list(row) for row in sessions], [list(row) for row in records]))
+        self.assertNotEqual(identity["chronicle"], rules.exports_identity([["s1", 4, "g1", 10], ["s2", 1, "g2", 0]], records)["chronicle"])
+        self.assertNotEqual(identity["chronicle"], rules.exports_identity([["s1", 3, "g1", 11], ["s2", 1, "g2", 0]], records)["chronicle"])
+        self.assertNotEqual(identity["haystack"], rules.exports_identity(sessions, [["p:a", 5], ["p:b", 1]])["haystack"])
+        self.assertNotEqual(identity["haystack"], rules.exports_identity(sessions, [["p:a", 4]])["haystack"])
+        self.assertEqual(identity["chronicle"], rules.exports_identity(sessions, [["p:a", 4]])["chronicle"])
 
 
 class Bootstrap(unittest.TestCase):

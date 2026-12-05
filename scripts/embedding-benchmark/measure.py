@@ -7,12 +7,15 @@ Graded slices (R, T, H; "R+T" is the two together): nDCG@10 and recall@10 over t
 (benchmark_eval.ndcg, .recall). A query with an ungraded pair in any ranking's top list is left out for all arms.
 A query whose pool has nothing above grade 0 has no nDCG, one whose pool has nothing of grade 2 or 3 no recall: such
 queries are left out of that measure for all arms and counted ("…_with_zero" gives the same figure with them counted
-as 0 for every arm). Above MAX_UNGRADED_SHARE of ungraded pairs nothing is reported.
+as 0 for every arm). The ideal ranking of a query is its whole pool, the control's pieces included
+(benchmark_eval.pool_grades). When more than MAX_UNGRADED_SHARE of the pairs (each counted once) are ungraded,
+nothing is reported. A run whose exports are not those the store of grades is bound to is refused.
 
 Slice S: recall@10 of the target group and MRR@10, without labels.
 
 Controls: the random ranking as an arm; the baseline against itself; for R and T how many of the baseline's top
-pieces hold the query's text literally; the share of the baseline's top 10 that each arm keeps.
+pieces hold the query's text (character for character, and with case and white space folded); the share of the
+baseline's top 10 that each arm keeps. DIRECT gives an arm's difference to another arm than the baseline.
 """
 
 import argparse
@@ -28,6 +31,8 @@ SELF = "baseline against itself"
 WIDTH_ORDER = ["eg2-128", "eg2-256", "eg2-512"]
 TWO_STAGE_ORDER = ["eg2-128>256", "eg2-128>768", "eg2-256>768"]
 EMBEDDING_MODES = ("semantic", "hybrid")
+# Arms also compared with another arm than the baseline: a two-stage arm with the arm of its second stage.
+DIRECT = {"eg2-128>256": "eg2-256"}
 
 
 def rankings_of(run, name):
@@ -44,6 +49,17 @@ def compare(values, baseline, queries):
     """The bootstrap comparison of an arm with the baseline over `queries` (ids with a value under both)."""
     return benchmark_eval.paired_bootstrap([values[query] for query in queries], [baseline[query] for query in queries],
                                            benchmark_eval.BOOTSTRAP_RESAMPLES, benchmark_eval.BOOTSTRAP_SEED)
+
+
+def direct(per_arm, queries):
+    """{"arm against other": comparison} for the pairs of DIRECT, over the queries with a value."""
+    out = {}
+    for arm, other in DIRECT.items():
+        if arm in per_arm and other in per_arm:
+            chosen = [query for query in queries if per_arm[other][query] is not None]
+            if chosen:
+                out["%s against %s" % (arm, other)] = compare(per_arm[arm], per_arm[other], chosen)
+    return out
 
 
 def comparisons(per_arm, queries, with_zero):
@@ -72,7 +88,7 @@ def graded_slice(run, name, grades):
     pool = {}
     for pair in store.read_lines(os.path.join(run, "pool", name + ".jsonl")):
         pool[(pair["query_id"], pair["piece"])] = pair
-    pairs = ungraded_pairs = 0
+    slots = []
     usable, ungraded_queries = [], 0
     ndcg, recall, kept = ({arm: {} for arm in arms} for _ in range(3))
     literal = {}
@@ -83,31 +99,27 @@ def graded_slice(run, name, grades):
             graded[arm] = []
             for place, piece, _ in tops[query_id]:
                 grade = grades.get((query_id, pool[(query_id, piece)]["piece_id"]))
-                pairs += 1
+                slots.append(((query_id, piece), grade))
                 if grade is None:
-                    ungraded_pairs += 1
                     complete = False
                 graded[arm].append((place, grade))
         if not complete:
             ungraded_queries += 1
             continue
         usable.append(query)
-        best = {}
-        for arm, units in graded.items():
-            if arm != benchmark_eval.RANDOM_ARM:
-                for place, grade in units:
-                    best[place] = max(best.get(place, 0), grade)
-        pool_grades = list(best.values())
+        pool_grades = benchmark_eval.pool_grades(graded)
         reference = [place for place, _, _ in arms[benchmark_eval.BASELINE][query_id]]
         for arm, units in graded.items():
             ndcg[arm][query_id] = benchmark_eval.ndcg([grade for _, grade in units], pool_grades)
             recall[arm][query_id] = benchmark_eval.recall([grade for _, grade in units], pool_grades)
             kept[arm][query_id] = benchmark_eval.kept_share(reference, [place for place, _ in units])
-        literal[query_id] = sum(1 for _, piece, _ in arms[benchmark_eval.BASELINE][query_id]
-                                if benchmark_eval.holds_literally(pool[(query_id, piece)]["passage"], query["text"]))
+        passages = [pool[(query_id, piece)]["passage"] for _, piece, _ in arms[benchmark_eval.BASELINE][query_id]]
+        literal[query_id] = (sum(1 for passage in passages if benchmark_eval.holds_exactly(passage, query["text"])),
+                             sum(1 for passage in passages if benchmark_eval.holds_folded(passage, query["text"])))
+    pairs, ungraded_pairs = benchmark_eval.pair_counts(slots)
     return {"table": table, "usable": usable, "ndcg": ndcg, "recall": recall, "kept": kept, "literal": literal,
             "counts": {"queries_in_the_slice": len(table), "left_out_for_fewer_than_%d_candidates" % benchmark_eval.MIN_CANDIDATES: len(table) - len(scored),
-                       "left_out_for_an_ungraded_pair": ungraded_queries, "ranked_pairs": pairs, "ranked_pairs_ungraded": ungraded_pairs}}
+                       "left_out_for_an_ungraded_pair": ungraded_queries, "places_in_top_lists": len(slots), "pairs": pairs, "pairs_ungraded": ungraded_pairs}}
 
 
 def report_graded(parts, selection):
@@ -123,6 +135,7 @@ def report_graded(parts, selection):
                 per_arm.setdefault(arm, {}).update(values)
         out[measure] = comparisons(per_arm, queries, False)
         out[measure + "_with_zero"] = comparisons(per_arm, queries, True)
+        out[measure + "_direct"] = direct(per_arm, queries)
         out[measure + "_queries_without_a_value"] = sum(1 for query in queries if per_arm[benchmark_eval.BASELINE][query] is None)
     kept = {}
     for part in parts:
@@ -133,8 +146,9 @@ def report_graded(parts, selection):
     literal = {}
     for part in parts:
         literal.update(part["literal"])
-    out["baseline_top_pieces_that_hold_the_query_literally"] = {"pieces": sum(literal[query] for query in queries),
-                                                               "queries_with_one_or_more": sum(1 for query in queries if literal[query] > 0)}
+    out["baseline_top_pieces_that_hold_the_query"] = {
+        kind: {"pieces": sum(literal[query][index] for query in queries), "queries_with_one_or_more": sum(1 for query in queries if literal[query][index] > 0)}
+        for index, kind in enumerate(("character for character", "case and white space folded"))}
     return out
 
 
@@ -153,6 +167,7 @@ def synthetic_slice(run):
             kept[arm][query["id"]] = benchmark_eval.kept_share(reference, places)
     queries = [query["id"] for query in table]
     return {"queries": len(queries), "recall": comparisons(found, queries, False), "mrr": comparisons(reciprocal, queries, False),
+            "recall_direct": direct(found, queries), "mrr_direct": direct(reciprocal, queries),
             "kept_share_of_the_baseline_top": {arm: sum(values.values()) / len(values) for arm, values in kept.items()}}, found, reciprocal
 
 
@@ -166,6 +181,8 @@ def main():
     run = os.path.join(data, "runs", arguments.run)
     slices = arguments.slices.split(",")
     prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
+    if store.read_json(os.path.join(run, "prepare.json"))["exports"] != store.read_json(os.path.join(data, "judge", "exports.json")):
+        sys.exit("refused: the store of grades was made on other exports than this run's")
     grades = {(line["query_id"], line["piece_id"]): line["grade"] for line in store.read_lines(os.path.join(data, "judge", "grades.jsonl")) if line["prompt"] == prompt}
     result = {"run": arguments.run, "baseline": benchmark_eval.BASELINE, "judge_prompt": prompt, "bootstrap": {"resamples": benchmark_eval.BOOTSTRAP_RESAMPLES, "seed": benchmark_eval.BOOTSTRAP_SEED},
               "slices": {}, "counts": {}}
@@ -174,11 +191,11 @@ def main():
         if name in GRADED:
             parts[name] = graded_slice(run, name, grades)
             result["counts"][name] = parts[name]["counts"]
-    pairs = sum(part["counts"]["ranked_pairs"] for part in parts.values())
-    ungraded = sum(part["counts"]["ranked_pairs_ungraded"] for part in parts.values())
-    result["ungraded_share_of_ranked_pairs"] = ungraded / pairs if pairs else 0.0
-    if result["ungraded_share_of_ranked_pairs"] > benchmark_eval.MAX_UNGRADED_SHARE:
-        sys.exit("nothing is reported: %d of %d ranked pairs have no grade, above the bound" % (ungraded, pairs))
+    pairs = sum(part["counts"]["pairs"] for part in parts.values())
+    ungraded = sum(part["counts"]["pairs_ungraded"] for part in parts.values())
+    result["ungraded_share_of_pairs"] = ungraded / pairs if pairs else 0.0
+    if benchmark_eval.too_many_ungraded(pairs, ungraded):
+        sys.exit("nothing is reported: %d of %d pairs have no grade, above the bound" % (ungraded, pairs))
     selections = {"all": lambda query: True, "call semantic or hybrid": lambda query: query["mode"] in EMBEDDING_MODES,
                   "call named semantic or hybrid": lambda query: query["mode"] in EMBEDDING_MODES and query["mode_named"]}
     groups = {name: [parts[name]] for name in parts}

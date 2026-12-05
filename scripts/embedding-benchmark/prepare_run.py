@@ -8,6 +8,8 @@ in a fixed order, and the tuning queries of the slices R, T and H with the sessi
     haystack/records.jsonl     one line per record; haystack/texts.jsonl one line per chunk
     queries/<slice>.jsonl      one line per tuning query: its text, its candidates (places of sessions or records),
                                and whether it is scored (at least MIN_CANDIDATES candidates)
+    prepare.json               counts, and the identity of the exports the tables were made of (the store of grades
+                               is bound to one such identity)
 
 Held-out queries are never read past their split: this script takes the lines whose split is "tuning" and nothing
 of the others reaches a run. --session-step N keeps every Nth session with pieces (1: all; a smoke run takes fewer);
@@ -31,11 +33,13 @@ SLICES = ("R", "T", "H")
 def chronicle_tables(data, directory, step):
     frame = {session["id"]: session for session in store.read_lines(os.path.join(data, "transcripts", "sessions.jsonl"))}
     sample = store.read_json(os.path.join(data, "chronicle", "sample.json"))["sample"]
-    sessions, kept = [], 0
+    sessions, kept, exported_sessions = [], 0, []
     with open(os.path.join(directory, "texts.jsonl.tmp"), "w", encoding="ascii") as texts:
         pieces = 0
         for session_id in sample:
             exported = store.read_json(os.path.join(data, "chronicle", "sessions", session_id + ".json"))
+            view = exported["session"]["view"]
+            exported_sessions.append([session_id, view["revision"], view["generationId"], len(exported["pieces"])])
             if not exported["pieces"]:
                 continue
             kept += 1
@@ -55,20 +59,21 @@ def chronicle_tables(data, directory, step):
         os.fsync(texts.fileno())
     os.replace(os.path.join(directory, "texts.jsonl.tmp"), os.path.join(directory, "texts.jsonl"))
     store.write_lines(os.path.join(directory, "sessions.jsonl"), sessions)
-    return sessions, pieces
+    return sessions, pieces, exported_sessions
 
 
 def haystack_tables(data, directory):
-    records, texts = [], []
+    records, texts, exported_records = [], [], []
     for item in sorted(store.read_lines(os.path.join(data, "haystack", "listing.jsonl")), key=lambda item: item["key"]):
         record = store.read_json(os.path.join(data, "haystack", "records", export_haystack.record_file(item["key"])))
         chunks = benchmark_data.haystack_chunks(json.loads(record["document"]["json"]), benchmark_data.HAYSTACK_MAX_CHUNK_BYTES)
+        exported_records.append([record["key"], record["revision"]])
         records.append({"place": len(records), "key": item["key"], "project": item["project"], "status": item["status"],
                         "created_ms": benchmark_data.instant_ms(record["metadata"]["createdAt"]), "first_piece": len(texts), "pieces": len(chunks)})
         texts.extend({"t": chunk["text"], "s": "", "id": "%s#%s#%d" % (item["key"], chunk["pointer"], chunk["part"]), "field": chunk["field"]} for chunk in chunks)
     store.write_lines(os.path.join(directory, "records.jsonl"), records)
     store.write_lines(os.path.join(directory, "texts.jsonl"), texts)
-    return records, len(texts)
+    return records, len(texts), exported_records
 
 
 def slice_queries(name, tuning, sessions, records, limit):
@@ -108,11 +113,12 @@ def main():
     slices = arguments.slices.split(",")
     if not slices or any(name not in SLICES for name in slices):
         raise SystemExit("--slices names R, T, H")
-    sessions, pieces = chronicle_tables(data, os.path.join(run, "chronicle"), arguments.session_step)
-    records, chunks = haystack_tables(data, os.path.join(run, "haystack"))
+    sessions, pieces, exported_sessions = chronicle_tables(data, os.path.join(run, "chronicle"), arguments.session_step)
+    records, chunks, exported_records = haystack_tables(data, os.path.join(run, "haystack"))
     tuning = [query for query in store.read_lines(os.path.join(data, "transcripts", "queries.jsonl")) if query["split"] == benchmark_data.TUNING]
     record = {"run": arguments.run, "session_step": arguments.session_step, "query_limit": arguments.query_limit, "sessions": len(sessions),
-              "pieces": pieces, "records": len(records), "chunks": chunks, "slices": {}}
+              "pieces": pieces, "records": len(records), "chunks": chunks, "slices": {},
+              "exports": benchmark_eval.exports_identity(exported_sessions, exported_records)}
     for name in slices:
         queries = slice_queries(name, tuning, sessions, records, arguments.query_limit)
         store.write_lines(os.path.join(run, "queries", name + ".jsonl"), queries)

@@ -51,13 +51,13 @@ def main():
     arguments = parser.parse_args()
     result = store.read_json(os.path.join(store.require_data_dir(arguments.data_dir), "runs", arguments.run, "results", arguments.file))
     slices = result["slices"]
-    print("| Slice | Queries of the slice | Left out: fewer than %d candidates | Left out: an ungraded pair | Scored | Without nDCG | Without recall | Ranked pairs | Ungraded |" % benchmark_eval.MIN_CANDIDATES)
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Slice | Queries of the slice | Left out: fewer than %d candidates | Left out: an ungraded pair | Scored | Without nDCG | Without recall | Places in top lists | Pairs | Ungraded pairs |" % benchmark_eval.MIN_CANDIDATES)
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, counts in result["counts"].items():
         part = slices[name]["all"]
-        print("| %s | %d | %d | %d | %d | %d | %d | %d | %d |" % (name, counts["queries_in_the_slice"], counts["left_out_for_fewer_than_%d_candidates" % benchmark_eval.MIN_CANDIDATES],
-                                                                 counts["left_out_for_an_ungraded_pair"], part["queries"], part["ndcg_queries_without_a_value"],
-                                                                 part["recall_queries_without_a_value"], counts["ranked_pairs"], counts["ranked_pairs_ungraded"]))
+        print("| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d |" % (name, counts["queries_in_the_slice"], counts["left_out_for_fewer_than_%d_candidates" % benchmark_eval.MIN_CANDIDATES],
+                                                                      counts["left_out_for_an_ungraded_pair"], part["queries"], part["ndcg_queries_without_a_value"],
+                                                                      part["recall_queries_without_a_value"], counts["places_in_top_lists"], counts["pairs"], counts["pairs_ungraded"]))
     if "R+T" in slices:
         both = slices["R+T"]["all"]
         two_measures("Primary: slices R and T together, graded", "nDCG@10", both["ndcg"], "recall@10", both["recall"])
@@ -70,6 +70,15 @@ def main():
                     [("R", slices["R"]["all"]["ndcg"]), ("T", slices["T"]["all"]["ndcg"]),
                      ("R+T, call semantic or hybrid", slices["R+T"]["call semantic or hybrid"]["ndcg"]),
                      ("R+T, mode named semantic or hybrid", slices["R+T"]["call named semantic or hybrid"]["ndcg"])])
+        differences("recall@10 by slice and by the mode of the call: difference to eg2-768 (number of queries in the heading)",
+                    [("R", slices["R"]["all"]["recall"]), ("T", slices["T"]["all"]["recall"]),
+                     ("R+T, call semantic or hybrid", slices["R+T"]["call semantic or hybrid"]["recall"]),
+                     ("R+T, mode named semantic or hybrid", slices["R+T"]["call named semantic or hybrid"]["recall"])])
+        print("\n**An arm against another arm than eg2-768: difference (95 % interval), queries**\n")
+        print("| Comparison | R+T nDCG@10 | R+T recall@10 | S recall@10 of the target | S MRR@10 |\n|---|---:|---:|---:|---:|")
+        for name in both["ndcg_direct"]:
+            cells = [both["ndcg_direct"][name], both["recall_direct"][name], slices["S"]["recall_direct"][name], slices["S"]["mrr_direct"][name]]
+            print("| %s | " % name + " | ".join("%s, %d" % (difference(cell), cell["queries"]) for cell in cells) + " |")
         differences("The same primary measure with the queries without a value counted as 0 for every arm",
                     [("R+T nDCG@10", both["ndcg_with_zero"]), ("R+T recall@10", both["recall_with_zero"]), ("H nDCG@10", slices["H"]["all"]["ndcg_with_zero"])])
     print("\n**Share of the eg2-768 top 10 that an arm keeps**\n")
@@ -79,11 +88,11 @@ def main():
     for arm in ARM_ORDER[1:-1]:
         if arm in kept[names[0]]:
             print("| %s | " % arm + " | ".join("%.3f" % kept[name][arm] for name in names) + " |")
-    print("\n**eg2-768 top pieces that hold the query's text literally**\n")
+    print("\n**eg2-768 top pieces that hold the query's text**\n")
     for name in ("R", "T"):
         if name in slices:
-            literal = slices[name]["all"]["baseline_top_pieces_that_hold_the_query_literally"]
-            print("- %s: %d pieces, in the lists of %d of %d queries." % (name, literal["pieces"], literal["queries_with_one_or_more"], slices[name]["all"]["queries"]))
+            for kind, literal in slices[name]["all"]["baseline_top_pieces_that_hold_the_query"].items():
+                print("- %s, %s: %d pieces, in the lists of %d of %d queries." % (name, kind, literal["pieces"], literal["queries_with_one_or_more"], slices[name]["all"]["queries"]))
     if "rule" in result:
         print("\n**The rule**\n")
         print("| Arm (cheapest first) | Primary (R+T nDCG@10) | Confirming (S recall@10) | Guard (H nDCG@10) |\n|---|---|---|---|")
