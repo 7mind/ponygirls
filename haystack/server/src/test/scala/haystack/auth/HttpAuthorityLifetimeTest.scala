@@ -355,6 +355,26 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       }}
     }
   }
+
+  // The legacy logout: when its transaction fails after the admission, the session is checked before that failure is
+  // answered. (A logout that succeeds ends the session on purpose and is answered without a check.)
+  // (what the store does with the logout's transaction, the answer)
+  Vector(
+    ("takes effect and then fails: the session is no more",FailurePoint.AfterCommit,Status.Unauthorized->"unauthorized"),
+    ("fails and nothing of it exists: the session stands",FailurePoint.Refused,Status.ServiceUnavailable->"unavailable")).foreach { (what,point,expected)=>
+    check(s"a legacy logout whose transaction fails is answered after a check of its session: the transaction $what") { directory { dir=>
+      val auth=Auth.load(passwordConfig(dir))
+      run(adapter.store.use { store=>for{
+        (server,failures)<-failingServer(store,auth)
+        signed<-signIn(server.accounts,"alice",AlicePassword,None)
+        ws<-WebSocketBuilder2[IO]
+        request=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/logout")).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Cookie"),"__Host-haystack="+signed.session.secret))
+        _<-failures.failNext(StorageOperation.AccountTransaction,LostConnection,point)
+        response<-server.http.routes(ws).orNotFound(request).timeout(5.seconds)
+        answer<-refusal(response)
+      }yield assertEquals(answer,expected)})
+    }}
+  }
 }
 class MemoryHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(MemoryStorageAdapter)
 class PostgresHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(PostgresStorageAdapter)
