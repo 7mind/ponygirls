@@ -16,8 +16,8 @@ final case class StagedRow(ordinal: Long, values: List[StagedValue])
 /** One staging step (design 5.2 step 2, 5.7): a stage id that nothing else uses, and the `INSERT`s sent under it, each
   * under a token of its own (`<stage>/<n>`).
   *
-  * Guarantees. Until a committed unit records the stage, no reader that takes its stage ids from the rows of its
-  * state sees its rows, whenever they land (invariant I5).
+  * Guarantees. Until a committed row names the stage, no reader that takes its stage ids from the committed rows
+  * of its state sees its rows, whenever they land (invariant I5).
   * [[insert]] returns only after the server acknowledged the whole statement. After an `INSERT` that was not
   * acknowledged the stage is abandoned: nothing more is inserted under it and no unit can record it, whatever landed or
   * lands later; stage the rows again under a new stage. A stage is recorded by at most one unit, whatever becomes of
