@@ -16,13 +16,10 @@ const PACKAGE_FILES = ['models.js', 'models-client.js', 'models.css'];
 // The account module is on the harness's page as it is on a host's; its own harness's fake answers its requests.
 const ACCOUNT_FILES = ['account.js', 'account-client.js', 'account.css'];
 /**
- * The example answers of the plane, which the fake serves by name: the exact JSON the plane answers, proved by its own
- * suite. A COPY, until that file is on this branch's line: shared/model-http/src/test/resources/models-answer-examples.json
- * as of commit ea8f78e41 of the branch agent/em-v1 (sha256
- * fd0619d1f6eb0dd37dfb12b1404762fbecf74258f46be0b51a00d0990b025845). When the line has the file, this names it there
- * and the copy goes (README, "Development harness").
+ * The example answers of the plane, which the fake serves by name: the exact JSON the plane answers, proved against
+ * the plane by its own contract suite. The file exists once, with the plane (README, "Development harness").
  */
-export const EXAMPLES_FILE = join(PACKAGE_DIR, 'dev/fixtures/models-answer-examples.json');
+export const EXAMPLES_FILE = join(REPOSITORY_DIR, 'shared/model-http/src/test/resources/models-answer-examples.json');
 const CONTENT_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
 const CONTENT_SECURITY_POLICY = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 const LOOPBACK = '127.0.0.1';
