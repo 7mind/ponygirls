@@ -18,9 +18,9 @@ sentences written for the run; no private text was involved.
   `max-model-len: 8192`, `gpu-memory-utilization: 0.1`, `enforce-eager: true`,
   `hf-overrides: {vision_config: null, audio_config: null}`. The run passed these two overrides through the vLLM
   file; the launcher now refuses `hf-overrides` there and takes the two as `hfOverrides` of its own configuration,
-  from which vLLM 0.32.0's argument parser ends with the same options for each of the four manifests (the launcher's
-  test pins the argument lists). What sections 3 and 6 say of the launcher's reading of the file is its state at
-  the commit of the run.
+  from which vLLM 0.32.0's argument parser ends with the same options for each of the four manifests (run by hand,
+  section 7; the launcher's test pins the argument lists it gives a stub, not what vLLM's parser makes of them).
+  What sections 3 and 6 say of the launcher's reading of the file is its state at the commit of the run.
 - Six starts. The five that were to come up passed the launcher's readiness check after 127 to 178 seconds:
 
 | Start | Manifest | What the launcher added to `vllm serve <dir> --config <file>` |
@@ -157,12 +157,42 @@ Each was made as said here and is the coordinator's to strike.
    `.pooling`), without defaults: a configuration that enables the role must add them. `details.runtime` is the
    image reference or the package's store path, the value the revision is derived from.
 10. **`ready` does not ask for the manifest**; a server whose middleware failed to load never listens (section 2).
+    (Since then `ready` asks for it and for a probe embedding: section 7.)
 
-## 7. Evidence
+## 7. After the run: the vLLM file, vLLM's parser, and `ready`
 
-The raw evidence of the run is kept on the host that ran it and is not part of the repository: the record of the 71
-checks and 16 observations, one server log, manifest and configuration per start, the scripts that started the
-servers and made the requests (the repository ignores `debug/`), the two probes of section 3 that need no GPU, and
-the unpacked vLLM 0.33.0 wheel of section 4. The figures above are taken from it. An earlier run of the same script,
-in which 1 of 70 checks failed, is the one in which `dimensions: 768` was refused, before the launcher declared
-`embedding_size`.
+With a manifest the launcher refuses a vLLM file that could set `hf-overrides`, `pooler-config`, `api-key` or
+`middleware`, or drop what the launcher adds. That rule is tested against a stub in place of vLLM. Against vLLM
+0.32.0's real argument parser it was run by hand, with the runtime's interpreter and no model, and this is part of no
+check (no check has vLLM): the four names and their `_` spellings; the abbreviations `api-ke`, `api_k`, `api`,
+`hf-o`, `pooler_c`, `pool`, `middle`, `m`; the dotted keys `hf-overrides.matryoshka_dimensions` (also with `_`, as
+`hf-over.…` and with `+`) and `pooler-config.dimensions`; keys with `=` (`api-key=k`, `host=…`,
+`enforce-eager=--api-key=k`); values that are options (`--api-key`, `--api-key=k`, `--pooler_config.dimensions=128`,
+`--middleware=…`, `--mi=…`, `-api-key=k`, a list item `--hf-overrides.matryoshka_dimensions=[128]`); a dotted key
+with the value `true`; `-0.5`, `-.5` and `-` as a value; the whole numbers `-1` and `-7`; and the file of allowed
+keys and values of the launcher's test. Each was refused by the launcher, or parsed by vLLM with the four options as
+the launcher set them, or refused by vLLM's parser. Two of them had passed the launcher and lost it `--middleware`
+before they were refused: a dotted key with `true`, and a last value `-0.5`, which the parser reads as a member of
+an option and gives the next argument. A list of spellings cannot be shown complete, so the launcher's `ready` does
+not rest on it: with a manifest it requires of the started server the validated manifest's bytes at the manifest
+path and, for one probe text, the manifest's id as the one stamp and one vector of the manifest's dimensions, finite
+and of norm 1 within 0.001. That holds whatever the parser made of the file.
+
+A second run on a GPU showed it (commit `46e4bbc8b`, the same runtime, model and weights, GPU 7, four starts, the
+launcher's `ready` after each, 24 checks, none failed):
+
+| Start | How | `ready` | Asked directly |
+|---|---|---|---|
+| `today-768` | through the launcher, the manifest of section 1, `hfOverrides` for the two overrides | exit 0 after 118 s | manifest `200`, the file's bytes; stamp `dd7f554c…f26be`, 768 |
+| `sent-256` | through the launcher; the probe names `dimensions: 256` | exit 0 after 106 s | manifest `200`, the file's bytes; stamp `7ccc2058…80012`, 256 |
+| `dropped-middleware` | vLLM by hand with the arguments the launcher gave before it refused the file: `--middleware` after a file whose last value is `-0.5` | exit 1 after 110 s: "the server does not serve the embedding manifest (its manifest path does not answer 200)" | vLLM's logged arguments name no middleware; manifest `404`; embedding `200`, no stamp, 768; health and name pass |
+| `misstated-native-256` | through the launcher, a manifest that calls 256 the native width | exit 1 after 122 s: "the probe embedding's answer is not one vector of the manifest's dimensions" | manifest `200`; embedding `200` with the manifest's stamp and 768 components |
+
+## 8. Evidence
+
+The raw evidence of both runs is kept on the host that ran them and is not part of the repository: the records of
+the 71 checks and 16 observations and of the 24 checks, one server log, manifest and configuration per start, the
+scripts that started the servers and made the requests (the repository ignores `debug/`), the probes of sections 3
+and 7 that need no GPU, and the unpacked vLLM 0.33.0 wheel of section 4. The figures above are taken from it. An
+earlier run of the first script, in which 1 of 70 checks failed, is the one in which `dimensions: 768` was refused,
+before the launcher declared `embedding_size`.
