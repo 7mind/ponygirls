@@ -1731,7 +1731,9 @@ text.
    embedding service reports another model than the index was built with"; "the archive is embedded again after
    a change of the embedding model"). The notice is written before the lexical request, in the human and in the
    `--json` form, also when that request then fails; the result says `mode: lexical`
-   (`cli/README.md:186-196`, unchanged).
+   (`cli/README.md:186-196`, unchanged). For the three codes of a failed query embedding the notice keeps the
+   client's own words and no server text, as today: their messages can come from a provider, and those of these
+   two are sentences of the server's own.
 3. *What stays.* A search whose mode the caller named (`--mode semantic`, `--mode hybrid`) is refused: the client
    knows the two codes as `unavailable`, so it prints what it prints today, "Service temporarily unavailable; no
    automatic mutation retry was attempted." with the server's code and message after it, and ends with status 6.
@@ -2043,7 +2045,8 @@ whose first statement checks that `transaction_read_only` is `on`, as the search
 (`chronicle/eval/relevance/SearchDiagnostics.scala:168-174`). A statement that would write fails in the database.
 
 *The classes are the server's.* The command has no implementation of its own for any rule. The selection of U7.R1
-and the rows of U7.R5 are the read of the retargeting's statement, the same text without its writes. The cutting
+and the rows of U7.R5 are the read of the retargeting's statement, the same text without its writes; for
+`new-space` with the values of a profile that no row is of in the place of the deployment's. The cutting
 of a window, its input, the test of U7.R13, the read of the published decision with what it found and why it took
 nothing, and the application of a decision are the functions that the job calls. For that the read of U7.R11 is
 built in two parts: one finds the decision and says where it was found, or why none was; one records the
