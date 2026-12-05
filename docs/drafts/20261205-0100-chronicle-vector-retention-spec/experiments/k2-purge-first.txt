@@ -1,0 +1,22 @@
+# K2: the unit's final form; the purge arrived first and is stopped inside the cascade of its first deletion, holding every chunk. The unit waits for nothing, passes every chunk over and leaves the retirement row; the purge completes
+# Fixture: fixture-k2.sql. Each session is one psql connection; the offset is when it starts.
+
+## session helper, starts at 0 s
+    BEGIN; SELECT 'holds the search row of c1 (key share)' FROM ch_search_chunks WHERE id='eeeeeeee-0000-0000-0000-000000000001' FOR KEY SHARE; SELECT pg_sleep(3); COMMIT;
+
+## session purge, starts at 0.5 s: purge.sql for source aaaaaaaa-0000-0000-0000-000000000001
+
+## session unit, starts at 1.5 s: a call of the generation's retirement: unit.sql with n=2500, hold=0, lock_timeout=500ms,
+## from the first chunk, again after each NEXT, until END or STOP
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    unit: sqlstate 00000 last eeeeeeee-0000-0000-0000-000000000003 todo 3 processed 0 passed_over 3
+    unit: a chunk was passed over, the retirement row stays: STOP
+    unit: of G: chunks=3 search rows=3 vectors=3; word lists=4; chunks with a search row and no vector=0; queued: generation=1 range=[1,4)
+    helper: holds the search row of c1 (key share)
+    purge: ch_chunks 00000 at 2.5 s
+    purge: ch_generations 00000 at 2.5 s
+    purge: ch_jobs 00000 at 2.5 s
+    purge: ch_revisions 00000 at 2.5 s
+    purge: end of the transaction
+    end: of G: chunks=0 search rows=0 vectors=0; word lists=0; chunks with a search row and no vector=0; queued: generation=0 range=none

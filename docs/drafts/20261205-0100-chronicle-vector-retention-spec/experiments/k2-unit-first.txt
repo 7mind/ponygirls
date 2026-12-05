@@ -1,0 +1,18 @@
+# K2: the unit's final form arrived first and keeps its transaction open for 2 s: the purge waits for it and completes; the call's next unit finds no retirement row
+# Fixture: fixture-k2.sql. Each session is one psql connection; the offset is when it starts.
+
+## session unit, starts at 0 s: a call of the generation's retirement: unit.sql with n=2500, hold=2, lock_timeout=-,
+## from the first chunk, again after each NEXT, until END or STOP
+
+## session purge, starts at 0.5 s: purge.sql for source aaaaaaaa-0000-0000-0000-000000000001
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    purge: ch_chunks 00000 at 1.5 s
+    purge: ch_generations 00000 at 1.5 s
+    purge: ch_jobs 00000 at 1.5 s
+    purge: ch_revisions 00000 at 1.5 s
+    purge: end of the transaction
+    unit: sqlstate 00000 last eeeeeeee-0000-0000-0000-000000000003 todo 3 processed 3 passed_over 0
+    unit: NEXT eeeeeeee-0000-0000-0000-000000000003
+    unit: no retirement row: END
+    end: of G: chunks=0 search rows=0 vectors=0; word lists=0; chunks with a search row and no vector=0; queued: generation=0 range=none

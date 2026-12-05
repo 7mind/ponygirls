@@ -1,0 +1,19 @@
+# K4: a reference that an earlier release commits after the removal's snapshot and before the removal locks the part: the removal fails on the foreign key and changes nothing
+# Fixture: fixture-k4.sql. Each session is one psql connection; the offset is when it starts.
+
+## session removal, starts at 0 s
+    \set n 256
+    \i removal-with-pause.sql
+    \echo sqlstate :SQLSTATE
+
+## session earlier, starts at 0.5 s
+    INSERT INTO ch_index_checkpoint_refs VALUES('bbbbbbbb-0000-0000-0000-000000000003','cccccccc-0000-0000-0000-000000000003','Embedding',0,0,'i',
+     'bbbbbbbb-0000-0000-0000-000000000001','cccccccc-0000-0000-0000-000000000001','Embedding',0,0,'o');
+    \echo the reference of the earlier release is committed: sqlstate :SQLSTATE
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    earlier: the reference of the earlier release is committed: sqlstate 00000
+    removal: ERROR:  update or delete on table "ch_index_checkpoints" violates foreign key constraint "ch_index_checkpoint_refs_source_job_source_run_source_stag_fkey" on table "ch_index_checkpoint_refs"
+    removal: DETAIL:  Key (job_id, run_id, stage, window_ordinal, part)=(bbbbbbbb-0000-0000-0000-000000000001, cccccccc-0000-0000-0000-000000000001, Embedding, 0, 0) is still referenced from table "ch_index_checkpoint_refs".
+    removal: sqlstate 23503
+    end: parts=1 references=1 jobs=2

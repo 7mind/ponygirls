@@ -1,0 +1,31 @@
+# K5: at a start, migration 001's statement waits for the table's lock although its column exists; the guarded statement of E2.R1 takes no lock when the column is already nullable
+# Fixture: fixture-k2.sql. Each session is one psql connection; the offset is when it starts.
+
+## session first-start, starts at 0 s
+    SELECT 'before: attnotnull='||attnotnull FROM pg_attribute WHERE attrelid='ch_chunks'::regclass AND attname='embedding';
+    DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ch_chunks'::regclass AND attname='embedding' AND attnotnull) THEN
+      ALTER TABLE ch_chunks ALTER COLUMN embedding DROP NOT NULL; END IF; END $$;
+    SELECT 'after the guarded statement: attnotnull='||attnotnull FROM pg_attribute WHERE attrelid='ch_chunks'::regclass AND attname='embedding';
+
+## session reader, starts at 1 s
+    BEGIN; SELECT 'a session reads ch_chunks and stays in its transaction: '||count(*) FROM ch_chunks; SELECT pg_sleep(2); COMMIT;
+
+## session later-start, starts at 1.5 s
+    SET lock_timeout='250ms';
+    ALTER TABLE ch_chunks ADD COLUMN IF NOT EXISTS ordinal integer NOT NULL DEFAULT 0;
+    \echo the statement of migrations/001.sql:16: sqlstate :SQLSTATE
+    DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ch_chunks'::regclass AND attname='embedding' AND attnotnull) THEN
+      ALTER TABLE ch_chunks ALTER COLUMN embedding DROP NOT NULL; END IF; END $$;
+    \echo the guarded statement of E2.R1, the column already nullable: sqlstate :SQLSTATE
+    ALTER TABLE ch_chunks ALTER COLUMN embedding DROP NOT NULL;
+    \echo the same statement without its guard, the column already nullable: sqlstate :SQLSTATE
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    first-start: before: attnotnull=true
+    first-start: after the guarded statement: attnotnull=false
+    later-start: ERROR:  canceling statement due to lock timeout
+    later-start: the statement of migrations/001.sql:16: sqlstate 55P03
+    later-start: the guarded statement of E2.R1, the column already nullable: sqlstate 00000
+    later-start: ERROR:  canceling statement due to lock timeout
+    later-start: the same statement without its guard, the column already nullable: sqlstate 55P03
+    reader: a session reads ch_chunks and stays in its transaction: 4
