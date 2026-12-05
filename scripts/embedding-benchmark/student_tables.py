@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Prints the tables of the student unit's tuning report as Markdown, from what student_rule.py read and chose and
+from the audit of A2 (aggregates only). Values are points of the 0 to 100 scale; a difference is to eg2-768 over the
+same queries, with its 95 % interval over single queries (the benchmark's, which the rule reads on the tuning split)
+and, beside it, the interval that resamples clusters of queries."""
+
+import argparse
+import os
+
+import benchmark_eval
+import store
+
+MEASURES = (("primary", "R+T nDCG@10"), ("confirming", "S recall@10"), ("guard", "H nDCG@10"))
+RUNS = (("whole_corpus", "whole corpus"), ("reserved", "reserved run"))
+POINTS = benchmark_eval.POINTS
+
+
+def difference(row):
+    return "%+.2f (%+.2f to %+.2f; clustered %+.2f to %+.2f)" % tuple(row[key] * POINTS for key in ("difference", "low", "high", "clustered_low", "clustered_high"))
+
+
+def marks(conditions):
+    return " ".join("%s %s" % (name[0].upper(), "yes" if conditions[name] else "no") for name in ("primary", "confirming", "guard"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--student-dir", required=True)
+    parser.add_argument("--run", required=True)
+    arguments = parser.parse_args()
+    student = store.require_data_dir(arguments.student_dir)
+    results = os.path.join(student, "runs", arguments.run, "results")
+    figures = store.read_json(os.path.join(results, "student.json"))
+    for width in ("256", "128"):
+        for label, title in RUNS:
+            print("\n**%s dimensions, %s: difference to eg2-768 (95 %% interval; clustered interval)**\n" % (width, title))
+            print("| Model | " + " | ".join(name for _, name in MEASURES) + " | Conditions (P, C, G) | On the clustered interval |")
+            print("|---|---|---|---|---|---|")
+            for model, by_width in figures["models"].items():
+                row = by_width[width][label]
+                if row is None:
+                    print("| %s | not measured | | | | |" % model)
+                    continue
+                print("| %s | " % model + " | ".join(difference(row[key]) for key, _ in MEASURES) + " | %s | %s |" % (marks(row["conditions"]), marks(row["conditions_on_the_clustered_interval"])))
+            first = next((by_width[width][label] for by_width in figures["models"].values() if by_width[width][label] is not None), None)
+            if first is not None:
+                print("\n" + "; ".join("%s: %d queries with a value in %d clusters, %d scored queries without one, baseline %.2f" % (
+                    name, first[key]["queries"], first[key]["clusters"], first[key]["scored_queries_without_a_value"], first[key]["baseline"] * POINTS) for key, name in MEASURES) + ".")
+    print("\n**The same differences with a query without a value counted as zero for every arm (256 dimensions)**\n")
+    print("| Model | R+T nDCG@10, whole corpus | H nDCG@10, whole corpus | R+T nDCG@10, reserved run |")
+    print("|---|---:|---:|---:|")
+    for model, by_width in figures["models"].items():
+        whole, reserved = by_width["256"]["whole_corpus"], by_width["256"]["reserved"]
+        if whole is not None and reserved is not None:
+            print("| %s | %+.2f | %+.2f | %+.2f |" % (model, whole["primary"]["difference_with_those_as_zero"] * POINTS, whole["guard"]["difference_with_those_as_zero"] * POINTS,
+                                                    reserved["primary"]["difference_with_those_as_zero"] * POINTS))
+    shares = figures["share_of_relevant_sessions_found"]
+    print("\n**Share of a query's relevant sessions that the top ten holds (whole-corpus run, R and T): difference to eg2-768**\n")
+    kinds = list(shares)
+    print("| Arm | " + " | ".join("%s (%d queries)" % (kind, shares[kind]["queries_with_such_a_session"]) for kind in kinds) + " |")
+    print("|---|" + "---|" * len(kinds))
+    arms = [arm for arm in shares[kinds[0]] if arm != "queries_with_such_a_session"]
+    for arm in arms:
+        print("| %s | " % arm + " | ".join(difference(shares[kind][arm]) if arm in shares[kind] else "" for kind in kinds) + " |")
+    choice_path = os.path.join(student, "choice.json")
+    if os.path.exists(choice_path):
+        choice = store.read_json(choice_path)
+        print("\n**The recipes**\n")
+        print("| Recipe | Eligible | Mean primary difference at 256, whole corpus | The same on the reserved run | Why not |")
+        print("|---|---|---:|---:|---|")
+        for recipe, verdict in choice["recipes"].items():
+            numbers = tuple("" if verdict[key] is None else "%+.2f" % (verdict[key] * POINTS) for key in ("mean_primary", "mean_reserved_primary"))
+            print("| %s | %s | %s | %s | %s |" % ((recipe, "yes" if verdict["eligible"] else "no") + numbers + ("; ".join(verdict["why_not"]),)))
+        chosen = choice["chosen"]
+        print("\nChosen: %s (recorded %s)." % ("none" if chosen is None else "%s, seed %d, delivered directory %s" % (chosen["recipe"], chosen["seed"], chosen["delivered_identity"]), choice["recorded_at"]))
+    audit_path = os.path.join(results, "audit-queries.json")
+    if os.path.exists(audit_path):
+        audit = store.read_json(audit_path)
+        print("\n**Training passages that hold the text of a query (A2)**\n")
+        print("| Words of the query | Query texts | Texts that a training passage holds | Passages that hold one |")
+        print("|---|---:|---:|---:|")
+        for name, row in audit["by_words_of_the_query"].items():
+            print("| %s | %d | %d | %d |" % (name, row["queries"], row["queries_a_passage_holds"], row["passages_that_hold_one"]))
+        print("| all | %d | %d | %d |" % (audit["query_texts"], audit["query_texts_a_passage_holds"], audit["passages_that_hold_one_or_more"]))
+        print("\nScored queries whose text a training passage holds: " + ", ".join("%s %d of %d" % (name, audit["scored_queries_a_passage_holds"][name], audit["scored_queries"][name])
+                                                                                  for name in audit["scored_queries"]) + ".")
+
+
+if __name__ == "__main__":
+    main()
