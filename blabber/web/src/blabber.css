@@ -173,6 +173,8 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 .composer-note > .icon, .composer-own > .icon { margin-top: var(--space-0); }
 .composer-own { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) var(--space-2); border: 1px solid var(--warn-bd); border-radius: var(--radius-md); background: var(--warn-bg); color: var(--warn-fg); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .to-room.is-unavailable { background: none; color: var(--text-muted); box-shadow: inset 0 0 0 1px var(--border-strong); }
+/* A room id has up to 63 characters: a room chip that holds one ends where its row does (its title holds the id whole). */
+.to-room:not(.is-unavailable) { max-width: 100%; }
 .to-suggest li.is-unavailable { color: var(--text-muted); cursor: not-allowed; }
 .to-suggest li.is-unavailable .h-handle { color: var(--text-muted); font-weight: var(--weight-regular); }
 .to-suggest li.is-unavailable span:last-child { color: var(--text-muted); }
