@@ -1,0 +1,65 @@
+Pager usage is off.
+SET
+SET
+SET
+SET
+== 5a. D: 10,000 of the 100,000 rows of the earlier profile are deleted; the vacuum takes their entries out of the graph that serves
+DELETE 10000
+Timing is on.
+VACUUM
+Time: 345324.874 ms (05:45.325)
+Timing is off.
+== 5b. S: the index of the earlier profile is dropped; then the same deletion and vacuum
+Timing is on.
+DROP INDEX
+Time: 57.813 ms
+Timing is off.
+DELETE 10000
+Timing is on.
+VACUUM
+Time: 39.944 ms
+Timing is off.
+     index     |  size  
+---------------+--------
+ x_d_hnsw_d768 | 215 MB
+ x_s_hnsw_p2   | 20 MB
+(2 rows)
+
+== 5c. the leg of the new profile afterwards: D reads the graph that holds both, S its own
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=1000.00 loops=1)
+   Buffers: shared hit=103868
+   InitPlan 1
+     ->  Seq Scan on x_q (actual rows=1.00 loops=1)
+           Buffers: shared hit=1
+   ->  Index Scan using x_d_hnsw_d768 on x_d ch (actual rows=1000.00 loops=1)
+         Order By: ((l2_normalize(embedding))::halfvec(768) <=> (l2_normalize((InitPlan 1).col1))::halfvec(768))
+         Filter: (profile = 'p2'::text)
+         Rows Removed by Filter: 10379
+         Index Searches: 1
+         Buffers: shared hit=103868
+ Planning:
+   Buffers: shared hit=38 dirtied=2
+ Planning Time: 0.142 ms
+ Execution Time: 177.890 ms
+(15 rows)
+
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=1000.00 loops=1)
+   Buffers: shared hit=17908
+   InitPlan 1
+     ->  Seq Scan on x_q (actual rows=1.00 loops=1)
+           Buffers: shared hit=1
+   ->  Index Scan using x_s_hnsw_p2 on x_s ch (actual rows=1000.00 loops=1)
+         Order By: ((l2_normalize(embedding))::halfvec(768) <=> (l2_normalize((InitPlan 1).col1))::halfvec(768))
+         Index Searches: 1
+         Buffers: shared hit=17908
+ Planning:
+   Buffers: shared hit=11
+ Planning Time: 0.157 ms
+ Execution Time: 31.887 ms
+(13 rows)
+
+DROP TABLE

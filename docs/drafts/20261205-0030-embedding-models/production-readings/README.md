@@ -124,3 +124,23 @@ What follows:
 - Of the 1,286 jobs `Failed` at their source's head (`22`, `23`), 41 are under the owners' target; the others are
   of earlier annotation identities (the `obsolete-owner-target` and `explicit-rebuild-superseded` jobs of `23`),
   whose sessions are published under the target.
+
+### `34` to `38`: can two chunks of one generation share an ordinal? (14:49 to 14:51 UTC; owner's answer Q443)
+
+Asked by the review of the unit that erases vectors of unserved pieces: a range's unit of that unit is bounded by
+1,250 consecutive ordinals, which is as many chunks only while a generation's ordinals are unique; the schema does
+not enforce it (`ch_chunks_order` is not unique). By the code every writer in the repository's history gives a
+generation's chunks distinct ordinals; the one statement that can leave equal ones is `001.sql`'s
+`ADD COLUMN … DEFAULT 0` on a table older than the repository, which would leave them at ordinal 0. Through the
+same wrapper; restart counts zero before and after; one session of ours at the end (the checking one).
+
+| File | What | Answer |
+|---|---|---|
+| `34-chunk-relations` | `ch_chunks` and its two `(generation, …)` indexes, from the catalogue | `ch_chunks_order` on `(generation, ordinal)`: **not unique**, 1.31 GB; `ch_chunks_generation_identity` on `(generation, id)`: unique, 1.29 GB; the table's main relation 22.1 GB (of the 130 GiB that reading `02` gives for the table with what is stored out of line), 2,675,732 of its 2,685,534 pages all-visible; about 18.9 million rows by the catalogue's estimate |
+| `35-equal-ordinals-plan` | the plan only of the count of `(generation, ordinal)` pairs held by more than one chunk | an index-only pass over all of `ch_chunks_order`, estimated cost 706,363 |
+| `36-equal-ordinals` | that count | **not obtained**: cancelled by its own 40 s statement timeout (`out/36-equal-ordinals.err`); not repeated |
+| `37-equal-ordinal-zero-plan` | the plan only of the narrower count: generations with more than one chunk at ordinal 0 | an index-only scan with the condition on both columns, estimated cost 26,671 |
+| `38-equal-ordinal-zero` | that count (7.1 s) | **30,502 generations have a chunk at ordinal 0; none has more than one** |
+
+What follows: the one known way to equal ordinals did not happen on this database. That no two chunks of a
+generation share any other ordinal rests on the writers' code, not on a reading.
