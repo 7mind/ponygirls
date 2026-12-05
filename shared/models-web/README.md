@@ -207,11 +207,10 @@ the view is driven into its state (`dev/scenarios.js`); `steps=0` leaves the vie
 stand-in host with the account module beside the view; `window.fetch` is the fake of `dev/fake-server.js`. Answers
 are the mockups' data (`dev/mock/<page>.json`) or named example answers of the plane.
 
-**The example answers** are the plane's own file, proved by its suite byte for byte:
-`shared/model-http/src/test/resources/models-answer-examples.json`. Until that file is on this branch's line the
-harness serves a copy, `dev/fixtures/models-answer-examples.json` (commit `ea8f78e41` of the branch `agent/em-v1`,
-sha256 `fd0619d1f6eb0dd37dfb12b1404762fbecf74258f46be0b51a00d0990b025845`, 21 cases); `dev/serve.mjs` names the file
-in one place.
+**The example answers** exist once, with the plane: `shared/model-http/src/test/resources/models-answer-examples.json`.
+The plane's contract suite proves that file against the plane, byte for byte; this module's suites prove the view
+against the file. The harness serves it by name (`dev/serve.mjs` names it in one place), and it is in the source of
+the check `models-web-browser`, so a change of the examples runs the view's suites again.
 
 `dev/capture.mjs <outDir>` renders the six pages of the mockups at 1440 px under the mockups' shot names, and three
 of them at 390 px and in the dark theme, for a person to look at.

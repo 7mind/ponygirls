@@ -28,7 +28,7 @@ part that imports it as `./models-client.js`, one style sheet; no framework, no 
 | `models.js` | The view: mounts into the outlet, owns the fragment `#models`, renders the three parts from the descriptions, draws SVG from `layoutChart`, holds the controls' state | `installModelsUI({document, window, fetch})` returning `{dispose()}`; its last line installs it with the page's `document`, `window` and `window.fetch`, as `account.js:2131` |
 | `models.css` | The rules of part 2 of `mock.css` (`:39-170` **[K]**), unlayered as `account.css`; tokens and shared components only | – |
 | `README.md` | Host contract, states, verification, as `shared/account-web/README.md` | – |
-| `dev/` | `index.html`, `harness.js`, `harness.css`, `serve.mjs`, `fake-server.js`, `scenarios.js`, `capture.mjs`; `mock/`: the mockups' data as answers, what the six pages show, and the scripts that wrote and compare them (7.3); `fixtures/`: the plane's example answers (A7) | – |
+| `dev/` | `index.html`, `harness.js`, `harness.css`, `serve.mjs`, `fake-server.js`, `scenarios.js`, `capture.mjs`; `mock/`: the mockups' data as answers, what the six pages show, and the scripts that wrote and compare them (7.3); the plane's example answers (A7) are read from the plane's own file, `shared/model-http/src/test/resources/models-answer-examples.json` | – |
 | `tests/` | `models-client.test.mjs`, `census.test.mjs`, `browser.mjs` with `audit.js`, `e2e/view.mjs` | – |
 
 Deliberately not shared with `account-web`, and nothing of it edited:
@@ -502,8 +502,8 @@ its place.
   and line patterns are for a person to look at. Drawn in no mockup: 1024 and 390 px, dark (README, "Not drawn in the
   mockups").
 - The answer's final shape: read from V1's README and example answers at commits `fdd56b75f` and `ea8f78e41` of
-  `agent/em-v1`, which were not on the campaign's line when this was written. The harness serves a copy of the file
-  of `ea8f78e41` (21 cases, sha256 `fd0619d1…5845`) until the line has it.
+  `agent/em-v1`, and since then from the campaign's line: the file of example answers exists once, with the plane
+  (21 cases), and the harness and the check read it there.
 - "Model: Annotation" (O2): the page that draws it is written (the mockups' `chronicle-models-annotation.html`); the
   owner's confirmation had not come.
 - What Haystack, Manure and Blabber answer to a semantic search while a change is worked off, and whether the hold's
