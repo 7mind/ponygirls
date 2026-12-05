@@ -15,9 +15,18 @@ prints its figures and ends 1 when it fails; none loosens its threshold for the 
              even and the odd rows), so in other batches. One process, one GPU.
     packed   A9 (ii): the sampled rows by the trainer's packed encoder, from the token cache (run in the trainer's
              work tree's environment; --trainer-dir names the work tree).
+    wrong    the deliberately wrong computations that show a threshold can fail, on the same sampled rows, by the
+             harness's encoder. For (ii), with the start: every row under the other kind's prefix; every row
+             without a prefix; the 200 longest passages cut at half of their tokens. For (iii), with the teacher:
+             the query rows without the teacher's instruction (a passage takes none).
+    faults   reads the wrong computations, before the real controls are read: each control's own side (the packed
+             encoder's vectors, the teacher array's rows) against a wrong computation and against the vector of
+             the neighbouring row. A fault is seen when the smallest cosine is below the control's threshold.
     report   A9 (ii) to (iv): per width the smallest cosine, the first percentile and the median of each control
-             and of its two computations by one path; a control holds when its smallest cosine is at most twice
-             as far from 1 as that pair's (the plan's rule, fixed before it was measured).
+             and of two computations by one path. (ii) and (iii) hold when the smallest cosine is at least 0.999
+             at every width (the plan's section 12, as amended after a rehearsal on a trial corpus and before any
+             real control was measured); (iv) when its smallest cosine is at most twice as far from 1 as that of
+             the stored vectors against a new embedding of the start's own directory. Refuses before `faults`.
     run      7.3: a finished run: its logged losses and every saved tensor are finite; its steps; its agreement
              report's figures.
 
@@ -42,6 +51,12 @@ SAMPLES = {"ii": (2000, 2000, 200), "iii": (1000, 1000, 100)}
 CORPUS_SAMPLE, CORPUS_LONGEST = 2000, 200
 TOKEN_SAMPLE, TOKEN_LONGEST = 20000, 500
 THRESHOLD_FACTOR = 2.0
+# The threshold of (ii) and (iii), fixed on 2026-12-05 after a rehearsal on a trial corpus and before any real
+# control was measured: another arithmetic (the packed encoder; the batches of the whole table) moved a vector by
+# 0.0004 at most there, a fault of the kinds the controls are for moves it far more (`faults` shows by how much).
+MIN_COSINE = 0.999
+BARELY_SEEN = 0.99
+LONGEST_CUT = 200
 TOKENIZE_BATCH = 4096
 
 
@@ -233,6 +248,85 @@ def packed(arguments):
     print(json.dumps({"rows": {kind: len(rows[kind]) for kind in ("Q", "D")}, "encoder": trainer_arguments.encoder, "max_len": trainer_arguments.max_len}))
 
 
+def cut_at_half(tokenizer, prompt, text):
+    """The text cut where half of the tokens of prompt + text end (never inside the prompt)."""
+    offsets = tokenizer(prompt + text, add_special_tokens=True, return_offsets_mapping=True)["offset_mapping"]
+    end = offsets[len(offsets) // 2][1]
+    return text[:max(0, end - len(prompt))]
+
+
+def wrong(arguments):
+    import numpy
+    import torch
+    import embed
+    student = store.require_data_dir(arguments.student_dir)
+    directory = os.path.join(student, "runs", arguments.name, "control")
+    if os.environ.get("CUDA_VISIBLE_DEVICES", "") in ("", "0") or "," in os.environ["CUDA_VISIBLE_DEVICES"]:
+        raise SystemExit("refused: CUDA_VISIBLE_DEVICES must name one GPU of 1 to 7")
+    torch.backends.cuda.enable_cudnn_sdp(False)
+    encoder = embed.Encoder(arguments.model_path, arguments.family)
+    if encoder.self_check() < embed.SELF_CHECK_MIN_COSINE:
+        raise SystemExit("refused: this path and sentence-transformers disagree")
+    out = {"model": arguments.model, "family": arguments.family, "control": arguments.control, "written": {}}
+
+    def keep(table, fault, texts):
+        numpy.save(os.path.join(directory, "%s.%s.wrong-%s.f16.npy" % (table, arguments.model, fault)), encoder.encode(texts).numpy().astype(numpy.float16))
+        out["written"]["%s %s" % (table, fault)] = len(texts)
+
+    if arguments.control == "ii":
+        queries, passages = table_texts(os.path.join(directory, "ii_Q.jsonl")), table_texts(os.path.join(directory, "ii_D.jsonl"))
+        q_prompt, d_prompt = embed.PROMPTS[(arguments.family, "query")], embed.PROMPTS[(arguments.family, "document")]
+        keep("ii_Q", "other-prefix", [d_prompt + text for text in queries])
+        keep("ii_D", "other-prefix", [q_prompt + text for text in passages])
+        keep("ii_Q", "no-prefix", list(queries))
+        keep("ii_D", "no-prefix", list(passages))
+        counts = [len(ids) for ids in encoder.tokenizer([d_prompt + text for text in passages], add_special_tokens=True)["input_ids"]]
+        longest = sorted(sorted(range(len(passages)), key=lambda index: (-counts[index], index))[:LONGEST_CUT])
+        store.write_json(os.path.join(directory, "ii_D.longest.json"), longest)
+        keep("ii_D", "longest-cut-at-half", [d_prompt + cut_at_half(encoder.tokenizer, d_prompt, passages[index]) for index in longest])
+        out["longest_passages_tokens"] = {"least": min(counts[index] for index in longest), "most": max(counts[index] for index in longest)}
+    else:
+        keep("iii_Q", "no-instruction", table_texts(os.path.join(directory, "iii_Q.jsonl")))
+    store.write_json(os.path.join(directory, "wrong.%s.json" % arguments.model), out)
+    print(json.dumps(out))
+
+
+def faults(arguments):
+    import numpy
+    student = store.require_data_dir(arguments.student_dir)
+    directory = os.path.join(student, "runs", arguments.name, "control")
+
+    def summary_of(values):
+        return dict(summary(values), max=float(values.max()), seen=bool(values.min() < MIN_COSINE), barely_seen=bool(values.min() >= BARELY_SEEN))
+
+    out = {"written_at": utc_now(), "threshold": MIN_COSINE, "ii": {}, "iii": {}}
+    packed_of = {kind: numpy.load(os.path.join(directory, "ii_%s.packed.f16.npy" % kind)) for kind in ("Q", "D")}
+    right = {kind: numpy.load(os.path.join(directory, "ii_%s.start.whole.f16.npy" % kind)) for kind in ("Q", "D")}
+    longest = numpy.asarray(store.read_json(os.path.join(directory, "ii_D.longest.json")))
+    for width in benchmark_eval.WIDTHS:
+        entry = {}
+        for fault in ("other-prefix", "no-prefix"):
+            entry["the text under the other kind's prefix" if fault == "other-prefix" else "the text without a prefix"] = summary_of(numpy.concatenate(
+                [cosines(packed_of[kind], numpy.load(os.path.join(directory, "ii_%s.start.wrong-%s.f16.npy" % (kind, fault))), width) for kind in ("Q", "D")]))
+        entry["the %d longest passages cut at half of their tokens" % LONGEST_CUT] = summary_of(
+            cosines(packed_of["D"][longest], numpy.load(os.path.join(directory, "ii_D.start.wrong-longest-cut-at-half.f16.npy")), width))
+        entry["the vector of the neighbouring row"] = summary_of(numpy.concatenate([cosines(packed_of[kind], numpy.roll(right[kind], 1, axis=0), width) for kind in ("Q", "D")]))
+        out["ii"][str(width)] = entry
+    rows = store.read_json(os.path.join(directory, "iii.rows.json"))
+    teacher = numpy.load(os.path.join(student, arguments.name, "teacher.f16.npy"), mmap_mode="r")
+    width = teacher.shape[1]
+    array = {kind: numpy.asarray(teacher[numpy.asarray(rows[kind])]) for kind in ("Q", "D")}
+    anew = {kind: numpy.load(os.path.join(directory, "iii_%s.reference.whole.f16.npy" % kind)) for kind in ("Q", "D")}
+    out["iii"][str(width)] = {
+        "the teacher's vector of the neighbouring row": summary_of(numpy.concatenate([cosines(array[kind], numpy.roll(anew[kind], 1, axis=0), width) for kind in ("Q", "D")])),
+        "the query without the teacher's instruction": summary_of(cosines(array["Q"], numpy.load(os.path.join(directory, "iii_Q.reference.wrong-no-instruction.f16.npy")), width))}
+    out["every_fault_is_seen"] = all(entry["seen"] for control in (out["ii"], out["iii"]) for at_width in control.values() for entry in at_width.values())
+    out["faults_barely_seen"] = sorted({"%s: %s at %s" % (control, name, at) for control in ("ii", "iii") for at, at_width in out[control].items() for name, entry in at_width.items() if entry["barely_seen"]})
+    store.write_json(os.path.join(directory, "faults.json"), out)
+    print(json.dumps(out, indent=1))
+    sys.exit(0 if out["every_fault_is_seen"] else 1)
+
+
 def cosines(one, other, width):
     """The cosines, row by row, of two arrays of vectors cut to their first `width` coordinates."""
     import numpy
@@ -246,9 +340,14 @@ def summary(values):
 
 
 def holds(figure_min, pair_min):
-    """The plan's threshold (A9): a control's smallest cosine is at most twice as far from 1 as the smallest cosine
-    of two computations of the same rows by one path."""
+    """The threshold of (iv): a control's smallest cosine is at most twice as far from 1 as the smallest cosine of
+    two computations of the same rows by one path."""
     return (1.0 - figure_min) <= THRESHOLD_FACTOR * (1.0 - pair_min) and not math.isnan(figure_min)
+
+
+def holds_absolutely(figure_min):
+    """The threshold of (ii) and (iii): the smallest cosine is at least MIN_COSINE."""
+    return figure_min >= MIN_COSINE and not math.isnan(figure_min)
 
 
 def report(arguments):
@@ -259,13 +358,16 @@ def report(arguments):
     def load(table, model, form):
         return numpy.load(os.path.join(directory, "%s.%s.%s.f16.npy" % (table, model, form)))
 
-    out = {"written_at": utc_now(), "threshold": "1 - smallest cosine <= %.0f x (1 - smallest cosine of two computations by one path)" % THRESHOLD_FACTOR, "controls": {}}
+    if not os.path.exists(os.path.join(directory, "faults.json")):
+        raise SystemExit("refused: the wrong computations are read first (faults)")
+    out = {"written_at": utc_now(), "thresholds": {"ii and iii": "the smallest cosine is at least %s at every width" % MIN_COSINE,
+                                                   "iv": "1 - smallest cosine <= %.0f x (1 - smallest cosine of two computations by one path)" % THRESHOLD_FACTOR}, "controls": {}}
     # (ii) the trainer's packed encoder against the harness, the start's weights.
     figures = {}
     for width in benchmark_eval.WIDTHS:
         pair = numpy.concatenate([cosines(load("ii_" + kind, "start", "whole"), load("ii_" + kind, "start", "halves"), width) for kind in ("Q", "D")])
         figure = numpy.concatenate([cosines(numpy.load(os.path.join(directory, "ii_%s.packed.f16.npy" % kind)), load("ii_" + kind, "start", "whole"), width) for kind in ("Q", "D")])
-        figures[str(width)] = {"control": summary(figure), "two_computations_by_one_path": summary(pair), "holds": holds(float(figure.min()), float(pair.min()))}
+        figures[str(width)] = {"control": summary(figure), "two_computations_by_one_path": summary(pair), "holds": holds_absolutely(float(figure.min()))}
     out["controls"]["ii, the packed encoder against the harness"] = figures
     # (iii) the teacher array's rows against teacher vectors computed anew.
     rows = store.read_json(os.path.join(directory, "iii.rows.json"))
@@ -274,7 +376,7 @@ def report(arguments):
     pair = numpy.concatenate([cosines(load("iii_" + kind, "reference", "whole"), load("iii_" + kind, "reference", "halves"), width) for kind in ("Q", "D")])
     figure = numpy.concatenate([cosines(numpy.asarray(teacher[numpy.asarray(rows[kind])]), load("iii_" + kind, "reference", "whole"), width) for kind in ("Q", "D")])
     out["controls"]["iii, the teacher array against vectors computed anew"] = {str(width): {"control": summary(figure), "two_computations_by_one_path": summary(pair),
-                                                                                            "holds": holds(float(figure.min()), float(pair.min()))}}
+                                                                                            "holds": holds_absolutely(float(figure.min()))}}
     # (iv) the delivered zero-step directory as the harness loads it, against the benchmark's stored vectors of the start.
     pieces = numpy.asarray(store.read_json(os.path.join(directory, "iv.rows.json"))["D"])
     stored = numpy.asarray(numpy.load(os.path.join(data, "runs", "tuning", "vectors", "student", "chronicle", "texts.f16.npy"), mmap_mode="r")[pieces])
@@ -338,6 +440,16 @@ def main():
     five.add_argument("--name", required=True)
     five.add_argument("--trainer-dir", required=True, help="the trainer's work tree")
     five.add_argument("--flags", required=True, help="a JSON list: the trainer's flags, with --epochs 0")
+    wrongly = commands.add_parser("wrong")
+    wrongly.add_argument("--student-dir", required=True)
+    wrongly.add_argument("--name", required=True)
+    wrongly.add_argument("--model", required=True, help="start (control ii) or reference (control iii)")
+    wrongly.add_argument("--model-path", required=True)
+    wrongly.add_argument("--family", required=True, choices=["gemma", "reference"])
+    wrongly.add_argument("--control", required=True, choices=["ii", "iii"])
+    read_faults = commands.add_parser("faults")
+    read_faults.add_argument("--student-dir", required=True)
+    read_faults.add_argument("--name", required=True)
     six = commands.add_parser("report")
     six.add_argument("--data-dir", required=True)
     six.add_argument("--student-dir", required=True)
@@ -346,7 +458,8 @@ def main():
     seven.add_argument("--student-dir", required=True)
     seven.add_argument("--run", required=True)
     arguments = parser.parse_args()
-    {"tokens": tokens, "zero": zero, "sample": sample, "vectors": vectors, "packed": packed, "report": report, "run": run}[arguments.command](arguments)
+    {"tokens": tokens, "zero": zero, "sample": sample, "vectors": vectors, "packed": packed, "wrong": wrong, "faults": faults, "report": report,
+     "run": run}[arguments.command](arguments)
 
 
 if __name__ == "__main__":

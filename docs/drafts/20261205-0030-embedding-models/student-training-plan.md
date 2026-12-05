@@ -635,10 +635,11 @@ longest, embedded from the delivered form of (i)'s directory, against the benchm
 start. The figure of (ii) to (iv) is the smallest cosine (the first percentile and the median are given beside).
 Its threshold comes from two computations of the same rows by one path (the harness's, in other batches; for (iv)
 the stored vectors and a new embedding of the start's own directory), measured first on the same sample:
-**[D]** the figure may be at most twice as far from 1 as that pair's smallest cosine. A bare "not below it" fails
-half of the time when the two paths agree, both being draws of one noise. The reproduction of the October figures
-over the whole corpus is dropped: with (i) it repeats one checkpoint. 7.3 is corrected in place; each run's check
-adds that every saved tensor is finite. A failed control stops the unit with what it showed.
+**[D]** the figure may be at most twice as far from 1 as that pair's smallest cosine (amended for (ii) and (iii):
+12.6). A bare "not below it" fails half of the time when the two paths agree, both being draws of one noise. The
+reproduction of the October figures over the whole corpus is dropped: with (i) it repeats one checkpoint. 7.3 is
+corrected in place; each run's check adds that every saved tensor is finite. A failed control stops the unit with
+what it showed.
 
 **A10. What the figures are of** (the reports' words; `student_serving.py`, written in stage 3 on the campaign's
 line that holds unit U2's correction). "What passes means" says: offline, on the benchmark's sample of the
@@ -678,7 +679,7 @@ shorten the choice. Section 8's order of cuts is withdrawn.
 | `student_sessions.py` | `scan`, `list`, `keep` (A1, A5) |
 | `student_queries.py` | the writer of the training queries (3.4; A3's training side) |
 | `student_corpus.py` | the pool, the builder's table, `check` (A8); the harness's tables, and its vectors as the merge's shards (3.5) |
-| `student_controls.py` | 7.1; A9 (i) to (iv); each run's checks (7.3) |
+| `student_controls.py` | 7.1; A9 (i) to (iv) and the wrong computations of 12.6; each run's checks (7.3) |
 | `student_deliver.py` | the delivered form of a run's directory and the SHA-256 of every file of it (ruling 6; A4) |
 | `student_runs.py` | the reserved run of a run: the same tables, candidates in the reserved corpus (A5) |
 | `student_rule.py` | `graded` (A7); the conditions on both intervals, eligibility, the choice and its record (section 5; A11, A12); the shares by reserved and other families (A5) |
@@ -707,3 +708,29 @@ commit, before stage 1 and **before any student was trained or scored**; none ch
 4. **3.3**: L's mask is of the positive's group, not of its family: a text of several families is a group of its
    own and can be a negative for a query of one of its own families (`student_data.group_of`). The share of the
    pool that such texts are is given with stage 1's counts.
+
+### 12.6 A9, the threshold, amended 2026-12-05 after a rehearsal on the trial corpus
+
+Stage 1's whole chain was rehearsed on a trial corpus of 100 of the kept sessions (10,970 queries, 29,982
+passages) before any real control ran **[R]**. There 7.1 held (none of 20,344 rows differed; N's own check: none
+of 20,302), (i) held (413 of 413 tensors equal) and (iv)'s two sides were equal to the bit. But the pair that was
+to give the threshold of (ii) and (iii), the sample embedded whole and again in two halves, is nearly one
+computation: its smallest cosine was 0.99991 for the start and 1.00000 for the teacher. The controls themselves
+gave 0.99964 for (ii) at 768 (0.99964, 0.99971 and 0.99975 at 512, 256 and 128; first percentile 0.99987, median
+0.99994; the toy of section 2 gave the same 0.99964) and 0.99981 for (iii) (first percentile 0.99986, median
+1.00000). Two computations by one path do not show what another arithmetic adds: the packed encoder's, or the
+batches of the whole table. At twice the pair's distance both controls would have failed with nothing wrong.
+
+**The coordinator's ruling, fixed on the trial corpus's figures before any real control was measured:**
+
+1. (ii) and (iii) hold when **the smallest cosine is at least 0.999 at every width**. The same-path pair is
+   reported beside it and is no threshold. (i) and (iv) stay as written (in the rehearsal (iv) was equal to the
+   bit); 7.1 stays.
+2. Since 0.999 is not derived from a measured noise, the controls are **shown able to fail** on the same sampled
+   rows, before the real controls are read (`student_controls.py wrong`, `faults`). For (ii), the packed encoder's
+   vectors against the harness's vectors of: the text under the other kind's prefix; the text without a prefix;
+   the 200 longest passages cut at half of their tokens; the neighbouring row. For (iii), the array's rows against
+   the teacher's vector of the neighbouring row, and of the query without the teacher's instruction (a passage
+   takes none). Each smallest cosine must be below 0.999; a fault that is not below 0.99 is named as barely seen.
+3. A real control below its threshold stops the unit with what it showed. No threshold is moved after a real
+   control has been read. The real figures and the wrong computations' figures are given with stage 1's counts.
