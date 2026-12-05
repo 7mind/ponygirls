@@ -70,8 +70,9 @@ export interface SemanticSearch {
 ### Embedding in the background: `step`
 
 - A step does, in this order and within its budget: learn and adopt the manifest if that is still to do; embed
-  chunks that have no vector; let the graph take in stored vectors; save the graph when its rule says so; remove
-  the vectors of other spaces when the rule above allows.
+  chunks that have no vector; let the graph take in stored vectors; remove the vectors of other spaces when the
+  rule above allows. The graph lives in memory only (unit S2b2 as landed): it is built again from the stored
+  vectors by these steps after every start, and until it holds them all, a page says what it lacks.
 - **At most one request to the embedding service per step**, of at most a named number of chunks. The consumer
   calls `step` again; the report says whether anything is left to do and when the next attempt is allowed.
 - **The text of a chunk comes from the consumer** (`TextSource`), because the index stores none. The text given
@@ -109,7 +110,7 @@ export interface SemanticSearch {
 - `status()` tells, without any request: whether a service is configured; the adopted manifest and its space;
   how many chunks the index has, how many have a vector, how many the graph holds, how many are unavailable; the
   last failure and the time of the next attempt; whether this object holds, and why.
-- `close()` saves the graph and closes it.
+- `close()` closes the graph; nothing of it is kept.
 
 ## What the tests must show
 
