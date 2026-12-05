@@ -67,7 +67,7 @@ const outcome = (messages, result) => ({ thoughts: thoughtsOf(result), copies: m
 const stripped = (branch, messages) => outcome(messages, strip(branch, messages));
 const strippedIn = (manager) => stripped(manager.getBranch(), requestOf(manager));
 
-test("without an edit, a compaction or a report nothing is touched", () => {
+test("without an edit or a compaction nothing is touched", () => {
   const s = session();
   s.user("first"); s.answer(thinking("a"), call("one")); s.result("one"); s.answer(thinking("b"), text("done"));
   s.user("second"); s.answer(redacted("c"), text("done"));
@@ -88,6 +88,18 @@ test("an edit of a message before an answer of a finished turn takes the answer'
   const result = strip(s.manager.getBranch(), messages);
   assert.deepEqual(outcome(messages, result), { thoughts: ["of the edited answer", "last answer"], copies: [3] });
   assert.deepEqual(result[3], { ...s.manager.getEntry(stale).message, content: [text("prose"), call("two")] }, "the other blocks in their order, every other property as it was");
+});
+
+test("an edit that replaces a message's content by a string, or leaves the message out, counts like any other", () => {
+  // The answer's position in the request: after the edited message, or first when that message is left out.
+  for (const [replacement, position] of [[{ content: "replaced" }, 1], [null, 0]]) {
+    const s = session();
+    const target = s.user("first"); s.answer(thinking("after the edited message"), text("done"));
+    s.user("second"); s.answer(text("done"));
+    assert.deepEqual(strippedIn(s.manager), { thoughts: ["after the edited message"], copies: [] }, "the control: nothing is stale yet");
+    s.manager.appendContextEdit(target, replacement);
+    assert.deepEqual(strippedIn(s.manager), { thoughts: [], copies: [position] }, JSON.stringify(replacement));
+  }
 });
 
 test("the turn in progress and the last answer keep their thinking blocks, stale or not", () => {
@@ -130,37 +142,22 @@ test("a compaction makes the answers before it stale, not those after it", () =>
   assert.deepEqual(strippedIn(s.manager), { thoughts: ["after the compaction"], copies: [2] });
 });
 
-test("a reported drop makes every answer up to the reporting one stale; another diagnostic has no effect", () => {
+test("the API's report of a dropped thinking block makes no answer stale: the answer that carries it, the answers before it and those after it keep their blocks", () => {
   const s = session();
   s.user("first"); s.answer(thinking("before the report"), text("done"));
   s.user("second"); s.answerWith({ diagnostics: [report("another change", DROPPED)] }, thinking("with the report"), text("done"));
-  assert.deepEqual(strippedIn(s.manager).thoughts, ["with the report"], "the reporting answer is the turn in progress");
   s.user("third"); s.answer(thinking("after the report"), text("done"));
   s.user("fourth"); s.answer(text("last"));
-  assert.deepEqual(strippedIn(s.manager).thoughts, ["after the report"]);
-
-  const withoutEffect = {
-    "a report of other changes only": [report("another change")],
-    "a report with an empty list": [report()],
-    "a diagnostic of another type": [{ ...report(DROPPED), type: "openai_input_transformations" }],
-  };
-  for (const [name, diagnostics] of Object.entries(withoutEffect)) {
-    const other = session();
-    other.user("first"); other.answer(thinking("earlier"), text("done"));
-    other.user("second"); other.answerWith({ diagnostics }, thinking("with the diagnostic"), text("done"));
-    other.user("third"); other.answer(text("last"));
-    assert.deepEqual(strippedIn(other.manager), { thoughts: ["earlier", "with the diagnostic"], copies: [] }, name);
-  }
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["before the report", "with the report", "after the report"], copies: [] });
 });
 
-test("an answer of another api is never touched, and its report counts for nothing", () => {
+test("an answer of another api is never touched", () => {
   const s = session();
   s.user("first"); s.answer(thinking("before the target"), call("one")); const target = s.result("one");
-  s.answerWith({ api: OTHER_API, diagnostics: [report(DROPPED)] }, thinking("of another api"), text("done"));
+  s.answerWith({ api: OTHER_API }, thinking("of another api"), text("done"));
   s.answer(thinking("stale"), text("done"));
   s.user("second"); s.answer(text("last"));
   s.edit(target);
-  // Were the other api's report counted, the answer before it would be stale as well.
   assert.deepEqual(strippedIn(s.manager).thoughts, ["before the target", "of another api"]);
 
   // The last answer of a request is its last assistant message, of whatever api.
@@ -215,54 +212,63 @@ test("a turn begins at a message of any role but assistant, toolResult and syste
 });
 
 test("malformed session data is left alone and throws nothing", () => {
-  // Stale by an edit: the control loses its block.
-  const edited = session();
-  edited.user("first"); edited.answer(call("one")); const target = edited.result("one");
-  const stamp = edited.manager.getEntry(edited.answer(thinking("stale"), text("done"))).message.timestamp;
-  edited.user("second"); edited.answer(text("last"));
-  edited.edit(target);
-  const inRequest = (messages) => messages.find((message) => isObject(message) && message.timestamp === stamp);
-  const inBranch = (branch) => branch.find((entry) => entry.type === "message" && entry.message.timestamp === stamp);
-  const damaged = (damage) => {
-    // A damaged branch is a copy, as a session read again from its file is: the session's own entries stay sound.
-    const branch = structuredClone(edited.manager.getBranch()); const messages = requestOf(edited.manager);
-    damage(messages, branch);
-    return stripped(branch, messages);
-  };
-  assert.deepEqual(damaged(() => {}).thoughts, [], "the control");
-  const untouched = {
-    "a content that is a string": (messages) => { inRequest(messages).content = "prose"; },
-    "a content that is null": (messages) => { inRequest(messages).content = null; },
-    "a content that is an object": (messages) => { inRequest(messages).content = thinking("no list"); },
-    "an answer without a timestamp": (messages) => { delete inRequest(messages).timestamp; },
-    "an answer whose timestamp is a string": (messages) => { inRequest(messages).timestamp = String(stamp); },
-    "an entry without a timestamp": (_messages, branch) => { delete inBranch(branch).message.timestamp; },
-    "an entry whose timestamp is a string": (_messages, branch) => { inBranch(branch).message.timestamp = String(stamp); },
-    "an entry whose message is null": (_messages, branch) => { inBranch(branch).message = null; },
-    "an answer and its entry without a timestamp": (messages, branch) => { delete inBranch(branch).message.timestamp; delete inRequest(messages).timestamp; },
-    "an answer and its entry with one string as timestamp": (messages, branch) => { inBranch(branch).message.timestamp = String(stamp); inRequest(messages).timestamp = String(stamp); },
-  };
-  for (const [name, damage] of Object.entries(untouched)) assert.deepEqual(damaged(damage).copies, [], name);
-  // What is no thinking block stays where it is, whatever it is.
-  const messages = requestOf(edited.manager);
-  inRequest(messages).content = [null, thinking("stale"), "prose", 7, text("done")];
-  messages.push(null);
-  assert.deepEqual(inRequest(strip(edited.manager.getBranch(), messages)).content, [null, "prose", 7, text("done")]);
-
-  // Stale by a report only: a diagnostic of another shape reports nothing.
-  const reported = (diagnostics) => {
+  // An answer of a finished turn that an edit makes stale, and one that a compaction does: the control loses its block.
+  for (const cause of ["an edit", "a compaction"]) {
     const s = session();
-    s.user("first"); s.answer(thinking("earlier"), text("done"));
-    s.user("second"); s.answerWith({ diagnostics }, text("done"));
-    s.user("third"); s.answer(text("last"));
-    return strippedIn(s.manager).thoughts;
+    const first = s.user("first"); s.answer(call("one")); const target = s.result("one");
+    const stamp = s.manager.getEntry(s.answer(thinking("stale"), text("done"))).message.timestamp;
+    s.user("second"); s.answer(text("last"));
+    if (cause === "an edit") s.edit(target); else s.manager.appendCompaction("a summary", first, 1000);
+    const inRequest = (messages) => messages.find((message) => isObject(message) && message.timestamp === stamp);
+    const inBranch = (branch) => branch.find((entry) => entry.type === "message" && entry.message.timestamp === stamp);
+    const damaged = (damage) => {
+      // A damaged branch is a copy, as a session read again from its file is: the session's own entries stay sound.
+      const branch = structuredClone(s.manager.getBranch()); const messages = requestOf(s.manager);
+      damage(messages, branch);
+      return stripped(branch, messages);
+    };
+    assert.deepEqual(damaged(() => {}).thoughts, [], `the control, stale by ${cause}`);
+    const untouched = {
+      "a content that is a string": (messages) => { inRequest(messages).content = "prose"; },
+      "a content that is null": (messages) => { inRequest(messages).content = null; },
+      "a content that is an object": (messages) => { inRequest(messages).content = thinking("no list"); },
+      "an answer without a timestamp": (messages) => { delete inRequest(messages).timestamp; },
+      "an answer whose timestamp is a string": (messages) => { inRequest(messages).timestamp = String(stamp); },
+      "an entry without a timestamp": (_messages, branch) => { delete inBranch(branch).message.timestamp; },
+      "an entry whose timestamp is a string": (_messages, branch) => { inBranch(branch).message.timestamp = String(stamp); },
+      "an entry whose message is null": (_messages, branch) => { inBranch(branch).message = null; },
+      "an answer and its entry without a timestamp": (messages, branch) => { delete inBranch(branch).message.timestamp; delete inRequest(messages).timestamp; },
+      "an answer and its entry with one string as timestamp": (messages, branch) => { inBranch(branch).message.timestamp = String(stamp); inRequest(messages).timestamp = String(stamp); },
+    };
+    for (const [name, damage] of Object.entries(untouched)) assert.deepEqual(damaged(damage).copies, [], `${name}, stale by ${cause}`);
+    // What is no thinking block stays where it is, whatever it is.
+    const messages = requestOf(s.manager);
+    inRequest(messages).content = [null, thinking("stale"), "prose", 7, text("done")];
+    messages.push(null);
+    assert.deepEqual(inRequest(strip(s.manager.getBranch(), messages)).content, [null, "prose", 7, text("done")], `stale by ${cause}`);
+  }
+
+  // Diagnostics are not read, whatever their shape, the API's report of a dropped block among them: with them on
+  // every answer nothing is thrown, and an edit and a compaction take what they take without them.
+  const diagnosed = (overrides) => {
+    const s = session();
+    const answer = (...content) => s.answerWith(overrides, ...content);
+    const first = s.user("first"); answer(thinking("before the compaction"), text("done"));
+    s.manager.appendCompaction("a summary", first, 1000);
+    s.user("second"); answer(thinking("before the target"), call("one")); const target = s.result("one"); answer(thinking("after the target"), text("done"));
+    s.edit(target);
+    s.user("third"); answer(thinking("after the edit"), text("done"));
+    s.user("fourth"); answer(text("last"));
+    return strippedIn(s.manager);
   };
-  assert.deepEqual(reported([report(DROPPED)]), [], "the control");
-  const shapes = ["a string", 7, {}, [null], [DROPPED], [7], [{ type: REPORT }], [{ type: REPORT, details: null }], [{ type: REPORT, details: DROPPED }],
+  const withoutDiagnostics = { thoughts: ["before the target", "after the edit"], copies: [2, 6] };
+  assert.deepEqual(diagnosed({}), withoutDiagnostics, "the control, without diagnostics");
+  const shapes = [[report(DROPPED)], [report("another change", DROPPED)], [report("another change")], [report()], [{ ...report(DROPPED), type: "openai_input_transformations" }],
+    "a string", 7, {}, [null], [DROPPED], [7], [{ type: REPORT }], [{ type: REPORT, details: null }], [{ type: REPORT, details: DROPPED }],
     [{ type: REPORT, details: {} }], [{ type: REPORT, details: { transformations: null } }], [{ type: REPORT, details: { transformations: DROPPED } }],
     [{ type: REPORT, details: { transformations: { type: DROPPED } } }], [{ type: REPORT, details: { transformations: [null, DROPPED, 7, {}, { type: null }, [{ type: DROPPED }]] } }],
     [{ details: { transformations: [{ type: DROPPED }] } }]];
-  for (const diagnostics of shapes) assert.deepEqual(reported(diagnostics), ["earlier"], JSON.stringify(diagnostics));
+  for (const diagnostics of shapes) assert.deepEqual(diagnosed({ diagnostics }), withoutDiagnostics, JSON.stringify(diagnostics));
 });
 
 test("one walk reads each entry once, from the end of the branch to the entry the latest compaction keeps first, or to the root when the branch has no such entry", () => {
@@ -277,9 +283,9 @@ test("one walk reads each entry once, from the end of the branch to the entry th
     s.manager.appendCompaction("an earlier summary", early, 1000);
     s.user("second"); const answer = s.answer(thinking("kept by the compaction"), text("done"));
     s.manager.appendCompaction("a summary", firstKept(answer), 1000);
-    s.user("third"); s.answerWith({ timestamp: 900 }, thinking("namesake of a summarised answer"), text("done"));
-    s.answerWith({ diagnostics: [report(DROPPED)] }, thinking("with a report"), text("done"));
-    s.user("fourth"); s.answer(thinking("after the report"), text("done"));
+    const third = s.user("third"); s.answerWith({ timestamp: 900 }, thinking("namesake of a summarised answer"), text("done"));
+    s.edit(third);
+    s.user("fourth"); s.answer(thinking("after the edit of the third prompt"), text("done"));
     s.user("fifth"); s.answer(text("last"));
     s.edit(early);
     const reads = [];
@@ -290,14 +296,15 @@ test("one walk reads each entry once, from the end of the branch to the entry th
   const whole = (messages) => messages;
   const down = (from, to) => Array.from({ length: from - to + 1 }, (_, step) => from - step);
   // Kept from an answer: it is the last entry read, and stale by the compaction after it. The six entries before it,
-  // an edit and an earlier compaction among them, are not read: the earlier answer of the same timestamp is none of
-  // the walked part, and the last edit's target neither, so that edit counts for nothing.
+  // an edit and an earlier compaction among them, are not read. The earlier answer of the same timestamp is none of
+  // the walked part: its namesake is found, and is stale by the edit of the third prompt. The last edit's target is
+  // none of it either: that edit counts for nothing.
   const kept = walk((answer) => answer, whole);
-  assert.deepEqual(kept.types, ["message", "message", "message", "context_edit", "compaction", "message", "message", "compaction", "message", "message", "message", "message", "message", "message", "message", "context_edit"]);
-  assert.deepEqual([kept.thoughts, kept.reads], [["after the report"], down(15, 6)]);
+  assert.deepEqual(kept.types, ["message", "message", "message", "context_edit", "compaction", "message", "message", "compaction", "message", "message", "context_edit", "message", "message", "message", "message", "context_edit"]);
+  assert.deepEqual([kept.thoughts, kept.reads], [["after the edit of the third prompt"], down(15, 6)]);
   // A compaction that keeps nothing names itself (pi's form of it): the walk ends there.
   const nothingKept = walk(() => null, whole);
-  assert.deepEqual([nothingKept.thoughts, nothingKept.reads], [["after the report"], down(15, 7)]);
+  assert.deepEqual([nothingKept.thoughts, nothingKept.reads], [["after the edit of the third prompt"], down(15, 7)]);
   // No entry of that id: the whole branch is walked, past the earlier compaction and what it names, and has the
   // namesake and the last edit's target.
   const all = walk(() => "no such entry", whole);
@@ -382,8 +389,6 @@ function expectedOf(branch, messages, decided) {
   const part = branch.slice(Math.max(0, keptAt));
   const messageAt = new Map(part.flatMap((entry, index) => entry.type === "message" ? [[entry.id, index]] : []));
   const isAnswer = (entry) => entry.type === "message" && entry.message.role === "assistant";
-  const reports = (entry) => isAnswer(entry) && entry.message.api === ANTHROPIC && Array.isArray(entry.message.diagnostics) &&
-    entry.message.diagnostics.some((diagnostic) => diagnostic.type === REPORT && diagnostic.details.transformations.some((item) => item.type === DROPPED));
   // What pi sends as a thinking block, and what it sends of an answer whatever becomes of those.
   const sentThinking = (item) => item.type === "thinking" && (item.redacted === true || (typeof item.thinkingSignature === "string" && item.thinkingSignature.trim() !== ""));
   const sentBesides = (item) => item.type === "toolCall" || (item.type === "text" && item.text.trim() !== "");
@@ -396,12 +401,11 @@ function expectedOf(branch, messages, decided) {
     const edits = after.filter((entry) => entry.type === "context_edit");
     const edited = edits.some((entry) => messageAt.has(entry.targetId) && messageAt.get(entry.targetId) < at);
     const compacted = after.some((entry) => entry.type === "compaction");
-    const reported = reports(own[0]) || after.some(reports);
-    if (!edited && !compacted && !reported) { decided(edits.length > 0 ? "edits that count for nothing" : "nothing after it"); return message; }
+    if (!edited && !compacted) { decided(edits.length > 0 ? "edits that count for nothing" : "nothing after it"); return message; }
     if (index > boundary) { decided("the turn in progress"); return message; }
     if (index === lastAnswer) { decided("the last answer"); return message; }
     if (!message.content.some(sentBesides)) { decided("neither a tool call nor text would be left"); return message; }
-    decided(edited && !compacted && !reported ? "an edit alone" : compacted && !edited && !reported ? "a compaction alone" : reported && !edited && !compacted ? "a report alone" : "several causes");
+    decided(!compacted ? "an edit alone" : !edited ? "a compaction alone" : "an edit and a compaction");
     if (message.content.some((item) => item.type === "thinking" && !sentThinking(item))) decided("an unsigned item stays");
     return { ...message, content: message.content.filter((item) => !sentThinking(item)) };
   });
@@ -416,7 +420,8 @@ for (const seed of [1, 2, 3, 4, 5, 6]) test(`a generated session (seed ${seed}) 
   const steps = [
     [0.20, () => manager.appendMessage({ role: "user", content: `prompt ${++serial}`, timestamp: ++clock })],
     [0.36, () => {
-      // Now and then an answer has the timestamp of a recent one, another api, or a diagnostic.
+      // Now and then an answer has the timestamp of a recent one, another api, or a diagnostic. Two of the five are
+      // the API's report of a dropped block: the scan reads none, so a function that read them would differ from it.
       const timestamp = stamps.length > 0 && random() < 0.05 ? pick(stamps.slice(-8)) : ++clock;
       stamps.push(timestamp);
       const diagnostics = pick([[report(DROPPED)], [report("another change", DROPPED)], [report("another change")], [report()], [{ ...report(DROPPED), type: "openai_input_transformations" }]]);
@@ -461,6 +466,6 @@ for (const seed of [1, 2, 3, 4, 5, 6]) test(`a generated session (seed ${seed}) 
     }
   }
   // The generated session reached what it is meant to cover.
-  const expectedDecisions = ["a shared timestamp", "nothing after it", "edits that count for nothing", "the turn in progress", "the last answer", "neither a tool call nor text would be left", "an edit alone", "a compaction alone", "a report alone", "several causes", "an unsigned item stays"];
+  const expectedDecisions = ["a shared timestamp", "nothing after it", "edits that count for nothing", "the turn in progress", "the last answer", "neither a tool call nor text would be left", "an edit alone", "a compaction alone", "an edit and a compaction", "an unsigned item stays"];
   assert.deepEqual(expectedDecisions.filter((what) => !decisions.has(what)), [], JSON.stringify([...decisions]));
 });
