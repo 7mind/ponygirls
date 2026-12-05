@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ModelRuntime, ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai';
-import { HistorianWorker, MAX_OUTPUT_TOKENS, OBJECTIVE, OBJECTIVE_VERSION, REASONING_RESERVE_TOKENS } from '../src/worker.ts';
+import { ANSWER_ROOM_TOKENS, HistorianWorker, OBJECTIVE, OBJECTIVE_VERSION, WORKER_DEADLINE_MS } from '../src/worker.ts';
 import { evidenceFromEntry } from '../src/evidence.ts';
 import { WorkerFailure } from '../src/attempt.ts';
-import { MAX_OUTPUT_CHARS, MAX_THINKING_CHARS } from '../src/model.ts';
+import { MAX_OUTPUT_CHARS } from '../src/model.ts';
 
 const usage = { input: 100, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 102, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const config = { provider: 'historian-fixture', id: 'scripted', thinking: 'off' };
@@ -145,78 +147,90 @@ test('cancellation fences retry until an uncooperative provider actually drains'
   assert.equal(f.contexts.length, 2);
 });
 
-const ANSWER_TOKENS = 8192;
-const TRUNCATING_BELOW_TOKENS = 12000;
-const THINKING_CHARS = 60000;
-/** A reasoning answer that needs room beyond the answer itself; a smaller limit cuts it, as the provider does. */
-const reasoned = options => options.maxTokens < TRUNCATING_BELOW_TOKENS ? { content: [{ type: 'text', text: '{"propo' }], stopReason: 'length' }
-  : { content: [{ type: 'thinking', thinking: 'r'.repeat(THINKING_CHARS) }, { type: 'text', text: '{"proposals":[]}' }], stopReason: 'stop' };
-async function budgetFixture(t, model, reply) {
-  const dir = mkdtempSync(join(tmpdir(), 'historian-worker-budget-'));
+const EMPTY_ANSWER = '{"proposals":[]}';
+const MODEL_MAX_TOKENS = 32768;
+const reasoningModel = { id: config.id, name: 'Scripted', reasoning: true, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: MODEL_MAX_TOKENS };
+const failureCode = running => running.then(() => null, error => error instanceof WorkerFailure ? error.code : assert.fail(error));
+async function registryFixture(t, provider) {
+  const dir = mkdtempSync(join(tmpdir(), 'historian-worker-limit-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+  runtime.registerProvider(config.provider, { api: 'openai-completions', apiKey: 'synthetic-only', ...provider });
+  const worker = new HistorianWorker(new ModelRegistry(runtime));
+  return thinking => worker.run(batch, [], { ...config, thinking }, '', new AbortController().signal);
+}
+/** The SDK's own openai-completions adapter against a loopback server; each request body is recorded and answered with the next finish reason. */
+async function wireFixture(t) {
+  const requests = [], finishReasons = [];
+  const server = createServer(async (req, res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    requests.push({ method: req.method, url: req.url, body: JSON.parse(body) });
+    const chunk = (delta, finishReason) => `data: ${JSON.stringify({ id: 'chatcmpl-synthetic', object: 'chat.completion.chunk', created: 1, model: config.id,
+      choices: [{ index: 0, delta, finish_reason: finishReason }], usage: { prompt_tokens: 100, completion_tokens: 2, total_tokens: 102 } })}\n\n`;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end(`${chunk({ role: 'assistant', content: EMPTY_ANSWER }, null)}${chunk({}, finishReasons.shift())}data: [DONE]\n\n`);
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const run = await registryFixture(t, { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, models: [{ ...reasoningModel, compat: { maxTokensField: 'max_tokens' } }] });
+  return { run, requests, finishReasons };
+}
+/** A scripted provider that records the output limit it is handed and streams the reply of `reply()`. */
+async function scriptedFixture(t, model, reply) {
   const limits = [], signals = [];
-  runtime.registerProvider(config.provider, { api: 'openai-completions', apiKey: 'synthetic-only', baseUrl: 'http://fixture.invalid',
-    models: [{ id: config.id, name: 'Scripted', reasoning: true, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 32768, ...model }],
+  const run = await registryFixture(t, { baseUrl: 'http://fixture.invalid', models: [{ ...reasoningModel, ...model }],
     streamSimple(selected, _context, options) {
       limits.push(options.maxTokens); signals.push(options.signal);
-      const { content, stopReason } = reply(options);
       const stream = createAssistantMessageEventStream();
       queueMicrotask(() => {
-        const message = { role: 'assistant', content, api: selected.api, provider: selected.provider, model: selected.id, usage, stopReason, timestamp: Date.now() };
-        stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: stopReason, message }); stream.end();
+        const message = { role: 'assistant', content: reply(), api: selected.api, provider: selected.provider, model: selected.id, usage, stopReason: 'stop', timestamp: Date.now() };
+        stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: 'stop', message }); stream.end();
       });
       return stream;
     } });
-  const worker = new HistorianWorker(new ModelRegistry(runtime));
-  return { limits, signals, run: thinking => worker.run(batch, [], { ...config, thinking }, '', new AbortController().signal) };
+  return { run, limits, signals };
 }
+const answered = (thinkingChars, text) => () => [{ type: 'thinking', thinking: 'r'.repeat(thinkingChars) }, { type: 'text', text }];
 
-test('a reasoning model is given room for its reasoning on top of the answer, and its reasoning is not counted as the answer', async t => {
-  const f = await budgetFixture(t, {}, reasoned);
-  const result = await f.run('high').catch(error => error);
-  assert.deepEqual({ limits: f.limits, failure: result instanceof WorkerFailure ? result.code : null }, { limits: [ANSWER_TOKENS + 16384], failure: null });
-  assert.deepEqual(result.proposals, []);
-  assert.equal(result.metrics.responseChars, THINKING_CHARS + '{"proposals":[]}'.length, 'the receipt counts every block');
-});
-
-const failureCode = running => running.then(() => null, error => error instanceof WorkerFailure ? error.code : assert.fail(error));
-const answered = thinkingChars => () => ({ content: [{ type: 'thinking', thinking: 'r'.repeat(thinkingChars) }, { type: 'text', text: '{"proposals":[]}' }], stopReason: 'stop' });
-
-test('the output limit is the answer plus the reasoning reserve of the thinking level, within what the model allows', async t => {
-  assert.equal(MAX_OUTPUT_TOKENS, ANSWER_TOKENS);
-  assert.deepEqual(REASONING_RESERVE_TOKENS, { off: 0, minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 16384, max: 16384 });
-  const reasoning = await budgetFixture(t, {}, answered(1));
-  for (const level of ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']) await reasoning.run(level);
-  assert.deepEqual(reasoning.limits, [8192, 9216, 10240, 16384, 24576, 24576]);
-  const plain = await budgetFixture(t, { reasoning: false }, answered(1));
-  await plain.run('high'); assert.deepEqual(plain.limits, [8192], 'a model that does not reason gets no reserve');
-  const small = await budgetFixture(t, { maxTokens: 10000 }, answered(1));
-  await small.run('high'); assert.deepEqual(small.limits, [10000], 'the model bounds the limit');
-});
-
-test('the context-capacity check reserves the same output limit that is sent', async t => {
-  const f = await budgetFixture(t, { contextWindow: 20000 }, answered(1));
-  assert.equal(await failureCode(f.run('high')), 'context-capacity');
-  assert.deepEqual(f.limits, [], 'no request when the prompt and the limit do not fit the window');
-  assert.equal(await failureCode(f.run('off')), null); assert.deepEqual(f.limits, [8192]);
-});
-
-test('a response that ends at the output limit is reported as truncated', async t => {
-  const f = await budgetFixture(t, {}, reasoned);
-  await assert.rejects(f.run('off'), error => {
+test('at the wire the output limit is the model\'s own maximum, and a response cut at it is reported as truncated', async t => {
+  const f = await wireFixture(t);
+  f.finishReasons.push('stop', 'length');
+  const outcome = await f.run('high').then(result => result.proposals, error => error.code);
+  assert.deepEqual(f.requests.map(request => [request.method, request.url, request.body.max_tokens]), [['POST', '/v1/chat/completions', MODEL_MAX_TOKENS]]);
+  assert.deepEqual(outcome, []);
+  await assert.rejects(f.run('high'), error => {
     assert.equal(error.code, 'output-truncated'); assert.equal(error.message, 'Historian response truncated at the output token limit');
-    assert.deepEqual(error.metrics, { responseChars: 7, usage: { input: 100, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 102 } }); return true;
+    assert.equal(error.metrics.responseChars, EMPTY_ANSWER.length); return true;
   });
-  assert.deepEqual(f.limits, [8192]);
+  assert.equal(f.requests.length, 2);
 });
 
-test('reasoning and the answer have separate streaming bounds', async t => {
-  assert.equal(MAX_OUTPUT_CHARS, 48000); assert.equal(MAX_THINKING_CHARS, 96000);
-  const within = await budgetFixture(t, {}, answered(MAX_THINKING_CHARS));
-  assert.equal((await within.run('high')).metrics.responseChars, MAX_THINKING_CHARS + '{"proposals":[]}'.length);
-  const reasoning = await budgetFixture(t, {}, answered(MAX_THINKING_CHARS + 1));
-  assert.equal(await failureCode(reasoning.run('high')), 'output-limit'); assert.equal(reasoning.signals[0].aborted, true);
-  const answer = await budgetFixture(t, {}, () => ({ content: [{ type: 'thinking', thinking: 'r' }, { type: 'text', text: 'x'.repeat(MAX_OUTPUT_CHARS + 1) }], stopReason: 'stop' }));
-  assert.equal(await failureCode(answer.run('high')), 'output-limit'); assert.equal(answer.signals[0].aborted, true);
+test('the worker hands the provider no output limit of its own', async t => {
+  const f = await scriptedFixture(t, {}, answered(1, EMPTY_ANSWER));
+  for (const level of ['off', 'high']) await f.run(level);
+  assert.deepEqual(f.limits, [undefined, undefined]);
+});
+
+test('reasoning is not bounded by characters; the answer is, while it streams', async t => {
+  const THINKING_CHARS = 200000;
+  const reasoned = await scriptedFixture(t, {}, answered(THINKING_CHARS, EMPTY_ANSWER));
+  const result = await reasoned.run('high').catch(error => error);
+  assert.equal(result instanceof WorkerFailure ? result.code : null, null);
+  assert.deepEqual(result.proposals, []);
+  assert.equal(result.metrics.responseChars, THINKING_CHARS + EMPTY_ANSWER.length, 'the receipt counts every block');
+  const oversized = await scriptedFixture(t, {}, answered(THINKING_CHARS, 'x'.repeat(MAX_OUTPUT_CHARS + 1)));
+  assert.equal(await failureCode(oversized.run('high')), 'output-limit'); assert.equal(oversized.signals[0].aborted, true);
+});
+
+test('the deadline of a request is ten minutes', () => {
+  assert.equal(WORKER_DEADLINE_MS, 600000);
+});
+
+test('an input that leaves less than the answer\'s room of the context window is refused before any request', async t => {
+  assert.equal(ANSWER_ROOM_TOKENS, 8192);
+  const tight = await scriptedFixture(t, { contextWindow: ANSWER_ROOM_TOKENS + 500 }, answered(1, EMPTY_ANSWER));
+  assert.equal(await failureCode(tight.run('high')), 'context-capacity'); assert.deepEqual(tight.limits, []);
+  // The room is the answer's, not the model's whole maximum: a window below that maximum is accepted.
+  const roomy = await scriptedFixture(t, { contextWindow: MODEL_MAX_TOKENS - 2000 }, answered(1, EMPTY_ANSWER));
+  assert.equal(await failureCode(roomy.run('high')), null); assert.equal(roomy.limits.length, 1);
 });
