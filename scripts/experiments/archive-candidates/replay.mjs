@@ -7,7 +7,7 @@
  *   node replay.mjs calibrate TRACE_DIR CALIBRATION.json
  *   PI_SDK_ROOT=... node replay.mjs verify ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json
  *   PI_SDK_ROOT=... node replay.mjs sim ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json [POLICIES|all] [SCALES]
- *   node replay.mjs batches TRACE_DIR CALIBRATION.json [SINCE [SIM_DIR [VERIFY_DIR]]]
+ *   node replay.mjs batches TRACE_DIR CALIBRATION.json [SINCE|- [SIM_DIR [VERIFY_DIR [POLICY]]]]
  *       the sessions' own batches, before and from an instant, beside their replay under the old bound on targets
  *   node replay.mjs report SIM_DIR VERIFY_DIR CALIBRATION.json TRACE_DIR
  *   node replay.mjs sensitivity GRID_DIR LABEL=DIR ...
@@ -1098,24 +1098,28 @@ export function boundsShown(traces, verified, since) {
   return { periods, shown, perSession };
 }
 /**
- * `batches TRACE_DIR CALIBRATION.json [SINCE [OLD_BOUND_SIM_DIR [VERIFY_DIR]]]`. OLD_BOUND_SIM_DIR holds the `sim`
- * outputs of the sessions under the old bound (4096-16/NAME.json): what the same turns would have been under it.
- * VERIFY_DIR holds the `verify` outputs: which bound explains each batch.
+ * `batches TRACE_DIR CALIBRATION.json [SINCE [SIM_DIR [VERIFY_DIR [POLICY]]]]`. SINCE is an instant, or `-` for one
+ * period. SIM_DIR holds the `sim` outputs of the sessions under POLICY (default 4096/16, the old bound), as
+ * 4096-16/NAME.json: what the same turns give under it. VERIFY_DIR holds the `verify` outputs: which bound explains
+ * each batch.
  */
-function batches([traceDir, calibrationFile, since = null, simDir = null, verifyDir = null]) {
+function batches([traceDir, calibrationFile, sinceArg = '-', simDir = null, verifyDir = null, policyName = POLICIES[0].name]) {
+  const since = sinceArg === '-' ? null : sinceArg, policy = POLICIES.find((each) => each.name === policyName);
+  if (policy === undefined) throw Error(`Unknown policy ${policyName}`);
+  const replayLabel = `replay under ${policy.minPayloadChars === POLICIES[0].minPayloadChars ? policy.maxTargets : policy.name}`;
   const traces = readdirSync(traceDir).filter((name) => name.endsWith('.json')).sort().map((name) => readJson(join(traceDir, name)));
   for (const traceData of traces) if (traceData.turns.some((turn) => turn.batch > 0 && turn.reread === undefined)) throw Error(`${traceData.file}: a trace without the re-read of its batches; make it again`);
   const regimes = readJson(calibrationFile).regimes, nameOf = (traceData) => `${traceData.file.replace(/\.jsonl$/, '')}.json`;
   const verified = new Map(verifyDir === null ? [] : traces.map((traceData) => [traceData.file, readJson(join(verifyDir, nameOf(traceData)))]));
   const identified = boundsShown(traces, verified, since);
   const real = batchStats(traces.map((traceData) => sessionOf(traceData, regimes[traceData.file])), since, identified.shown);
-  const replayed = simDir === null ? null : batchStats(traces.map((traceData) => replayedSessionOf(traceData, regimes[traceData.file], readJson(join(simDir, `${POLICIES[0].name.replace('/', '-')}`, nameOf(traceData))).runs[0])), since, identified.shown);
+  const replayed = simDir === null ? null : batchStats(traces.map((traceData) => replayedSessionOf(traceData, regimes[traceData.file], readJson(join(simDir, policy.name.replace('/', '-'), nameOf(traceData))).runs[0])), since, identified.shown);
   const fmt = (n) => n === null ? '' : Math.round(n).toLocaleString('en-US'), per = (n, d) => d === 0 ? '' : fmt(n / d), pct = (n, d) => d === 0 ? '' : `${(100 * n / d).toFixed(1)}%`;
   const lines = [], table = (head, rows) => { lines.push(`| ${head.join(' | ')} |`, `|${head.map((_, i) => i === 0 ? '---' : '---:').join('|')}|`, ...rows.map((row) => `| ${row.join(' | ')} |`), ''); };
   const periodsShown = since === null ? [['all', 'all sessions']] : [['before', `before ${since}`], ['after', `from ${since}`], ...(identified.shown.size > 0 ? [['afterShown', 'of it, in sessions that show the new bound']] : [])];
-  const columns = periodsShown.flatMap(([period, label]) => [[real, period, `${label}: sessions`], ...(replayed === null ? [] : [[replayed, period, `${label}: replay under ${OLD_BOUND}`]])]);
+  const columns = periodsShown.flatMap(([period, label]) => [[real, period, `${label}: sessions`], ...(replayed === null ? [] : [[replayed, period, `${label}: ${replayLabel}`]])]);
   lines.push(`Sessions: ${traces.length}. Estimated tokens are characters / 4 as Pi counts them. Re-read: the context from the first entry a batch changed to its end.`,
-    ...(replayed === null ? [] : [`Replay under ${OLD_BOUND}: what the same turns give with at most ${OLD_BOUND} targets per batch; its requests are the sessions' own.`]), '');
+    ...(replayed === null ? [] : [`${replayLabel[0].toUpperCase()}${replayLabel.slice(1)}: what the same turns give with at most ${policy.maxTargets} targets per batch; its requests are the sessions' own.`]), '');
   for (const [scope, title] of [['active', 'Stretches in which the archive can fire (its trigger lies below the compaction level)'], ['all', 'All stretches']]) {
     lines.push(`### ${title}`, '');
     const row = (label, value) => [label, ...columns.map(([stats, period]) => { const cell = stats.periods[period]?.[scope]; return cell === undefined ? '' : value(cell); })];
