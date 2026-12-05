@@ -868,7 +868,13 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   `X-Embedding-Space` on a probe's answer). `package` defaults to
   this repository's packaged runtime (`nix/pkg/chronicle/embedding-runtime.nix`,
   unfree, x86_64-linux), which needs `nvidiaDriverLibraryDirectory`; the
-  NVIDIA driver is the host's. An empty `apiKeyFile` means no authorisation.
+  NVIDIA driver is the host's. `package` differs from its NixOS counterpart
+  on purpose: the NixOS module starts `bin/vllm` of a supplied package, and
+  this module starts the package's main program (`meta.mainProgram`), and
+  `bin/vllm` when the package declares none. The reason is that the
+  repository's own runtime must be started through its wrapper on a host
+  that is not NixOS: the wrapper sets the NVIDIA driver's library path.
+  An empty `apiKeyFile` means no authorisation.
   The module configures no client. The read-only options under `client`
   hold what one needs:
 

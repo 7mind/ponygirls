@@ -99,6 +99,7 @@ let
   aliases = map (between: "${storeParent}${between}${storeName}/${builtins.baseNameOf inStore}") [ "/./" "//" "/${storeName}/../" ];
   withoutToken = (configured { hfTokenFile = null; }).systemd.user.services.embedding-server-weights;
   withoutDriver = (configured { nvidiaDriverLibraryDirectory = null; }).systemd.user.services.embedding-server;
+  percent = configured { apiKeyFile = "/run/secrets/100%H/api-key"; hfTokenFile = "/run/secrets/100%H/hf-token"; };
   client = enabled.smind.hm.services.embeddingServer.client;
   assigned = evaluate { smind.hm.services.embeddingServer = sample // { client.operationUrl = "http://127.0.0.1:1/v1/embeddings"; }; };
   # What the Python part compares the launcher's files with: the sample's values, and where the module's files and
@@ -140,6 +141,11 @@ assert weights.Service.Type == "oneshot" && weights.Service.RemainAfterExit;
 assert weights.Service.ExecStart == "${launcher} fetch ${launcherConfig}";
 assert weights.Service.LoadCredential == [ "hf-token:/run/secrets/hf-token" ];
 assert withoutToken.Service.LoadCredential == [ ];
+# A credential path with a percent sign reaches the unit with the sign doubled, so that systemd reads the path as it is
+# written; a client is given the path as configured.
+assert percent.systemd.user.services.embedding-server.Service.LoadCredential == [ "api-key:/run/secrets/100%%H/api-key" ];
+assert percent.systemd.user.services.embedding-server-weights.Service.LoadCredential == [ "hf-token:/run/secrets/100%%H/hf-token" ];
+assert percent.smind.hm.services.embeddingServer.client.credentialFile == "/run/secrets/100%H/api-key";
 assert builtins.elem ''"HF_HOME=${home}/.local/state/embedding-server/download-cache"'' weights.Service.Environment;
 assert lib.all (unit: unit.Service.UMask == "0077" && unit.Service.NoNewPrivileges && !(unit.Service ? User)) [ serving weights ];
 assert !(lib.any (lib.hasInfix "/var/") (serving.Service.Environment ++ weights.Service.Environment));
