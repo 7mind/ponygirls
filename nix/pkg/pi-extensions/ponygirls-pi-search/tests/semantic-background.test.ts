@@ -4,15 +4,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   BACKOFF_FIRST_MILLISECONDS, BACKOFF_MAX_MILLISECONDS, CHUNKS_PER_REQUEST, manifestId, openSearchIndex, openSemanticSearch, openVectors,
-  type EmbeddingFailure, type Page, type SearchIndex, type StepReport,
+  type EmbeddingFailure, type EmbeddingService, type Page, type SearchIndex, type StepReport,
 } from '../src/index.ts';
+import { MISSING_PAGE_CHUNKS } from '../src/semantic/settings.ts';
 import { chunksOf } from '../src/chunks.ts';
 import { EVERYWHERE } from './support.ts';
 import { SteppingClock, vectorsOnly } from './graph-support.ts';
 import { textOfChunks } from './vector-support.ts';
 import {
-  FIRST_MANIFEST, NEVER_ABORTED, SENTENCES, START_TIME, STOPPED, WHOLE, ManualClock, ScriptedService, Texts,
-  digestOf, putNumbered, putSentences, refusalOf, setting, stepsToTheEnd, wordsVector,
+  FIRST_MANIFEST, NEVER_ABORTED, SECOND_MANIFEST, SENTENCES, START_TIME, STOPPED, WHOLE, ManualClock, ScriptedService, Texts,
+  digestOf, numberedText, putNumbered, putSentences, refusalOf, setting, stepsToTheEnd, wordsVector,
 } from './semantic-support.ts';
 
 const TEN: Page = { limit: 10, offset: 0 };
@@ -168,6 +169,27 @@ test('the text source: a document without a text and one whose text cuts into ot
   search.close();
 }));
 
+test('the text source: another text than the one that was indexed is not embedded, also where it cuts into the same chunks', async () => withMemoryIndex(async (index) => {
+  const { search, service, texts } = setting(index);
+  // Two documents of one chunk at the same place, (0, 4). The source has a text that is not the one indexed.
+  texts.put(index, 'd', 'cats');
+  texts.put(index, 'e', 'bees');
+  texts.answerWith('d', 'dogs');
+  assert.deepEqual(chunksOf('cats'), chunksOf('dogs'));
+  await stepsToTheEnd(search, WHOLE);
+  assert.deepEqual(service.documentTexts, ['bees']);
+  const vectors = openVectors(index, FIRST_SPACE);
+  assert.deepEqual(vectors.counts({ kind: 'keys', keys: new Set(['d']) }), { chunks: 1, withVector: 0 });
+  assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: 2, withVector: 1 });
+  const status = search.status();
+  assert.deepEqual([status.withVector, status.unavailable], [1, 1]);
+  const page = await search.semantic('cats and dogs', EVERYWHERE, TEN, NEVER_ABORTED);
+  assert.deepEqual([page.hits.map((hit) => hit.key), page.pending, page.partial], [['e'], 1, true]);
+  // The source is asked once for it, and for the text of the digest that the index holds.
+  assert.deepEqual(texts.asked, ['d', 'e']);
+  search.close();
+}));
+
 test('the text source: a document of many chunks is asked for once and embedded over several steps, each chunk as its own text', async () => withMemoryIndex(async (index) => {
   const { search, service, texts } = setting(index);
   const chunks = 3 * CHUNKS_PER_REQUEST + 5;
@@ -188,8 +210,10 @@ test('a document replaced between the reading of its text and the storing of its
   await search.step(WHOLE, NEVER_ABORTED);
   service.wait();
   const step = search.step(WHOLE, NEVER_ABORTED);
-  // The texts were read and the request is out. One document gets another text, one is removed.
-  const newText = 'an entirely new text about lighthouses';
+  // The texts were read and the request is out. One document gets another text, one is removed. The new text
+  // is as long as the old one, so its one chunk is at the same place: only the digest tells the two apart.
+  const newText = 'an entirely new text about lighthouses'.padEnd(numberedText('series', replaced).length, ' and beacons');
+  assert.deepEqual(chunksOf(newText), chunksOf(numberedText('series', replaced)));
   texts.put(index, replaced, newText);
   index.remove(removed);
   service.answer();
@@ -251,6 +275,19 @@ test('a step makes at most one request to the service, of at most the named numb
   search.close();
 }));
 
+test('where one request holds fewer chunks than a step puts together, the step after it goes on after the last chunk that was sent', async () => withMemoryIndex(async (index) => {
+  const { search, service, texts } = setting(index);
+  const keys = putNumbered(index, texts, 'series', 2 * CHUNKS_PER_REQUEST + 8);
+  service.perRequest = 5;
+  const reports = await stepsToTheEnd(search, WHOLE);
+  // Every request holds five chunks, in the order of the store, and every chunk was sent once.
+  assert.deepEqual(service.documentRequests.map((request) => request.length), [5, 5, 5, 5, 5, 5, 5, 5]);
+  assert.deepEqual(service.documentTexts, keys.map((key) => numberedText('series', key)));
+  assert.deepEqual(reports.map((report) => report.embedded).filter((embedded) => embedded > 0), [5, 5, 5, 5, 5, 5, 5, 5]);
+  assert.equal(search.status().withVector, keys.length);
+  search.close();
+}));
+
 test('the budget of a step ends what the graph takes in, by its number of vectors and by its time, and no text is read once its time is spent', async () => withMemoryIndex(async (index) => {
   const service = new ScriptedService(FIRST_MANIFEST);
   const texts = new Texts();
@@ -285,6 +322,157 @@ test('the budget of a step ends what the graph takes in, by its number of vector
   const enough = await second.step({ vectors: 1, milliseconds: generous }, NEVER_ABORTED);
   assert.deepEqual([enough.embedded, other.documentRequests.map((request) => request.length)], [4, [4]]);
   second.close();
+}));
+
+test('the budget bounds the reading of the store too: chunks that are passed over fill several pages, and the pass goes on from step to step until it reaches the documents after them', async () => withMemoryIndex(async (index) => {
+  const service = new ScriptedService(FIRST_MANIFEST);
+  const texts = new Texts();
+  // One document without a text, of more chunks than three readings of the store hold; five documents after it.
+  const prefix = 3 * MISSING_PAGE_CHUNKS + 10;
+  texts.put(index, 'a-without-text', textOfChunks(prefix, 'none'));
+  texts.answerWith('a-without-text', null);
+  const after = putNumbered(index, texts, 'series', 5);
+  // On this clock a millisecond passes at every reading.
+  const search = openSemanticSearch({ index, service, texts, dependencies: { clock: new ManualClock(START_TIME), graph: { clock: new SteppingClock(1) } } });
+  await search.step({ vectors: 1, milliseconds: 1_000_000 }, NEVER_ABORTED);
+  // A budget of three milliseconds: the first step finds the document unavailable and reads no further page.
+  const short = { vectors: 1_000_000, milliseconds: 3 };
+  const first = await search.step(short, NEVER_ABORTED);
+  assert.deepEqual([first.embedded, first.more, service.documentRequests.length, texts.asked], [0, true, 0, ['a-without-text']]);
+  // The steps after it go on where the one before stopped, and none says that nothing is left before the
+  // documents after the unavailable one have their vectors.
+  const requestsOfSteps: number[] = [];
+  while (search.status().withVector < after.length) {
+    const requests = service.documentRequests.length;
+    const report = await search.step(short, NEVER_ABORTED);
+    requestsOfSteps.push(service.documentRequests.length - requests);
+    assert.ok(requestsOfSteps.length < 100, 'the steps do not reach the documents after the unavailable one');
+    assert.equal(report.more, true, 'a step said that nothing is left while documents had no vector');
+  }
+  // With time for it, the graph takes the vectors in and the steps come to their end.
+  await stepsToTheEnd(search, { vectors: 1_000_000, milliseconds: 1_000_000 });
+  // The pages of passed-over chunks took steps that sent nothing, and the unavailable document was not asked for again.
+  assert.ok(requestsOfSteps.indexOf(1) >= 1, `the steps sent ${requestsOfSteps.join(' ')} requests`);
+  assert.equal(texts.asked.filter((key) => key === 'a-without-text').length, 1);
+  const status = search.status();
+  assert.deepEqual([status.chunks, status.withVector, status.unavailable], [prefix + after.length, after.length, prefix]);
+  assert.deepEqual(new Set(service.documentTexts), new Set(after.map((key) => numberedText('series', key))));
+  search.close();
+}));
+
+test('a step that is cancelled when the manifest has come but is not adopted yet adopts nothing', async () => withMemoryIndex(async (index) => {
+  const { service, texts, clock } = setting(index);
+  putSentences(index, texts);
+  // A service that says what it serves at once and looks at no signal, as one of a declared identity does.
+  const declared: EmbeddingService = { current: () => Promise.resolve(FIRST_MANIFEST), bound: (manifest) => service.bound(manifest) };
+  const search = openSemanticSearch({ index, service: declared, texts, dependencies: { clock, graph: { clock: STOPPED } } });
+  const caller = new AbortController();
+  const step = search.step(WHOLE, caller.signal);
+  caller.abort();
+  assert.deepEqual(await step, CANCELLED);
+  assert.equal(search.status().adopted, null);
+  assert.deepEqual(await refusalOf(search.semantic('moons', EVERYWHERE, TEN, NEVER_ABORTED)), { kind: 'not-adopted', failure: null });
+  // The index recorded no adoption either: the step that adopts later is the first to do so.
+  clock.advance(7_000);
+  await search.step(WHOLE, NEVER_ABORTED);
+  assert.equal(search.status().adopted?.adoptedAt, START_TIME + 7_000);
+  search.close();
+}));
+
+test('a step that is cancelled while its request is out keeps nothing of what it found on the way: a document found unavailable is found again', async () => withMemoryIndex(async (index) => {
+  const { search, service, texts } = setting(index);
+  texts.put(index, 'a-without-text', 'a text the source cannot give');
+  texts.answerWith('a-without-text', null);
+  putNumbered(index, texts, 'series', 3);
+  await search.step(WHOLE, NEVER_ABORTED);
+  const before = search.status();
+  service.wait();
+  const caller = new AbortController();
+  const step = search.step(WHOLE, caller.signal);
+  caller.abort();
+  assert.deepEqual(await step, CANCELLED);
+  assert.deepEqual(search.status(), before);
+  assert.equal(before.unavailable, 0);
+  service.answer();
+  // The step after it asks the source again, and what it finds is kept.
+  assert.equal((await search.step(WHOLE, NEVER_ABORTED)).embedded, 3);
+  assert.deepEqual([search.status().unavailable, texts.asked.filter((key) => key === 'a-without-text').length], [1, 2]);
+  search.close();
+}));
+
+test('a call that is cancelled before it begins says so whatever the object could have done, and a cancelled query holds nothing', async () => withMemoryIndex(async (index) => {
+  const { search, service, texts, clock } = setting(index);
+  putSentences(index, texts);
+  const without = openSemanticSearch({ index, service: null, texts, dependencies: { clock, graph: { clock: STOPPED } } });
+  assert.deepEqual(await without.step(WHOLE, AbortSignal.abort()), { embedded: 0, superseded: 0, cancelled: true, more: false, nextAttemptAt: null });
+  without.close();
+  await stepsToTheEnd(search, WHOLE);
+  // A query is out when the service is swapped, and its caller cancels it: the object does not hold.
+  service.waitFor('query');
+  const caller = new AbortController();
+  const asked = refusalOf(search.semantic('moons', EVERYWHERE, TEN, caller.signal));
+  service.serving = SECOND_MANIFEST;
+  caller.abort();
+  assert.deepEqual(await asked, { kind: 'cancelled' });
+  service.answer();
+  assert.equal(search.status().hold, null);
+  // The object holds after a request that was not cancelled; a step cancelled before it begins says so then too.
+  putNumbered(index, texts, 'later', 2);
+  assert.deepEqual(await search.step(WHOLE, NEVER_ABORTED), { embedded: 0, superseded: 0, cancelled: false, more: false, nextAttemptAt: null });
+  assert.equal(search.status().hold?.kind, 'another-identity');
+  assert.deepEqual(await search.step(WHOLE, AbortSignal.abort()), { embedded: 0, superseded: 0, cancelled: true, more: false, nextAttemptAt: null });
+  search.close();
+}));
+
+test('what a request comes to after its call was cancelled is not kept: no failure, no wait and no hold', async () => withMemoryIndex(async (index) => {
+  const { service, texts, clock } = setting(index);
+  putSentences(index, texts);
+  // A client that looks at no signal: its requests end as the service ends them, also after their caller cancelled.
+  const deaf: EmbeddingService = {
+    current: () => service.current(NEVER_ABORTED),
+    bound: (manifest) => {
+      const embedder = service.bound(manifest);
+      return {
+        manifest: embedder.manifest,
+        documents: (given) => embedder.documents(given, NEVER_ABORTED),
+        documentsInOneRequest: (given) => embedder.documentsInOneRequest(given, NEVER_ABORTED),
+        query: (given) => embedder.query(given, NEVER_ABORTED),
+      };
+    },
+  };
+  const search = openSemanticSearch({ index, service: deaf, texts, dependencies: { clock, graph: { clock: STOPPED } } });
+  /** Begins a call, cancels it at once, and lets the service answer it then. */
+  const cancelled = async <T>(begin: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    service.wait();
+    const caller = new AbortController();
+    const call = begin(caller.signal);
+    caller.abort();
+    service.answer();
+    return call;
+  };
+  // The manifest request fails after the step was cancelled.
+  service.fail('current', { kind: 'transport' }, 1);
+  assert.deepEqual(await cancelled((signal) => search.step(WHOLE, signal)), CANCELLED);
+  assert.deepEqual([search.status().lastFailure, search.status().nextAttemptAt], [null, null]);
+  await search.step(WHOLE, NEVER_ABORTED);
+  const adopted = search.status();
+  // A request for documents fails, is answered under another identity, and is answered well, each after its step
+  // was cancelled: nothing is kept of any of them.
+  service.fail('documents', { kind: 'status', status: 500 }, 1);
+  assert.deepEqual(await cancelled((signal) => search.step(WHOLE, signal)), CANCELLED);
+  service.fail('documents', { kind: 'stamp', stamp: 'other' }, 1);
+  assert.deepEqual(await cancelled((signal) => search.step(WHOLE, signal)), CANCELLED);
+  assert.deepEqual(await cancelled((signal) => search.step(WHOLE, signal)), CANCELLED);
+  assert.deepEqual(search.status(), adopted);
+  // A query is answered under another identity, fails, and is answered well, each after it was cancelled.
+  service.fail('query', { kind: 'stamp', stamp: 'absent' }, 1);
+  assert.deepEqual(await refusalOf(cancelled((signal) => search.semantic('moons', EVERYWHERE, TEN, signal))), { kind: 'cancelled' });
+  service.fail('query', { kind: 'not-json' }, 1);
+  assert.deepEqual(await refusalOf(cancelled((signal) => search.hybrid('moons', EVERYWHERE, TEN, signal))), { kind: 'cancelled' });
+  assert.deepEqual(await refusalOf(cancelled((signal) => search.semantic('moons', EVERYWHERE, TEN, signal))), { kind: 'cancelled' });
+  assert.deepEqual(search.status(), adopted);
+  assert.equal((await search.step(WHOLE, NEVER_ABORTED)).embedded, SENTENCES.size);
+  search.close();
 }));
 
 test('a step that its caller cancels changes nothing, and neither does one that was running when the object was closed', async () => withMemoryIndex(async (index) => {

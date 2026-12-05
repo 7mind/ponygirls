@@ -62,6 +62,8 @@ export class ScriptedService implements EmbeddingService {
   /** The texts of each request for documents, and the queries, in the order they came. */
   readonly documentRequests: string[][] = [];
   readonly queries: string[] = [];
+  /** How many texts one request of this service's client holds. */
+  perRequest = Number.MAX_SAFE_INTEGER;
   private readonly failing = new Map<Operation, EmbeddingFailure[]>();
   private waiting: Promise<void> | null = null;
   private waitingFor: Operation | null = null;
@@ -107,13 +109,19 @@ export class ScriptedService implements EmbeddingService {
       await this.answered(operation, signal);
       if (manifestId(this.serving) !== manifestId(manifest)) throw new EmbeddingError({ kind: 'stamp', stamp: 'other' });
     };
+    const requested = async (texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]> => {
+      this.documentRequests.push([...texts]);
+      await answeredUnder('documents', signal);
+      return texts.map((text) => this.vectorOf(text, manifest));
+    };
     return {
       manifest,
       documents: async (texts, signal) => {
-        this.documentRequests.push([...texts]);
-        await answeredUnder('documents', signal);
-        return texts.map((text) => this.vectorOf(text, manifest));
+        const vectors: Float32Array[] = [];
+        for (let from = 0; from < texts.length; from += this.perRequest) vectors.push(...await requested(texts.slice(from, from + this.perRequest), signal));
+        return vectors;
       },
+      documentsInOneRequest: (texts, signal) => requested(texts.slice(0, this.perRequest), signal),
       query: async (text, signal) => {
         this.queries.push(text);
         await answeredUnder('query', signal);
@@ -153,11 +161,16 @@ export class Texts implements TextSource {
     this.answers.set(key, answer);
   }
 
+  digestOf(text: string): string {
+    return digestOf(text);
+  }
+
   text(key: string, digest: string): string | null {
     this.asked.push(key);
     if (this.answers.has(key)) return this.answers.get(key) ?? null;
-    const text = this.held.get(key);
-    return text !== undefined && digestOf(text) === digest ? text : null;
+    // Whatever the source has under the key, as a source does that was not told of a change: the digest is the
+    // engine's to compare.
+    return this.held.get(key) ?? null;
   }
 }
 
@@ -232,9 +245,29 @@ export function putSentences(index: SearchIndex, texts: Texts): void {
   index.transaction(() => { for (const [key, text] of SENTENCES) texts.put(index, key, text); });
 }
 
-/** `count` documents of one chunk each, `prefix-000` and so on, each with a word of its own beside shared ones. */
+/** The text of the document `key` of the series `prefix`: one chunk, with a word of its own beside shared ones. */
+export const numberedText = (prefix: string, key: string): string => `document ${key} of the ${prefix} series tells of item ${key}`;
+
+/** `count` documents of one chunk each, `prefix-000` and so on. */
 export function putNumbered(index: SearchIndex, texts: Texts, prefix: string, count: number): string[] {
   const keys = Array.from({ length: count }, (_unused, number) => `${prefix}-${String(number).padStart(3, '0')}`);
-  index.transaction(() => { for (const key of keys) texts.put(index, key, `document ${key} of the ${prefix} series tells of item ${key}`); });
+  index.transaction(() => { for (const key of keys) texts.put(index, key, numberedText(prefix, key)); });
   return keys;
+}
+
+/** A clock on which a millisecond passes at every reading, and which does what a test gives it at one reading:
+ *  so a test acts between two pieces of the work of a step. */
+export class ActingClock implements GraphClock {
+  private readings = 0;
+  private readonly at: number;
+  private readonly act: () => void;
+  constructor(at: number, act: () => void) {
+    this.at = at;
+    this.act = act;
+  }
+  now(): number {
+    this.readings += 1;
+    if (this.readings === this.at) this.act();
+    return this.readings;
+  }
 }
