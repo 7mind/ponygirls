@@ -27,7 +27,8 @@ MAX_NATIVE_DIMENSIONS = 65536
 MAX_WIDTHS = 32
 # The reader's whole numbers are 32-bit.
 MAX_WHOLE = 2**31 - 1
-# JSON writers differ in whether they escape U+007F to U+009F, so a text of a manifest's identity holds none.
+# JSON writers differ in whether they escape U+007F to U+009F, so no text of a manifest holds one: an id and a
+# document's length are then the same whoever writes them.
 FIRST_UNSTABLE_CONTROL = 0x7F
 LAST_UNSTABLE_CONTROL = 0x9F
 IDENTITY_MEMBERS = ("format", "model", "revision", "dimensions", "sendDimensions", "queryPrefix", "documentPrefix", "normalization")
@@ -76,6 +77,11 @@ def _text(value, name):
     return member
 
 
+def _stable(texts):
+    _check(not any(FIRST_UNSTABLE_CONTROL <= ord(character) <= LAST_UNSTABLE_CONTROL for text in texts for character in text),
+           "a text of the manifest holds a control character of U+007F to U+009F")
+
+
 def _whole(member, detail):
     _check(type(member) is int and -MAX_WHOLE - 1 <= member <= MAX_WHOLE, detail)
     return member
@@ -111,8 +117,7 @@ def parse(document):
            "the manifest's embedding space is invalid")
     _check(_units(model) <= MAX_NAME_LENGTH and _units(revision) <= MAX_NAME_LENGTH, "the manifest's model or revision is too long")
     _check(all(_units(prefix) <= MAX_PREFIX_LENGTH for prefix in prefixes), "a prefix of the manifest is too long")
-    _check(not any(FIRST_UNSTABLE_CONTROL <= ord(character) <= LAST_UNSTABLE_CONTROL for text in (model, revision, *prefixes) for character in text),
-           "a text of the manifest holds a control character of U+007F to U+009F")
+    _stable((model, revision, *prefixes))
     valid = {name: document[name] for name in IDENTITY_MEMBERS}
     details = document.get("details")
     if details is not None:
@@ -123,6 +128,7 @@ def parse(document):
         texts = [_text(details, name) for name in ("name", "runtime", "dtype", "pooling")]
         weights = _text(details, "weights")
         tokens, native = (_whole(details[name], "a member of the manifest is no whole number") for name in ("maxInputTokens", "nativeDimensions"))
+        _stable((*texts, weights))
         _check(all(text != "" and _units(text) <= MAX_NAME_LENGTH for text in texts), "a text of the manifest's details is empty or too long")
         _check(WEIGHTS.fullmatch(weights) is not None, "the manifest's weights are not a SHA-256")
         _check(tokens >= 1, "the manifest names no input tokens")

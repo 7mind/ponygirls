@@ -116,7 +116,9 @@ class DocumentTests(unittest.TestCase):
                         dict(document, details=dict(document["details"], maxInputTokens=8192.0)),
                         dict(document, details=dict(document["details"], matryoshka=[768.0, 256])),
                         dict(document, details=dict(document["details"], matryoshka=[768, True])),
-                        dict(document, sendDimensions=0), dict(document, queryPrefix="\ud800")):
+                        dict(document, sendDimensions=0), dict(document, queryPrefix="\ud800"),
+                        *(dict(document, details=dict(document["details"], **{name: "a\u0085b"})) for name in ("name", "runtime", "dtype", "pooling")),
+                        dict(document, details=dict(document["details"], name="\u007f")), dict(document, details=dict(document["details"], pooling="mean\u009f"))):
             with self.subTest(changed):
                 with self.assertRaises(manifests.ManifestError):
                     manifests.parse(changed)
@@ -134,6 +136,8 @@ class DocumentTests(unittest.TestCase):
                 with self.assertRaises(manifests.ManifestError):
                     manifests.parse(changed)
         self.assertTrue(manifests.parse(dict(document, details=dict(document["details"], nativeDimensions=4000, matryoshka=list(range(1, manifests.MAX_WIDTHS + 1))), dimensions=1)).id)
+        # The characters beside the refused ones stay: U+007E and U+00A0 in a text of the details.
+        self.assertTrue(manifests.parse(dict(document, details=dict(document["details"], name="~\u00a0"))).id)
 
 
 class MiddlewareTests(unittest.TestCase):
