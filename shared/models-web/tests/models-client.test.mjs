@@ -373,7 +373,7 @@ test('the annotation model\'s calls: tokens where an embedding call has texts, s
   // Throughput is tokens a second, input and output together, of each point's recorded seconds.
   const throughput = chartOf(day, 'throughput');
   assert.deepEqual([throughput.unit, throughput.legend, throughput.label, throughput.table.columns],
-    ['tokens per second', [{ sample: 'area', label: 'Input and output tokens' }], 'Throughput in tokens per second, input and output together. The same figures are in the table Data below.', ['5 minutes from', 'Calls', 'Calls that reported', 'Tokens', 'Tokens per second']]);
+    ['tokens per second', [{ sample: 'area', label: 'Input and output tokens' }], 'Throughput in tokens per second, input and output together. The same figures are in the table Data below.', ['5 minutes from', 'Calls', 'Reported', 'Tokens', 'Per second']]);
   assert.equal(throughput.series[0].values[7], (all.inputTokens[7] + all.outputTokens[7]) / 300);
   assert.deepEqual(throughput.table.rows()[287 - 7].cells.slice(1), [formatCount(all.usageCalls[7]), formatCount(all.inputTokens[7] + all.outputTokens[7]), formatRate((all.inputTokens[7] + all.outputTokens[7]) / 300)]);
   // Latency and Failures are of this role's calls; what waits is the index's, whatever is chosen.

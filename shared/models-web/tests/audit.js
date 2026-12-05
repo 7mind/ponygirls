@@ -5,7 +5,9 @@
 //              box that leaves its card, tile or notice, content wider than a box that hides it, a chart's label
 //              outside the body of its card, a page wider than the window
 //   facts      the layout's measures that the mockups' audit recorded (README, "The comparison with the mockups")
-export function auditView() {
+// auditView('tables') looks at the view's tables alone (a header or a cell that holds more than its box, a table wider
+// than what holds it): the measure for a view whose tables "Data" are all open, which is thousands of cells.
+export function auditView(only) {
   const MIN_TYPE_PX = 12, TYPE_TOLERANCE = 0.01, EDGE = 0.6;
   const findings = [], facts = {};
   const outlet = document.querySelector('[data-models-outlet]');
@@ -13,6 +15,14 @@ export function auditView() {
   const short = text => text.replace(/\s+/g, ' ').trim().slice(0, 48);
   const where = element => { const names = []; for (let node = element; node !== null && names.length < 3; node = node.parentElement) names.push(node.tagName.toLowerCase() + (node.classList.length > 0 ? `.${[...node.classList].join('.')}` : '')); return names.join(' < '); };
   if (document.documentElement.scrollWidth > window.innerWidth) findings.push(`the page is wider than the window: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+  if (only === 'tables') {
+    for (const table of outlet.querySelectorAll('table')) {
+      const held = table.getBoundingClientRect().width, holder = table.parentElement.getBoundingClientRect().width;
+      if (held > holder + EDGE) findings.push(`a table is wider than what holds it (${held} > ${holder}): ${where(table)}`);
+      for (const cell of table.querySelectorAll('th, td')) if (cell.clientWidth > 0 && cell.scrollWidth > cell.clientWidth) findings.push(`content wider than its box (${cell.scrollWidth} > ${cell.clientWidth}): ${where(cell)} "${short(cell.textContent)}"`);
+    }
+    return { findings, facts };
+  }
 
   // Kept for assistive technology and taken out of sight: clipped to a pixel (a stacked table's header row).
   const unseen = element => { for (let node = element; node !== null && node !== outlet; node = node.parentElement) { const style = getComputedStyle(node); if (style.position === 'absolute' && style.overflow === 'hidden' && node.offsetWidth <= 1 && node.offsetHeight <= 1) return true; } return false; };
@@ -70,10 +80,18 @@ export function auditView() {
       if (rect.right > frame.right + EDGE || rect.left < frame.left - EDGE || rect.bottom > frame.bottom + EDGE) findings.push(`a box leaves ${where(frameElement).split(' < ')[0]}: ${where(child)} "${short(child.textContent)}"`);
     }
   }
-  // An ellipsis or a clip: content wider than a box that hides its overflow.
+  // An ellipsis or a clip: content wider than a box that hides its overflow. A header or a cell of a table holds its
+  // content whether or not it hides what is beyond it, and a table is not wider than what holds it. (A table "Data" is
+  // there only while its disclosure is open: who audits it opens it first.)
+  for (const table of outlet.querySelectorAll('table')) {
+    if (table.clientWidth === 0 || unseen(table)) continue;
+    const held = table.getBoundingClientRect().width, holder = table.parentElement.getBoundingClientRect().width;
+    if (held > holder + EDGE) findings.push(`a table is wider than what holds it (${held} > ${holder}): ${where(table)}`);
+  }
   for (const element of outlet.querySelectorAll('*')) {
     if (element.closest('svg') !== null || element.clientWidth === 0 || unseen(element)) continue;
-    if (getComputedStyle(element).overflowX !== 'visible' && element.scrollWidth > element.clientWidth) findings.push(`content wider than its box (${element.scrollWidth} > ${element.clientWidth}): ${where(element)} "${short(element.textContent)}"`);
+    const cell = element.tagName === 'TH' || element.tagName === 'TD';
+    if ((cell || getComputedStyle(element).overflowX !== 'visible') && element.scrollWidth > element.clientWidth) findings.push(`content wider than its box (${element.scrollWidth} > ${element.clientWidth}): ${where(element)} "${short(element.textContent)}"`);
   }
   // A drawn series has a path with a length; a chart is drawn at one unit a pixel.
   for (const path of outlet.querySelectorAll('svg.chart path.series-line')) if (path.getTotalLength() === 0 && !/M[^ML]+$/.test(path.getAttribute('d'))) findings.push(`an empty series: ${path.getAttribute('class')}`);
