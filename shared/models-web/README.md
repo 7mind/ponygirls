@@ -103,7 +103,7 @@ browser suite; confirm for the service the sentences of the hold and of a model 
 ## States
 
 "Summary" is `GET /api/models/v1`, "history" `GET /api/models/v1/history/<range>`. A scenario of the harness renders
-each row (`dev/scenarios.js`); the six pages of the confirmed mockups are scenarios under the pages' names.
+each row (`dev/scenarios.js`); the seven pages of the confirmed mockups are scenarios under the pages' names.
 
 | State of the answer | The view shows |
 |---|---|
@@ -128,10 +128,30 @@ each row (`dev/scenarios.js`); the six pages of the confirmed mockups are scenar
 | An answer of another `version` | "This page does not know version N of the server's answer. Reload the page." with "Reload" in place of that resource's parts; its automatic refresh ends |
 | 401, 403 | The notice of "Signed out" above, with "Retry"; the automatic refresh of that resource ends |
 
-**The control "Model".** It is shown when the summary has an annotation model. Its choice "Annotation" is in the
-control and disabled, titled "Not available yet": what it shows waits for the owner's confirmation of the page that
-draws it (the mockups' page 7). No scenario renders it. "Calls" narrows by purpose inside the answer the view has
-(All, Documents, Queries); it asks nothing.
+**The control "Model"** (the mockups' page 7, confirmed by the owner). It is shown when the summary has an annotation
+model; a service without one has no such control. "Embedding" is chosen at first. With "Annotation" the part
+"Performance" is of the calls to the annotation model, from the answer the view already has (a choice asks nothing):
+
+- "Calls" is All | Annotation | MCP test (with "Embedding": All | Documents | Queries). A change of the model returns
+  "Calls" to All. A purpose outside a role's set is no answer of version 1 and is refused as another shape.
+- The tiles are Calls, **Tokens**, Median, 95th percentile, Failed, Busiest minute. Tokens is the sum of the input and
+  output tokens, whole below a million and in millions with one decimal from there ("136.1 M"), with "input and
+  output · N per call on average".
+- Latency and Failures are of that role's calls. Throughput is **tokens per second**, one series "Input and output
+  tokens". "Waiting to be embedded" is the index's and does not change.
+- **What the tokens are.** An answer's `inputTokens` and `outputTokens` are what the provider reported for completed
+  calls, and `usageCalls` is how many completed calls reported their input tokens (`shared/model-http/README.md`;
+  `CallMeasure` in `shared/retrieval-core`). So "per call on average" divides the tokens by
+  `usageCalls`, not by the calls that ended: a failed call, and a completed one that reported nothing, is in no sum
+  and in no average. Where fewer calls reported than completed, the note says ", of N calls that reported them";
+  where none did, the tile shows "–", "no call reported its tokens", and Throughput reads "No call reported its
+  tokens in this range." Tokens per second is the tokens reported in a point over the seconds recorded in it; a point
+  in which calls completed and none reported has no value (the area breaks, "Data" shows "–"), since not known is
+  not zero.
+- A range in which no annotation call was made (the answer has no entry of the role) is a range without calls: "0",
+  "0 nothing was sent", four "– no calls", and three charts that say so.
+- The choice stays over a refresh and over another range. A summary that no longer has the annotation model returns
+  the view to the embedding model.
 
 **The tile "Busiest minute".** `range.busiest.calls` is the calls of one minute. For 1 h and 24 h the note is that
 minute; for 7 d and 30 d the answer knows the hour that held it: "in the hour from <time> UTC". "· at most N in
@@ -154,7 +174,9 @@ No page of the confirmed mockups draws these; they are this unit's proposals for
   "over the last N minutes" where the hour has readings of fewer.
 - One recorded point between two gaps: a marker in every chart (a line or an area has nothing to join it with).
 - The four notices of a failed read, of another version and of a session that is no longer authorized.
-- The disabled choice "Annotation".
+- With "Annotation": "Annotation" or "MCP test" pressed in "Calls" (the page draws All); a range without annotation
+  calls; a sum of tokens below a million; calls that reported no tokens (the note's ", of N calls that reported
+  them", "no call reported its tokens", a point without a value, "No call reported its tokens in this range.").
 - An annotation model beside "Not configured" (no embedding service): its card, and no "Performance".
 - The 30-day range (labels at every fifth day); a busiest minute known by its hour; "not known".
 - The toasts of "Copy": "Copied the <what>." and "The <what> could not be copied: the clipboard is not available."
@@ -172,7 +194,8 @@ the view works under `style-src 'self'`.
 
 - **Latency**: median, 95th and 99th percentile of `total` in milliseconds; three lines that differ in colour, dash
   pattern and, where a point is at least 8 px wide, marker.
-- **Throughput**: texts sent, divided by the seconds recorded in the point (`covered`).
+- **Throughput**: texts sent, divided by the seconds recorded in the point (`covered`); for the annotation model the
+  tokens its calls reported, input and output together.
 - **Failures**: failed calls a point, stacked by kind in the legend's order: Timeout (`model-timeout`), Transport
   (`model-transport`), HTTP error (`model-http`), Invalid output (`model-json`, `model-response-bound`,
   `model-output`), Busy (`model-busy`), and Other (`model-identity`, `invalid`, `config`, `other`) where it occurs.
@@ -212,8 +235,8 @@ The plane's contract suite proves that file against the plane, byte for byte; th
 against the file. The harness serves it by name (`dev/serve.mjs` names it in one place), and it is in the source of
 the check `models-web-browser`, so a change of the examples runs the view's suites again.
 
-`dev/capture.mjs <outDir>` renders the six pages of the mockups at 1440 px under the mockups' shot names, and three
-of them at 390 px and in the dark theme, for a person to look at.
+`dev/capture.mjs <outDir>` renders the seven pages of the mockups at 1440 px under the mockups' shot names, four of
+them at 390 px and in the dark theme, and page 7 with "MCP test" pressed, for a person to look at.
 
 ### The comparison with the mockups
 
@@ -222,21 +245,23 @@ The mockups are not kept in the repository. `dev/mock/export.mjs`, run once with
 shows: its texts with their kinds in document order, and of every chart its text alternative, grid, labels, marks and
 shapes). `tests/browser.mjs` renders each page from the first and compares with the second (`dev/mock/compare.mjs`).
 
-- **Must be equal**: every item of the six lists, 671 in all, in order; of the 16 drawn charts every x and every bar's
-  width to one decimal, and the y of the 11 whose value scale is the mockups'. Of the layout: the cards' widths (1152,
+- **Must be equal**: every item of the seven lists, 805 in all, in order; of the 20 drawn charts every x and every
+  bar's width to one decimal, and the y of the 15 whose value scale is the mockups'. Of the layout: the cards' widths (1152,
   or 568 and 568), the chart cards (568 × 331), one line of legend, the rows of facts, the controls' heights; and the
   vertical distance between each two consecutive blocks of the view (the page head, a notice above the parts, each
   part's head and the blocks under it: the cards, a card, the range's line, the tiles, the charts, the foot line),
-  53 distances, read from the mockups' pages by the measure that reads the module's (`measureDistances` in
+  63 distances, read from the mockups' pages by the measure that reads the module's (`measureDistances` in
   `dev/mock/extract.js`). Every scenario keeps the mockups' three distances at every width: 12 px between two blocks
   of a part, 32 px above a part's head, 24 px (routed) or 48 px (embedded) under the page head.
-- **Different on purpose**, named in `export.mjs` with the items each changes (21 in all):
-  - "HTTP error" for the mockups' "HTTP 5xx" (5 pages);
-  - the disabled choice "Annotation" (2);
+- **Different on purpose**, named in `export.mjs` with the items each changes (24 in all):
+  - "HTTP error" for the mockups' "HTTP 5xx" (6 pages);
+  - on page 7, "8,945 per call on average" for "8,853": the mockups divide the tokens by all calls of the range,
+    failed ones too; an answer's tokens are of the completed calls that reported them (1);
   - the hold's Identity row, "another model since <time>" for "matched until … · checked … ago" (1), which makes that
     row two lines;
-  - no "In use since" on the Annotation card (2 pages);
-  - no number in flight with Calls "All" (2 pages), which makes those tiles a line lower (101 px for 118);
+  - no "In use since" on the Annotation card (3 pages);
+  - no number in flight with Calls "All" (3 pages), which makes the tiles of pages 1 and 2 a line lower (101 px for
+    118);
   - "in the hour from Dec 2 10:00 UTC" for a minute of a 7-day range (1);
   - five of the sixteen value scales, whose tops follow the rule and are lower than the mockups' written ones;
   - the open "Data" has all 168 rows where the mockups draw 8 (the first 8 are compared).

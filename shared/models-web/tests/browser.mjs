@@ -155,7 +155,9 @@ try {
     'haystack-models-held': { cards: [1152], tiles: [SHORT_TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: ['Identity'] },
     // The first chart's "Data" is open: its card is as high as its rows, and the mockups draw fewer of them.
     'manure-models': { cards: [1152], tiles: [TILE_PX], charts: [null, CARD, CARD, CARD], twoLines: [] },
-    'blabber-models-empty': { cards: [1152], tiles: [], charts: [], twoLines: [] }
+    'blabber-models-empty': { cards: [1152], tiles: [], charts: [], twoLines: [] },
+    // The note of the tile "Tokens" has two lines, as on the mockups' page.
+    'chronicle-models-annotation': { cards: [568, 568], tiles: [TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] }
   };
   for (const name of MOCK_PAGES) {
     await run(`the mockups' page ${name}: its texts, kinds and geometry, and the layout the mockups' audit measured`, async ({ page, open }) => {
@@ -217,7 +219,7 @@ try {
     assert.doesNotMatch(await fact(page, 'embedding', 'Vector').textContent(), / of /);
     assert.deepEqual(await parts(page), ['In use', 'Index', 'Performance']);
   });
-  await run('reported and verified: the service\'s name for the model, when it was checked; an annotation model beside it adds the control "Model", whose second choice is not available', async ({ page, open }) => {
+  await run('reported and verified: the service\'s name for the model, when it was checked; an annotation model beside it adds the control "Model"', async ({ page, open }) => {
     await open('state-verified', AS_DRAWN);
     const summary = examples['summary/verified'];
     assert.deepEqual(await texts(view(page).locator('[data-role="embedding"] .model-name')), [summary.embedding.manifest.details.name]);
@@ -227,7 +229,7 @@ try {
     assert.deepEqual(await texts(view(page).locator('[data-role="annotation"] .model-id')), [summary.annotation.model]);
     assert.equal(await hasFact(page, 'annotation', 'In use since'), false, 'version 1 has no such time');
     const choices = await group(page, 'Model').locator('button').evaluateAll(nodes => nodes.map(node => [node.textContent, node.getAttribute('aria-pressed'), node.disabled, node.title]));
-    assert.deepEqual(choices, [['Embedding', 'true', false, ''], ['Annotation', 'false', true, 'Not available yet']]);
+    assert.deepEqual(choices, [['Embedding', 'true', false, ''], ['Annotation', 'false', false, '']]);
     assert.deepEqual(await texts(group(page, 'Calls').locator('button')), ['All', 'Documents', 'Queries']);
   });
   await run('unverified: "Not reachable" and since when; the model stays, and there is no notice', async ({ page, open }) => {
@@ -651,6 +653,91 @@ try {
     await button(group(page, 'Range'), '24 h').click();
     assert.deepEqual((await page.evaluate(() => window.__modelsFake.calls.filter(call => call.resource === 'history/1h').map(call => [call.beside, call.aborted]))).slice(-2), [[0, true], [0, false]]);
   });
+  // ---- "Model": the calls to the annotation model (the mockups' page 7) -----------------------------------------------
+  const chartFacts = page => view(page).locator('.chart-card').evaluateAll(cards => Object.fromEntries(cards.map(card => [card.dataset.chart, {
+    unit: card.querySelector('.card-head > span').textContent, legend: [...card.querySelectorAll('.chart-legend li')].map(item => item.textContent), label: card.querySelector('svg.chart').getAttribute('aria-label'),
+    empty: card.querySelector('svg.chart .chart-empty')?.textContent ?? null, drawing: [...card.querySelectorAll('svg.chart path[class^="series-"], svg.chart rect[class^="fail-"]')].map(node => node.getAttribute('d') ?? `${node.getAttribute('x')} ${node.getAttribute('y')} ${node.getAttribute('height')}`).join('|')
+  }])));
+  const choicesOf = (page, name) => texts(group(page, name).locator('button'));
+  await run('"Model": "Annotation" changes the choices of "Calls", the tiles and three charts and asks nothing; "Embedding" returns; the choice survives a refresh and another range', async ({ page, open }) => {
+    await page.clock.install({ time: START });
+    await open('chronicle-models-annotation', AS_OPENED);
+    await drawn(page);
+    const embeddingTiles = await tiles(page), embeddingCharts = await chartFacts(page), requests = await asked(page);
+    assert.deepEqual([await pressed(page, 'Model'), await choicesOf(page, 'Calls'), embeddingTiles[1].slice(0, 2), embeddingCharts.throughput.unit], [['Embedding'], ['All', 'Documents', 'Queries'], ['Texts', '408,786'], 'texts per second']);
+    // By the keyboard; the focus stays on the pressed choice.
+    await button(group(page, 'Model'), 'Annotation').focus();
+    await page.keyboard.press('Enter');
+    assert.deepEqual([await pressed(page, 'Model'), await choicesOf(page, 'Calls'), await pressed(page, 'Calls')], [['Annotation'], ['All', 'Annotation', 'MCP test'], ['All']]);
+    assert.deepEqual(await page.evaluate(() => [document.activeElement.textContent, document.activeElement.getAttribute('aria-pressed')]), ['Annotation', 'true']);
+    assert.deepEqual(await tiles(page), [['Calls', '15,368', 'annotation and MCP test'], ['Tokens', '136.1 M', 'input and output · 8,945 per call on average'], ['Median', '3,402 ms', 'per call, over the range'],
+      ['95th percentile', '8,940 ms', 'per call, over the range'], ['Failed', '1.03 %', '158 of 15,368 calls'], ['Busiest minute', '21 calls', 'Dec 4 14:22 UTC']]);
+    const annotationCharts = await chartFacts(page);
+    assert.deepEqual([annotationCharts.throughput.unit, annotationCharts.throughput.legend, annotationCharts.throughput.label], ['tokens per second', ['Input and output tokens'], 'Throughput in tokens per second, input and output together. The same figures are in the table Data below.']);
+    for (const chart of ['latency', 'throughput', 'failures']) assert.notEqual(annotationCharts[chart].drawing, embeddingCharts[chart].drawing, `${chart} is of the annotation calls`);
+    assert.deepEqual(annotationCharts.backlog, embeddingCharts.backlog, 'what waits to be embedded is the index\'s: not narrowed');
+    assert.deepEqual(await asked(page), requests, 'a choice asks nothing');
+    // The second purpose.
+    await button(group(page, 'Calls'), 'MCP test').click();
+    const mcpTiles = await tiles(page);
+    assert.deepEqual([await pressed(page, 'Calls'), mcpTiles[0], mcpTiles[1], mcpTiles[5]], [['MCP test'], ['Calls', '883', 'MCP test'], ['Tokens', '8.2 M', 'input and output · 9,245 per call on average'], ['Busiest minute', '1 calls', 'Dec 4 14:22 UTC · at most 1 in flight']]);
+    // A refresh of the history keeps the choice.
+    const made24 = await made(page, 'history/24h');
+    await page.clock.runFor(HISTORY_REFRESH_MS['24h']);
+    await page.waitForFunction(count => window.__modelsFake.calls.filter(call => call.resource === 'history/24h' && call.answered).length === count + 1, made24);
+    assert.deepEqual([await pressed(page, 'Model'), await pressed(page, 'Calls'), await tiles(page)], [['Annotation'], ['MCP test'], mcpTiles]);
+    // Another range keeps it too. That range's answer has no annotation call: the role's range is one without calls.
+    await answer(page, 'history/7d', { answer: examples['history/7d'] });
+    await button(group(page, 'Range'), '7 d').click();
+    await view(page).locator('.models-tiles > .tile').first().waitFor();
+    assert.deepEqual([await pressed(page, 'Range'), await pressed(page, 'Model'), await pressed(page, 'Calls'), (await tiles(page)).map(tile => tile[1])], [['7 d'], ['Annotation'], ['MCP test'], ['0', '0', '–', '–', '–', '–']]);
+    await button(group(page, 'Range'), '24 h').click();
+    await view(page).locator('.models-tiles > .tile').first().waitFor();
+    assert.deepEqual([await pressed(page, 'Model'), await pressed(page, 'Calls'), await tiles(page)], [['Annotation'], ['MCP test'], mcpTiles]);
+    // "Embedding" returns to what was shown, with all its purposes.
+    await button(group(page, 'Model'), 'Embedding').click();
+    await drawn(page);
+    assert.deepEqual([await pressed(page, 'Model'), await choicesOf(page, 'Calls'), await pressed(page, 'Calls'), await tiles(page), await chartFacts(page)], [['Embedding'], ['All', 'Documents', 'Queries'], ['All'], embeddingTiles, embeddingCharts]);
+  });
+  await run('"Model" on the plane\'s own answers: the annotation calls of its largest example; and an annotation model whose range has no annotation call', async ({ page, open }) => {
+    await open('state-largest', AS_DRAWN);
+    await drawn(page);
+    const all = examples['history/24h-largest'].calls.find(entry => entry.role === 'annotation' && entry.purpose === 'all').range;
+    assert.deepEqual([all.completed, all.cancelled, all.inputTokens, all.outputTokens, all.usageCalls], [2874, 32, 3_618_222, 401_022, 2874], 'the example');
+    await button(group(page, 'Model'), 'Annotation').click();
+    // 2,874 completed, 32 cancelled and 22 failed calls; 4,019,244 tokens of 2,874 reports.
+    assert.deepEqual(await tiles(page), [['Calls', '2,928', 'annotation and MCP test'], ['Tokens', '4.0 M', 'input and output · 1,398 per call on average'], ['Median', '1,297 ms', 'per call, over the range'],
+      ['95th percentile', '1,927 ms', 'per call, over the range'], ['Failed', '0.75 %', '22 of 2,928 calls'], ['Busiest minute', '4 calls', 'Dec 5 13:31 UTC']]);
+    const largest = await chartFacts(page);
+    assert.deepEqual([largest.throughput.unit, largest.latency.empty, largest.throughput.empty, largest.failures.empty, largest.failures.legend], ['tokens per second', null, null, null, ['Timeout', 'Transport', 'HTTP error', 'Invalid output', 'Busy', 'Other']]);
+    // The same summary with a day in which no annotation call was made: the choice is there, and shows a range without calls.
+    await open('state-verified', AS_DRAWN);
+    await drawn(page);
+    assert.equal(examples['history/24h'].calls.some(entry => entry.role === 'annotation'), false, 'the example has no annotation entry');
+    await button(group(page, 'Model'), 'Annotation').click();
+    assert.deepEqual(await tiles(page), [['Calls', '0', 'annotation and MCP test'], ['Tokens', '0', 'nothing was sent'], ['Median', '–', 'no calls'], ['95th percentile', '–', 'no calls'], ['Failed', '–', 'no calls'], ['Busiest minute', '–', 'no calls']]);
+    const none = await chartFacts(page);
+    assert.deepEqual([none.latency.empty, none.throughput.empty, none.failures.empty, none.backlog.empty, none.throughput.unit, await choicesOf(page, 'Calls')], ['No calls in this range.', 'No calls in this range.', 'No calls in this range.', null, 'tokens per second', ['All', 'Annotation', 'MCP test']]);
+  });
+  await run('a service without an annotation model has no control "Model"; one that loses it while "Annotation" is chosen returns to the embedding model', async ({ page, open }) => {
+    await page.clock.install({ time: START });
+    await open('haystack-models', AS_DRAWN);
+    assert.deepEqual([await group(page, 'Model').count(), await view(page).locator('[role="group"]').count()], [0, 2]);
+    await openHeld(page, open, 'state-earlier-counts');
+    await view(page).locator('.models-tiles > .tile').first().waitFor();
+    assert.equal(await group(page, 'Model').count(), 0);
+    // The next summary has an annotation model: the control comes. The one after has none again.
+    await answer(page, 'summary', { answer: examples['summary/verified'] });
+    await answer(page, 'history/24h', { answer: examples['history/24h-largest'] });
+    await page.clock.runFor(SUMMARY_REFRESH_MS);
+    await group(page, 'Model').waitFor();
+    await button(group(page, 'Model'), 'Annotation').click();
+    assert.deepEqual([await pressed(page, 'Model'), await choicesOf(page, 'Calls')], [['Annotation'], ['All', 'Annotation', 'MCP test']]);
+    await answer(page, 'summary', { answer: examples['summary/earlier-counts'] });
+    await page.clock.runFor(SUMMARY_REFRESH_MS);
+    await page.waitForFunction(() => document.querySelector('[role="group"][aria-label="Model"]') === null);
+    assert.deepEqual([await choicesOf(page, 'Calls'), await pressed(page, 'Calls'), (await tiles(page))[1][0]], [['All', 'Documents', 'Queries'], ['All'], 'Texts']);
+  });
   await run('"Data": as many rows as points, newest first; closed, the rows are gone; it stays open over a refresh', async ({ page, open }) => {
     await page.clock.install({ time: START });
     await open('haystack-models', AS_DRAWN);
@@ -723,7 +810,7 @@ try {
       if (stop === null) break;
       stops.push(stop);
     }
-    assert.deepEqual(stops, ['button Copy the checkpoint', 'button Copy the manifest id', 'button Copy the revision', 'button 1 h', 'button 24 h', 'button 7 d', 'button 30 d', 'button All', 'button Documents', 'button Queries', 'button Embedding',
+    assert.deepEqual(stops, ['button Copy the checkpoint', 'button Copy the manifest id', 'button Copy the revision', 'button 1 h', 'button 24 h', 'button 7 d', 'button 30 d', 'button All', 'button Documents', 'button Queries', 'button Embedding', 'button Annotation',
       'summary Data', 'summary Data', 'summary Data', 'summary Data']);
   });
 
