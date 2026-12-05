@@ -2,14 +2,14 @@ package blabber.storage.clickhouse
 
 import blabber.auth.{BlabberAuth, DeclaredIdRecords, Standing}
 import blabber.retrieval.{ProjectionPolicy, SearchIndex}
-import blabber.storage.{BlabberStorage, ChatStore}
+import blabber.storage.{BlabberStorage, ChatStore, StoreOpening}
 import cats.effect.IO
 import java.time.Clock
 import ponygirls.auth.{DeclaredInstallation, IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.clickhouse.{ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
 import ponygirls.clickhouse.{ClickHouseEngine, KeyRange, ReadView, Row, WriteView}
-import ponygirls.retrieval.{EmbeddingSpace, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, PreferenceRows}
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval, PreferenceRows}
 
 /** Blabber's storage in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the chat
   * rows ([[ClickHouseChatStore]], kinds `blabber.`), the shared account storage (`shared/service-auth-clickhouse`,
@@ -63,10 +63,17 @@ final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickH
     * to the shape's limit where that is larger, in the same unit, and is never lowered ([[StoreLayout]]). Of two
     * processes that call it at once, one commits the unit and the other fails `conflict-with-writer` and, made
     * again, finds the work done. */
-  def migrate: IO[Unit] = engine.createTables(retrieval.tables) *> engine.write { view =>
+  def migrate: IO[Unit] = migrate(_ => ())
+  /** [[migrate]] with a step of a start on the record of adopted manifests ([[ClickHouseBlabberStorage.opening]]):
+    * `record` runs in the unit that settles the three layouts, after the index's part of it, so what it writes is a
+    * row of that unit's one block or does not exist. The staged tables are made before the unit, by statements of
+    * their own that no unit holds: a unit that fails leaves them, empty, and no row. */
+  def migrate(record: ManifestLedger => Unit): IO[Unit] = engine.createTables(retrieval.tables) *> engine.write { view =>
     val known = layout.settle(view)
     ClickHouseAccounts.initialize(view)
-    (known, retrieval.migrate(view, None))
+    val beyond = retrieval.migrate(view, None)
+    record(ClickHouseBlabberStorage.ledger.on(view))
+    (known, beyond)
   }.flatMap { (known, beyond) => IO(layout.learned(known)) *> (if (beyond.isEmpty) IO.unit else retrieval.migrate(engine)) }
 }
 object ClickHouseBlabberStorage {
@@ -82,6 +89,24 @@ object ClickHouseBlabberStorage {
     new ClickHouseRetrieval(SearchIndex.Namespace, space.map(RetrievalProfile(_, policy.id)), ClickHouseRetrieval.CandidatesPerLeg, Some(
       PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Blabber), IndexingPreferenceLayout.key,
         IndexingPreferenceLayout.Enabled, IndexingPreferenceLayout.Epoch, indexing.defaultEnabled)))
+
+  /** The record of the manifests the index was built with: the adapter's ledger (rows of the kind
+    * `retrieval.manifest` in `control`) under the index's namespace. The rows are none of the index's kinds: its
+    * layout, its purges and a binary from before the ledger leave them. */
+  private val ledger = new ClickHouseManifestLedger(SearchIndex.Namespace)
+  /** The engine's database as a start opens its index ([[StoreOpening]]), with the storages of [[apply]]. `saved` is
+    * a unit that only reads: it waits for no unit that writes. `profiled` records in the unit that settles the
+    * layouts of the storage with the profile ([[ClickHouseBlabberStorage.migrate]]): a unit of the engine that may
+    * write, which commits only in the slot after the head it read, so of two starts that adopt at once one fails
+    * `conflict-with-writer` and nothing of it exists. */
+  def opening(engine: ClickHouseEngine, policy: ProjectionPolicy, indexing: IndexingPolicy, standing: Standing, shape: StoreShape): StoreOpening = new StoreOpening {
+    def unprofiled: IO[BlabberStorage] = { val built = ClickHouseBlabberStorage(engine, policy, None, indexing, standing, shape); built.migrate.as(built) }
+    def saved: IO[Option[AdoptedManifest]] = engine.read(ledger.current)
+    def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = {
+      val built = ClickHouseBlabberStorage(engine, policy, Some(space), indexing, standing, shape)
+      built.migrate(record).as(built)
+    }
+  }
 
   /** Whether chat data has named the account id, in the state of `view`. */
   private def named(view: ReadView, id: String): Boolean = view.get(BlabberKinds.Identity, Keys.identity(id)).nonEmpty
