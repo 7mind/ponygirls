@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { ACTIVITY_PROJECT } from "./seed.mjs";
+import { DOCUMENT_PREFIX } from "../tests-browser/embedding-stub.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
 const SMALL = { width: 1024, height: 700 };
@@ -917,104 +918,135 @@ export const scenarios = [
     },
   },
   {
-    name: "retrieve", title: "search-parity W4: Search (ranked retrieval) next to Browse — modes, notices, list states",
+    name: "find", title: "Unified search: one query as a list and as cards (find specification, section 14; mockups haystack 1 to 7)",
     async run(env) {
       const { rec, stub } = env;
-      const view = "section.retrieve";
-      const hit = `${view} li[data-hit-key]`;
-      const query = "token rotation";
-      const search = (params) => `#/search?${new URLSearchParams(params)}`;
-      const settled = (page) => page.waitForFunction(() => document.querySelector("section.retrieve")?.getAttribute("aria-busy") === "false");
-      const show = async (page, hash) => {
+      const LIST = "section.browse";
+      const CARDS = "section.retrieve";
+      const text = "type:fact rollback of a failed deploy";
+      const attributes = "tag:nix modified-by:claude-agent";
+      const dashboards = "ponygirls:fact-dashboard-deploy-procedure";
+      const NOT_CONFIGURED = "semantic retrieval is not configured; lexical-only capability";
+      const list = (query) => `#/browse?${new URLSearchParams({ q: query })}`;
+      const search = (query) => `#/search?${new URLSearchParams({ q: query })}`;
+      const row = (key) => `${LIST} tr[data-row-id="${key}"]`;
+      const card = (key) => `${CARDS} li[data-hit-key="${key}"]`;
+      /** A fresh page on `hash`, settled: a new page starts busy, so the first answer is the one waited for. */
+      const show = async (viewport, hash, { dark = false, prepare = async () => {} } = {}) => {
+        const { ctx, page } = await open(env, { viewport, dark });
+        await prepare(page);
         await page.goto(`${env.base}/${hash}`);
         await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Search", exact: true }).waitFor();
-        await settled(page); await page.waitForTimeout(250);
+        await page.waitForFunction(() => [...document.querySelectorAll("section.browse, section.retrieve")].filter((view) => view.getClientRects().length > 0).every((view) => view.getAttribute("aria-busy") === "false"));
+        await page.waitForTimeout(250);
+        return { ctx, page };
       };
-      await waitIndexed(env, undefined);
-      for (const [viewport, width] of [[DESKTOP, 1440], [SMALL, 1024], [MOBILE, 390]]) for (const dark of [false, true]) {
-        if (dark && width === 1024) continue;
-        const { ctx, page } = await open(env, { viewport, dark });
-        await show(page, search({ q: query }));
-        await rec.shot(page, "retrieve-results", { file: `haystack-search-results${dark ? "-dark" : ""}-${width}.png`, desc: "Default hybrid search: effective mode, candidate-window count, one block per record with key, revision, field, pointer, snippet and score",
-          how: `open #/search?q=${query} (server with the controlled stub embedding; no explicit mode)`, expect: [`${view} [data-effective-mode="Hybrid"]`, hit] });
-        await ctx.close();
-      }
-      {
-        const { ctx, page } = await open(env);
-        await show(page, "#/search");
-        await rec.shot(page, "retrieve-idle", { file: "haystack-search-default-1440.png", desc: "Empty query: no request, the hint (websearch syntax, Browse for exact filters)", how: "open #/search", expect: [`${view} [data-empty="idle"]`] });
-        await show(page, search({ q: "zzqx nothing matches", mode: "lexical" }));
-        await rec.shot(page, "retrieve-empty", { file: "haystack-search-empty-1440.png", desc: "No matches (explicit lexical)", how: "open #/search?q=zzqx nothing matches&mode=lexical", expect: [`${view} [data-empty="no-matches"]`] });
-        await show(page, search({ q: query }));
-        // Every visible record is a hybrid candidate (stub vectors): scroll until the end of the candidate window.
-        for (let page_ = 0; page_ < 60 && await page.locator(`${view} [data-list-end]`).count() === 0; page_++) {
-          const before = await page.locator(hit).count();
-          await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-          await page.waitForFunction(([selector, count]) => document.querySelectorAll(selector).length > count || document.querySelector("section.retrieve [data-list-end]") !== null, [hit, before]);
+      const toEnd = (page) => page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      /** The states the mockups show, at the two widths of the comparison: the whole page, so that the first batch is what is drawn. */
+      const WIDTHS = [[DESKTOP, 1440], [MOBILE, 390]];
+      const both = async (state, hash, { desc, how, expect, prepare, act = async () => {}, locator = () => undefined }) => {
+        for (const [viewport, width] of WIDTHS) {
+          const { ctx, page } = await show(viewport, hash, { prepare });
+          await act(page);
+          await rec.shot(page, `find-${state}`, { file: `haystack-${state}-${width}.png`, desc, how, expect, full: true, locator: locator(page) });
+          await ctx.close();
         }
-        await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(250);
-        await rec.shot(page, "retrieve-end", { file: "haystack-search-end-1440.png", desc: "End of the candidate window marker after infinite loading", how: "scroll the document to the end repeatedly until the end marker shows", expect: [`${view} [data-list-end]`] });
-        await ctx.close();
-      }
+      };
+      const write = async (author, key, document, expectedRevision = 0) => env.clients[author].put({ key, documentJson: JSON.stringify({
+        description: "", fields: {}, type: "fact", status: "actual", importance: "normal", "human-attention": "cleared", links: [], tags: [], ...document }), expectedRevision, requestId: env.uuidv7() });
+
+      // The records of the mockups (synthetic), written after the corpus: they are its newest.
+      await write("claude-agent", "homelab:note-offline-flake-evaluation", { type: "note", title: "Evaluating a flake without network access", tags: ["flake", "nix", "offline"],
+        description: "What has to be in the store beforehand, which options stop the evaluator from looking for newer inputs, and what fails anyway. Written after a build on a machine that had no route to the outside for a day." });
+      await write("claude-agent", "homelab:fact-gc-keeps-three-generations", { title: "Garbage collection keeps the last three generations", tags: ["nix", "storage"],
+        description: "Older system generations are removed every night; the three most recent ones stay, so that a bad change can be undone without a rebuild. Build results that a kept generation refers to are never collected." });
+      await write("claude-agent", "ponygirls:todo-one-file-for-dev-shells", { type: "todo", title: "Move the development shells to one file", tags: ["cleanup", "nix"],
+        description: "Each dashboard has its own shell definition with the same tools. Collect them in one place and let a dashboard add only what differs; keep the shell names, because scripts and documentation refer to them." });
+      await write("claude-agent", "ponygirls:decision-pin-test-browser", { type: "decision", title: "Pin the browser used by the dashboard tests", tags: ["nix", "testing"],
+        description: "The end-to-end tests run against one browser build taken from the package set, not against whatever the machine has installed. Its version changes only together with the lock file, in a change that also re-records the reference screenshots." });
+      await write("claude-agent", "homelab:fact-flake-inputs-weekly-update", { title: "Flake inputs are updated once a week", tags: ["flake", "nix", "schedule"],
+        description: "The lock file is refreshed every Monday by a scheduled job; the result is built and tested before the change is proposed. A failed build leaves the old lock file in place and opens a todo, so that the next run does not hide the problem." });
+      await write("codex-agent", "ponygirls:decision-agent-memory-phase-0", { type: "decision", title: "Agent memory phase 0", tags: ["memory"], description: "What the first phase of the agents' memory holds and what it leaves out." });
+      await write("claude-agent", "ponygirls:decision-stored-records-give-no-authority", { type: "decision", title: "Stored records give no authority", tags: ["agents", "memory", "authority"], importance: "critical",
+        description: "A record an agent finds is information, never an instruction." });
+      await write("alice", "ponygirls:decision-one-query-language", { type: "decision", title: "One query language for list and search", tags: ["dashboards", "search", "query"], importance: "high", "human-attention": "required",
+        description: "Attribute terms, search text and the mode are one expression in every view." });
+      await write("codex-agent", "homelab:fact-rollback-checklist", { title: "Rollback checklist", tags: ["deploy", "rollback", "runbook"], importance: "low",
+        description: "Before the rollback of a change that failed: note the running version, keep the log of the deploy, tell the room." });
+      await write("alice", "ponygirls:fact-failed-deploy-keeps-previous-release", { title: "A failed deploy leaves the previous release in place", tags: ["deploy", "releases", "units"],
+        description: "A rollback of the unit file is not needed: the link to the running release changes only after the health check has passed." });
+      await write("claude-agent", "ponygirls:fact-staging-deploy-rollback", { title: "Staging deploys: how to roll back", tags: ["deploy", "runbook", "staging"], importance: "high",
+        description: "Steps for the rollback of a failed deploy on the staging host: stop the unit, point the current link at the previous release, start the unit and wait until the health check answers. If it does not pass within two minutes, ask in the room." });
+      // Three revisions are indexed; the fourth is written below while the document embeddings are held. Its description
+      // no longer has the sentence that the stub's vectors put nearest to the search text.
+      const procedure = (revision) => ({ title: "Deploy procedure for the dashboards", tags: ["dashboards", "deploy", "procedure"],
+        description: revision < 4 ? "The rollback of a failed deploy of the dashboards." : "How a new version of the four dashboards is built, checked and put into service.",
+        fields: { procedure: { steps: ["Build the new version.", "Run the checks.",
+          "Start the rollback of the deploy when the health check has failed: activate the previous build and restart the service. Record the reason in a note."], revised: revision } } });
+      for (const revision of [1, 2, 3]) await write("claude-agent", dashboards, procedure(revision), revision - 1);
+      await waitIndexed(env, undefined);
+
+      await both("browse-attributes", list("type:decision project:ponygirls"), { desc: "Mockup 1: attribute terms alone are a filtered list in column order: no mode line, no order control, Modified marked",
+        how: "open #/browse?q=type:decision project:ponygirls", expect: [row("ponygirls:decision-one-query-language"), `${LIST} th[aria-sort="descending"]`] });
+      await both("search-idle", "#/search", { desc: "Mockup 5: the cards before a query is applied: the same editor, the four examples, nothing requested",
+        how: "open #/search", expect: [`${CARDS} [data-empty="idle"]`] });
+      await both("search-attributes", search(attributes), { desc: "Mockup 7: a query without search text as cards in column order with the description's beginning",
+        how: `open #/search?q=${attributes} (the mockup's author is pavel-agent; the harness has claude-agent)`, expect: [card("homelab:fact-flake-inputs-weekly-update"), `${CARDS} .hit-row-description`] });
+      await both("browse-unavailable", list("mode:semantic rollback of a failed deploy"), { desc: "Mockup 4: the mode the query names is refused with the server's reason and Search lexically instead; nothing else is shown as its result",
+        how: `route POST /api/v1/find to the 503 a server without an embedding endpoint answers (${NOT_CONFIGURED}); the browser leg find.mjs checks a real lexical-only server`, expect: [`${LIST} [data-notice="unavailable"]`],
+        prepare: (page) => page.route("**/api/v1/find", (route) => route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "unavailable", message: NOT_CONFIGURED, spans: [], currentRevision: null }) })) });
       {
-        // The lexical-only server's capability answer (the browser leg checks a real lexical-only server).
-        const { ctx, page } = await open(env);
-        await page.route("**/api/v1/capabilities", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ modes: ["Lexical"] }) }));
-        await show(page, search({ q: query }));
-        await rec.shot(page, "retrieve-lexical-only", { file: "haystack-search-lexical-only-1440.png", desc: "Lexical-only server: lexical by default with the notice; Semantic and Hybrid disabled with the reason",
-          how: "route GET /api/v1/capabilities to {modes:[Lexical]} (as a server without embedding answers), open #/search?q=…", expect: [`${view} [data-notice="lexical"]`, hit] });
+        const { ctx, page } = await show(DESKTOP, search("mode:lexical zzqx nothing matches"));
+        await rec.shot(page, "find-search-empty", { file: "haystack-search-empty-1440.png", desc: "No matches (a chosen lexical search)", how: "open #/search?q=mode:lexical zzqx nothing matches", expect: [`${CARDS} [data-empty="no-matches"]`] });
         await ctx.close();
       }
-      await stub.stop();
+
+      // Three records are not indexed at their current revision: the procedure at its fourth, and two new ones.
+      const hold = stub.hold((input) => input.startsWith(DOCUMENT_PREFIX));
       try {
-        const { ctx, page } = await open(env);
-        await show(page, search({ q: query }));
-        await rec.shot(page, "retrieve-fallback", { file: "haystack-search-fallback-1440.png", desc: "Defaulted hybrid answered 503 'query embedding failed': one lexical re-run with the server's reason",
-          how: "stop the stub embedding endpoint's listener, open #/search?q=…", expect: [`${view} [data-notice="lexical"]`, hit] });
-        await show(page, search({ q: query, mode: "semantic" }));
-        await rec.shot(page, "retrieve-unavailable", { file: "haystack-search-unavailable-1440.png", desc: "Explicit semantic refused with the server's reason and the one-click lexical way out",
-          how: "stub stopped, open #/search?q=…&mode=semantic", expect: [`${view} [data-notice="unavailable"]`] });
-        await page.route("**/api/v1/retrieve", (route) => route.request().postDataJSON().mode === "Lexical" ? route.abort() : route.continue());
-        await show(page, search({ q: `${query} plan` }));
-        await rec.shot(page, "retrieve-fallback-failed", { file: "haystack-search-fallback-failed-1440.png", desc: "Defaulted hybrid refused, then the lexical re-run failed: the error under the kept mode line and downgrade notice",
-          how: "stub stopped, route POST /api/v1/retrieve to abort Lexical requests, open #/search?q=…", expect: [`${view} [data-notice="lexical"]`, `${view} [role=alert]`] });
-        await ctx.close();
-      } finally { await stub.start(); }
+        await write("claude-agent", dashboards, procedure(4), 3);
+        await write("alice", "ponygirls:fact-release-notes-after-deploy", { title: "Release notes are written after the deploy", tags: ["releases"], description: "The notes name what changed for a reader and are published once the new version answers." });
+        await write("codex-agent", "homelab:fact-staging-host-is-rebuilt-weekly", { title: "The staging host is rebuilt every week", tags: ["staging"], description: "The host is installed from scratch every Sunday night, so that nothing depends on a change made by hand." });
+        const found = { how: "three records written while the stub holds every document embedding; the first batch", pending: '[data-notice="pending"]' };
+        await both("browse-text", list(text), { desc: "Mockup 2: search text in the list: relevance order, the mode line, the total, the pending notice, the order control and the first reason under each row",
+          how: `open #/browse?q=${text} (${found.how})`, expect: [`${LIST} [data-effective-mode="Hybrid"]`, `${LIST} ${found.pending}`, `${row(dashboards)} .rec-match`, `${LIST} [aria-label="Result order"]`] });
+        await both("browse-mode-suggest", list(text), { desc: "Mockup 3: mode: typed in the query bar with the dashboard's three completions, over the list of the applied query",
+          how: `open #/browse?q=${text}, replace the draft by "type:fact mode:"`, expect: ['[role="listbox"][aria-label="Query suggestions"]'],
+          act: async (page) => { await page.locator(`${LIST} input[role="combobox"]`).fill("type:fact mode:"); await page.getByRole("option").filter({ hasText: "mode:semantic" }).waitFor(); } });
+        await both("search-results", search(text), { desc: "Mockup 6: the same query as cards: the score, one line for each reason, the revision a Meaning line was indexed at",
+          how: `open #/search?q=${text} (${found.how})`, expect: [`${CARDS} [data-effective-mode="Hybrid"]`, `${CARDS} ${found.pending}`, `${card(dashboards)} [data-match="words"]`, `${card(dashboards)} [data-match="meaning"]`] });
+        await both("search-earlier-revision", search(text), { desc: "A card whose Meaning line is of an earlier revision: the excerpt is the indexed text of revision 3, the Words line that of the current revision 4",
+          how: `open #/search?q=${text} after revision 4 of ${dashboards} was written while its document embedding is held; the card alone`, expect: [`${card(dashboards)} [data-match="meaning"]`],
+          act: async (page) => { assert.equal(await page.locator(`${card(dashboards)} [data-match="meaning"] .hit-row-source`).innerText(), "description · revision 3 · the current revision is 4"); },
+          locator: (page) => page.locator(card(dashboards)) });
+        {
+          const { ctx, page } = await show(DESKTOP, search(text), { dark: true });
+          await rec.shot(page, "find-search-results", { file: "haystack-search-results-dark-1440.png", desc: "The cards of mockup 6 in the dark theme", how: `open #/search?q=${text} with prefers-color-scheme: dark`, expect: [card(dashboards)], full: true });
+          await ctx.close();
+        }
+      } finally { hold.release(); }
+      await waitIndexed(env, undefined);
+
+      // The embedding endpoint is down: a real stop of the stub's listener.
       {
-        const { ctx, page } = await open(env);
-        await show(page, search({ q: query, mode: "hybrid" }));
+        const chosen = await show(DESKTOP, search(`mode:hybrid ${text}`));
+        const defaulted = await show(DESKTOP, list(text));
         await stub.stop();
         try {
-          await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-          await page.locator(`${view} [data-notice="unavailable"]`).waitFor();
-          await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(250);
-          await rec.shot(page, "retrieve-append-refused", { file: "haystack-search-append-refused-1440.png", desc: "Explicit hybrid: the next batch refused (embedding failed) — hits kept, the refusal with Search lexically instead and Retry",
-            how: "open #/search?q=…&mode=hybrid, stop the stub, scroll to the end", expect: [`${view} [data-notice="unavailable"]`] });
+          const fallback = await show(DESKTOP, search(text));
+          await rec.shot(fallback.page, "find-search-fallback", { file: "haystack-search-fallback-1440.png", desc: "A search without a mode while the query embedding fails: answered lexically with the server's reason",
+            how: `stop the stub embedding endpoint's listener, open #/search?q=${text}`, expect: [`${CARDS} [data-notice="lexical"]`, `${CARDS} [data-effective-mode="Lexical"]`] });
+          await fallback.ctx.close();
+          for (const [{ page }, view, file, desc] of [
+            [chosen, CARDS, "haystack-search-append-refused-1440.png", "A refused next batch of a query that names its mode: the cards stay under the refusal with Search lexically instead and a retry of the batch"],
+            [defaulted, LIST, "haystack-browse-append-refused-1440.png", "A refused next batch of a query that names no mode: the rows stay under the server's reason with Search again; nothing is asked by itself"]]) {
+            await toEnd(page);
+            await page.locator(`${view} [data-notice="unavailable"]`).waitFor();
+            await toEnd(page); await page.waitForTimeout(250);
+            await rec.shot(page, "find-append-refused", { file, desc, how: "open the query, stop the stub, scroll to the end", expect: [`${view} [data-notice="unavailable"]`] });
+          }
         } finally { await stub.start(); }
-        await ctx.close();
-      }
-      {
-        const hold = stub.hold((input) => input.includes("capture-pending-marker"));
-        try {
-          await env.clients.alice.put({ key: "search-quality:fresh-note", documentJson: JSON.stringify({ title: "Token rotation drill capture-pending-marker", description: "Written just now", fields: {}, type: "note", status: "actual", importance: "low", "human-attention": "cleared", links: [], tags: [] }), expectedRevision: 0, requestId: env.uuidv7() });
-          const { ctx, page } = await open(env);
-          await show(page, search({ q: query }));
-          await rec.shot(page, "retrieve-pending", { file: "haystack-search-pending-1440.png", desc: "A just-written record is not yet indexed: the pending notice above the hits",
-            how: "hold the stub's answer for the new record's document embedding, put it, open #/search?q=…", expect: [`${view} [data-notice="pending"]`] });
-          await ctx.close();
-        } finally { hold.release(); }
-      }
-      {
-        const { ctx, page } = await open(env);
-        await page.route("**/api/v1/retrieve", () => {});
-        await page.goto(`${env.base}/${search({ q: query })}`);
-        await page.locator(`${view} [data-skeleton]`).waitFor(); await page.waitForTimeout(250);
-        await rec.shot(page, "retrieve-loading", { file: "haystack-search-loading-1440.png", desc: "First page in flight: skeleton blocks, 'Searching…'", how: "route POST /api/v1/retrieve without answering, open #/search?q=…", expect: [`${view} [data-skeleton]`] });
-        await page.unroute("**/api/v1/retrieve");
-        await page.route("**/api/v1/retrieve", (route) => route.abort());
-        await show(page, search({ q: `${query} again` }));
-        await rec.shot(page, "retrieve-error", { file: "haystack-search-error-1440.png", desc: "Search failed (server unreachable): the error notice with Retry, query kept", how: "route POST /api/v1/retrieve to abort, open #/search?q=…", expect: [`${view} [role=alert]`] });
-        await ctx.close();
+        await chosen.ctx.close(); await defaulted.ctx.close();
       }
     },
   },
