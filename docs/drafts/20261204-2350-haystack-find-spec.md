@@ -172,7 +172,9 @@ record's current revision although the hit can be of an earlier, published one; 
 themselves a `project:`, `type:`, `status:`, `importance:` or `human-attention:` predicate (the five attributes the
 projection holds **[C `HaystackRetrieval.scala`]**), each once, in source order, at most `RetrievalUnit.MaxFilters`
 (64); the index refuses more as `invalid` **[C `RetrievalUnit.scala`]**, and the context check covers the rest.
-`includeArchived` is `Query.hasArchiveSelector` of the query. A record met twice is ignored the second time: within
+`includeArchived` is `Query.hasArchiveSelector` of the query. A record met twice is ignored the second time, whatever that later hit holds (the checks of R11 are made of a record's
+first hit: the index finds a record once, so a later hit of it is no statement about the store; made exact on
+2026-12-05 after the check of H1a's corrections): within
 one state an exact scan cannot repeat one, an approximate one may (open point O3). A query whose context the filters
 and the archive flag express fully costs one page a search text; any other at most `max(1, ceil(total / nearestPage))` pages for a total that does not change, 10 in
 production.
