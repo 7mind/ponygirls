@@ -51,7 +51,8 @@ object Nearest {
       if (pending.isEmpty) pending = Some(read.pending)
       val pages = read.hits.toVector.grouped(bounds.nearestPage)
       var taken = 0
-      // The first page of a read is taken as the read was asked for; a later one where a read of its own would be.
+      // A read's first page is taken, since the read was asked for; a later page of it where a reading of one page at
+      // a time would ask for that page: while the set is not full and the index's count says that hits follow.
       while (pages.hasNext && (taken == 0 || (held < bounds.nearestPerText && offset + taken < read.total))) {
         val page = pages.next()
         taken += page.size
