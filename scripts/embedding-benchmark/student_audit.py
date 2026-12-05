@@ -10,14 +10,23 @@ length in words, and the final report gives its primary figure with and without 
              holds out. Writes <student-dir>/runs/<run>/results/audit-queries.json (aggregates) and
              audit-queries.jsonl (private: per query id its words and the number of passages).
 
+    lines    the plan's 3.2 on near-equal text: for a seeded 20,000 of the trainer's passages, the share of their
+             lines of 40 bytes or more that are a line of a piece of the benchmark's corpus (rule (e) removes a
+             passage whose whole text is a piece's; the same content cut at other offsets stays).
+    records  the plan's 3.6 on Haystack's records: how many of the trainer's passages hold the beginning of a
+             record's description (its first RECORD_PROBE characters, or all of it when it is shorter; descriptions
+             of fewer than LINE_BYTES bytes are not looked for), character for character, and of how many records.
+
 Nothing here needs a GPU. Standard output holds aggregates only.
 """
 
 import argparse
 import collections
+import hashlib
 import json
 import multiprocessing
 import os
+import random
 import time
 
 import benchmark_eval
@@ -26,6 +35,9 @@ import student_corpus
 import student_data
 
 CHUNK = 2000
+LINE_BYTES = 40
+LINES_SAMPLE = 20000
+RECORD_PROBE = 100
 BUCKETS = ((1, 1, "1"), (2, 2, "2"), (3, 3, "3"), (4, 5, "4 to 5"), (6, 9, "6 to 9"), (10, None, "10 and more"))
 _FORMS = {}
 
@@ -116,6 +128,86 @@ def queries(arguments):
     print(json.dumps(out, indent=1))
 
 
+def long_lines(text):
+    """The lines of a text of LINE_BYTES bytes or more, without the white space at their ends, as digests."""
+    out = []
+    for line in text.splitlines():
+        line = line.strip().encode("utf-8", "surrogatepass")
+        if len(line) >= LINE_BYTES:
+            out.append(hashlib.blake2b(line, digest_size=8).digest())
+    return out
+
+
+def shared_lines(passages, corpus_lines):
+    """Per passage (its long lines, how many of them are lines of the corpus). `corpus_lines`: a set of digests."""
+    out = []
+    for text in passages:
+        found = long_lines(text)
+        out.append((len(found), sum(1 for line in found if line in corpus_lines)))
+    return out
+
+
+def lines(arguments):
+    data, student = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir)
+    started = time.monotonic()
+    rows = sum(len(chunk) for chunk in passage_chunks(os.path.join(student, arguments.name)))
+    wanted = set(random.Random(student_data.TRAINING_SEED).sample(range(rows), min(LINES_SAMPLE, rows)))
+    sample, position = [], 0
+    for chunk in passage_chunks(os.path.join(student, arguments.name)):
+        sample.extend(text for offset, text in enumerate(chunk) if position + offset in wanted)
+        position += len(chunk)
+    needed = {line for text in sample for line in long_lines(text)}
+    found = set()
+    with open(os.path.join(data, "runs", "tuning", "chronicle", "texts.jsonl"), "rb") as handle:
+        for raw in handle:
+            found.update(line for line in long_lines(json.loads(raw)["t"]) if line in needed)
+    counted = shared_lines(sample, found)
+    with_lines = [(total, shared) for total, shared in counted if total]
+    out = {"written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "training_name": arguments.name, "passages_the_trainer_draws_from": rows, "passages_sampled": len(sample),
+           "seed": student_data.TRAINING_SEED, "line_bytes_at_least": LINE_BYTES, "sampled_passages_with_such_a_line": len(with_lines),
+           "lines": sum(total for total, _ in with_lines), "lines_that_are_a_line_of_the_corpus": sum(shared for _, shared in with_lines),
+           "passages_with_one_or_more_such_shared_lines": sum(1 for _, shared in with_lines if shared),
+           "passages_with_half_or_more_of_their_lines_shared": sum(1 for total, shared in with_lines if 2 * shared >= total),
+           "passages_with_all_of_their_lines_shared": sum(1 for total, shared in with_lines if shared == total), "seconds": round(time.monotonic() - started, 1)}
+    out["share_of_lines"] = out["lines_that_are_a_line_of_the_corpus"] / out["lines"] if out["lines"] else None
+    os.makedirs(os.path.join(student, arguments.name, "audit"), mode=0o700, exist_ok=True)
+    store.write_json(os.path.join(student, arguments.name, "audit", "lines.json"), out)
+    print(json.dumps(out, indent=1))
+
+
+def _records_work(texts):
+    probes = _FORMS["forms"]
+    holding, held = 0, set()
+    for text in texts:
+        found = [index for index, probe in enumerate(probes) if probe in text]
+        if found:
+            holding += 1
+            held.update(found)
+    return holding, sorted(held)
+
+
+def records(arguments):
+    data, student = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir)
+    started = time.monotonic()
+    descriptions = collections.OrderedDict()
+    for chunk in store.read_lines(os.path.join(data, "runs", "tuning", "haystack", "texts.jsonl")):
+        if chunk.get("field") == "description":
+            key = chunk["id"].rsplit("#", 2)[0]
+            descriptions[key] = descriptions.get(key, "") + chunk["t"]
+    probes = sorted({text[:RECORD_PROBE] for text in descriptions.values() if len(text.encode("utf-8", "surrogatepass")) >= LINE_BYTES})
+    holding, held = 0, set()
+    with multiprocessing.Pool(arguments.workers, initializer=_start, initargs=(probes,)) as pool:
+        for count, found in pool.imap_unordered(_records_work, passage_chunks(os.path.join(student, arguments.name)), chunksize=1):
+            holding += count
+            held.update(found)
+    out = {"written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "training_name": arguments.name, "records_with_a_description": len(descriptions),
+           "descriptions_looked_for": len(probes), "probe_characters": RECORD_PROBE, "descriptions_a_passage_holds": len(held), "passages_that_hold_one": holding,
+           "seconds": round(time.monotonic() - started, 1)}
+    os.makedirs(os.path.join(student, arguments.name, "audit"), mode=0o700, exist_ok=True)
+    store.write_json(os.path.join(student, arguments.name, "audit", "records.json"), out)
+    print(json.dumps(out, indent=1))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -125,8 +217,17 @@ def main():
     one.add_argument("--run", required=True, help="a run under the student directory whose query tables are read")
     one.add_argument("--slices", required=True)
     one.add_argument("--workers", required=True, type=int)
+    two = commands.add_parser("lines")
+    two.add_argument("--data-dir", required=True, help="the benchmark's data directory")
+    two.add_argument("--student-dir", required=True)
+    two.add_argument("--name", required=True)
+    three = commands.add_parser("records")
+    three.add_argument("--data-dir", required=True)
+    three.add_argument("--student-dir", required=True)
+    three.add_argument("--name", required=True)
+    three.add_argument("--workers", required=True, type=int)
     arguments = parser.parse_args()
-    {"queries": queries}[arguments.command](arguments)
+    {"queries": queries, "lines": lines, "records": records}[arguments.command](arguments)
 
 
 if __name__ == "__main__":

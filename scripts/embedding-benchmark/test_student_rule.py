@@ -93,6 +93,14 @@ class Audit(unittest.TestCase):
         self.assertEqual(holders, {0: [0], 1: [0, 1], 3: [1]})
         self.assertEqual(student_audit.held([""], ["anything"]), ([0], {}))
 
+    def test_long_lines_are_compared_without_the_white_space_at_their_ends(self):
+        import student_audit
+        long_one, other = "x" * 40, "y" * 45
+        self.assertEqual(len(student_audit.long_lines("short\n  %s \n%s\n%s" % (long_one, other, "z" * 39))), 2)
+        self.assertEqual(student_audit.long_lines("  %s\t" % long_one), student_audit.long_lines(long_one))
+        corpus = set(student_audit.long_lines(long_one))
+        self.assertEqual(student_audit.shared_lines(["%s\n%s" % (long_one, other), "short", other], corpus), [(2, 1), (0, 0), (1, 0)])
+
 
 if __name__ == "__main__":
     unittest.main()
