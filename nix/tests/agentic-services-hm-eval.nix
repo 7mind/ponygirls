@@ -226,6 +226,29 @@ let
   aesAtDefaultPriority = { nativeCpuTarget = lib.mkOptionDefault { features = [ "AES" ]; }; };
   overridden = name: target: (packagingDefault name).override { cpuTarget = target; };
   failedMessages = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
+  # An embedding endpoint by who states the identity of what it serves: the configuration (declared, the seven
+  # members of the embedding space) or the embedding service (reported, `manifestUrl` in their place). Manure's block
+  # also holds its worker's settings.
+  embeddingTransport = { operationUrl = "http://127.0.0.1:8081/v1/embeddings"; credentialFile = "/run/secrets/embedding-key"; deadlineMs = 30000; maxResponseBytes = 1048576; maxBatch = 16; maxInputBytes = 16384; maxRequestBytes = 1048576; };
+  embeddingSpace = { model = "fixture-embedding"; revision = "fixture-v1"; dimensions = 384; sendDimensions = false; documentPrefix = "passage: "; queryPrefix = "query: "; normalization = "cosine"; };
+  embeddingManifest = { manifestUrl = "http://127.0.0.1:8081/v1/embeddings/manifest"; };
+  embeddingWorker = { maxConcurrent = 2; maxQueued = 8; batchSize = 4; leaseSeconds = 120; pollIntervalMs = 500; };
+  embeddingRule = option: "smind.hm.services.agentic: ${option} states either manifestUrl (the embedding service reports its identity) or all of model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix and normalization (the configuration declares it), never both and never neither.";
+  # Each service's block: where it is set, the rest of it, and where it is rendered.
+  embeddingBlocks = {
+    haystack = { option = "haystack.retrieval.embedding"; rest = embeddingTransport; set = embedding: { haystack.retrieval.embedding = embedding; }; rendered = config: (haystackValue config).retrieval.embedding; };
+    manure = { option = "manure.embedding"; rest = embeddingTransport // embeddingWorker; set = embedding: { manure.embedding = embedding; }; rendered = config: config.lib.ponygirls.agenticServices.manureConfig.value.embedding; };
+  };
+  # A block of exactly one kind is rendered key for key: a declared one as before a reported one existed (without
+  # manifestUrl), a reported one without a member of the space. Both kinds at once, neither, and a space with a member
+  # missing are refused with the rule, which names the options; a service that is off is not held to it.
+  embeddingKinds = name: block:
+    let having = embedding: extend (block.set embedding); refused = embedding: failedMessages (having embedding) == [ (embeddingRule block.option) ];
+    in failedMessages (having (block.rest // embeddingSpace)) == [ ] && block.rendered (having (block.rest // embeddingSpace)) == block.rest // embeddingSpace
+      && failedMessages (having (block.rest // embeddingManifest)) == [ ] && block.rendered (having (block.rest // embeddingManifest)) == block.rest // embeddingManifest
+      && refused (block.rest // embeddingSpace // embeddingManifest) && refused block.rest
+      && lib.all (member: refused (block.rest // embeddingManifest // { ${member} = embeddingSpace.${member}; }) && refused (block.rest // builtins.removeAttrs embeddingSpace [ member ])) (builtins.attrNames embeddingSpace)
+      && failedMessages (extend (lib.recursiveUpdate (block.set block.rest) { ${name}.enable = lib.mkForce false; })) == [ ];
   noStatic = extend {
     static = {
       enable = lib.mkForce false;
@@ -290,6 +313,8 @@ assert artifacts.haystackConfig.value.webRoot == "${cfg.smind.hm.services.agenti
 assert artifacts.haystackConfig.value.database.jdbcUrl == "jdbc:postgresql://127.0.0.1:15434/haystack";
 assert artifacts.haystackConfig.value.database.passwordFile == "/run/secrets/haystack-database";
 assert artifacts.haystackConfig.value.retrieval.embedding == null;
+assert artifacts.manureConfig.value.embedding == null;
+assert lib.all (name: embeddingKinds name embeddingBlocks.${name}) (builtins.attrNames embeddingBlocks);
 assert http.lib.ponygirls.agenticServices.haystackAuth.value.cookieSecure == false;
 assert builtins.elem "http://services.example.test:8445"
   http.lib.ponygirls.agenticServices.haystackAuth.value.insecureHttpOrigins;

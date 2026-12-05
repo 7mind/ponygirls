@@ -24,14 +24,27 @@ in pkgs.runCommand "manure-complete-jvm-backend-filesystem" {
   export JAVA_TOOL_OPTIONS="''${JAVA_TOOL_OPTIONS:-} -Xmx4g -XX:ActiveProcessorCount=4"
   export MANURE_SOURCE_ROOT="$PWD"
   # Suites run in groups: one forked test JVM and one owned PostgreSQL cluster per group, one group per
-  # NIX_BUILD_CORES core (at most 16). Measured under load 150-190 (sbt start and compile aside): serial tests
-  # 163 s; grouped, the slowest suite (HttpPostgresSuite, ~30 s) plus the CheckConfigSuite group, which runs alone after
-  # the others (~20 s). Deadline: 2.5x (sbt start and compile 80 s + max(slowest suite 30 s, 165 s serial work /
-  # groups) + that tail 20 s); the serial case (1 core) gets ~660 s.
+  # NIX_BUILD_CORES core (at most 16). Measured on 2026-12-05, from the outputs of the 13 passing builds of this
+  # check since the suites reached 53 (53 to 56 suites, 928 to 1,004 cases) and from two builds at 91141c1a3 (56
+  # suites, 971 cases) of a copy of this script with time stamps and no deadline (1-minute load 51 to 139 with 16
+  # groups; 41 to 63 with one group):
+  # - The suites' own times sum to 326 to 731 s with 16 groups (386 s in the stamped build; the 731 s during a full
+  #   verification of another tree) and to 292 s with one group.
+  # - Four suites run at one time, never more, whatever the number of groups: so in each grouped build read, once a
+  #   second is allowed for the reports' whole-second stamps (by the code: sbt runs no more tasks at once than its
+  #   JVM has processors, and the option above gives it 4). The grouped suites therefore take about a quarter of
+  #   that sum (121 s for 386 s, 202 s for 731 s), CheckConfigSuite included, which runs alone after the others
+  #   (14 to 25 s, once 36 s).
+  # - The rest of a build is sbt's start and the compilation of both modules: about 85 s of 208 s in the stamped
+  #   build, 91 s of 384 s with one group. In the heaviest build read, 82 s of the two tasks' 287 s; sbt's start
+  #   before them is not stamped there (23 s in the stamped build) and is taken as 33 s.
+  # Deadline: 2.5x (sbt start and compile 115 s + 730 s of suites / the groups that run at one time (at most 4) +
+  # that tail 20 s): 792 s from four groups on; the serial case (1 core) gets ~2,160 s.
   cores=''${NIX_BUILD_CORES:-0}; (( cores > 0 )) || cores=$(nproc)
   groups=$(( cores < 16 ? cores : 16 ))
-  tests=$(( 165 / groups )); (( tests > 30 )) || tests=30
-  deadline=$(( (80 + tests + 20) * 5 / 2 ))
+  running=$(( groups < 4 ? groups : 4 ))
+  tests=$(( 730 / running ))
+  deadline=$(( (115 + tests + 20) * 5 / 2 ))
   base=$(mktemp -d "$TMPDIR/manure-jvm-owned.XXXXXXXX")
   read -r -a ports <<<"$(python3 -c 'import socket,sys
   s=[socket.socket() for _ in range(int(sys.argv[1]))]

@@ -1,0 +1,8 @@
+read_at_utc	application	state	wait_type	sessions	oldest_transaction_seconds
+2026-12-05 13:27:02.90173		active	Timeout	1	43
+2026-12-05 13:27:02.90173		idle	Client	5	0
+2026-12-05 13:27:02.90173	PostgreSQL JDBC Driver	idle	Client	5	0
+2026-12-05 13:27:02.90173	build036-build-2	active		1	0
+2026-12-05 13:27:02.90173	build036-build-3	active		1	1
+2026-12-05 13:27:02.90173	build036-build-4	active		1	1
+(6 rows)

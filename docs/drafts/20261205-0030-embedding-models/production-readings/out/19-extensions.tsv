@@ -1,0 +1,5 @@
+extname	extversion
+pg_trgm	1.6
+plpgsql	1.0
+vector	0.8.7
+(3 rows)

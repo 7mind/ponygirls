@@ -139,12 +139,11 @@ and proposes no code.
 
 The directory `20261204-1830-pi-upstream-session-cost/` holds the two changes as patches against upstream
 `main` at 41ceb4da736e18d7df8b5c0eef7479a23b2cd629 (2026-12-04, unchanged at the last fetch), with the message
-of each commit. They are the commits of the branch `fix/boundary-preview-and-leaf-path-2` in a full checkout on
-the development host (`/tmp/perf-pi-core/t2/up-main`): ef6360f09 (boundary preview) and bce15222b (leaf path),
-authored and committed as the account that will open the pull request. The boundary test carries one comment
-more than the local one, the reference to #10515. A draft of the description is in
-`/tmp/perf-pi-core/PR-DESCRIPTION.md`. Two earlier branches there (`fix/session-cost-per-event`,
-`fix/boundary-preview-and-leaf-path`) hold earlier forms and are not to be submitted.
+of each commit. They are the two commits of the pull request's head, the branch
+`fix/boundary-preview-and-leaf-path` of the submitting account's fork: ef6360f09 (boundary preview) and
+bce15222b (leaf path), authored and committed as that account. The boundary test carries one comment more than
+the local one, the reference to #10515. The description is the pull request's. The checkout they were made in,
+on the development host under `/tmp`, was removed on 2026-12-05 with the earlier forms it held.
 
 What ran there with node 22.23.5, the version of upstream's CI:
 
@@ -196,8 +195,10 @@ as for every pull request that day. When a released pi contains the changes, the
 
 ## 7. Evidence
 
-On the development host, under `/tmp/perf-pi-core` (not in the repository; the session it was measured on is
-private and is not quoted anywhere): `INDEX.md` for the first task (profiles, counts, the options that were
-rejected and why), `t2/evidence/`, `t3/evidence/` and `t4/evidence/` for the failure of each test without its
-change or guard, `t4/review-*.txt` for the reviewer's scripts on the base and the final build, `t3/up-*.log`
-and `t4/up-check.log` for upstream's checks.
+On the development host, in the main checkout under `debug/20261204-1700-perf-campaign/pi-core-evidence/` (a
+directory git ignores, so not in the repository; moved there from `/tmp` on 2026-12-05; the session it was
+measured on is private and is not quoted anywhere): `INDEX.md` for the first task (profile summaries, counts,
+the options that were rejected and why), `t2/evidence/`, `t3/evidence/` and `t4/evidence/` for the failure of each test without
+its change or guard, `t4/review-*.txt` for the reviewer's scripts on the base and the final build, `t3/up-*.log`
+and `t4/up-check.log` for upstream's checks. The raw CPU profiles and the builds they were taken from were not
+kept; their summaries (`profile-*.txt`) were.

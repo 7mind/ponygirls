@@ -596,15 +596,20 @@ script before the lock: 4 of 21 runs]**. A session that failed so had changed no
 gives another one, printing both: the database's parser or tables differ from the tested ones, and the lists would
 not be what the tests hold. What then: section 13.
 
-**R34. Batches.** A `DO` block that commits after each batch: the next 200 search rows by `id` after the last one
-that have no list and that no other transaction holds locked (`WHERE s.id > last AND s.id < until AND NOT EXISTS(list)
+**R34. Batches.** A `DO` block that commits after each batch: the next 200 search rows by `id` after the last one that
+have no list and that no other transaction holds locked (`WHERE s.id > last AND s.id < until AND NOT EXISTS(list)
 ORDER BY s.id LIMIT 200 FOR KEY SHARE OF s SKIP LOCKED`), inserted with the expression of R20 and `ON CONFLICT DO
-NOTHING`. The number of rows (`batch_rows`) is a named value of the script. `-v from=… -v until=…` confine a run to a
-range of ids, both bounds exclusive, so that several sessions can share the work; without them it is all ids.
-Sessions over ranges may be started together: step 2 of each waits for the start lock (R32). A
-confined run ends after its batches with `BUILD036.result|range-complete` and prints how many search rows of its range
-have no list (`BUILD036.range.search_rows_without_list`); a bound that is no id is refused in the preflight
-(`refused-invalid-range`). A run that starts again skips what exists.
+NOTHING`. The number of rows (`batch_rows`) is a named value of the script. The list is asked for inside the batch's
+own bounds (`NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id AND w.id > last AND w.id < until)`), and so
+it is in the report of a failed batch and in a confined run's count. The bounds change no result: a list has its
+search row's id. Without them the planner of a large archive runs the test as a merge anti-join whose scan of the
+lists' primary key starts at the smallest id, so that every batch reads every list below it **[M production,
+2026-12-05: R39; O `SearchWordsMigrationTest`, "specified: a run over a range does not read the lists below it"]**.
+`-v from=… -v until=…` confine a run to a range of ids, both bounds exclusive, so that several sessions can share the
+work; without them it is all ids. Sessions over ranges may be started together: step 2 of each waits for the start
+lock (R32). A confined run ends after its batches with `BUILD036.result|range-complete` and prints how many search
+rows of its range have no list (`BUILD036.range.search_rows_without_list`); a bound that is no id is refused in the
+preflight (`refused-invalid-range`). A run that starts again skips what exists.
 
 *A batch beside a deletion of search rows.* The serving release deletes search rows in statements of many rows: a
 retirement (`PassageStorage.scala:368`, `:388`) and a purge (`Auth.scala:526`, by cascade from `ch_chunks`) were
@@ -664,6 +669,22 @@ each listed search row once more: besides the lists' own write-ahead log, up to 
 to 4 minutes serial **[I from O]**; its concurrent build waits for every open transaction that holds a lock on
 `ch_search_words`, a deletion of search rows in flight included **[O U2's rollback case]**. Disk: about 18 GB (R19),
 and write-ahead log of the same order while it runs. Metadata lists: 12,094 heads, about 2 s, 9 MB.
+
+*What the rebuild cost on production* **[M 2026-12-05: the runner's logs, `…/out/96-build-baseline-*.txt`,
+`…/out/114-sizes-after-1.txt`, `…/out/101-*`, `…/out/108-*`]**, on 6.08 million search rows beside the serving
+release. The read-only pass over every search row (the triggers' domain, R68, and the span shape of R59): 9.3 minutes
+in six sessions; a block read cost 0.43 ms that day, not the 2.6 ms of the night's measurement above. The batches: 68
+minutes in six sessions over ranges, 30,295 batches, with the script as it then was. Its `NOT EXISTS` ran as a merge
+anti-join that read every list below the batch (0.17 s and 0.5 µs a list below, a batch) until, at an estimated
+363,000 remaining rows of a range, the planner changed to a nested loop; from there a session listed about 1,300 rows
+a second. Unit U2c has given the lists the batch's bounds (R34); the corrected script has not run at that size. A
+batch held its row locks 0.1 to 0.2 s whatever its length. Steps 4 to 6: under 8 minutes, about 7 of them the index
+(1.9 GB; one parallel worker, `maintenance_work_mem` 1 GB); steps 1 to 4, the 12,709 heads' metadata lists among them,
+took under 20 s. Write-ahead log from before the pass to the end: 55 GB in 103 minutes with the service's own (about
+1.2 GB in the pass's 15 minutes), 5.6 million page images; three checkpoints were started by its volume
+(`max_wal_size` 16 GB). Disk: 19.6 GB (the table 3.1 GB and 13.8 GB out of line with 0.2 GB of index, its primary key
+0.3 GB, the word index 1.9 GB). At none of the monitor's polls, 24 s apart, did a session of the service wait behind
+the rebuild; no deadlock, no restart, no reclaim of cached pages (memory 149 to 203 GB of 275).
 
 **R71. The script runs as the tables' owner, and checks it.** Before any object the preflight compares `current_user`
 with the owner of `ch_search_chunks` and of `ch_revision_info` (`pg_class.relowner`). When it is another role the
@@ -1330,6 +1351,11 @@ The trigger design keeps this campaign out of `PassageStorage.scala` and `Archiv
   evaluated; the repository's relevance evaluation was not run.
 - **A bound on the cost of a frequent word or phrase** (R50): none is specified; the search fails `deadline` rather
   than answer in part.
+- **Two costs this specification did not state** were measured on production after the rebuild (section 14, "Measured
+  on production"): the semantic part of the archive statement, as it was before this work, scans the reader's whole
+  corpus for each of its 1,000 candidates an operand; and the MCP search ranks every matching piece, at a higher cost
+  a piece on the lists than on the old column, so that one very frequent word runs into the statement bound. Neither
+  is corrected here; both were put to the owner (decisions Q81, Q82).
 - **Not verified by this unit:** that the existing suites pass with the two triggers in place (section 12,
   "Fixtures": read, not run); the trigger of R53 (written here, not run; the trigger of R20 and all five functions
   were run); every statement of section 7 against the real schema (the experiments used tables of the same shape, not
@@ -1502,3 +1528,62 @@ and were not reviewed.
 | U2-K | Step 2 of the script runs under the start lock (`pg_advisory_lock(71393721)`, session-level, asked for while `lock_timeout` is 0, released after the file); a new output line `BUILD036.start_lock|held`; sessions over ranges may be started together | R32, R34, R72; section 6, tests | the rehearsal of the runner (`…/rebuild-036/rehearsal/20261205T053016Z`, `…053622Z`); unit U2b (`…/campaign/unit-U2b-step2-lock.md`, `…/campaign/review-u2b/`) |
 | U2-L | The operations text no longer tells the operator to start one session and wait; it says what the start lock means for a release that starts beside the script | `chronicle/docs/operations.md`, "Word lists" | the same |
 | U2-M | Not covered by a test: a real start of a release against the script's lock (a session of the case stands in for it); the script behind a connection pooler in transaction mode (production's admin socket is a direct connection) | section 13 | U2b's author |
+
+**While the lists were built on production: a batch reads only the lists of its range (U2c, 2026-12-05).** The rebuild
+on production ran slower than estimated; a look at the running batches showed why: their `NOT EXISTS` ran as a merge
+anti-join that read every list below the batch. The owner let that run finish with the reviewed script (decision Q79);
+unit U2c corrected the script for the next use. Its case was written first and fails on the old script (5,001 entries
+of the lists' primary key read where 401 are needed); it makes the test database plan as production did by three
+planner settings of the script's session, and a control inside the case fails if a later planner no longer does so
+under them. An independent reader passed it with nothing blocking. Planned on production after the rebuild
+(`…/out/113-batch-plan-old-new-custom-1.txt`, plans only): wherever the old statement's plan was the merge anti-join
+without a condition on the lists, the new one's is a nested loop whose scan of the lists has the id and both bounds as
+its condition. The texts below are the coordinator's and were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U2-N | The three `NOT EXISTS` of the script that ask for a search row's list (the batch, the report of a failed batch, a confined run's count) name the list inside the batch's or the range's bounds; one case holds the number of index entries a confined run reads | R34; `build-036-search-words.sql`; `SearchWordsMigrationTest`, "a run over a range does not read the lists below it" | production's batches (`…/out/100` to `108`); unit U2c (`…/campaign/unit-U2c-batch-range.md`), its review (`…/campaign/review-u2c/`) |
+| U2-O | R39 has what the rebuild cost on production, and the operations text's "How long" and "Cost" give those numbers in place of the estimates; a sentence on the cache the lists need | R39; `chronicle/docs/operations.md`, "Word lists" | the runner's logs and the counters read before, during and after (`…/out/96-*`, `114`) |
+| U2-P | Noted, not changed: the final check of step 6 and the runner's own check ask `NOT EXISTS` without bounds over all ids, once a run (seconds on production); with complete lists a run over all ids plans its one batch as a hash anti-join over both tables, which is what that pass needs | R35 | the reader of U2c; `…/out/113-*` |
+| U2-Q | Not covered by a test: the reads of the failed-batch report under the device (its result is covered by the domain case); the corrected script at production's size and with a build's statistics (planned only, after the build) | section 13 | the reader of U2c |
+
+**Measured on production after the rebuild (2026-12-05, 14:14 to 14:31 UTC).** The statements of `main` at
+`3dcf9958a`, extracted by an agent without access to production and run read-only by the coordinator with `EXPLAIN
+(ANALYZE, BUFFERS)`, each twice, for the reader who owns all 12,768 conversations, under the service's `work_mem` and
+its 30 s statement bound; the query vector was a stored piece's, the embedding service was not called
+(`…/campaign/measure/`, `…/campaign/measure-run/`, `…/out/99-measure-*`). The criteria were written before the first
+number (`…/campaign/measure-run/CRITERIA.md`). Every archive plan read the lists through `ch_search_words_fts`,
+evaluated each operand's query once (R41 to R43) and worked on the reader's corpus; none came near the bound. Times
+are of the second run.
+
+| Statement | Time | Of it |
+|---|---|---|
+| Search view, `lense subagent` | 7.2 s | corpus 0.7 s; word parts 0.05 s (6,910 pieces) and 1.9 s (473,830); semantic parts 2.3 s and 2.2 s |
+| Search view, `subagent` | 5.0 s, 6.4 s | corpus 0.7 s; word part 1.9 to 3.0 s; semantic part 2.3 s |
+| Search view, `error` | 7.2 s | word part 4.1 s (1,498,807 pieces); semantic part 2.2 s |
+| Search view, `file` | 9.0 s | word part 6.0 s (2,381,359 pieces); semantic part 2.2 s |
+| Search view, the phrase `error message` | 6.9 s | word part 3.9 s (70,775 pieces of 304,850 rechecked: 12.8 µs a rechecked row); semantic part 2.2 s |
+| Search view, `archiveindex` | 5.3 s | word part 2.4 s (21,798 pieces of 163,785 rechecked); semantic part 2.3 s |
+| Archive view, `lense subagent` | 7.1 s | as the Search view's |
+| MCP lexical, `lense subagent` | 96 to 108 ms | 1,526 pieces; on the old column through the product on 2026-12-04: 238 to 385 ms |
+| MCP lexical, `lense` | 240 ms | 7,661 pieces, 31 µs a piece; the same statement on the old column and table: 144 ms, 7,588 pieces, 19 µs |
+| MCP lexical, `error` | cancelled at 30 s, twice | 1,498,807 pieces match; on the old column and table 18.5 s for 1,058,840 |
+| MCP hybrid, `lense subagent` | 292 to 331 ms | |
+| MCP lexical and hybrid under a scope of three sessions; the empty scoped query | 14 to 123 ms | |
+
+What the numbers say. The word part costs what R50 states: 2.5 to 4 µs a matching piece with its join, sort and
+aggregate, and 13 to 14 µs a rechecked row of a phrase; it is linear in the matches and a frequent word takes seconds.
+The semantic part costs 2.2 s an operand for this reader, 2.1 s of it one test: for each of its 1,000 candidates the
+statement scans the materialized corpus (12,768 rows) for the candidate's session. That text is the deployed
+release's, unchanged by this work (`ArchiveIndex.scala:326` at `e907de146`, `:390` at `3dcf9958a`). So the search of
+the incident takes 7.2 s where the coordinator's criteria had expected less than 3 s; the criteria's baseline, 3.9 to
+5.1 s on 2026-12-04, had been the old fragment scans alone and not the whole search, which was never measured (its
+parts add up to about 9 s). The MCP search ranks every matching piece and checks its access a piece: about 31 µs a
+piece on the lists against 19 µs on the old column, and the word rule matches more pieces (1.50 against 1.06 million
+for `error`), so a single word in more than about a million pieces runs into the bound, which the deployed release
+reaches at about 1.6 million. One more statement was cancelled in the measurement and is no finding: the coordinator
+ran the MCP hybrid search's exact pass over the whole archive, which the product runs only for a visible set of at
+most 20,000 pieces or under a scope. Not measured: the embedding call, concurrent load, the generic plans of a
+prepared statement at this size, a cold cache (the lists and their index are not in the deployment's warm-up; a
+frequent word reads the list row of every match, 273,011 blocks for `subagent`), result quality. Both costs were put
+to the owner as decisions Q81 (the semantic part's test) and Q82 (the MCP search's frequent word).
