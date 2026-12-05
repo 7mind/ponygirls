@@ -273,7 +273,10 @@ matches `(0|[1-9][0-9]*)\.[0-9]{30}` (a score is not below 1 by construction: in
 `OR` give a matching record 62 contributions of rank 1, `1.016393442622950819672131147542`: the sum of the rounded
 contributions of R19, not 62/61 rounded once); `modifiedAt` is an instant as `Search.decodeCursor` accepts for `modified-at` (years 0001 to 9999; a record whose
 time lies outside them cannot be continued past, in either order, as in `search`: its cursor is refused. The server's
-clock sets these times; recorded after the review of H1a as an inherited limit, not changed). So a cursor binds
+clock sets these times; recorded after the review of H1a as an inherited limit, not changed). Every store keeps and
+issues these times at the microsecond; a hand-made cursor whose time has further digits is compared as the store
+compares times, on PostgreSQL after rounding to the microsecond, as in `search` (recorded after the review of H1b: R26
+is a statement about cursors the server issued). So a cursor binds
 the exact query text, the limit, the column order, the preference, the kind of order, the mode that answered and the
 reason. `evidence` is not bound. A cursor of `search` is refused, and `search` refuses these. The cursor is checked
 before a model is called or the store is read.
@@ -815,12 +818,12 @@ configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
 | K11 | | preferences: an account that disallows is found by `type:` and by key, not by words; a record whose creator alone disallows (its current author allows) is not found by words; by meaning as R31, with an earlier revision | legs |
 | K12 | | the archive default and each selector, in every mode | legs |
 | K13 | | `pending` is the largest of two search texts with different filters | legs |
-| K14 | | the entries and descriptions of a page, equal to the kernel's for the same records | legs |
+| K14 | | the entries and descriptions of a page, equal to the kernel's for the same records; descriptions of exactly `Evidence.Chars` units, of one more, and with a surrogate pair that ends at that boundary and one across it: the text shown and whether it is marked as cut | legs |
 | K15 | | vectors on a storage without a profile: `unavailable`, not-configured | legs |
 | K16 | | `deploy OR archived:all`, hybrid: a search text without context; its nearest set is taken among all records; the records that match no search text (score zero) are traversed with limit 1, each once | legs |
 | K17 | | a cursor whose record changed or left the selection: the page continues after its position; a relevance page that begins after the last record is empty and carries the total | legs |
 | K18 | | a source put into the storage's index store without an item and published: `find` fails `unavailable`; so does a source of an existing item published for a revision above its current one | legs |
-| X1 | `PostgresFindTest` | `PostgresFind` refuses a read-committed transaction; `find` through the port passes | H1b |
+| X1 | `PostgresFindTest` | `PostgresFind` refuses a read-committed transaction; `find` through the port passes; a commit on another connection after the index's first statement, which changes the context and the shown text of a record already among the hits and adds a record, changes nothing of the answer (nearest sets of more than one index page, verdicts, page, evidence), and a later find sees it | H1b |
 | X2 | `ClickHouseFindTest` | one find opens one unit of the engine, and it only reads | H1c |
 | X3 | `MemoryFindTest` | 150 records nearest to `nix` under production bounds: 100 by meaning, the others only by the word | H1a |
 | W1 | `http/FindHttpContract` | no directive: hybrid when offered; lexical with each reason when not offered or when the embedding fails; nine search texts without a directive on a lexical-only server are answered lexically with the reason | legs |
