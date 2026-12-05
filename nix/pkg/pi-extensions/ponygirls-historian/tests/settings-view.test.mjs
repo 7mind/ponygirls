@@ -9,10 +9,13 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import registerHistorian from '../index.ts';
+import { PLAIN_THEME, ScopedSettingsPanel } from '@ponygirls/pi-ui';
 import {
-  ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, PreferenceStore,
+  ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, PreferenceStore, UPLOAD_TYPE,
 } from '../src/preferences.ts';
+import { digest } from '../src/evidence.ts';
 import { ProjectSettings } from '../src/project-settings.ts';
+import { ChroniclePreferences } from '../src/chronicle-preferences.ts';
 import {
   createHistorianSettingsController,
 } from '../src/settings-view.ts';
@@ -106,9 +109,12 @@ function adapterFixture(t) {
   const preferences = new PreferenceStore(
     join(agentDir, 'historian.json'),
   );
+  const chronicle = new ChroniclePreferences(
+    join(agentDir, 'historian-chronicle.json'),
+  );
   const manager = SessionManager.inMemory();
   const dialogs = uiFixture();
-  const state = { current: true, trusted: true, beforeApply() {} };
+  const state = { current: true, trusted: true, beforeApply() {}, beforeAppend() {} };
   const ctx = {
     cwd, mode: 'tui', hasUI: true,
     isProjectTrusted: () => state.trusted,
@@ -118,6 +124,7 @@ function adapterFixture(t) {
   const owner = new ProjectSettings(
     {
       appendEntry(type, data) {
+        state.beforeAppend(type);
         manager.appendCustomEntry(type, data);
       },
     },
@@ -125,6 +132,7 @@ function adapterFixture(t) {
     cwd,
     () => state.current,
     { token: randomUUID },
+    chronicle,
   );
   const controllers = [];
   const applyRequests = [];
@@ -151,7 +159,7 @@ function adapterFixture(t) {
   });
 
   return {
-    directory, preferences, manager, dialogs, state, ctx, owner,
+    directory, agentDir, preferences, chronicle, manager, dialogs, state, ctx, owner,
     callbacks, applied, applyRequests, managedPath, managedBytes,
     journalRoot, projectTarget,
     make() {
@@ -221,7 +229,7 @@ test('managed model/root are truthful read-only UI metadata', async t => {
 
   assert.deepEqual(
     controller.state().rows.map(item => item.id),
-    ['enabled', 'model', 'focus'],
+    ['enabled', 'model', 'focus', 'upload'],
   );
   assert.equal(row(controller, 'model').origin, 'managed');
   assert.equal(row(controller, 'model').localSet, false);
@@ -438,6 +446,147 @@ test('authoritative read failures block Apply and preserve owner drafts', async 
   assert.equal(readFileSync(f.preferences.path, 'utf8'), '{');
   assert.match(controller.state().notice, /refresh failed/i);
   assert.throws(() => f.make(), /Invalid Historian defaults/);
+});
+
+const UPLOAD_COVERAGE = 'Only summaries committed while it is on are uploaded.';
+const NO_DESTINATION = `No destination is configured: /historian chronicle configure URL TOKEN_FILE sets one. ${UPLOAD_COVERAGE}`;
+const SYNTHETIC_TOKEN = 'synthetic-secret-'.repeat(4);
+
+/** A complete destination with a readable token file; the global upload switch is not set. */
+function withDestination(f) {
+  const tokenFile = join(f.agentDir, 'token');
+  writeFileSync(tokenFile, SYNTHETIC_TOKEN, { mode: 0o600 });
+  f.chronicle.update(current => ({ ...current, endpoint: 'https://chronicle.example', tokenFile, collectorNamespace: 'historian-fixture' }));
+  return tokenFile;
+}
+const storedUpload = f => existsSync(f.chronicle.path) ? JSON.parse(readFileSync(f.chronicle.path, 'utf8')) : null;
+const customTypes = f => f.manager.getEntries().filter(entry => entry.type === 'custom').map(entry => entry.customType);
+const uploadCells = (controller, scope) => {
+  controller.selectScope(scope);
+  const { checked, localText, effectiveText, origin, inactive, staged } = row(controller, 'upload');
+  return { checked, localText, effectiveText, origin, inactive, staged };
+};
+
+test('the fourth row is the Chronicle upload switch: without a destination it says how to configure one, staged on it notes the need, and its Apply is refused and saves nothing', async t => {
+  const f = adapterFixture(t);
+  const controller = f.make();
+  const upload = row(controller, 'upload');
+  assert.deepEqual([controller.state().rows.map(item => item.id).indexOf('upload'), upload.label, upload.kind, upload.description], [3, 'Chronicle upload', 'boolean', NO_DESTINATION]);
+  assert.deepEqual(uploadCells(controller, 'session'), { checked: false, localText: 'inherit', effectiveText: 'off', origin: 'default', inactive: '', staged: false });
+  select(controller, 'upload'); controller.toggleSelected();
+  assert.deepEqual(uploadCells(controller, 'session'), { checked: true, localText: 'on', effectiveText: 'on', origin: 'session', inactive: 'needs a destination', staged: true });
+  assert.equal(row(controller, 'enabled').inactive, '', 'the note is the upload row\'s alone');
+  await run(controller.beginApply());
+  assert.match(controller.state().notice, /^Apply did not complete: Error: No Chronicle destination is configured: \/historian chronicle configure URL TOKEN_FILE sets one\./);
+  assert.equal(controller.pending('session').length, 1);
+  assert.equal(storedUpload(f), null);
+  assertUntouched(f);
+});
+
+for (const scope of ['session', 'project', 'global']) test(`${scope} tab: space stages the upload switch, ^S saves it in that scope alone, r inherits it again`, async t => {
+  const f = adapterFixture(t); withDestination(f);
+  const controller = f.make();
+  assert.equal(row(controller, 'upload').description,
+    `Uploads the summaries that this session commits to chronicle.example. ${UPLOAD_COVERAGE} Switching it on in any scope also stores the fingerprint of the token in ${f.chronicle.path}.`);
+  const where = () => ({ records: customTypes(f), project: existsSync(f.projectTarget) ? JSON.parse(readFileSync(f.projectTarget, 'utf8')).upload : null, global: storedUpload(f).enabled, capture: existsSync(f.preferences.path) });
+  controller.selectScope(scope); select(controller, 'upload'); controller.toggleSelected();
+  assert.deepEqual(uploadCells(controller, scope), { checked: true, localText: 'on', effectiveText: 'on', origin: scope, inactive: '', staged: true });
+  await run(controller.beginApply());
+  assert.equal(controller.state().notice, `Saved ${scope}; other scopes' drafts retained.`);
+  assert.deepEqual(uploadCells(controller, scope), { checked: true, localText: 'on', effectiveText: 'on', origin: scope, inactive: '', staged: false });
+  assert.deepEqual(where(), { records: scope === 'session' ? [UPLOAD_TYPE] : [], project: scope === 'project' ? true : null, global: scope === 'global' ? true : undefined, capture: false });
+  assert.equal(storedUpload(f).tokenHash, digest(SYNTHETIC_TOKEN), 'ON in any scope stores the fingerprint of the token');
+  for (const other of ['session', 'project', 'global'].filter(tab => tab !== scope)) assert.equal(uploadCells(controller, other).localText, 'inherit');
+
+  controller.selectScope(scope); select(controller, 'upload'); controller.toggleSelected();
+  await run(controller.beginApply());
+  assert.deepEqual(uploadCells(controller, scope), { checked: false, localText: 'off', effectiveText: 'off', origin: scope, inactive: '', staged: false });
+  controller.inheritSelected();
+  await run(controller.beginApply());
+  assert.deepEqual(uploadCells(controller, scope), { checked: false, localText: 'inherit', effectiveText: 'off', origin: 'default', inactive: '', staged: false });
+  assert.deepEqual(where(), { records: scope === 'session' ? [UPLOAD_TYPE, UPLOAD_TYPE, UPLOAD_TYPE] : [], project: scope === 'project' ? undefined : null, global: undefined, capture: false });
+  assert.equal(f.dialogs.confirmations.length, 0);
+});
+
+for (const scope of ['session', 'project', 'global']) test(`${scope} tab: one Apply saves a capture setting and the upload switch, the capture setting first`, async t => {
+  const f = adapterFixture(t); withDestination(f);
+  const controller = f.make(), order = [];
+  f.state.beforeAppend = type => order.push(type);
+  controller.selectScope(scope);
+  select(controller, 'upload'); controller.toggleSelected();
+  await edit(controller, f.dialogs, 'focus', 'Saved with the switch');
+  await run(controller.beginApply());
+  assert.equal(controller.state().notice, `Saved ${scope}; other scopes' drafts retained.`);
+  assert.deepEqual([f.owner.read(f.ctx, null).focus, f.owner.read(f.ctx, null).focusSource, uploadCells(controller, scope).origin], ['Saved with the switch', scope, scope]);
+  if (scope === 'session') assert.deepEqual(order, [FOCUS_TYPE, UPLOAD_TYPE]);
+  if (scope === 'project') assert.deepEqual([JSON.parse(readFileSync(f.projectTarget, 'utf8')).focus, JSON.parse(readFileSync(f.projectTarget, 'utf8')).upload], ['Saved with the switch', true]);
+  if (scope === 'global') assert.deepEqual([f.preferences.readOverrides(), storedUpload(f).enabled], [{ focus: 'Saved with the switch' }, true]);
+});
+
+test('an Apply whose upload record fails says that the other settings were saved, keeps the draft and shows the saved state', async t => {
+  const f = adapterFixture(t); withDestination(f);
+  const controller = f.make();
+  f.state.beforeAppend = type => { if (type === UPLOAD_TYPE) throw new Error('Synthetic journal failure'); };
+  select(controller, 'upload'); controller.toggleSelected();
+  await edit(controller, f.dialogs, 'focus', 'Saved before the failure');
+  await run(controller.beginApply());
+  assert.match(controller.state().notice,
+    /^Apply did not complete: Error: The other settings of this Apply were saved; Chronicle upload was not: Synthetic journal failure\. Saved state was refreshed\./);
+  assert.deepEqual([customTypes(f), f.owner.read(f.ctx, null).focus, controller.pending('session').length, f.applied.length], [[FOCUS_TYPE], 'Saved before the failure', 2, 0]);
+});
+
+test('upload settings that cannot be read leave the dialog and the capture settings usable; the row says so and its ON is refused', async t => {
+  const f = adapterFixture(t);
+  writeFileSync(f.chronicle.path, '{');
+  const controller = f.make();
+  assert.match(row(controller, 'upload').description, /^Nothing is uploaded while the upload settings cannot be read: Invalid Historian Chronicle preferences in /);
+  await edit(controller, f.dialogs, 'focus', 'Saved beside unreadable upload settings');
+  await run(controller.beginApply());
+  assert.deepEqual([customTypes(f), f.owner.read(f.ctx, null).focus], [[FOCUS_TYPE], 'Saved beside unreadable upload settings']);
+  select(controller, 'upload'); controller.toggleSelected();
+  assert.equal(row(controller, 'upload').inactive, 'upload settings unreadable');
+  await run(controller.beginApply());
+  assert.match(controller.state().notice, /^Apply did not complete: Error: Invalid Historian Chronicle preferences in /);
+  assert.deepEqual([customTypes(f), readFileSync(f.chronicle.path, 'utf8')], [[FOCUS_TYPE], '{']);
+});
+
+test('the dialog shows the four rows in each tab: here, effective and the scope that decides', async t => {
+  const f = adapterFixture(t); withDestination(f);
+  const controller = f.make();
+  controller.selectScope('project'); select(controller, 'upload'); controller.toggleSelected();
+  await run(controller.beginApply());
+  const keys = { matches: () => false };
+  const panel = new ScopedSettingsPanel({ title: 'Historian settings', controller, theme: PLAIN_THEME, keys, requestRender() {}, runAction() {}, cancel() {} });
+  const FOCUS_ROW = '   ✎  Journal focus      inherit  Significant research, experiments,';
+  // The focus is longer than the pane is wide: its row is compared up to where the pane cuts it.
+  const rows = scope => {
+    controller.selectScope(scope); panel.invalidate();
+    return panel.render(100).slice(1, 6).map(line => line.startsWith(FOCUS_ROW) ? FOCUS_ROW : line.trimEnd());
+  };
+  const above = [
+    '      SETTING            HERE     EFFECTIVE',
+    '  [ ] Historian capture  inherit  off · default',
+    '   ✎  Worker model       inherit  fixture-a/managed (off) · managed',
+    FOCUS_ROW,
+  ];
+  assert.deepEqual(rows('session'), [...above, '▌ [x] Chronicle upload   inherit  on · project']);
+  assert.deepEqual(rows('project'), [...above, '▌ [x] Chronicle upload   on       on · project']);
+  assert.deepEqual(rows('global'), [...above, '▌ [ ] Chronicle upload   inherit  on · project']);
+  const footer = panel.render(100).join('\n');
+  assert.match(footer, /A project setting overrides this scope \(off here\)\./);
+  assert.match(footer, /↑↓ select {2}tab scope {2}space toggle {2}esc close$/);
+  controller.selectScope('project'); panel.invalidate();
+  assert.match(panel.render(100).join('\n'), /↑↓ select {2}tab scope {2}space toggle {2}r inherit {2}esc close$/);
+
+  // Where the selected row's value of the tab is stored: the upload row's global value is not in the file of the capture settings.
+  const storage = (scope, id) => {
+    controller.selectScope(scope); select(controller, id); panel.invalidate();
+    return panel.render(400).filter(line => line.startsWith('Saved to ') || line.startsWith('Applies to '));
+  };
+  const projectLine = `Saved to ${JSON.stringify([f.ctx.cwd, f.projectTarget])}`;
+  assert.deepEqual(['enabled', 'model', 'focus', 'upload'].map(id => storage('global', id)),
+    [...['enabled', 'model', 'focus'].map(() => [`Saved to ${f.preferences.path}`]), [`Saved to ${f.chronicle.path}`]]);
+  for (const id of ['enabled', 'upload']) assert.deepEqual([storage('session', id), storage('project', id)], [['Applies to this session only.'], [projectLine]]);
 });
 
 async function extensionFixture(t) {

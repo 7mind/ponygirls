@@ -21,6 +21,7 @@ import {
 import {
   ProjectSettings,
 } from '../src/project-settings.ts';
+import { ChroniclePreferences } from '../src/chronicle-preferences.ts';
 
 const a = { provider: 'fixture-a', id: 'a', thinking: 'off' };
 const b = { provider: 'fixture-b', id: 'b', thinking: 'high' };
@@ -75,6 +76,9 @@ function fixture(t) {
       model: a,
       focus: DEFAULT_FOCUS,
     });
+    const chronicle = new ChroniclePreferences(
+      join(directory, name, 'historian-chronicle.json'),
+    );
     const ctx = {
       cwd: directory,
       isProjectTrusted: () => trusted,
@@ -91,8 +95,9 @@ function fixture(t) {
       directory,
       candidate => current && candidate === ctx,
       clock,
+      chronicle,
     );
-    return { preferences, ctx, owner, setCurrent: value => { current = value; } };
+    return { preferences, chronicle, ctx, owner, setCurrent: value => { current = value; } };
   }
 
   return {
@@ -171,6 +176,7 @@ test('a new runtime reads the applied project ON as it is; a disposed owner read
     f.directory,
     candidate => candidate === r.ctx,
     clock,
+    r.chronicle,
   );
   assert.deepEqual(enabledState(replacement.read(r.ctx, null)), [true, 'project']);
   assert.equal(f.entries.length, 0);
@@ -221,7 +227,7 @@ test('cancellation in a token callback prevents the project write', t => {
   const f = fixture(t); const r = f.runtime('agent-a'); const abort = new AbortController();
   const owner = new ProjectSettings(f.pi, r.preferences, f.directory, candidate => candidate === r.ctx, {
     token() { abort.abort(); return randomUUID(); },
-  });
+  }, r.chronicle);
   assert.throws(() => owner.apply(r.ctx, [setEnabled(true)], abort.signal), /cancelled/);
   assert.equal(readProject(r.ctx, f.directory).document, null);
   assert.equal(f.entries.length, 0);
@@ -236,7 +242,7 @@ for (const change of ['trust', 'cwd']) test(`token callback ${change} drift cann
       if (armed) { armed = false; if (change === 'trust') f.setTrusted(false); else r.ctx.cwd = other; }
       return randomUUID();
     },
-  });
+  }, r.chronicle);
   assert.throws(() => owner.apply(r.ctx, [setEnabled(true)], new AbortController().signal), /changed|trust/);
   assert.equal(armed, false);
   assert.throws(() => readFileSync(target), { code: 'ENOENT' }); assert.equal(f.entries.length, 0);

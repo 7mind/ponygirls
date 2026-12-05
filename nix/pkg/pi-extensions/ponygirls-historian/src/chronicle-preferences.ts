@@ -1,11 +1,12 @@
 import { readJsonPreferences, writeJsonPreferences } from '@ponygirls/pi-settings';
 import { isIP } from 'node:net';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { exactObject, text } from './model.ts';
+import { exactObject, object, text } from './model.ts';
 import { acquireSettingsLock } from './store.ts';
 
 export interface ChroniclePreferencesValue {
-  enabled: boolean;
+  /** The global upload switch; null while it is not set, which a file says by leaving `enabled` out. */
+  enabled: boolean | null;
   endpoint: string;
   tokenFile: string;
   collectorNamespace: string;
@@ -17,6 +18,12 @@ const MAX_TOKEN_PATH_CHARS = 4096;
 const MAX_NAMESPACE_CHARS = 256;
 const DESTINATION_FIELDS = ['endpoint', 'tokenFile', 'collectorNamespace'] as const;
 const VALUE_FIELDS = ['enabled', ...DESTINATION_FIELDS, 'tokenHash'] as const;
+const UNSET_SWITCH_FIELDS = [...DESTINATION_FIELDS, 'tokenHash'] as const;
+
+/** Whether the destination names an endpoint, a token file and a collector namespace. */
+export function chronicleDestinationComplete(value: ChroniclePreferencesValue): boolean {
+  return DESTINATION_FIELDS.every(field => value[field] !== '');
+}
 
 export function normalizeChronicleEndpoint(value: string): string {
   if (typeof value !== 'string' || value.length > MAX_ENDPOINT_CHARS || /[\x00-\x20\x7f\\]/.test(value)) throw new Error('Invalid Chronicle endpoint');
@@ -36,7 +43,8 @@ function checkedString(value: unknown, name: string): string {
 }
 function checkedValue(raw: unknown): ChroniclePreferencesValue {
   const value = exactObject(raw, VALUE_FIELDS);
-  if (typeof value.enabled !== 'boolean') throw new Error('Chronicle enabled must be a boolean');
+  const enabled = value.enabled;
+  if (enabled !== null && typeof enabled !== 'boolean') throw new Error('Chronicle enabled must be a boolean or null');
   const rawEndpoint = checkedString(value.endpoint, 'endpoint');
   const endpoint = rawEndpoint === '' ? '' : normalizeChronicleEndpoint(rawEndpoint);
   const tokenFile = checkedString(value.tokenFile, 'token file');
@@ -51,20 +59,22 @@ function checkedValue(raw: unknown): ChroniclePreferencesValue {
   if (!collectorNamespace.isWellFormed()) throw new Error('Chronicle collector namespace must contain Unicode scalar values');
   const tokenHash = value.tokenHash;
   if (tokenHash !== null && (typeof tokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(tokenHash))) throw new Error('Chronicle token hash must be null or a lowercase SHA-256 digest');
-  if (value.enabled && (endpoint === '' || tokenFile === '' || collectorNamespace === '' || tokenHash === null)) throw new Error('Chronicle ON requires a complete destination and a token fingerprint');
-  return { enabled: value.enabled, endpoint, tokenFile, collectorNamespace, tokenHash };
+  if (enabled === true && (endpoint === '' || tokenFile === '' || collectorNamespace === '' || tokenHash === null)) throw new Error('Chronicle ON requires a complete destination and a token fingerprint');
+  return { enabled, endpoint, tokenFile, collectorNamespace, tokenHash };
 }
 function checkedLocal(raw: unknown): ChroniclePreferencesValue {
-  const value = exactObject(raw, ['version', ...VALUE_FIELDS]);
+  const switched = Object.hasOwn(object(raw), 'enabled');
+  const value = exactObject(raw, ['version', ...(switched ? VALUE_FIELDS : UNSET_SWITCH_FIELDS)]);
   if (value.version !== 1) throw new Error('Invalid Chronicle preferences version');
   const { version: _version, ...preferences } = value;
-  return checkedValue(preferences);
+  if (switched && typeof preferences.enabled !== 'boolean') throw new Error('Chronicle enabled must be a boolean');
+  return checkedValue({ enabled: null, ...preferences });
 }
 function checkedManaged(raw: unknown): ChroniclePreferencesValue {
   const value = exactObject(raw, ['version', ...DESTINATION_FIELDS]);
   if (value.version !== 1) throw new Error('Invalid Chronicle managed defaults version');
   const { version: _version, ...destination } = value;
-  const preferences = checkedValue({ enabled: false, ...destination, tokenHash: null });
+  const preferences = checkedValue({ enabled: null, ...destination, tokenHash: null });
   if (DESTINATION_FIELDS.some(field => preferences[field] === '')) throw new Error('Chronicle managed defaults require a complete destination');
   return preferences;
 }
@@ -83,17 +93,24 @@ export class ChroniclePreferences {
     const local = readJsonPreferences<ChroniclePreferencesValue | null>(this.path, () => null, checkedLocal, 'Historian Chronicle preferences');
     if (local !== null) return local;
     return readJsonPreferences(join(dirname(this.path), 'historian-chronicle-defaults.json'),
-      () => ({ enabled: false, endpoint: '', tokenFile: '', collectorNamespace: '', tokenHash: null }), checkedManaged, 'Historian Chronicle managed defaults');
+      () => ({ enabled: null, endpoint: '', tokenFile: '', collectorNamespace: '', tokenHash: null }), checkedManaged, 'Historian Chronicle managed defaults');
   }
   withSnapshot<T>(use: (current: ChroniclePreferencesValue) => T): T {
+    return this.withTransaction(current => use(current));
+  }
+  /** Runs `use` under the Chronicle lock over the settings read there; `write` stores checked settings while `use` runs. */
+  withTransaction<T>(use: (current: ChroniclePreferencesValue, write: (next: ChroniclePreferencesValue) => void) => T): T {
     const release = acquireSettingsLock(join(dirname(this.path), 'historian'), 'chronicle-preferences', 'Chronicle');
-    try { return synchronousResult(use(this.read())); }
-    finally { release(); }
+    let active = true;
+    try {
+      return synchronousResult(use(this.read(), raw => {
+        if (!active) throw new Error('Chronicle preference transaction is no longer active');
+        const { enabled, ...rest } = checkedValue(raw);
+        writeJsonPreferences(this.path, { version: 1, ...(enabled === null ? {} : { enabled }), ...rest });
+      }));
+    } finally { active = false; release(); }
   }
   update(change: (current: ChroniclePreferencesValue) => ChroniclePreferencesValue): void {
-    this.withSnapshot(current => {
-      const next = checkedValue(synchronousResult(change(current)));
-      writeJsonPreferences(this.path, { version: 1, ...next });
-    });
+    this.withTransaction((current, write) => write(synchronousResult(change(current))));
   }
 }

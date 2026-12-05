@@ -11,7 +11,8 @@ import { RawFile } from '@ponygirls/chronicle-api/chronicle/api/RawFile.js';
 import { BaboonCodecContext } from '@ponygirls/chronicle-api/BaboonSharedRuntime.js';
 import { digest } from './evidence.ts';
 import { chronicleTarget, summaryText, type ChronicleBinding, type ChroniclePending, type ChronicleReceipt } from './chronicle-model.ts';
-import type { ChroniclePreferencesValue } from './chronicle-preferences.ts';
+import { chronicleDestinationComplete, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
+import type { ScopedUpload } from './project-config.ts';
 import type { JournalStore } from './store.ts';
 
 const MAX_TOKEN_BYTES = 8192;
@@ -19,6 +20,8 @@ const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const MAX_RECEIPT_BYTES = 65536;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const CHRONICLE_TIMEOUT_MS = 15000;
+/** Uploads are effectively on while the global settings hold no complete binding: the destination was reconfigured after a scope was switched on. */
+export const UPLOAD_BINDING_REQUIRED = 'upload-binding-required';
 export class ChronicleFailure extends Error {
   readonly code: string;
   constructor(code: string) { super(code); this.code = code; }
@@ -54,9 +57,26 @@ export function resolveChronicleBinding(settings: ChroniclePreferencesValue): Ch
 export function configuredChronicleBinding(settings: ChroniclePreferencesValue): ChronicleBinding | null {
   return settings.tokenHash === null ? null : boundConfiguration(settings, settings.tokenHash);
 }
-export function enabledChronicleBinding(settings: ChroniclePreferencesValue): ChronicleBinding {
-  const binding = configuredChronicleBinding(settings);
-  if (!settings.enabled || binding === null) throw new ChronicleFailure('upload-off');
+/** The upload switch as it applies to a session, and the scope that decides it. */
+export interface EffectiveUpload { enabled: boolean; source: ScopedUpload['source'] | 'global' }
+/** The narrowest scope that holds the switch decides: the session, a trusted project, the global settings; off where none holds it. */
+export function effectiveUpload(scoped: ScopedUpload | null, settings: ChroniclePreferencesValue): EffectiveUpload {
+  return scoped ?? { enabled: settings.enabled ?? false, source: 'global' };
+}
+/** What switching uploads on stores in the global settings, at whichever scope it is switched: the destination bound to the token its file holds now. */
+export function bindChronicleDestination(settings: ChroniclePreferencesValue): ChronicleBinding {
+  if (!chronicleDestinationComplete(settings)) throw new Error('No Chronicle destination is configured: /historian chronicle configure URL TOKEN_FILE sets one');
+  try { return resolveChronicleBinding(settings); }
+  catch (cause) { throw new Error(`The Chronicle token file cannot be read: ${settings.tokenFile}`, { cause }); }
+}
+/** The binding that uploads use: the complete destination of the global settings with its token fingerprint; null while either is missing. */
+export function completeChronicleBinding(settings: ChroniclePreferencesValue): ChronicleBinding | null {
+  return chronicleDestinationComplete(settings) ? configuredChronicleBinding(settings) : null;
+}
+export function enabledChronicleBinding(settings: ChroniclePreferencesValue, upload: EffectiveUpload): ChronicleBinding {
+  if (!upload.enabled) throw new ChronicleFailure('upload-off');
+  const binding = completeChronicleBinding(settings);
+  if (binding === null) throw new ChronicleFailure(UPLOAD_BINDING_REQUIRED);
   return binding;
 }
 export function encodeSummary(pending: ChroniclePending): string {
