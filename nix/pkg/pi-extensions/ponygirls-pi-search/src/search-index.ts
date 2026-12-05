@@ -4,6 +4,10 @@ import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqli
 import { chunksOf } from './chunks.ts';
 import { IndexDirectoryNotNameable, IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal } from './errors.ts';
 import { literalForm, trigramExpression } from './literal.ts';
+import {
+  DELETE_VECTORS_OF_KEY, DELETE_VECTORS_OF_OTHER_DIGESTS, INSERT_VECTOR_VERSION, SELECT_VECTOR_VERSION, VECTOR_FORM_VERSION, VECTOR_SCHEMA,
+  VECTOR_TABLE_PREFIX,
+} from './vectors/schema.ts';
 import { indexBody, wordExpression } from './word-tokens.ts';
 
 export interface SearchDocument { readonly key: string; readonly digest: string; readonly text: string }
@@ -31,9 +35,10 @@ export interface SearchIndex {
   close(): void;
 }
 
-/** What an index must record to be read by this code; an index of other versions is emptied. */
-export interface IndexVersions { readonly format: number; readonly wordRule: number; readonly chunkRule: number }
-export const INDEX_VERSIONS: IndexVersions = { format: 1, wordRule: 1, chunkRule: 1 };
+/** What an index must record to be read by this code. Its text half is emptied when the format, the word rule or
+ *  the chunk rule is another; its vectors are removed when the chunk rule or the vectors' stored form is another. */
+export interface IndexVersions { readonly format: number; readonly wordRule: number; readonly chunkRule: number; readonly vectorForm: number }
+export const INDEX_VERSIONS: IndexVersions = { format: 1, wordRule: 1, chunkRule: 1, vectorForm: VECTOR_FORM_VERSION };
 
 /** The longest key and the longest digest, in UTF-16 units. */
 export const MAX_NAME_UNITS = 1024;
@@ -59,18 +64,19 @@ const SCHEMA = `
   CREATE TABLE document(id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, digest TEXT NOT NULL) STRICT;
   CREATE TABLE chunk(id INTEGER PRIMARY KEY AUTOINCREMENT, document INTEGER NOT NULL REFERENCES document(id), start INTEGER NOT NULL, length INTEGER NOT NULL) STRICT;
   CREATE INDEX chunk_document ON chunk(document);
+  CREATE INDEX chunk_start ON chunk(document, start);
   CREATE VIRTUAL TABLE lit USING fts5(body, tokenize='trigram case_sensitive 1', detail='none', content='', contentless_delete=1);
   CREATE VIRTUAL TABLE words USING fts5(body, tokenize='ascii', content='', contentless_delete=1);
 `;
-const IN_SCOPE = 'AND d.key IN (SELECT value FROM json_each(?))';
+export const IN_SCOPE = 'AND d.key IN (SELECT value FROM json_each(?))';
 const LITERAL_MATCHES = 'SELECT d.key AS key FROM lit CROSS JOIN document d ON d.id = lit.rowid WHERE lit MATCH ?';
 const WORD_MATCHES = 'FROM words CROSS JOIN chunk c ON c.id = words.rowid JOIN document d ON d.id = c.document WHERE words MATCH ?';
 // bm25() is smaller for a better match.
 const WORD_PAGE = 'ORDER BY bm25, d.key, c.start LIMIT ? OFFSET ?';
 
-type Row = Record<string, SQLOutputValue>;
+export type Row = Record<string, SQLOutputValue>;
 
-function integer(row: Row, column: string): number {
+export function integer(row: Row, column: string): number {
   const value = row[column];
   if (typeof value !== 'number' || !Number.isSafeInteger(value)) throw new TypeError(`column ${column} is not an integer`);
   return value;
@@ -80,7 +86,7 @@ function real(row: Row, column: string): number {
   if (typeof value !== 'number') throw new TypeError(`column ${column} is not a number`);
   return value;
 }
-function text(row: Row, column: string): string {
+export function text(row: Row, column: string): string {
   const value = row[column];
   if (typeof value !== 'string') throw new TypeError(`column ${column} is not a text`);
   return value;
@@ -88,7 +94,7 @@ function text(row: Row, column: string): string {
 
 /** Why a key or a digest cannot be stored as it is, or null. SQLite would store an unpaired surrogate as U+FFFD,
  *  and two different keys as one. */
-function unstorable(name: string): 'unpaired-surrogate' | 'null-character' | 'too-long' | null {
+export function unstorable(name: string): 'unpaired-surrogate' | 'null-character' | 'too-long' | null {
   if (name.length > MAX_NAME_UNITS) return 'too-long';
   if (!name.isWellFormed()) return 'unpaired-surrogate';
   if (name.includes(NULL_CHARACTER)) return 'null-character';
@@ -99,13 +105,8 @@ function requireStorable(field: 'key' | 'digest', name: string): void {
   if (cause !== null) throw new SearchRefusal({ kind: 'name-not-storable', field, cause });
 }
 
-function sameVersions(left: IndexVersions, right: IndexVersions): boolean {
-  return left.format === right.format && left.wordRule === right.wordRule && left.chunkRule === right.chunkRule;
-}
-
-/** The versions a file records; null for a file without tables. */
-function recordedVersions(database: DatabaseSync): IndexVersions | null {
-  const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => text(row, 'name'));
+/** The versions of the text half that a database records; null for a database without tables. */
+function recordedTextVersions(database: DatabaseSync, tables: readonly string[]): Pick<IndexVersions, 'format' | 'wordRule' | 'chunkRule'> | null {
   if (tables.length === 0) return null;
   if (!tables.includes('version')) throw new Error('the file is a database without a search index version: not a search index');
   const row = database.prepare('SELECT format, word_rule, chunk_rule FROM version').get();
@@ -113,16 +114,38 @@ function recordedVersions(database: DatabaseSync): IndexVersions | null {
   return { format: integer(row, 'format'), wordRule: integer(row, 'word_rule'), chunkRule: integer(row, 'chunk_rule') };
 }
 
+/** The versions of the vectors that a database records; null for one without the vector tables, as an index made
+ *  before there were vectors is. */
+function recordedVectorVersions(database: DatabaseSync, tables: readonly string[]): Pick<IndexVersions, 'vectorForm' | 'chunkRule'> | null {
+  if (!tables.includes('vector_version')) return null;
+  const row = database.prepare(SELECT_VECTOR_VERSION).get();
+  if (row === undefined) throw new Error('the search index records no version of its vectors');
+  return { vectorForm: integer(row, 'stored_form'), chunkRule: integer(row, 'chunk_rule') };
+}
+
+/** Which of the two halves of a database are of `versions`. */
+function currentHalves(database: DatabaseSync, versions: IndexVersions): { readonly text: boolean; readonly vectors: boolean } {
+  const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => text(row, 'name'));
+  const texts = recordedTextVersions(database, tables);
+  const vectors = recordedVectorVersions(database, tables);
+  return {
+    text: texts !== null && texts.format === versions.format && texts.wordRule === versions.wordRule && texts.chunkRule === versions.chunkRule,
+    vectors: vectors !== null && vectors.vectorForm === versions.vectorForm && vectors.chunkRule === versions.chunkRule,
+  };
+}
+
 function quotedName(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
 
-/** Removes every table, inside a transaction. A virtual table goes first and takes its shadow tables with it. The
- *  tables of another format are dropped in no known order, so their references are checked at the commit only. */
-function dropEverything(database: DatabaseSync): void {
+/** Removes, inside a transaction, the tables of the vectors or all the others. A virtual table goes first and takes
+ *  its shadow tables with it. The tables of another format are dropped in no known order, so their references are
+ *  checked at the commit only. */
+function dropTables(database: DatabaseSync, half: 'text' | 'vectors'): void {
   database.exec('PRAGMA defer_foreign_keys = ON');
+  const ofHalf = `name ${half === 'vectors' ? 'LIKE' : 'NOT LIKE'} '${VECTOR_TABLE_PREFIX}%'`;
   const tables = (where: string): string[] =>
-    database.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND ${where}`).all().map((row) => text(row, 'name'));
+    database.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND ${ofHalf} AND ${where}`).all().map((row) => text(row, 'name'));
   for (const name of tables("sql LIKE 'CREATE VIRTUAL TABLE%'")) database.exec(`DROP TABLE ${quotedName(name)}`);
   for (const name of tables('TRUE')) database.exec(`DROP TABLE ${quotedName(name)}`);
 }
@@ -168,14 +191,21 @@ export function openSearchIndexOfVersions(directory: string | null, versions: In
   const database = new DatabaseSync(directory === null ? IN_MEMORY : databaseIn(directory), { timeout: BUSY_TIMEOUT_MILLISECONDS });
   try {
     if (directory !== null) database.exec(FILE_SETTINGS);
-    const current = (): boolean => { const recorded = recordedVersions(database); return recorded !== null && sameVersions(recorded, versions); };
+    const current = (): boolean => { const halves = currentHalves(database, versions); return halves.text && halves.vectors; };
     // Read first: opening an index that is current must not wait for another connection's write transaction.
     if (!current()) {
       inTransaction(database, 'IMMEDIATE', () => {
-        if (current()) return;
-        dropEverything(database);
-        database.exec(SCHEMA);
-        database.prepare('INSERT INTO version(format, word_rule, chunk_rule) VALUES(?, ?, ?)').run(versions.format, versions.wordRule, versions.chunkRule);
+        const halves = currentHalves(database, versions);
+        if (!halves.text) {
+          dropTables(database, 'text');
+          database.exec(SCHEMA);
+          database.prepare('INSERT INTO version(format, word_rule, chunk_rule) VALUES(?, ?, ?)').run(versions.format, versions.wordRule, versions.chunkRule);
+        }
+        if (!halves.vectors) {
+          dropTables(database, 'vectors');
+          database.exec(VECTOR_SCHEMA);
+          database.prepare(INSERT_VECTOR_VERSION).run(versions.vectorForm, versions.chunkRule);
+        }
       });
     }
     return new SqliteSearchIndex(database, versions);
@@ -185,8 +215,23 @@ export function openSearchIndexOfVersions(directory: string | null, versions: In
   }
 }
 
-class SqliteSearchIndex implements SearchIndex {
-  private readonly database: DatabaseSync;
+/** What the code of the vectors needs of an open index: its connection, and its transactions. */
+export interface Store {
+  readonly database: DatabaseSync;
+  /** Runs `body` in a write transaction, or in the one that is open. */
+  writing<T>(body: () => T): T;
+  /** Runs `body` so that its statements read one state of the database. */
+  reading<T>(body: () => T): T;
+}
+
+/** The store of an index that `openSearchIndex` returned. */
+export function storeOf(index: SearchIndex): Store {
+  if (!(index instanceof SqliteSearchIndex)) throw new TypeError('not an index opened by openSearchIndex');
+  return index;
+}
+
+class SqliteSearchIndex implements SearchIndex, Store {
+  readonly database: DatabaseSync;
   private readonly versions: IndexVersions;
   private readonly selectVersions: StatementSync;
   private readonly selectDocument: StatementSync;
@@ -198,6 +243,8 @@ class SqliteSearchIndex implements SearchIndex {
   private readonly deleteChunks: StatementSync;
   private readonly insertWords: StatementSync;
   private readonly deleteWords: StatementSync;
+  private readonly deleteVectorsOfOtherDigests: StatementSync;
+  private readonly deleteVectorsOfKey: StatementSync;
   private readonly countDocuments: StatementSync;
   private readonly countChunks: StatementSync;
   private readonly literalAll: StatementSync;
@@ -210,7 +257,7 @@ class SqliteSearchIndex implements SearchIndex {
   constructor(database: DatabaseSync, versions: IndexVersions) {
     this.database = database;
     this.versions = versions;
-    this.selectVersions = database.prepare('SELECT format, word_rule, chunk_rule FROM version');
+    this.selectVersions = database.prepare('SELECT format, word_rule, chunk_rule, (SELECT stored_form FROM vector_version) AS vector_form, (SELECT chunk_rule FROM vector_version) AS vector_chunk_rule FROM version');
     this.selectDocument = database.prepare('SELECT id, digest FROM document WHERE key = ?');
     this.insertDocument = database.prepare('INSERT INTO document(key, digest) VALUES(?, ?)');
     this.deleteDocument = database.prepare('DELETE FROM document WHERE id = ?');
@@ -220,6 +267,8 @@ class SqliteSearchIndex implements SearchIndex {
     this.deleteChunks = database.prepare('DELETE FROM chunk WHERE document = ?');
     this.insertWords = database.prepare('INSERT INTO words(rowid, body) VALUES(?, ?)');
     this.deleteWords = database.prepare('DELETE FROM words WHERE rowid IN (SELECT id FROM chunk WHERE document = ?)');
+    this.deleteVectorsOfOtherDigests = database.prepare(DELETE_VECTORS_OF_OTHER_DIGESTS);
+    this.deleteVectorsOfKey = database.prepare(DELETE_VECTORS_OF_KEY);
     this.countDocuments = database.prepare('SELECT count(*) AS n FROM document');
     this.countChunks = database.prepare('SELECT count(*) AS n FROM chunk');
     this.literalAll = database.prepare(LITERAL_MATCHES);
@@ -240,6 +289,8 @@ class SqliteSearchIndex implements SearchIndex {
         if (text(held, 'digest') === document.digest) return;
         this.deleteEntries(integer(held, 'id'));
       }
+      // Also where no document was held: an index emptied for other text versions keeps its vectors.
+      this.deleteVectorsOfOtherDigests.run(document.key, document.digest);
       const id = Number(this.insertDocument.run(document.key, document.digest).lastInsertRowid);
       this.insertLiteral.run(id, literalForm(document.text));
       for (const chunk of chunksOf(document.text)) {
@@ -260,6 +311,7 @@ class SqliteSearchIndex implements SearchIndex {
   remove(key: string): boolean {
     if (unstorable(key) !== null) return false;
     return this.writing(() => {
+      this.deleteVectorsOfKey.run(key);
       const held = this.selectDocument.get(key);
       if (held === undefined) return false;
       this.deleteEntries(integer(held, 'id'));
@@ -316,12 +368,12 @@ class SqliteSearchIndex implements SearchIndex {
     return integer(row, 'n');
   }
 
-  private writing<T>(body: () => T): T {
+  writing<T>(body: () => T): T {
     return this.within('IMMEDIATE', body);
   }
 
   /** Several statements of one answer read one state of the file. */
-  private reading<T>(body: () => T): T {
+  reading<T>(body: () => T): T {
     return this.within('DEFERRED', body);
   }
 
@@ -337,12 +389,14 @@ class SqliteSearchIndex implements SearchIndex {
   private requireVersions(): void {
     const row = this.selectVersions.get();
     if (row === undefined) throw new IndexVersionChanged();
-    const recorded = { format: integer(row, 'format'), wordRule: integer(row, 'word_rule'), chunkRule: integer(row, 'chunk_rule') };
-    if (!sameVersions(recorded, this.versions)) throw new IndexVersionChanged();
+    const same = integer(row, 'format') === this.versions.format && integer(row, 'word_rule') === this.versions.wordRule &&
+      integer(row, 'chunk_rule') === this.versions.chunkRule && integer(row, 'vector_form') === this.versions.vectorForm &&
+      integer(row, 'vector_chunk_rule') === this.versions.chunkRule;
+    if (!same) throw new IndexVersionChanged();
   }
 }
 
 /** The keys of a scope that can name a document, as the JSON array that the scope filter reads. */
-function scopeJson(keys: ReadonlySet<string>): string {
+export function scopeJson(keys: ReadonlySet<string>): string {
   return JSON.stringify([...keys].filter((key) => unstorable(key) === null));
 }
