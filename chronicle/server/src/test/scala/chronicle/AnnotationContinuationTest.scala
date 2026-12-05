@@ -1037,7 +1037,7 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
       s"annotation attempt failed jobId=${receipt.jobId} fence=\\d+ windowOrdinal=0 totalWindows=1 attempt=$attempt rejected=$attempt rejectionLimit=5 reservationLimit=10 code=model-output reason=annotation-partition-incomplete " +
         java.util.regex.Pattern.quote(s"""structure={"location":"coverage","structure":[{"fragmentIndex":${stop.fragmentIndex},"scalarOffset":${stop.scalarOffset}},{"expectedFragmentIndex":64,"expectedScalarOffset":0},{"fragmentCount":64,"scalarCount":${window.scalarCount}}]}""")
     assertEquals((matching(log,rejected(1,Point(10,0))),matching(log,rejected(2,Point(5,1)))),(1,1))
-    assertEquals(matching(log,s"windows accepted jobId=${receipt.jobId} fence=\\d+ totalWindows=1 reusedDecisions=0 reusedEmbeddingParts=0"),1)
+    assertEquals(matching(log,s"windows accepted jobId=${receipt.jobId} fence=\\d+ totalWindows=1 reusedDecisions=0"),1)
     assertEquals(log.lines.filter(line => line.startsWith("annotation partial") || line.startsWith("annotation answer")),Nil)
     assertEquals((ledger(f,receipt.jobId),chains(db,receipt.jobId),f.partials(receipt.jobId),f.chainMarkers(receipt.jobId)),(List("annotation-partition-incomplete","annotation-partition-incomplete","none"),Nil,Nil,Nil))
     assertEquals(job(f,receipt.jobId).state,"Complete"); searchRowsAreChunks(db,receipt.sessionId)

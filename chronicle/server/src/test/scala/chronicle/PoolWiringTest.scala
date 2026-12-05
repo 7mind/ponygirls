@@ -178,7 +178,7 @@ final class PoolWiringTest extends munit.FunSuite {
       val config=fixture.copy(databaseLimits=fixture.databaseLimits.copy(queueTimeout=1.second))
       val receipt=archive.ingest("a",Fixtures.snapshot())
       val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
-        make[Config].fromValue(config)
+        make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
       })
       ChronicleInjector().produceGet[RuntimeServices](module).use(services => IO.blocking {
@@ -224,7 +224,7 @@ final class PoolWiringTest extends munit.FunSuite {
         def token(scope: Scope): String = auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(s"pool-$scope",List(scope)))).asInstanceOf[Result.Token].result.secret.get
         val (ingest,read)=(token(Scope.Ingest),token(Scope.Read))
         val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
-          make[Config].fromValue(config)
+          make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
           make[Database].fromValue(db)
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
           // No session recheck during the test: a WS operation's own answer is observed.

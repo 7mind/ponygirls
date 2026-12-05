@@ -160,8 +160,16 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   val epochs: AccessEpochs = new PostgresEpochs(db)
   /** As the server wires it: on the view of long background work. */
-  val maintenance: StorageMaintenance = new PostgresMaintenance(db.maintenance)
-  val lifecycle: ArchiveLifecycle = new PostgresLifecycle(db,config)
+  val maintenance: StorageMaintenance = new PostgresMaintenance(db.maintenance,logstage.IzLogger())
+  /** Each call is a process's: its lifecycle is under the embedding identity the configuration declares, decided on
+    * the adoption the ledger holds then, as a start reads it before it is built. */
+  val lifecycle: ArchiveLifecycle = new ArchiveLifecycle {
+    private def process: PostgresLifecycle = new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => ())
+    def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = process.start(declaration,report)
+    def reseedClaimOrder(): ClaimOrderReseed = process.reseedClaimOrder()
+    def activeImperativeAccounts(): Int = process.activeImperativeAccounts()
+    def imperativeAccountsSealedByAnotherKey(keyId: String): Int = process.imperativeAccountsSealedByAnotherKey(keyId)
+  }
   /** The users that declarations of this case named and the store's own configuration does not. */
   private val beyond=scala.collection.mutable.Set.empty[String]
   def declaredBeyond: Set[String] = synchronized(beyond.toSet)

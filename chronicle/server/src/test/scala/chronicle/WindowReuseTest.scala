@@ -36,12 +36,15 @@ object WindowReuseFixtures {
       Decision(Vector(if(first.startsWith("fill")) Part.context(Point(0,0),window.terminal) else Part(Point(0,0),window.terminal,false,s"$label $first",List(label))))
     }
   }
-  /** The same vector for the same text; counts its calls; `failing` fails the next call. */
+  /** The same vector for the same text; counts its calls; `failing` fails the next call, `failAfter(n)` the call after
+    * the next `n`. */
   final class Vectors extends Embedder {
     val calls=new AtomicInteger(0)
     @volatile var failing=false
+    private val left=new AtomicInteger(-1)
+    def failAfter(accepted: Int): Unit = left.set(accepted)
     def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO {
-      if(failing) { failing=false; throw DomainError("model-timeout","synthetic embedding deadline") }
+      if(failing || left.getAndDecrement()==0) { failing=false; throw DomainError("model-timeout","synthetic embedding deadline") }
       calls.incrementAndGet()
       text.map { value => val h=Wire.hash(value); List(1.0,Integer.parseInt(h.take(4),16)/65536.0,Integer.parseInt(h.slice(4,8),16)/65536.0) }
     }
@@ -54,10 +57,11 @@ object WindowReuseFixtures {
 }
 /** Window reuse for append-only growth, I2 (ingest-limits spec §5.4, migration 027), on both stores: what
   * IndexCheckpoints.windowWork states. A run's window whose input (source and carry) an earlier run of the source
-  * accepted takes that output by a reference to the exact checkpoint instead of a model call; the publication and a
-  * resumed run read the reference. By what the models are asked, what a reader reads (PublicationFixtures.content) and
-  * the references of a job's run (ContractStore.references). Full publications: an incremental one reads no window before
-  * its parent's cut (PublicationContract has those). */
+  * accepted takes that decision by a reference to the exact checkpoint instead of an annotation call; the publication
+  * and a resumed run read the reference. A run takes no embedding part of another run: it embeds every piece it
+  * publishes, and a reference of its run names a decision. By what the models are asked, what a reader reads
+  * (PublicationFixtures.content) and the references of a job's run (ContractStore.references). Full publications: an
+  * incremental one reads no window before its parent's cut (PublicationContract has those). */
 abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite {
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
@@ -72,35 +76,36 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
     store.archive.ingest("a",request(values,Some(store.headSnapshot("a",id).source),revision))
   private def view(store: ContractStore,id: UUID): ContentView = store.archive.session("a",id).view
   private def read(store: ContractStore,id: UUID): PublicationFixtures.Content = PublicationFixtures.content(store,"a",id,view(store,id))
-  /** The references of a run whose every window and part is another job's or run's: per stage and window its parts. */
-  private def taken(parts: Seq[(Int,Int,UUID)]): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] =
-    parts.flatMap((window,embedded,job) => ((IndexingStage.Annotation,window,0) -> (job,window,0))+:(0 until embedded).map(part => (IndexingStage.Embedding,window,part) -> (job,window,part))).toMap
+  /** The references of a run that took the decisions of these windows from the checkpoint of that job at the same window. */
+  private def taken(decisions: Seq[(Int,UUID)]): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] =
+    decisions.map((window,job) => (IndexingStage.Annotation,window,0) -> (job,window,0)).toMap
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("an append asks the models only for the windows from the previous revision's last one on and takes the earlier windows by reference to the first run's checkpoints at the same coordinates; it reads as a fresh run's publication; a retry of the Complete job republishes with every window by reference, no model call, as a new generation that reads the same") { withStore { (store,archive,config) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("an append asks the annotation model only for the windows from the previous revision's last one on and takes the earlier windows' decisions by reference to the first run's checkpoints at the same coordinates, and embeds every piece itself; it reads as a fresh run's publication; a retry of the Complete job republishes with every decision by reference, no annotation call, every piece embedded again, as a new generation that reads the same") { withStore { (store,archive,config) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val worker=lane(archive,config,annotator,vectors)
     // Revision 1: windows of 64, 64, 64 and 10 messages (13 embedding parts of at most 16 pieces).
     val first=archive.ingest("a",request(messages(0,202)))
     assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(4,13))
-    // Revision 2 appends 70: windows 0-2 are revision 1's; window 3 (now 64 messages) and window 4 (16) are new.
+    // Revision 2 appends 70: windows 0-2 are revision 1's; window 3 (now 64 messages) and window 4 (16) are new. Its
+    // run takes three decisions and embeds all of its 17 parts.
     val second=appended(store,first.sessionId,messages(0,272),1)
-    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(2,5))
-    assertEquals(store.references(second.jobId),taken((0 until 3).map(window => (window,4,first.jobId))))
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(2,17))
+    assertEquals(store.references(second.jobId),taken((0 until 3).map(window => (window,first.jobId))))
     val reused=view(store,first.sessionId); val content=read(store,first.sessionId)
     val fresh=archive.ingest("a",request(messages(0,272)))
     assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(5,17))
     assertEquals(content,read(store,fresh.sessionId))
-    // A new run of the same revision: every decision and part by reference, to the checkpoint that holds it (the first
-    // job's for windows 0-2, the job's own earlier run's for windows 3 and 4); a new generation.
+    // A new run of the same revision: every decision by reference, to the checkpoint that holds it (the first job's
+    // for windows 0-2, the job's own earlier run's for windows 3 and 4), and every piece embedded again; a new generation.
     store.retry(second.jobId)
-    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(0,0))
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(0,17))
     assertEquals(store.job(second.jobId).state,JobState.Complete)
-    assertEquals(store.references(second.jobId),taken((0 until 3).map(window => (window,4,first.jobId))++List((3,4,second.jobId),(4,1,second.jobId))))
+    assertEquals(store.references(second.jobId),taken((0 until 3).map(window => (window,first.jobId))++List((3,second.jobId),(4,second.jobId))))
     assert(view(store,first.sessionId)!=reused)
     assertEquals(read(store,first.sessionId),content)
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("a confirmed rebuild's run takes no other run's work: it asks the models for every window, also across its own resume; a retry of its Complete job asks for none") { withStore { (store,archive,config) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("a confirmed rebuild's run takes no other run's work: it asks the models for every window, also across its own resume; a retry of its Complete job asks the annotation model for none and embeds every piece again") { withStore { (store,archive,config) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val worker=lane(archive,config,annotator,vectors)
     val receipt=archive.ingest("a",request(messages(0,202)))
@@ -112,11 +117,11 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(3,13))
     assertEquals((store.job(receipt.jobId).state,store.references(receipt.jobId)),(JobState.Complete,Map.empty))
     store.retry(receipt.jobId)
-    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(0,0))
-    assertEquals((store.job(receipt.jobId).state,store.references(receipt.jobId).size),(JobState.Complete,4+13))
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(0,13))
+    assertEquals((store.job(receipt.jobId).state,store.references(receipt.jobId)),(JobState.Complete,taken((0 until 4).map(window => (window,receipt.jobId)))))
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a replacement reuses each decision whose source and positions are unchanged, from the older run's checkpoint at another window, and none where positions moved") { withStore { (store,archive,config) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a replacement reuses each decision whose source and positions are unchanged, from the older run's checkpoint at another window, and none where positions moved; it embeds its pieces itself") { withStore { (store,archive,config) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val worker=lane(archive,config,annotator,vectors)
     val tail=messages(2,101)
@@ -126,13 +131,11 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
     val first=archive.ingest("a",request(fill0::fill1::tail))
     assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync()))._1,4)
     // Revision 2 replaces the fillers by one filler window of two messages: the windows from position 2 are revision 1's
-    // windows 2 and 3, now windows 1 and 2, with the same carry.
+    // windows 2 and 3, now windows 1 and 2, with the same carry. Their 99 pieces are embedded again, in 7 parts.
     val short=message("fill-short",0,"short")
     val replaced=appended(store,first.sessionId,short::filler("fill-long",List(short),tail.head)::tail,1)
-    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(1,0))
-    val references=store.references(replaced.jobId)
-    assertEquals(references.filter(_._1._1==IndexingStage.Annotation),Map((IndexingStage.Annotation,1,0)->(first.jobId,2,0),(IndexingStage.Annotation,2,0)->(first.jobId,3,0)))
-    assert(references.exists(_._1._1==IndexingStage.Embedding) && references.filter(_._1._1==IndexingStage.Embedding).forall((key,source) => source._1==first.jobId && source._2==key._2+1),references)
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(1,7))
+    assertEquals(store.references(replaced.jobId),Map((IndexingStage.Annotation,1,0)->(first.jobId,2,0),(IndexingStage.Annotation,2,0)->(first.jobId,3,0)))
     val published=read(store,first.sessionId)
     assertEquals((published.passages.map(_.summary),published.spans.map(_.head.messagePosition)),(List("goal s2","goal s66"),List(2,66)))
     // Revision 3 inserts a message in front: every position moved, every window is annotated.
@@ -193,7 +196,8 @@ final class WindowReuseDummyTest extends WindowReuseContract(MemoryAdapter)
   * spans, tags), the runs the references name, a job's stored window count and the rows a purge removes; the second
   * also applies the rebuild as the dashboard does (Auth.mutate), which no port of a contract store does. The fourth and
   * fifth arrange two competing outputs for one input by SQL (content hashes hidden and restored, the published pointer
-  * moved back), which no port does; the sixth runs the down-script of 027 through psql. */
+  * moved back), which no port does; the sixth runs the down-script of 027 through psql, on a database that this release
+  * has served: the embedding parts of ended runs removed, and one left that a reference of the release before names. */
 final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
   import WindowReuseFixtures.*
   private def database(f: (Config,Database,PostgresArchive) => Unit): Unit = {
@@ -228,7 +232,7 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
   private def summaries(db: Database,generation: UUID): List[String] =
     db.transaction(c => Sql.rows(c,"SELECT value->>'summary' FROM ch_problem_passages WHERE generation=? ORDER BY ordinal",generation)(_.getString(1)))
 
-  test("an append re-annotates only the windows from the previous revision's last one on and publishes what a fresh run does; RetryJob of the Complete job republishes with every window reused, no model call; purge removes every job, checkpoint and reference") { database { (config,db,archive) =>
+  test("an append re-annotates only the windows from the previous revision's last one on, embeds every piece and publishes what a fresh run does; RetryJob of the Complete job republishes with every decision reused, no annotation call, every piece embedded again; purge removes every job, checkpoint and reference") { database { (config,db,archive) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val lane=worker(archive,config,annotator,vectors)
     // Revision 1: windows of 64, 64, 64 and 10 messages (13 embedding parts of at most 16 pieces).
@@ -236,22 +240,25 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(4,13))
     // Revision 2 appends 70: windows 0-2 are revision 1's; window 3 (now 64 messages) and window 4 (16) are new.
     next(archive,first.sessionId,messages(0,272),1)
-    assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(2,5))
+    assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(2,17))
     val appended=job(db,first.sessionId,2)
     val firstJob=job(db,first.sessionId,1)
-    assertEquals(references(db,appended._1,appended._2).collect { case ((stage,window,part),(source,_,sourceWindow,sourcePart)) if source==firstJob._1 => (stage,window,part,sourceWindow,sourcePart) }.toList.sorted,
-      ((0 until 3).map(w => ("Annotation",w,0,w,0))++(0 until 3).flatMap(w => (0 until 4).map(p => ("Embedding",w,p,w,p)))).toList.sorted)
+    assertEquals(references(db,appended._1,appended._2).toList.map { case ((stage,window,part),(source,run,sourceWindow,sourcePart)) => (stage,window,part,source,run,sourceWindow,sourcePart) }.sortBy(_._2),
+      (0 until 3).toList.map(w => ("Annotation",w,0,firstJob._1,firstJob._2,w,0)))
     val reused=published(archive,first.sessionId)
+    // Read while search serves it: once the retry's generation replaces it, its retirement takes its chunks' vectors.
+    val reusedContent=content(db,reused)
     val fresh=archive.ingest("a",request(messages(0,272)))
     assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(5,17))
-    assertEquals(content(db,reused),content(db,published(archive,fresh.sessionId)))
+    assertEquals(reusedContent,content(db,published(archive,fresh.sessionId)))
+    // A new run of the same revision: every decision by reference to the run that accepted it, every piece embedded
     // A new run of the same revision: every decision and part by reference to the previous run, a new generation.
     archive.retry("a",appended._1)
-    assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(0,0))
+    assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(0,17))
     val retried=job(db,first.sessionId,2)
-    assertEquals((retried._3,references(db,retried._1,retried._2).size),("Complete",5+17))
+    assertEquals((retried._3,references(db,retried._1,retried._2).keySet),("Complete",(0 until 5).map(w => ("Annotation",w,0)).toSet))
     assert(published(archive,first.sessionId)!=reused)
-    assertEquals(content(db,published(archive,first.sessionId)),content(db,reused))
+    assertEquals(content(db,published(archive,first.sessionId)),reusedContent)
     val jobs=List(firstJob._1,appended._1)
     def remaining: List[Int] = db.transaction(c => List("ch_jobs WHERE id","ch_index_checkpoints WHERE job_id","ch_index_checkpoint_refs WHERE job_id","ch_index_checkpoint_refs WHERE source_job").map(where =>
       Sql.one(c,s"SELECT count(*) FROM $where IN(?,?)",jobs.head,jobs(1))(_.getInt(1)).get))
@@ -261,7 +268,7 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     assertEquals(remaining,List(0,0,0,0))
   }}
 
-  test("a confirmed rebuild into the same profile calls the models for every window, also across its own resume; a retry of its Complete job calls none") { database { (config,db,archive) =>
+  test("a confirmed rebuild into the same profile calls the models for every window, also across its own resume; a retry of its Complete job calls no annotation model and embeds every piece again") { database { (config,db,archive) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val lane=worker(archive,config,annotator,vectors)
     val receipt=archive.ingest("a",request(messages(0,202)))
@@ -277,11 +284,12 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     val (rebuilt,run,state)=job(db,receipt.sessionId,1)
     assertEquals((state,references(db,rebuilt,run)),("Complete",Map.empty))
     archive.retry("a",rebuilt)
-    assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(0,0))
-    assertEquals(job(db,receipt.sessionId,1)._3,"Complete")
+    assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(0,13))
+    val retried=job(db,receipt.sessionId,1)
+    assertEquals((retried._3,references(db,retried._1,retried._2).keySet),("Complete",(0 until 4).map(w => ("Annotation",w,0)).toSet))
   }}
 
-  test("a replacement into a new epoch reuses each decision whose source and positions are unchanged, from its full source key at another window ordinal of the older run, and none where positions moved") { database { (config,db,archive) =>
+  test("a replacement into a new epoch reuses each decision whose source and positions are unchanged, from its full source key at another window ordinal of the older run, and none where positions moved; it embeds its pieces itself") { database { (config,db,archive) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val lane=worker(archive,config,annotator,vectors)
     val tail=messages(2,101)
@@ -294,10 +302,9 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     // windows 2 and 3, now windows 1 and 2, with the same carry.
     val short=message("fill-short",0,"short")
     next(archive,first.sessionId,short::filler("fill-long",List(short),tail.head)::tail,1)
-    assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(1,0))
+    assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(1,7))
     val (firstJob,firstRun,_)=job(db,first.sessionId,1); val (replaced,run,_)=job(db,first.sessionId,2)
-    assertEquals(references(db,replaced,run).filter(_._1._1=="Annotation"),Map(("Annotation",1,0)->(firstJob,firstRun,2,0),("Annotation",2,0)->(firstJob,firstRun,3,0)))
-    assert(references(db,replaced,run).filter(_._1._1=="Embedding").forall((key,source) => source._3==key._2+1))
+    assertEquals(references(db,replaced,run),Map(("Annotation",1,0)->(firstJob,firstRun,2,0),("Annotation",2,0)->(firstJob,firstRun,3,0)))
     val generation=published(archive,first.sessionId)
     assertEquals(summaries(db,generation),List("goal s2","goal s66"))
     assertEquals(db.transaction(c => Sql.rows(c,"SELECT message_position FROM ch_problem_spans WHERE generation=? AND ordinal=0 ORDER BY message_position",generation)(_.getInt(1))),List(2,66))
@@ -327,10 +334,10 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
       IndexCheckpoints.reusable(c,receipt.sessionId,config.profile,(UUID.randomUUID(),UUID.randomUUID()),IndexingStage.Annotation,content).get.run
     }
     assertEquals((taken(generation1),taken(generation2)),(run1,run2))
-    // Revision 2: windows 0 and 1 reused from run 2; run 3 stops at window 2's embedding; then run 1's generation is
-    // published, so a lookup now would take run 1's output.
+    // Revision 2: the decisions of windows 0 and 1 reused from run 2; run 3 embeds their eight parts and stops at
+    // window 2's embedding; then run 1's generation is published, so a lookup now would take run 1's output.
     next(archive,receipt.sessionId,messages(0,208),1)
-    annotator.label="third"; vectors.failing=true
+    annotator.label="third"; vectors.failAfter(8)
     assert(lane.once.unsafeRunSync())
     val (job3,run3,state)=job(db,receipt.sessionId,2)
     assertEquals((state,references(db,job3,run3).filter(_._1._1=="Annotation").values.map(_._2).toList),("Queued",List(run2,run2)))
@@ -357,9 +364,10 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     assert(lane.once.unsafeRunSync())
     db.transaction(c => Sql.exec(c,"UPDATE ch_index_checkpoints SET content_hash=substr(content_hash,8) WHERE run_id=?",run1))
     assertEquals(summaries(db,published(archive,receipt.sessionId)),List("first s0","first s64","first s128","first s192"))
-    // Revision 3: run 4 takes the published prefix (A, through run 2's references), stops, resumes and publishes it.
+    // Revision 3: run 4 takes the published prefix (A, through run 2's references), embeds its twelve parts, stops at
+    // the embedding of the first window it annotates, resumes and publishes it.
     next(archive,receipt.sessionId,messages(0,272),2)
-    annotator.label="third"; vectors.failing=true
+    annotator.label="third"; vectors.failAfter(12)
     assert(lane.once.unsafeRunSync())
     val (job4,run4,state)=job(db,receipt.sessionId,3)
     assertEquals((state,references(db,job4,run4).filter(_._1._1=="Annotation").map((key,source) => key._2->source._2)),("Queued",Map(0->run1,1->run1,2->run2)))
@@ -367,19 +375,37 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     assertEquals(summaries(db,published(archive,receipt.sessionId)),List("first s0","first s64","first s128","third s192","third s256"))
   }}
 
-  test("down-027 copies the references of unfinished jobs into their own checkpoints and drops the references and content hashes; such a run resumes from them") { database { (config,db,archive) =>
+  test("down-027 copies the references of unfinished jobs into their own checkpoints and drops the references and content hashes, on a database that this release has served: the embedding parts of ended runs are gone, and the one that a reference of the release before names is there; such a run resumes from the copies") { database { (config,db,archive) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val lane=worker(archive,config,annotator,vectors)
-    // A Complete job with references, and a job that stopped after reusing windows 0-2.
+    // A Complete job with references to decisions.
     val complete=archive.ingest("a",request(messages(0,202)))
     assert(lane.once.unsafeRunSync()); next(archive,complete.sessionId,messages(0,272),1); assert(lane.once.unsafeRunSync())
+    // A job that stopped after it took the decisions of windows 0-2 and embedded their twelve parts. Its source's first
+    // run keeps its parts for now, as the release before this one left every run's.
     val stopped=archive.ingest("a",request(messages(0,202)))
-    assert(lane.once.unsafeRunSync()); next(archive,stopped.sessionId,messages(0,272),1)
-    vectors.failing=true; assert(lane.once.unsafeRunSync())
+    assert(worker(new EmbeddingPartFixtures.Unretired(archive),config,annotator,vectors).once.unsafeRunSync()); next(archive,stopped.sessionId,messages(0,272),1)
+    vectors.failAfter(12); assert(lane.once.unsafeRunSync())
+    val (earlier,_,_)=job(db,stopped.sessionId,1)
     val (jobId,runId,state)=job(db,stopped.sessionId,2)
-    assertEquals((state,references(db,jobId,runId).size),("Queued",3+12))
+    assertEquals((state,references(db,jobId,runId).keySet),("Queued",(0 until 3).map(w => ("Annotation",w,0)).toSet))
+    def embedding(of: UUID): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints WHERE job_id=? AND stage='Embedding'",of)(_.getInt(1)).get)
+    assertEquals((embedding(earlier),embedding(jobId)),(13,12))
+    // One embedding part taken by reference, as the release before this one wrote it: the stopped run's part of window
+    // 0, part 0, is a reference to the first run's.
+    db.transaction { c =>
+      assertEquals(Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs(job_id,run_id,stage,window_ordinal,part,input_hash,source_job,source_run,source_stage,source_window,source_part,output_hash)
+        SELECT k.job_id,k.run_id,k.stage,k.window_ordinal,k.part,k.input_hash,o.job_id,o.run_id,o.stage,o.window_ordinal,o.part,o.output_hash
+        FROM ch_index_checkpoints k JOIN ch_index_checkpoints o ON o.job_id=? AND o.stage=k.stage AND o.window_ordinal=k.window_ordinal AND o.part=k.part AND o.output_hash=k.output_hash
+        WHERE k.job_id=? AND k.stage='Embedding' AND k.window_ordinal=0 AND k.part=0""",earlier,jobId),1)
+      assertEquals(Sql.exec(c,"DELETE FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND stage='Embedding' AND window_ordinal=0 AND part=0",jobId,runId),1)
+    }
+    // This release's maintenance: the first run has ended, and of its parts the one that the stopped run names stays.
+    new PostgresMaintenance(db.maintenance,logstage.IzLogger()).retire.unsafeRunSync()
+    assertEquals((embedding(earlier),embedding(jobId),db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id WHERE j.state='Complete' AND k.stage='Embedding'")(_.getInt(1)).get)),(1,11,1))
     val accepted=db.transaction(c => Sql.rows(c,"""SELECT concat_ws('|',r.stage,r.window_ordinal,r.part,r.input_hash,k.output_hash,k.value) FROM ch_index_checkpoint_refs r
       JOIN ch_index_checkpoints k ON (k.job_id,k.run_id,k.stage,k.window_ordinal,k.part)=(r.source_job,r.source_run,r.source_stage,r.source_window,r.source_part) WHERE r.job_id=? ORDER BY 1""",jobId)(_.getString(1)))
+    assertEquals(accepted.size,3+1)
     val name=config.jdbcUrl.drop(config.jdbcUrl.lastIndexOf('/')+1)
     def run(variables: (String,String)*): (Int,List[String]) = {
       val psql=java.nio.file.Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString
@@ -392,15 +418,18 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
       val (preflightExit,preflight)=run()
       assertEquals((preflightExit,preflight.last),(0,"DOWN027.result|preflight-complete"),preflight.mkString("\n"))
       val printed=preflight.map(_.split('|')).collect { case Array(key,value) => key->value }.toMap
-      assertEquals(List("references","references.copied").map(key => printed(s"DOWN027.$key")),List((2*(3+12)).toString,(3+12).toString))
+      // The Complete job's three references to decisions, and the stopped job's three and its one to an embedding part.
+      assertEquals(List("references","references.copied").map(key => printed(s"DOWN027.$key")),List((3+3+1).toString,(3+1).toString))
       val (refusedExit,refused)=run("mode"->"apply","apply_irreversible"->"yes","confirm_database"->name,"expect_plan"->"stale")
       assertEquals((refusedExit,refused.last),(3,"DOWN027.result|refused-unconfirmed"))
       val (appliedExit,applied)=run("mode"->"apply","apply_irreversible"->"yes","confirm_database"->name,"expect_plan"->printed("DOWN027.plan"))
       assertEquals((appliedExit,applied.last),(0,"DOWN027.result|applied"),applied.mkString("\n"))
       db.transaction { c =>
         assertEquals(Sql.one(c,"SELECT to_regclass('ch_index_checkpoint_refs') IS NULL AND to_regclass('ch_index_checkpoints_content') IS NULL AND NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='ch_index_checkpoints' AND column_name='content_hash')")(_.getBoolean(1)),Some(true))
-        // The previous release reads a run's own checkpoints only: the stopped run's now hold what it referenced.
-        assertEquals(Sql.rows(c,"SELECT concat_ws('|',stage,window_ordinal,part,input_hash,output_hash,value) FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND (stage='Annotation' AND window_ordinal<3 OR stage='Embedding' AND window_ordinal<3) ORDER BY 1",jobId,runId)(_.getString(1)),accepted)
+        // The previous release reads a run's own checkpoints only: the stopped run's now hold what it referenced, every
+        // reference the script found, beside the eleven parts it had embedded itself.
+        assertEquals(Sql.rows(c,"SELECT concat_ws('|',stage,window_ordinal,part,input_hash,output_hash,value) FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND (stage='Annotation' AND window_ordinal<3 OR stage='Embedding' AND window_ordinal=0 AND part=0) ORDER BY 1",jobId,runId)(_.getString(1)),accepted)
+        assertEquals(Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND stage='Embedding'",jobId,runId)(_.getInt(1)),Some(12))
       }
     } finally db.initialize()
     assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(1,5))
