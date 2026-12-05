@@ -81,9 +81,15 @@
           '';
         }
         {
+          rule = "plain-text-urls";
+          text = ''
+            - **Show URLs in terminal replies**: Print the full URL as plain text so it can be copied. Do not use Markdown link syntax, angle brackets, or backticks around the URL. Put any label next to the URL. This rule does not change link formatting in Markdown documents.
+          '';
+        }
+        {
           rule = "link-external-identifiers";
           text = ''
-            - **Link external identifiers**: When presenting an external-system object ID to the user (for example, a pull request, merge request, or ticket ID), always make the ID a link to the object or include its direct URL alongside it. Do not guess URLs.
+            - **Link external identifiers**: When citing an external-system object ID in a terminal reply (for example, a pull request, merge request, or ticket ID), include its direct URL as plain text alongside it. Do not guess URLs.
           '';
         }
         {
