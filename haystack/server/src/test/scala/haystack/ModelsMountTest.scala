@@ -238,7 +238,7 @@ final class PostgresModelsMountTest extends ContractSuite {
     } yield () }
   }
 
-  check("the index as the view counts it: the records it is to hold are those whose creator and last author allow indexing, and embedded are those the worker published; after a restart under another manifest the summary names the earlier one with what the index held under it and the minute of that reading, and under the new one every such record waits") { world =>
+  check("the index as the view counts it: the records it is to hold are those whose creator and last author allow indexing, and embedded are those the worker published; after a restart under another manifest the summary names the earlier one with what the index held under it and the minute of that reading, and under the new one, which the index never held, every such record waits") { world =>
     world.service.serve(First)
     val config = reported(world)
     for {

@@ -165,8 +165,8 @@ Models view".
   a serving start creates: minutes for two days, hours for thirty days, and one row for each adopted manifest. The
   server expires them itself; nothing is configured and no Nix option exists for it.
 - "of N records" on the page counts the records the index is to hold: not those whose creator or last author
-  refuses indexing, and whatever model they were last embedded with. After a change of model each of them is
-  "waiting" until the worker has embedded it again.
+  refuses indexing, and whatever model they were last prepared for. After a change of model a record is "waiting"
+  unless its current revision is already embedded with the new model.
 - A server without `retrieval.embedding` shows "Not configured" and records nothing. Readings left from a time with
   the block then stay until a server with the block expires them: at most two days of minutes and thirty days of
   hours.
