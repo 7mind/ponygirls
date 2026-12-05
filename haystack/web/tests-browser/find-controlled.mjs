@@ -117,15 +117,18 @@ try {
   /** Settled with `rows` rows or cards. */
   const settled = (page, rows) => page.waitForFunction((count) => [...document.querySelectorAll("section.browse, section.retrieve")].some((view) =>
     view.getClientRects().length > 0 && view.getAttribute("aria-busy") === "false" && view.querySelectorAll("tbody tr[data-row-id], li[data-hit-key]").length === count), rows);
-  /** The view shown is settled on `query`: its field holds it and nothing is in flight. */
-  const showing = (page, query) => page.waitForFunction((text) => [...document.querySelectorAll("section.browse, section.retrieve")].some((view) =>
-    view.getClientRects().length > 0 && view.getAttribute("aria-busy") === "false" && view.querySelector('input[role="combobox"]').value === text), query);
+  /** A view of `kind` (any by default) is shown and settled on `query`: its field holds it and nothing is in flight. */
+  const showing = (page, query, kind = "section.browse, section.retrieve") => page.waitForFunction(([text, selector]) => [...document.querySelectorAll(selector)].some((view) =>
+    view.getClientRects().length > 0 && view.getAttribute("aria-busy") === "false" && view.querySelector('input[role="combobox"]').value === text), [query, kind]);
   /**
    * A page on `hash`. `find`, `analyze` and `complete` answer the view's requests, which are recorded as the view made
    * them (`cursor` null: a first page); `change` sends a live change, `inbox` counts the reads that follow one.
    */
-  async function open(hash, { find, analyze = () => [], complete = () => [], viewport = DESKTOP }) {
+  async function open(hash, { find, analyze = () => [], complete = () => [], viewport = DESKTOP, heldLive = false, quietNetwork = false }) {
     const context = await browser.newContext({ viewport });
+    // Chromium reports a change of its network estimate shortly after a load, at which the dashboard replaces its
+    // connection: a check that counts requests exactly takes that source of events away and makes its own.
+    if (quietNetwork) await context.addInitScript(() => { Object.defineProperty(Navigator.prototype, "connection", { get: () => undefined }); });
     const page = await context.newPage();
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -135,15 +138,21 @@ try {
     await page.exposeFunction("controlledComplete", (fragment) => { completed.push(fragment); return complete(fragment); });
     await page.exposeFunction("controlledInbox", () => { inbox.push(Date.now()); });
     const sockets = [];
+    // With `heldLive` the stand-in answers no ping until `live.verify()`: the connection is not verified yet.
+    let held = heldLive;
+    const unanswered = [];
     await page.routeWebSocket("**/api/v1/live", (socket) => {
       sockets.push(socket);
       socket.onMessage((message) => {
         const frame = JSON.parse(String(message));
-        if (frame.kind === "ping") socket.send(JSON.stringify({ kind: "pong", key: null, revision: null, nonce: frame.nonce, clientTs: frame.clientTs, serverTs: Date.now() }));
+        if (frame.kind !== "ping") return;
+        const pong = () => socket.send(JSON.stringify({ kind: "pong", key: null, revision: null, nonce: frame.nonce, clientTs: frame.clientTs, serverTs: Date.now() }));
+        if (held) unanswered.push(pong); else pong();
       });
     });
     await page.goto(`${origin}controlled.html${hash}`);
-    await page.getByRole("button", { name: "Connection: Live", exact: true }).waitFor();
+    const verified = () => page.getByRole("button", { name: "Connection: Live", exact: true }).waitFor();
+    if (!heldLive) await verified();
     /** Resolves when the dashboard has taken what `act` makes the live connection say (the Inbox count is read again). */
     const taken = async (act) => {
       const before = inbox.length;
@@ -152,6 +161,8 @@ try {
       await frames(page);
     };
     const live = {
+      /** The connection's first verification after the page's load. */
+      verify: async () => { held = false; for (const pong of unanswered.splice(0)) pong(); await verified(); await frames(page); },
       /** A record changed. */
       change: () => taken(() => sockets.at(-1).send(JSON.stringify({ kind: "changed", key: "ops:note-000", revision: 5, nonce: null, clientTs: null, serverTs: null }))),
       /** The dashboard replaces its connection while the old one is alive, as it does when the browser reports a network change. */
@@ -305,14 +316,14 @@ try {
     assert.equal(await link("Cards").getAttribute("aria-current"), "true");
     assert.equal(await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Search", exact: true }).getAttribute("aria-current"), "page");
     await link("List").click();
-    await settled(page, 3);
+    await showing(page, text, "section.browse");
     assert.equal(hash(page), listHash({ q: text }), "the list of the cards' query is Browse");
     await page.evaluate(() => { location.hash = "#/inbox"; });
-    await settled(page, 3);
+    await showing(page, "human-attention:required", "section.browse");
     assert.equal(await link("Cards").getAttribute("href"), searchHash("human-attention:required"), "a preset's expression is the query it applies");
     await link("Cards").click();
-    await settled(page, 3);
-    assert.equal(await input(page).inputValue(), "human-attention:required");
+    await showing(page, "human-attention:required", "section.retrieve");
+    assert.equal(hash(page), searchHash("human-attention:required"));
     await page.setViewportSize(MOBILE);
     await frames(page);
     assert.equal(await group().count(), 1, "one group in the accessibility tree at 390 px");
@@ -321,7 +332,7 @@ try {
     assert.ok(width >= MIN_QUERY_INPUT_PX, `the query input is ${width} px wide at 390 px`);
     assert.ok(await fits(page), "no horizontal overflow of the cards at 390 px");
     await link("List").click();
-    await settled(page, 3);
+    await showing(page, "human-attention:required", "section.browse");
     assert.deepEqual(await drawn(), [["sortline", ["List", "Cards"]]]);
     assert.ok(await fits(page), "no horizontal overflow of the list with its order control and the switch at 390 px");
     await done();
@@ -597,6 +608,73 @@ try {
     }
   });
 
+  await check("the first verification of the connection is no event that qualifies for a retained answer; a view whose search failed asks again exactly once at a resynchronisation, also at the first one and when scrolled, and announces nothing; a refused later page restarts its chain once", async () => {
+    const few = (answer) => ({ ...answer, total: answer.relevanceOrdered ? 3 : undefined, cursor: undefined, records: several(0, 3, (n) => found(n, [MEANING], answer.relevanceOrdered)) });
+    {
+      // Settle A, apply B, then the connection is verified for the first time, then Back.
+      const { page, requests, live, done } = await open(listHash({ q: "harbour" }), { find: () => few(HYBRID), heldLive: true, quietNetwork: true });
+      await showing(page, "harbour");
+      await input(page).fill("other");
+      await input(page).press("Enter");
+      await asked(requests, first("other"));
+      await showing(page, "other");
+      await live.verify();
+      await page.goBack();
+      await showing(page, "harbour");
+      assert.equal(await pill(page).count(), 0, "the first verification after the load announces nothing on a retained answer");
+      assert.equal(requests.length, 2);
+      await done();
+    }
+    {
+      const { page, requests, live, done } = await open(listHash({ q: "harbour" }), { find: () => ({ outage: true }), heldLive: true, quietNetwork: true, viewport: { width: 1440, height: 320 } });
+      await shown(page).getByText("Records could not be loaded").waitFor();
+      await frames(page);
+      assert.equal(requests.length, 1, "nothing is asked again without an event");
+      await live.verify();
+      await until(() => requests.length >= 2, "the failed view asks again at the first resynchronisation");
+      await shown(page).getByText("Records could not be loaded").waitFor();
+      await frames(page);
+      assert.equal(requests.length, 2, "exactly one request more");
+      await live.replace();
+      await until(() => requests.length >= 3, "and at a later one");
+      await frames(page);
+      assert.equal(requests.length, 3, "exactly one request more");
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      assert.ok(await page.evaluate(() => window.scrollY > 0), "the failed view is scrolled below its top");
+      await live.replace();
+      await until(() => requests.length >= 4, "also when it is scrolled");
+      await frames(page);
+      assert.equal(requests.length, 4, "exactly one request more");
+      assert.equal(await pill(page).count(), 0, "a view without an answer announces nothing");
+      await done();
+    }
+    {
+      // Every first page comes with a cursor; every continuation is refused.
+      const { page, requests, done } = await open(listHash({ q: "harbour" }), { quietNetwork: true, find: (request) => request.cursor !== null ? { refusal: EMBEDDING_FAILED }
+        : { ...HYBRID, total: 200, cursor: "second", records: several(0, PAGE, (n) => found(n, [MEANING], true)) } });
+      await settled(page, PAGE);
+      await toEnd(page);
+      await until(() => requests.length >= 3, "the chain restarts with its first page");
+      await settled(page, PAGE);
+      await toEnd(page);
+      const stopped = shown(page).getByRole("alert").filter({ hasText: "The next records could not be loaded." });
+      await stopped.waitFor();
+      assert.match(await stopped.innerText(), new RegExp(`The server answered: ${EMBEDDING_FAILED}\\. The 20 records above are kept\\.\\s*Automatic loading is paused\\.`));
+      assert.deepEqual(requests, [first("harbour"), first("harbour", { cursor: "second" }), first("harbour"), first("harbour", { cursor: "second" })], "one restart");
+      await toEnd(page);
+      await frames(page);
+      assert.equal(requests.length, 4, "nothing more is sent until the reader acts");
+      assert.equal((await keys(page)).length, PAGE, "the rows of the restarted chain stay");
+      await stopped.getByRole("button", { name: "Retry loading records", exact: true }).click();
+      await until(() => requests.length >= 5, "the reader asks for the page again");
+      await stopped.waitFor();
+      await frames(page);
+      assert.deepEqual(requests.at(-1), first("harbour", { cursor: "second" }));
+      assert.equal(requests.length, 5, "and it is not restarted a second time");
+      await done();
+    }
+  });
+
   await check("an old Search link becomes one visible query, once: the old text in parentheses, project, archived and the mode as terms; one that cannot be composed runs nothing and says so", async () => {
     const migrated = "(harbour notes) project:ops archived:all mode:semantic";
     {
@@ -625,6 +703,17 @@ try {
       await asked(requests, first("type:fact"));
       await showing(page, "type:fact");
       assert.equal(await told.count(), 0, "a query the reader applies is the reader's own");
+      await done();
+    }
+    {
+      // The notice is decided by the arrival: the old link is opened while the route of its query is already shown.
+      const { page, done } = await open(searchHash("(type:todo) mode:lexical"), { find: () => ({ ...NO_TEXT, cursor: undefined, records: [found(0, [], false)] }) });
+      await showing(page, "(type:todo) mode:lexical");
+      const told = notice(page, "earlier-search");
+      assert.equal(await told.count(), 0);
+      await page.evaluate(() => { location.hash = "#/search?q=type%3Atodo&mode=lexical"; });
+      await told.waitFor();
+      assert.equal(hash(page), searchHash("(type:todo) mode:lexical"));
       await done();
     }
     {

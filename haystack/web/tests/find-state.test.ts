@@ -33,12 +33,15 @@ test("J1: a loaded chain is reloaded in pages of up to 100, one limit for the wh
   assert.equal(refreshLimit(250), 100);
 });
 
-test("J1: a refusal with a fixed reason: a query with a directive is refused in its mode; a later page of one without starts again; nothing else is expected (R41)", () => {
-  assert.deepEqual(afterRefusal("mode:semantic rollback of a failed deploy", false), { kind: "refused", mode: "semantic" });
-  assert.deepEqual(afterRefusal("deploy MODE:Hybrid", true), { kind: "refused", mode: "hybrid" }, "also on a later page: its rows stay");
-  assert.deepEqual(afterRefusal("rollback of a failed deploy", true), { kind: "restart" }, "the first page again, without cursor: rankings are not mixed");
-  assert.deepEqual(afterRefusal("rollback of a failed deploy", false), { kind: "outage" }, "the server answers a first page without a directive lexically");
-  assert.deepEqual(afterRefusal('"mode:semantic" deploy', true), { kind: "restart" }, "a phrase is no directive");
+test("J1: a refusal with a fixed reason: a query with a directive is refused in its mode; a later page of one without starts again, once; nothing else is expected (R41)", () => {
+  assert.deepEqual(afterRefusal("mode:semantic rollback of a failed deploy", false, false), { kind: "refused", mode: "semantic" });
+  assert.deepEqual(afterRefusal("deploy MODE:Hybrid", true, false), { kind: "refused", mode: "hybrid" }, "also on a later page: its rows stay");
+  assert.deepEqual(afterRefusal("deploy MODE:Hybrid", true, true), { kind: "refused", mode: "hybrid" });
+  assert.deepEqual(afterRefusal("rollback of a failed deploy", true, false), { kind: "restart" }, "the first page again, without cursor: rankings are not mixed");
+  assert.deepEqual(afterRefusal("rollback of a failed deploy", true, true), { kind: "stopped" }, "a later page of the restarted chain: shown, and nothing more is sent by itself");
+  assert.deepEqual(afterRefusal("rollback of a failed deploy", false, false), { kind: "outage" }, "the server answers a first page without a directive lexically");
+  assert.deepEqual(afterRefusal("rollback of a failed deploy", false, true), { kind: "outage" });
+  assert.deepEqual(afterRefusal('"mode:semantic" deploy', true, false), { kind: "restart" }, "a phrase is no directive");
 });
 
 test("J1: a relevance-ordered answer is announced, never reloaded, on a live change; a column-ordered first page at the top reloads in place (R42)", () => {
@@ -66,6 +69,8 @@ test("J1: a resynchronisation of a connection that stayed live announces nothing
   // A view without an answer because its request failed asks again at every event, whatever its query.
   assert.equal(liveChange(null, true, BY_RELEVANCE, true, 0, replaced), "reload");
   assert.equal(liveChange(null, true, title, true, 0, replaced), "reload");
+  assert.equal(liveChange(null, true, BY_RELEVANCE, false, 0, replaced), "reload", "also when the reader has scrolled: nothing is announced");
+  assert.equal(liveChange(null, true, title, false, 0, true), "reload");
 });
 
 test("J1: a retained answer shown again counts the events that qualify for its announcement, not every resynchronisation (R42)", () => {
