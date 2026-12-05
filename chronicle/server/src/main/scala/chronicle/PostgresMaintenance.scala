@@ -10,11 +10,14 @@ import java.util.UUID
   * staging of attempts that ended, deletes old terminal attempts); merges the fragment trigram index's pending list;
   * deletes the staged generations no run will continue; completes the retirement of replaced lineages, replaced
   * generations' search rows, explicitly retired generations' derived rows and superseded ranges of search rows; removes
-  * the embedding parts of ended runs with the references that name them ([[IndexCheckpoints]], ''What is kept''). Reads
+  * the embedding parts of ended runs with the references that name them ([[IndexCheckpoints]], ''What is kept''). A
+  * retirement of search rows takes the vectors of their chunks with them (`ch_chunks.embedding` becomes NULL; migration
+  * 039): the chunk's text stays, and every view that read it reads it as before. Reads
   * of a session and of raw files never depend on it, and no hit of a search does (they join on the head's epoch and
   * count, and on the published generation); whether a semantic search is answered at all can, while the entries a
   * pass has not yet removed fill its scan's budget ([[StorageMaintenance]], ''Search''). Each
-  * statement touches at most `rowsPerStatement` rows, the merge the pending list, in a transaction of its own on `db`
+  * statement touches at most `rowsPerStatement` rows (a unit of a retirement of search rows at most
+  * `PassageStorage.vectorRowsPerStatement` chunks), the merge the pending list, in a transaction of its own on `db`
   * (the server's: `Database.maintenance`, every transaction behind the publication gate). The removal of embedding
   * parts has bounds of its own, because a part is large (its vectors as text, out of line): a statement removes at most
   * `partsPerStatement` parts, and a pass makes at most `statementsPerPass` such statements, so an archive that holds
@@ -24,7 +27,13 @@ import java.util.UUID
   * How the port's guarantees are kept here: a writer's rows are passed by (`FOR UPDATE SKIP LOCKED`) or its source is
   * left for a later pass (the try of the source's ingest lock, `pg_try_advisory_xact_lock`); a retry and the sweep of a
   * staged generation meet on the job's row (`FOR SHARE OF j`); two retirements of one generation, lineage or range meet
-  * on its retirement row (`FOR UPDATE`); a removal of embedding parts locks no job and no source (a run that has ended
+  * on its retirement row (`FOR UPDATE`); a unit of a retirement of search rows passes by the chunks and the search rows
+  * that another transaction holds (`SKIP LOCKED`: a purge, the operator's script that clears unserved vectors, a unit
+  * of another retirement) and leaves its retirement queued for a later pass, so it waits for no row lock while it holds
+  * one; such a unit changes nothing of a chunk whose generation is staged or that a source's published generation holds
+  * (`PassageStorage.unserve`: "It never removes committed content" does not rest on what was queued), and a pass
+  * that meets a retirement naming such chunks leaves it queued and says so in one warning line (`retire`); a removal
+  * of embedding parts locks no job and no source (a run that has ended
   * stays ended) and waits for no row: a part, or a reference to one, that another transaction holds is passed by for a
   * later pass (`IndexCheckpoints.removeEnded`); the delete guard of migration 024 refuses the deletion of a row below a count
   * of a revision of its epoch, behind the floors the sweeps compute; a merge that the statement timeout cuts off fails
@@ -68,13 +77,20 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     transaction(PassageStorage.stale).flatMap(_.traverse_(generation => transaction(PassageStorage.abandonIfStale(_,generation)))) *>
       transaction(PassageStorage.abandoned).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.deleteAbandoned(db,generation))))
   /** What a crash left of a switch's retirement (the worker retires right after its switch): replaced lineages (their
-    * generations queued, their tag rows), replaced and rebuilt generations, superseded ranges of search rows. Then the
+    * generations queued, their tag rows), replaced and rebuilt generations, superseded ranges of search rows; each
+    * search row goes with its chunk's vector. A retirement of search rows whose unit passed a chunk over (a row that
+    * another transaction held) stays queued, and the next pass takes it up from its row. So does one whose unit met
+    * chunks that a staged or a published generation holds (`PassageStorage.unserve`): no writer of this release queues
+    * such a retirement, the unit changed nothing of those chunks, and the pass says so in one warning line for the
+    * retirement (`PassageStorage.warn`: its key and the number of the chunks that the unit met) and goes on
+    * to the next. The line comes again with every pass until the queued row is looked at. Then the
     * embedding parts of ended runs, whichever way their runs ended. */
   def retire: IO[Unit] =
     transaction(PassageStorage.retiringLineages(_,None)).flatMap(_.traverse_(lineage => IO.blocking(PassageStorage.retireLineage(db,lineage)))) *>
-      transaction(PassageStorage.retiring(_,None)).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.retire(db,generation)))) *>
-      transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)))) *>
+      transaction(PassageStorage.retiring(_,None)).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.retire(db,generation)).flatMap(warn))) *>
+      transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)).flatMap(warn))) *>
       removeEndedParts
+  private def warn(kept: Option[PassageStorage.Kept]): IO[Unit] = kept.traverse_(value => IO(PassageStorage.warn(logger,value,None)))
   /** The embedding parts of every ended run, the last work of a pass's last step (a failure of it keeps no other step
     * from running): removal units (`IndexCheckpoints.removeEnded`) one after another, at most `statementsPerPass` of
     * them, until one removes fewer parts than `partsPerStatement` (none are left, or it passed some over); the next
