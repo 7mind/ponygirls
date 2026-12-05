@@ -359,6 +359,11 @@ enum StorePart {
   /** The archive index: `browse`, `sourceSearch`, the lookup by a producer's session id and the ranking's name
     * (A4b-2). The search index is built before it (A4b-1), so a case that reads both names both. */
   case Archive
+  /** The removal of the embedding parts of ended runs by the archive's and the maintenance's retirement
+    * (IndexCheckpoints, ''What is kept''; `SessionArchive.retire`, `StorageMaintenance.retire`). A case whose
+    * expectation rests on that removal needs it; the store on ClickHouse retires the lineage alone until a slice of
+    * its own builds the removal there. */
+  case PartRetirement
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the

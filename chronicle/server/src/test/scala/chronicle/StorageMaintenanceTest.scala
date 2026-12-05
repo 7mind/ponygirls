@@ -235,7 +235,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertEquals((s.epochs.security(),s.epochs.indexing()),epochs,"a retirement deletes no generation and advances no epoch")
     assert(archive.pageChunks("a",receipt.sessionId,0,100,Some(first)).total>0,"the replaced generation is still a view")
   }}
-  on(worked*)("the embedding parts of a published run that nothing removed after the switch are removed by retire; the decisions stay; a second pass changes nothing") { store { s =>
+  on(worked++List(StorePart.Find,StorePart.Context,StorePart.PartRetirement)*)("the embedding parts of a published run that nothing removed after the switch are removed by retire; the decisions stay; a second pass changes nothing") { store { s =>
     val archive=s.archive
     val receipt=archive.ingest("a",revision(source(),0,question))
     // A worker that stops after its switch: its run's one decision and one embedding part stay.
@@ -256,7 +256,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     pass(s)
     assertEquals((accepted,s.written(receipt.jobId),told()),after)
   }}
-  test("the worker's retirement completes its own source's alone and removes its own run's embedding parts alone; the maintenance's the others'") { store { s =>
+  on(worked++List(StorePart.PartRetirement)*)("the worker's retirement completes its own source's alone and removes its own run's embedding parts alone; the maintenance's the others'") { store { s =>
     val archive=s.archive
     val (annotator,vectors)=(new WindowReuseFixtures.Annotator("goal"),new WindowReuseFixtures.Vectors)
     def lane(of: SessionArchive): Worker = ModelFixtures.worker(of,annotator,vectors,s.config,new WorkerLog().logger)
