@@ -45,7 +45,8 @@ object Engines {
     val read = db.rows("SELECT ifNull(max(seq), 0) AS head, toUnixTimestamp64Milli(now64(3)) AS stamp FROM control WHERE kind = 'commit'").head
     val (head, now) = (read.whole("head"), read.whole("stamp"))
     require(head >= 1, "the log holds no unit")
-    ServerSuite.done(db.direct.execute(Statements.commit(head + 1, Rows.block(Header(head + 1, head - 1, "intruding", void = false, writer, now, Rows.Forever), Nil))))
+    // No such header passes the server's check of the head: it is put there while the table is without the check.
+    Planted.unfenced(db)(ServerSuite.done(db.direct.execute(Statements.commit(head + 1, Rows.block(Header(head + 1, head - 1, "intruding", void = false, writer, now, Rows.Forever), Nil)))))
     ()
   }
   /** Starts a writing unit and ends when it has arrived in the queue (or failed to); the inner effect is its answer.

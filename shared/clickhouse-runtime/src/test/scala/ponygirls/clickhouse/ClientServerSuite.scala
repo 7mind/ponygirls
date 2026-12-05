@@ -118,12 +118,16 @@ final class ClientServerSuite extends ServerSuite {
     assertEquals(put(db, header(1, "w", now - (ControlTable.StaleSeconds - 5) * 1000L, Rows.Forever)), Answer.Done(Vector.empty))
   }
 
-  store.test("a second block under a slot's token is answered 200 and dropped: the token is a put-if-absent") { db =>
+  // The server judges a block by its constraints before it asks the token of the block's slot. So a second block for
+  // a slot that holds one is refused by the check of the head; the token decides of a block that was judged while
+  // its `prev` was the head, which here is one sent while the table is without the check.
+  store.test("a second block under a slot's token is refused by the server's check of the head, which the first block moved; one that the check does not judge is answered 200 and dropped: the token is a put-if-absent") { db =>
     tables(db, ControlTable.StaleSeconds)
     ServerSuite.done(db.direct.execute(Statements.register("w")))
     val now = stamp(db)
     assertEquals(put(db, header(1, "w", now, Rows.Forever).copy(commitId = "first"), Change.Put(Row("item", "k", "first", Columns.empty))), Answer.Done(Vector.empty))
-    assertEquals(put(db, header(1, "w", now, Rows.Forever).copy(commitId = "second"), Change.Put(Row("item", "k", "second", Columns.empty))), Answer.Done(Vector.empty))
+    assertEquals(put(db, header(1, "w", now, Rows.Forever).copy(commitId = "second"), Change.Put(Row("item", "k", "second", Columns.empty))), Answer.Refused(ControlTable.FollowsHead))
+    assertEquals(Planted.unfenced(db)(put(db, header(1, "w", now, Rows.Forever).copy(commitId = "second"), Change.Put(Row("item", "k", "second", Columns.empty)))), Answer.Done(Vector.empty))
     assertEquals(db.rows("SELECT commit_id, body FROM control ORDER BY kind").map(row => (row.text("commit_id"), row.text("body"))), Vector(("first", ""), ("first", "first")))
   }
 

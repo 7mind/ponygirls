@@ -414,15 +414,17 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
     assertEquals((staged.keySet, jobOf(storage, waiting.jobId).state), (Set(ended.jobId, waiting.jobId), JobState.Queued))
     val parts = batches(storage).groupBy(_.origin).view.mapValues(_.size).toMap
     assert(parts(staged(ended.jobId).generation) >= 3, s"a staged generation of more recorded parts than a unit's bound: $parts")
+    // With its recorded parts the deleted staged generation loses its changes of its lineage's tag counts.
+    val counts = storage.reading(view => view.range(ChronicleKinds.GCount.page(staged(ended.jobId).generation)(None, 1000)).size)
     val security = storage.security()
     counted.changes.clear()
     storage.maintenance.sweepStaged.unsafeRunSync()
     val swept = counted.changes.asScala.toList
     assertEquals((storage.security() - security, stagings(storage).map(_.job), batches(storage).count(_.origin == staged(ended.jobId).generation), generations(storage, ended.sessionId)),
       (1L, Vector(waiting.jobId), 0, Vector.empty))
-    // The sweep's unit deletes the staged generation, its generation's row and puts the entry; each unit after it at most two parts, the last the entry too.
+    // The sweep's unit deletes the staged generation, its generation's row and puts the entry; each unit after it at most two rows (parts, then changes of tag counts), the last the entry too.
     assertEquals(swept.head, Units.SweepStaged -> 4)
-    assert(swept.tail.forall((name, changes) => name == Units.Retire && changes >= 1 && changes <= 3) && swept.tail.map(_._2).sum == parts(staged(ended.jobId).generation) + 1 &&
+    assert(swept.tail.forall((name, changes) => name == Units.Retire && changes >= 1 && changes <= 3) && swept.tail.map(_._2).sum == parts(staged(ended.jobId).generation) + counts + 1 &&
       swept.tail.init.forall(_._2 == 2), swept)
     assertEquals(batches(storage).count(_.origin == staged(waiting.jobId).generation), parts(staged(waiting.jobId).generation), "the parts of a run that continues stay")
     counted.changes.clear()

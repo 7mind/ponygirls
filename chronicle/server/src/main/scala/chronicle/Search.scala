@@ -53,9 +53,20 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *    filter, a session without a start: it passes neither `after` nor `before`, and every filter without a time
   *    bound as any other session does. Its start is returned as it is stored. So no read fails for a stored start,
   *    of the reader's corpus or of any other session, and nothing of an answer is ordered by one.
-  *  - '''What a backend defines''' (owner decision Q254): which pieces a non-empty text matches (the lexical query
-  *    language) and every score. So two backends may answer one text with different sessions in a different order.
-  *    What follows holds for each of them.
+  *  - '''What the port fixes, and what a backend defines''' (owner decision Q254). The port's, the same on every
+  *    backend: the identities (a session's id, a piece's id, a generation and its revision, a tag as it is stored),
+  *    the limits ([[SearchPolicy]], [[TagSearchPolicy]], [[SessionScopePolicy]]: a page, a leg's bound, the values of
+  *    a facet field, the ids and the sessions of a scope), the stored data a read returns (a session's description,
+  *    a chunk, a start as it is stored) and every rule stated here in the port's own terms: the corpus, the filters
+  *    and their times, the scope, the tag catalog's match ([[TextFold]]) and its order, the order of facet values,
+  *    the order of hits ''given'' their scores, the charges. A backend's own: which pieces a non-empty text matches
+  *    (the lexical query language) and every score, and so which piece represents a session and where a hit stands.
+  *    Two backends may answer one text with different sessions in a different order; what follows holds for each of
+  *    them. No value of this port carries a backend's ranking from one read to the next: a page of [[search]] is an
+  *    offset into the order of the backend that answers, in the state of that read, and means nothing to another
+  *    backend or another state; the cursor of [[tags]] is a tag, a value of the port, and every backend reads it
+  *    alike. (The archive index's cursors do name their backend's ranking, and a backend refuses another's: that is
+  *    [[ArchiveIndex]]'s sentence.)
   *  - '''Budget.''' [[ReadBudget]]'s guarantees; each read states its charges in their order.
   *
   * A failure of the store itself is a [[StorageFailure]]; an inconsistency of what it holds is `projection`. */
@@ -75,14 +86,22 @@ trait SearchIndex {
     *    `offset` at or above that bound is `invalid`. A semantic leg is complete or the read fails: when the corpus
     *    holds no more pieces than the leg's bound, every one of them is in the window, so every session of the corpus
     *    with a piece in the configured space is found and counted; a backend that cannot give a leg its nearest pieces
-    *    fails `unavailable` and returns no partial window. These modes also fail `unauthorized` for a reader that is not
+    *    fails `unavailable` and returns no partial window. A backend whose leg is ''exact'' (it compares every piece
+    *    of the filtered corpus with the vector: the in-memory index, a store without a vector index) is complete by
+    *    construction and never fails so. These modes also fail `unauthorized` for a reader that is not
     *    an enabled user and `unavailable` while a session of the corpus is published under, or its owner targets, a
     *    profile of another or an unknown embedding space.
     *  - '''Under a scope''' a semantic leg is complete, whatever the corpus outside the scope holds: its window is the
     *    nearest pieces of the scope's sessions, each compared exactly, and no read is refused for a leg that could
-    *    not reach them. The refusals of the reader and of the corpus as a whole stay as they are.
+    *    not reach them. The comparison is linear in the scope's pieces: a store may end it at the read's statement
+    *    deadline ([[ReadBudget]]), and the read then fails and returns no partial window (PostgreSQL: `unavailable`;
+    *    a store that classifies the ended statement as its own failure: [[StorageFailureClass.DeadlineExceeded]]).
+    *    The refusals of the reader and of the corpus as a whole stay as they are.
     *  - '''A hit''' is the session as its published view shows it (`session.view` is that view: pass it to the session
     *    reads) with the one piece that represents it, the best scored of its pieces in the window, and that score.
+    *    The view is selected as a session read selects a view it is given: what that read refuses of it fails the
+    *    search that would return the hit (`indexed-view-retired` for a generation that an explicit rebuild retired,
+    *    `unavailable` for one that is not in the current passage format), and a page without that hit is answered.
     *  - '''Order.''' Hits are ordered by score descending, hits of equal score by session id ascending (as unsigned
     *    bytes, the order of the ids' texts): [[SearchPolicy.hitOrder]]. Among pieces of one session with the best score
     *    the one of the lowest ordinal represents it. The page is the `limit` hits from the `offset`-th of that order
@@ -104,7 +123,8 @@ trait SearchIndex {
     * that have it, however many of a session's pieces carry a tag. Each field lists its [[SearchPolicy.facetValuesPerField]]
     * values of the highest counts, ordered by count descending and, of equal count, by value by code point
     * ([[SearchPolicy.facetOrder]]). Fails `unavailable` while a publication of the reader's corpus is not in the current
-    * passage format. Charges, in one charge: the rows `{"kind","ordinal","value","n"}` of the values returned (`kind` 0
+    * passage format, whatever `f` and `scope` leave of the corpus; a publication that an explicit rebuild retired
+    * does not count for this. Charges, in one charge: the rows `{"kind","ordinal","value","n"}` of the values returned (`kind` 0
     * for a project, 1 for a branch, 2 for a tag; `ordinal` the value's place in its field from 1; `n` the count). */
   def facets(reader: String,f: SearchFilter,scope: SessionScope,readBudget: ReadBudget): FacetsResult
   final def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult = facets(reader,f,SessionScope.none,readBudget)

@@ -145,9 +145,14 @@ object Script {
     private val ids = () => { issued += 1; s"id-$issued" }
     private var asked = 0
     private var marked = 0
+    private var building = Option.empty[() => Unit]
+    /** `action` runs while the client builds its next request, where it draws that request's query id: the statement
+      * and the wait for its answer are prepared by then, and the request has not been handed to the wire. */
+    def whileNextRequestIsBuilt(action: () => Unit): Unit = building = Some(action)
     /** The statements' query ids, apart from the ids the writer asks for; and the marks of the sendings that carry a
       * check of the engine's own, `mark-1`, `mark-2`, … in their order. */
-    private val client = new ClickHouseClient(script, "db", statements, () => { asked += 1; s"query-$asked" }, marks = () => { marked += 1; s"mark-$marked" })
+    private val client = new ClickHouseClient(script, "db", statements, () => { asked += 1; val id = s"query-$asked"; building.foreach { action => building = None; action() }; id },
+      marks = () => { marked += 1; s"mark-$marked" })
     private val fault = new FaultLatch
     /** One reading of the server's clock for the writer, the reader and the stages, as in an engine. */
     private val clock = new ServerClock(client, fault)

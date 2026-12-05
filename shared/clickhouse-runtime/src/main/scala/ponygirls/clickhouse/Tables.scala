@@ -23,20 +23,39 @@ object ControlTable {
     * allowance and no fence: nothing measured holds the server to it between the evaluation of a block's
     * constraints and the addition of its part (design, section 10). */
   val PublicationSeconds = 40
-  /** The relation that the protocol's base assumption needs of this table's two numbers (design 5.2, I2: a slot's
-    * token outlives every attempt for that slot that can still arrive): the window is more than the blocks that can
-    * land during a block's life. A block lives from the reading of the head whose stamp it carries until `not_stale`
-    * refuses it, `staleSeconds` later, and for [[PublicationSeconds]] more; blocks land at [[BlockRateCeiling]] a
-    * second at the most. Production: 100 000 > 500 x (60 + 40) = 50 000.
+  /** The relation that the engine holds this table's two numbers to (design 5.2, I2): the window is more than the
+    * entries it takes during `staleSeconds` and [[PublicationSeconds]], at [[BlockRateCeiling]] a second.
+    * Production: 100 000 > 500 x (60 + 40) = 50 000.
     *
-    * What it does not cover, each of which lets a block land in a slot the head has passed: a server's clock that
-    * steps back (it lengthens every block's life by the step); a server that holds one `INSERT` between its
-    * constraints and its part for longer than the allowance while others commit; a sender faster than the ceiling;
-    * and tokens that were used up without a block, which take their places in the window as blocks do. */
+    * What the window is needed for, since the server checks the head ([[FollowsHead]]): a block that the server
+    * judged while its `prev` was the head, and publishes after the head has moved, is dropped under the token of
+    * its slot and by nothing else. That is one of two blocks judged against one head, and an attempt that was
+    * judged before the head moved and is held in the server. So a slot's token has to outlive the server's delay
+    * between judging a block and publishing it, which is the relation's allowance. What it is no longer needed
+    * for: a block that the server judges after the head has moved, however long after the reading whose stamp it
+    * carries, is refused by the check, also where the token of its slot has left the window, and whatever the
+    * server's clock says. The relation is kept as it was, with the stale bound in it, and so are the limits that
+    * follow from it ([[MaxStaleSeconds]]): it asks more of the window than the check leaves to it.
+    *
+    * What it does not cover, each of which lets a block be published in a slot the head has passed: a server that
+    * holds one `INSERT` between its constraints and its part for longer than the allowance while others commit; a
+    * sender faster than the ceiling; and tokens that were used up without a block, which take their places in the
+    * window as blocks do. */
   def covers(staleSeconds: Long, window: Long): Boolean = window > BlockRateCeiling.toLong * (staleSeconds + PublicationSeconds)
   /** The longest bound [[covers]] admits beside production's window: 159 s. */
   val MaxStaleSeconds: Int = (DeduplicationWindow - 1) / BlockRateCeiling - PublicationSeconds
   val Registered = "registered"
+  /** The server's own check of the head (owner decision Q317): a header is taken only while its `prev` is the head,
+    * the newest header that `control` holds when the server judges the block ([[followsHead]]). A block that is
+    * judged after the head has moved is refused, whatever the server's clock says and whether or not the server
+    * still retains the token of the block's slot; one that was judged while its `prev` was the head and is
+    * published afterwards is not ([[covers]]). The README's "The server's check of the head" has what it reads and
+    * when, and what the engine does with its refusal.
+    *
+    * Its place, after `registered` and before the two bounds against the clock: a block that several constraints
+    * refuse is answered by the first of them, so a writer that the server does not know is told that, and a block
+    * that is told `not_stale` or `lease` was judged while its `prev` was the head. */
+  val FollowsHead = "follows_head"
   val NotStale = "not_stale"
   val Lease = "lease"
 
@@ -46,7 +65,8 @@ object ControlTable {
 
   /** Every version of every transactional row and one header per unit of work: the only commit point. Not partitioned
     * (one block must be one part) and narrow (design 2.7). The server refuses a block whose writer it does not know,
-    * whose opening read is older than `staleSeconds`, or whose lease has ended. */
+    * whose header names a `prev` that is not the head ([[FollowsHead]]), whose opening read is older than
+    * `staleSeconds`, or whose lease has ended. */
   def control(database: String, staleSeconds: Int): String = control(database, staleSeconds, DeduplicationWindow)
 
   /** The same with a deduplication window of `window` blocks. Production's is [[DeduplicationWindow]] and nothing a
@@ -66,12 +86,19 @@ object ControlTable {
        |  s1 String, s2 String, n1 Int64, n2 Int64, t1 DateTime64(6), a1 Array(String), a2 Array(String),
        |  commit_id String, prev UInt64, void UInt8, writer String, issued_at DateTime64(3), valid_until DateTime64(3),
        |  CONSTRAINT $Registered CHECK joinGet('$database.incarnation', 'ok', writer) = 1,
+       |  CONSTRAINT $FollowsHead CHECK ${followsHead(database)},
        |  CONSTRAINT $NotStale CHECK issued_at >= now64(3) - INTERVAL $staleSeconds SECOND,
        |  CONSTRAINT $Lease CHECK valid_until >= now64(3))
        |ENGINE = MergeTree ORDER BY (kind, key, seq)
        |SETTINGS non_replicated_deduplication_window = $window, fsync_after_insert = 1, fsync_part_directory = 1,
        |         enable_block_number_column = 1, enable_block_offset_column = 1""".stripMargin
   }
+
+  /** The condition of [[FollowsHead]]: of a header, that its `prev` is the newest header of `database`'s `control`,
+    * read by the end of the headers' keys as the opening read of a unit reads it ([[Statements.headAndStamp]]), and
+    * 0 where the table holds none. */
+  private[clickhouse] def followsHead(database: String): String =
+    s"kind != '${Rows.HeaderKind}' OR prev IN (SELECT max(seq) FROM (SELECT seq FROM $database.control WHERE kind = '${Rows.HeaderKind}' ORDER BY key DESC LIMIT 1))"
 
   /** `incarnation` as the server holds the table that [[incarnation]] makes in `database`: its definition in
     * `system.tables`, every identifier quoted ([[TableCheck]]; observed on 26.10.4.207). */
@@ -85,6 +112,7 @@ object ControlTable {
       "`s1` String, `s2` String, `n1` Int64, `n2` Int64, `t1` DateTime64(6), `a1` Array(String), `a2` Array(String), " +
       "`commit_id` String, `prev` UInt64, `void` UInt8, `writer` String, `issued_at` DateTime64(3), `valid_until` DateTime64(3), " +
       s"CONSTRAINT $Registered CHECK joinGet('$database.incarnation', 'ok', `writer`) = 1, " +
+      s"CONSTRAINT $FollowsHead CHECK (`kind` != '${Rows.HeaderKind}') OR (`prev` IN (SELECT max(`seq`) FROM (SELECT `seq` FROM `$database`.`control` WHERE `kind` = '${Rows.HeaderKind}' ORDER BY `key` DESC LIMIT 1))), " +
       s"CONSTRAINT $NotStale CHECK `issued_at` >= (now64(3) - toIntervalSecond($staleSeconds)), " +
       s"CONSTRAINT $Lease CHECK `valid_until` >= now64(3)) " +
       "ENGINE = MergeTree ORDER BY (`kind`, `key`, `seq`) " +
@@ -318,7 +346,46 @@ private[clickhouse] final class TableCheck(client: ClickHouseClient, database: S
       if (missing) throw ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, Some(TableCheck.UnknownTable))
     }
   }
+
+  /** Whether the table named `incarnation` is the engine's own, for the one state in which nothing else says so
+    * before a table is made beside it: `incarnation` there and `control` not ([[ClickHouseEngine.laidOut]]). The
+    * comparison is the one [[verify]] makes of that table, asked for it alone by one statement. Nothing is marked as
+    * verified: a start, and the first unit of an engine that was not started, read the definitions they read before.
+    * @throws ClickHouseFailure `store-layout` when the table is not what the engine creates; `store-unavailable`
+    *   when the server did not answer, and, with the server's code for a table it does not know, when the table is
+    *   not there any more: it is looked for again the next time */
+  def alone(): Unit = {
+    val expected = TableCheck.Expected("incarnation", "incarnation", TableCheck.same(_, ControlTable.incarnationHeld(database)), ControlTable.incarnationHeld(database))
+    client.bounded(TableCheck.definitions(List(expected.name)), TableCheck.allowance(List(expected))) { row =>
+      val (names, definitions) = (row.texts("names"), row.texts("definitions"))
+      if (names.size != definitions.size || names.distinct.size != names.size) throw new UnreadableAnswer("the tables' definitions do not match their names")
+      names.zip(definitions).toMap
+    } match {
+      case Answer.Done(Vector(held)) => held.get(expected.name) match {
+        case Some(definition) if expected.same(definition) => ()
+        case Some(_) => throw ClickHouseFailure(ClickHouseFailure.Kind.Layout)
+        case None => throw ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, Some(TableCheck.UnknownTable))
+      }
+      // Longer than the definition the engine makes of this table can be: another table.
+      case Answer.Beyond => throw ClickHouseFailure(ClickHouseFailure.Kind.Layout)
+      case other => throw Statements.unavailable(other)
+    }
+  }
 }
+/** Which of the engine's two tables a database holds, by their names alone: the answer of
+  * [[ClickHouseEngine.laidOut]]. `control` is the log, in which every row of a store is; `incarnation` holds the
+  * writers' registrations and no row of a store. Both: what a start leaves. Neither: a database that no start of an
+  * engine has touched.
+  *
+  * The engine makes `incarnation` before `control` and removes neither. So a start that failed between the two
+  * leaves `incarnation` alone, over which nothing was ever stored; an `incarnation` that is answered as standing
+  * alone was found to be the engine's own. `control` without `incarnation` is left by no
+  * statement of the engine, and the server refuses to drop `incarnation` from under a `control` whose constraint
+  * names it (its code 630; observed on 26.10.4.207) unless the statement switches that check off
+  * (`check_table_dependencies = 0`): the table was dropped so, or `control` was restored apart from it, and the log
+  * may hold a store. */
+final case class EngineTables(control: Boolean, incarnation: Boolean)
+
 private[clickhouse] object TableCheck {
   /** The most tables one statement asks for: each is a field of its request. */
   private val TablesPerStatement = 256
@@ -362,6 +429,13 @@ private[clickhouse] object TableCheck {
   /** Whether `held`, a definition as the server holds it, is `made`, the definition of a table the engine's statement
     * makes: the same text before the settings, and the same settings with the same values. */
   def same(held: String, made: String): Boolean = parts(held).exists(parts(made).contains)
+
+  /** Which of the engine's two tables the statement's database holds, by their names: one row of two numbers, each
+    * 0 or 1, whatever is there ([[ClickHouseEngine.laidOut]]). It reads no table of the engine's. */
+  val present: Statement = Statement(
+    "SELECT countIf(name = 'control') AS control, countIf(name = 'incarnation') AS incarnation FROM system.tables " +
+      "WHERE database = currentDatabase() AND name IN ('control', 'incarnation') FORMAT JSONEachRow",
+    Nil, List("max_threads" -> "1"), Payload.Alone)
 
   /** The definitions of the tables of `names` in the statement's database, as the server holds them: one row of two
     * arrays, for the reason of every framed read of the engine. The three settings fix how the server writes a

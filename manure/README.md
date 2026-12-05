@@ -734,16 +734,21 @@ directories, so only a started `serve` shows the problem. A complete image confi
 - Full verification, the evidence for a finished change: `scripts/verify manure`
   from the repository root. It builds `verify-manure`, a set of exact-input Nix
   checks: the package (with the viewer's Node tests), the Scala suites on owned
-  PostgreSQL clusters (`manure-backend`), the target suite against the native ELF
+  PostgreSQL clusters (`manure-backend`), the suites of the ClickHouse storage, which
+  no configuration selects yet, on an owned ClickHouse server (`manure-clickhouse-jvm`,
+  with the engine's own `clickhouse-runtime-jvm`), the target suite against the native ELF
   (`manure-native`, including Poppler inspection of downloaded browser PDFs), the
   client, configuration, JNI and POSIX checks, the NixOS
   and Home Manager evaluations and the shared modules. Unchanged checks are reused
   from the store. `nix build .#manure` alone is only the package gate.
 - Inner loop (inside `nix develop .#chronicle`, after `npm ci` in
-  `manure/web/viewer`): `manure/scripts/test.sh [jvm|target|viewer]` runs the parts
-  concurrently and prints one line per part with its log under
+  `manure/web/viewer`): `manure/scripts/test.sh [jvm|clickhouse|target|viewer]` runs the parts
+  concurrently (the two sbt parts, `jvm` and `clickhouse`, one after the other) and
+  prints one line per part with its log under
   `manure/target/test-runs/`. `jvm` is `manure/scripts/test-backend.sh` (suite
   groups, one owned cluster each; `MANURE_TEST_GROUPS=1` runs them serially);
+  `clickhouse` is `manure/scripts/test-clickhouse.sh` (the suites whose names hold
+  `ClickHouse`, on a ClickHouse server the run owns: `backend/README.md`);
   `target` runs `manure/scripts/test-target.sh native` against the ELF built from
   the tree, in the environment of the `manure-native` check and on an owned
   provider cluster; `viewer` is the viewer's `npm test`. The target runner

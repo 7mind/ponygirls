@@ -20,8 +20,10 @@ import ponygirls.clickhouse.{Columns, KeyRange, Parameter, ReadLimits, ReadView,
   * '''What is removed.'''
   *  - Of a staged generation that was deleted (`staged`): the rows of its recorded parts (`ch.batch`), which no
   *    reader could reach: no segment of a published version names a staged generation as an origin.
-  *  - Of a lineage that a root's switch replaced (`lineage`): the names of its vectors' stages (`s2` of its parts of
-  *    pieces). Its pieces, passages and spans stay: a view of a replaced generation reads as before. A lineage whose
+  *  - Of a staged generation that was deleted, also its changes of its lineage's tag counts (`ch.gcount`).
+  *  - Of a lineage that a root's switch replaced (`lineage`): its tag counts (`ch.ltag`), which were its latest
+  *    version's and which no reader reads (a search reads `ch.pubtag` of what is published), and the names of its
+  *    vectors' stages (`s2` of its parts of pieces). Its pieces, passages and spans stay: a view of a replaced generation reads as before. A lineage whose
   *    version is the source's published generation again keeps its vectors.
   * Not removed, and stated so: the vectors of the pieces that a later version of a lineage wrote again lie in
   * stages that also hold vectors the lineage's latest version reads, so their stages keep their names until the
@@ -48,18 +50,25 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int) {
   def step(view: WriteView, entry: Retirement): Boolean = view.get(Retire.name, RetireRow.key(entry)).nonEmpty && {
     val more = entry.what match {
       case RetireRow.Staged =>
-        val ranges = view.getAll(Nil, Points.kinds.map(kind => KeyRange(Batch.name, BatchRow.of(entry.lineage, kind, entry.id), None, bound, reverse = false))).ranges
+        // With its recorded parts go the staged generation's changes of its lineage's tag counts.
+        val ranges = view.getAll(Nil, Points.kinds.map(kind => KeyRange(Batch.name, BatchRow.of(entry.lineage, kind, entry.id), None, bound, reverse = false)) :+
+          GCount.page(entry.id)(None, bound)).ranges
         val rows = ranges.flatten.take(bound)
-        rows.foreach(row => view.delete(Batch.name, row.key))
+        rows.foreach(row => view.delete(row.kind, row.key))
         ranges.map(_.size).sum > rows.size || ranges.exists(_.size == bound)
       case _ =>
         // The names of a lineage's vectors go only in a unit that reads the source's published generation off that
         // lineage. So a snapshot that shows them gone shows the moved pointer, which a publication's read of its
         // parent asks before it reads a name (Publication, "The parent's rows").
-        val published = view.get(Src.name, Src.key(entry.source)).map(SrcRow.value).flatMap(_.published).exists(_.lineage == entry.id)
+        val found = view.getAll(Vector(Src.name -> Src.key(entry.source)), Vector(LTag.page(entry.id)(None, bound)))
+        val published = found.rows(0).map(SrcRow.value).flatMap(_.published).exists(_.lineage == entry.id)
         val named = if (published) Vector.empty else vectors(view, entry.id)
         named.foreach(batch => view.put(BatchRow.row(batch.copy(second = ""))))
-        named.size == bound
+        // The replaced lineage's tag counts, which no publication reads any more: as many as the unit's bound leaves.
+        val counted = if (published) Vector.empty else found.ranges(0)
+        val counts = counted.take(bound - named.size)
+        counts.foreach(row => view.delete(LTag.name, row.key))
+        named.size == bound || counts.size < counted.size || counted.size == bound
     }
     if (!more) view.delete(Retire.name, RetireRow.key(entry))
     more

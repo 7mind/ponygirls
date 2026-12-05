@@ -343,12 +343,11 @@ trait WriteView extends ReadView {
     * past a slot only after it was acknowledged and that slot read back empty: while the caller waits, only
     * where the slot is read empty once more beside no recorded floor above it, a token used up without a block;
     * after the caller was told `outcome-unknown` at its deadline, by the empty read-back alone, where the
-    * server's bound on a block's age and the slot's token keep it from being published past a slot that a pass
-    * emptied, and the engine does not.) The proviso fails by a block that the
+    * server's check of the head keeps it from being published past a slot that a pass emptied, and the engine
+    * does not.) The proviso fails by one thing, a block that the
     * server holds from its constraints until that token is forgotten, which happens when the window has passed
-    * it, whatever was collected, and when a pass has deleted the slot's part; and by a clock set back under a
-    * block on its way. No fence is built for it in this engine ([[Collector.remove]]; the README's "What remains
-    * believed"). A stage so refused
+    * it, whatever was collected, and when a pass has deleted the slot's part. No fence is built for it in this
+    * engine ([[Collector.remove]]; the README's "What remains believed"). A stage so refused
     * is spent, as
     * after an `INSERT` that was not acknowledged: it takes no more rows and no unit records it, its rows are
     * staged again under a new stage, and the unit can go on. The new stage is judged by the same two checks of
@@ -424,7 +423,8 @@ final case class UnitLimits(duration: FiniteDuration, rows: Int, bytes: Long, re
   private[clickhouse] def jsonObject: (String, String) = "input_format_json_max_object_size" -> (rowJson.toLong + UnitLimits.RowJsonRoom).toString
   def validate(): Unit = {
     require(rowJson >= 1024 && rowJson <= UnitLimits.MaxRowJson, "invalid row bound")
-    require(duration >= 1.second && duration.toMillis % 1000 == 0, "invalid unit duration")
+    // Whole seconds, by the duration itself: its milliseconds leave out what is below one.
+    require(duration >= 1.second && duration.toNanos % 1000000000L == 0, "invalid unit duration")
     // The unit's duration is the `not_stale` bound of the table the engine makes: no longer than the window covers.
     require(duration.toSeconds <= ControlTable.MaxStaleSeconds && ControlTable.covers(duration.toSeconds, ControlTable.DeduplicationWindow),
       s"a unit's duration is at most ${ControlTable.MaxStaleSeconds} s: the deduplication window covers no longer bound")
@@ -506,13 +506,14 @@ private[clickhouse] final class FaultLatch {
   * stops; an engine opened anew reads the clock as it is and serves. A unit whose block was sent when its close
   * reads the earlier stamp is told `outcome-unknown`, as for everything that goes wrong after a block was sent.
   *
-  * What the fault does not do. It ends no unit that is open: the latch is asked where a unit starts
-  * ([[Writer.run]], [[Reader.run]]). A unit that was open when another reading raised it runs to its end, sends its
-  * block with the stamp of its opening read, and goes on sending a commit in doubt again; the engine's sending ends
-  * when its service stops. What bounds such a block is `not_stale` by its stamp, on a clock that went back by the
-  * step, and the server's check of the head at every commit once that is built (slice X7). The fence in the commit
-  * path, which would tell a block that was not sent from a commit in doubt, is that slice's, which rewrites the
-  * resending.
+  * What the fault does to a unit that is open: it fences its sending. The latch is asked where a unit starts
+  * ([[Writer.run]], [[Reader.run]]) and where a writer hands the request of a block to the wire, when the block
+  * is encoded, the wait for its answer computed and the request built: the first block of a unit, a repeat, a
+  * block for the next slot and a void header. A unit that was open when another reading raised it goes on with its
+  * `work` and its reads, and no block of it passes that look from then on: where it comes to hand over its first
+  * it fails `store-fault`, and where a block of it was sent before, its caller is told `outcome-unknown`, never
+  * that the unit is absent. A fault raised after that look stops nothing of that block: its request is the wire's,
+  * and the block the server's to judge, by its check of the head and by `not_stale`.
   *
   * What it does not see: a step while the engine reads nothing (between two units, or under units that send no
   * opening read meanwhile: a step back that the clock has made up for at the next reading shows no earlier stamp);
@@ -657,7 +658,10 @@ private[clickhouse] object Statements {
     * beside a delete of its staged table, at the read-back of its block, and a start at its read of the recorded
     * floor (the second review of slice X8, its third round; `ProfileSuite` holds each beside deletes that the
     * server holds back). It is sent by every read of the engine's now: these, the slot read with the floor, and a
-    * pass's counts. Not by the clock alone, which reads no table, nor by the server's list of unfinished deletes,
+    * pass's counts; and by the commit, since the server's check of the head reads `control` where it judges a
+    * block ([[ControlTable.FollowsHead]]): under such a profile a block whose `prev` was the head was answered code
+    * 36 while a delete with a subquery waited, which the protocol takes for an attempt in doubt (`ProfileSuite`,
+    * the same case). Not by the clock alone, which reads no table, nor by the server's list of unfinished deletes,
     * which is the server's own. */
   private[clickhouse] val ByParts = List("apply_mutations_on_fly" -> "0")
   /** Travels with every statement that carries [[Kept]]: its rows and the floor are read from one set of parts
@@ -709,9 +713,10 @@ private[clickhouse] object Statements {
     "use_strict_insert_block_limits" -> "0")
   private val OneThread = List("max_threads" -> "1", "max_insert_threads" -> "1")
 
-  /** One block into `control` under the slot's token (design 5.2 step 3). */
+  /** One block into `control` under the slot's token (design 5.2 step 3). [[ByParts]] travels with it for the read
+    * that the table's check of the head makes where the server judges the block. */
   def commit(slot: Long, block: Array[Byte], limits: UnitLimits = UnitLimits.production): Statement = Statement("INSERT INTO control FORMAT JSONEachRow", Nil,
-    ("insert_deduplication_token" -> Rows.token(slot)) :: Deduplicated ++ OneBlock ++ OneThread ++ List(limits.jsonObject), Payload.Rows(block))
+    ("insert_deduplication_token" -> Rows.token(slot)) :: Deduplicated ++ OneBlock ++ OneThread ++ List(limits.jsonObject) ++ ByParts, Payload.Rows(block))
 
   /** The read-back (step 4): the commit ids of the headers in a slot. An aggregate, so that the answer is one row
     * whatever the slot holds: an empty slot is a row with no id, and a 200 without a row is no answer at all (what an
@@ -886,8 +891,8 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     * the store; this read has none. What it answers is the unit's own write, which no floor makes wrong: a floor
     * removes versions of the store's history, and none of those is told here. And the unit that asked commits
     * nothing: a floor above its head is a header above its head, and a block sent for the slot after its head is
-    * dropped under that slot's token while the server retains it and refused by `not_stale` afterwards
-    * (`CollectionSuite`); what its caller is told depends on what resolved the call (the README's
+    * refused by the server's check of the head (`CollectionSuite`); what its caller is told depends on what
+    * resolved the call (the README's
     * "What it guarantees"). A
     * block that lands in a collected slot all the same is the commit path's matter, as for a
     * unit that reads nothing (the README's "What remains believed"). */
@@ -1566,7 +1571,8 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       * The floor is of the same reading as the slot, and of no other statement: a floor that passes the slot after
       * the slot was read says nothing of that read. So wherever an empty slot leads to the report that nothing of
       * the unit exists, this is the first read of the slot and the only one ([[decisive]]): the restart exit, the
-      * close after the head moved, and after an acknowledged void header. (Each read the slot by a statement of its
+      * close after the head moved, after an acknowledged void header, and a repeat that the server's check of the
+      * head refused. (Each of the first three read the slot by a statement of its
       * own first and then so: a floor that passed the slot between the two made a unit unknown that was absent when
       * the first ran. The second review of the stage floor's branch; the first review's A1.) The read-back of an
       * acknowledged block stays a statement of its own, which nearly always finds the unit's header, and reads so
@@ -1610,8 +1616,8 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       * taken as it was read, as it was before a floor existed, and the writer is not held for a statement that
       * changes nothing. So after its caller was told, a unit's block goes on to the next slot also past a slot
       * that a pass emptied. What keeps that block from being published there is the server and not this writer:
-      * the table's bound on a block's age, on a clock that keeps time, and the token of the slot it is sent for
-      * while the server retains it (the README's "The stage floor", what it rests on). */
+      * a pass empties a slot only below a floor, which is a header above the unit's `prev`, so the server's check
+      * of the head refuses the block when it judges it (the README's "The stage floor", what it rests on). */
     private def emptied(): Commit.Held = {
       var found: Option[Commit.Held] = None
       while (found.isEmpty) {
@@ -1633,6 +1639,26 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       case _ => absent(why)
     }
     private def unavailable: RuntimeException = ClickHouseFailure(ClickHouseFailure.Kind.Unavailable)
+    private def conflict: RuntimeException = ClickHouseFailure.common(StorageFailureClass.ConflictWithWriter)
+    /** The engine's fault fences its sending: the request of a block is handed to the wire only where the latch is
+      * not raised ([[FaultLatch]]) when this asks, for a unit's first block as for a repeat, a block for the next
+      * slot and a void header. It is asked at the handoff: when the block is encoded, the wait for its answer
+      * computed and the request built ([[ClickHouseClient.prepared]]), with nothing after it but the handoff itself
+      * ([[handed]]). (It was asked before the block was encoded: a fault that another reading raised during that
+      * preparation went unseen, and the block was sent. The first review of the server's check of the head.)
+      * Where the latch is raised and nothing of the unit was sent, the unit fails `store-fault`, as every unit after
+      * the fault does. Where a block was sent the unit is not resolved, and this engine resolves it no further: its
+      * caller is told `outcome-unknown`, and never that the unit is absent. A fault raised after this look does not
+      * stop the block: its request is the wire's, and is not called back ([[ServerClock]]). */
+    private def fenced(): Boolean =
+      try { fault.check(); false }
+      catch { case _: ClickHouseFailure if sent => unknown(); true }
+    /** The handoff of a block's request to the wire, which prepares nothing ([[ClickHouseClient.Prepared.send]]):
+      * from here on a block of the unit was sent. */
+    private def handed(request: ClickHouseClient.Prepared[Nothing]): Answer[Nothing] = {
+      sent = true
+      request.send()
+    }
     /** What a block refused by `lease` or by `not_stale` is told as. */
     private def refusal(constraint: String): RuntimeException =
       if (constraint == ControlTable.Lease) ClickHouseFailure(ClickHouseFailure.Kind.LeaseEnded) else ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
@@ -1651,22 +1677,41 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
 
     private def header(id: String, void: Boolean, issuedAt: Long, until: Long): Header = Header(slot, at.head, id, void, writer, issuedAt, until)
 
-    /** Steps 3 to 6: the same block under the same token and session id until the server answers. */
+    /** Steps 3 to 6: the same block under the same token and session id until the server answers.
+      *
+      * What the server answers to a block, and what follows (the README's "The server's check of the head" has the
+      * same as a table, with a void header's answers):
+      *  - 200, the block published: the read-back finds the unit's header, and the unit is committed.
+      *  - 200, the block dropped under its slot's token, the server having judged it while its `prev` was the head:
+      *    the read-back finds another unit's header (`conflict-with-writer`); or the unit's own, where an earlier
+      *    attempt landed; or nothing, a token used up without a block ([[emptied]], then the next slot).
+      *  - 469 `registered`: the only attempt, `store-unavailable` and a fresh registration next; else
+      *    [[restartExit]].
+      *  - 469 [[ControlTable.FollowsHead]]: the head was not the unit's `prev` when the server judged the block,
+      *    and every later attempt is refused the same way. The only attempt: `conflict-with-writer`, and nothing
+      *    is read. After an attempt in doubt, that attempt may have been published, and is then what moved the
+      *    head: the slot is read ([[ended]]), and the unit's own header there is the unit committed.
+      *  - 469 `not_stale`, `lease`: the only attempt, `unit-too-long`, `lease-ended`; else [[close]].
+      *  - Anything else leaves the attempt in doubt, and the block is sent again: no answer; a 200 or a refusal
+      *    that does not name the statement's query id; and every other error, those that the server answers at
+      *    every attempt among them (the user's `INSERT` revoked, 403 with code 497; a memory limit below the block,
+      *    500 with code 241; a constraint that is none of the engine's, 469 under another name; `control` renamed
+      *    away, 404 with code 60; a profile under which the read of the head check fails): the README's "Open
+      *    points". */
     private def attempts(): Unit = {
       var resolved = false
       while (!resolved) {
         val block = Rows.block(header(commitId, void = false, at.stamp, validUntil), changes, limits.rowJson)
-        val wait = within()
-        sent = true
-        client.command(Statements.commit(slot, block, limits), wait) match {
+        val request = client.prepared(Statements.commit(slot, block, limits), within())
+        if (fenced()) resolved = true else handed(request) match {
           case Answer.Done(_) =>
             // Step 4. At most one of the attempts landed; the slot says whose block holds it.
             holder() match {
               case Some(id) if id == commitId => committed(); resolved = true
-              case Some(_) => absent(ClickHouseFailure.common(StorageFailureClass.ConflictWithWriter)); resolved = true
+              case Some(_) => absent(conflict); resolved = true
               case None => emptied() match {
                 case Commit.Held.Header(id) if id == commitId => committed(); resolved = true
-                case Commit.Held.Header(_) => absent(ClickHouseFailure.common(StorageFailureClass.ConflictWithWriter)); resolved = true
+                case Commit.Held.Header(_) => absent(conflict); resolved = true
                 // A pass may have removed the unit's header from the slot: the unit is not sent for another one.
                 case Commit.Held.Unknown => unknown(); resolved = true
                 case Commit.Held.Empty =>
@@ -1686,6 +1731,13 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
             resolved = true
           case Answer.Refused(constraint @ (ControlTable.Lease | ControlTable.NotStale)) if !doubt =>
             absent(refusal(constraint))
+            resolved = true
+          case Answer.Refused(ControlTable.FollowsHead) if !doubt =>
+            // Another header follows the head the unit read, and none of the unit's attempts can have landed.
+            absent(conflict)
+            resolved = true
+          case Answer.Refused(ControlTable.FollowsHead) =>
+            ended(conflict)
             resolved = true
           case Answer.Refused(ControlTable.Registered) =>
             restartExit()
@@ -1731,21 +1783,15 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       * and a void header that of its own round, and `not_stale` ends the life of both alike, the table's bound after
       * that reading.
       *
-      * What that achieves and what it does not (the independent review's finding 1). A void header used to be sent
-      * with a fresh stamp in any round, however long after the head had left its slot behind: a writer cut off for
-      * long enough, whose slot other writers had passed over a used-up token, wrote it into that slot once the token
-      * had left the window, with a `prev` that the header after it does not name. Now a void header's exposure is an
-      * ordinary block's: it can land only for the table's `not_stale` bound after the read that showed its slot to
-      * follow the head, and for what the server then takes to publish it. What the read proves is the head at that
-      * read, and nothing of the moment at which the void header is sent or published. Within that life nothing but
-      * the token of its slot keeps it out of a slot that the head passes meanwhile: no read of a client is a fence
-      * at the publication. So the finding is reduced to the protocol's base assumption (design 5.2, I2), on which every block
-      * rests, and is not closed beyond it: ''a slot's token outlives every attempt for that slot that can still
-      * arrive'', the relation of [[ControlTable.covers]] between the window, the stale bound and the rate at which
-      * blocks land. The engine holds the two sides it controls: the bound and the window of the table it starts on
-      * ([[TableCheck]]) and the bound it can be configured with ([[UnitLimits]]). It does not hold the rate, the
-      * server's clock, or what the server takes between a block's constraints and its part. `FaultSuite` has the
-      * relation broken: beside a window of three blocks a void header on its way lands in a slot passed meanwhile.
+      * What the read achieves and what it does not (the independent review's finding 1). A void header used to be
+      * sent with a fresh stamp in any round, however long after the head had left its slot behind: a writer cut off
+      * for long enough, whose slot other writers had passed over a used-up token, wrote it into that slot once the
+      * token had left the window, with a `prev` that the header after it does not name. The read keeps the engine
+      * from sending such a void header; what it proves is the head at that read, and nothing of the moment at
+      * which the void header is judged. That moment is the server's: its check of the head
+      * ([[ControlTable.FollowsHead]]) refuses a void header whose slot the head has passed when the server judges
+      * it, and the head is then read as moved (`FaultSuite`: a void header that waits in a proxy while a second
+      * writer passes its slot, within the window of the slot's token and beyond it).
       *
       * When the head has moved, no void header is sent, since its `prev` would not be the head, and the slot is read
       * once more, since a block may have landed in it between the two reads: the unit's own commit id is the unit
@@ -1753,28 +1799,31 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       * above the slot and may have removed the unit's header from it. That read, and the read after an acknowledged
       * void header, is the one with the recorded floor ([[decisive]]).
       *
-      * Why nothing of the unit lands afterwards. On a store that no pass has collected, the head moves past an empty
-      * slot only by a writer that was acknowledged a block under the slot's token and then read the slot empty: the
-      * token is used up and holds no block. The attempts of the unit that could still land are those the server
-      * evaluated before the refusal that began the close and has not published yet: each meets the used-up token,
-      * for as long as the server retains it. Every attempt evaluated later is refused as the first was, and a void
-      * header of an earlier round was sent on a read that showed the slot to follow the head, so it meets the same
-      * token, or is refused `not_stale` by its own stamp. (A head in a slot that the unit itself had found used up
-      * takes a token that the server lost in a restart, after which the unit's session id is unknown and no attempt
-      * of it passes, or one that left the window.) On a collected store a slot behind the head is also empty where
-      * a pass removed its header: such a slot is below a recorded floor, and it is kept empty by `not_stale` and
-      * the horizon, not by its token. How long a token lasts, by the window and by the part that held its block,
-      * is told once, in the README's "Collection" ("The life of a slot's token, and what keeps a collected slot
-      * empty").
+      * What the void header is for. An attempt of the unit that the server judged before the refusal that began the
+      * close passed its constraints then, and may be published later. While the slot is empty and still the one
+      * after the head, nothing has decided it: the void header takes the slot, under the slot's token, and with it
+      * the head moves, so that the server refuses every attempt of the unit that it judges afterwards, whatever its
+      * clock says, and drops, under the token, those it judged before.
       *
-      * What this rests on, by name. ''The relation'' above. ''The server's clock does not step back'': a constraint
-      * that refused a block once refuses it at every later evaluation. ''One incarnation'': a block is evaluated by
-      * the incarnation of the server that knows its session id or is refused `registered` (5.2). ''An acknowledged
-      * duplicate shows the block'': an `INSERT` answered under a token implies that the block holding the token is
-      * visible (5.2, I6; read in the server's source and not proven: the design's section 10), so that another
-      * writer's empty read-back means that no block holds the token. ''Every sender into `control` keeps 5.2'': a
-      * header put beyond a slot by anything else leaves that slot's token unused. Of these the engine enforces its
-      * part of the first and nothing else.
+      * Why nothing of the unit lands after the close reported it absent. Where the head has moved past the unit's
+      * `prev` (another header in the slot or beyond it, or the unit's own void header), the server refuses every
+      * attempt and every void header of the unit that it judges afterwards. What can still be published there is an
+      * attempt, or a void header of an earlier round, that the server judged before the head moved and has not
+      * published yet: each is dropped under the token of the unit's slot, for as long as the server retains it,
+      * which the relation of [[ControlTable.covers]] is for; and where the head moved over the unit's empty slot,
+      * that token was used up without a block. Where the head has not moved, the close reports the unit absent in
+      * one place: its void header was acknowledged, and the slot read empty beside no recorded floor above it. The
+      * slot's token is then used up without a block: an attempt that the server judged before meets it, and one
+      * that it judges later is refused as the repeat was, by `not_stale` or `lease`, or, were the clock set back,
+      * meets the same token, which the server retains until later entries have passed it, the first block among
+      * which moves the head. What this rests on, by name: ''the relation'', for the server's delay between judging
+      * a block and publishing it; ''an acknowledged duplicate shows the block'' (an `INSERT` answered under a token
+      * implies that the block holding the token is visible: 5.2, I6; read in the server's source and not proven,
+      * the design's section 10), so that another writer's empty read-back means that no block holds the token;
+      * ''every sender into `control` keeps 5.2''. On a collected store a slot behind the head is also empty where a
+      * pass removed its header, the unit's own perhaps: such a slot is below a recorded floor, and the unit is then
+      * not reported absent to a caller that still waits. How long a token lasts is told once, in the README's
+      * "Collection" ("The life of a slot's token").
       *
       * A head below the one the unit read contradicts the log, whose end is never removed: the engine's fault. */
     private def close(constraint: String): Unit = {
@@ -1792,7 +1841,8 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
             clock.headAndStamp(Some(within())) match {
               case Answer.Done(Vector((head, fresh))) if head == at.head =>
                 val void = Rows.block(header(Rows.voidId(commitId), void = true, fresh, Rows.Forever), Nil)
-                client.command(Statements.commit(slot, void, limits), within()) match {
+                val request = client.prepared(Statements.commit(slot, void, limits), within())
+                if (fenced()) resolved = true else handed(request) match {
                   case Answer.Done(_) =>
                     decisive() match {
                       case Commit.Held.Header(id) if id == commitId => committed()
@@ -1809,6 +1859,8 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
                   case Answer.Refused(ControlTable.Registered) =>
                     restartExit()
                     resolved = true
+                  // The head moved between this round's read and the server's judgement of the void header.
+                  case Answer.Refused(ControlTable.FollowsHead) => moved = true
                   case _ => again()
                 }
               case Answer.Done(Vector((head, _))) if head > at.head => moved = true
