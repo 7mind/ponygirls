@@ -280,7 +280,8 @@ object Jobs {
 }
 /** The Worker's archive (restart-robustness spec §5): over the background view, apart from the requests' archive. */
 final case class WorkerArchive(archive: SessionArchive)
-final class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy) extends SessionArchive with SessionReads {
+final class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy, logger: logstage.IzLogger) extends SessionArchive with SessionReads {
+  def this(db: Database,config: Config,layout: RevisionLayoutPolicy) = this(db,config,layout,logstage.IzLogger())
   def this(db: Database,config: Config) = this(db,config,RevisionLayoutPolicy.production)
   private val contextReader=new PostgresContextReader(db,this)
   def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult =
@@ -910,14 +911,18 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
   /** Deletes the search rows of the generations a switch of the claim's source replaced (with every generation of a
     * replaced lineage, whose tag rows go too), and the derived rows of those an explicit rebuild retired, and the
     * superseded ranges of search rows, in bounded statements behind the publication gate (spec §5.2.4 retirement, §5.6.2
-    * step 4); the maintenance pass completes what a crash leaves. Then the embedding parts of the claim's own run, if
+    * step 4); the maintenance pass completes what a crash leaves. A retirement of search rows that names chunks which a
+    * staged or a published generation holds erases nothing of them and stays queued (`PassageStorage.unserve`,
+    * vector-retention spec E2.R18): the call says so in one warning line for the retirement, with the claim's job, and
+    * goes on to the others. Then the embedding parts of the claim's own run, if
     * that run has ended (after its switch it has; IndexCheckpoints, ''What is kept''): removal units of at most
     * PostgresMaintenance.partsPerStatement parts, each a transaction of its own, until one removes fewer. Of the claim's
     * run alone: the parts of the source's other ended runs are the maintenance's, which paces them. */
   def retire(claim: Claim): Unit = {
+    def warn(kept: Option[PassageStorage.Kept]): Unit = kept.foreach(PassageStorage.warn(logger,_,Some(claim.jobId)))
     db.transaction(c => PassageStorage.retiringLineages(c,Some(claim.sessionId))).foreach(PassageStorage.retireLineage(db.maintenance,_))
-    db.transaction(c => PassageStorage.retiring(c,Some(claim.sessionId))).foreach(PassageStorage.retire(db.maintenance,_))
-    db.transaction(c => PassageStorage.retiringRanges(c,Some(claim.sessionId))).foreach(PassageStorage.retireRange(db.maintenance,_,_))
+    db.transaction(c => PassageStorage.retiring(c,Some(claim.sessionId))).foreach(generation => warn(PassageStorage.retire(db.maintenance,generation)))
+    db.transaction(c => PassageStorage.retiringRanges(c,Some(claim.sessionId))).foreach((origin,lo) => warn(PassageStorage.retireRange(db.maintenance,origin,lo)))
     val bound=PostgresMaintenance.partsPerStatement
     while(db.maintenance.transaction(IndexCheckpoints.removeEnded(_,Some((claim.jobId,claim.runId)),bound)).parts==bound) {}
   }
