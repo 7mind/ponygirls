@@ -34,7 +34,10 @@ stays visible while scrolling. There are no page numbers or Next/Back controls.
 In relevance order the counter names all the records the query selects and how
 many are loaded ("41 records · 20 loaded"); in column order it says what is
 loaded and whether more follow ("20 loaded · more available"); at the end, "All
-N records loaded".
+N records loaded". At the end of a relevance-ordered list whose last batch
+names more records than are loaded, the counter keeps both counts ("42 records
+· 41 loaded"): a record entered the result behind the consumed cursor and is
+not in the list until it is searched again.
 
 Changing the query or the order restarts the list. The query, the column and
 its direction live in the URL fragment (`#/<list>?q=&sort=&direction=`; without
