@@ -34,6 +34,8 @@ Commands:
   (none)              run as a daemon, scanning every poll interval
   --once              scan and upload once, then exit (1 on failure or leftovers)
   --status            show the last scan, the queue and diagnostics
+  --summary PATH      show whether the daemon runs, the controls, the queue and
+                      whether PATH is excluded; changes nothing
   --pause             stop collecting; queued uploads are kept
   --resume            continue collecting
   --exclude PATH      stop collecting from a directory
@@ -95,6 +97,12 @@ test('GoodCommunication CLI usage errors exit 2 with a sentence naming the argum
       [[...selected, '--retry', 'nonsense'], "--retry needs a request id as --status prints it, got 'nonsense'"],
       [[...selected, '--drop', REQUEST_ID.slice(1)], `--drop needs a request id as --status prints it, got '${REQUEST_ID.slice(1)}'`],
       [[...selected, '--exclude'], '--exclude needs a path'],
+      [[...selected, '--summary'], '--summary needs a path'],
+      [[...selected, '--json', '--summary', ''], '--summary needs a path'],
+      [[...selected, '--summary', '.', '--status'], '--summary and --status cannot be combined; give one command'],
+      [[...selected, '--pause', '--summary', '.'], '--pause and --summary cannot be combined; give one command'],
+      [[...selected, '--summary', '.', '--summary', '.'], '--summary given twice'],
+      [[...selected, '--summary', '.', '--apply'], '--apply needs --clear-policy-tombstones'],
       [[...selected, '--unexclude', ''], '--unexclude needs a path'],
       [[...selected, '--json'], '--json needs a command; the daemon always prints JSON'],
       [[...selected, '--once', '--json'], '--json cannot be combined with --once, which always prints JSON'],
@@ -234,7 +242,7 @@ test('GoodCommunication disabled configuration answers in text by default wherev
   try {
     const config = join(dir, 'config.json'), state = join(dir, 'state');
     writeFileSync(config, JSON.stringify({ enabled: false, stateDir: state }));
-    for (const command of [['--exclusions'], ['--retry', REQUEST_ID], ['--drop', REQUEST_ID], ['--clear-policy-tombstones']]) {
+    for (const command of [['--exclusions'], ['--summary', '.'], ['--retry', REQUEST_ID], ['--drop', REQUEST_ID], ['--clear-policy-tombstones']]) {
       const human = invoke(dir, undefined, ['--config', config, ...command], dir);
       assert.equal(human.status, 0, human.stderr); assert.equal(human.stdout, 'Chronicle collector: disabled\n');
       const json = invoke(dir, undefined, ['--config', config, ...command, '--json'], dir);

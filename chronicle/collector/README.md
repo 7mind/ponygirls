@@ -78,6 +78,8 @@ Commands:
   (none)              run as a daemon, scanning every poll interval
   --once              scan and upload once, then exit (1 on failure or leftovers)
   --status            show the last scan, the queue and diagnostics
+  --summary PATH      show whether the daemon runs, the controls, the queue and
+                      whether PATH is excluded; changes nothing
   --pause             stop collecting; queued uploads are kept
   --resume            continue collecting
   --exclude PATH      stop collecting from a directory
