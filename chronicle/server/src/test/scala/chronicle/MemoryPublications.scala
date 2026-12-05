@@ -138,10 +138,11 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     * decision (a job of another space: the published generation's profile is a registered profile of the claim's
     * annotation identity on another embedding space; at every window), the decision of a run that the run continues,
     * the nearest first, each asked once (a window that is not of published content), and the lookup by content hash
-    * over the registered profiles of the claim's annotation identity (a window that is not expected): a candidate's
-    * content hash is the key's for a job of the claim's profile and the one of the key's input under its own profile
-    * for another job, and one of another profile is taken only when it is verified for the input. What is taken is
-    * recorded as the run's reference to the decision itself. */
+    * over the registered profiles of the claim's annotation identity (a window that is not expected): a candidate
+    * is a decision (at part 0, where `reuse` takes work of any part), its content hash is the key's for a job of the
+    * claim's profile and the one of the key's input under its own profile for another job, and one of another
+    * profile is taken only when it is verified for the input. What is taken is recorded as the run's reference to
+    * the decision itself. */
   def decision(claim: Claim,key: CheckpointKey,published: Boolean): WindowDecision =
     if(!archive.secondSpace(claim.profile)) reuse(claim,key).fold(WindowDecision.Undecided)(WindowDecision.Reused(_))
     else if(archive.rebuilding(claim)) WindowDecision.Undecided
@@ -156,7 +157,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
         archive.continued(from._1,from._2).filterNot(followed).fold(LazyList.empty)(next => next #:: continued(next,followed+next))
       def byContent: Option[Slot] = key.contentHash.flatMap { own =>
         candidates(claim.sessionId,(claim.jobId,claim.runId),IndexingStage.Annotation)((job,hash) => profiles.contains(job.profile) && hash==(if(job.profile==claim.profile) own else IndexCheckpoints.content(job.profile,key.input)))
-          .find(candidate => archive.job(candidate._1).exists(_.profile==claim.profile) || verified(candidate,key.input))
+          .find(candidate => candidate._5==0 && (archive.job(candidate._1).exists(_.profile==claim.profile) || verified(candidate,key.input)))
       }
       compared.flatMap(_.toOption)
         .orElse(if(published) None else continued((claim.jobId,claim.runId),Set((claim.jobId,claim.runId))).map((job,run) => held(job,run,key)).collectFirst { case Right(found) => found })
