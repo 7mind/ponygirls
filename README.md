@@ -858,7 +858,11 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   `revision`, `files` with their SHA-256), `servedModelName`, `apiKeyFile`,
   `cudaVisibleDevices`, `maxModelLength`, the embedding space under
   `identity` (`dimensions`, `sendDimensions`, `queryPrefix`,
-  `documentPrefix`) and the model's description under `manifest`. The unit
+  `documentPrefix`) and the model's description under `manifest`, whose
+  `runtime` is a text for people. The revision the server reports is
+  generated from the weights and these options and holds nothing of
+  `package`: another package of the runtime leaves the embedding space's
+  name as it is, as for the role the NixOS module manages. The unit
   `embedding-server-weights.service` downloads the listed files once into
   `embedding-server` under `xdg.stateHome` and checks them at every start;
   `embedding-server.service` serves them, with its cache in
@@ -902,6 +906,7 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
         nativeDimensions = 768;
         matryoshka = [ 768 512 256 128 ];
         pooling = "mean";
+        runtime = "vLLM 0.34.0";
       };
     };
     # A client that reads the identity from the server:

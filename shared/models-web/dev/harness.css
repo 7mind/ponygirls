@@ -1,0 +1,9 @@
+/* Stand-in for a host's view sheet in the Models harness: the few rules of the four dashboards that the page of the
+ * harness needs beside the shared components. Development and test scaffolding only; tokens only. */
+.app-shell { min-height: 100dvh; }
+.host-filler { display: flex; flex-direction: column; gap: var(--space-4); }
+.host-filler > div { height: var(--control-h-lg); border: 1px dashed var(--border); border-radius: var(--radius-md); }
+/* Chronicle's Activity section stands on the canvas (chronicle/web/src/activity.css). */
+.activity-view { background: var(--bg-canvas); min-height: calc(100dvh - var(--masthead-h)); }
+.models-now-head { margin-bottom: 0; }
+.activity-subnav { overflow-x: auto; }

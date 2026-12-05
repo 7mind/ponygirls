@@ -375,6 +375,46 @@ Deleting rows makes the space reusable inside PostgreSQL; the files shrink only 
 (`VACUUM FULL`, minutes for the checkpoint table once it is nearly empty, under a lock that stops indexing and not
 search). That step is an operator's, at a time the owner chooses.
 
+### 4.6 Runtime upgrades (the owner's answer Q450)
+
+The revision text of today's space names the runtime (`…:vllm-0.32.0:…`), and vLLM 0.32.0 and 0.34.0 do not compute
+the same vectors (`20261205-0030-embedding-models/u2-model-server-vllm-0.34.0.md`, section 4). The owner decided
+(inbox Q450, 2026-12-05):
+
+> The space survives a runtime upgrade if a comparison holds. The assistant measures 0.32.0 to 0.34.0 on the
+> campaign's benchmark (queries of the new runtime against documents of the old, the benchmark's rule of at most
+> one point lost; about an hour of the free GPUs) and reports the figure. For later upgrades the 303-text
+> comparison becomes an on-demand check for whoever changes the runtime's pin. New identities stop naming the
+> runtime's version; today's text stays as the name of today's space; the managed role's identity no longer
+> contains the runtime package's path.
+
+- **The figure.** On the tuning split of the benchmark of 5.1, queries of vLLM 0.34.0 against documents of vLLM
+  0.32.0 differ from 0.32.0 alone by +0.01 points of nDCG@10 on the real queries (95 % interval −0.18 to +0.20; the
+  rule's bounds are −1.0 and −2.0), by +0.00 of recall@10 on the synthetic queries (−0.25 to +0.25) and by −0.07 on
+  the guard (−0.42 to +0.26). A second start of 0.32.0 differs by exactly zero. The comparison holds: the upgrade
+  to 0.34.0 keeps the space and nothing is embedded again for it.
+  `20261205-0030-embedding-models/runtime-upgrade-comparison.md` has the rule as quoted, the arms and what was not
+  measured (an index built by 0.34.0 was not).
+- **Later upgrades.** Whoever changes the runtime's pin (`nix/pkg/chronicle/embedding-runtime.nix`) runs
+  `chronicle/scripts/compare-embedding-runtimes.py` on a GPU: the 303 public texts of the record, the runtime before
+  the change and the changed one each started twice through the launcher. Its verdict is "within what was
+  benchmarked" when the smallest cosine of a text's two vectors between the runtimes is at least 0.9999 and the
+  changed runtime's queries against the earlier one's documents give the same ten as the earlier one alone for at
+  least 270 of the 303. The verdict says that the changed runtime meets these two bounds, which are the
+  coordinator's, and no more: the one upgrade that was benchmarked, 0.32.0 to 0.34.0, gave 0.999913 and 280, and the
+  bounds admit a little more difference than that. Otherwise the benchmark's comparison is owed before that runtime
+  serves an index that another runtime built. The check refuses a reference that is the changed runtime's own
+  program file; it cannot tell two different files that start one build apart (their figures are those of two
+  starts of one runtime: 1.000000 and all 303), so giving the pin before the change as the reference is the
+  caller's to do.
+- **Names.** A revision text names the weights and what changes the vectors by design; a new identity does not
+  name the runtime's version. A text in use stays the name of its space through an upgrade that the comparison
+  covers: the deployments' text says `vllm-0.32.0` and keeps saying it under 0.34.0. An unchanged text does not
+  show a later runtime compatible; the check above is what covers an upgrade. The managed embedding role's
+  generated revision no longer holds the runtime's image or package (`nix/nixos/chronicle-models.nix`, the label
+  `chronicle-embedding-profile-v2`); a host that uses the role gets a new revision once, and its Chronicle owners
+  must then rebuild their archive index.
+
 ## 5. Design, part 2: fewer dimensions
 
 Order: remove what nothing reads (4.5), measure, then truncate if the measurement allows, then distil only if

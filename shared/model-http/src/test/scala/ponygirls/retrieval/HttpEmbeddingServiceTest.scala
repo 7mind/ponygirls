@@ -78,6 +78,9 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
     val sink: ManifestEvent => IO[Unit] = event => events.update(_:+event)
     val clock: IO[Instant] = readings.getAndUpdate(_+1).map(Instant.ofEpochSecond)
     def all: IO[List[ManifestEvent]] = events.get
+    /** What the sink was told once it was told `count` events. A binding's state changes before its event is told:
+      * a case that has seen a state waits here for the event of the transition that made it. */
+    def reached(count: Int): IO[List[ManifestEvent]] = eventually(s"the sink was told $count events")(events.get.map(_.size>=count)) *> events.get
   }
   private def reading(n: Long): Instant = Instant.ofEpochSecond(n)
   private def transport(server: Served,credential: Path): EmbeddingTransport = EmbeddingTransport(server.operationUrl,credential.toString,3.seconds,maxResponseBytes,16,16384,262144)
@@ -97,9 +100,12 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
     case result => fail(s"no retrieval error: $result")
   }
   private def recording(calls: Ref[IO,List[String]]): EmbeddingTelemetry = new EmbeddingTelemetry {
-    def queued(purpose: EmbeddingPurpose): IO[Unit] = calls.update(_:+"queued")
-    def started(purpose: EmbeddingPurpose): IO[Unit] = calls.update(_:+"started")
-    def finished(purpose: EmbeddingPurpose,outcome: ModelOutcome): IO[Unit] = calls.update(_:+s"finished-$outcome")
+    def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.pure(new EmbeddingCall {
+      def queued: IO[Unit] = calls.update(_:+"queued")
+      def started: IO[Unit] = calls.update(_:+"started")
+      def left: IO[Unit] = calls.update(_:+"left")
+      def ended(end: EmbeddingCallEnd): IO[Unit] = calls.update(_:+s"ended-$end")
+    })
   }
   private def isVerified(state: IdentityState): Boolean = state match { case _: IdentityState.Verified => true; case _ => false }
   private def isUnverified(state: IdentityState): Boolean = state match { case _: IdentityState.Unverified => true; case _ => false }
@@ -309,7 +315,7 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
         held <- calls.get
         sent <- server.embeddings
         questions <- server.manifests
-        events <- told.all
+        events <- told.reached(1)
       } yield {
         assertEquals(initial,IdentityState.Verified(reading(0)))
         assertEquals(failure(refused).code,"model-identity")
@@ -318,7 +324,8 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
         List(heldDocuments,heldQuery).foreach(result => assertEquals(failure(result).code,"model-identity"))
         assertEquals(sent.size,2)
         assert(!ran)
-        assertEquals(held,reached)
+        // Neither held call waited or got a slot: each is told its end alone, with the code its caller is told.
+        assertEquals(held,reached++List.fill(2)("ended-Failed(Some(model-identity))"))
         assertEquals(events,List(ManifestEvent.Changed(bound.id,other)))
       } }
     } yield () }
@@ -397,7 +404,7 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
         _ <- eventually("the binding is Verified")(binding.state.map(isVerified))
         answered <- client.query("fixture")
         sent <- server.embeddings
-        events <- told.all
+        events <- told.reached(2)
       } yield {
         assertEquals(failure(held).code,"model-identity")
         assertEquals(unsent,Nil)
@@ -425,7 +432,7 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
         _ <- eventually("the binding is Verified")(binding.state.map(isVerified))
         again <- client.query("fixture")
         sent <- server.embeddings
-        events <- told.all
+        events <- told.reached(1)
       } yield {
         assertEquals(initial,IdentityState.Unverified(reading(0)))
         assertEquals(unasked,initial)
@@ -481,7 +488,7 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
         held <- own.attempt
         unsent <- server.embeddings
         refused <- decoded.get
-        events <- told.all
+        events <- told.reached(1)
       } yield {
         assertEquals(accepted,io.circe.parser.parse(vector).toOption.get.noSpaces)
         assertEquals(handed,1)
@@ -603,8 +610,9 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
     } yield (server,told,service)).use { (server,told,service) => for {
       _ <- server.manifest(reports(other))
       _ <- service.bind(bound,true).use { binding =>
+        // The state is Verified before the sink is told of it: released in between, the binding tells nothing of it.
         eventually("the binding is Changed")(binding.state.map(reportsOf(_).nonEmpty)) *> server.manifest(reports(bound)) *>
-          eventually("the binding is Verified")(binding.state.map(isVerified))
+          eventually("the binding is Verified")(binding.state.map(isVerified)) *> eventually("the sink was told twice")(told.get.map(_.size>=2))
       }
       events <- told.get
     } yield assertEquals(events,List(ManifestEvent.Changed(bound.id,other),ManifestEvent.Restored(bound.id))) }.unsafeRunSync()
