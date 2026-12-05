@@ -679,10 +679,10 @@ run can still present a claim.
   (superseded, or failed before its source moved on: no claim and no retry takes such a job). The embedding parts of an
   ended run are removed, except a part that a reference of a run that has not ended names; a reference to an embedding
   part goes only together with the part it names, and so only once its own run has ended. Such references were written
-  by the releases before this one; this release writes none. Kept: every part of a job that is Queued or Running, of a
-  job that is Failed at its source's head (`RetryJob` and the retry of failed jobs keep the run and read them), and of
-  a job without a source row. Annotation decisions and the references to them are never removed: a later run still
-  takes them, and calls the annotation model only for the windows no earlier run accepted.
+  by the releases before this one; this release writes none. Kept: every part of the current run of a job that is
+  Queued or Running, or Failed at its source's head (`RetryJob` and the retry of failed jobs keep the run and read
+  them), and every part of a job without a source row. Annotation decisions and the references to them are never
+  removed: a later run still takes them, and calls the annotation model only for the windows no earlier run accepted.
 - **What changes for indexing.** No run takes an embedding part of another run: a run embeds what it publishes. Where
   an earlier release took the parts of equal texts, this one embeds again: a `RetryJob` of a Complete job, a revision
   that is published whole (`indexing.incrementalPublication` off, or a published generation that cannot be continued),
@@ -698,13 +698,26 @@ run can still present a claim.
   over a row that another transaction holds (a later statement takes it), so it waits for no row lock; it locks no job
   and no source. Nothing is removed inside a publication, a claim, an ingest or a retry.
 - **Migration 038** (applied by the start) creates the partial index `ch_index_checkpoints_embedding` over the keys of
-  the embedding parts, in whose order a removal selects them: a pass that finds nothing to remove reads the index
-  entries of the parts that are kept and the rows of their jobs and sources, no accepted value and no decision. The
-  build reads the table's main heap (0.37 GiB on production; the values are out of line, and migration 027 built an
-  index over the same heap at a start), about 4 s at 100 MB/s, under the table's SHARE lock: checkpoint writes of
-  another process wait for it, search does not. A start builds the index itself only on a heap of at most 1 GiB. Above
-  that it refuses with `migration-required` and names the command, which is run before the upgrade while the running
-  release keeps serving, in psql (autocommit) as the table's owner:
+  the embedding parts, in whose order a removal selects them. A statement that finds nothing to remove reads no
+  accepted value, whatever its plan. Where the planner uses the index, it reads the index entries of the parts that
+  are kept and the rows of their jobs and sources, and no decision: that is the steady state, in which embedding parts
+  are few. The planner may read the heap in sequence instead, and then meets the decisions too: on a small table, and
+  where embedding parts are most of the rows, as on production before the first removal (639,068 of 824,640 rows);
+  the heap's size, 0.37 GiB, bounds such a read. The index does not bound what a statement reads while kept parts
+  precede the removable ones in its order ("Before the deployment on an existing archive" below).
+- **The build of the index at a start.** The build reads the table's main heap (0.37 GiB on production; the values are
+  out of line, and migration 027 built an index over the same heap at a start), about 4 s at 100 MB/s. It holds the
+  table's SHARE lock, for which checkpoint writes of another process wait. It also lengthens the start's first
+  transaction by that time, and that transaction holds until it commits the exclusive locks of its earlier
+  migrations, on `ch_chunks` (001), `ch_jobs` (003) and `ch_search_chunks` (028) among others. So requests of another
+  serving process, searches too, wait for such a start as they do for any start, for about 4 s longer (the paragraph
+  "A start beside a serving stand-by, after the first application" under
+  [Browser sessions on the shared account tables](#browser-sessions-on-the-shared-account-tables-migration-034)). A
+  later start finds the index and builds nothing. A start builds the index itself only on a heap of at most 1 GiB. It
+  measures the heap when it begins, before its locks: the bound is a threshold of cost, and a heap that grows across
+  it while the start waits for its locks is built inline at about the bound's size. Above the bound a start refuses
+  with `migration-required` and names the command, which is run before the upgrade while the running release keeps
+  serving, in psql (autocommit) as the table's owner:
 
   ```
   SET statement_timeout=0; SET lock_timeout=0;
@@ -712,7 +725,9 @@ run can still present a claim.
   ```
 
   An invalid index of that name (an interrupted concurrent build) refuses the start at any size, until
-  `DROP INDEX CONCURRENTLY ch_index_checkpoints_embedding;` and the build above have run.
+  `DROP INDEX CONCURRENTLY ch_index_checkpoints_embedding;` and the build above have run. The command may be run on
+  any archive before the upgrade, whatever its size: the start then builds nothing, and the timing below needs the
+  index.
 - **Count before the deployment, and after.** `chronicle/scripts/embedding-part-counts.sql` is read-only (one
   transaction of one snapshot, with a statement timeout and a lock timeout) and runs on the release before this one
   too:
@@ -740,6 +755,51 @@ run can still present a claim.
   runs hold. Run it before the deployment, so that `removable` and what stays are known; and afterwards as often as
   wanted: `removable` falls to 0 over the passes, and the other classes change only as their jobs do. Beside the start
   of another process it can be ended as a request can (below); it is then run again.
+- **Before the deployment on an existing archive: time one statement.** A removal statement keeps no cursor. It
+  selects its 256 parts in the index's order (job, run, window, part), so while kept parts precede the removable ones
+  in that order, every statement of every pass reads them again before it reaches a part it may remove. A statement
+  that exceeds the statement timeout (`databaseLimits.statementTimeoutMs`, 30 s) is rolled back and ends its pass:
+  nothing is removed and nothing is harmed, the pass is logged as failed (`epoch maintenance pass failed, next pass in
+  60 seconds: …`), no `embedding parts removed` line appears, and `removable` does not fall. The time was measured on
+  the test host only, under load and with the table in memory: the selecting part of a statement that passed over
+  640,000 kept parts before it found its 256 took 1.7 to 2.4 s. So, on the archive itself, before the release that
+  removes is deployed there:
+  1. Build the index with the command above, if the archive does not have it (the serving release runs with it).
+  2. Run `embedding-part-counts.sql`. `pinned`, `open`, `failed_at_head` and `no_source` are the kept parts, which a
+     statement may have to pass over; `removable` is what the passes will take.
+  3. Time the selecting part of one statement: the `SELECT` of its first step, without its row locks, with its bound.
+     It is read-only. Run it twice; the first run also shows what reading the pages from the disk costs.
+
+     ```
+     BEGIN TRANSACTION READ ONLY;
+     SET LOCAL statement_timeout = '120s';
+     EXPLAIN (ANALYZE, BUFFERS)
+     SELECT k.job_id,k.run_id,k.window_ordinal,k.part
+     FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id JOIN ch_sources s ON s.id=j.session_id
+     WHERE k.stage='Embedding'
+       AND (j.run_id<>k.run_id OR j.state='Complete' OR (j.state='Failed' AND j.revision<s.revision))
+       AND NOT EXISTS(SELECT 1 FROM ch_index_checkpoint_refs r LEFT JOIN ch_jobs rj ON rj.id=r.job_id
+           LEFT JOIN ch_sources rs ON rs.id=rj.session_id
+         WHERE r.source_job=k.job_id AND r.source_run=k.run_id AND r.source_stage=k.stage
+           AND r.source_window=k.window_ordinal AND r.source_part=k.part
+           AND (rs.id IS NOT NULL AND (rj.run_id<>r.run_id OR rj.state='Complete'
+             OR (rj.state='Failed' AND rj.revision<rs.revision))) IS NOT TRUE)
+     ORDER BY k.job_id,k.run_id,k.window_ordinal,k.part LIMIT 256;
+     ROLLBACK;
+     ```
+
+  4. Read `Execution Time` and, at the scan of `ch_index_checkpoints`, the rows it read: those beyond 256 are kept
+     parts that it passed over. That is the time of the removal's first statements. Its last statements pass over
+     every kept part: where the plan shows that the first ones pass over few, estimate the last ones from the kept
+     parts of step 2 (on the test host a kept part cost about 3 µs, with the table in memory).
+
+  What the numbers must show: the time read and the time estimated are each a small part of the 30 s, a few seconds
+  at most, because the statement then also removes its 256 parts (0.1 to 0.7 s with the table in memory; up to 5 s is
+  assumed for production's disk in the estimate below). Where one of them is near the timeout, the release that
+  removes is not deployed on that archive as it is. What is done instead is the owner's decision, taken with these
+  numbers: the timeout, the bounds and what is kept (the jobs Failed at their source's head are the class
+  `failed_at_head`) are not changed quietly to make a statement fit. The same holds if, after a deployment, the passes
+  fail by the timeout.
 - **The first hours after the deployment.** The maintenance passes remove the existing parts, and a run that is in
   flight at the deployment removes its own after its switch, those it stored before the deployment among them. Nothing
   else removes them: no script deletes, and no start does. At 256 parts a statement and 8 statements a pass,
@@ -759,8 +819,11 @@ run can still present a claim.
 - **What the removal does to the table's files.** From PostgreSQL's behaviour and the sizes above; none of it was
   measured on production.
   - *Space is made reusable, not returned.* A removed part leaves its heap row and its out-of-line rows dead until the
-    table is vacuumed; after that later parts reuse the space. The files do not shrink: after the removal the relation
-    is still 108 GiB on disk and nearly empty.
+    table is vacuumed; after that later parts reuse the space. A vacuum, the automatic one too, returns to the file
+    system only the pages at the end of the table, and of its out-of-line relation, that it finds empty. To cut them
+    off it takes that relation's ACCESS EXCLUSIVE lock for a moment: it does not queue for the lock, and it gives the
+    lock up when a statement waits for it. What lies before the last kept row stays in the files: after the removal the
+    relation can still take close to 108 GiB on disk and be nearly empty.
   - *WAL.* The removal changes every out-of-line page that the removed parts fill, once. The first change of a page
     after a checkpoint writes the page's image (`full_page_writes = on`), so the removal of the existing parts writes
     about one image for each of those pages: about 103 GiB before compression, over the hours of the removal, at most
@@ -778,8 +841,9 @@ run can still present a claim.
   - *Autovacuum.* No migration sets a vacuum parameter for this table. With PostgreSQL's default scale factor of 0.2
     the out-of-line relation, about 58 million rows, is vacuumed whenever about 11.6 million of them are dead: about
     every 133,000 removed parts, four or five times during the removal.
-  - *To make the space reusable at once*, after the removal: `VACUUM (VERBOSE) ch_index_checkpoints;`. It takes the
-    table's SHARE UPDATE EXCLUSIVE lock, which blocks no read and no write.
+  - *To make the space reusable at once*, after the removal: `VACUUM (VERBOSE) ch_index_checkpoints;`. It works under
+    the table's SHARE UPDATE EXCLUSIVE lock, which blocks no read and no write, and cuts off an empty end as every
+    vacuum does (above).
   - *To return the space to the file system*: optional, an operator's command, at a time the owner chooses:
 
     ```
