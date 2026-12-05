@@ -106,3 +106,41 @@ sample's did**: the sample's finding is not an artefact of how the sample's inde
   the queries' vectors were the stored 2-byte copies.
 - The server prepares the statement through its driver and may reach a generic plan; the reading planned each
   execution with its values.
+
+### `32`, `33`: the registered profiles and the jobs under them (13:42 to 13:43 UTC; owner's answer Q443)
+
+Two more statements of counts through the same wrapper (restart counts zero before and after).
+
+| File | What | Answer |
+|---|---|---|
+| `32-registered-profiles` | the profile registry | 4 profiles on **1 embedding space**; 4 annotation identities (policy and descriptor), **none with more than one space**; 1 profile is the target of every owner, the profile of every published session and of every search row; jobs exist under 5 profile ids |
+| `33-jobs-by-profile-kind` | jobs by the kind of their profile (the owners' target; registered and no owner's target; not registered), state, and whether at their source's head. The profiles are numbered in the order of their ids; no id is printed | the target: 12,704 `Complete` at the head (27,430 below), 41 `Failed` at the head (18,758 below), 5 `Queued`, 4 `Running`; three registered profiles that are no owner's target: 684 `Complete` and 1,024 `Failed` at the head together; one profile id that no row registers: 227 `Failed` jobs |
+
+What follows:
+
+- No second embedding space of any annotation identity is registered: by the specification of a change of the
+  embedding space (its section 3.2), installing that unit on this database is an ordinary release that can be rolled
+  back, and the one-way step is the first start under another manifest.
+- Of the 1,286 jobs `Failed` at their source's head (`22`, `23`), 41 are under the owners' target; the others are
+  of earlier annotation identities (the `obsolete-owner-target` and `explicit-rebuild-superseded` jobs of `23`),
+  whose sessions are published under the target.
+
+### `34` to `38`: can two chunks of one generation share an ordinal? (14:49 to 14:51 UTC; owner's answer Q443)
+
+Asked by the review of the unit that erases vectors of unserved pieces: a range's unit of that unit is bounded by
+1,250 consecutive ordinals, which is as many chunks only while a generation's ordinals are unique; the schema does
+not enforce it (`ch_chunks_order` is not unique). By the code every writer in the repository's history gives a
+generation's chunks distinct ordinals; the one statement that can leave equal ones is `001.sql`'s
+`ADD COLUMN … DEFAULT 0` on a table older than the repository, which would leave them at ordinal 0. Through the
+same wrapper; restart counts zero before and after; one session of ours at the end (the checking one).
+
+| File | What | Answer |
+|---|---|---|
+| `34-chunk-relations` | `ch_chunks` and its two `(generation, …)` indexes, from the catalogue | `ch_chunks_order` on `(generation, ordinal)`: **not unique**, 1.31 GB; `ch_chunks_generation_identity` on `(generation, id)`: unique, 1.29 GB; the table's main relation 22.1 GB (of the 130 GiB that reading `02` gives for the table with what is stored out of line), 2,675,732 of its 2,685,534 pages all-visible; about 18.9 million rows by the catalogue's estimate |
+| `35-equal-ordinals-plan` | the plan only of the count of `(generation, ordinal)` pairs held by more than one chunk | an index-only pass over all of `ch_chunks_order`, estimated cost 706,363 |
+| `36-equal-ordinals` | that count | **not obtained**: cancelled by its own 40 s statement timeout (`out/36-equal-ordinals.err`); not repeated |
+| `37-equal-ordinal-zero-plan` | the plan only of the narrower count: generations with more than one chunk at ordinal 0 | an index-only scan with the condition on both columns, estimated cost 26,671 |
+| `38-equal-ordinal-zero` | that count (7.1 s) | **30,502 generations have a chunk at ordinal 0; none has more than one** |
+
+What follows: the one known way to equal ordinals did not happen on this database. That no two chunks of a
+generation share any other ordinal rests on the writers' code, not on a reading.

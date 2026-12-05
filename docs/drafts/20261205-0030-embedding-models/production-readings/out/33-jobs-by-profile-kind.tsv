@@ -1,0 +1,22 @@
+read_at_utc	profile_kind	profile_number	state	at_source_head	jobs	sessions
+2026-12-05 13:43:07.768849	not registered	2	Failed	f	6	5
+2026-12-05 13:43:07.768849	not registered	2	Failed	t	221	221
+2026-12-05 13:43:07.768849	registered, not targeted	1	Complete	f	4	2
+2026-12-05 13:43:07.768849	registered, not targeted	1	Complete	t	95	95
+2026-12-05 13:43:07.768849	registered, not targeted	1	Failed	f	606	31
+2026-12-05 13:43:07.768849	registered, not targeted	1	Failed	t	445	445
+2026-12-05 13:43:07.768849	registered, not targeted	3	Complete	t	44	44
+2026-12-05 13:43:07.768849	registered, not targeted	3	Failed	f	858	90
+2026-12-05 13:43:07.768849	registered, not targeted	3	Failed	t	459	459
+2026-12-05 13:43:07.768849	registered, not targeted	4	Complete	f	196	50
+2026-12-05 13:43:07.768849	registered, not targeted	4	Complete	t	545	545
+2026-12-05 13:43:07.768849	registered, not targeted	4	Failed	f	101	34
+2026-12-05 13:43:07.768849	registered, not targeted	4	Failed	t	120	120
+2026-12-05 13:43:07.768849	targeted	5	Complete	f	27430	3148
+2026-12-05 13:43:07.768849	targeted	5	Complete	t	12704	12704
+2026-12-05 13:43:07.768849	targeted	5	Failed	f	18758	2407
+2026-12-05 13:43:07.768849	targeted	5	Failed	t	41	41
+2026-12-05 13:43:07.768849	targeted	5	Queued	t	5	5
+2026-12-05 13:43:07.768849	targeted	5	Running	f	2	2
+2026-12-05 13:43:07.768849	targeted	5	Running	t	2	2
+(20 rows)
