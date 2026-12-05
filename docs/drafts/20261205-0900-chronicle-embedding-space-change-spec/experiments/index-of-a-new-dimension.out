@@ -1,0 +1,38 @@
+psql:index-of-a-new-dimension.sql:6: NOTICE:  table "x_search" does not exist, skipping
+  rows  | heap  | out_of_line 
+--------+-------+-------------
+ 100000 | 11 MB | 391 MB
+(1 row)
+
+== the predicate alone: the vector of every row is read out of line to learn its dimensions
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: shared hit=401431
+   ->  Seq Scan on x_search (actual rows=0.00 loops=1)
+         Filter: (vector_dims(embedding) = 256)
+         Rows Removed by Filter: 100000
+         Buffers: shared hit=401431
+ Planning:
+   Buffers: shared hit=5
+ Planning Time: 0.048 ms
+ Execution Time: 277.007 ms
+(10 rows)
+
+== inside a transaction, as a start creates it: the time, and the lock it holds on the table until the transaction ends
+Time: 156.261 ms
+   mode    | granted 
+-----------+---------
+ ShareLock | t
+(1 row)
+
+== CONCURRENTLY, as an operator builds it beside a serving release: the time, and the lock while it runs is SHARE UPDATE EXCLUSIVE
+Time: 478.935 ms
+ valid | size  
+-------+-------
+ t     | 16 kB
+(1 row)
+
+== the same index found at a later start: no scan
+psql:index-of-a-new-dimension.sql:30: NOTICE:  relation "x_search_hnsw_d256" already exists, skipping
+Time: 0.179 ms
