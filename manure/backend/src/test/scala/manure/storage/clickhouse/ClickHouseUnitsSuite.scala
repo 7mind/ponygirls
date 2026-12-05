@@ -8,8 +8,10 @@ import java.util.concurrent.{CopyOnWriteArrayList,CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicReference}
 import manure.*
 import manure.storage.{ConfinedFile,ExistingFileAccess,RelativeName,RootLeaseKind,RootReplaced}
-import ponygirls.clickhouse.{ClickHouseEngine,Columns,Engines,Holding,RecordingWire,Row}
+import ponygirls.clickhouse.{ClickHouseEngine,Columns,Engines,Holding,KeyRange,ManualPace,RecordingWire,Row,SnapshotQuery,SnapshotTable}
+import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 /** The unit of work of Manure's storage on ClickHouse ([[ClickHouseUnits]]), in which the members of `Metadata` will
@@ -20,7 +22,9 @@ import scala.jdk.CollectionConverters.*
   *
   * No case is decided by real time, and none sleeps: a unit is kept inside its work by a latch, and a case goes on
   * when the other side has arrived: when the engine holds a cancelled caller (`Holding.await`), and when a thread
-  * waits at the monitor of the exclusive lease.
+  * waits at the monitor of the exclusive lease. The bound of a unit is met on a clock that the case moves
+  * (`ManualPace`). A wait for the other side has a guard of 20 s, as the engine's suites' waits have
+  * (`Engines.await`): it fails a case whose other side never comes, and decides none that passes.
   */
 final class ClickHouseUnitsSuite extends munit.FunSuite:
   import ManureKinds.Password
@@ -39,6 +43,17 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
     files <- RootDirectories.resource(owned._1.config,true,kind)
     engine <- ClickHouseLeg.engine(owned._2.database)
   yield Serving(owned._1.config,files,owned._2,engine)
+  /** The same with the shared lease, over a wire that records what the process's engine sends, and on `pace`. */
+  private def recorded(pace: Option[ManualPace]): Resource[IO,(Serving,RecordingWire)] = for
+    owned <- ClickHouseLeg.owned
+    files <- RootDirectories.resource(owned._1.config,true,RootLeaseKind.Shared)
+    wire = new RecordingWire(owned._2.database.wire())
+    engine <- pace.fold(Engines.over(owned._2.database,Engines.Units,wire))(Engines.over(owned._2.database,Engines.Units,wire,_))
+  yield (Serving(owned._1.config,files,owned._2,engine),wire)
+  /** What `unit` answers, and how many statements the engine sent for it. */
+  private def sent[A](wire: RecordingWire)(unit: IO[A]): IO[(A,Int)] = IO(wire.requests.size).flatMap(before => unit.map(answer => (answer,wire.requests.size - before)))
+  /** The fence's signal, which has ended when a unit was refused: a case in which it has not fails here. */
+  private def signalled(signal: IO[Unit]): IO[Unit] = signal.timeoutTo(20.seconds,IO.raiseError(new AssertionError("the fence's signal did not end")))
   /** The units of the process after a start: the port over the root's rows lays the store out and adopts the root's
     * own binding, and the fence is given what that start accepted, from the two rows as they are then: the receipt's,
     * and with `compared` the binding's (a start whose work did not ask for the binding has none compared). */
@@ -66,32 +81,68 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
   private def atLease: Boolean = Thread.getAllStackTraces.asScala.exists((thread,stack) => thread.getState == Thread.State.BLOCKED &&
     stack.exists(frame => frame.getClassName == "manure.storage.ExclusiveRootLease" && frame.getMethodName == "run"))
 
-  /** A work that keeps the fence's refusal of its first write to itself and goes on to another. */
-  private def swallowing(unit: WritingUnit): Unit =
+  /** A work that keeps the fence's refusal of its write to itself and returns as one that wrote. */
+  private def swallowing(unit: WritingUnit): String =
     try unit.rows.put(row("b","kept to itself"))
     catch case _: StoreRefusal => ()
-    unit.rows.delete(Password,"a")
+    "the work returned"
 
-  test("the fence at a unit: a storage whose start accepted the store without a receipt writes until another engine begins a root-identity migration; from then on a unit that may write fails root-binding-changed at its first use and writes nothing, also where its work keeps the refusal to itself, a unit that only reads answers, and the fence's signal for the process ends then and not before") {
+  test("the fence at a unit: a storage whose start accepted the store without a receipt writes until another engine begins a root-identity migration; from then on every unit that may write fails root-binding-changed and writes nothing: at its first use, where its work kept the refusal to itself and returned, and at its end where its work used nothing of the unit or only its head and its clock; a unit that only reads answers, and the fence's signal for the process ends then and not before") {
     serving(RootLeaseKind.Shared).use { s => started(s,true).flatMap { (units,fence) =>
       for
         before <- units.transaction { unit => unit.rows.put(row("a","before the receipt")); "written" }
+        idle <- units.transaction(_ => "a work that uses nothing of its unit")
         quiet <- IO.race(fence.refused,IO.unit)
         _ <- begin(s)
         log <- IO.blocking(this.units(s))
         writing <- failed(units.transaction(_.rows.put(row("b","after the receipt"))))
         reading <- failed(units.transaction(_.rows.get(Password,"a")))
         keeping <- failed(units.transaction(swallowing))
-        unused <- units.transaction(_ => "a work that uses nothing of its unit")
-        _ <- fence.refused
+        unused <- failed(units.transaction(_ => "a work that uses nothing of its unit"))
+        looking <- failed(units.transaction(unit => (unit.rows.head,unit.rows.stamp)))
+        _ <- signalled(fence.refused)
         read <- units.read(unit => (unit.rows.get(Password,"a").map(_.body),unit.rows.get(Password,"b")))
         after <- IO.blocking(this.units(s))
       yield
-        assertEquals((before,quiet),("written",Right(())),"the fence's signal ended before a unit was refused")
-        assertEquals(List(writing,reading,keeping),List(changed,changed,changed))
-        assertEquals((changed.getMessage,unused),("root-binding-changed","a work that uses nothing of its unit"))
+        assertEquals((before,idle,quiet),("written","a work that uses nothing of its unit",Right(())),"the fence's signal ended before a unit was refused")
+        assertEquals(List(writing,reading,keeping,unused,looking),List.fill(5)(changed))
+        assertEquals(changed.getMessage,"root-binding-changed")
         assertEquals((read,after),((Option("before the receipt"),None),log),"a refused unit wrote")
     }}.unsafeRunSync()
+  }
+
+  /** The uses of a unit that may write which are no read of the store's rows by their keys, each with the statements
+    * of a unit that makes it first and nothing else, in a store where the fence holds: the opening read and the
+    * fence's two rows, and then the use's own. */
+  private val uses: List[(String,WritingUnit => Any,Int,String)] = List(
+    ("a deletion",_.rows.delete(Password,"never there"),4,"the block and its read-back"),
+    ("a range",_.rows.range(KeyRange(Password,"",None,10,reverse = false)),3,"the range"),
+    ("a statement of the storage's own",_.rows.select(SnapshotQuery("SELECT key FROM passwords ORDER BY key",List(SnapshotTable("passwords",Password,"")),Nil))(_.text("key")),4,"the statement, and the floor's statement that the engine sends after a statement of an adapter's own"),
+    ("the unit's view for an adapter that reads",_.rows.view.get("account.layout","version"),3,"the adapter's read"),
+    ("the unit's view for an adapter that writes",_.rows.writing.get("account.layout","version"),3,"the adapter's read"))
+
+  test("the fence is judged at the first use of a unit that may write, whatever the use: before a deletion, a range, a statement of the storage's own and the unit's view for an adapter that reads or writes, the two rows are read by a statement of their own; once a root-identity migration began each such unit fails root-binding-changed there, its work goes no further, and nothing but the opening read and the two rows was sent") {
+    recorded(None).use { (s,wire) =>
+      for
+        process <- started(s,true)
+        units = process._1
+        // The first unit of an engine that may write pays what a process pays once; the counts are of the units after it.
+        _ <- units.transaction(_.rows.put(row("a","1")))
+        holding <- uses.traverse((name,use,_,_) => sent(wire)(units.transaction { unit => use(unit); "the work went on" }).map(name -> _))
+        _ <- begin(s)
+        // The first unit after another engine's commit reads what that engine added to the chain.
+        _ <- failed(units.transaction(_.rows.get(Password,"a")))
+        log <- IO.blocking(this.units(s))
+        refused <- uses.traverse { (name,use,_,_) =>
+          val went = new AtomicBoolean(false)
+          sent(wire)(failed(units.transaction { unit => use(unit); went.set(true) })).map(outcome => (name,outcome,went.get))
+        }
+        after <- IO.blocking(this.units(s))
+      yield
+        assertEquals(holding,uses.map((name,_,statements,_) => name -> ("the work went on",statements)),"the opening read, the fence's two rows, and the use's own: " + uses.map(_._4))
+        assertEquals(refused,uses.map((name,_,_,_) => (name,(changed: Throwable,2),false)),"the opening read and the fence's two rows")
+        assertEquals(after,log,"a refused unit wrote")
+    }.unsafeRunSync()
   }
 
   test("the fence compares the binding where the start's work asked for it, and only there: after the binding's row was replaced, a storage whose start compared it is refused its next unit that may write, and one whose start compared none writes on; and a unit that read the two rows before a receipt landed inside its work does not commit") {
@@ -125,38 +176,130 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
-  test("what a unit read and wrote of the store's rows is kept for the unit, and the fence's two rows ride with its first read: a row is asked of the store once, a write of the unit answers the reads after it, a unit whose first use is a write reads the two rows by a statement of their own, one that uses nothing sends none, and a unit that only reads reads no fence; nothing is kept beyond the unit") {
-    ClickHouseLeg.owned.flatMap(owned => RootDirectories.resource(owned._1.config,true,RootLeaseKind.Shared).map(files => (owned,files))).use { case (owned,files) =>
-      val wire = new RecordingWire(owned._2.database.wire())
-      Engines.over(owned._2.database,Engines.Units,wire).use { engine =>
-        val s = Serving(owned._1.config,files,owned._2,engine)
-        /** What `unit` answers, and how many statements the engine sent for it. */
-        def sent[A](unit: IO[A]): IO[(A,Int)] = IO(wire.requests.size).flatMap(before => unit.map(answer => (answer,wire.requests.size - before)))
-        for
-          process <- started(s,true)
-          units = process._1
-          // The first unit of an engine that may write pays what a process pays once; the counts are of the units after it.
-          _ <- units.transaction(_.rows.put(row("a","1")))
-          reads <- sent(units.transaction { unit =>
-            val first = unit.rows.all(Vector(Password -> "a",Password -> "b")).map(_.map(_.body))
-            (first,unit.rows.get(Password,"a").map(_.body),unit.rows.get(Password,"b"))
-          })
-          writes <- sent(units.transaction { unit =>
-            unit.rows.put(row("b","2"))
-            unit.rows.delete(Password,"a")
-            (unit.rows.get(Password,"b").map(_.body),unit.rows.get(Password,"a"),unit.rows.get("manure.root","receipt"))
-          })
-          nothing <- sent(units.transaction(_ => "nothing used"))
-          only <- sent(units.read(unit => (unit.rows.get(Password,"b").map(_.body),unit.rows.get(Password,"b").map(_.body))))
-          _ <- owned._2.own.write(_.put(row("b","3")))
-          anew <- units.read(_.rows.get(Password,"b").map(_.body))
-        yield
-          assertEquals(reads,((Vector(Option("1"),None),Option("1"),None),2),"the opening read, and one statement for the two rows and the fence's two")
-          assertEquals(writes,((Option("2"),None,None),4),"the opening read, the fence's two rows, the block and its read-back")
-          assertEquals(nothing,("nothing used",1),"the opening read alone")
-          assertEquals(only,((Option("2"),Option("2")),2),"the opening read and one read of the row")
-          assertEquals(anew,Option("3"),"a row was kept beyond its unit")
-      }
+  test("what a unit read and wrote of the store's rows is kept for the unit, and the fence's two rows ride with its first read: a row is asked of the store once, a write of the unit answers the reads after it, a unit whose first use is a write reads the two rows by a statement of their own, one that uses nothing reads them when its work has returned, and a unit that only reads reads no fence; nothing is kept beyond the unit") {
+    recorded(None).use { (s,wire) =>
+      for
+        process <- started(s,true)
+        units = process._1
+        // The first unit of an engine that may write pays what a process pays once; the counts are of the units after it.
+        _ <- units.transaction(_.rows.put(row("a","1")))
+        reads <- sent(wire)(units.transaction { unit =>
+          val first = unit.rows.all(Vector(Password -> "a",Password -> "b")).map(_.map(_.body))
+          (first,unit.rows.get(Password,"a").map(_.body),unit.rows.get(Password,"b"))
+        })
+        writes <- sent(wire)(units.transaction { unit =>
+          unit.rows.put(row("b","2"))
+          unit.rows.delete(Password,"a")
+          (unit.rows.get(Password,"b").map(_.body),unit.rows.get(Password,"a"),unit.rows.get("manure.root","receipt"))
+        })
+        nothing <- sent(wire)(units.transaction(_ => "nothing used"))
+        looked <- sent(wire)(units.transaction(unit => unit.rows.head > 0 && unit.rows.stamp > 0))
+        only <- sent(wire)(units.read(unit => (unit.rows.get(Password,"b").map(_.body),unit.rows.get(Password,"b").map(_.body))))
+        unread <- sent(wire)(units.read(_ => "nothing read"))
+        _ <- s.store.own.write(_.put(row("b","3")))
+        anew <- units.read(_.rows.get(Password,"b").map(_.body))
+      yield
+        assertEquals(reads,((Vector(Option("1"),None),Option("1"),None),2),"the opening read, and one statement for the two rows and the fence's two")
+        assertEquals(writes,((Option("2"),None,None),4),"the opening read, the fence's two rows, the block and its read-back")
+        assertEquals((nothing,looked),(("nothing used",2),(true,2)),"the opening read, and the fence's two rows when the work has returned")
+        assertEquals((only,unread),(((Option("2"),Option("2")),2),("nothing read",1)),"the opening read and one read of the row; the opening read alone")
+        assertEquals(anew,Option("3"),"a row was kept beyond its unit")
+    }.unsafeRunSync()
+  }
+
+  test("a read of the store's rows by keys and ranges is one statement where one may hold it: the rows of a range are kept as the keys' are, and more keys than one call takes are read in calls of 256, the first of a unit that may write with the fence's two rows among them") {
+    recorded(None).use { (s,wire) =>
+      val keys = Vector.tabulate(300)(index => Password -> f"k$index%03d")
+      val present = keys.map(_._2).zipWithIndex.collect { case (key,index) if index % 3 == 0 => key }.toSet
+      val expected = keys.map((_,key) => Option.when(present(key))("body of " + key))
+      for
+        process <- started(s,true)
+        units = process._1
+        _ <- units.transaction(unit => present.foreach(key => unit.rows.put(row(key,"body of " + key))))
+        ranged <- sent(wire)(units.transaction { unit =>
+          val found = unit.rows.read(Vector(Password -> "k001"),Vector(KeyRange(Password,"k00",None,3,reverse = false),KeyRange(Password,"k29",None,100,reverse = true)))
+          (found.map(_.map(_.key)),unit.rows.get(Password,"k003").map(_.body),unit.rows.get(Password,"k001"),unit.rows.get(Password,"k297").map(_.body))
+        })
+        first <- sent(wire)(units.transaction(_.rows.all(keys).map(_.map(_.body))))
+        later <- sent(wire)(units.transaction { unit => unit.rows.get(Password,"a"); unit.rows.all(keys).map(_.map(_.body)) })
+        reading <- sent(wire)(units.read(_.rows.all(keys).map(_.map(_.body))))
+      yield
+        assertEquals(ranged,((Vector(Vector("k000","k003","k006"),Vector("k297","k294","k291")),Option("body of k003"),None,Option("body of k297")),2),
+          "the opening read, and one statement for the key, the two ranges and the fence's two rows: a row of a range was asked for again")
+        assertEquals(first,(expected,3),"the opening read, a call of the fence's two rows and 254 keys, and a call of the other 46")
+        assertEquals(later,(expected,4),"the opening read, the first read with the fence's rows, and calls of 256 and of 44 keys")
+        assertEquals(reading,(expected,3),"the opening read, and calls of 256 and of 44 keys")
+    }.unsafeRunSync()
+  }
+
+  test("a first read whose rows measure more than one call is answered reads the fence's two rows first, by themselves, and judges them: where the fence holds, the keys are then read one by one, and once a root-identity migration began the unit fails root-binding-changed with no other row read") {
+    recorded(None).use { (s,wire) =>
+      // Two such rows measure more than a call of several keys is answered: a sixth of the engine's answer bound of 64 MiB.
+      val large = "x" * 6000000
+      val keys = Vector(Password -> "large-1",Password -> "large-2")
+      def sizes(unit: WritingUnit): Vector[Option[Int]] = unit.rows.all(keys).map(_.map(_.body.length))
+      for
+        process <- started(s,true)
+        units = process._1
+        _ <- units.transaction(unit => keys.foreach((_,key) => unit.rows.put(row(key,large))))
+        first <- sent(wire)(units.transaction(sizes))
+        later <- sent(wire)(units.transaction { unit => unit.rows.get(Password,"a"); sizes(unit) })
+        _ <- begin(s)
+        // The first unit after another engine's commit reads what that engine added to the chain.
+        _ <- failed(units.transaction(_.rows.get(Password,"a")))
+        refused <- sent(wire)(failed(units.transaction(sizes)))
+      yield
+        assertEquals(first,(Vector(Option(large.length),Option(large.length)),5),"the opening read, the call that is not answered, the fence's two rows, and the two keys one by one")
+        assertEquals(later,(Vector(Option(large.length),Option(large.length)),5),"the opening read, the first read with the fence's rows, the call that is not answered, and the two keys one by one")
+        assertEquals(refused,(changed: Throwable,3),"the opening read, the call that is not answered and the fence's two rows: a row was read for a unit that the fence refuses")
+    }.unsafeRunSync()
+  }
+
+  test("the bound of a unit covers the work of a unit that may write: a work that returns within it commits, and one that outlasts it fails the unit unit-too-long, the engine's failure as it is, with no block sent") {
+    val pace = new ManualPace
+    recorded(Some(pace)).use { (s,wire) =>
+      val bound = Engines.Units.duration
+      for
+        process <- started(s,true)
+        units = process._1
+        // Within the bound: half of it passes inside the work.
+        within <- units.transaction { unit => unit.rows.put(row("a","within the bound")); pace.advance(bound / 2); "committed" }
+        blocks <- IO(wire.commits.size)
+        // The whole bound passes inside the work, after it wrote.
+        late <- failed(units.transaction { unit => unit.rows.put(row("a","beyond the bound")); pace.advance(bound) })
+        after <- (IO(wire.commits.size),committed(s,"a")).tupled
+      yield
+        assertEquals((bound,within,late),(60.seconds,"committed",StorageFailure(StorageFailureClass.UnitTooLong,None)))
+        assertEquals(after,(blocks,Option("within the bound")),"a unit beyond its bound sent a block")
+    }.unsafeRunSync()
+  }
+
+  test("a unit that the engine's queue does not admit has not started, and the storage passes the queue's refusal on as it is: admission-full, the shared runtime's failure, and the work never runs") {
+    val admitted = for
+      owned <- ClickHouseLeg.owned
+      files <- RootDirectories.resource(owned._1.config,true,RootLeaseKind.Shared)
+      config = ClickHouseLeg.config(owned._2.database)
+      // A queue of one place, so that the case fills it with one unit.
+      engine <- ClickHouseEngine.resource(config.copy(writers = config.writers.copy(maxQueued = 1)))
+    yield Serving(owned._1.config,files,owned._2,engine)
+    admitted.use { s =>
+      val ran = new AtomicBoolean(false)
+      val (inside,release) = (new CountDownLatch(1),new CountDownLatch(1))
+      (for
+        process <- started(s,true)
+        units = process._1
+        holder <- units.transaction { _ => inside.countDown(); Engines.await(release); "the holder ended" }.start
+        _ <- IO.blocking(Engines.await(inside))
+        // The one place of the queue is taken by a unit that has arrived there.
+        waiting <- Holding.arriving(s.engine)(_ => "the unit that waited ran")
+        beyond <- failed(units.transaction(_ => ran.set(true)))
+        _ <- IO(release.countDown())
+        ended <- (holder.joinWithNever,waiting).tupled
+      yield
+        assertEquals(beyond,RuntimeFailure("admission-full"))
+        assert(!ran.get,"the work of a unit that was not admitted ran")
+        assertEquals(ended,("the holder ended","the unit that waited ran"))
+      ).guarantee(IO(release.countDown()))
     }.unsafeRunSync()
   }
 
