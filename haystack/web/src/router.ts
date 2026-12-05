@@ -1,11 +1,10 @@
-import { PRESET_ORDER, PRESETS, readBrowseState, type BrowseState, type Preset } from "./browse-state.ts";
-import { isSearchHash, readRetrieveState, SEARCH_LABEL, SEARCH_PATH, type RetrieveState } from "./retrieve-state.ts";
+import { isSearchHash, PRESET_ORDER, PRESETS, readBrowseState, readViewState, SEARCH_LABEL, SEARCH_PATH, SEARCH_VIEW, type BrowseState, type Preset } from "./browse-state.ts";
 
-// Fragment routes (spec §5): #/<preset>?q=&sort=&direction=, #/search?q=&mode=&project=&archived=, #/item/<key>,
+// Fragment routes (spec §5): #/<preset>?q=&sort=&direction=, #/search?q=, #/item/<key>,
 // #/item/<key>/edit. Fragments starting with #account belong to the shared account module and are never routes here.
 export type Route =
   | { readonly name: "list"; readonly preset: Preset; readonly hash: string; readonly state: BrowseState }
-  | { readonly name: "search"; readonly hash: string; readonly state: RetrieveState }
+  | { readonly name: "search"; readonly hash: string; readonly state: BrowseState }
   | { readonly name: "item"; readonly key: string; readonly edit: boolean; readonly origin: string; readonly known: boolean };
 
 /** The view a record is opened from: a Browse preset or Search. */
@@ -59,7 +58,7 @@ export function parseRoute(hash: string, historyState: unknown): Route {
     const state = entryState(historyState);
     return { name: "item", key, edit, origin: state === null ? DEFAULT_LIST_HASH : state.origin, known: state !== null };
   }
-  if (isSearchHash(hash)) return { name: "search", hash, state: readRetrieveState(hash) };
+  if (isSearchHash(hash)) return { name: "search", hash, state: readViewState(hash, SEARCH_VIEW) };
   const preset = presetOf(hash);
   return { name: "list", preset, hash: hash === "" ? DEFAULT_LIST_HASH : hash, state: readBrowseState(hash, preset) };
 }

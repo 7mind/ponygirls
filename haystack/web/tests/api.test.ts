@@ -119,22 +119,18 @@ test("search uses generated defaults/explicit sort and projects docType for UI o
   ]);
 });
 
-test("history/analyze/completion/values use sole current generated bodies and results", async (t) => {
+test("history/completion/values use sole current generated bodies and results", async (t) => {
   const requests: Array<{ path: string; method: string; body: unknown }> = [];
   const replies = [response(HistoryResult.jsonCodec(), new HistoryResult([new RevisionInfo(2, metadata.modifiedAt, "op", "browser")])),
-    response(AnalyzeResult.jsonCodec(), new AnalyzeResult(false, [new Span("bad", 2, 4)])),
     response(CompletionResult.jsonCodec(), new CompletionResult(["type:"])), response(ValuesResult.jsonCodec(), new ValuesResult(["fact"]))];
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
     requests.push({ path, method: init.method!, body: JSON.parse(init.body as string) }); return replies.shift()!;
   });
   assert.equal((await api.history("p:i")).revisions[0]!.revision, 2);
-  const analysis = await api.analyze("bad"); assert.equal(analysis.valid, false);
-  assert.deepEqual(analysis.diagnostics.map(d => [d.message, d.start, d.end]), [["bad", 2, 4]]);
   assert.deepEqual((await api.complete("typ", 2)).suggestions, ["type:"]);
   assert.deepEqual((await api.values("type")).values, ["fact"]);
   assert.deepEqual(requests, [
     { path: "/api/v1/history", method: "POST", body: { key: "p:i" } },
-    { path: "/api/v1/query/analyze", method: "POST", body: { query: "bad", caret: 3 } },
     { path: "/api/v1/complete", method: "POST", body: { query: "typ", caret: 2 } },
     { path: "/api/v1/values", method: "POST", body: { field: "type" } },
   ]);
@@ -343,6 +339,11 @@ test("J1: an answer of find that contradicts its contract is a bad response, not
     ["a mark beyond its excerpt", FindResult.jsonCodec().encode(context, new FindResult([record([words([new FindMark(3, 6)])])], undefined, RetrievalMode.Lexical, false, undefined, true, 1n, undefined, 0n))],
     ["marks out of order", FindResult.jsonCodec().encode(context, new FindResult([record([words([new FindMark(2, 4), new FindMark(1, 2)])])], undefined, RetrievalMode.Lexical, false, undefined, true, 1n, undefined, 0n))],
     ["an empty mark", FindResult.jsonCodec().encode(context, new FindResult([record([words([new FindMark(2, 2)])])], undefined, RetrievalMode.Lexical, false, undefined, true, 1n, undefined, 0n))],
+    ["a score in a column-ordered answer", FindResult.jsonCodec().encode(context, new FindResult([record([])], undefined, undefined, false, undefined, false, undefined, undefined, 0n))],
+    ["a relevance-ordered record without a score", FindResult.jsonCodec().encode(context, new FindResult([new FindRecord(summary, undefined, undefined, [])], undefined, RetrievalMode.Lexical, false, undefined, true, 1n, undefined, 0n))],
+    ["a score that is no decimal of 30 fractional digits", FindResult.jsonCodec().encode(context, new FindResult([new FindRecord(summary, "0.0164", undefined, [])], undefined, RetrievalMode.Lexical, false, undefined, true, 1n, undefined, 0n))],
+    ["a hybrid answer that does not say how many nearest records it takes", { ...JSON.parse(HYBRID_ANSWER), nearestPerText: null }],
+    ["a lexical answer that names nearest records", { ...JSON.parse(HYBRID_ANSWER), mode: "Lexical" }],
     ["an unknown mode", { ...JSON.parse(HYBRID_ANSWER), mode: "Fuzzy" }],
     ["a negative count", { ...JSON.parse(HYBRID_ANSWER), pending: "-1" }],
     ["no records member", { cursor: null }],

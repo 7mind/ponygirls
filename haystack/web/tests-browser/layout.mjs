@@ -1,6 +1,8 @@
 // Browse layout sweep (spec §8 items 6, 9, 11): 1440, 1024 and 390 pixels in light and dark with long unbroken
 // values — no horizontal overflow, the table stays a table with unclipped headers, truncated values stay readable
 // as tooltips, text is at least 12 px and meets 4.5:1 contrast, sorting, skip link and open-record by keyboard.
+// The long record is found by search text: its mode line, notice, order control and evidence line are in the sweep,
+// and the cards of the same answer at 1440 and 390 pixels.
 // Behavioral, blackbox/group: actual React UI and Chromium, controlled API fixture;
 // this does not establish server or protocol acceptance.
 import assert from "node:assert/strict";
@@ -24,6 +26,12 @@ const normalItems = [
   { ...item, project: "activity", item: "verify-artifact", title: "Verify release artifact", type: "skill-draft", tags: [], humanAttention: "cleared", modifiedBy: "agent", revision: 1 },
 ];
 const KEY = `${item.project}:${item.item}`;
+/** Why the long record was found: words in a long field value, and the meaning of an earlier revision. */
+const evidence = [
+  { kind: "Words", field: "fields", pointer: "/" + "pointer".repeat(20), revision: item.revision, excerpt: "matching " + "unbroken".repeat(30), cutBefore: true, cutAfter: true, marks: [{ start: 0, end: 8 }] },
+  { kind: "Meaning", field: "description", pointer: "/description", revision: item.revision - 1, excerpt: "A long excerpt " + "unbroken".repeat(30), cutBefore: false, cutAfter: true, marks: [] },
+];
+const SCORE = "0.032786885245901639344262295082";
 /** The record of `?fixture=history`: twelve revisions in its History card. */
 const HISTORY_KEY = "operations:release-checklist", HISTORY_REVISIONS = 12;
 const historyItem = { key: HISTORY_KEY, revision: HISTORY_REVISIONS, metadata: { createdAt: "2026-06-01T08:00:00.000Z", createdBy: "operator", modifiedAt: item.modifiedAt, modifiedBy: "operator" },
@@ -47,7 +55,7 @@ const vite = await createServer({ root, optimizeDeps: { include: ["react", "reac
     if (id !== "\0layout-entry") return;
     return `import React from 'react';
         import { createRoot } from 'react-dom/client';
-        import { App } from '/src/App.tsx'; import { api } from '/src/api.ts'; import '/src/styles.css'; import '/src/browse.css'; import '/src/record.css'; import '/src/edit.css';
+        import { App } from '/src/App.tsx'; import { api } from '/src/api.ts'; import '/src/styles.css'; import '/src/browse.css'; import '/src/record.css'; import '/src/edit.css'; import '/src/retrieve.css';
         window.layoutUser = 'operator'; window.accountInvalidations = 0;
         document.addEventListener('account:invalidate', () => window.accountInvalidations++);
         api.whoami = async () => {
@@ -55,8 +63,16 @@ const vite = await createServer({ root, optimizeDeps: { include: ["react", "reac
           if (window.holdWhoami === userId) await new Promise(resolve => { window.releaseWhoami = resolve; });
           return {userId,type:'human',tokenId:'test',activityProjectId:'corporate-activity'};
         };
-        api.search = async () => ({items:location.search === "?fixture=normal" ? ${JSON.stringify(normalItems)} : [${JSON.stringify(item)}],cursor:undefined});
-        api.analyze = async () => ({valid:true,diagnostics:[]});
+        const plain = location.search === "?fixture=normal" || location.search === "?fixture=history";
+        const found = plain ? ${JSON.stringify(normalItems)} : [${JSON.stringify(item)}];
+        api.search = async () => ({items:found,cursor:undefined});
+        // The long record is found by search text (in relevance order until a column is asked for); the others by attribute terms.
+        api.find = async (request) => plain
+          ? {records:found.map(summary => ({summary,score:undefined,description:undefined,evidence:[]})),cursor:undefined,mode:undefined,defaulted:false,
+            fallbackReason:undefined,relevanceOrdered:false,total:undefined,nearestPerText:undefined,pending:0}
+          : {records:found.map(summary => ({summary,score:request.preferRelevance ? ${JSON.stringify(SCORE)} : undefined,description:undefined,evidence:${JSON.stringify(evidence)}})),cursor:undefined,
+            mode:'Hybrid',defaulted:true,fallbackReason:undefined,relevanceOrdered:request.preferRelevance,total:request.preferRelevance ? found.length : undefined,nearestPerText:100,pending:2};
+        api.findAnalyze = async () => ({valid:true,diagnostics:[]});
         if (location.search === "?fixture=history") { api.get = async () => (${JSON.stringify(historyItem)}); api.history = async () => ({revisions:${JSON.stringify(historyRevisions)}}); }
         if (new URLSearchParams(location.search).has('pending')) {
           let pending = {key:'project:' + 'uncertainwrite'.repeat(30)}; const listeners = new Set();
@@ -107,6 +123,13 @@ function textAudit({ minPx, minContrast }) {
   return { checked, problems };
 }
 
+// Runs in the page: values of `element` that are cut on their line and not readable in full as a tooltip.
+function cutWithoutTooltip(element) {
+  return [...element.querySelectorAll("*")].filter((node) => node.getClientRects().length > 0 && node.children.length === 0 && node.scrollWidth > node.clientWidth + 1)
+    .filter((node) => (node.closest("[title]")?.getAttribute("title") ?? "") !== node.textContent && !(node.closest("[title]")?.getAttribute("title") ?? "").endsWith(node.textContent.replace(/^by /, "")))
+    .map((node) => node.textContent.slice(0, 40));
+}
+
 let browser, layoutBrowsers = [];
 try {
   await vite.listen();
@@ -130,10 +153,9 @@ try {
       const row = table.locator("tbody tr");
       for (const value of [item.title, KEY, item.project, item.type, item.importance, "Needs review", ...item.tags, item.modifiedBy, String(item.revision)])
         assert.ok((await row.textContent()).includes(value), `missing metadata: ${value}`);
-      const hiddenValues = await row.evaluate((element) => [...element.querySelectorAll("*")].filter((node) => node.getClientRects().length > 0 && node.children.length === 0 && node.scrollWidth > node.clientWidth + 1)
-        .filter((node) => (node.closest("[title]")?.getAttribute("title") ?? "") !== node.textContent && !(node.closest("[title]")?.getAttribute("title") ?? "").endsWith(node.textContent.replace(/^by /, "")))
-        .map((node) => node.textContent.slice(0, 40)));
-      assert.deepEqual(hiddenValues, [], `${width}: every truncated value is available in full as a tooltip`);
+      assert.deepEqual(await row.evaluate(cutWithoutTooltip), [], `${width}: every truncated value is available in full as a tooltip`);
+      assert.equal(await page.getByRole("group", { name: "Result order", exact: true }).count(), 1, "the answer names a mode: the order control is in the sweep");
+      assert.ok((await row.locator(".rec-match").innerText()).startsWith("Words · fields /pointer"), "the evidence line is in the sweep");
       const audit = await page.evaluate(textAudit, { minPx: MIN_TEXT_PX, minContrast: MIN_CONTRAST });
       assert.ok(audit.checked >= MIN_AUDITED_TEXTS, `${width}: the audit saw the list (${audit.checked} texts)`);
       assert.deepEqual(audit.problems, [], `${width}/${colorScheme}: text size and contrast`);
@@ -152,6 +174,25 @@ try {
       await page.keyboard.press("Enter");
       await page.waitForFunction(() => location.hash.startsWith("#/item/"));
       console.log(`ok - record layout ${width}px ${colorScheme}: no overflow, a table with unclipped headers, readable truncation, text size and contrast, keyboard sorting and open`);
+    }
+  }
+  // The cards of the same answer: the long record with a line for each of its two evidence entries.
+  for (const width of [1440, 390]) {
+    for (const colorScheme of ["light", "dark"]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.emulateMedia({ colorScheme });
+      await page.goto(`${vite.resolvedUrls.local[0]}layout.html?case=cards-${width}-${colorScheme}#/search?q=unbroken`);
+      const card = page.locator(`li[data-hit-key="${KEY}"]`);
+      await card.waitFor();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `cards ${width}/${colorScheme}: no horizontal document overflow`);
+      assert.equal(await card.locator(".hit-row-evidence").count(), 2);
+      for (const value of [item.title, KEY, item.project, item.type, "Needs review", "another tag", item.modifiedBy, "score 0.0327", `revision ${item.revision - 1} · the current revision is ${item.revision}`])
+        assert.ok((await card.textContent()).includes(value), `cards: missing ${value}`);
+      assert.deepEqual(await card.evaluate(cutWithoutTooltip), [], `cards ${width}: every value cut on its line is available in full as a tooltip`);
+      const audit = await page.evaluate(textAudit, { minPx: MIN_TEXT_PX, minContrast: MIN_CONTRAST });
+      assert.ok(audit.checked >= MIN_AUDITED_TEXTS, `cards ${width}: the audit saw the card (${audit.checked} texts)`);
+      assert.deepEqual(audit.problems, [], `cards ${width}/${colorScheme}: text size and contrast`);
+      console.log(`ok - card layout ${width}px ${colorScheme}: no overflow, readable truncation, text size and contrast`);
     }
   }
   await page.setViewportSize({ width: 1440, height: 900 });

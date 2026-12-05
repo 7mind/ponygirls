@@ -40,6 +40,17 @@ export function appendFilter(query: string, field: string, value: string): strin
   return next.length <= MAX_QUERY ? next : null;
 }
 
+/**
+ * `terms` conjoined with the whole `body` in parentheses, the body as it is: a directive in it is not moved. null when
+ * the body is no complete expression or the result passes the query limit.
+ */
+export function conjoinTerms(body: string, terms: readonly string[]): string | null {
+  if (!completeBody(body)) return null;
+  const whole = body.trim();
+  const next = [...(whole === "" ? [] : [`(${whole})`]), ...terms].join(" ");
+  return next.length <= MAX_QUERY ? next : null;
+}
+
 /** `field:value` as one term; the value is quoted only when it has to be. */
 export function filterTerm(field: string, value: string): string {
   return `${field}:${BARE_VALUE.test(value) ? value : JSON.stringify(value)}`;

@@ -158,6 +158,9 @@ light and dark with long unbroken titles, identifiers, projects, types, tags and
 horizontal overflow, the table stays a table (Project and Rev hide at 1100 px, all but Record and Modified at
 720 px) with unclipped headers, every truncated value is available as a tooltip, visible text is at least 12 px
 with 4.5:1 contrast, and every visible sort control, the skip link and the open-record action work by keyboard.
+The long record is found by search text, so the mode line, the pending notice, the order control and the evidence
+line under the row are in the sweep; the cards of the same answer (a line for each evidence entry, the score) are
+swept at 1440 and 390 pixels in both themes.
 Account identity changes refresh the principal, update the account outlet's owner and invalidate stale account
 state; the uncertain-write recovery fits 320 pixels. The masthead is covered by the shell checks. This is UI
 layout coverage, not backend/protocol acceptance. It also runs in `test:browser`.
@@ -165,4 +168,20 @@ layout coverage, not backend/protocol acceptance. It also runs in `test:browser`
 ```sh
 HAYSTACK_CHROMIUM=/absolute/pinned/chromium \
 nix develop .#chronicle --command bash -c 'cd haystack/web && npm run test:layout'
+```
+
+## Unified search against controlled answers
+
+`find-controlled.mjs` renders the actual App in pinned Chromium and answers `find`, `find-analyze`, completion and
+the live socket itself (the socket stand-in answers pings and sends the changes a check asks for; the dashboard's
+own connection manager runs). It checks what the list and the cards ask for each interaction and what they draw
+from an answer: relevance and column order with the Result order control, the mode line and notices, the evidence
+under a row and on a card, the List and Cards switch (one group exposed at every width; at 390 pixels in the
+shortcut row), the completion of `mode:`, a refused mode and a refused later page, what a changed record, a replaced
+connection and a lost connection do to a relevance-ordered answer, the one limit of a reloaded chain, and an old
+Search link. It needs no server and establishes no server or protocol acceptance. It also runs in `test:browser`.
+
+```sh
+HAYSTACK_CHROMIUM=/absolute/pinned/chromium \
+nix develop .#chronicle --command bash -c 'cd haystack/web && node tests-browser/find-controlled.mjs'
 ```
