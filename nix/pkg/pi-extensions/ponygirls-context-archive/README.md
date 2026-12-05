@@ -225,6 +225,10 @@ symbol) keeps its blocks: a copy might not hold all of it.
   as visible text, or for a model that accepts an empty signature as a
   thinking block with an empty signature, or not at all when it is blank.
 - Only answers of the `anthropic-messages` API are concerned.
+- An edit that restores an original after OFF counts like any other edit.
+  Whether the API then accepts the blocks written before the original was
+  replaced again is not tested; if it does, the first request after the
+  archive is switched ON again leaves some of them out once more.
 
 ## Disable, compaction and failures
 
