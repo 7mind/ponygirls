@@ -289,9 +289,10 @@ the project's journal has at least one episode, also with capture off. Otherwise
 is registered with exposure `hidden`, as `context_recall` is while a branch has no
 archives. The decision is taken again whenever the status is published: after a
 change of settings and at every reconciliation, so a first episode that another
-session of the project commits offers the tool here at the next one. Whether an
-offered tool is declared to the model stays pi's decision: a `--tools` list that
-does not name it leaves it out.
+session of the project commits offers the tool here at the next one. A
+configuration or a journal that cannot be read at that moment decides nothing: the
+tool stays as it was offered. Whether an offered tool is declared to the model
+stays pi's decision: a `--tools` list that does not name it leaves it out.
 
 **Every answer begins with one line**, `Historical model interpretation, not
 verified current state`: the sentence an uploaded summary carries, from the one
@@ -390,7 +391,10 @@ one that its group or others can enter.
   read from the journal at every word search, like an episode that is not indexed.
 - **Cost.** No handler of the session touches the index, and neither do `list` and
   `read`: the first `find` of a session opens it, and the session's end closes it. A
-  session that never calls `find` pays nothing. Each `find` reads every latest
+  session that never calls `find` pays nothing for the index. Deciding whether the
+  tool is offered asks the open journal whether it has an episode, one statement at
+  each publication of the status, and reads the configuration once more only while
+  it has none. Each `find` reads every latest
   revision from the journal and asks the index for the digest of each episode; over
   a generated journal of 40 episodes and 160 claims, some of them of 3,000
   characters, a call took between 1 and 8 ms.
@@ -402,6 +406,19 @@ one that its group or others can enter.
   the same answers. The last line of the status text (`/historian status`, behind `d`
   in the pane) names the failure: `Recall search index: failed (…)`. The index is not
   opened again in that session and is never removed by the extension.
+- **Limits.** An answer is whole for the call that made it; pages are separate
+  calls. The order of a word search changes while the index is being filled
+  (`unindexed` falls from one page to the next) and when the journal gains a
+  revision, so a hit can then appear in two pages or in none of those that follow;
+  `total` and `unindexed` are in every page, and a literal search, which is in the
+  journal's order, moves only with the journal. What is read from the journal is
+  not ranked. The engine has no stemming, takes a text of a script without spaces as
+  one word from punctuation to punctuation (the literal mode finds a term inside
+  it), and folds a capital sigma by its surroundings. The engine gives one digest a
+  call and no reading transaction over several calls: a `find` asks for the digest
+  of every episode twice, and its question holds the index's write lock for as long
+  as it takes. A journal so large that those digests take more than the 100 ms
+  never has its oldest episodes indexed; they are read from the journal each time.
 
 ## Home Manager defaults
 

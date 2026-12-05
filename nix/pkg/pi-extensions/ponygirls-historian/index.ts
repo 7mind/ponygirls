@@ -44,8 +44,8 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
       pi.registerTool({ ...recall, exposure: wanted ? 'direct' : 'hidden' });
       offered = wanted;
     } catch {
-      // This runs where the Historian publishes its state, which the tool must not fail. A journal that cannot be
-      // read now leaves the tool as it was offered; the Historian's own next reading of the journal reports the fault.
+      // This runs where the Historian publishes its state, which the tool must not fail. A journal or a configuration
+      // that cannot be read now leaves the tool as it was offered; the Historian reports such a fault itself.
     }
   };
   let pane = new CustomViewToggle();

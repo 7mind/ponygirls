@@ -582,11 +582,9 @@ export class HistorianController {
     if (!existsSync(join(this.directory, 'journal.sqlite'))) return null;
     throw new Error("the project journal is not open in this session; the Historian's status reports why");
   }
-  /** Whether the journal is offered to the model: Historian is on for this session, or the project's journal has an episode. */
+  /** Whether the journal is offered to the model: the project's journal has an episode, or Historian is on for this session. Throws where neither can be read. */
   recallOffered(): boolean {
-    if (this.store !== null && this.store.hasEpisode()) return true;
-    // A configuration that cannot be read is the status's to report: without an episode the journal is not offered then.
-    try { return this.effective().enabled; } catch { return false; }
+    return (this.store !== null && this.store.hasEpisode()) || this.effective().enabled;
   }
   async dispose(): Promise<void> {
     this.disposed = true; this.projectSettings.dispose(); if (this.timer !== null) clearTimeout(this.timer); this.timer = null;
