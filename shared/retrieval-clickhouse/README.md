@@ -5,7 +5,9 @@
 `shared/clickhouse-runtime` (called "the engine" below; "the design" is
 `docs/drafts/20261130-1730-clickhouse-storage-design.md`, section numbers in brackets). It is the first adapter on the
 engine (owner decision Q261). Haystack's ClickHouse storage (`haystack.storage.clickhouse`) puts an item's projection
-through it in the unit that writes the item; Haystack's server selects that storage by configuration.
+through it in the unit that writes the item; Haystack's server selects that storage by configuration. Beside the index
+the module has the ledger of the manifests an index was built with (`ManifestLedger`, "The ledger of adopted
+manifests" below), which no service uses yet.
 
 ```scala
 import ponygirls.retrieval.clickhouse.*
@@ -52,7 +54,9 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
 Rows of the service's `control` table. Every kind begins with `retrieval.`; every key begins with the base64url form
 (no padding) of the namespace and `/`, then the base64url form of the source's id. That form holds no `/`: two
 namespaces never share a key, a namespace whose name begins with another's included, and keys of one namespace order
-as the port orders ids. An adapter that shares the table takes another beginning for its kinds.
+as the port orders ids. An adapter that shares the table takes another beginning for its kinds. The six kinds below
+are the index's (`ClickHouseRetrieval.Kinds`); the ledger of adopted manifests has a seventh under the same beginning,
+`retrieval.manifest`, with keys of its own form ("The ledger of adopted manifests").
 
 | Kind | Key after the namespace | Body (JSON) | Typed columns |
 |---|---|---|---|
@@ -258,6 +262,91 @@ the queue, and no row recorded it. A job of layout 1 is known by its body, which
   this job's row names none.
 - **Nothing in the adapter repairs such a store**, and no pass looks for either kind of row. The check that fails
   the claim stays as it is: a row of the queue that is not its job's is a store that this code did not write.
+
+## The ledger of adopted manifests
+
+`ClickHouseManifestLedger(namespace)` is the port `ponygirls.retrieval.ManifestLedger` (`shared/retrieval-core`) on the
+engine: the manifests the index of the namespace was built with, in the order of their adoption, as
+`PostgresManifestLedger` is on PostgreSQL. The namespace is the index's. The port's Scaladoc is the contract; the
+class's says how each sentence is kept here.
+
+```scala
+val ledger = new ClickHouseManifestLedger(namespace)
+ledger.current(view: ReadView): Option[AdoptedManifest]       // in any unit of the caller, one that only reads among them
+ledger.history(view: ReadView, limit): List[AdoptedManifest]
+ledger.on(view: WriteView): ManifestLedger                    // inside the caller's unit of work
+ledger.units(engine): ManifestLedgerStore                     // for code with units of its own
+```
+
+- **Its rows.** One kind in `control`, `retrieval.manifest` (`ClickHouseManifestLedger.Kind`), a row for each
+  adoption. Key: the base64url form of the namespace, `/`, and the adoption's place in their order, from 1, in 19
+  decimal digits: the keys of a namespace order as its adoptions and the last one is the current adoption. Body: the
+  manifest's document (`manifest.json.noSpaces`). `s1` the manifest's id, `s2` `reported` or `declared`, `t1` the time
+  in microseconds (the port bounds it to 1970 through 2200, which the column holds). A row is put once and never
+  changed or deleted, and no staged table is the ledger's. The kind is none of `ClickHouseRetrieval.Kinds`: `purge`
+  and `purgeAll` leave the rows, and a service that asks by those kinds whether a store holds anything asks for this
+  kind beside them.
+- **In the caller's unit.** `on(view)` opens no unit: an adoption is a row of the unit's one block, beside the
+  caller's own rows and the index's, or it does not exist. `units(engine)` makes each unit of work a unit of the
+  engine that may write, in the process's queue of such units also when it only reads; a caller that only reads asks
+  `current` or `history` in a unit of `engine.read`, which waits for no unit that writes and sees nothing of one that
+  is open.
+- **What a call sends.** One read of `control`: a range from the namespace's last key backwards, of one row
+  (`current`, `adopt`) or of the history's limit. An adoption adds the unit's block and its read-back; a manifest of
+  the current adoption's id is answered from the read and sends no block, so its unit takes no slot of the log. The
+  longest history a call may ask (`ManifestLedger.MaxHistory`, 1 000 adoptions) is one answer, within the engine's
+  answer bound (64 MiB in production): a document has at most 16 384 bytes, and travels in at most twice as many.
+- **Against another adopter**, by the engine alone: a unit commits only in the slot after the head it read. Of two
+  units that read the same head, in one process or in two, one commits and the other fails `conflict-with-writer`,
+  and nothing of it exists. Made again, it reads what the first left: a manifest of that adoption's id is answered
+  and nothing is written, another one becomes the later adoption. Nothing waits between processes and nothing is
+  locked.
+- **Rows that the ledger did not write** are the fault they are on PostgreSQL, in the same words: a body that is no
+  valid manifest (no JSON, another format, a value outside the manifest's bounds, a text beyond
+  `EmbeddingManifest.MaxBytes`), or that is not, letter for letter, the compact document of the manifest it holds (a
+  member stated twice, a space, another order or escape: what a reader of JSON takes for the same manifest), an `s1`
+  that is not the document's id, an `s2` that is no source; and here a key under the namespace that names no place. A
+  row's time is read as stored: nothing is decided by it. The call that reads the row fails with an `IllegalStateException`
+  ("retrieval invariant: a row of the manifest ledger ..."), never with a text of the row, and the row is neither
+  left out nor rewritten. `current` and `adopt` read the last row, `history` the rows it answers with.
+
+### The ledger and the index's layout
+
+The ledger's rows are no part of the index's layout: its number stays 2 (`ClickHouseRetrieval.Layout`), `migrate`
+neither reads nor writes these rows, and the ledger reads no row of the index, the layout's among them.
+
+- **A namespace that a binary before the ledger wrote** (layout 2, or layout 1) takes the ledger as it is: it holds no
+  row of the kind, which is a ledger without an adoption, and the first start with this release makes the first one.
+  Nothing has to be migrated for it. Where the adopted manifest's space is the one the index was built under, the
+  profile's id is the same and nothing is embedded again.
+- **A binary before the ledger** does not read these rows and neither changes nor removes them: started again after
+  this release it serves by its configuration as before, and the next start of this release finds the adoptions it
+  made.
+- **A namespace of a later layout** is refused by `migrate` and by every claim (`config`), not by the ledger. A start
+  in the order below asks `migrate` first, so nothing of it is written there, an adoption included.
+
+### What a start calls, and in which order
+
+A service learns the profile of its index from the manifest it adopts, so it reads the ledger and adopts before it
+constructs the index it serves with. `ClickHouseManifestLedgerSuite` makes a start in this order on a namespace of
+layout 1.
+
+1. `engine.createTables(...)`: the engine's own tables are all the ledger needs (`createTables(Nil)`); with the
+   tables of an index of the namespace without a profile (`new ClickHouseRetrieval(namespace, None, ...).tables`:
+   the chunks and the parked chunks) where the next step is made by that object.
+2. The layout, before anything else is written, as before this release: the service's unit that records its own
+   layout with `index.migrate(view, None)` and the units that follow it, or `index.migrate(engine)`. An index
+   without a profile is enough for it: `migrate` reads the namespace's jobs and writes their rows of the queue by the
+   profile each job names. A namespace of an earlier layout is laid out here and one of a later layout refused.
+3. `engine.read(ledger.current)`: the adoption made last, or none.
+4. The embedding service is asked what it serves, with no unit open: a unit is bounded (60 s) and one that may write
+   holds the process's queue of such units.
+5. `ledger.units(engine).unit(_.adopt(manifest, source, at))`, or `ledger.on(view).adopt(...)` in a unit of the
+   service's own. The adoption is decided again at that unit's state: where another process adopted meanwhile, the
+   unit answers that adoption for a manifest of its id, and fails `conflict-with-writer` where both read the same
+   head; it is made again then.
+6. `new ClickHouseRetrieval(namespace, Some(the profile of the adopted manifest), ...)`, `engine.createTables(index.tables)`
+   for the table of its vectors, and the start goes on as before (the service's projection of what it holds).
 
 ## Sources projected again
 
@@ -740,6 +829,20 @@ they fail without its environment.
   (`ManyUnits`, decision Q265): a unit that writes is one synced block, and each of the two suites holds a case that
   makes hundreds of units or of statements (the table below). It is a guard against a hang, not a budget; the other
   legs, whose longest case takes under 5 s, keep the default.
+- **The ledger of adopted manifests.** `ClickHouseManifestLedgerContractTest` runs the ledger's contract suite
+  (`ManifestLedgerContractTest` of `shared/model-http`, 18 cases) on a database with the engine's tables and none of
+  an index, through two engines in turn: the units of its two cases that adopt at the same time are of two writers,
+  and those that lose a slot fail `conflict-with-writer`, as the cases allow. `ClickHouseManifestLedgerSuite` (eight
+  cases) has what only this store has: the rows as `control` holds them and what each call sends, read on the
+  engine's wire, with what shows that a manifest of the current adoption's id writes nothing (no block, the log's
+  head where it was, one version of the row in `control`); more adoptions than a history may ask, each with its row
+  and none written twice; a start in the order of "What a start calls" on a namespace that a binary of layout 1 wrote, where
+  the ledger changes no row of the index and what the namespace held is found and claimed; two writers, where the
+  unit that adopts after the other's commit is refused, and made again answers the other's adoption without a
+  block or is the later one; an adoption beside a projection and a row of the caller's in one block, and none of the
+  three when the unit throws or loses its slot; `current` and `history` in a unit that only reads while a unit
+  that writes is open; a history of 1 000 adoptions whose documents are 10 KB of backslashes, in one answer; rows
+  that the ledger did not write.
 - **What only this store has** (`ClickHouseRetrievalSuite`): two engines on one database (the unit that commits second
   is refused `conflict-with-writer`, nothing of it visible, its chunks in their table); vectors staged before an
   `accept` lost its slot, or before its lease ended at the server, never read; the vectors accepted for a newer head
