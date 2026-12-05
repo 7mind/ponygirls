@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { ConnectionIndicator } from "./Live";
 import { focusMenu, menuKeys, useOverlay } from "./overlay";
 import { originLabel, type Origin } from "./router";
@@ -82,10 +82,24 @@ export interface NavState { active: Origin | null; inbox: { count: number; more:
 /** Browse, then ranked Search next to it, then the other presets. */
 const NAV_ORDER: readonly Origin[] = ["browse", "search", "inbox", "upstream", "skills", "archive"];
 
+/** Scrolls the navigation strip, and only the strip, as far as it takes for its current entry to stand inside the part that shows (`scrollIntoView` scrolls the document as well, wherever a wide table has let the reader scroll it sideways). */
+function showCurrentEntry(strip: HTMLElement): void {
+  const entry = strip.querySelector('[aria-current="page"]');
+  if (entry === null) return;
+  const shownFrom = strip.getBoundingClientRect().left + strip.clientLeft, box = entry.getBoundingClientRect();
+  // How far the entry starts before the shown part (negative) and ends beyond it (positive), in the whole pixels of a scroll offset.
+  const before = Math.floor(box.left - shownFrom), beyond = Math.ceil(box.right - shownFrom - strip.clientWidth);
+  // An entry wider than the strip shows its start.
+  strip.scrollLeft += Math.min(before, Math.max(beyond, 0));
+}
+
 export function Masthead({ identity, nav }: { identity: Identity; nav: NavState }) {
+  const strip = useRef<HTMLElement>(null);
+  // The navigation is a strip that scrolls sideways where it does not fit (components.css). The count beside Inbox moves the entries behind it.
+  useLayoutEffect(() => showCurrentEntry(strip.current!), [nav.active, nav.inbox?.count, nav.inbox?.more]);
   return <header className="masthead">
     <Brand />
-    <nav className="nav" aria-label="Main navigation">{NAV_ORDER.map((origin) => {
+    <nav ref={strip} className="nav" aria-label="Main navigation">{NAV_ORDER.map((origin) => {
       const count = origin === "inbox" && nav.inbox !== null && nav.inbox.count > 0 ? nav.inbox : null;
       return <a key={origin} href={`#/${origin}`} aria-current={nav.active === origin ? "page" : undefined}
         aria-describedby={count === null ? undefined : "inbox-count-description"}>
