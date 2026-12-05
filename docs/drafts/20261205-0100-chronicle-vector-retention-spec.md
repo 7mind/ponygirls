@@ -951,8 +951,9 @@ over.**
 
 *The locks.* A unit's first statement locks the retirement's own row and waits for it, as today
 (`PassageStorage.scala:366`, `:385`); the unit holds no row then. After that, every other row the unit deletes or
-updates the same statement has locked before with `SKIP LOCKED` (E2.R6, E2.R7). The word list of a deleted search row goes
-with it by the foreign key of `ch_search_words` (`migrations/036_search_words.sql:49`). No statement locks a stored
+updates the same statement has locked before with `SKIP LOCKED` (E2.R6, E2.R7). The word list of a deleted search
+row goes with it by the foreign key of `ch_search_words` (`migrations/036_search_words.sql:49`). No statement locks
+a stored
 word list except by deleting its search row: the lists are only inserted
 (`scripts/build-036-search-words.sql:26`; `PostgresLifecycle.scala:93`; the trigger at
 `migrations/036_search_words.sql:67`). Nothing but the word lists refers to a search row. An update of `embedding`
@@ -982,8 +983,9 @@ replaced meanwhile); the build of the word lists, whose inserts hold search rows
 other chunks, leaves the retirement's row as it found it (a generation's row is not deleted; a range's row is
 neither shrunk nor deleted) and ends the call: `retire` and `retireRange` (`PassageStorage.scala:223-226`,
 `:359-362`) stop their loops. Whether a step tells its loop so with the value that today means "done" or with one
-of its own is the unit's choice: this fixes what happens, and `PassageStorage` is no port. The next call for that retirement, by the worker's next retirement of the source or
-by the next maintenance pass 60 s later, starts from the retirement's row again: a generation from its first chunk,
+of its own is the unit's choice: this fixes what happens, and `PassageStorage` is no port. The next call for that
+retirement, by the worker's next retirement of the source or by the next maintenance pass 60 s later, starts from
+the retirement's row again: a generation from its first chunk,
 a range from its `piece_lo`. What it finds:
 
 - the holder was a purge that committed: the chunks are gone, and the retirement's row with them;
@@ -995,7 +997,8 @@ over none. A range's row shrinks only over ordinals whose unit passed over none,
 left. Nothing gives a chunk of a replaced generation or of a superseded range a search
 row or a vector again (P4), so when the row is gone, no chunk of it has either **[I]**. I1 holds at every point: a
 unit clears a vector only in the statement that deletes the chunk's search row or finds none. After the first call
-and after the second no chunk has a search row without a vector, and the second call ends the retirement **[X** `k2-passed-over-rollback.txt`, `k2-search-row-held.txt`, `k2-range-unit.txt`**]**.
+and after the second no chunk has a search row without a vector, and the second call ends the retirement **[X**
+`k2-passed-over-rollback.txt`, `k2-search-row-held.txt`, `k2-range-unit.txt`**]**.
 
 The cost of coming back is a walk over the chunks that are done. It reads their rows and locks and writes none
 (E2.R6).
