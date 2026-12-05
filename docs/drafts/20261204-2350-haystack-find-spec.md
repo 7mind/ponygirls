@@ -3,7 +3,8 @@
 Status: specification of unit HS of the campaign "Search unification". Inputs: the plan
 `docs/drafts/20261204-1930-search-unification.md` (approved by the owner, decisions D1 to D10), the coordinator's
 contract `.local/search-unification-20261204/campaign/haystack-contract.md` of the main checkout, and the coordinator's
-rulings of 2026-12-05 on four questions and seven choices of this unit. No production code and no test was written or
+rulings of 2026-12-05 on four questions and seven choices of this unit, with a second ruling of the same day on
+the existing operations (R4, R5). No production code and no test was written or
 run for it. Base commit `7a5ecf493`.
 
 The implementing units (section 15) follow this document. Normative sentences say "must" and are numbered `R<n>`.
@@ -14,7 +15,8 @@ run; **[S part]** can only be settled by running, and the named part settles it 
 ## 1. Summary and scope
 
 - One new, additive HTTP operation for the dashboard, `POST /api/v1/find`. It evaluates one query string that carries
-  attribute terms, search text and the mode, and serves the list and the cards (c1.1).
+  attribute terms, search text and the mode, and serves the list and the cards (c1.1). A second additive route,
+  `POST /api/v1/find-analyze`, analyses that language for the dashboard (R5).
 - The language is the Browse language plus one directive, `mode:lexical|semantic|hybrid`.
 - The positive text atoms of one `And` node are one *search text*. A record matches it by its words (Browse's rule), by
   being among the 100 records nearest in meaning that satisfy the text's *context*, or by either (hybrid, the default).
@@ -48,7 +50,6 @@ in one pass from left to right, and the first diagnostic of any kind ends the pa
 | D1 | `mode must be lexical, semantic, or hybrid` | the value; the token when nothing follows its colon | at a `mode:` token whose value is none of the three: `mode:fast`, `mode:`, `mode: lexical`, `mode:"lexical"` |
 | D2 | `mode directive must be at the top level of the query` | the directive's token | at a directive inside parentheses, under `NOT` or `-`, or after a top-level `OR`; at the first top-level `OR` when a directive was read before it |
 | D3 | `mode directive given twice` | the second directive's token | at a second valid, well-placed directive |
-| D4 | `mode directive is not part of the search language; it belongs to find` | the token | in the language of `search` (R4), at every `mode:` token |
 
 At one token the checks run in the order D1, D2, D3. `"mode:lexical"` in quotes is a phrase and `mode` without a
 colon is a word, by the lexer as it is.
@@ -57,24 +58,28 @@ colon is a word, by the lexer as it is.
 conjunction it stands in is built from its other operands (none: the query browses everything, as the empty query;
 one: that operand). The token counts towards the 512 tokens.
 
-**R4 (c2.4).** `search` (HTTP, CLI, MCP) refuses the directive with D4. Every other query is read by `search` exactly
-as today, with the same diagnostics and spans; the span of D4 is the span today's `unknown attribute 'mode'` has.
+**R4 (c2.4, ruled on 2026-12-05, second ruling).** `search` does not change at all, as the plan's §4.3 says of the
+existing operations ("stay byte for byte as they are"). It refuses a `mode:` token exactly as today: `unknown attribute
+'mode'` with the token's span. `Parser.parseQuery` keeps its behaviour for every input. The unified language has its
+own entry point, `Parser.parseUnified`, and D1 to D3 are raised by it alone.
 
-**R5 (c2.5).** `analyze` reads the unified language: it accepts a valid directive and reports D1 to D3. It does not
-report the bounds of R17, which depend on the mode that answers. `complete` offers `mode:` among the fields:
-`Search.Builtins` gains `"mode:"` as its last entry, after `NOT` (ruled on 2026-12-05). For a fragment whose field is
-`mode` it offers `mode:hybrid`, `mode:lexical`, `mode:semantic`, all three whatever follows the colon, as `type:` offers
-every value **[C `query/Search.scala`, `completeChoices`: only tag values are filtered by the typed prefix]**.
-`completeChoices` supplies the three; no store is asked.
+**R5 (c2.5, ruled on 2026-12-05, second ruling).** `analyze` and `complete` do not change at all: the same answers for
+every input. `Search.analyze`, `Search.complete`, `completeChoices` and `Search.Builtins` are not edited (this withdraws
+the earlier ruling on the place of `mode:` in `Builtins`). The unified language is analysed by a new, additive route for
+the dashboard: `POST /api/v1/find-analyze`, request `QueryRequest`, answer `AnalyzeResult` (the existing types; no new
+model type), authenticated and admitted as `analyze` (`authedBodyPure` **[C `http/Http.scala`]**). It answers the
+diagnostics of `Parser.parseUnified(query)`, every diagnostic of the language and D1 to D3, and `valid` when there is
+none; `caret` is not used, as in `analyze`. It does not report the bounds of R17, which depend on the mode that
+answers; it reads no store and calls no model. Its access-log label is `find-analyze`. The path was chosen for the
+label: a route's label is its last path segment when the set of labels holds it **[C `Http.scala`, `routes`]**, so
+`/api/v1/find/analyze` would share the label `analyze` unless that logic changed, and a last segment of its own costs
+one entry in the set. Completion of the directive is the dashboard's own (R43).
 
-*What R5 changes for the CLI and the tests.* `haystack analyze 'mode:lexical x'` prints `Query: valid` where it prints
-`Query: invalid` and `UTF16 0..12: unknown attribute 'mode'` today **[C `haystack/cli/src/human.ts`]**. `haystack
-complete m` and `mo` gain `mode:`, `complete mode:` gains the three values. With an empty fragment the 20 offered are
-today's 20: `Builtins` has 21 entries and `completeChoices` takes 20, so `NOT` is cut today and `mode:` after it **[C
-`Search.scala`]**. `haystack search 'mode:lexical x'` keeps its code and span; the CLI prints no diagnostic text of a
-failure **[C `haystack/cli/src/client.ts`]**. No test pins an output that changes: the suites compare `complete`
-with `Search.complete` or ask for single members (`SearchTest`, `ReviewedQueryContract`, `tests-current/http.test.mjs`,
-`web/tests-browser/browse.mjs`: `["type:", "tag:", "tags:"]` for `t`) **[C those files]**.
+*What this changes for the CLI and the tests.* Nothing. The CLI calls `search`, `retrieve`, `analyze` and `complete`
+**[C `haystack/cli/src/protocol.ts`]**, which answer as at the base commit. Existing suites pin that: `query/QueryTest`,
+`query/SearchTest`, `query/TimestampSubsetTest`, `storage/ReviewedQueryContract` (`complete` equals `Search.complete`),
+`auth/QueryRequestHttpContract`, `tests-current/http.test.mjs`, `haystack/cli/tests/*` **[C those files]**. None of
+them holds a query with `mode:`, so case L3 pins that token.
 
 ## 3. Search texts
 
@@ -378,7 +383,8 @@ compiler rewrites the lock's entry or refuses until it is removed was not establ
 
 **R38 (route).** `POST /api/v1/find`, `FindRequest` to `FindResult`, authenticated and admitted as `search` (bearer or
 session cookie, the identity checked again before delivery, `authed` **[C `http/Http.scala`]**). The access log's
-`route` label is `find`: it is added to the set of labels in `Http.routes`, without which the row says `unknown`.
+`route` label is `find`, the analysis route's (R5) `find-analyze`: both are added to the set of labels in
+`Http.routes`, without which a row says `unknown`.
 
 | Status | `code` | When |
 |---|---|---|
@@ -411,7 +417,8 @@ A refusal (`mode:semantic rollback` on a server without an embedding endpoint), 
 
 ### 11.1 The pure kernel, package `haystack.query`
 
-New files beside the existing ones; `Parser.scala` and `Search.scala` change only as R1 to R5 need. Members of
+New files beside the existing ones. `Parser.scala` gains the unified entry point (R1 to R3) and keeps `parseQuery`'s
+behaviour for every input (R4); `Search.analyze`, `complete`, `completeChoices` and `Builtins` are not edited (R5). Members of
 `Search` and `PostgresSearch` that the kernel reuses (`Search.summary`, `quote`, the position checks of
 `decodeCursor`; `PostgresSearch.node`, `Context`, `primary`) are widened from `private` or extracted without a change
 of behaviour; `PostgresSearch.compile` keeps its signature and its statement, which `PostgresQueryResourceTest` pins
@@ -421,7 +428,7 @@ of behaviour; `PostgresSearch.compile` keeps its signature and its statement, wh
 final case class ModeDirective(mode: RetrievalMode, span: Span)
 final case class ParsedQuery(expression: Option[AstNode], directive: Option[ModeDirective])
 // Parser.parseUnified(query: String): ParsedQuery     the unified language (R1 to R3)
-// Parser.parseQuery(query: String): Option[AstNode]   the language of search, signature unchanged (R4)
+// Parser.parseQuery(query: String): Option[AstNode]   the language of search, unchanged for every input (R4)
 
 sealed trait FindNode   // And(children: Vector[FindNode]) | Or(children: Vector[FindNode]) | Pred(pred: Predicate)
                         // | Not(child: AstNode): Browse's meaning in every mode | Matches(text: Int): a search text's number
@@ -562,10 +569,11 @@ returns the answer's (the mode, `defaulted`, the reason, `relevanceOrdered`, the
 decisions of R29 in that order, embeds by R15, calls `find`, and encodes the cursor from the page's last row when
 `more`. `ItemService` gains `def find(input: FindInput): IO[FindPage] = repo.find(input)`. `Http` keeps its constructor
 (the suites that build it stay as they are) and composes the service from its `service` and `retrieval` with
-`FindBounds.Production` and `IO.realTimeInstant`; `Wire` gains the mapping to `api.FindResult`. `Mcp` does not change.
+`FindBounds.Production` and `IO.realTimeInstant`; `Wire` gains the mapping to `api.FindResult`. The analysis route of R5
+answers the diagnostics of `Parser.parseUnified` as `AnalyzeResult`, by `authedBodyPure`. `Mcp` does not change.
 
 Named constants: `FindBounds.Production`, `FindBounds.MaxSemanticTexts`, `Score.Scale`, `Score.LexicalRank`,
-`Evidence.Chars`, `Evidence.Lead`, `FindCursor.Version`, `Nearest.Audience`, the texts D1 to D6 (in `Parser` and
+`Evidence.Chars`, `Evidence.Lead`, `FindCursor.Version`, `Nearest.Audience`, the texts D1 to D3 (in `Parser`), D5 and D6 (in
 `FindPlan`), `FindService.MaxLimit` = 100; from the shared library `RetrievalUnit.MaxQueryLength`,
 `RetrievalUnit.MaxFilters`, `CandidatePolicy.reciprocalRankConstant`; from `Search` `CursorMaxChars`.
 
@@ -576,12 +584,12 @@ Named constants: `FindBounds.Production`, `FindBounds.MaxSemanticTexts`, `Score.
 | `search`: grammar, results, order, cursors, on three stores | `query/QueryTest`, `query/SearchTest`, `query/TimestampSubsetTest`, `storage/SearchRepositoryContractTest`, `storage/ReviewedQueryContract`, `storage/PostgresSemanticsTest`, `storage/PostgresQueryResourceTest`, `storage/ClickHouseItemsTest` |
 | `retrieve`, `capabilities`, the 503 reasons, the MCP tools and their default rule | `http/RetrievalSurfaceContract`, `storage/RetrievalCorpusContract`, `storage/IndexingPreferencesContract` |
 | The routes through the executable, the four MCP tools | `server/tests-current/http.test.mjs`, `mcp-live.test.mjs`, `runtime-model.test.mjs` |
-| `analyze` and `complete` through the routes (requests, bounds) | `auth/QueryRequestHttpContract` |
+| `analyze` and `complete`: every answer | `auth/QueryRequestHttpContract`, `query/SearchTest`, `storage/ReviewedQueryContract`; for `mode:` the new case L3 |
 | The CLI | `haystack/cli/tests/*` |
 | The index, its port and its adapters | the suites of `shared/retrieval-*`, `shared/model-http` |
 
-Changed and visible outside `find`: the diagnostic text of `mode:` in `search` (R4), and `analyze` and `complete`
-(R5). The existing wire types keep their bytes; a client built before this change does not know the new types and
+Nothing of the existing operations changes (second ruling of 2026-12-05). New and visible are the two routes, `find`
+and `find-analyze`. The existing wire types keep their bytes; a client built before this change does not know the new types and
 needs none of them.
 
 ## 13. Documents to change
@@ -589,7 +597,7 @@ needs none of them.
 | Document | What becomes false or is missing | Part |
 |---|---|---|
 | `haystack/docs/query.md` | §1 has no directive. "Completion, clear, and typing edit the draft" stays true. §5 "No stemming/fuzzy/vector" and §6 "no total counts; no ranking" hold for `search` only. Missing: search texts, modes, nearest sets with the window and the approximate scan, scores, relevance cursors, evidence | H1d |
-| `haystack/docs/api.md` | the route table lacks `find`; "Content retrieval is distinct from exact browse" needs the third operation; the list of handlers checked again before delivery lacks `find`; "Client default rule (MCP `retrieve`, CLI `retrieve`, dashboard)": the dashboard no longer applies it once H2 lands | H1d, H2 |
+| `haystack/docs/api.md` | the route table lacks `find` and `find-analyze`; "Content retrieval is distinct from exact browse" needs the third operation; the list of handlers checked again before delivery lacks `find`; "Client default rule (MCP `retrieve`, CLI `retrieve`, dashboard)": the dashboard no longer applies it once H2 lands | H1d, H2 |
 | `haystack/docs/decisions.md` | #10 "Exact Boolean metadata browsing remains provider-free": true for `search` and for a query without search text; a text query of the dashboard calls the model by default | H1d |
 | `haystack/server/README.md` | "Retrieval policy": two operations become three; the ports table (`items`); the list of contract suites; "Storage on ClickHouse": the cost of a find | H1d, H1c |
 | `haystack/docs/browsing.md` | all of "Search (ranked retrieval)": the engine, "the Browse query language does not apply", the route `#/search?q=&mode=&project=&archived=`, the three controls, the client's default rule, counts by candidate window; "Select a column heading to sort" lacks relevance order; "Live notifications reload the current search" (R42) | H2 |
@@ -599,16 +607,18 @@ needs none of them.
 
 ## 14. The dashboard (H2)
 
-H2 uses one operation, `find`, for Browse, the four presets and Search, with the generated TypeScript codecs. It needs
+H2 uses `find` for Browse, the four presets and Search, and `find-analyze` (R5) before it applies a changed query, with
+the generated TypeScript codecs. It needs
 nothing of the server beyond sections 2, 6, 7, 9 and 10.
 
 **R41 (what it sends).** Every request: `query` the applied text exactly, `limit` as today (20 a page; a reload of a
 loaded chain in pages of up to 100; a cursor binds the limit of its chain), `sort` the route's column
-(default `modified-at` `desc`), `preferRelevance`, `evidence` true, `cursor` null or the last answer's.
+(default `modified-at` `desc`), `preferRelevance`, `evidence` true, `cursor` null or the last answer's. A changed query is first sent to `find-analyze`
+where it is sent to `analyze` today, so that an invalid one is not applied **[C `haystack/web/src/Browse.tsx`]**.
 
 | Interaction | Request | What the answer gives |
 |---|---|---|
-| Apply a query (list or cards) | first page; list: the route's `sort` and `preferRelevance` (default true); cards: `preferRelevance` true, `sort` `modified-at` `desc` | `mode` absent: no mode line, no order control ("No search text: ordered by Modified, newest first" in cards). Else the mode line from `mode`, `defaulted`, `nearestPerText`; the notice from `fallbackReason` (`Hybrid search is not available on this server: <reason>; showing lexical results`); the pending notice when `pending` is above 0; the counter from `total` and the loaded rows when `relevanceOrdered`, else from the loaded rows and whether a cursor came |
+| Apply a query (list or cards) | a changed query first to `find-analyze`, and only a valid one is applied; then the first page; list: the route's `sort` and `preferRelevance` (default true); cards: `preferRelevance` true, `sort` `modified-at` `desc` | `mode` absent: no mode line, no order control ("No search text: ordered by Modified, newest first" in cards). Else the mode line from `mode`, `defaulted`, `nearestPerText`; the notice from `fallbackReason` (`Hybrid search is not available on this server: <reason>; showing lexical results`); the pending notice when `pending` is above 0; the counter from `total` and the loaded rows when `relevanceOrdered`, else from the loaded rows and whether a cursor came |
 | Next page | the same request with `cursor` | appended; duplicates by key are merged, as today |
 | "Result order": Relevance | first page, `preferRelevance` true | shown only when `mode` is present |
 | "Result order": Modified | first page, `preferRelevance` false, `sort` `modified-at` `desc` | |
@@ -627,8 +637,11 @@ call the embedding endpoint at every change of any record and reorder the list u
 **R43 (editing the query).** A valid directive is exactly one top-level term matching `mode:(lexical|semantic|hybrid)`
 without case, so the existing term scan finds it without a second parser **[C `haystack/web/src/query-edit.ts`,
 `topLevelTerms`]**. Every edit that puts the applied body into parentheses (`appendFilter`; `toggleConjunct` over a
-top-level `OR`) must leave the directive outside them, or the result is D2. The `mode:` inserter appends the field
-like the others; the three completions carry the dashboard's own descriptions (mockup 3).
+top-level `OR`) must leave the directive outside them, or the result is D2. Completion of the
+directive is the dashboard's own (second ruling of 2026-12-05), since `complete` does not know it: for a token being
+completed that is a non-empty beginning of `mode:`, without case, the dashboard adds `mode:` to the server's
+suggestions; for a token that begins with `mode:` it offers `mode:hybrid`, `mode:lexical` and `mode:semantic` with its
+own descriptions (mockup 3) and does not ask the server. The inserter row offers `mode:` for an empty token.
 
 **R44 (routes).** A list route holds the query, the column and direction, and the relevance preference; the Search
 route holds the query. Reload and Back restore them. Old links `#/search?q=&mode=&project=&archived=` migrate once into
@@ -648,7 +661,7 @@ says so ("revision 3 · the current revision is 4"). The score is drawn from the
 
 | Part | Content | Owns | Starts from | Hands on |
 |---|---|---|---|---|
-| H1a | The model and generated code; the kernel (11.1) with its pure suites; the port member with its Scaladoc and the two wrappers; the in-memory adapter; the abstract store suite and the HTTP suite with their Memory legs; the service, the route, the label; in the PostgreSQL and ClickHouse adapters a `find` that fails `Fault("unavailable", "find is not built on this store")` | `haystack/models/`, `haystack/generated/`, `haystack/server/src/main/scala/haystack/{query,application,http}/`, `storage/ItemRepository.scala`, one member in each of the two other adapters, the new test files, `FailingStorage.scala`, `TestSupport.scala` | this document | the interface commit |
+| H1a | The model and generated code; the kernel (11.1) with its pure suites; the port member with its Scaladoc and the two wrappers; the in-memory adapter; the abstract store suite and the HTTP suite with their Memory legs; the service, the two routes (`find`, `find-analyze`), their labels; in the PostgreSQL and ClickHouse adapters a `find` that fails `Fault("unavailable", "find is not built on this store")` | `haystack/models/`, `haystack/generated/`, `haystack/server/src/main/scala/haystack/{query,application,http}/`, `storage/ItemRepository.scala`, one member in each of the two other adapters, the new test files, `FailingStorage.scala`, `TestSupport.scala` | this document | the interface commit |
 | H1b | `PostgresFind`, `PostgresItemRepository.find`; the Postgres legs; case X1; the measured cost | `storage/postgres/`, the Postgres leg classes | H1a's interface commit | the adapter |
 | H1c | `ClickHouseItemRepository.find`; the ClickHouse legs; case X2; the measured cost and the README's section | `storage/clickhouse/`, the ClickHouse leg classes, `haystack/server/README.md` "Storage on ClickHouse" | H1a's interface commit | the adapter |
 | H1d | The transport case T1; the documents of section 13; a check that no adapter holds the refusal of H1a | `haystack/server/tests-current/`, `haystack/docs/{query,api,decisions}.md`, `haystack/server/README.md` | H1a, H1b, H1c merged | the server, complete |
@@ -659,6 +672,9 @@ generated trees and the lock; all of 11.1 implemented, with the pure suites; the
 the in-memory adapter; the refusing member in the two other adapters; `FindContract` with `MemoryFindTest`. H1b and H1c
 build on it in parallel and touch disjoint paths; each adds its leg classes of both abstract suites (H1a's later commits
 add `FindHttpContract`, onto which they rebase). H1b and H1c do not edit the kernel: a defect of it goes back to H1a.
+
+The Haystack server lands on the campaign's line as a whole: H1a to H1d are integrated on a branch of their own and
+merged into the line only when no adapter refuses `find`; H2 is merged after them.
 
 **Acceptance commands** (inner loop, inside `nix develop .#chronicle`, after `npm ci` in `haystack` and `haystack/cli`;
 new files staged with `git add -N`). They are evidence for the part's report; the verification of record is the
@@ -690,8 +706,8 @@ configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
 |---|---|---|---|
 | L1 | `query/FindLanguageTest` | a directive at the top level is read, in any case and at any place among the conjuncts; alone it browses | H1a |
 | L2 | | D1, D2, D3: each spelling of R2 with its text and span | H1a |
-| L3 | | quoted `"mode:lexical"` and `mode` are text; `parseQuery` raises D4 and reads the queries of `QueryTest` as before | H1a |
-| L4 | | `analyze` accepts the directive; `complete` offers `mode:` last and the three values; the empty fragment's 20 are unchanged | H1a |
+| L3 | | quoted `"mode:lexical"` and `mode` are text in both languages; `search`, `analyze` and `complete` answer a query or fragment with `mode:` exactly as at the base commit (`unknown attribute 'mode'`, the token's span; no `mode:` among the suggestions) | H1a |
+| L4 | `http/FindHttpContract` | `find-analyze`: a valid directive is valid; D1 to D3 and the language's diagnostics with spans; the bounds of R17 are not reported; no embedding call; 401 without credentials | legs |
 | P1 | `query/FindPlanTest` | the trees and search texts of section 3; a negated atom is no search text | H1a |
 | P2 | | embedding texts; contexts of R10; filters, at most 64; the archive flag | H1a |
 | P3 | | nine search texts and 2049 units give D5 and D6, and nothing in lexical mode | H1a |
@@ -726,8 +742,8 @@ configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
 | W5 | | a cursor is answered in its mode or refused 503; one that contradicts the directive is `invalid-cursor`; the reason is repeated | legs |
 | W6 | | `invalid-query` with spans, `invalid-cursor`, `bad-envelope` (limit 0 and 101, sort), 401 | legs |
 | W7 | | every member of R39 through the generated codec, with and without evidence | legs |
-| T1 | `server/tests-current/http.test.mjs` | `find` through the executable with the TypeScript codec; the log row's route is `find` | H1d |
-| J1 | `haystack/web/tests` | route state; the migration of R44; the directive kept outside parentheses and rewritten (R43) | H2 |
+| T1 | `server/tests-current/http.test.mjs` | `find` and `find-analyze` through the executable with the TypeScript codecs; the log rows' routes are `find` and `find-analyze` | H1d |
+| J1 | `haystack/web/tests` | route state; the migration of R44; the directive kept outside parentheses and rewritten, `mode:` and its three values completed by the dashboard (R43) | H2 |
 | J2 | `haystack/web/tests-browser` | Chromium: attributes in Search; text and `mode:` in the list; both order controls; List and Cards; the fallback notice; the refusal and "Search lexically instead"; a refused next page; a live change announced (R42); an old link; screenshots beside the mockups | H2 |
 
 "legs": H1a writes the case and its Memory leg, H1b and H1c run it on their store. Each case is written first and seen
@@ -736,8 +752,10 @@ to fail for the stated reason before its code exists (campaign rule). No case li
 ## 16. Open points and choices
 
 Ruled by the coordinator on 2026-12-05 and written in above: c8.2 replaced (R31); c9.1 as written against the mockups
-(R32, R45); the directive is one token (R1); no check at delivery (R30); `mode:` last in `Builtins` (R5); no automatic
-reload of a relevance-ordered answer (R42).
+(R32, R45); the directive is one token (R1); no check at delivery (R30); no automatic reload of a relevance-ordered
+answer (R42). By the second ruling of the same day, which replaces c2.4 and c2.5: `search`, `analyze` and `complete` do
+not change (R4, R5); the unified language has its own analysis route (R5); the directive's completion is the
+dashboard's (R43).
 
 Open, with a recommendation:
 
@@ -771,12 +789,13 @@ Choices of this unit, each with the alternative not taken:
 | The bounds travel in `FindInput.bounds` | constants: the three-store suite would need more than 100 published records a case |
 | The cursor carries the fallback reason (R24) | later pages of a defaulted lexical answer without the reason |
 | `limit` out of range is `bad-envelope` | `search`'s `invalid-query` with the span [0, 0) |
-| D5 and D6 come from `find` only | `analyze` would need the server's capability and still not know a failing embedding |
+| D5 and D6 come from `find` only | `find-analyze` would need the server's capability and still not know a failing embedding |
 | `fallbackReason` is the fixed message, as the 503 has it | an enum, and the dashboard maps it to the same two texts |
 | `FindEvidence` is one flat type with a kind | an `adt`; its JSON form in this generator was not read |
 | Scores are text with 30 digits | `f64`: the stores could order equal sums differently, which c6.3 excludes |
 | `Meaning`: `cutBefore` from the chunk's start offset, `cutAfter` from the chunk's own length | both from the string, which the hit does not carry |
 | A repeated hit is ignored (R12) | failing the answer on an index that may repeat one |
+| The analysis route is `/api/v1/find-analyze`, label `find-analyze` | `/api/v1/find/analyze`: its last segment shares the label `analyze` unless the label logic changes |
 | The service is composed inside `Http` | a new constructor argument, which edits four suites that build `Http` |
 
 ## 17. Not covered
@@ -797,14 +816,14 @@ R36 in 9, R37 to R39 in 10, R40 in 11, R41 to R45 in 14.
 | Contract | Held by | Cases |
 |---|---|---|
 | c1.1 new additive operation, both presentations | §1, R38, R41 | W7, T1, J2 |
-| c1.2 `search`, `retrieve`, `capabilities`, CLI, MCP unchanged | §12, R4 | L3, the suites of §12 |
+| c1.2 `search`, `retrieve`, `capabilities`, CLI, MCP unchanged | §12, R4, R5 | L3, the suites of §12 |
 | c1.3 no change in `shared/retrieval-*`; one unit of work a store | §1, R30 | X1, X2, K1 to K15 |
 | c1.4 records, index, preferences, archive default, limits unchanged | §1, R3, R9 | K11, K12 |
 | c2.1 the directive (ruled: one token) | R1 | L1, L2 |
 | c2.2 diagnostics and spans; quoted and colon-less forms | R2 | L2, L3 |
 | c2.3 not a predicate | R3 | L1 |
-| c2.4 `search` refuses the directive | R4 | L3 |
-| c2.5 `analyze`, `complete`, the CLI (ruled: `mode:` last) | R5 | L4 |
+| c2.4 (ruled on 2026-12-05, second ruling: `search` does not change; D4 is removed) | R4 | L3 |
+| c2.5 (ruled on 2026-12-05, second ruling: `analyze` and `complete` do not change; a new route analyses the unified language; the directive's completion is the dashboard's) | R5, R43 | L3, L4, T1, J1 |
 | c3.1 positive, text atom | R6 | P1 |
 | c3.2 search texts | R6 | P1 |
 | c3.3 negated atoms | R6, R8 | P1, K5 |
