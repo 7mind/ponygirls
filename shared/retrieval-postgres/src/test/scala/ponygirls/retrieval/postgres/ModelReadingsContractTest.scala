@@ -4,10 +4,11 @@ import cats.effect.{Deferred,IO}
 import cats.effect.unsafe.implicits.global
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.*
-import java.sql.{Connection,DriverManager,SQLException}
+import java.lang.reflect.{InvocationTargetException,Method,Proxy}
+import java.sql.{Connection,DriverManager,PreparedStatement,SQLException}
 import java.time.OffsetDateTime
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicBoolean,AtomicReference}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -313,6 +314,44 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
     }
     assertEquals(f.hours,List((hour,completed.name,1L,0L,0,0L,"{}")))
     assertEquals(f.unit(_.read(minute,minute+2,2)),List(point(minute,completed,Count(11))))
+  }
+  /** `c`, but `between` runs once, when the first statement that brings a range together (the first with a
+    * `GROUP BY`) has been read and closed: before whatever the store does next on the connection. Where a range
+    * were read in more statements than one, the others would come after `between`. Nothing of the store knows of
+    * it: the store is given a connection. */
+  private def interrupted(c: Connection)(between: () => Unit): Connection = {
+    val waiting=new AtomicBoolean(true)
+    def passed(target: AnyRef,method: Method,arguments: Array[AnyRef]): AnyRef =
+      try method.invoke(target,(if(arguments==null) Array.empty[AnyRef] else arguments)*) catch { case e: InvocationTargetException => throw e.getCause }
+    Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array[Class[?]](classOf[Connection]),(_,method,arguments) => passed(c,method,arguments) match {
+      case statement: PreparedStatement if method.getName=="prepareStatement" && arguments.headOption.exists(_.toString.contains("GROUP BY")) && waiting.get =>
+        Proxy.newProxyInstance(classOf[PreparedStatement].getClassLoader,Array[Class[?]](classOf[PreparedStatement]),(_,of,more) => {
+          val answered=passed(statement,of,more)
+          if(of.getName=="close" && waiting.compareAndSet(true,false)) between()
+          answered
+        })
+      case other => other
+    }).asInstanceOf[Connection]
+  }
+  test("MR: a read answers one state of the store: a minute of another writer that is committed while a range is being read is in none of the answer's numbers, and a histogram's observations are its counts; the next read has it whole") {
+    val f=new Pg
+    f.unit(_.record(first,minute,List(spread(2,400))))
+    val committed=new AtomicBoolean(false)
+    val answered=tx { c =>
+      f.readings.on(interrupted(c) { () => f.unit(_.record(second,minute,List(spread(2,600)))); committed.set(true) }).read(minute,minute+1,1)
+    }
+    assert(committed.get,"the other writer's minute was committed while the range was being read")
+    assertEquals(answered,List(point(minute,waited,Spread(1,400,Vector(0,0,1)))))
+    assertEquals(f.unit(_.read(minute,minute+1,1)),List(point(minute,waited,Spread(2,1000,Vector(0,0,2)))))
+  }
+  test("MR: a settling stores of an hour what one state of its minutes held: a minute of another writer that is committed while the hour is being settled is in none of the hour's numbers, and the hours are read afterwards") {
+    val f=new Pg
+    f.unit(_.record(first,minute,List(spread(2,400))))
+    val committed=new AtomicBoolean(false)
+    tx { c => f.readings.on(interrupted(c) { () => f.unit(_.record(second,minute+1,List(spread(2,600)))); committed.set(true) }).settle(hour) }
+    assert(committed.get,"the other writer's minute was committed while the hour was being settled")
+    assertEquals(f.unit(_.readHours(hour,hour+1,1)),List(point(hour,waited,Spread(1,400,Vector(0,0,1)))))
+    assertEquals(f.hours,List((hour,waited.name,1L,0L,0,400L,"{0,0,1}")))
   }
   test("MR: a record whose minute another transaction of the writer stored in between is a conflict by the table's key, and leaves nothing of its own") {
     val f=new Pg
