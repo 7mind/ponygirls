@@ -66,7 +66,7 @@ Labels:
 | C6 | E2: "no vector" is NULL in `ch_chunks.embedding`. | A marker vector; a table of its own for vectors. | A marker is a magic value; a new table means moving 17.45 million vectors first. |
 | C7 | E2: the vector is cleared in the transaction that deletes the search row, 2,500 rows a transaction. | (a) A later sweep. (b) 10,000 rows a transaction, today's bound. | (a) needs a way to find the rows: `ch_chunks` has no index for it. (b) would write about four times today's WAL a transaction **[I]** (E2.R8). |
 | C8 | E2: the existing rows are cleared by an operator's script, beside the serving release. | (a) The maintenance pass. (b) A rewrite of `ch_chunks`. | (a) would scan 17.45 million rows; in steady state there is nothing to find. (b) locks the table that every search hit reads (`Search.scala:417`). |
-| C9 | E2: an incremental publication that finds a parent's piece without a vector fails `stale-claim` when its parent is no longer published, and `internal` otherwise (E2.R4). | `internal` in both cases. | `internal` ends the worker's process (`Models.scala:621`, `:902`); a replaced parent is a state the switch already handles (`PublicationRules.scala:52-54`). |
+| C9 | E2: an incremental publication that finds a parent's piece without a vector fails `stale-claim` when its parent is no longer published, and `internal` otherwise (E2.R4). | `internal` in both cases. | `internal` ends the worker's run "and with it the server" (`Models.scala:621`, `:901-902`; `Main.scala:114`); a replaced parent is a state the switch already handles (`PublicationRules.scala:52-54`). |
 
 ## 2. What both units rest on
 
@@ -171,8 +171,8 @@ a rebuild's supersession at the head).
   (`:751-770`); P2 writes the chunks with their vectors, read back from the run's embedding parts for every window from
   the step it resumes at (`:782-807`; `Models.scala:502-520`); P3 copies the staged chunks into search rows
   (`:812-842`); then the switch (`:847-880`). A part that P2 does not find is the fault `internal` "accepted window
-  result missing for the publication" (`Models.scala:411`), and `internal` is raised out of the worker
-  (`Models.scala:621`, `:902`).
+  result missing for the publication" (`Models.scala:411`), and `internal` is raised out of the worker: such faults
+  "end the worker run (and with it the server)" (`Models.scala:621`, `:901-902`; `Main.scala:114`).
 - A staged generation of a job that is not `Queued` or `Running` with the staging run is swept
   (`PassageStorage.scala:188-193`; `StorageMaintenance.scala:93-98`). So the retry of a Failed job stages anew and
   replays every window in P2.
@@ -242,7 +242,7 @@ The situations of the unit brief, each by the stored rows that decide it:
 | A job that failed for another reason, after which its source got a newer revision | the same rows | removable | the same |
 | A retried Complete job, a rebuilt job: the earlier run | `ch_jobs.run_id` <> the rows' run | removable | `Database.scala:207`; `ReindexCohort.scala:69` |
 | The same job's new run, unfinished | `state` `Queued` or `Running`, `run_id` = the rows' run | **kept** | readers A, D |
-| A run of another job that holds a reference to the part and has not ended | a reference whose `source_*` columns name the part, and whose own job and run are not ended | **kept**, with the reference | reader B faults `internal` when the part is gone (`IndexCheckpoints.scala:104-107`), and `internal` ends the worker's process (`Models.scala:621`, `:902`) |
+| A run of another job that holds a reference to the part and has not ended | a reference whose `source_*` columns name the part, and whose own job and run are not ended | **kept**, with the reference | reader B faults `internal` when the part is gone (`IndexCheckpoints.scala:104-107`), and `internal` ends the worker's run and with it the server (2.3) |
 | The same, after that run ended | the reference's run has ended | removable, with the reference | P2 |
 | A publication in P0 to P3 | job `Running`, a row of `ch_staged_generations` for the job and run | **kept** | reader D; the job is `Running` until the switch's last statement (`Database.scala:874`) |
 | A publication stopped by a crash or a failure, to be resumed | job `Running` with an ended lease, or `Queued` (a hold, a failure record), `run_id` = the rows' run; a staged row | **kept** | the resumed attempt reads all in phase W (`Models.scala:579-580`) and from its step in P2 (`Database.scala:805`) |
@@ -448,8 +448,10 @@ some are kept. An interruption (a restart, a failed pass) loses nothing: the nex
 an ended run is a miss of its lookup, after which it embeds; the parts and references of runs that have not ended
 are all there (E1.R4); a part stored without a content hash is never taken by it
 (`migrations/027_window_reuse.sql:3-4`); `down-027` finds the part of every reference left (reader J, H) **[I]**.
-*Test:* `WindowReuseTest.scala:370` ("down-027 copies the references of unfinished jobs …") stays green with embedding
-parts of ended runs removed before the script runs.
+*Test:* `WindowReuseTest.scala:370` ("down-027 copies the references of unfinished jobs …"), rewritten for E1.R1 (the
+stopped run now holds references to decisions and its own embedding parts) and extended: with the embedding parts of
+the ended runs removed before the script runs, and with one embedding reference planted as the previous release
+wrote them, the script copies every reference it finds and the run resumes from them.
 
 ### 3.5 What the removal does to the table's files, and what an operator may run
 
@@ -567,7 +569,7 @@ by observing it before the switch or from another source; none is made weaker.
 | `ContextWorkerRecoveryTest.scala:129-158` | no part of the other grouping remains (`:157`) | observed where the publication starts (the case's `publishProblems` hook, `:133-135`); after completion the job has no embedding part |
 | `StoreFailureTest.scala:275`, `:406` | what a Complete job keeps | `(1,0)`: its decision, no embedding part |
 | `OwnerIndexingJobsTest.scala:38-41` (`paid`) | counts of a job's attempts, decisions and embedding parts | the third number of a completed job is 0 |
-| `WindowReuseTest.scala:79-143`, and its PostgreSQL cases at `:231`, `:264`, `:284` | which work a run takes from another | E1.R1 |
+| `WindowReuseTest.scala:79-143`, and its PostgreSQL cases at `:231`, `:264`, `:284`, `:311`, `:342`, `:370` | which work a run takes from another, with the numbers of model calls and the references recorded | E1.R1: decisions as before; no embedding part is taken, so the numbers of embedding requests and of references change |
 | `IncrementalPublicationDifferentialTest.scala:526-538` | the lookup examines a bounded number of rows however many runs reference a checkpoint | the same, for a checkpoint of stage `Annotation` (`:529`) |
 
 Unchanged, because its job has not ended: a corrupt part is "kept for inspection" with its window
@@ -684,7 +686,7 @@ vector, it reads the source's published generation in the same transaction. If t
 attempt fails with a `DomainError` of code `stale-claim`, as it does today when the parent is no longer its
 lineage's latest version (`:47-49`): the failure is recorded against the attempt and the next attempt chooses its
 parent again (`PublicationRules.scala:52-54`). If the parent is still published, it is the fault `internal` "a
-published piece has no vector": I1 is broken, and the worker stops (`Models.scala:621`).
+published piece has no vector": I1 is broken, and the worker's run ends (2.3).
 *Tests:* `VectorRetentionTest`: "an incremental publication whose parent was replaced and cleared fails
 `stale-claim` at its publication stage and its next attempt publishes"; "a published parent's piece without a vector
 is an internal fault". Both plant the NULL by SQL.
@@ -788,6 +790,14 @@ it without a lock on a generation, a source or a job.
 **E2.R11. The script.** `chronicle/scripts/clear-unserved-vectors.sql`, run with psql in autocommit, in the manner of
 the repository's operator scripts (`scripts/down-027-window-reuse.sql:9-12` for the modes and the confirmation;
 **[W]** `scripts/build-036-search-words.sql` for a loop that commits each batch beside a serving release).
+
+- Invocation, as the service's database role; it creates no object:
+
+  ```
+  psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/clear-unserved-vectors.sql        (preflight: reads only)
+  psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name>
+       [-v max_batches=<n>] [-v pause_seconds=<s>] [-v batch_rows=<n>] [-v from_generation=<uuid>] -f …
+  ```
 
 - Variables: `mode` (`preflight`, the default, or `apply`); `apply_irreversible=yes` and `confirm_database=<name>`,
   both required by `apply`; `batch_rows` (default 2,500, at most 10,000); `pause_seconds` (default 5);
@@ -1006,9 +1016,9 @@ E1 otherwise meets nothing of that campaign: checkpoints are no part of it.
 | E2 | section 4 | generations with and without a lineage, staged, published, replaced, with superseded ranges, retired by a rebuild; rows of releases before E2; PostgreSQL 18 with pgvector | `PassageStorage.scala` (`members`, `retireStep`, `retireRangeStep`, the constant of E2.R8, their comments); comments of `PostgresMaintenance.scala`; a migration; `PostgresLifecycle.scala` (the list); `native-image.properties`; `scripts/clear-unserved-vectors.sql`; `nix/pkg/chronicle/source.nix`; `docs/operations.md`; `scripts/upload-bounds.py:2057`; `VectorRetentionTest`, `ClearUnservedVectorsTest` (new), the helper of E2.R3, and cases that read the vector of a piece that is no longer served | `writePieces` and `writeSearchRows` of `PassageStorage.scala`; `Search.scala`, `ArchiveIndex.scala`, `CandidateSql`; `IndexCheckpoints.scala`; the ports and their texts; the memory model; everything under `storage/clickhouse/`; the definition of `ch_search_chunks`; existing migrations and rollback scripts; `shared/` | invariant I1; a retirement of search rows takes the vectors; the script | section 4: the two new suites, `IncrementalPublicationDifferentialTest`, `StorageMaintenanceContract`, `RebuildRetirementTest`, `NativeResourcesTest`, the eval tests | `test.sh backend`, `test.sh eval`; the measurement of E2.R8 |
 
 What an error costs. E1: a condition that is too wide removes a part that a claim still reads, and the publication
-of that job ends the worker with `internal`; one that is too narrow leaves the 103 GiB. E2: a predicate that is too
-wide destroys vectors that only the embedding model can make again, and an incremental publication that needs one
-fails; one that is too narrow leaves the 33 GiB.
+of that job ends the worker's run, and the server with it, with `internal`; one that is too narrow leaves the
+103 GiB. E2: a predicate that is too wide destroys vectors that only the embedding model can make again, and an
+incremental publication that needs one fails; one that is too narrow leaves the 33 GiB.
 
 A unit is complete when `scripts/verify chronicle` builds on its final tree; the coordinator runs it on the line,
 and the unit runs the inner loop of its row and reports the commands with their counts (campaign brief, section 3).
