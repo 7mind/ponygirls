@@ -139,6 +139,17 @@ the masthead at 1440, 1024 and 390 pixels in both themes, live changes on scroll
 and untouched lists, which searches a route keeps (only settled ones), the account
 outlet over a kept list and module-owned sign-out, and no native dialogs. Needs `HAYSTACK_CHROMIUM` and a prior `npm run build`.
 
+## Masthead navigation
+
+`node tests-browser/masthead-nav.mjs` serves the built `web/dist` as the shell checks do (page-routed API responses
+and a routed live socket, no backend) and drives the masthead's navigation at 390 pixels, where it is a strip that
+scrolls sideways. The current entry stands inside the part of the strip that shows after a load of each of the six
+addresses, before and after the Inbox count arrives, and after every navigation (by address, Back and Forward, the
+brand link, a click on an entry of which only an edge shows). The reader's own scrolling of the strip stays. Only the
+strip is scrolled for it: the document keeps its place when the account page is left, and when the count arrives
+while a record's wide table is scrolled sideways. Needs `HAYSTACK_CHROMIUM` and a prior `npm run build`. It also runs
+in `test:browser`.
+
 ## Browse
 
 `node --import ../scripts/register-generated.mjs tests-browser/browse.mjs` starts the selected server
