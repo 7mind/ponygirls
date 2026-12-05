@@ -3,7 +3,9 @@
 Status: **approved by the owner on 2026-12-04 with every recommended option of §8 (D1 to D10) and with the
 mockups as shown; all five units landed on local `main` on 2026-12-05** (the owner lifted the hold of
 2026-12-04 on the same day). §12 lists what landed, what was decided while building, and what was found and
-not changed. Nothing is pushed or deployed; D6's later step (the Haystack CLI and MCP tools) is not started. Base commit of the plan `bcf3ffee9` (main, 2026-12-04).
+not changed; the follow-ups of that list were swept on 2026-12-05 (§13). Nothing of this repository is pushed or
+deployed; D6's later step (the Haystack CLI and MCP tools) is not started. Base commit of the plan `bcf3ffee9`
+(main, 2026-12-04).
 
 Mockups of every interface change (twelve static pages, synthetic data, light theme): Manure artifact
 `651c4cf2992fe9107c58935210bc108a` ("Search unification mockups: Haystack, Manure, Blabber, Chronicle"); a
@@ -374,7 +376,9 @@ On-demand check (not part of verify), run once on the landed commit: the Haystac
 `main` before this work (`9569e70ee`): `retrieve` without a mode on a lexical-only server prints its notice on
 stderr, where `tests/real.acceptance.mjs:51` and `:65` expect an empty stderr.
 
-Found and not changed (for the owner to decide; none was introduced by this work unless it says so):
+Found and not changed (for the owner to decide; none was introduced by this work unless it says so). This is the
+list as it stood when the five units had landed; §13 says what became of each item in the sweep of 2026-12-05 and
+holds the list as it stands now:
 1. The Haystack browser chain grew with H2: the Nix check `haystack-browser` took 290 s before and 352 s after,
    against its 460 s deadline; the dev-shell runner about 360 s of its 420 s bound. Changed afterwards, by the
    owner's decision of 2026-12-05 (inbox Q435): both bounds are sized again by the files' own rule, the check's
@@ -396,13 +400,15 @@ Found and not changed (for the owner to decide; none was introduced by this work
    (the PostgreSQL figures use four dimensions). On PostgreSQL at 20 000 records without a filter the index's
    approximate scan returned 45 hits, so a nearest set held at most 45 records. No test pins that the PostgreSQL
    transaction of a find is read-only.
-9. All four dashboards: at 390 px the shared masthead's navigation scrolls sideways without keeping the current
+9. Haystack, Chronicle and Manure (Blabber's masthead has no navigation strip; "all four dashboards" stood here
+   and was wrong): at 390 px the shared masthead's navigation scrolls sideways without keeping the current
    entry in view. Blabber: the member's room page overflows at 390 px for a room id of the greatest length.
    Chronicle: `activity/Overview.tsx` writes the expression parameter's name as a literal. Manure: a response
    released in the same browser task in which the address changed can render under the new address.
 10. Smaller ones. The dev shell the runners use (`.#chronicle`) has no `pdftotext`, which two Manure browser suites
-    call (`manure/tests/browser/editable.mjs`, `viewers.mjs`); the Nix check has it. Chronicle: no browser test
-    goes Forward, so Forward to an Archive entry that was left within the pause is not exercised; in Search the
+    call (`manure/tests/browser/editable.mjs`, `viewers.mjs`); the Nix check has it. Chronicle: no browser case
+    exercises Forward to an Archive entry that was left within the pause (other cases do go Forward, in `shell.mjs`
+    and `session.mjs`; "no browser test goes Forward" stood here and was wrong); in Search the
     Tab key reaches the List / Cards switch only after the shortcut row. Haystack dashboard, on the base commit
     already: "Include archived" on an empty result is hidden whenever the applied query contains the text
     `archived:`, also inside a quoted text or another term's value.
@@ -448,3 +454,284 @@ follows them; the row is disabled while the field is; the search page's excerpt,
 the decoded text of quoted tokens while the raw spelling is sent; room ids of the greatest length do not overflow
 the search page at 390 px. Found and not changed: the member's room page overflows at 390 px through the
 composer's room chip for such an id.
+
+## 13. The follow-ups sweep (2026-12-05)
+
+The owner asked for the list of §12 ("found and not changed") to be dealt with in one sweep. Each unit had a writer
+in a worktree of its own, an independent reviewer on another model family, one round of corrections and the
+reviewer's check of them. Where a check opened a finding in a correction, the coordinator took the correction out
+again or narrowed the claim (said below where it happened) and read the result itself; there was no further round.
+The sweep's branch was verified at `d4220c8c1` on 2026-12-05: `scripts/verify blabber`, `chronicle`, `manure`,
+`haystack` and `all`, each exit 0 (built there: `manure-native`, 98 suites and 457 cases, and
+`haystack-clickhouse-vm`; the other members reused). A first verification, at `d381ab169`, had passed for Blabber
+(5 members built, `blabber-browser` 147 cases), Chronicle (4 built, `chronicle-browser` 16 cases) and Haystack (12
+built: `haystack-jvm` 87 suites and 1 362 cases, `haystack-clickhouse-jvm` 32 and 444, both native lanes 46 cases,
+the browser chain) and failed for Manure and for `all`, both at one assertion of a check of this work's own unit M1
+(13.2, "Test tooling"). It was not run again for a pass: the cause was shown and the check corrected first. The
+branch with `main` merged in landed on local `main` as `f6cc24c42` at 20:44 UTC, and that tree was verified after
+the landing: all five targets exit 0 (built: `blabber-contract-native` 140 cases, `blabber-contract-suite` 637,
+`chronicle`, `chronicle-account-e2e`; the rest reused). The measurements' documents (13.6) were verified with
+`scripts/verify haystack` at `b796ccb91`: exit 0 (`haystack-browser` built, 20 members reused). The landing of those
+documents and of this section is verified after it; that result is in the Haystack record
+`ponygirls:handoff-task-search-unification`.
+Nothing of this repository is pushed or deployed. In the Baboon repository a branch was pushed and a pull request
+opened, at the owner's request (13.1, item 4).
+
+### 13.1 What became of the list of §12
+
+| Item of §12 | Now | Where |
+|---|---|---|
+| 1. The browser chain's bounds | done before the sweep (inbox Q435) | |
+| 2. The CLI real-server leg, 2 of 12 failing | corrected: the two cases expect the notice on stderr, word for word; the leg passes 12 of 12 | `haystack/cli/tests/real.acceptance.mjs` |
+| 3. `write EPIPE` at the oversized envelope | corrected at its cause in the server (13.2) | `haystack/server/src/main/scala/haystack/http/Http.scala`, `haystack/docs/api.md` |
+| 4. The Baboon codec narrows integers | corrected in Baboon for its nine languages. Pull request 7mind/baboon#116 (https://github.com/7mind/baboon/pull/116) was opened on 2026-12-05 from 23 commits, at the owner's request; by the owner's decision Scala also writes and reads map keys of `u08`, `u16` and `u32` unsigned. Its pre-push run on the developer's host failed in three Kotlin compilations, whose compile daemon ran out of heap under a load of 250, and a control run of those and of the actions that had not started passed on the same commit; when this was written the pull request was open, six of GitHub's eight checks had passed and two were running. It reaches this repository with a Baboon release and a new pin; neither is done | the Baboon repository |
+| 5. A failure answer without the last identity check | corrected for every route that uses the shared helpers and for `/mcp`; not for the legacy logout (13.3) | `Http.scala` |
+| 6. The Haystack dashboard, five things | four corrected (the counter, the foot after a refused cursor, the edits' reading of terms, the gate's white space); the superseded request's 401 is not (13.3) | `haystack/web/src` |
+| 7. The variable nothing reads and `inventory.json` | the sentence and the file are gone; the README of the browser tests describes the runner as it is | `haystack/docs/browsing.md`, `haystack/web/tests-browser` |
+| 8. What was not measured; no pin of the read-only transaction | the pin exists: a case fails when `READ ONLY` is taken out of the statement. The measurements: 13.6 | `PostgresFindTest.scala` |
+| 9. The masthead at 390 px, Blabber's room page, Chronicle's literal, Manure's answer under a new address | all corrected (13.2). The masthead in Haystack, Chronicle and Manure: Blabber has no navigation strip, and "all four" in §12 was wrong | |
+| 10. The dev shell's `pdftotext`, Chronicle's Forward and order of focus, "Include archived" | all done (13.2). Of Forward only the one case was missing: the sentence of §12 that no case goes Forward was wrong | |
+
+### 13.2 The corrections, as they hold now
+
+**Haystack server.**
+- A request body that is refused as too large is read and dropped before the answer, at most four times the limit
+  (12 MiB for the limit of 3 MiB) and within the 30 seconds a body has. The HTTP server (http4s Ember) ends a
+  connection whose request body was not read to its end, and that reset a sender that was still sending. Three
+  refusals are answered at once, the body unread: a declared length beyond that bound; a request that expects
+  `100 Continue`, which Ember never sends, so that its sender is waiting and not sending; a body that is read before
+  an identity is admitted (the legacy `login`). A case on a raw socket pins it: on the base it failed 200 of 200
+  with a declared length of 12 MiB and 110 of 200 with a chunked body.
+- The reading of a body and a handler that waits are each followed by a check of the captured identity, also when
+  they fail: a caller revoked meanwhile is answered `unauthorized` whatever the failure would have said. A check's
+  failure is the answer and no later check replaces it. What the request's head alone refuses (the query, the
+  content type, a declared length that is refused unread, `/mcp`'s `Accept` and protocol version) is answered with
+  no check after it.
+
+**Haystack dashboard.**
+- After a refused continuation cursor (`invalid-cursor`) the foot offers **Search again**, the first page, in place
+  of the same page; while a reload that was refused so stands, **Records changed · Show** is not offered.
+- The counter says "All N records loaded" only when the last page's total is the number loaded; otherwise it keeps
+  both counts ("42 records · 41 loaded").
+- The edits (the shortcuts, a conjoined filter, the `mode:` inserter) read a query's terms from a port of the
+  server's lexer (`tokensOf` and `termsOf` in `query-edit.ts`). An operator and a parenthesised group are terms of
+  their own also where nothing separates them (`a OR(b)`, `"a"OR b`); a name without a value takes the next word or
+  string as its value; a minus begins a term. An edit that removes a term cuts that term and one separator and
+  leaves every other character as typed. A conjoined filter never puts a directive into parentheses: an old Search
+  link whose text held a `mode:` term was migrated to a query the server refuses, which was a defect of H2. A query
+  is blank as the server's `trim` reads it, and the structural gate judges white space as the lexer does. What the
+  dashboard takes for the directive did not change.
+- **Include archived** on an empty result is offered when the applied query passes the gate and the server reads no
+  archive selector in it (`Query.hasArchiveSelector`): it is hidden for `status:archived` and shown for
+  `tag: archived:true`, where `archived:true` is a tag's value.
+- On a record's page a 401 that answers the read of a link's target ends the session; it was shown as "No record
+  has this key". A list that is gone applies no analysis that answers late.
+
+**The masthead's navigation strip (Haystack, Chronicle, Manure).** Where the navigation does not fit it is a strip
+that scrolls sideways. Its current entry is brought into view on four occasions: after a load, when another entry
+becomes current, when a badge or a dot moves the entries behind it, and when the strip's own box changes its size
+(a phone turned). Nothing else moves the strip: a navigation that keeps the entry current leaves it where the
+reader scrolled it. Only the strip's scroll offset is set; `scrollIntoView` moved the document in two states.
+
+**Manure with path-mode hosting** (the owner's choice among pictured candidates, inbox Q449). In a window of
+1100 px and narrower the hosting chip shows its warning icon and the connection pill its dot; the labels stay in
+the document as the controls' names. Before, at 390 px the strip had no width and the document was 440 px wide,
+and at 721 and 800 px the document was 846 px wide. The pictures: Manure artifact
+`1807e2d89414a910494049035e95e3e6`.
+
+**Blabber.** A room id of the greatest length (63 characters) no longer makes any of these wider than its box: the
+composer's room chip in both its states, the open room switcher in windows up to 720 px, the dialogs that name a
+room (Join, Archive, Remove; there the id wraps and is read whole), and the masthead's row, whose switcher button
+now gives way. A label that is cut has the whole id as its `title`.
+
+**Chronicle.** A browser case goes Forward to an Archive entry that was left within the pause of its query field.
+In Search the bar with the counter and the List / Cards switch stands between the query bar and the shortcut row
+in the document, so that Tab follows the screen; the appearance is unchanged (205 of 205 pictures identical by the
+writer's comparison). `activity/Overview.tsx` names the expression's parameter by the router's constant.
+
+**Manure.** An answer is rendered, and acts on the page, only under the route it was asked for (one rule,
+`routeIs` in `app.js`): the lists, the cards, the ranked search, an artifact's page with its files and progress,
+the re-read after an unconfirmed delete, the redirect after a confirmed delete, the grant of an artifact's
+content, and the files' fallback for a folder that does not exist. Under an account page the workspace keeps its
+route, and an answer that arrives then is there when the reader returns; the Search view used to discard it and
+then showed "No matches" for a query that matches, or searched without end.
+
+**Test tooling** (a unit the coordinator added: each of these failed or broke a run during the sweep, and each was
+reproduced with certainty before it was corrected; no assertion or time bound changed, no retry was added).
+- `haystack/web/tests-browser/quick-preview.mjs`: Chromium loads a failed page again by itself (1 s after the
+  failure, then 5 s and 30 s later), and such a load interrupted the leg's own navigation after the preview's
+  restart. The leg now leaves Chromium's error page before it starts the preview again. The same leg takes a port
+  whose companion (the port + 100, where `quick-ui.sh` runs its PostgreSQL) is free as well.
+- `haystack/scripts/test.sh browser` builds the package (`nix build .#haystack`) whose web root its restart leg
+  serves; in a tree whose dashboard was never built by Nix it failed with `ENOENT`.
+- `manure/tests/browser/dashboard-ux.mjs`: the check of the preselected suggestion waits for the `select` event of
+  its own fill before it chooses with the arrows.
+- The dev shell (`.#chronicle`) has `pdftotext`.
+- `manure/tests/browser/search-cards.mjs`, a check of this work's own unit M1 ("an origin recorded for another
+  artifact is none"): it took the fourth card for that other artifact, and the artifact it must differ from can be
+  the fourth card, because the catalogue orders artifacts created within one second by their ids. Shown: 1 of 13
+  runs of the unchanged check failed so, with the fourth card printed as that artifact, and the check fails
+  whenever the two are made the same. It now takes a card that is another artifact; the assertion is unchanged.
+  Any verification of Manure since unit M1 landed could fail at it.
+- `haystack/server/README.md` gives the transport suite's 46 cases (it said 42 at three places).
+
+### 13.3 Not corrected, with the reason
+
+- **A superseded request's 401 in the Haystack dashboard** (the first thing of item 6). Two attempts each opened
+  another defect, so the five places are as they were before the sweep. Testing for the 401 before the
+  supersession made a late 401 of a replaced account's request end the other account's session; retiring the old
+  session's requests at `account:changed` made a late analysis apply an unvalidated draft, and made a valid answer
+  read "request belongs to a superseded session" when the same account is confirmed again. A correction has to
+  satisfy three things together: a 401 ends the session its request was made under and no other; the workspace's
+  handlers are retired when the account changes, not when the new identity is verified; a confirmation of the same
+  account reloads what was in flight. That is a design of what the workspace does when the account in the document
+  changes.
+- **The legacy logout of Haystack** answers a failure with no identity check after it. Its transaction refuses by
+  its own checks, and a check after such a refusal could replace a 401 with a 503. A correction has to keep the
+  transaction's own refusal and check an operational failure.
+
+### 13.4 Decided while building, by the coordinator (the owner may overrule)
+
+- Haystack server: the factor four of the bound of a refused body is a judgement, not a measurement.
+- The masthead's strip follows the current entry, not the address. "After every navigation" was tried: a
+  transcript of Chronicle rewrites the address while the reader scrolls, and the strip then moved back under the
+  reader's hand.
+- Blabber, the masthead's row: in a band of window widths as wide as the row's right padding (16 px for each id;
+  761 to 776 px for `release-coordination`) a label that was whole, because the row's last control stood inside
+  that padding, is now cut by up to 16 px. It is a commit of its own (`924bf07de`).
+- Haystack dashboard: two complete operands written without a space (`"x"archived:true`) are still one term to the
+  edits, as before; the reviewer counted it against the point. A query whose tag's value is shaped like a keyword
+  (`tag: OR`) gets no offer of **Include archived**, because the structural gate refuses such a query, as
+  `haystack/docs/query.md` says.
+- Manure: a ranked query whose answer was refused for the route waits for Search again ("Not searched"). The
+  dashboard calls the model only on Search or Refresh; a mark that asked again on return was built and taken out.
+- Manure with path-mode hosting: the rule is bound to path-mode hosting, as the owner's answer says. The same chip
+  labelled "Isolation unknown" (a failed read of the capabilities) is not covered, see 13.5.
+- Two writers' final runs of a whole part failed once each, in checks their units did not touch (the preview leg;
+  Manure's check of the preselected suggestion). Neither was run again for a pass; both causes are corrected under
+  "Test tooling".
+- The landing. The sweep was verified on its branch, then `main`, which other sessions had moved meanwhile, was
+  merged into it and the result landed; the landed tree was verified after the landing and not before it, because
+  `main` moved faster than a verification runs.
+
+### 13.5 Found and not changed (the list as it stands; for the owner to decide)
+
+Haystack server and deployment:
+1. The legacy logout, 13.3.
+2. Refusals that precede the body other than `too-large` (a wrong credential, another content type; inferred for
+   the rate limit and the version) leave the body unread, and a sender in mid-body is reset.
+3. The proxy's limit for Haystack's `/api/` is `client_max_body_size 2m` (`nix/hm/agentic-services-server.nix`),
+   below the server's 3 MiB: a document between the two is refused by nginx, not by the server. Read, not run.
+4. Chronicle, Manure, Blabber and the shared account plane answer a failure that follows a wait without a last
+   identity check, as Haystack did. From a reading; four of its citations were read again.
+5. The transport suite's reverse-proxy fixture throws `ERR_HTTP_HEADERS_SENT` when a reset follows the answer's
+   head. A scheduler whose timers fire on demand exists twice in test sources (`AccountPlaneContract.scala`,
+   `RefusedBodyHttpTest.scala`).
+
+Haystack dashboard:
+6. The superseded request's 401, 13.3. Related, on the base already: a close of the earlier account's live socket
+   with code 4401 between `account:changed` and the answer of `whoami` ends the other account's session.
+7. The retry of an uncertain write shows a 401 as "Replay did not complete: not authenticated", and nothing takes
+   it for the session's end. A 401 of the profile request is read as "not an administrator".
+8. Two complete operands written without a space are one term to the edits (13.4). The cards' idle test and the
+   text of the empty result test a blank query with `trim()` at five places.
+
+Mastheads and narrow windows:
+9. Manure, the chip "Isolation unknown" under either hosting: the document is 434 px wide in a window of 390 px
+   (the strip has no width) and 840 px wide at 721 and 800 px. The rule of path-mode hosting would cover it with
+   one more word in its selector.
+10. Manure, a user name of the greatest width (32 characters, shown up to 240 px): the masthead is wider than a
+    window of 721 or 800 px under either hosting (the document is 875 px wide with subdomain hosting, and 823 px
+    with path-mode hosting after the change, 1026 px before it).
+11. Manure: the connection pill has no tooltip, so as a dot it shows its state by its colour and in its popover
+    only. At 360 px with an applied expression the document is 375 px wide (cause not looked for).
+12. The strip of all three dashboards scrolls vertically by 1 px where it scrolls sideways. A font that arrives
+    after the strip is rendered is not followed (not reproduced). Chronicle's theme warning leaves the strip
+    60 px at 390 px.
+13. Blabber: the open room switcher overflows the document at 721 to 869 px for an id of the greatest length (a
+    bound there needs the brand's rendered width as a constant); with a classic scrollbar the open menu leaves the
+    document 7 px too wide; the chip of an unavailable room overflows at 320 px; the masthead's row without a
+    current room overflows below 316 px.
+14. Chronicle: `.search-bar::before{display:none}` in `search.css` matches nothing.
+
+Manure dashboard:
+15. The same tags in another order are two routes. The metadata re-read after an unconfirmed update is dropped
+    under an account page and made again on return. The files' fallback overwrites an expression that was changed
+    in the artifact's address in the very task of the release. A tab opened by an Open link is not sent to the
+    content if the reader left before the grant came. A 401 replaces any address.
+16. The list's notice of an unconfirmed delete is seen only if the re-read answers after the list has loaded, and
+    never when the reader was on another artifact's page.
+17. After a ranked query's answer was refused, the notice reads "Press Search to run retrieval. No model query has
+    been sent."; one was sent. The same notice stands on the base wherever a ranked list's results are not held.
+18. The query field builds its suggestions again on every `select` event, and the browser sends one a frame after
+    the dashboard's own `setSelectionRange` when a suggestion is inserted anywhere but at the end of the text. Two
+    keys within one frame (Enter, then an arrow) lose the arrow's choice; a press with the pointer moving on within
+    the frame leaves the highlight on another suggestion than the one under the pointer until the pointer moves.
+
+Test tooling:
+19. Between the preview leg's release of its two ports and `quick-ui.sh`'s own test of them another process can
+    take either. A direct run of `haystack/scripts/test-browser.sh` without `HAYSTACK_PROXY_CONFIG_FILE` still
+    needs the package built first.
+
+Retrieval and indexing, beside the three findings of 13.6 (from the measurement unit's report):
+20. On PostgreSQL the index's bounded count, which decides between the exact and the approximate scan, reads every
+    vector in the scope (0.26 to 0.32 s for 50 000 chunks of 768 dimensions).
+21. Workers that publish side by side mostly find nothing to claim: 60 530 empty rounds for 20 000 publications
+    with 32 workers in the measurement's loader. In the product a worker that gets nothing sleeps and asks again.
+
+Baboon's test setup (its repository):
+22. `test/conv-test-kt/gradle.properties` and its KMP sibling ask for a Kotlin compile daemon of 2 GiB
+    (`kotlin.daemon.jvm.options`); every daemon that served them ran with 512 MB, and under a load of 250 one ran
+    out of heap in three compilations of the pre-push run (13.1, item 4).
+
+### 13.6 The measurements of item 8
+
+Taken on 2026-12-05 at commit `cff132175`, with synthetic vectors of 768 dimensions (the deployed dimension), on
+servers the measurement owned, on the shared and loaded host; no vectors made by a model were used. The figures with
+their conditions, and what was not measured, are in `haystack/server/README.md`: "The unified search on PostgreSQL"
+and, under "Storage on ClickHouse", "The unified search". The same items and queries on both stores (five chunks an
+item); medians in milliseconds, a page of 20 records. The ClickHouse stores of 5 000 and 20 000 items were
+published by the index's own calls and not by the worker (a store so published answered as the worker-published
+one at 1 000 items, by what the probe prints):
+
+| Query | PostgreSQL, 1 000 | PostgreSQL, 20 000 | ClickHouse, 1 000 | ClickHouse, 5 000 | ClickHouse, 20 000 |
+|---|---|---|---|---|---|
+| attributes only (`tag:t7 AND status:actual`) | 1.5 | 16.4 | 56.0 | 135 | 541 |
+| lexical (`mode:lexical word123`) | 7.1 | 118 | 84.0 | 270 | 934 |
+| hybrid (`word123`) | 102 | 810 | 204 | 502 | 1 643 |
+| hybrid with a context the index cannot filter (`word123 tag:t7`), with evidence | 1 362 | 7 578 | 870 | 2 867 | 7 658 |
+| eight such search texts, with evidence | 21 609 | 55 887 | 6 998 | 18 693 | 55 006 |
+
+The figures of §12 and of the earlier sections of that README were taken with four dimensions; the 20 000 items on
+ClickHouse were not measured with four.
+
+Three findings came out of the measurements. By the owner's decision of 2026-12-05 they are handed to the session
+that works on the embedding models and on the shared retrieval code, and nothing was changed for them here. Each has
+a Haystack record with its conditions, its figures, its reproduction and the corrections that can be seen; the
+reports, the tables, the SQL reproductions and the harness are the Manure artifact
+`7c113f86688ae83d070e38598a9e1bf7`.
+
+1. **A nearest set can come back short, or full and not the nearest** (PostgreSQL; record
+   `ponygirls:fact-pgvector-identical-vectors-short-or-wrong-nearest-set`). Where many published chunks share one
+   vector (each tag of a record is a chunk of its own, and equal texts have equal vectors) and a query's scope holds
+   more than 20 000 published chunks, the approximate scan can return one such group's rows and no others. Observed
+   through `find`, in stores of 20 000 records published by one worker: 50 records and `total` 50 where the nearest
+   100 are those 50 and 50 others (a tag on 1 000 records, 950 of them archived afterwards); and, where three of an
+   item's five chunks are tags, 100 records for the text of a tag on 400 records, each scored by a chunk that is not
+   that tag's, two of them among the exact nearest 100, while 267 records in scope have a chunk at distance 0.
+   Nothing in the answer tells the caller. With the tag on 300 records every scan came back full. The 45 hits of
+   §12's item 8 were a property of that measurement's four-dimensional vectors and not of the dimension. Why a group
+   closes is inferred from pgvector's sources; the graph was not read.
+2. **From the sixth execution of the index's page statement in one find, a page cost about seven times more**
+   (PostgreSQL, 1 000 records, 768 dimensions; record
+   `ponygirls:pitfall-pgvector-text-parameter-cast-generic-plan-slow-page`): 48 to 55 ms, then 336 to 409 ms. The
+   later executions are planned by a generic plan, in which the cast of the query vector from its text runs for
+   every row of the scope. A find meets it when it reads more than five pages: a context the index cannot filter,
+   or several search texts (21.6 s for the eight texts above, against 7.0 s on ClickHouse). At 20 000 records it was
+   not met. The statement is the shared adapter's.
+3. **The largest find took 53 to 57 s at 20 000 items** (record
+   `ponygirls:fact-haystack-find-worst-case-cost-at-20000-records`): eight search texts with a context the index
+   cannot filter read 80 pages, the most a find reads. On ClickHouse the five calls took 52.9 to 56.7 s from call to
+   answer, where a read later than 60 s after the unit's opening read fails; on PostgreSQL 55.9 s (the median of
+   five). None failed. The bound of eight search texts is the specification's (D5); with ten pages a text it sets
+   this cost.
