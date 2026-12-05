@@ -63,3 +63,12 @@ object StoreRefusal:
       * not; `RootBindingStore.migrate`: "After a call that was refused every reader finds what it found before";
       * `RootMigrationStore`: "A failure of the store itself is raised as the store's own failure." */
     case PartlyThere extends Reason("store-partly-there")
+    /** The two rows of the store that say which payload root it belongs to, the binding's and the receipt's of a
+      * root-identity migration, are not what the start of this process accepted: a migration began or ended since,
+      * or the binding was replaced. It is the fence of a store that shows no connected client. `RootMigrationStore`:
+      * "once a receipt exists, no unit of work that may write, of [[manure.Metadata]] or of [[manure.SearchStore]],
+      * takes effect for a process whose start observed the store without that receipt; such a unit fails
+      * `root-binding-changed`, and its process ends." The unit wrote nothing. A start's unit of the binding fails so
+      * as well where the receipt is no longer the one that start observed: the start ends, and the next one
+      * observes anew. */
+    case RootBindingChanged extends Reason("root-binding-changed")
