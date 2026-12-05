@@ -30,14 +30,15 @@ final class PostgresAccountUnits(private[chronicle] val db: Database) extends Ac
   def write[A](work: AccountUnit => A): A = db.transaction(c => work(joined(c)))
   def read[A](work: AccountReading => A): A = db.transaction(c => work(new PostgresAccountUnits.Reading(c)))
   /** The unit of the transaction its caller runs on `c`: for the PostgreSQL code that judges a credential inside a
-    * transaction of its own (the run authority, an owner's mutation until those have their port). No member of the
-    * port. Nothing is committed, rolled back or closed here. */
+    * transaction of its own (the run authority, until it has its port). No member of the port. Nothing is committed,
+    * rolled back or closed here. */
   private[chronicle] def joined(c: Connection): AccountUnit = new PostgresAccountUnits.Joined(c,db.profiles.preferred.profile)
   /** The view of a unit that only reads, on the transaction its caller runs on `c`: the view that [[read]] gives its
     * work, which has no call that writes or excludes whatever it is tested for. For the PostgreSQL adapter of a port
     * that has a credential judged inside the transaction of one of its reads (the raw store's reads of a browser
-    * session, PostgresRawStore). Its statements are those of the same reads in a unit that may write. No member of
-    * the port. Nothing is committed, rolled back or closed here. */
+    * session, PostgresRawStore; a plan and a rebuild's status of the owner's mutations, PostgresOwnerMutations). Its
+    * statements are those of the same reads in a unit that may write. No member of the port. Nothing is committed,
+    * rolled back or closed here. */
   private[chronicle] def reading(c: Connection): AccountReading = new PostgresAccountUnits.Reading(c)
 }
 private object PostgresAccountUnits {
@@ -55,7 +56,7 @@ private object PostgresAccountUnits {
     },(_,fingerprints) => fingerprints,ChronicleAccounts.rules)
   }
   /** The projection row's plain reads on the connection of a unit: the same three statements for both views. */
-  private sealed abstract class Projection(c: Connection) extends AccountReading {
+  private[chronicle] sealed abstract class Projection(c: Connection) extends AccountReading {
     def enabled(user: String): Boolean = Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? AND enabled",user)(_ => true).nonEmpty
     def login(user: String): Option[String] = Sql.one(c,"SELECT login FROM ch_users WHERE id=? AND enabled",user)(_.getString(1))
     def credential(user: String): Option[String] = Sql.one(c,"SELECT credential FROM ch_users WHERE id=? AND enabled",user)(_.getString(1))
@@ -65,8 +66,9 @@ private object PostgresAccountUnits {
   private final class Reading(c: Connection) extends Projection(c) {
     val accounts: AccountReads = library.reads(c)
   }
-  /** The unit of a transaction that may write. `profile`: the target of a new account's owner. */
-  private final class Joined(c: Connection,profile: => String) extends Projection(c) with AccountUnit {
+  /** The unit of a transaction that may write. `profile`: the target of a new account's owner. The unit of an
+    * owner's mutations is this unit with the owner's part (PostgresOwnerMutations). */
+  private[chronicle] class Joined(c: Connection,profile: => String) extends Projection(c) with AccountUnit {
     val accounts: AccountStore = SharedAccountStorage.store(c,identity,ChronicleAccounts.rules,AccountEffects.none)
     def shared(user: String): Boolean = Sql.one(c,"SELECT id FROM ch_users WHERE id=? AND enabled FOR SHARE",user)(_.getString(1)).nonEmpty
     def mutex(owner: String): Unit = Sql.lock(c,s"mutation:$owner")

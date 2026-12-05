@@ -598,8 +598,10 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def purge(id: UUID): Unit = later("OwnerMutations", "A5")
   def accounts: AccountUnits = later("the account units", "A5")
   def auth(declared: Config): Auth = later("the account units", "A5")
-  def mint(auth: Auth, session: Identity, name: String, scopes: List[Scope]): TokenResult = later("OwnerMutations", "A5")
-  def revoke(auth: Auth, session: Identity, token: UUID): Unit = later("OwnerMutations", "A5")
+  def auth(declared: Config, jobs: JobBudget): Auth = later("the account units", "A5")
+  def mutations: OwnerMutations = later("OwnerMutations", "A5")
+  def receipts(owner: String): Int = later("OwnerMutations", "A5")
+  def endInvitation(invitation: UUID): Unit = later("OwnerMutations", "A5")
   // Uploads (A6).
   def uploads(config: Config, policy: UploadPolicy): UploadStore = later("UploadStore", "A6")
   def raws(windowBytes: Int): RawStore = later("RawStore", "A6")
