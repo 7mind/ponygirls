@@ -67,15 +67,19 @@ request body was not read to its end. It reads at most 12 MiB of the body in all
 (and one byte more, which says that the body goes on; what the HTTP server has
 already read into its buffer when the reading stops, at most one piece of its
 reading, is not counted). It stops at the body's end, at that bound, 30 seconds
-after it began to read the body, or when the read fails, and then refuses the
-request as `too-large`, after the check of the caller's identity that follows the
-reading of a body. The refusal is given at once, with the body unread, in three
-cases: the declared length is beyond the 12 MiB; the request declares a length
-beyond the limit and expects `100 Continue`, an interim response that the server
-never sends; the body is read before an identity is admitted (the legacy `login`),
-where a body without a declared length is read until it passes the limit and no
-further. In these three cases, and whenever the reading stopped before the body's
-end, the connection may end under a sender that is still sending.
+after it began to read the body, or when the read fails. The check of the caller's
+identity that follows the reading of a body comes then, and the answer is
+`too-large` only if that check succeeds: a caller revoked meanwhile is answered
+`unauthorized`, and when the check itself fails, its failure is the answer
+(`unavailable` when the account store is away). The refusal is given at once, with
+the body unread, in three cases: the declared length is beyond the 12 MiB; the
+request declares a length beyond the limit and expects `100 Continue`, an interim
+response that the server never sends; the body is read before an identity is
+admitted (the legacy `login`) and its declared length is beyond the limit. A body
+without a declared length that is read before an identity is admitted is read
+until the first byte beyond the limit and no further, and then refused. In these
+three cases, and whenever the reading stopped before the body's end, the connection
+may end under a sender that is still sending.
 
 `unavailable` (503) may succeed later and is to be sent again, a write under
 its request id: the store was away, or did not finish in time (PostgreSQL's
