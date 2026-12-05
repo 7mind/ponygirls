@@ -136,26 +136,35 @@ model; a service without one has no such control. "Embedding" is chosen at first
   "Calls" to All. A purpose outside a role's set is no answer of version 1 and is refused as another shape.
 - The tiles are Calls, **Tokens**, Median, 95th percentile, Failed, Busiest minute. Tokens is the sum of the input and
   output tokens, whole below a million and in millions with one decimal from there ("136.1 M"), with "input and
-  output · N per call on average".
+  output · N per completed call on average".
 - Latency and Failures are of that role's calls. Throughput is **tokens per second**, one series "Input and output
   tokens". "Waiting to be embedded" is the index's and does not change.
 - **What the tokens are.** An answer's `inputTokens` and `outputTokens` are what the provider reported for completed
-  calls, and `usageCalls` is how many completed calls reported their input tokens (`shared/model-http/README.md`;
-  `CallMeasure` in `shared/retrieval-core`). So "per call on average" divides the tokens by
-  `usageCalls`, not by the calls that ended: a failed call, and a completed one that reported nothing, is in no sum
-  and in no average. Where fewer calls reported than completed, the note says ", of N calls that reported them";
-  where none did, the tile shows "–", "no call reported its tokens", and Throughput reads "No call reported its
-  tokens in this range." Tokens per second is the tokens reported in a point over the seconds recorded in it; a point
-  in which calls completed and none reported has no value (the area breaks, "Data" shows "–"), since not known is
-  not zero.
+  calls, and `usageCalls` is the completed calls that reported their tokens (`shared/model-http/README.md`). A
+  failed call, and a completed one that reported nothing, is in no sum and in no average.
+- **An average names what it divides by.** "per completed call on average" where every completed call reported (as
+  for texts, on every page); "per reporting call on average" where fewer reported than completed. Then Throughput's
+  legend reads "Input and output tokens of the calls that reported their tokens". The "Data" of Throughput always
+  has the column "Calls that reported" beside "Calls".
+- **Token figures are decided by what was counted of tokens, never by the count of completed calls** (a call that
+  ends while the server's recorder is drained can have its numbers in two minutes). The tile shows the sum wherever
+  tokens were reported; "–", "no call reported its tokens" where calls completed and nothing was reported; "–", "no
+  completed calls" where calls ended and none completed (the same for texts); "0", "nothing was sent" only for a
+  range without calls. A point of Throughput is the tokens reported in it over the seconds recorded in it; it has no
+  value (the area breaks, "Data" shows "–") only where calls completed, none reported and no token is there, since
+  not known is not zero; without a completed call and without a token it is 0. Where no call of the range reported,
+  Throughput reads "No call reported its tokens in this range."
 - A range in which no annotation call was made (the answer has no entry of the role) is a range without calls: "0",
   "0 nothing was sent", four "– no calls", and three charts that say so.
-- The choice stays over a refresh and over another range. A summary that no longer has the annotation model returns
-  the view to the embedding model.
+- The choice stays over a refresh and over another range. A summary that shows "Performance" without the annotation
+  model returns the view to the embedding model; a summary that shows no "Performance" (no embedding service, or a
+  read that failed) leaves the reader's choice as it is.
 
 **The tile "Busiest minute".** `range.busiest.calls` is the calls of one minute. For 1 h and 24 h the note is that
 minute; for 7 d and 30 d the answer knows the hour that held it: "in the hour from <time> UTC". "· at most N in
-flight" follows only where the entry has `inFlightMax` (one purpose); with "All" the note is the time alone. None
+flight" follows only where the entry has `inFlightMax` (one purpose). With "All" of a role that has two purposes
+the note is the time alone; a role of which one purpose has readings has no entry of all, and "All" is then that
+purpose's entry, with its number in flight. One call is "1 call". None
 for a range that has calls is shown as "–", "not known"; a busiest minute of no call (`calls: 0`) is no answer of
 version 1 and is refused as another shape.
 
@@ -175,8 +184,10 @@ No page of the confirmed mockups draws these; they are this unit's proposals for
 - One recorded point between two gaps: a marker in every chart (a line or an area has nothing to join it with).
 - The four notices of a failed read, of another version and of a session that is no longer authorized.
 - With "Annotation": "Annotation" or "MCP test" pressed in "Calls" (the page draws All); a range without annotation
-  calls; a sum of tokens below a million; calls that reported no tokens (the note's ", of N calls that reported
-  them", "no call reported its tokens", a point without a value, "No call reported its tokens in this range.").
+  calls; a sum of tokens below a million; calls that reported no tokens ("per reporting call on average", the
+  legend's "of the calls that reported their tokens", "no call reported its tokens", a point without a value, "No
+  call reported its tokens in this range."); the column "Calls that reported" of Throughput's "Data".
+- "–", "no completed calls" in the tile of texts or tokens for a range whose calls all failed.
 - An annotation model beside "Not configured" (no embedding service): its card, and no "Performance".
 - The 30-day range (labels at every fifth day); a busiest minute known by its hour; "not known".
 - The toasts of "Copy": "Copied the <what>." and "The <what> could not be copied: the clipboard is not available."
@@ -204,6 +215,8 @@ the view works under `style-src 'self'`.
   that reaches the largest value, whole for counts. **Time labels** stand at round times of the UTC clock and are
   thinned where they would be closer than 64 px.
 - **"Data"** under each chart is its numbers as a table, newest first, built while it is open.
+- **A count** is a whole number of zero or more as the browser reads it; one above 2^53 − 1 is shown as the nearest
+  number a browser holds.
 
 ## Refresh and cost
 
@@ -253,15 +266,17 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
   63 distances, read from the mockups' pages by the measure that reads the module's (`measureDistances` in
   `dev/mock/extract.js`). Every scenario keeps the mockups' three distances at every width: 12 px between two blocks
   of a part, 32 px above a part's head, 24 px (routed) or 48 px (embedded) under the page head.
-- **Different on purpose**, named in `export.mjs` with the items each changes (24 in all):
+- **Different on purpose**, named in `export.mjs` with the items each changes (29 in all):
+  - "per completed call on average" for "per call on average" (5 pages): the tile beside it counts every call that
+    ended, while texts and tokens are of completed calls. On page 7 the note then has three lines and the row of
+    tiles is a line higher than drawn (136 px for 118);
   - "HTTP error" for the mockups' "HTTP 5xx" (6 pages);
-  - on page 7, "8,945 per call on average" for "8,853": the mockups divide the tokens by all calls of the range,
-    failed ones too; an answer's tokens are of the completed calls that reported them (1);
+  - on page 7, 8,945 for 8,853 in that note: the mockups divide the tokens by all calls of the range, failed ones
+    too; an answer's tokens are of the completed calls that reported them (1);
   - the hold's Identity row, "another model since <time>" for "matched until … · checked … ago" (1), which makes that
     row two lines;
   - no "In use since" on the Annotation card (3 pages);
-  - no number in flight with Calls "All" (3 pages), which makes the tiles of pages 1 and 2 a line lower (101 px for
-    118);
+  - no number in flight with Calls "All" (3 pages);
   - "in the hour from Dec 2 10:00 UTC" for a minute of a 7-day range (1);
   - five of the sixteen value scales, whose tops follow the rule and are lower than the mockups' written ones;
   - the open "Data" has all 168 rows where the mockups draw 8 (the first 8 are compared).

@@ -40,6 +40,10 @@ const DIFFERENT_ON_PURPOSE = [
     }
   },
   {
+    name: 'per-completed-call', what: 'an average names what it divides by, "per completed call on average": the tile beside it counts every call that ended, while texts and tokens are of completed calls',
+    apply(items) { let count = 0; for (const item of items) if (item.kind === 'tile-note' && item.text.endsWith(' per call on average')) { item.text = item.text.replace(/ per call on average$/, ' per completed call on average'); count++; } return count; }
+  },
+  {
     name: 'hold-identity', what: 'version 1 of the answer has no time of the last check and of the last match during a hold: the card\'s row reads "another model since <time>"',
     apply: items => text(items, 'detail', 'matched until 11:47 UTC · checked 8 s ago', 'another model since 2026-12-05 11:48 UTC')
   },

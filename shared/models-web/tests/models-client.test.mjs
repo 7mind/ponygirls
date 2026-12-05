@@ -311,14 +311,14 @@ test('"Calls" chooses the entry: `all`, a purpose, the role\'s only entry where 
 test('the tiles of a range with calls: the mockups\' figures; the number in flight only where the entry has one', () => {
   const day = describeHistory(CHRONICLE.history['24h'], ALL, 'chronicle');
   assert.deepEqual(day.tiles.map(tile => [tile.label, tile.value, tile.unit, tile.note]), [
-    ['Calls', '37,511', null, 'documents and queries'], ['Texts', '408,786', null, '10.9 per call on average'], ['Median', '39', 'ms', 'per call, over the range'],
+    ['Calls', '37,511', null, 'documents and queries'], ['Texts', '408,786', null, '10.9 per completed call on average'], ['Median', '39', 'ms', 'per call, over the range'],
     ['95th percentile', '210', 'ms', 'per call, over the range'], ['Failed', '0.21', '%', '78 of 37,511 calls'], ['Busiest minute', '65', 'calls', 'Dec 5 10:47 UTC']
   ]);
   assert.equal(day.span, 'From 2026-12-04 14:00 to 2026-12-05 14:00 UTC.');
   assert.equal(day.foot, 'Measured by this service at its own client: a time includes the network and the wait for a free slot. One point is 5 minutes.');
   const hour = describeHistory(HAYSTACK.history['1h'], { role: 'embedding', purpose: 'queries' }, 'haystack');
   assert.deepEqual(hour.tiles.map(tile => [tile.label, tile.value, tile.unit, tile.note]), [
-    ['Calls', '194', null, 'queries'], ['Texts', '194', null, '1.0 per call on average'], ['Median', '21', 'ms', 'per call, over the range'],
+    ['Calls', '194', null, 'queries'], ['Texts', '194', null, '1.0 per completed call on average'], ['Median', '21', 'ms', 'per call, over the range'],
     ['95th percentile', '45', 'ms', 'per call, over the range'], ['Failed', '0', '%', '0 of 194 calls'], ['Busiest minute', '7', 'calls', 'Dec 5 13:22 UTC · at most 2 in flight']
   ]);
   assert.equal(hour.span, 'From 2026-12-05 13:00 to 14:00 UTC.');
@@ -354,6 +354,7 @@ test('a busiest minute is of at least one call and of its range\'s unit: a minut
 // The annotation model's calls (the mockups' page 7)
 
 const OF_ANNOTATION = { role: 'annotation', purpose: 'all' };
+const PURPOSE_NOTES = { 'embedding/all': 'documents and queries', 'annotation/all': 'annotation and MCP test', 'annotation/annotation': 'annotation', 'annotation/mcp-test': 'MCP test' };
 const tilesAs = described => described.tiles.map(tile => [tile.label, tile.value, tile.unit, tile.note]);
 test('the annotation model\'s calls: tokens where an embedding call has texts, summed of input and output; the two purposes; the index as it is', () => {
   const answer = ANNOTATION.history['24h'], all = entryOf(answer, 'annotation', 'all');
@@ -362,19 +363,19 @@ test('the annotation model\'s calls: tokens where an embedding call has texts, s
   // 136,050,581 tokens; every completed call reported its tokens, so the average is over the 15,210 completed calls
   // (8,944.8), not over the 15,368 that ended, of which 158 failed and sent no report.
   assert.deepEqual(tilesAs(day), [
-    ['Calls', '15,368', null, 'annotation and MCP test'], ['Tokens', '136.1', 'M', 'input and output · 8,945 per call on average'], ['Median', '3,402', 'ms', 'per call, over the range'],
+    ['Calls', '15,368', null, 'annotation and MCP test'], ['Tokens', '136.1', 'M', 'input and output · 8,945 per completed call on average'], ['Median', '3,402', 'ms', 'per call, over the range'],
     ['95th percentile', '8,940', 'ms', 'per call, over the range'], ['Failed', '1.03', '%', '158 of 15,368 calls'], ['Busiest minute', '21', 'calls', 'Dec 4 14:22 UTC']
   ]);
   assert.deepEqual(tilesAs(describeHistory(answer, { role: 'annotation', purpose: 'annotation' }, 'chronicle')).filter((_, index) => [0, 1, 5].includes(index)),
-    [['Calls', '14,485', null, 'annotation'], ['Tokens', '127.9', 'M', 'input and output · 8,926 per call on average'], ['Busiest minute', '20', 'calls', 'Dec 4 14:22 UTC · at most 4 in flight']]);
+    [['Calls', '14,485', null, 'annotation'], ['Tokens', '127.9', 'M', 'input and output · 8,926 per completed call on average'], ['Busiest minute', '20', 'calls', 'Dec 4 14:22 UTC · at most 4 in flight']]);
   assert.deepEqual(tilesAs(describeHistory(answer, { role: 'annotation', purpose: 'mcp-test' }, 'chronicle')).filter((_, index) => [0, 1, 5].includes(index)),
-    [['Calls', '883', null, 'MCP test'], ['Tokens', '8.2', 'M', 'input and output · 9,245 per call on average'], ['Busiest minute', '1', 'calls', 'Dec 4 14:22 UTC · at most 1 in flight']]);
+    [['Calls', '883', null, 'MCP test'], ['Tokens', '8.2', 'M', 'input and output · 9,245 per completed call on average'], ['Busiest minute', '1', 'call', 'Dec 4 14:22 UTC · at most 1 in flight']]);
   // Throughput is tokens a second, input and output together, of each point's recorded seconds.
   const throughput = chartOf(day, 'throughput');
   assert.deepEqual([throughput.unit, throughput.legend, throughput.label, throughput.table.columns],
-    ['tokens per second', [{ sample: 'area', label: 'Input and output tokens' }], 'Throughput in tokens per second, input and output together. The same figures are in the table Data below.', ['5 minutes from', 'Calls', 'Tokens', 'Tokens per second']]);
+    ['tokens per second', [{ sample: 'area', label: 'Input and output tokens' }], 'Throughput in tokens per second, input and output together. The same figures are in the table Data below.', ['5 minutes from', 'Calls', 'Calls that reported', 'Tokens', 'Tokens per second']]);
   assert.equal(throughput.series[0].values[7], (all.inputTokens[7] + all.outputTokens[7]) / 300);
-  assert.deepEqual(throughput.table.rows()[287 - 7].cells.slice(1), [formatCount(all.inputTokens[7] + all.outputTokens[7]), formatRate((all.inputTokens[7] + all.outputTokens[7]) / 300)]);
+  assert.deepEqual(throughput.table.rows()[287 - 7].cells.slice(1), [formatCount(all.usageCalls[7]), formatCount(all.inputTokens[7] + all.outputTokens[7]), formatRate((all.inputTokens[7] + all.outputTokens[7]) / 300)]);
   // Latency and Failures are of this role's calls; what waits is the index's, whatever is chosen.
   assert.equal(chartOf(day, 'latency').series[2].values[0], all.total.p50[0] / 1000);
   assert.equal(sumOf(chartOf(day, 'failures').series.flatMap(stack => stack.values)), 158);
@@ -397,10 +398,13 @@ test('tokens are what the calls reported: a call without a report is in no sum a
   const all = entryOf(partial, 'annotation', 'all'), described = describeHistory(partial, OF_ANNOTATION, 'chronicle');
   assert.ok(all.completed[100] > 0 && all.range.usageCalls < all.range.completed);
   const tokens = all.range.inputTokens + all.range.outputTokens;
-  assert.deepEqual(described.tiles[1], { label: 'Tokens', value: (tokens / 1e6).toFixed(1), unit: 'M', note: `input and output · ${formatCount(tokens / all.range.usageCalls)} per call on average, of ${formatCount(all.range.usageCalls)} calls that reported them` });
+  assert.deepEqual(described.tiles[1], { label: 'Tokens', value: (tokens / 1e6).toFixed(1), unit: 'M', note: `input and output · ${formatCount(tokens / all.range.usageCalls)} per reporting call on average` });
+  // The chart says whose tokens these are, and its table has the calls that reported beside the calls of each row.
+  assert.deepEqual(chartOf(described, 'throughput').legend, [{ sample: 'area', label: 'Input and output tokens of the calls that reported their tokens' }]);
+  assert.deepEqual(chartOf(described, 'throughput').table.rows()[287 - 99].cells.slice(0, 2), [formatCount(all.completed[99] + sumOf(Object.values(all.failed).map(values => values[99]))), formatCount(all.usageCalls[99])]);
   const throughput = chartOf(described, 'throughput');
   assert.deepEqual(throughput.series[0].values.slice(99, 103).map(value => value === null), [false, true, true, false], 'not known is not zero: the area breaks');
-  assert.deepEqual(throughput.table.rows()[287 - 100], { time: 'Dec 4 22:20', cells: [formatCount(all.completed[100] + sumOf(Object.values(all.failed).map(values => values[100]))), '–', '–'], note: null });
+  assert.deepEqual(throughput.table.rows()[287 - 100], { time: 'Dec 4 22:20', cells: [formatCount(all.completed[100] + sumOf(Object.values(all.failed).map(values => values[100]))), '0', '–', '–'], note: null });
   // A point in which no call completed sent no tokens: that is a number.
   const idle = edited(answer, value => { for (const entry of value.calls.filter(item => item.role === 'annotation')) { for (const member of ['completed', 'inputTokens', 'outputTokens', 'usageCalls']) entry[member][50] = 0; } });
   assert.equal(chartOf(describeHistory(idle, OF_ANNOTATION, 'chronicle'), 'throughput').series[0].values[50], 0);
@@ -420,6 +424,99 @@ test('the tile "Tokens": whole below a million, in millions with one decimal fro
   assert.deepEqual(tilesAs(without), [['Calls', '0', null, 'annotation and MCP test'], ['Tokens', '0', null, 'nothing was sent'], ['Median', '–', null, 'no calls'], ['95th percentile', '–', null, 'no calls'], ['Failed', '–', null, 'no calls'], ['Busiest minute', '–', null, 'no calls']]);
   assert.deepEqual(without.charts.map(chart => chart.empty), ['No calls in this range.', 'No calls in this range.', 'No calls in this range.', null]);
   assert.equal(chartOf(without, 'throughput').unit, 'tokens per second');
+});
+// The annotation entries of the page's answer with nothing counted, for a case to put its own numbers in.
+function emptied(value) {
+  for (const entry of value.calls.filter(item => item.role === 'annotation')) {
+    for (const member of ['completed', 'cancelled', 'inputTokens', 'outputTokens', 'usageCalls']) { entry[member] = entry[member].map(() => 0); entry.range[member] = 0; }
+    if (entry.inFlightMax !== undefined) { entry.inFlightMax = entry.inFlightMax.map(() => 0); entry.range.inFlightMax = 0; }
+    entry.failed = {}; entry.range.failed = {}; entry.range.busiest = null;
+    for (const histogram of ['wait', 'request', 'total']) { entry[histogram].count = entry[histogram].count.map(() => 0); entry.range[histogram].count = 0; for (const key of ['p50', 'p95', 'p99']) { entry[histogram][key] = entry[histogram][key].map(() => null); entry.range[histogram][key] = null; } }
+  }
+  return value.calls.find(item => item.role === 'annotation' && item.purpose === 'all');
+}
+test('token figures are decided by the token members, never by the completed calls: a call that ends while the recorder is drained has its numbers in two minutes', () => {
+  // The review's reading: a minute that holds a call's report and tokens, whose completion was counted the minute before
+  // and outside the range: (completed, usageCalls, inputTokens, outputTokens) = (0, 1, 120, 0), the range's only reading.
+  const edge = describeHistory(edited(ANNOTATION.history['24h'], value => { const all = emptied(value); all.usageCalls[100] = 1; all.inputTokens[100] = 120; all.range.usageCalls = 1; all.range.inputTokens = 120; }), OF_ANNOTATION, 'chronicle');
+  assert.deepEqual(tilesAs(edge).slice(0, 3), [['Calls', '0', null, 'annotation and MCP test'], ['Tokens', '120', null, 'input and output · 120 per reporting call on average'], ['Median', '–', null, 'no calls']]);
+  assert.deepEqual([chartOf(edge, 'throughput').empty, chartOf(edge, 'throughput').series[0].values[100], chartOf(edge, 'throughput').series[0].values[99], chartOf(edge, 'latency').empty], [null, 120 / 300, 0, 'No calls in this range.']);
+  // A range whose only call failed: a request was sent; nothing is known of tokens, and nothing of texts.
+  const failedOnly = value => { const entry = value.calls.find(item => item.purpose === 'all' && item.role === value.role); return entry; };
+  const oneFailure = describeHistory(edited(ANNOTATION.history['24h'], value => { const all = emptied(value); all.failed = { 'model-http': all.completed.map((_, index) => (index === 100 ? 1 : 0)) }; all.range.failed = { 'model-http': 1 }; all.range.busiest = { calls: 1, from: '2026-12-04T22:21:00Z', seconds: 60 }; }), OF_ANNOTATION, 'chronicle');
+  assert.deepEqual(tilesAs(oneFailure).filter((_, index) => [0, 1, 4, 5].includes(index)), [['Calls', '1', null, 'annotation and MCP test'], ['Tokens', '–', null, 'no completed calls'], ['Failed', '100.00', '%', '1 of 1 call'], ['Busiest minute', '1', 'call', 'Dec 4 22:21 UTC']]);
+  assert.deepEqual([chartOf(oneFailure, 'throughput').empty, chartOf(oneFailure, 'failures').empty], ['No completed calls in this range.', null]);
+  assert.equal(failedOnly({ calls: [], role: 'x' }), undefined);
+  const texts = describeHistory(edited(HAYSTACK.history['1h'], value => { const [entry] = value.calls; entry.failed = { 'model-http': entry.completed.map((_, index) => (index === 5 ? 1 : 0)) }; entry.range.failed = { 'model-http': 1 }; for (const member of ['completed', 'texts']) { entry[member] = entry[member].map(() => 0); entry.range[member] = 0; } }), { role: 'embedding', purpose: 'queries' }, 'haystack');
+  assert.deepEqual(tilesAs(texts)[1], ['Texts', '–', null, 'no completed calls']);
+  // In a range with calls: a point with tokens and no completed call has its rate; one whose calls reported nothing has none.
+  const points = describeHistory(edited(ANNOTATION.history['24h'], value => {
+    const all = value.calls.find(item => item.role === 'annotation' && item.purpose === 'all');
+    Object.assign(all.completed, { 50: 0, 51: 2, 52: 0 }); Object.assign(all.usageCalls, { 50: 1, 51: 0, 52: 0 }); Object.assign(all.inputTokens, { 50: 120, 51: 0, 52: 0 }); Object.assign(all.outputTokens, { 50: 30, 51: 0, 52: 0 });
+  }), OF_ANNOTATION, 'chronicle');
+  assert.deepEqual(chartOf(points, 'throughput').series[0].values.slice(50, 53), [150 / 300, null, 0]);
+});
+test('a count is a whole number of zero or more as a browser reads it: a sum beyond 2^53 is read and drawn; a fraction and a negative number are refused', async () => {
+  const read = async edit => { const { fetch } = fakeFetch(reply(200, edited(ANNOTATION.history['24h'], edit))); return client(fetch).history('24h', never()).then(answer => answer, failure => failure); };
+  const allOf = value => value.calls.find(item => item.role === 'annotation' && item.purpose === 'all');
+  for (const sum of [2 ** 53, 9e18]) {
+    const answer = await read(value => { allOf(value).range.inputTokens = sum; allOf(value).inputTokens[10] = sum; });
+    assert.equal(answer.version, 1, `a sum of ${sum} is read`);
+    const described = describeHistory(answer, OF_ANNOTATION, 'chronicle');
+    assert.equal(described.tiles[1].unit, 'M');
+    assert.equal(layoutChart(chartOf(described, 'throughput'), WIDTH).areas.length, 1);
+  }
+  assert.equal((await read(value => { allOf(value).range.inputTokens = 1.5; })).reason, 'calls[5].range.inputTokens');
+  assert.equal((await read(value => { allOf(value).inputTokens[10] = -1; })).reason, 'calls[5].inputTokens');
+});
+test('"All" of a role of which one purpose has readings is that purpose\'s entry, with its number in flight', () => {
+  const one = edited(ANNOTATION.history['24h'], value => { value.calls = value.calls.filter(item => item.role !== 'annotation' || item.purpose === 'mcp-test'); });
+  assert.deepEqual(one.calls.filter(item => item.role === 'annotation').map(item => item.purpose), ['mcp-test']);
+  const described = describeHistory(one, OF_ANNOTATION, 'chronicle');
+  assert.deepEqual([described.tiles[0], described.tiles[5]], [{ label: 'Calls', value: '883', unit: null, note: 'annotation and MCP test' }, { label: 'Busiest minute', value: '1', unit: 'call', note: 'Dec 4 14:22 UTC · at most 1 in flight' }]);
+  assert.deepEqual(tilesAs(describeHistory(one, { role: 'annotation', purpose: 'annotation' }, 'chronicle')).map(tile => tile[1]), ['0', '0', '–', '–', '–', '–']);
+});
+test('every figure and every chart of a selection is of that selection\'s entry: four entries that differ in each', () => {
+  // The page's answer with each entry given numbers of its own: other times, other failures, another busiest minute.
+  const answer = edited(ANNOTATION.history['24h'], value => {
+    value.calls.forEach((entry, at) => {
+      const factor = at + 2;
+      for (const key of ['p50', 'p95', 'p99']) { entry.total[key] = entry.total[key].map(micros => (micros === null ? null : micros + at * 1000)); entry.range.total[key] += at * 1000; }
+      entry.failed = { 'model-busy': entry.completed.map((_, index) => (index === 20 + at ? factor : 0)) }; entry.range.failed = { 'model-busy': factor };
+      entry.range.busiest = { calls: 30 + at, from: `2026-12-05T0${at}:1${at}:00Z`, seconds: 60 };
+    });
+  });
+  const selections = [['embedding', 'all', 2], ['annotation', 'all', 5], ['annotation', 'annotation', 3], ['annotation', 'mcp-test', 4]];
+  const seen = new Set();
+  for (const [role, purpose, at] of selections) {
+    const entry = answer.calls[at], described = describeHistory(answer, { role, purpose }, 'chronicle');
+    assert.deepEqual([entry.role, entry.purpose], [role, purpose]);
+    const calls = entry.range.completed + at + 2;
+    assert.deepEqual(tilesAs(described).filter((_, index) => index !== 1), [
+      ['Calls', formatCount(calls), null, PURPOSE_NOTES[`${role}/${purpose}`]], ['Median', formatMillis(entry.range.total.p50), 'ms', 'per call, over the range'], ['95th percentile', formatMillis(entry.range.total.p95), 'ms', 'per call, over the range'],
+      ['Failed', formatShare(at + 2, calls), '%', `${at + 2} of ${formatCount(calls)} calls`], ['Busiest minute', String(30 + at), 'calls', `Dec 5 0${at}:1${at} UTC${purpose === 'all' ? '' : ` · at most ${entry.range.inFlightMax} in flight`}`]
+    ]);
+    assert.deepEqual(chartOf(described, 'latency').series.map(series => series.values[40]), ['p99', 'p95', 'p50'].map(key => entry.total[key][40] / 1000));
+    const size = role === 'embedding' ? entry.texts[40] : entry.inputTokens[40] + entry.outputTokens[40];
+    assert.equal(chartOf(described, 'throughput').series[0].values[40], size / 300);
+    assert.deepEqual(chartOf(described, 'failures').series.find(stack => stack.key === 'busy').values.slice(20, 26), [0, 1, 2, 3, 4, 5].map(index => (index === at ? at + 2 : 0)));
+    seen.add(JSON.stringify([tilesAs(described), chartOf(described, 'latency').series, chartOf(described, 'throughput').series, chartOf(described, 'failures').series]));
+  }
+  assert.equal(seen.size, selections.length, 'no two selections show the same');
+});
+test('tokens in a tile at the edges of its two forms, and the rate of a last point that is partly recorded', () => {
+  const sized = sum => { const shown = describeHistory(edited(ANNOTATION.history['24h'], value => { const entry = value.calls.find(item => item.role === 'annotation' && item.purpose === 'all'); entry.range.inputTokens = sum; entry.range.outputTokens = 0; }), OF_ANNOTATION, 'chronicle').tiles[1]; return `${shown.value}${shown.unit === null ? '' : ` ${shown.unit}`}`; };
+  assert.deepEqual([999_999, 1_000_000, 999_949_999, 999_950_000].map(sized), ['999,999', '1.0 M', '999.9 M', '1,000.0 M']);
+  // The newest point has two of its five minutes recorded: its tokens are over those 120 seconds.
+  const partly = edited(ANNOTATION.history['24h'], value => { value.covered[287] = 2; });
+  const all = entryOf(partly, 'annotation', 'all');
+  assert.equal(chartOf(describeHistory(partly, OF_ANNOTATION, 'chronicle'), 'throughput').series[0].values[287], (all.inputTokens[287] + all.outputTokens[287]) / 120);
+});
+test('one of a thing is named as one: a call, and the index\'s unit', () => {
+  const one = describeSummary(edited(HAYSTACK.summary, value => { value.index = { ...value.index, sources: 1, embedded: 1 }; }), null, 'haystack');
+  assert.deepEqual([one.index.figures[0].text, one.index.figures[3].text, one.index.bar.label], [' record embedded with this model', 'of 1 record', '1 of 1 record embedded, 0 waiting, 0 failed']);
+  const many = describeSummary(HAYSTACK.summary, null, 'haystack');
+  assert.deepEqual([many.index.figures[0].text, many.index.figures[3].text], [' records embedded with this model', 'of 412 records']);
 });
 test('an annotation entry has its three token members; without one, or with a purpose that is not the role\'s, the answer is refused', async () => {
   const reasonOf = async edit => {
@@ -454,11 +551,11 @@ test('a range without calls, one without failures, one in which nothing was reco
   assert.deepEqual(nothing.tiles.map(tile => [tile.value, tile.note]), [['–', 'documents and queries'], ['–', 'nothing recorded'], ['–', 'nothing recorded'], ['–', 'nothing recorded'], ['–', 'nothing recorded'], ['–', 'nothing recorded']]);
   const unread = describeHistory(edited(HELD.history['1h'], value => { value.index.pendingMax = value.index.pendingMax.map(() => null); }), ALL, 'haystack');
   assert.equal(chartOf(unread, 'backlog').empty, 'The index was not read in this range.');
-  const refused = edited(HAYSTACK.history['1h'], value => { const [entry] = value.calls; entry.failed['model-identity'] = entry.completed; entry.range.failed['model-identity'] = entry.range.completed; entry.completed = entry.completed.map(() => 0); entry.range.completed = 0; for (const key of ['p50', 'p95', 'p99']) { entry.total[key] = entry.total[key].map(() => null); entry.range.total[key] = null; } });
+  const refused = edited(HAYSTACK.history['1h'], value => { const [entry] = value.calls; entry.failed['model-identity'] = entry.completed; entry.range.failed['model-identity'] = entry.range.completed; for (const member of ['completed', 'texts']) { entry[member] = entry[member].map(() => 0); entry.range[member] = 0; } for (const key of ['p50', 'p95', 'p99']) { entry.total[key] = entry.total[key].map(() => null); entry.range.total[key] = null; } });
   const onlyRefused = describeHistory(refused, { role: 'embedding', purpose: 'queries' }, 'haystack');
   assert.deepEqual([chartOf(onlyRefused, 'latency').empty, chartOf(onlyRefused, 'throughput').empty, chartOf(onlyRefused, 'failures').empty], ['No completed calls in this range.', 'No completed calls in this range.', null]);
   assert.deepEqual(chartOf(onlyRefused, 'failures').legend.map(item => item.label), ['Timeout', 'Transport', 'HTTP error', 'Invalid output', 'Busy', 'Other'], '"Other" where it occurs');
-  assert.deepEqual(onlyRefused.tiles.slice(2, 5).map(tile => [tile.value, tile.note]), [['–', 'no completed calls'], ['–', 'no completed calls'], ['100.00', '194 of 194 calls']]);
+  assert.deepEqual(onlyRefused.tiles.slice(1, 5).map(tile => [tile.value, tile.note]), [['–', 'no completed calls'], ['–', 'no completed calls'], ['–', 'no completed calls'], ['100.00', '194 of 194 calls']]);
 });
 test('the series: latency of `total` in milliseconds, texts by the recorded seconds, failures by kind, what waits at its highest', () => {
   const day = describeHistory(CHRONICLE.history['24h'], ALL, 'chronicle'), all = entryOf(CHRONICLE.history['24h'], 'embedding', 'all');
