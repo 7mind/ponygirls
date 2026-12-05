@@ -421,7 +421,15 @@ session cookie, the identity checked again before delivery, `authed` **[C `http/
 | 400 | `invalid-cursor` | R25, R28 |
 | 400 | `bad-envelope` | a body that is no `FindRequest`; `limit` outside 1 to 100; an invalid `sort`; a query parameter; another content type |
 | 400, 401, 403, 429, 413 | as every route | `version-mismatch`; credentials; origin; rate limit; a body beyond the envelope |
-| 503 | `unavailable` | the two fixed messages of R27; every failure of the store and every other failure, message `unavailable` |
+| as for `search` | the store's code | a typed failure of the store, answered by the routes' shared mapping exactly as for `search` (`Http.failure`, `Http.storeFailure` **[C `http/Http.scala`]**; for example a read the store refuses as too large is 413 `too-large`); never the store's text |
+| 503 | `unavailable` | the two fixed messages of R27; a failure without a class and every other failure, message `unavailable` |
+
+Two statements made exact on 2026-12-05 after the review of H1a's routes. The store's failures are answered as
+`search` answers them (c10), not all as 503. And `limit` is judged as the request's codec reads it: the pinned
+generator's codec narrows a JSON integer beyond 32 bits in an `i32` member before the service sees it
+(`BaboonJsonCodec.decodeInt` **[C `shared/baboon-runtime/src/main/scala/BaboonCodecs.scala`]**, whose bytes a check
+pins to the generator's **[C `shared/baboon-runtime/README.md`]**), so `"limit":4294967297` is read as 1, as in
+`search` and `retrieve`. An inherited limit of the codec, not changed here.
 
 **R39 (members).** `records` in the answer's order, at most `limit`. `mode`, `defaulted`, `fallbackReason` by section 7.
 `nearestPerText` is `FindBounds.nearestPerText` exactly when the mode is semantic or hybrid. `pending` by R14, `total` by
