@@ -10,14 +10,40 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import scala.util.Using
 
-/** PostgreSQL through `PostgresManifestLedger`: the owned test database with the adapter's migrations and no index, a
-  * connection and a transaction for each unit of work. */
+/** PostgreSQL through `PostgresManifestLedger` on the adapter's own table: the owned test database with the adapter's
+  * migrations and no index, a connection and a transaction for each unit of work. */
 private[postgres] object PostgresLedgerBackend extends LedgerBackend {
   def ledger(namespace: String): ManifestLedgerStore = {
     PostgresBackend.tx(PostgresRetrieval.migrate)
-    new PostgresManifestLedger(namespace).units(new RetrievalTransactions {
+    new PostgresManifestLedger(PostgresManifestLedger.AdapterTable,namespace).units(new RetrievalTransactions {
       def transaction[A](run: Connection => A): IO[A] = IO.uncancelable(_ => IO.blocking(PostgresBackend.tx(run)))
     })
+  }
+}
+/** PostgreSQL through `PostgresManifestLedger` on a table of the caller's own, as a service without the adapter's
+  * tables keeps its ledger: a schema of its own in the owned test database, which holds one table, created by the
+  * statement the ledger offers for its name, and nothing else. The transactions of its units resolve names in that
+  * schema alone, so no table of the adapter is within their reach. */
+private[postgres] final class OwnTableBackend extends LedgerBackend {
+  val schema="ledger_own_"+UUID.randomUUID().toString.replace("-","")
+  val table="ch_embedding_manifests"
+  def tx[A](run: Connection => A): A = PostgresBackend.tx { c => Jdbc.exec(c,s"SET LOCAL search_path TO $schema"); run(c) }
+  PostgresBackend.tx(c => Jdbc.exec(c,s"CREATE SCHEMA $schema"))
+  tx(c => Jdbc.exec(c,PostgresManifestLedger.definition(table)))
+  def ledger(namespace: String): ManifestLedgerStore = new PostgresManifestLedger(table,namespace).units(new RetrievalTransactions {
+    def transaction[A](run: Connection => A): IO[A] = IO.uncancelable(_ => IO.blocking(tx(run)))
+  })
+  def drop(): Unit = { PostgresBackend.tx(c => Jdbc.exec(c,s"DROP SCHEMA $schema CASCADE")); () }
+}
+/** The contract on a table of the caller's own, made from the offered definition, with no table of the adapter. */
+class PostgresManifestLedgerOwnTableContractTest extends ManifestLedgerContractTest {
+  private lazy val own=new OwnTableBackend
+  protected def backend(): LedgerBackend = own
+  override def afterAll(): Unit = try own.drop() finally super.afterAll()
+  test("ML: the table of the offered definition is all that the ledger's units had: their schema holds it and no other table, and the adapter's is not within their reach") {
+    assertEquals(own.tx(c => Jdbc.rows(c,"SELECT t.relname FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=? AND t.relkind='r'",own.schema)(_.getString(1))),List(own.table))
+    assertEquals(own.tx(c => Jdbc.one(c,"SELECT to_regclass(?) IS NULL",PostgresManifestLedger.AdapterTable)(_.getBoolean(1))),Some(true))
+    assert(own.tx(c => Jdbc.one(c,s"SELECT count(*) FROM ${own.table}")(_.getLong(1))).exists(_>0L))
   }
 }
 
@@ -31,9 +57,11 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
   private def tx[A](run: Connection => A): A = PostgresBackend.tx(run)
   private def connection(): Connection = DriverManager.getConnection(PostgresBackend.url,"postgres","")
 
-  /** A ledger of a namespace of its own on the migrated test database, with its rows as the table holds them. */
+  private val Adapter=PostgresManifestLedger.AdapterTable
+  /** A ledger of a namespace of its own on the adapter's table of the migrated test database, with its rows as the
+    * table holds them. */
   private final class PgLedger {
-    val ledger=new PostgresManifestLedger("controlled-"+UUID.randomUUID().toString)
+    val ledger=new PostgresManifestLedger(Adapter,"controlled-"+UUID.randomUUID().toString)
     tx(PostgresRetrieval.migrate)
     def adopt(manifest: EmbeddingManifest,source: ManifestSource,at: Instant): AdoptedManifest = tx(c => ledger.on(c).adopt(manifest,source,at))
     def insert(ordinal: Long,id: String,document: String,source: String,at: Instant): Unit =
@@ -104,7 +132,7 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
   }
   test("ML: a database that an earlier release initialized gets the ledger's table at its next start, by the migrations without an index or by an index's initialize; what it held stays, and a later start changes nothing") {
     val index=new PostgresRetrieval("controlled-earlier",Some(profile))
-    val ledger=new PostgresManifestLedger(index.namespace)
+    val ledger=new PostgresManifestLedger(Adapter,index.namespace)
     List[Connection => Unit](PostgresRetrieval.migrate,index.initialize).foreach { next =>
       inSchema { s =>
         s.tx { c =>
@@ -131,7 +159,7 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
   }
   test("ML: a start in one transaction of a database without the adapter's tables: the migrations, the ledger read and the adoption, then the index of the adopted manifest's profile; rolled back, nothing of it exists") {
     inSchema { s =>
-      val ledger=new PostgresManifestLedger("controlled-start")
+      val ledger=new PostgresManifestLedger(Adapter,"controlled-start")
       def begin(c: Connection): (AdoptedManifest,PostgresRetrieval) = {
         PostgresRetrieval.migrate(c)
         val adopted=ledger.on(c).adopt(Adoption.decide(ledger.on(c).current,Right(first)).manifest,Reported,start)
@@ -164,8 +192,53 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
   test("ML: the namespace is the index's: what an index refuses as its namespace, the ledger refuses as invalid") {
     List("","n"*129,"with\u0000nul").foreach { namespace =>
       assertEquals(refusal(intercept[RetrievalError](new PostgresRetrieval(namespace,None))),"invalid")
-      assertEquals(refusal(intercept[RetrievalError](new PostgresManifestLedger(namespace))),"invalid")
+      assertEquals(refusal(intercept[RetrievalError](new PostgresManifestLedger(Adapter,namespace))),"invalid")
     }
+  }
+
+  test("ML: a table's name is a plain identifier, lower-case letters, digits and underscores, no digit first, at most 63 bytes, else config, for a ledger and for the definition alike; the definition for the adapter's table is the statement of its migration") {
+    val refusedNames=List("","1table","Table","ch_Manifests","ch-manifests","ch.manifests","public.ch_manifests","ch manifests","ch_manifests;","\"ch_manifests\"","ch_manifests--","tabl\u00e9","t"*(PostgresManifestLedger.MaxTableBytes+1))
+    refusedNames.foreach { name =>
+      assertEquals(refusal(intercept[RetrievalError](new PostgresManifestLedger(name,"controlled"))),"config",name)
+      assertEquals(refusal(intercept[RetrievalError](PostgresManifestLedger.definition(name))),"config",name)
+    }
+    List("t","_","_1","ch_embedding_manifests","t"*PostgresManifestLedger.MaxTableBytes).foreach { name =>
+      assertEquals(new PostgresManifestLedger(name,"controlled").table,name)
+      assert(PostgresManifestLedger.definition(name).startsWith(s"CREATE TABLE $name("),name)
+    }
+    assertEquals("\n"+PostgresManifestLedger.definition(Adapter)+"\n",Schema.v4)
+    assertEquals(PostgresManifestLedger.definition("ch_embedding_manifests"),Schema.v4.trim.replace(Adapter,"ch_embedding_manifests"))
+  }
+  /** `objsubid` of an advisory lock of two keys in `pg_locks`. */
+  private val TwoKeys = 2
+  test("ML: ledgers of two tables, and of two namespaces of one table, keep adoptions of their own and do not wait for each other; a ledger's lock is the advisory lock of two keys that its table's name and its namespace give") {
+    val other="controlled_manifests_"+UUID.randomUUID().toString.replace("-","")
+    tx(PostgresRetrieval.migrate)
+    tx(c => Jdbc.exec(c,PostgresManifestLedger.definition(other)))
+    try {
+      val namespace="controlled-"+UUID.randomUUID().toString
+      val here=new PostgresManifestLedger(Adapter,namespace)
+      val (there,beside)=(new PostgresManifestLedger(other,namespace),new PostgresManifestLedger(Adapter,namespace+"-beside"))
+      def locks(c: Connection): List[(Long,Long,Int)] =
+        Jdbc.rows(c,"SELECT classid::bigint,objid::bigint,objsubid FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()")(r => (r.getLong(1),r.getLong(2),r.getInt(3)))
+      // The second key as `pg_locks` shows it, without a sign.
+      def lockOf(c: Connection,ledger: PostgresManifestLedger): (Long,Long,Int) =
+        (PostgresManifestLedger.AdoptionLockClass.toLong,Jdbc.one(c,"SELECT hashtext(?)::bigint & 4294967295",ledger.table+":"+Jdbc.key(ledger.namespace))(_.getLong(1)).get,TwoKeys)
+      def held(ledger: PostgresManifestLedger): List[AdoptedManifest] = tx(c => ledger.on(c).history(ManifestLedger.MaxHistory))
+      Using.resource(connection()) { holder =>
+        holder.setAutoCommit(false)
+        val one=here.on(holder).adopt(first,Reported,start)
+        assertEquals(locks(holder),List(lockOf(holder,here)))
+        assertEquals(List(here,there,beside).map(lockOf(holder,_)).distinct.size,3)
+        // That transaction is open and holds its lock: the other table and the other namespace are adopted in at once.
+        val two=tx(c => there.on(c).adopt(second,Declared,start.plusSeconds(1)))
+        val three=tx(c => beside.on(c).adopt(revision(3),Reported,start.plusSeconds(2)))
+        assertEquals((held(here),held(there),held(beside)),(Nil,List(two),List(three)))
+        holder.commit()
+        assertEquals((held(here),held(there),held(beside)),(List(one),List(two),List(three)))
+      }
+      assertEquals(tx(c => Jdbc.rows(c,s"SELECT namespace,ordinal,id FROM $other")(r => (r.getString(1),r.getLong(2),r.getString(3)))),List((Jdbc.key(namespace),1L,second.id)))
+    } finally tx(c => Jdbc.exec(c,s"DROP TABLE $other"))
   }
 
   private def pidOf(c: Connection): Int = Jdbc.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
