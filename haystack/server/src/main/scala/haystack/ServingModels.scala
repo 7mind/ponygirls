@@ -1,8 +1,8 @@
 package haystack
 
 import cats.effect.IO
-import haystack.storage.ModelMeasurements
-import ponygirls.retrieval.{AdoptedManifest,AdoptionKey,BoundEmbedding,ModelReadingsWriter,ModelRecorder,ModelsBinding,ModelsPlane,ModelsPlaneSettings,MonotonicNanos}
+import haystack.storage.{HaystackStorage,ModelMeasurements}
+import ponygirls.retrieval.{AdoptedManifest,AdoptionKey,BoundEmbedding,MemoryModelReadings,ModelReadingsStore,ModelReadingsWriter,ModelRecorder,ModelsBinding,ModelsPlane,ModelsPlaneSettings,MonotonicNanos}
 import java.time.Instant
 import scala.concurrent.duration.FiniteDuration
 
@@ -27,6 +27,10 @@ final class MeasuredEmbedding(val binding:BoundEmbedding,val adopted:AdoptedMani
   * the time of an answer; `sleep` is how the loop waits (`IO.sleep` in a server); `say` is the server's log, told
   * the loop's lines: fixed texts, numbers and codes.
   *
+  * A lexical-only server measures nothing and shows nothing: it has no loop, and its plane is given readings that
+  * hold nothing in place of the store's, so neither its summary nor a history reads the store or answers what a
+  * server with the block wrote there before it. Those rows stay in the store as they are.
+  *
   * Whose figures these are: the whole server's. Nothing here takes an account, a request's text, an address or a
   * credential, and none is in a series, a stored value, a line of the loop or an answer. */
 final class ServingModels(measurements:ModelMeasurements,embedding:Option[MeasuredEmbedding],clock:IO[Instant],sleep:FiniteDuration=>IO[Unit],say:String=>IO[Unit]) {
@@ -40,10 +44,16 @@ final class ServingModels(measurements:ModelMeasurements,embedding:Option[Measur
   /** The plane behind the routes' own admission (`settings`). Its binding is the live one: the state of the
     * identity is read at each answer. `rebuilding` is a constant false: what Haystack embeds again after a change
     * of manifest is seen in the index's counts. Haystack calls no annotation model. A lexical-only server answers
-    * `embedding: null` and reads nothing. */
+    * `embedding: null`, and its histories nothing: the plane reads a history of whatever store it is given, so it is
+    * given [[ServingModels.NothingRead]], and it asks the ledger nothing without a binding. */
   def plane(settings:ModelsPlaneSettings):ModelsPlane=
-    new ModelsPlane(measurements.readings,embedding.map(measured=>ModelsBinding.of(measured.binding,ServingModels.NotRebuilding)),measurements.adoptions,None,clock,settings)
+    new ModelsPlane(embedding.fold(ServingModels.NothingRead)(_=>measurements.readings),embedding.map(measured=>ModelsBinding.of(measured.binding,ServingModels.NotRebuilding)),
+      measurements.adoptions,None,clock,settings)
 }
 object ServingModels {
   private val NotRebuilding:IO[Boolean]=IO.pure(false)
+  /** Readings that hold nothing, for the plane of a lexical-only server: the shared in-memory readings over rows
+    * that nothing ever writes (such a server has no loop, and a plane only reads). Every range a history asks of
+    * them is checked as a store checks it and answers no point. */
+  private val NothingRead:ModelReadingsStore=ModelReadingsStore.memory(new MemoryModelReadings(HaystackStorage.IndexNamespace,new MemoryModelReadings.Rows,1))
 }

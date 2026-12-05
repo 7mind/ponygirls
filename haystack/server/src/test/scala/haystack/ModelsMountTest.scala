@@ -360,4 +360,28 @@ final class PostgresModelsMountTest extends ContractSuite {
       rows <- minutes(world); _ = assertEquals(rows, 0L)
     } yield () }
   }
+
+  check("a server without the embedding block reads nothing of what a server with the block wrote before it: the minute stays in the store, and neither its history of the hour and of the day that hold that minute nor its summary answer anything of it or read the store") { world =>
+    world.service.serve(First)
+    for {
+      _ <- serving(world, reported(world)).use { server => for {
+        _ <- server.commit("p:harbour", "harbour notes")
+        worked <- server.once; _ = assertEquals(worked, true)
+        _ <- server.search("harbour")
+        history <- written(world, server, Boundary)
+        _ = assertEquals((covered(history), entry(history, "documents").nonEmpty, entry(history, "queries").nonEmpty), (List.fill(LastWritten)(0) ++ List(1, 0), true, true))
+      } yield () }
+      rows <- minutes(world); _ = assert(rows > 0L, "the earlier server's minute is in the store")
+      _ <- serving(world, configured(world, None)).use { server => for {
+        _ = assertEquals((server.start.isEmpty, server.models.loop.isEmpty), (true, true))
+        // The clock stands where the earlier server left it: the minute it wrote is in the hour and in the day asked for.
+        summary <- server.answer(Summary)
+        _ = assertEquals((member(summary, "at"), member(summary, "embedding"), member(summary, "index")), (Json.fromString(Boundary.toString), Json.Null, Json.Null))
+        answers <- List(Hour, ModelsPlane.Root + "/history/24h").traverse(server.answer)
+        _ = assertEquals(answers.map(history => (covered(history).sum, member(history, "calls"))), List((0, Json.arr()), (0, Json.arr())), "nothing of the earlier server's minute is answered")
+        _ = assertEquals(server.reads.get, 0, "the readings and the ledger were not read")
+      } yield () }
+      kept <- minutes(world); _ = assertEquals(kept, rows, "the rows stay as they are until a server with the block expires them")
+    } yield ()
+  }
 }
