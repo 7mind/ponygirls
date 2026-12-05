@@ -1,5 +1,5 @@
-/* Helpers shared by the dashboard modules: DOM construction, formatting, content-link validation and the
- * connection state (what the dashboard can currently reach). No HTML injection: text always goes through textContent.
+/* Helpers shared by the dashboard modules: DOM construction, formatting, content-link validation, the addresses of
+ * the views and the connection state (what the dashboard can currently reach). No HTML injection: text always goes through textContent.
  */
 "use strict";
 
@@ -59,6 +59,27 @@ export function contentUrl(info, dashboardOrigin) {
     if (!subdomain && !pathMode) { return null; }
     return url.href;
   } catch (_error) { return null; }
+}
+
+// ── Addresses ────────────────────────────────────────────────────────────
+// #/artifacts?query=… (the list) · #/search?query=… (the same expression as cards) · #/artifact/<id>?query=… ·
+// #/upload · #/cli. The two list views write and read their expression alike.
+export var LIST_ROUTES = { catalogue: "#/artifacts", search: "#/search" };
+// The address of a view at `path` that holds the expression; an empty expression adds no query.
+export function routeAddress(path, expression) {
+  var params = new URLSearchParams();
+  if (expression) { params.set("query", expression); }
+  var query = params.toString();
+  return path + (query ? "?" + query : "");
+}
+// The view a fragment names, the artifact of an artifact page, and the fragment's parameters. A fragment that names no
+// view is the list.
+export function parseAddress(hash) {
+  var queryAt = hash.indexOf("?");
+  var match = /^#\/artifact\/([0-9a-f]{32})(?:\?|$)/.exec(hash);
+  var page = /^#\/(search|upload|cli)(?:\?|$)/.exec(hash);
+  return { view: match ? "detail" : page ? page[1] : "catalogue", id: match ? match[1] : null,
+    params: new URLSearchParams(queryAt === -1 ? "" : hash.slice(queryAt + 1)) };
 }
 
 // ── Connection state ─────────────────────────────────────────────────────
