@@ -60,7 +60,9 @@ block, which no request reaches). It is final: the same request sent again is as
 large. A body of these routes or of `/mcp` beyond their bound of 3 MiB is read to
 its end and dropped before the answer, so that a client still sending it reads the
 answer and is not reset; the server reads at most four times the bound of it, for
-at most 30 seconds. A request that declares a longer body, or that declares a body
+at most 30 seconds (what the HTTP server has already read into its buffer when that
+reading stops, at most one piece of its reading, is not counted). A request that
+declares a longer body, or that declares a body
 beyond the bound and expects `100 Continue` (which the server never sends), is
 answered at once with its body unread; its connection then ends, with a reset for
 a sender in mid-body.
