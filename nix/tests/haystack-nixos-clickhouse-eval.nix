@@ -43,13 +43,18 @@ let
     publicUrl = "https://memory.example.net";
     users.alice = { type = "human"; displayName = "Alice"; login = "alice"; passwordHashFile = "/run/secrets/alice-pbkdf2"; admin = true; tokens.laptop.tokenHashFile = "/run/secrets/alice-sha256"; };
     accounts = { enable = true; keyFile = "/run/secrets/accounts-key"; signup.enable = true; enrollment.enable = true; };
-    retrieval.embedding = {
-      operationUrl = "http://127.0.0.1:8081/v1/embeddings"; model = "fixture-embedding"; revision = "fixture-v1"; dimensions = 384; sendDimensions = false;
-      documentPrefix = "passage: "; queryPrefix = "query: "; normalization = "cosine"; credentialFile = "/run/secrets/embedding-key";
-      deadlineMs = 30000; maxResponseBytes = 1048576; maxBatch = 16; maxInputBytes = 16384; maxRequestBytes = 1048576;
-    };
+    retrieval.embedding = declaredEmbedding;
     indexing.allowOptIn = true;
   };
+  # The embedding endpoint by who states the identity of what it serves: the configuration (declared, the seven
+  # members of the embedding space) or the embedding service (reported, `manifestUrl` in their place).
+  embeddingTransport = { operationUrl = "http://127.0.0.1:8081/v1/embeddings"; credentialFile = "/run/secrets/embedding-key"; deadlineMs = 30000; maxResponseBytes = 1048576; maxBatch = 16; maxInputBytes = 16384; maxRequestBytes = 1048576; };
+  embeddingSpace = { model = "fixture-embedding"; revision = "fixture-v1"; dimensions = 384; sendDimensions = false; documentPrefix = "passage: "; queryPrefix = "query: "; normalization = "cosine"; };
+  declaredEmbedding = embeddingTransport // embeddingSpace;
+  reportedEmbedding = embeddingTransport // { manifestUrl = "http://127.0.0.1:8081/v1/embeddings/manifest"; };
+  reported = host { database = postgresql; retrieval.embedding = reportedEmbedding; };
+  embeddingRule = "smind.services.haystack: retrieval.embedding states either manifestUrl (the embedding service reports its identity) or all of model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix and normalization (the configuration declares it), never both and never neither.";
+  withEmbedding = embedding: stubbed { database = postgresql; retrieval.embedding = embedding; };
   # The migration between the stores as a unit (migrateStore.enable), each store selected in turn, with and without a
   # heap bound, and on servers this host does not provision.
   migratingOnPostgresql = host { storage = "postgresql"; database = postgresql; migrateStore.enable = true; };
@@ -156,7 +161,17 @@ let
     # A whole system carries assertions of its own that a host without a boot loader fails: the module's and the
     # provider's are the ones read here.
     valid = lib.all (config: lib.filter (message: lib.hasPrefix "smind.services.haystack" message || lib.hasInfix "ClickHouse" message) (failures config) == [ ])
-      [ onClickhouse withDatabase onPostgresql alone external everything ];
+      [ onClickhouse withDatabase onPostgresql alone external everything reported ];
+    # An embedding endpoint states its identity in exactly one way: every member of the space, or `manifestUrl`
+    # alone. Both at once, neither, and a space with a member missing are refused with the rule, which names the
+    # options; no endpoint and either kind are accepted. (What each kind renders: haystack-nixos-eval's build.)
+    embedding-one-kind = failures (withEmbedding null) == [ ] && failures (withEmbedding declaredEmbedding) == [ ] && failures (withEmbedding reportedEmbedding) == [ ]
+      && failures (withEmbedding (declaredEmbedding // { inherit (reportedEmbedding) manifestUrl; })) == [ embeddingRule ]
+      && failures (withEmbedding embeddingTransport) == [ embeddingRule ]
+      && lib.all (member: failures (withEmbedding (reportedEmbedding // { ${member} = embeddingSpace.${member}; })) == [ embeddingRule ]
+        && failures (withEmbedding (builtins.removeAttrs declaredEmbedding [ member ])) == [ embeddingRule ]) (builtins.attrNames embeddingSpace);
+    # The unit loads the endpoint's key for either kind.
+    embedding-credential = named "embedding-key:" reported == [ "embedding-key:/run/secrets/embedding-key" ] && named "embedding-key:" reported == named "embedding-key:" everything;
     # The provider beside it is the provider alone: Haystack's module adds nothing to its units.
     provider-units = (units onClickhouse) ? ponygirls-clickhouse && (units onClickhouse).${lib.removeSuffix ".service" keyUnit}.requires == [ "ponygirls-clickhouse.service" ];
     # Both sections, ClickHouse selected: PostgreSQL's section is rendered, and the units that set up and serve
@@ -332,7 +347,13 @@ in
   # For haystack-store-renderings-test.py.
   renderings = lib.mapAttrs (_: rendered) selections;
   # For haystack-module-config: each configuration with the credentials its unit loads.
-  native = lib.mapAttrs (_: config: { configuration = rendered config; credentials = credentials config; }) (selections // { inherit everything; });
+  native = lib.mapAttrs (_: config: { configuration = rendered config; credentials = credentials config; }) (selections // { inherit everything reported; });
+  # For haystack-nixos-eval's build: the file of each kind of embedding endpoint, and the block it must hold, key for
+  # key (the declared one as it was rendered before a reported one existed).
+  embeddings = {
+    declared = { configuration = rendered everything; block = declaredEmbedding // { credentialFile = "$CREDENTIALS_DIRECTORY/embedding-key"; }; };
+    reported = { configuration = rendered reported; block = reportedEmbedding // { credentialFile = "$CREDENTIALS_DIRECTORY/embedding-key"; }; };
+  };
   # And the migration's unit: the same file with what that unit loads, and its command line.
   migrations = lib.mapAttrs (_: config: { configuration = rendered config; credentials = (migration config).serviceConfig.LoadCredential; command = (migration config).serviceConfig.ExecStart; })
     { inherit migratingOnPostgresql migratingOnClickhouse migratingBounded; };
