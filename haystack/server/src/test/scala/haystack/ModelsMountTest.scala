@@ -198,6 +198,11 @@ final class PostgresModelsMountTest extends ContractSuite {
     (response.status, Wire.decode(api.Failure.codecJson, io.circe.parser.parse(text).fold(throw _, identity)).code, response.headers.headers.filter(_.name == CIString("Cache-Control")).map(_.value))
   }
   private val NoStore = List("no-store")
+  /** A refusal that does not renew the session: a refusal is no answer of the view. */
+  private def unrenewed(response: Response[IO]): IO[(Status, String, List[String])] = {
+    assertEquals(response.headers.get(CIString("Set-Cookie")).map(_.head.value), None, "a refusal sets no cookie")
+    refusal(response)
+  }
   /** The index as a summary gives it: the minute of the reading, the records the index is to hold, those embedded,
     * waiting and returned by a failed attempt; none while no reading is stored. */
   private def index(summary: Json): Option[(String, Long, Long, Long, Long)] = Option.unless(member(summary, "index").isNull)(
@@ -291,19 +296,19 @@ final class PostgresModelsMountTest extends ContractSuite {
     }
   }
 
-  check("under /api/models/ the signed-in user is told Haystack's own refusals: another path and another method are no operation, a query string is the envelope's fault, a store that fails and an answer that fails otherwise are unavailable; each with the one no-store") { world =>
+  check("under /api/models/ the signed-in user is told Haystack's own refusals: another path and another method are no operation, a query string is the envelope's fault, a store that fails and an answer that fails otherwise are unavailable; each with the one no-store, and none of the plane's renews the session") { world =>
     world.service.serve(First)
     val failing = new AtomicReference(Option.empty[Throwable])
     serving(world, reported(world), Unwatched, IO.defer(failing.get.fold(IO.unit)(IO.raiseError))).use { server => for {
-      unknown <- List(server.signedIn("/api/models/v2"), server.signedIn(ModelsPlane.Root + "/history/2h"), server.signedIn(ModelsPlane.Root + "/"), server.posted(Summary)).traverse(_.flatMap(refusal))
+      unknown <- List(server.signedIn("/api/models/v2"), server.signedIn(ModelsPlane.Root + "/history/2h"), server.signedIn(ModelsPlane.Root + "/"), server.posted(Summary)).traverse(_.flatMap(unrenewed))
       _ = assertEquals(unknown.distinct, List((Status.NotFound, "not-found", NoStore)))
       query <- server.signedIn(Summary + "?range=1h").flatMap(refusal)
       _ = assertEquals(query, (Status.BadRequest, "bad-envelope", NoStore))
       _ = failing.set(Some(RuntimeFailure("admission-timeout")))
-      store <- List(Summary, Hour).traverse(server.signedIn(_).flatMap(refusal))
+      store <- List(Summary, Hour).traverse(server.signedIn(_).flatMap(unrenewed))
       _ = assertEquals(store.distinct, List((Status.ServiceUnavailable, "unavailable", NoStore)))
       _ = failing.set(Some(new IllegalStateException("retrieval invariant: a row of the case")))
-      other <- List(Summary, Hour).traverse(server.signedIn(_).flatMap(refusal))
+      other <- List(Summary, Hour).traverse(server.signedIn(_).flatMap(unrenewed))
       _ = assertEquals(other.distinct, List((Status.ServiceUnavailable, "unavailable", NoStore)))
     } yield () }
   }
@@ -315,6 +320,15 @@ final class PostgresModelsMountTest extends ContractSuite {
       revoked <- server.signedIn(Hour)
       refused <- refusal(revoked)
       _ = assertEquals((refused, revoked.headers.get(CIString("Set-Cookie")).isEmpty, server.reads.get > 0), ((Status.Unauthorized, "unauthorized", NoStore), true, true))
+    } yield () }
+  }
+
+  check("a caller whose account is gone when a read of the readings has failed is refused unauthorized, and is not told that the store was away") { world =>
+    world.service.serve(First)
+    val gone = IO.blocking { val config = passwordConfig(world.dir); world.auth.set(Auth.load(config.copy(users = Vector(config.users(1))))) }
+    serving(world, reported(world), Unwatched, gone *> IO.raiseError(RuntimeFailure("admission-timeout"))).use { server => for {
+      answers <- List(Summary, Hour).traverse(server.signedIn(_).flatMap(unrenewed))
+      _ = assertEquals((answers.distinct, server.reads.get > 0), (List((Status.Unauthorized, "unauthorized", NoStore)), true))
     } yield () }
   }
 
