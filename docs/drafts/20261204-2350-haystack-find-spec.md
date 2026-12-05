@@ -698,7 +698,11 @@ resynchronisations; an announcement raised while a first page was pending goes w
 **R43 (editing the query).** In every query the unified language accepts, the directive is exactly the one top-level
 term that matches `mode:(lexical|semantic|hybrid)` without case, and no such term is anything else. Terms are
 separated by white space outside strings, parentheses and brackets, as `topLevelTerms` reads them **[C
-`haystack/web/src/query-edit.ts`]**. R1 (white space on both sides, D7) and R2 (never an attribute's value) make it
+`haystack/web/src/query-edit.ts`]**. (Amended by the sweep of 2026-12-05, plan §13: the edits now read a query's
+terms from a port of the server's lexer, `tokensOf` and `termsOf` in the same file, so an operator and a
+parenthesised group are terms of their own also where no white space separates them, a name without a value
+takes the next word or string, and a minus begins a term. What is taken for the directive is as this rule says.)
+R1 (white space on both sides, D7) and R2 (never an attribute's value) make it
 so, and the dashboard needs no second parser. One qualification from the code: `topLevelTerms` separates at every
 character of ECMAScript's `\s`, the lexer at space, tab, line feed and carriage return only **[C `Parser.scala`,
 `Lexer.lex`]**, so the scan for the directive must separate at those four, or `tag:x<U+00A0>mode:lexical`, one tag
@@ -867,7 +871,8 @@ Open, with a recommendation:
   refused by an admission queue of zero (`maxQueued`). Recommended: sequential.
 - **O7. `haystack/web/tests-browser/inventory.json`** lists case names and its README says it is checked exactly; no
   code that reads it was found under `haystack/web`, `haystack/scripts` or `nix/pkg/haystack`. H2 establishes whether
-  it is dead before adding cases; the repository forbids new lists of expected test names.
+  it is dead before adding cases; the repository forbids new lists of expected test names. (Resolved by the sweep of
+  2026-12-05: nothing read the file, and it is deleted.)
 - **O8. Old Search links** (R44) held web-search text, which the unified language reads differently where it holds a
   colon, brackets or comparison signs. (a) Migrate as R44 and show the server's diagnostics; (b) quote the whole old
   text as one phrase (changes its meaning to a phrase); (c) refuse every old link with text. Recommended: (a).

@@ -144,3 +144,18 @@ same wrapper; restart counts zero before and after; one session of ours at the e
 
 What follows: the one known way to equal ordinals did not happen on this database. That no two chunks of a
 generation share any other ordinal rests on the writers' code, not on a reading.
+
+### `41`: how many owners have published sessions (2026-12-05 23:36 UTC; owner's answer Q443)
+
+One statement of counts through the same wrapper (no owner is named, no row of content read); restart counts zero
+before and after (`out/41-restarts-*.txt`); one session of ours at the end (the checking one). Asked for the review of
+the specification of a `text` space's vectors (one stored vector for each distinct text): whether a vector shared
+by several owners is a state the team's database has.
+
+| File | What | Answer |
+|---|---|---|
+| `41-owners-of-published` | the owners that have a published session that is not removed, and how the published sessions divide among them | **1 owner; 12,935 published sessions, all of that owner** |
+
+What follows: on the team's database every piece is of one owner, so "one vector for each distinct text of the
+space" and "one for each distinct text of an owner" store the same vectors there; the difference between the two is
+of a deployment with several owners.

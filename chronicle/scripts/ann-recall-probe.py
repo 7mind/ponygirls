@@ -20,7 +20,7 @@ KS = (10, 100)
 CANDIDATES_PER_LEG = 1000  # CandidatePolicy.candidatesPerLeg
 # CandidateSql.configureStatements (SearchPolicy.configure) and the first pass's scan budget (SemanticLegBudget.production
 # firstScanTuples = CandidatePolicy.maxScanTuples): identical before and after L5.
-ANN_SETTINGS = ('hnsw.iterative_scan', 'strict_order'), ('hnsw.ef_search', '200'), ('hnsw.max_scan_tuples', '200000'), ('hnsw.scan_mem_multiplier', '4')
+ANN_SETTINGS = ('hnsw.iterative_scan', 'strict_order'), ('hnsw.ef_search', '1000'), ('hnsw.max_scan_tuples', '200000'), ('hnsw.scan_mem_multiplier', '4')
 EXECUTABLE_POLICIES = "'ContextAwareProblemsV1'"  # IndexProfiles.executablePolicies (IndexPolicy.values)
 # Database.visible (the same text before and after L5); `{reader}` a quoted literal.
 VISIBLE = ("EXISTS(SELECT 1 FROM ch_users ou WHERE ou.id=s.owner AND ou.enabled) AND EXISTS(SELECT 1 FROM ch_users ru WHERE ru.id={reader} AND ru.enabled) "

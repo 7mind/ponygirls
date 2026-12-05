@@ -1,0 +1,694 @@
+# @ponygirls/pi-search
+
+The local search engine of the Pi extensions (`docs/drafts/20261205-1815-local-search-engine.md`, section 6). Its
+text half is a SQLite index (`node:sqlite`, FTS5) that names the documents that can contain a literal and ranks
+chunks by words. It stores no text, and it is as private as the text it indexes. It also stores the embedding
+vectors of chunks and ranks them exactly (below, Vectors), answers "the chunks nearest to this vector" from a
+USearch graph that each process builds over them in memory (below, The graph), and has the client of an embedding
+service (below, the embedding client). One object puts these together (below, Semantic and hybrid search): it
+embeds the chunks in the background and answers a query in words by meaning, alone or joined with the word
+ranking. Everything but the graph depends on Node's own modules only; the USearch addon is loaded when a graph is
+opened, or a semantic search with a service. The tools that use the engine are not here.
+
+```ts
+import { openSearchIndex } from '@ponygirls/pi-search';
+
+const index = openSearchIndex({ directory: '/path/to/session.jsonl.search' });   // directory: null: in memory
+index.put({ key: 'entry-17', digest: sha256OfText, text });
+index.literalCandidates('Drawer 123', { kind: 'all' });             // { kind: 'narrowed', keys } or { kind: 'unnarrowed' }
+index.words('HTTPServer restart', { kind: 'keys', keys }, { limit: 10, offset: 0 });   // { hits, total }
+index.close();
+```
+
+## The contract as built
+
+**Documents.** `put` indexes `text` under `key`. The same key with the digest held does nothing, whatever the text
+is; another digest replaces the document's entries. The engine never computes a digest. `digestOf`, `remove` (whether
+a document was removed) and `counts` (documents and chunks) read and change the same store. A text is any JavaScript
+string. A key and a digest are well-formed strings without U+0000 of at most 1,024 UTF-16 units
+(`MAX_NAME_UNITS`); another one is refused (`name-not-storable`), because SQLite would store an unpaired surrogate as
+U+FFFD and so two keys as one. Such a key in a scope, in `digestOf` or in `remove` names no document.
+
+**The index holds no document as such.** No table stores a text (the two FTS5 tables are contentless; the other
+tables hold keys, digests and positions), and nothing in the engine reads a text back from the index. What it does
+store is, of every document, which trigrams it has, and, of every chunk, its folded words with their places in the
+row. A reader of its files can reconstruct much of a text from that, and a short text completely. The index is as
+private as the text, and its privacy is that of its directory (below).
+
+**Chunks.** A text is cut into chunks that cover it without gap or overlap, each at most 2,048 bytes of UTF-8
+(`MAX_CHUNK_BYTES`; an unpaired surrogate counts three), none ending inside a surrogate pair. Where the rest of the
+text does not fit, the cut is the last possible place of the first kind that exists within the limit: after a line
+feed; after a white space character (the Unicode property White_Space); between a word character and a code point
+that is none, in either order; between two code points. An empty text has no chunk. `start` and `length` of a hit
+are in UTF-16 units of the document's text.
+
+**`literalCandidates(literal, scope)`.** Every indexed document in scope whose text contains the literal
+(`String.prototype.includes`) is among `keys`, or the answer is `unnarrowed`. Documents that do not contain it may be
+among `keys`: the consumer searches the texts it gets. The answer is `unnarrowed` for a literal of fewer than three
+code points, for a literal with an unpaired surrogate (it may be half of a pair in a document, and part of another
+code point there) and for a literal of more than 1,024 UTF-16 units (`MAX_LITERAL_UNITS`). The table is FTS5,
+`trigram case_sensitive 1`, `detail=none`, one row a document; the literal is asked as the conjunction of its
+trigrams.
+
+**The word rule** (`wordCharacter`, `runs`, `fold`, `words`, `spaced`, `parts`) is the port of `chronicle.WordRule`:
+a word character is a code point that is Alphabetic or of general category Nd; `spaced` puts a space after a small
+letter or a digit before a capital, and before the last of several capitals that a small letter follows; the parts
+of a text are the words of its spaced form. The words of a text are the longest runs of word characters of its fold,
+and the fold is taken of the whole text. The index and the query cut text with these functions and no others.
+
+**The word index** has one row a chunk: the words of the chunk, then the words of its spaced form (`HTTPServer`
+gives `httpserver`, `http`, `server`; a word that no change of case touches is there twice). The fold is taken of
+the whole chunk and of the whole spaced chunk. A word reaches FTS5 as the hexadecimal digits of its UTF-8 bytes
+under the `ascii` tokenizer, which can neither split nor drop such a token. A word of more than 255 bytes of UTF-8
+(`MAX_WORD_BYTES`) is not indexed. No stemming, no stop words.
+
+**`words(query, scope, page)`.** Each longest run of word characters of the query, as written, is required: all of
+its words, or, where its parts are other words, all of its words or all of its parts. A run is folded on its own. A
+hit is a chunk; `score` is FTS5's BM25 with the sign turned, so higher is better; equal scores are ordered by key (by
+code point), then by start. `total` is the number of chunks in scope that match. A `SearchRefusal` with its `reason`
+is thrown, and no page returned, for: a query of more than 1,024 UTF-16 units (`query-too-long`, `MAX_QUERY_UNITS`);
+a query without a word character (`no-word`); a query word above the limit (`word-too-long`); a limit that is not a
+whole number from 1 to 100 (`limit-out-of-range`); an offset that is not a whole number from 0
+(`offset-out-of-range`); an offset above 0 that is not below the total (`offset-beyond-total`). So an empty page has
+one meaning: no chunk in scope matches. Within the bound every query is answered, however many runs it has.
+
+**Scope** restricts both searches to the documents whose keys it lists, inside SQLite. An `unnarrowed` answer
+stays `unnarrowed` under a scope.
+
+**The directory.** An index on disk is a directory that the engine owns. `openSearchIndex` creates it where there
+is none (its parent must exist) and sets the directory it created to mode 0700, whatever the process's umask. It
+takes the directory's real path as the operating system resolves it (symbolic links and `..` included) and keeps its
+database in a file of a fixed name inside. A real path that is not valid UTF-8 cannot be named by a JavaScript
+string and is refused with `IndexDirectoryNotNameable`. A directory may have any other name: only `directory: null`
+is memory.
+
+**Privacy** is one check of the directory's owner and mode bits. A directory that is not the user's own, or whose
+mode lets its group or others read, write or enter it, is refused with `IndexDirectoryNotPrivate` and left as it
+is; the mode of a directory that already existed is never changed. This protects the index against other users of
+the host by owner and mode bits, and by nothing more: access-control lists are not examined, no file inside the
+directory is checked or changed, and the user's own processes are not defended against.
+
+Several connections and processes may open one index (WAL). Every call is one transaction, a mutating one a write
+transaction; `transaction(body)` makes the calls of `body` one transaction that takes effect as a whole or, when
+`body` throws, not at all. A call waits up to five seconds for another connection's write transaction and then fails
+with SQLite's error.
+
+**Versions.** The index records two sets of versions. Its text half records the version of its format, of the word
+rule and of the chunk rule: opening an index of other ones empties the text half, and the consumer puts its documents
+again. Its vectors record the version of their stored form and of the chunk rule: opening an index of other ones
+removes every vector and every space. So a change of the format or of the word rule empties the text and keeps the
+vectors, and a change of the chunk rule empties both. An index made before the store had vectors gains their tables
+when it is opened and loses nothing. A connection whose index was emptied, in either half, by a process of other
+versions fails each call with `IndexVersionChanged`. A database without a version record is not touched: opening it
+fails.
+
+## Vectors
+
+```ts
+import { openVectors } from '@ponygirls/pi-search';
+
+const vectors = openVectors(index, { id: spaceId, dimensions: 768 });
+const chunks = vectors.missing(64);                       // chunks of the index without a vector in this space
+vectors.put(chunks.map((chunk, at) => ({ chunk, vector: embedded[at] })));
+vectors.exact(queryVector, 10, { kind: 'all' });          // [{ chunk: { key, digest, start, length }, score }, ...]
+```
+
+**What a vector belongs to.** A vector is stored for a space, a document's key and digest, and a chunk's start and
+length. It is live while the index has a document of that key with that digest and a chunk of that start and
+length. Only live vectors are counted, ranked, read or reported. A chunk is named everywhere with its digest
+(`ChunkRef`: key, digest, start, length): `missing` gives the digest of the text to embed, and `put` stores a vector
+only while the index still holds that text under the key. A document replaced while its text was being embedded
+refuses the vector, also where the new text has a chunk at the same start and length.
+
+**When a document goes, its vectors go.** `put` of a document deletes, in its transaction, the vectors stored under
+that key for another digest, in every space; `remove` deletes those of the key. Both do so whether or not the index
+holds the document, because the vectors outlive the text half (above). The same key and digest put again after the
+text half was emptied makes that document's vectors live again, with their values and under new ids (below): they
+are not `missing`. Vectors of a key that is never put or removed again stay in the database, unserved.
+
+**The stored form.** A vector is brought to unit length (the norm is the square root of the sum of the squares,
+added in the order of the components in double precision; each quotient is rounded to a 4-byte float) and each
+component is stored as the nearest 2-byte float, little-endian. `read` and `exact` work from the stored components,
+so a vector read back is the stored one, not the one given, and its length is 1 only to the precision of 2-byte
+floats. A platform that is not little-endian is refused.
+
+**Ids.** Ids ascend over all spaces of an index, and the id of a committed vector is never given to another
+vector, also when the vectors are removed for other versions: the highest id given is carried over. A second vector
+for a chunk deletes the first and gets a new id. **An id is live once**: a vector that stopped being live never is
+live again under its id. A document replaced or removed deletes its vectors; and where vectors were kept for a text
+that the index did not hold (the text half emptied for other versions), `put` of that document gives them new ids
+in its transaction, above every id given before, in the order they had, their values unchanged. So whoever has
+read the vectors up to an id finds every vector that is live later above it. What a transaction sees of its own
+writes, ids included, is undone with it when it is taken back, so a caller that keeps an id, such as the graph
+over the vectors, reads it from committed state.
+
+**`put(vectors)`** stores one vector for each chunk named, all or none, also inside a transaction of the caller's
+that goes on after a refusal. A `VectorRefusal` with its `reason` is thrown, and nothing stored, for: more than
+1,024 vectors (`too-many-vectors`, `MAX_VECTOR_BATCH`); a vector of another length than the space's dimensions
+(`wrong-dimensions`); a component that is not finite (`not-finite`); nothing but zeros (`zero-vector`); a chunk that
+is not, by key, digest, start and length, a chunk of the index now (`not-a-chunk`).
+
+**`missing(limit)`** is the first `limit` chunks of the index without a live vector in the space, by key (by code
+point), then start. **`counts(scope)`** is the chunks in scope and how many of them have one. `limit` is 1 to 1,024.
+
+**`exact(query, k, scope)`** brings the query to unit length as it does a stored vector (and refuses what `put`
+would refuse), and gives every live vector in scope a score: the products of the query's components and the stored
+ones, added in the order of the components in double precision. It returns the `k` best, higher score first, equal
+scores by key (by code point), then start. `k` is 1 to 100 (`k-out-of-range`). It reads the vectors in pages of
+1,024 by ascending id inside one read transaction, and keeps only the best `k` between pages.
+
+**`read(afterId, limit)`** returns up to `limit` (1 to 1,024) live stored vectors of the space with an id above
+`afterId`, ids ascending, each with its chunk. **`live(ids)`** returns those of `ids` that are the id of a live
+vector of the space; anything else in `ids` is left out. **`stored(ids)`** returns the live stored vectors whose
+id is among `ids` (at most 1,024 different ones), ids ascending, each with its chunk.
+
+**Spaces.** A space is named by its id (a string under the bounds of a key) and has one number of dimensions. It is
+held from its first `put` until it is dropped. `openVectors` writes nothing; it refuses a space that the index holds
+with another number of dimensions (`space-of-other-dimensions`), and so does every later call. Spaces do not see
+each other's vectors or ids. `vectorSpaces(index)` lists the held spaces by id with the number of their live
+vectors; `dropVectorSpace(index, id)` deletes a space with its vectors, after which the id can be held with another
+number of dimensions. An id that no space is held under, or that no space can have, deletes nothing.
+
+**Scope, transactions and connections** are those of the store: a scope is filtered inside SQLite, every call is
+one transaction or part of the caller's, and what one connection commits another reads.
+
+**Limits.** `exact` is a measuring instrument: 20,000 vectors of 768 dimensions took 0.15 to 0.2 s in memory. It
+visits the vectors of every space of the index to find those of one, and those of every key to find those of a
+scope. `missing` reads the chunks from the first key on at each call (40 ms for 20,000 chunks that all have
+vectors). No table of a text half of a later format may have a name that begins with `vector`: emptying the text
+half drops every table whose name does not.
+
+## The graph
+
+```ts
+import { openVectorGraph } from '@ponygirls/pi-search';
+
+const graph = openVectorGraph(index, vectors, { clock: performance });
+while (graph.advance({ vectors: 2_000, milliseconds: 500 }) > 0) await nextTurn();   // builds in slices
+graph.nearest(queryVector, 10, { kind: 'all' });                // { hits, lacking, method: 'graph' }
+graph.close();
+```
+
+**What it is.** A USearch graph (HNSW) over the stored vectors of one space. **It lives in memory only and is built
+from the table at each start**: `openVectorGraph` gives an empty graph, `advance` builds it from `Vectors.read`, and
+nothing of it is written to disk, for an index in a directory as for one in memory. Until it is built, `lacking`
+says how much it does not hold yet (below). Its keys are vector ids. `vectors` must be the vectors of `index`.
+`openVectorGraph`, `nearest` and `advance` refuse a space that the index holds with other dimensions, as the
+vectors refuse it (`space-of-other-dimensions`). The settings are those of the measurement in the proposal's
+section 4.3 and are not options: inner product over the stored unit vectors, 2-byte floats, connectivity 32
+(`GRAPH_CONNECTIVITY`), 256 candidates at insertion (`GRAPH_EXPANSION_ADD`), search effort 1,024
+(`GRAPH_EXPANSION_SEARCH`). Insertion and search run on one thread: with more, the addon leaves inserted vectors
+unreachable (`docs/drafts/20261205-1815-local-search-engine/usearch-addon-facts.md`).
+
+**The addon** is the flake package `usearch-node`, linked as `node_modules/usearch` of the built package. It is
+loaded by `openVectorGraph` and by nothing else, so the rest of the package works where it cannot load; there,
+`openVectorGraph` throws `VectorGraphUnavailable` with the loader's error as its cause. Besides the store and the
+addon a graph touches one thing, which is passed to it: a clock (`now()` in milliseconds; only differences are
+used).
+
+**`nearest(query, k, scope)`** gives the `k` chunks in scope nearest to the query. The query is checked and brought
+to unit length, and `k` bounded (1 to 100), as `Vectors.exact` does it, with the same refusals. Every key the graph
+returns is looked up in the table before it is handed out, so a hit is a chunk of the index now, in scope, and its
+score is that of its own stored vector as `exact` computes it; the order is that of `exact`. What the graph itself
+ranked by, distances over 2-byte floats, is not handed out. The answer is approximate in one way only: a chunk that
+belongs among the `k` nearest may be missing from it (`agreement` measures how often).
+
+- **Scope `all`** is always answered by the graph: `method: 'graph'`.
+- **A scope of keys** with at most 1,024 live vectors (`SMALL_SCOPE_VECTORS`) is ranked by `Vectors.exact`:
+  `method: 'exact'`, and nothing is lacking. A larger one is answered by the graph, which cannot filter: it is asked
+  for 1,024 keys, what is outside the scope is dropped, and while fewer than `k` are left and the graph has more, it
+  is asked for four times as many. The last question asks for every key the graph holds.
+- **`lacking`** is the number of live vectors in scope that the graph does not hold: those with an id above the
+  last one it took in, counted in the store at each call without reading a vector. It is how a caller sees a graph
+  that is not built yet: an empty graph answers no hits and counts every vector in scope. `nearest` adds nothing to
+  the graph.
+
+**`advance(budget)`** is the only thing that grows the graph. It adds the stored vectors after the last id the
+graph took in, in the order of their ids, 64 read at a time (`ADVANCE_PAGE_VECTORS`), and stops after
+`budget.vectors` insertions or when `budget.milliseconds` have passed on the clock given to `openVectorGraph`,
+which it reads once when it begins and once before each insertion. It returns how many live vectors of the space
+the graph still lacks. A budget that is not a whole number of vectors from 1 and a time above 0 is refused.
+
+**Why the last id is enough.** An id is live once (Vectors, above): a vector that stopped being live never is live
+again under its id. So every live vector that the graph does not hold has an id above the last one it took in, and
+the graph keeps no list of ids to come back to.
+
+**Keys of vectors that are not live.** A document replaced or removed deletes its vector rows; their keys stay in
+the graph until `nearest` meets them, drops them from the answer and takes them out of the graph. They cost room
+in the graph's answers, not correctness. Each `advance` counts them: the keys the graph holds, less the live vectors
+of the space with an id up to the last one taken in. When that is more than a quarter of the keys
+(`STALE_KEYS_SHARE`), `advance` discards the graph and builds it again from the first id; until it is built,
+`nearest` answers from what is there and `lacking` counts the rest.
+
+**`agreement(queries, k)`** is the share of the `k` nearest by `Vectors.exact`, over all the queries and scope
+`all`, that `nearest` returns; 1 where `exact` returns nothing. It measures the graph as it is, a graph that lacks
+vectors included.
+
+**Several graphs** on one index, in one process or in several, each are built from the same table. A vector put
+through one connection is added by the `advance` of another's graph, and a document removed through one is not
+answered by another's, because every answer is checked against the table. A space dropped, or versions that
+remove the vectors, leave a graph that answers nothing and lacks nothing until vectors are put.
+
+**Transactions.** A graph is not transactional. `openVectorGraph` and `advance` read committed state and are
+refused inside a transaction of the index (`VectorGraphRefusal`, `in-transaction`). `nearest` inside one answers
+from the graph as it is, checked against what the transaction sees: a document it removed is not answered, a vector
+it put is counted in `lacking`; the graph itself is not changed there, since the transaction may be taken back.
+
+**What it costs**, measured for 20,000 vectors of 768 dimensions in clusters, on a busy host, one run each:
+
+- **Building, at each start.** An insertion took 0.6 to 1 ms (2 ms was measured for vectors without clusters):
+  12 s for the 20,000 in slices of 500 ms. By these figures, not measured: one to four minutes of slices for
+  100,000 vectors, the largest session.
+- **Each `advance` counts in the store**, whatever its budget: the live vectors up to the last id taken in, and
+  those after it. That was 40 ms for 20,000 vectors when there was nothing to add, and grows with their number.
+  A budget not much longer than the count spends its time counting: in slices of 50 ms the same graph took 37 s
+  to build.
+- **`nearest`**: 2.3 ms under scope `all`, 18 ms under a scope of 5,000 keys, 41 ms for a small scope ranked
+  exactly. On a graph that is far behind, the count for `lacking` reads every live vector after the last one held:
+  39 ms on an empty graph.
+- A scope is filtered after the graph answered. A scope that holds few of the vectors near the query makes the
+  graph answer with all its keys: time that grows with the graph, not with `k`.
+- `advance` blocks the process while it runs: a slice is as long as its budget, one insertion and the counts.
+- A graph is held whole in memory by every process that opens one, beside the store.
+
+## Where the fold differs from `TextFold`
+
+The fold is the same rule: the lowercase of the Unicode Standard without a language, U+0130 to two code points, a
+capital sigma to the final small sigma under Final_Sigma. It is computed by `String.prototype.toLowerCase`, and the
+classes are the `\p{…}` classes of the same ICU, so **the tables are those of the running Node**, not of the JVM.
+Node 24.22.3 has Unicode 17.0, where Chronicle's JDK has 16.0: 148,191 word characters against 143,519, and 1,488
+code points that do not fold to themselves against 1,460. A Node of another Unicode version changes the rule
+without changing the recorded version of the word rule.
+
+## What FTS5 does not index as it is
+
+- **U+0000.** The trigram tokenizer skips it in a text (`ab`, U+0000, `cd` is indexed as `abcd`), and a MATCH
+  expression ends at it.
+- **An unpaired surrogate.** SQLite's text is UTF-8; Node hands it over as U+FFFD.
+
+Both are written as U+FFFD before a text is indexed and before a literal is asked. The replacement is code point by
+code point, so a text that contains a literal still contains it afterwards: such a document can become a candidate
+for a literal it does not contain, never the reverse. No document has to be a candidate for every literal. The
+generated test found no other code point that is lost (noncharacters, controls, U+FEFF, private use and code points
+above U+FFFF are among its characters).
+
+## Limits
+
+- **A capital sigma is folded by its surroundings**, and those of a chunk are not those of a query's run. The chunk
+  `ΟΔΟΣ.Name` has the words `οδοσ`, `name`: a cased letter follows the sigma past the full stop. The query run
+  `ΟΔΟΣ` is folded on its own to `οδος`. So the query `ΟΔΟΣ.Name` does not find the text `ΟΔΟΣ.Name`; the query
+  `οδοσ` does. A sigma beside a chunk's edge is folded without what the next chunk holds.
+- A query and a literal are bounded because FTS5 parses a query in time that grows with the square of its terms.
+  Within the bound a query can still be slow: one of 512 one-letter runs that most chunks hold took 1.6 s on 19,000
+  chunks.
+- A literal is asked by at most 64 of its trigrams, spread evenly (`MAX_LITERAL_TRIGRAMS`). A literal of more
+  trigrams narrows a little less and loses nothing.
+- A run of word characters longer than a chunk is cut between two code points, and its pieces are words of their
+  chunks: a piece within the word limit is indexed though the text has no such word. A word within the limit is
+  never cut.
+- A text of a script without spaces (Chinese, Japanese, Thai) is one word from punctuation to punctuation; the
+  literal leg is the one that finds a term inside it.
+- Deleted entries of the FTS5 tables are removed by FTS5's own merges; nothing here compacts the database.
+- Nothing here asserts a time. On 35 million characters of this repository's sources, `put` took about ten seconds
+  in memory.
+
+## Tests
+
+The flake check `ponygirls-pi-search` type-checks the sources and the tests and runs `node --test tests/*.test.ts`
+(Node 24.22 or later) under the repository's JUnit gate, which rejects a failure, an error, a skip and a run without
+a test. A bare `node --test` does not reject a skip. The contract cases run against an index in memory and one in a
+directory. The exact ranking is held to a plain loop in the tests over vectors whose stored form the tests work
+out themselves. The tests of the graph run the real addon, which the check links as `node_modules/usearch`, over
+seeded vectors in clusters; they hold every hit to the scores of `Vectors.exact`, and the graph's agreement with the
+exact ranking to a bound (0.97; observed 0.99867 over 300 queries on 6,000 vectors of 64 dimensions). One test
+runs a copy of the sources from which the addon cannot be resolved.
+
+## The embedding client
+
+`src/embedding/` is the client of an embedding service that speaks the OpenAI embeddings API and says what it serves
+in a manifest (`embedding-manifest-v1`). It is a port of the services' contract: `EmbeddingSpace` and
+`EmbeddingManifest` of `shared/retrieval-core`, and `EmbeddingService`, `HttpEmbeddingService` and `JsonHttp` of
+`shared/model-http`. It stores nothing, retries nothing and decides nothing about adoption.
+
+```ts
+import { embeddingService, manifestId, nodeEmbeddingDependencies } from '@ponygirls/pi-search';
+
+const service = embeddingService(configuration, nodeEmbeddingDependencies());   // throws for an invalid configuration
+const manifest = await service.current(signal);        // reported: asked now; declared: what the configuration states
+const embedder = service.bound(manifest);
+const vectors = await embedder.documents(texts, signal);   // Float32Array[], in the order of the texts
+const vector = await embedder.query(text, signal);
+```
+
+**The space and its id.** `spaceId(space)` is the SHA-256 of the UTF-8 bytes of the compact JSON array
+`["embedding-space-v2",model,revision,dimensions,sendDimensions,queryPrefix,documentPrefix,normalization]`, as
+`EmbeddingSpace.id`; `manifestId` is the id of the manifest's space, and details take no part in it. An unpaired
+surrogate is hashed as a question mark, as the JVM hashes it; a space with one is refused wherever a manifest is
+validated.
+
+**The manifest.** `parseManifest(text)` gives the valid manifest of a document or throws; `validateManifest` checks
+a manifest that code built; `manifestDocument` writes one, members in the format's order. The bounds are the
+reference's (`MAX_MANIFEST_BYTES`, `MAX_MANIFEST_NAME_UNITS`, `MAX_MANIFEST_PREFIX_UNITS`, `MAX_DIMENSIONS`,
+`MAX_NATIVE_DIMENSIONS`, `MAX_MATRYOSHKA_WIDTHS`); lengths are counted in UTF-16 units. A whole number of a document
+is one written in digits only: the reader keeps every number as its document writes it, so `768.0` and `7.68e2` are
+refused. Of a member that a document writes twice, the last one is held. A refusal names its fault and holds no
+text of the document.
+
+**The configuration** (`EmbeddingConfiguration`) has the members of the block of `nix/lib/embedding-options.nix`:
+`operationUrl`, `credentialFile`, `manifestUrl`, the seven members of the space (`model`, `revision`, `dimensions`,
+`sendDimensions`, `queryPrefix`, `documentPrefix`, `normalization`), and the bounds `deadlineMs`, `maxBatch`,
+`maxInputBytes`, `maxRequestBytes`, `maxResponseBytes`. A member that is not stated is `null`. The identity is
+*reported* (`manifestUrl` alone) or *declared* (all seven members, no `manifestUrl`). `embeddingService` checks it
+and throws: for both ways (`identity-both`), for neither or a part of the seven (`identity-neither`), for an address
+that is no full HTTP URL without user information and fragment, for a manifest URL of another origin than the
+operation's (the credential is sent to it), for an empty `credentialFile`, for a bound that is no whole number of at
+least 1, a `deadlineMs` above a day or a `maxBatch` above 1024, and for a declared space that is not usable (no
+model or revision, dimensions outside 1 to 4000, a normalization other than `cosine`). A declared space that is
+usable and outside a manifest's bounds is the `manifest` failure.
+
+**The dependencies** (`EmbeddingDependencies`) are everything the client touches: `fetch` (one HTTP exchange, which
+gives the body in the bytes received), the reader of the credential file, and the timer of the deadlines.
+`nodeEmbeddingDependencies()` gives those of a Node process; its exchange is made by Node's `http` and `https`
+modules on a connection of its own, not by Node's `fetch`, which decodes a compressed body before its bytes can be
+counted and refuses the ports that a browser refuses. The client holds no state beside what `embeddingService` was
+given.
+
+**The credential** is read from its file before every request, as `BoundedSecretFile` and `JsonHttp.credential` read
+it: the path is absolute, its links are resolved, the resolved leaf is a regular file of at most 16,384 bytes of
+strict UTF-8; the white space at its end is no part of it (the JVM's white space: a no-break space stays). An empty
+credential sends no `Authorization`; any other is sent as `Bearer`. A file that is absent, unreadable, no regular
+file, too large or no UTF-8 is the failure `credential` / `unavailable`; a credential with a control character
+(below U+0020, or U+007F) is `credential` / `invalid`. No failure, message or thrown value holds the credential or
+anything a transport or a file system threw.
+
+**`current`.** Declared: the manifest of the declared space without details, and no request. Reported: a GET of
+`manifestUrl` with the credential, within `MANIFEST_DEADLINE_MS` (10 s) and `MAX_MANIFEST_BYTES`; only a status of
+200 to 299 is an answer; the answer must be a valid manifest with details.
+
+**`bound(manifest)`** throws the `manifest` failure for a manifest outside its bounds, and under a declared identity
+for a manifest of another id than the declared one. Under a reported identity a manifest without details can be
+bound (the saved one of an identity that was declared before). A binding is of the manifest as it is when it is
+bound: it keeps a copy that nothing can change, and its `manifest` (which has no setter), its prefixes, its
+dimensions and its stamp are those of that copy. The manifest that a declared service gives cannot be changed either.
+
+**A request** is a POST of `{"model":…,"input":[…],"encoding_format":"float"}`, with `"dimensions"` after them
+exactly when the manifest's `sendDimensions` is true. Each input is the text with the manifest's `documentPrefix`
+(`documents`) or `queryPrefix` (`query`) before it. No redirect is followed, and no compression is asked for.
+
+**How `documents` splits.** The texts are put into requests in their order: a request takes the next text for as
+long as it has fewer than `maxBatch` texts and its body stays within `maxRequestBytes`. The requests are sent one
+after another, each with the whole `deadlineMs` for itself, and the vectors come back in the order of the texts. The
+call gives all vectors or fails: when a request fails, the requests after it are not sent and the vectors of the
+ones before it are dropped. **A text beyond its bound** fails the whole call with the `input` failure, which names
+the index of the text, before anything is sent: a text that with its prefix has more than `maxInputBytes` bytes of
+UTF-8 (`input-bound`) or an unpaired surrogate (`not-encodable`), and a text whose request would be beyond
+`maxRequestBytes` when it holds that text alone (`request-bound`). Nothing is cut. A call without a text is
+refused too (`no-text`). `documentsInOneRequest` checks the texts in the same way and sends the first of those
+requests only: it gives the vectors of the texts that request holds.
+
+**An answer** is taken in this order, and nothing of it is touched before the checks before it have passed. A
+status that is no answer is `status` (a POST is answered by every status below 400, as in the reference). Under a
+reported identity the header `X-Embedding-Space` must then be the bound manifest's id, once: an answer without it
+(`stamp` / `absent`), with another value or with two (`stamp` / `other`) is refused before its body is touched.
+Under a declared identity no header is examined. The body is read up to `maxResponseBytes` of the bytes received,
+whatever its `Content-Encoding`; with the chunk that crosses the bound the failure is `response-bound` and the
+request is aborted at once, without waiting for the body to close. A body that is no UTF-8 or no JSON is
+`not-json`, a compressed one included: none is decoded. Then `data` must hold as many entries as the request had
+texts, each with its `index` (0 to the count less one, each once, in any order; a whole number as it is written,
+which `1.0` and `10e-1` are and `1e-400` is not) and its `embedding`:
+exactly the manifest's dimensions, every member a finite number that is finite as a 4-byte float, and not zero in
+every place as 4-byte floats; else `output`. A vector is given as a `Float32Array` of the numbers the service sent:
+it is neither normalised nor refused for its norm, as in the reference.
+
+**Deadline and cancellation.** An exchange that has not ended `deadlineMs` after it began fails as `deadline` and
+is aborted. The exchange is the reading of the credential, the request, the answer's headers and the reading of its
+body; the body that was read is decoded and checked after it, and that is not timed. A call whose caller's signal is aborted fails as `cancelled` and its request is aborted; a call whose signal is
+aborted when it is made fails so before anything else, a declared `current` and a call with texts that would be
+refused included. One call is one attempt for each request.
+
+**Failures.** Everything is thrown as an `EmbeddingError`, whose `reason` is one of a closed set of values:
+
+| `reason.kind` | With | The reference's code |
+|---|---|---|
+| `configuration` | `fault` | `config` |
+| `credential` | `fault`: `unavailable`, `invalid` | `config` |
+| `manifest` | `fault` | `model-identity` |
+| `input` | `fault`, `index` | `invalid` |
+| `transport` | | `model-transport` |
+| `deadline` | `deadlineMs` | `model-timeout` |
+| `cancelled` | | none: the cancellation of the caller's fibre |
+| `status` | `status` | `model-http` |
+| `response-bound` | `maxBytes` | `model-response-bound` |
+| `stamp` | `stamp`: `absent`, `other` | `model-identity` |
+| `not-json` | | `model-json` (for the manifest: `manifest` / `not-json`, as the reference turns it into `model-identity`) |
+| `output` | `fault` | `model-output` |
+
+### Where the port differs from the reference
+
+- **No watch and no hold.** The reference's binding asks its service again at an interval, keeps an identity state
+  and refuses calls while the service reports another manifest. Here `bound` only checks the stamp of every answer;
+  when a manifest is adopted and what a changed one means is the consumer's.
+- **No admission and no telemetry.** The reference's client has running slots, a queue (`model-busy`) and
+  telemetry. Here the requests of a call are sent one after another, and calls are not limited.
+- **`documents` splits.** The reference refuses more texts than `maxBatch` and a request beyond `maxRequestBytes`
+  (`invalid`); here they become several requests. A single text beyond a bound is refused as there.
+- **The failures are values of a kind**, not codes: the unreadable credential is told apart from the rest of
+  `config`, a refused stamp from a refused manifest, and the stamp failure says whether a stamp was absent.
+- **The manifest's deadline** is a parameter of the reference (10 s in production) and the constant
+  `MANIFEST_DEADLINE_MS` here. The deadline of the question for the manifest includes the reading of the
+  credential; in the reference only an embedding call's does.
+- **The bounds of a configuration** are whole numbers up to 2^53 - 1 where the reference has 32-bit ones. The
+  greatest `deadlineMs` is the reference client's day; the Nix option allows an hour.
+- **Addresses** are read by Node's URL parser, and must begin, as written, with `http://` or `https://` and a host.
+  The reference uses the parser of its HTTP library; texts that the two read differently were not looked for.
+- **A credential with a character above U+00FF** is `credential` / `invalid`: `fetch` cannot put it into a header.
+  The reference hands it to its HTTP library.
+- **Decoding is not timed.** The reference's timeout encloses the decoding of an answer. Here the deadline bounds
+  the exchange up to the last byte of the body; the size of the body is bounded, and its decoding and checking are
+  not timed.
+- **One connection for each request.** The exchange of `nodeEmbeddingDependencies()` opens a connection, sends
+  `Connection: close` and keeps none; the reference's HTTP client keeps connections for further requests.
+- **An answer of the largest size is examined in one piece**, without a pause: reading the indices as they are
+  written costs about 0.6 s for an answer of 16 MB (1,024 vectors of 768 numbers), in which nothing else of the
+  process runs.
+- **The bound of an answer** is examined after each chunk, so up to one chunk is held beyond it; the reference
+  reads one byte beyond it.
+- **The size of a request** is that of the body this client sends, which escapes only what JSON requires. Whether
+  the reference's JSON writer escapes more (U+007F to U+009F), and so counts more bytes for a text with such a
+  character, was not examined.
+- **Numbers of an answer.** Only a JSON number is a member of a vector or an index. Whether the reference's JSON
+  library also takes a number that is written as a JSON string was not examined.
+
+### Tests and the live check
+
+`tests/embedding-manifest.test.ts` runs `shared/retrieval-core/src/test/resources/embedding-manifest-cases.json`, the
+cases that the Scala reader and the model server's Python reader run (the flake check names the file in
+`EMBEDDING_MANIFEST_CASES`). `tests/embedding-service.test.ts` runs the service over a scripted transport and a
+clock that the test moves; `tests/embedding-http.test.ts` runs it with the dependencies of Node against a server on
+the loopback interface and credential files in a temporary directory.
+
+`live-check.mjs` is one run against a live service and no part of the flake check:
+
+```bash
+node live-check.mjs <operation URL> <manifest URL> <path of the credential file>
+```
+
+It prints the manifest's id, its dimensions and the lengths of its texts, whether the stamp of each answer equals
+the id computed from the manifest, the vectors' lengths and norms, and whether a query is nearer to a sentence that
+answers it than to an unrelated one. It prints no credential, and no text that the service chose (a model's name, a
+revision, a prefix, a stamp), because a service can put into those what it was sent. Every line it prints passes
+through one function that puts `<credential>` in the place of the credential's text.
+
+## Semantic and hybrid search
+
+```ts
+import { openSemanticSearch, embeddingService, nodeEmbeddingDependencies } from '@ponygirls/pi-search';
+
+const search = openSemanticSearch({
+  index,
+  service: embeddingService(configuration, nodeEmbeddingDependencies()),   // null: no service is configured
+  texts: { text: (key, digest) => textOfTheDocument(key, digest) },        // the index stores no text
+  dependencies: { clock: Date, graph: { clock: performance } },
+});
+let report = await search.step({ vectors: 2_000, milliseconds: 200 }, signal);   // again, at the consumer's own pace
+const page = await search.hybrid('how the server restarts', { kind: 'all' }, { limit: 10, offset: 0 }, signal);
+page.hits;      // [{ key, start, length, score }, ...]
+page.pending;   // how many chunks in scope could not take part in the vector ranking
+search.close();
+```
+
+`src/semantic/` is one object over an index. It learns which manifest the embedding service serves and binds the
+index to it, embeds the chunks of the index in the background in steps that the consumer asks for, and answers
+`semantic` and `hybrid` searches from the graph over the stored vectors. It makes no request of its own accord:
+`step`, `semantic` and `hybrid` each make at most one.
+
+### Which model an index is bound to
+
+- **Adoption.** The first step learns the service's manifest (`EmbeddingService.current`) and adopts it for the
+  life of the object: the manifest's document and the time by the clock given are recorded in the index (table
+  `vector_adoption`, which lives and goes with the vectors), and everything the object embeds and ranks is in the
+  space of that manifest's id. The space of an index is the one adopted last.
+- **The same manifest as last time** is not adopted again: the adoption keeps its time, the stored vectors are
+  used, and nothing is embedded again.
+- **Another manifest than last time** is adopted. Its space has no vector yet, so the chunks are embedded again
+  by the steps, and a search ranks in the new space only and counts what it lacks. The vectors of every other
+  space are removed when, in one state of the store, every chunk without a vector in the adopted space belongs to
+  an unavailable document (below, Removing the vectors of other spaces); until then they are all there.
+- **Hold.** An object holds for the rest of its life when the service answers a request for documents or a query
+  under another identity than the adopted one, or without a stamp (the client's `stamp` failure; hold
+  `another-identity`), and when it finds that the index has adopted another manifest through another object (hold
+  `superseded`): before a step's request, before a query, and inside the transactions that store vectors and
+  remove spaces. An object that holds sends no text: a request of it that is out is ended, and one that has not
+  left the client never leaves it. It stores no vector (also none of a request that was out when it began to
+  hold), removes nothing, and refuses `semantic` and `hybrid` with its hold. The next object adopts what the service
+  serves then. A failure of the kind of a stamp before a manifest is adopted is a failed request.
+- **No service** (`service: null`): the status says so, a step does nothing, and both searches are refused
+  (`not-configured`). The text half of the index is not touched, and the addon is not loaded.
+- **The manifest cannot be learnt**: the status carries the client's failure, a step asks again after the wait
+  (below), and both searches are refused (`not-adopted`, with that failure).
+
+### `step(budget, signal)`
+
+A step does, in this order: learns and adopts the manifest if that is still to do; else puts together one request
+of chunks without a vector and stores the vectors that come back; lets the graph take in stored vectors
+(`VectorGraph.advance`); removes the vectors of other spaces where the rule above allows.
+
+- **At most one request to the service a step**, whatever the bounds of the client's configuration: the request
+  for the manifest, or one request of at most 16 chunks (`CHUNKS_PER_REQUEST`), made by
+  `BoundEmbedder.documentsInOneRequest`, which sends as many of the chunks as one request holds. Where that is
+  fewer than the step put together, the vectors of those are stored and the next step goes on after the last of
+  them. The step that learns the manifest sends no chunk. A second `step` while one is running is refused
+  (`step-running`).
+- **The chunks** are read in the order of the store (key, then start), from where the step before stopped
+  (`Vectors.missingAfter`), so documents that cannot be embedded do not stand in the way of those after them.
+- **The text of a chunk** is cut from the text that the consumer gives for the chunk's document
+  (`TextSource.text(key, digest)`). The consumer is trusted: the text it gives for a key and a digest is taken to
+  be the text it indexed under them. The package makes and compares no digest of a text; a digest is the
+  consumer's own name for a text, of a form the package does not know. One cheap check guards against a bug of
+  the consumer and is no proof of identity: cut by the chunk rule, the text must give exactly the chunks the index
+  holds for the document. Another text that cuts at the same places passes it. The text asked for last is kept,
+  so a document of many chunks is asked for and cut once.
+- **Unavailable documents.** A document is unavailable when its text is null (`no-text`), does not cut into the
+  index's chunks (`other-chunks`), or holds a chunk that the embedding client refuses before it sends anything
+  (its `input` failure: beyond a bound of the configuration, or not encodable). Its chunks are passed over and
+  counted (`status().unavailable`). It stays unavailable for the life of the object and is not asked for again;
+  put again under another digest it is another document.
+- **Storing.** The vectors of a request are stored a document at a time in one transaction, in which the object
+  first looks whether the index has adopted another manifest meanwhile; it stores nothing then, and holds.
+  `Vectors.put` refuses a chunk whose document was replaced or removed while its text was embedded; those vectors
+  are dropped (`report.superseded`), the other documents of the request keep theirs, and the new text is embedded
+  by a later step.
+- **A failed request** (of the manifest or of chunks) is recorded in the status, and the next one is not made
+  before a time that grows with each failure in a row: 2 s after the first, doubled each time, at most 5 minutes
+  (`BACKOFF_FIRST_MILLISECONDS`, `BACKOFF_MAX_MILLISECONDS`), by the clock given. A success ends it. While it
+  lasts, a step still lets the graph take in vectors. A step throws nothing that the service did; what is no
+  failure of the embedding client (a broken invariant, an error of the store) is thrown.
+- **The budget** is the graph's (`{ vectors, milliseconds }`, checked as there: `budget-out-of-range`). Its time is
+  measured on the graph's clock and counts the work of the step, not its wait for the service. It bounds the work
+  that grows with the corpus: once it is spent, no further page of chunks is read from the store (256 at a time,
+  `MISSING_PAGE_CHUNKS`), no document is asked for and cut, and the proof before a removal (below) is not begun;
+  the next step goes on where this one stopped. The graph gets what is left of the time, and the number of
+  vectors. Two things are outside it (What it costs, below): the graph's count of its live keys, and the proof
+  once it has begun.
+- **Removing the vectors of other spaces.** A step whose pass came to the last chunk without a vector and found
+  none to embed looks whether the index holds another space. Where it holds none, there is nothing to prove, and
+  no later step looks again. Where it holds one, the step proves in one transaction that every chunk without a
+  vector in the adopted space belongs to an unavailable document, and removes the other spaces in that
+  transaction; where the proof fails (a document was put behind the pass, by this process or another), nothing is
+  removed and the next pass begins at the first chunk.
+- **The report** says what its step saw: `embedded` and `superseded` (chunks), `cancelled`, `more`, and
+  `nextAttemptAt` (the time before which no request is made; null where one may be made now). `more: false` means
+  that this step found no chunk to embed and nothing for the graph to take in (or that the object has no service,
+  or holds). It is no promise about a later moment: another process, or a later `put`, adds work at any time, and
+  a pass that went on from an earlier step has not seen what was put behind it. A consumer goes on calling `step`
+  at its own pace for as long as the object is open; a page's `pending` and `status()` are computed when asked.
+- **Cancelled or closed.** Cancellation is the caller's way to stop waiting for the service. A step whose signal
+  is aborted before it begins, or while it waits for the service, reports `cancelled`, and nothing that the
+  service answered after that is kept: no manifest is adopted, no vector stored, no failure or wait recorded, no
+  hold begun. An abort after the last wait for the service may be too late: the step may complete. What a step
+  found out by itself before it was cancelled (that a document is unavailable) stays. A step whose object is
+  closed while its request is out reports `cancelled` too.
+
+### `semantic` and `hybrid`
+
+- **`semantic(query, scope, page, signal)`** embeds the query with the bound client (one request, also while the
+  background waits after a failure), asks the graph for the nearest 100 chunks in scope (`LEG_WINDOW`,
+  `VectorGraph.nearestHeld`) and returns the page of them: best first, each with the score of its stored vector.
+- **`hybrid`** asks the word search for its best 100 for the same query and scope and joins the two answers by
+  reciprocal rank: a chunk's score is the sum, over the legs that returned it, of 1 / (60 + its rank in that leg),
+  ranks from 1 (`RECIPROCAL_RANK_CONSTANT`, the shared retrieval core's); higher first, equal scores by key (by
+  code point), then start. A chunk that one leg alone returned has that leg's term alone. The page is of the best
+  100 of the join. The word leg, both counts and the graph's answer are read in one state of the store.
+- **`pending`** is on every page: the chunks in scope without a vector in the adopted space, plus the vectors in
+  scope that the graph does not hold yet (`Nearest.lacking`). `partial` is `pending > 0`: the answer was made
+  without those chunks. A hybrid page ranks such a chunk by its words where it has them. No vector that the graph
+  does not hold is ranked, under any scope: `nearestHeld` ranks a scope of few keys from the stored vectors only
+  where the graph holds every one of them.
+- **`ranked`** is how many chunks the ranking holds within the window; a page beyond them is refused, so an empty
+  page means that nothing was ranked.
+- **Refusals** (`SemanticRefusal`, with its `reason`), looked for in this order: `closed`; `cancelled` (the signal
+  was aborted, before the call or while the query was out; nothing that the service answered after that is kept);
+  `not-configured`; `held`;
+  `not-adopted`; `query-too-long` (the bound of the word search, `MAX_QUERY_UNITS`); `blank-query` (nothing but
+  white space); `limit-out-of-range` (1 to 100); `offset-out-of-range`; `beyond-window` (the page does not end
+  within the first 100); for `hybrid`, `words-refused` with the word search's own refusal (a query without a word
+  character, a word above its bound), before the query is sent anywhere; `embedding-failed` with the client's
+  failure; `offset-beyond-ranked`. A search is never answered in another mode, and `hybrid` never with one leg
+  because the other was refused or failed.
+
+### Status and close
+
+`status()` makes no request. It tells whether a service is configured; the adopted manifest, its space and the
+time of its adoption (null before a step has learnt it); the chunks of the index, how many have a vector in the
+adopted space, how many of those the graph holds, and how many chunks without a vector belong to unavailable
+documents that the index still holds; the failure of the last request of the background and the time before
+which no other is made; and the hold. `close()` closes the graph, of which nothing is kept; every later call is
+refused (`closed`).
+
+### What this unit added to the other parts
+
+- **`Vectors.missingAfter(after, limit)`**: the chunks without a vector that stand after a given one in the order
+  of `missing` (a later key, or the same key at a later start), for a pass that sees each such chunk once.
+- **`VectorGraph.nearestHeld(query, k, scope)`**: as `nearest`, but no vector that the graph does not hold is
+  ranked. `nearest` ranks a scope of few keys from the stored vectors and reports nothing lacking; `nearestHeld`
+  does so only where the graph holds every vector of the scope, asks the graph otherwise, and `lacking` is then
+  what the answer was made without. `nearest` is as it was.
+- **`BoundEmbedder.documentsInOneRequest(texts, signal)`**: the vectors of the first of the texts, as many as one
+  request holds under the configuration's `maxBatch` and `maxRequestBytes`, by exactly one request. Every text is
+  checked first, as `documents` checks it.
+- **The embedding client sends nothing for an exchange that has ended** (its caller cancelled, or its deadline
+  passed) while the credential file was read.
+
+### What it costs, and its limits
+
+- **The graph is built again by the steps of every start** (The graph, above). Until it holds a vector, the
+  chunk is pending under scope `all`.
+- **What the budget does not bound.** The graph counts its live keys at each `advance`, whatever its budget (40 ms
+  for 20,000 vectors; The graph, above). The proof before a removal, once begun, is one transaction that lists
+  the spaces with their vectors and counts the chunks and the vectors of the adopted space: it reads every chunk
+  and every vector once, and runs only in a step that finds nothing to embed while the index holds another space.
+  The budget is looked at between the pages of a pass, not inside SQLite: `Vectors.missing` reads the chunks from
+  the first key on (40 ms for 20,000 chunks that all have vectors) to fill one page.
+- **A scope of few keys is asked of the graph while the graph is behind in it**, which costs what a large scope
+  costs (The graph, above); when the graph holds the scope it is ranked exactly, as before.
+- **`status()` counts in the store** and asks the graph one question to learn what it lacks; it is as dear as a
+  small search.
+- **A step blocks the process** while it reads texts, stores vectors and lets the graph work; its budget bounds
+  the pages read, the texts asked for and the graph, not the storing of at most 16 vectors, one page, or one text
+  that is being cut.
+- **An unavailable document is not looked at again** by the object that found it so, also where the consumer
+  could give its text later. The next object asks again.
+- **The time of an adoption and of the next attempt** are readings of the clock given; a clock that is set back
+  makes a wait longer.
+- **Two objects of different services on one index** do not share it: the one whose manifest was adopted last
+  works, the other holds.
+
+### Tests
+
+`tests/semantic-search.test.ts`, `tests/semantic-adoption.test.ts` and `tests/semantic-background.test.ts` run the
+object over a real store and a real graph, in memory and in a directory, with a scripted embedding service
+(`tests/semantic-support.ts`): the vector of a text is made of its words, so texts that share words are near; it
+fails in the client's ways, serves another manifest, and waits until a test lets it answer. The clocks move when
+a test moves them, and one of them lets a test act between two pieces of a step's work. `tests/semantic-exchange.test.ts`
+runs the object over the embedding client itself and a scripted transport, and counts what reaches the service
+request by request.

@@ -1,6 +1,7 @@
 import { basename, dirname } from 'node:path';
 import { FactsView, formatAgo, formatCount, homeRelative, shortId, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
 import type { AttemptSummary } from './attempt.ts';
+import { formatDuration } from './duration.ts';
 import type { HistorianChronicleStatus, HistorianStatus } from './controller.ts';
 
 export function styleHistorianStatus(text: string, theme: UiTheme): string {
@@ -38,6 +39,7 @@ function chronicleValue(chronicle: HistorianChronicleStatus): FactSegment[] {
   if (chronicle.kind === 'unavailable') return [{ text: 'upload unavailable', state: 'error' }, { text: 'invalid settings', state: 'error' }];
   const upload = `upload ${chronicle.enabled ? 'on' : 'off'}`;
   const value: FactSegment[] = chronicle.endpoint === '' ? [{ text: upload }, { text: 'no destination' }] : [{ text: `${upload} → ${new URL(chronicle.endpoint).host}` }];
+  if (chronicle.source !== 'global') value.push({ text: chronicle.source === 'default' ? 'default' : `${chronicle.source} setting` });
   value.push(chronicle.uploading ? { text: 'uploading', state: 'running' } : { text: 'idle' });
   const queue = chronicle.queue;
   if (queue === null) return [...value, { text: 'queue unknown' }];
@@ -66,8 +68,7 @@ export function historianFacts(status: HistorianStatus, home: string, nowMs: num
   if (status.kind === 'fault') return { state: ATTENTION, groups: [[errorFact('Error', status.message)]] };
   const { chronicle } = status;
   const chronicleError = chronicle.kind === 'ready' ? chronicle.error : null;
-  const approvalMissing = status.enabled && !status.disclosureApproved;
-  const attention = status.error !== null || status.projectionError !== null || chronicleError !== null || chronicle.kind === 'unavailable' || approvalMissing;
+  const attention = status.error !== null || status.projectionError !== null || chronicleError !== null || chronicle.kind === 'unavailable';
   const enabled = status.enabled ? 'on' : 'off';
   const enabledState = status.enabled ? 'ok' : 'settled';
 
@@ -75,15 +76,16 @@ export function historianFacts(status: HistorianStatus, home: string, nowMs: num
     { text: status.capturing ? 'capturing this session' : 'not capturing this session' }];
   if (status.coverageNotices > 0) state.push({ text: counted(status.coverageNotices, status.coverageNotices === 1 ? 'coverage notice' : 'coverage notices') });
   const model: FactSegment[] = status.model === null ? [{ text: 'not configured' }] : [{ text: `${status.model.provider}/${status.model.id}` }, { text: status.model.thinking }];
-  model.push(status.disclosureApproved ? { text: 'disclosure approved' }
-    : approvalMissing ? { text: 'disclosure approval required', state: 'attention' } : { text: 'disclosure approval required' });
   const journal = homeRelative(status.journal, home).replace(`/${status.projectDigest}/`, `/${shortId(status.projectDigest)}/`);
 
   const activity: FactSegment[] = [status.activity === 'journaling' ? { text: 'journaling', state: 'running' }
     : status.activity === 'draining' ? { text: 'cancelled, waiting for provider drain', state: 'running' } : { text: 'idle' },
     { text: status.pendingEvents === 0 ? 'nothing pending' : counted(status.pendingEvents, 'pending') },
     { text: status.lastCommit === null ? 'no commits this run' : `last commit ${formatAgo(Date.parse(status.lastCommit), nowMs)}` }];
-  if (status.failures > 0) activity.push({ text: `${formatCount(status.failures)} failed of ${formatCount(status.maxFailures)} attempts`, state: 'error' });
+  if (status.failures > 0) {
+    activity.push({ text: `${formatCount(status.failures)} failed in a row`, state: 'error' });
+    if (status.nextAttemptInMs !== null) activity.push({ text: `next attempt in ${formatDuration(status.nextAttemptInMs)}`, state: 'error' });
+  }
 
   return {
     state: attention ? ATTENTION : { text: `${enabled} · ${status.enabledSource}`, state: enabledState },
