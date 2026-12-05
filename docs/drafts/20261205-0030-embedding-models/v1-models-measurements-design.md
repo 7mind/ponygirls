@@ -164,7 +164,8 @@ trait EmbeddingTelemetry { def call(purpose: EmbeddingPurpose): IO[EmbeddingCall
 - `left` was added after the review of step B1 (the coordinator amended its ruling): `ended` is told when the call
   is over for its caller, which is after its running slot is free, so a recorder that counted a call in flight up
   to `ended` could state more calls in flight than the client has slots. The client tells `left` inside the slot's
-  scope, on every path of a call that held one; the recorder counts a call in flight from `started` to `left`, and
+  scope, once to every call that was told `started` (a call cancelled as it got its slot is told `left` alone or
+  neither); the recorder counts a call in flight from `started` to `left`, and
   to `ended` only where `left` was lost.
 
 - An end is one of three shapes: a size without a completed call and a code without a failure cannot be written.
