@@ -687,6 +687,12 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     // Then semantic pieces, none of them the piece already shown.
     assert(matches.size<=ArchiveSearchPolicy.maximumMatches)
     assert(matches.tail.forall(found => found.kind==ArchiveMatchKind.Semantic && found.view==published && found.span.messageId!="m0"),matches.toString)
+    // A piece that begins inside its message: the place is in the message's bytes, moved by the piece's span start.
+    val long="filler "*300+"then a zinc alloy"
+    val second=publish(s,"a",source(List(long)))
+    val place=cards(s,"a",card("zinc")).evidence.find(_.sessionId==second).get.matches.head
+    assertEquals((place.kind,place.span.messageId,new String(long.getBytes(UTF_8).slice(place.span.start,place.span.end),UTF_8)),(ArchiveMatchKind.Literal,"m0","zinc"))
+    assert(place.span.start>Fragments.maxBytes,place.toString)
     // A head that only a metadata value selects has no evidence.
     val titled=s.archive.ingest("a",source(List("unrelated")).copy(metadata=Fixtures.snapshot().metadata.copy(title="quartz ledgerbook"))).sessionId
     val byTitle=cards(s,"a",card("quartz"))
