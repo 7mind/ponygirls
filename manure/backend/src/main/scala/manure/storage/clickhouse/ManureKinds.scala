@@ -16,6 +16,8 @@ package manure.storage.clickhouse
   * the ones after it come with the storage of the artifacts (slice S2-M2).
   */
 private[manure] object ManureKinds:
+  /** What every kind of Manure's own begins with, and no kind of another adapter. */
+  val Prefix = "manure."
   val Layout = "manure.layout"
   val Store = "manure.store"
   val Root = "manure.root"

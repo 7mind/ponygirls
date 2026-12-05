@@ -1,0 +1,109 @@
+package manure.storage.clickhouse
+
+import ponygirls.clickhouse.{AnswerTooLarge,Found,KeyRange,ReadLimits,ReadView,Record,Row,SnapshotQuery,WriteView}
+import scala.collection.mutable
+
+/** What one unit of work has read and written of the store's own rows, the kinds of [[ManureKinds]] (the design's
+  * N6). Every read of a unit is of one state, the unit's, with its own writes: so a row is read once, a second read
+  * of it is answered from the first without a statement, and a write of the unit replaces what the unit read. The
+  * rows are the unit's own: they are held by this object, which is made for one unit and not used after it.
+  *
+  * A point read is one statement; several keys and ranges are one (`ReadView.getAll`), and where their rows measure
+  * more than one such call may be answered, the same keys and ranges are read one by one. Only rows of the store's
+  * own kinds are asked for here: the rows of the accounts and of the index are their adapters', which read and write
+  * them through the unit's view, and a row that another writes is never held here.
+  *
+  * '''The fence''' ([[RootFence]]). In a unit that may write, the unit's first use is judged: the two rows of
+  * `manure.root` are read at the unit's head and compared with what the start accepted. They ride with the unit's
+  * first read of the store's own rows, in its one statement, and are judged before anything of it is answered; where
+  * the first use is another (a range or a statement by itself, a write, the accounts, the unit's view for an
+  * adapter), they are read by a statement of their own before it. A unit whose work uses nothing of it reads
+  * neither row, and can have written nothing. A refused unit is refused for good: every later call of it fails the
+  * same way, and [[verify]] raises the refusal when the work has returned, so a work that kept it to itself commits
+  * nothing. A unit that only reads is not fenced.
+  *
+  * Used by the one thread that runs the unit's work.
+  */
+private[clickhouse] final class UnitRows private (reads: ReadView,writes: Option[WriteView],fence: Option[(RootFence,RootAccepted)]):
+  private val known = mutable.HashMap.empty[(String,String),Option[Row]]
+  /** In a unit that may write: whether the fence is still to be judged, which the unit's first use does. */
+  private var unjudged = fence.nonEmpty
+  private var refused = Option.empty[StoreRefusal]
+  private def invariant(what: String): Nothing = throw new IllegalStateException("store invariant: " + what)
+  private def own(kind: String): Unit = if !kind.startsWith(ManureKinds.Prefix) then invariant("a row of another adapter's kind asked of the store's own rows")
+
+  /** One statement: the keys and the ranges as the engine reads them, kept. */
+  private def one(asked: Vector[(String,String)],ranged: Vector[KeyRange]): Vector[Vector[Row]] =
+    val found =
+      if asked.size == 1 && ranged.isEmpty then Found(Vector(reads.get(asked.head._1,asked.head._2)),Vector.empty)
+      else try reads.getAll(asked,ranged) catch case _: AnswerTooLarge => Found(asked.map((kind,key) => reads.get(kind,key)),ranged.map(reads.range))
+    asked.zip(found.rows).foreach((key,row) => known(key) = row)
+    found.ranges.foreach(_.foreach(row => known((row.kind,row.key)) = Some(row)))
+    found.ranges
+  /** The two rows of the fence, which the unit holds, against what the start accepted. */
+  private def judge(): Unit = fence.foreach { (fence,accepted) =>
+    unjudged = false
+    if !accepted.holds(known(RootFence.Binding),known(RootFence.Receipt)) then
+      val refusal = StoreRefusal(StoreRefusal.Reason.RootBindingChanged)
+      refused = Some(refusal)
+      fence.raise()
+      throw refusal
+  }
+
+  /** The keys the unit does not hold yet and the ranges, in one statement where one may hold them; the rows of each
+    * range. A range is never answered from what the unit holds, and its rows are kept as the keys' are.
+    * @throws StoreRefusal `root-binding-changed` where this is the first use of a unit that may write and the fence
+    *   refuses it, and from then on */
+  def read(keys: Vector[(String,String)],ranges: Vector[KeyRange]): Vector[Vector[Row]] =
+    refused.foreach(throw _)
+    keys.foreach((kind,_) => own(kind))
+    ranges.foreach(range => own(range.kind))
+    val unknown = keys.distinct.filterNot(known.contains)
+    if unjudged then
+      // The fence's two rows ride with the unit's first read and are judged before a further statement is made.
+      val (first,later) = unknown.filterNot(RootFence.Keys.contains).splitAt(ReadLimits.MaxKeys - RootFence.Keys.size)
+      val found = one(RootFence.Keys ++ first,ranges)
+      judge()
+      later.grouped(ReadLimits.MaxKeys).foreach(one(_,Vector.empty))
+      found
+    else if unknown.isEmpty && ranges.isEmpty then Vector.empty
+    else
+      val calls = unknown.grouped(ReadLimits.MaxKeys).toVector
+      val found = one(calls.headOption.getOrElse(Vector.empty),ranges)
+      calls.drop(1).foreach(one(_,Vector.empty))
+      found
+  /** A use of the unit that is no read of the store's own rows by [[read]]: where it is the first use of a unit that
+    * may write, the fence's two rows are read by a statement of their own and judged.
+    * @throws StoreRefusal `root-binding-changed` where the fence refuses the unit, and from then on */
+  def use(): Unit =
+    refused.foreach(throw _)
+    if unjudged then
+      one(RootFence.Keys,Vector.empty)
+      judge()
+  /** Raises the fence's refusal of this unit, where its work kept it to itself: such a unit does not commit. */
+  def verify(): Unit = refused.foreach(throw _)
+
+  def get(kind: String,key: String): Option[Row] = { read(Vector(kind -> key),Vector.empty); known((kind,key)) }
+  /** The rows of `keys`, each at the place of its key. */
+  def all(keys: Vector[(String,String)]): Vector[Option[Row]] = { read(keys,Vector.empty); keys.map(known) }
+  /** One range by the engine's range statement, which reads what it returns; inside [[read]] a range costs a read of
+    * every version under its prefix, whatever its limit. Its rows are not kept. */
+  def range(range: KeyRange): Vector[Row] = { own(range.kind); use(); reads.range(range) }
+  /** A statement of the storage's own at the unit's snapshot (`ReadView.select`). */
+  def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = { use(); reads.select(query)(decode) }
+  private def writer: WriteView = writes.getOrElse(invariant("a write in a unit of work that only reads"))
+  def put(row: Row): Unit = { own(row.kind); use(); writer.put(row); known((row.kind,row.key)) = Some(row) }
+  def delete(kind: String,key: String): Unit = { own(kind); use(); writer.delete(kind,key); known((kind,key)) = None }
+  /** The slot of the newest header when the unit opened, and the server's clock at its opening read. */
+  def head: Long = reads.head
+  def stamp: Long = reads.stamp
+  /** The unit's view of the engine, for an adapter that reads its own rows through it (the accounts, the index). */
+  def view: ReadView = { use(); reads }
+  /** The same view where the unit may write, for an adapter that writes its own rows through it. */
+  def writing: WriteView = { use(); writer }
+private[clickhouse] object UnitRows:
+  /** The rows of a unit that only reads: no fence. */
+  def reading(view: ReadView): UnitRows = new UnitRows(view,None,None)
+  /** The rows of a unit that may write, which is judged by what the start accepted.
+    * @throws IllegalStateException in a storage whose start has not ended its unit of the binding */
+  def writing(view: WriteView,fence: RootFence): UnitRows = new UnitRows(view,Some(view),Some(fence -> fence.started))
