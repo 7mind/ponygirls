@@ -804,18 +804,20 @@ try {
   });
 
   await check("an empty result of a query the structural gate accepts offers Include archived exactly when the server's default for archived records applies to the query: the text archived: in a string or in another term's value does not hide it; an archived: predicate or status:archived, at any depth, does", async () => {
-    const { page, requests, done } = await open(listHash({ q: "harbour" }), { find: () => ({ ...NO_TEXT, cursor: undefined, records: [] }) });
+    // No reload of its own may take the empty result away between the wait for it and the reading of its buttons.
+    const { page, requests, done } = await open(listHash({ q: "harbour" }), { quietNetwork: true, find: () => ({ ...NO_TEXT, cursor: undefined, records: [] }) });
     const state = shown(page).locator('[data-empty="no-matches"]');
+    /** Resolves when the empty result of `query` is drawn: it names the applied query, so it is not the one of the query before, also when `query` was applied earlier. */
+    const emptyOf = (query) => page.waitForFunction((text) => [...document.querySelectorAll('[data-empty="no-matches"]')].some((empty) =>
+      empty.getClientRects().length > 0 && empty.querySelector("code").textContent === text), query);
     /** The buttons of the empty result of `query`, applied through the field. */
     const offered = async (query) => {
       await input(page).fill(query);
       await input(page).press("Enter");
-      await asked(requests, first(query));
-      await showing(page, query);
-      await state.waitFor();
+      await emptyOf(query);
       return state.getByRole("button").allInnerTexts();
     };
-    await showing(page, "harbour");
+    await emptyOf("harbour");
     assert.deepEqual(await state.getByRole("button").allInnerTexts(), ["Clear query", "Include archived", "Query syntax"]);
     for (const query of ['"archived: yes"', "tag:x\u00a0archived:true", "tag: archived:true", 'tag:"status:archived"', "status:Archived"])
       assert.deepEqual(await offered(query), ["Clear query", "Include archived", "Query syntax"], `the default applies to ${JSON.stringify(query)}`);
@@ -826,7 +828,7 @@ try {
     await state.getByRole("button", { name: "Include archived", exact: true }).click();
     const included = '("archived: yes") archived:"all"';
     await asked(requests, first(included));
-    await showing(page, included);
+    await emptyOf(included);
     assert.deepEqual(await state.getByRole("button").allInnerTexts(), ["Clear query", "Query syntax"]);
     await done();
   });
