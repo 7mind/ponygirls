@@ -126,7 +126,13 @@ async function main(): Promise<void> {
   try {
     if (statSync(arguments_.configPath).size > 1_048_576) throw new Error();
     input = JSON.parse(readFileSync(arguments_.configPath, 'utf8')) as unknown;
-  } catch { throw new CollectorError('config-read-failed'); }
+  } catch (error) {
+    // No collector configured here is an answer of --summary, not a failure; a file that exists and cannot be read or parsed is one.
+    if (arguments_.operation !== 'summary' || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw new CollectorError('config-read-failed');
+    if (arguments_.json) print({ configured: false });
+    else process.stdout.write(`Chronicle collector: not configured (no configuration file at ${literal(arguments_.configPath)})\n`);
+    return;
+  }
   const config = loadConfig(input);
   const controlMutation = ['pause', 'resume', 'exclude', 'unexclude'].includes(arguments_.operation) || arguments_.apply;
   // The daemon and --once report JSON lines to the journal; every other command answers in text unless --json.
