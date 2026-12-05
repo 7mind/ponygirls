@@ -231,7 +231,8 @@ def under_every_grade(view, runs, lines, missing, models, clusters, held_by_a_pa
         touched[label] = of_query
         combinations = max([len(student_regrade.GRADES) ** len(pairs) for pairs in of_query.values()] + [1])
         for number in range(combinations):
-            assigned = dict(grades, **{pair: 0 for pair in missing})
+            assigned = dict(grades)
+            assigned.update({pair: 0 for pair in missing})
             for pairs in of_query.values():
                 every = list(itertools.product(student_regrade.GRADES, repeat=len(pairs)))
                 assigned.update(zip(pairs, every[number % len(every)]))
