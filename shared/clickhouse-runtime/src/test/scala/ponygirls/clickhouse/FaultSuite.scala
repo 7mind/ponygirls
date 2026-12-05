@@ -7,8 +7,8 @@ import scala.concurrent.duration.*
 
 /** The commit protocol of design 5.2 with its faults forced one by one against the owned server: answers dropped,
   * requests lost, held or paused by a proxy between the engine and the server, and the server killed by its control
-  * command. Each case says which attempt meets which fault; nothing is left to timing but in the two cases of a
-  * block that the server holds, which verify their schedule ([[whileHeld]]). */
+  * command. Each case says which attempt meets which fault; the two cases of a block that the server holds verify
+  * their schedule ([[whileHeld]]). */
 final class FaultSuite extends ServerSuite {
   import Engines.{row, await}
 
