@@ -7,8 +7,8 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { EXAMPLES_FILE, startDevServer } from '../dev/serve.mjs';
 import { MOCK_PAGES, SCENARIOS } from '../dev/scenarios.js';
-import { extractView } from '../dev/mock/extract.js';
-import { differencesFromMockups } from '../dev/mock/compare.mjs';
+import { extractView, measureDistances } from '../dev/mock/extract.js';
+import { differencesFromMockups, distanceDifferences } from '../dev/mock/compare.mjs';
 import { auditView } from './audit.js';
 import { modelsViewFlow } from './e2e/view.mjs';
 import { HISTORY_REFRESH_MS, SUMMARY_REFRESH_MS } from '../models-client.js';
@@ -152,6 +152,9 @@ try {
       const expected = expectedOf(name);
       assert.deepEqual(expected.viewport, WIDE);
       assert.deepEqual(differencesFromMockups(expected, await page.evaluate(extractView)), []);
+      // Each block of the view is as far under the one before it as the mockups draw it.
+      assert.ok(expected.distances.length > 0, 'the mockups\' distances were read');
+      assert.deepEqual(distanceDifferences(expected, await page.evaluate(measureDistances)), []);
       const { findings, facts } = await audit(page);
       assert.deepEqual(findings, []);
       assert.deepEqual(facts.modelCardWidths, LAYOUT[name].cards);
@@ -794,6 +797,13 @@ try {
   // ---- Every scenario at every width, light and dark ------------------------------------------------------------------
   // The measures of tests/audit.js over what each scenario shows. The dark theme changes colours only; it is audited
   // for the same measures, since a colour that hides a box changes none of them and is for a person to see (README).
+  // The mockups' vertical distances, read from their pages' measures (dev/mock/<page>.expected.json): between two blocks
+  // of a part, between a part and the head of the next, and under the page head of a routed and of an embedded view.
+  // Every scenario keeps them at every width, also where it shows a block that no page of the mockups draws.
+  const drawnDistance = (name, upper, lower) => { const found = expectedOf(name).distances.filter(entry => entry[0] === upper && entry[1] === lower); assert.equal(found.length, 1, `${name}: ${upper} → ${lower}`); return found[0][2]; };
+  const IN_A_PART = drawnDistance('haystack-models', 'head of In use', 'cards'), BETWEEN_PARTS = drawnDistance('haystack-models', 'cards', 'head of Index');
+  const UNDER_PAGE_HEAD = { routed: drawnDistance('haystack-models', 'page head', 'head of In use'), embedded: drawnDistance('chronicle-models', 'page head', 'head of In use') };
+  assert.ok(IN_A_PART > 0 && BETWEEN_PARTS > IN_A_PART, 'the mockups\' distances were read');
   for (const name of [...SCENARIOS.keys()].filter(key => SCENARIOS.get(key).outlet)) {
     await run(`scenario ${name}: nothing below 12 px, cut off, overlapping or outside its box, and no sideways scrolling, at 1440, 1024 and 390 px, light and dark`, async ({ page, open }) => {
       await open(name, AS_DRAWN);
@@ -808,6 +818,10 @@ try {
           assert.deepEqual(await page.evaluate(() => [document.documentElement.scrollWidth <= window.innerWidth, getComputedStyle(document.documentElement).colorScheme]), [true, theme], `${name} at ${size.width} px`);
           if (charts > 0) assert.deepEqual(facts.chartScale, ['1.000'], `${name} at ${size.width} px: a unit of a chart is a pixel`);
         }
+        const mode = await view(page).getAttribute('data-models-outlet');
+        const distances = await page.evaluate(measureDistances);
+        assert.deepEqual(distances.map(entry => `${entry[0]} → ${entry[1]}: ${entry[2]}`),
+          distances.map(entry => `${entry[0]} → ${entry[1]}: ${entry[0] === 'page head' ? UNDER_PAGE_HEAD[mode] : entry[1].startsWith('head of ') ? BETWEEN_PARTS : IN_A_PART}`), `${name} at ${size.width} px: the distances between the view's blocks`);
         await assertNoInlineStyle(page, `${name} at ${size.width} px`);
       }
     });

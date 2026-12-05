@@ -87,3 +87,26 @@ export function extractView() {
   flush();
   return items;
 }
+
+/**
+ * The vertical distance between each two consecutive blocks of the view, in document order: the page head, each notice
+ * above the parts, and of each part its head and every block under it (the cards, a card, the range's line, the tiles,
+ * the charts' grid, the foot line; a status line or a notice where the module shows one). A block is found by what it
+ * is and never by what it stands in: the outermost elements of these kinds that have a height, whatever wraps them. So
+ * the measure is one for the mockups' markup and the module's, a wrapper that swallows a part's gap shows as a
+ * distance of 0, and an empty line that takes a gap of its own shows as a distance too large.
+ * Runs inside a page, as extractView does. Each entry: [the upper block, the lower block, pixels to one decimal].
+ */
+export function measureDistances() {
+  const scope = document.querySelector('[data-models-outlet]') ?? document.querySelector('[data-view="activity-models"]');
+  if (scope === null) throw new Error('The page has no Models view');
+  const head = scope.querySelector('.page-head'), view = scope.querySelector('.models');
+  if (head === null || view === null) throw new Error('The Models view has no head or no parts');
+  const KINDS = [['.models-part-head', element => `head of ${element.querySelector('h2').textContent}`], ['.notice', () => 'notice'], ['.models-cards', () => 'cards'],
+    ['.models-index', () => 'index card'], ['.card', () => 'card'], ['.models-tiles', () => 'tiles'], ['.models-charts', () => 'charts'], ['.models-foot', () => 'line'], ['.models-status', () => 'status']];
+  const found = [...view.querySelectorAll(KINDS.map(kind => kind[0]).join(', '))].filter(element => element.getBoundingClientRect().height > 0);
+  const outermost = found.filter(element => !found.some(other => other !== element && other.contains(element)));
+  const blocks = [{ name: 'page head', box: head.getBoundingClientRect() }, ...outermost.map(element => ({ name: KINDS.find(kind => element.matches(kind[0]))[1](element), box: element.getBoundingClientRect() }))];
+  const TENTHS = 10;
+  return blocks.slice(1).map((block, index) => [blocks[index].name, block.name, Math.round((block.box.top - blocks[index].box.bottom) * TENTHS) / TENTHS]);
+}

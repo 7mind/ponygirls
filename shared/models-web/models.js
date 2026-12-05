@@ -237,10 +237,19 @@ export function installModelsUI(environment) {
     function createPerformance() {
       const toolbar = h('div', { class: 'models-toolbar' });
       const span = h('p', { class: 'models-foot', 'aria-live': 'polite', 'data-models-span': true });
-      const body = h('div', { class: 'models-part-body' });
       const tiles = h('div', { class: 'tiles models-tiles' }), charts = h('div', { class: 'models-charts' }), foot = h('p', { class: 'models-foot' });
       const node = h('section', { class: 'models-part', 'aria-labelledby': 'models-performance' },
-        h('div', { class: 'models-part-head' }, h('h2', { id: 'models-performance', class: 'section-title' }, 'Performance'), toolbar), span, body);
+        h('div', { class: 'models-part-head' }, h('h2', { id: 'models-performance', class: 'section-title' }, 'Performance'), toolbar), span);
+      // What stands under the range's line: the tiles, the charts and the foot line, or one line or notice in their
+      // place. They are children of the part itself, so that the part's gap stands between each two of its blocks.
+      const figures = [tiles, charts, foot];
+      let under = [];
+      function show(blocks) {
+        if (blocks.length === under.length && blocks.every((block, index) => block === under[index])) return;
+        for (const block of under) block.remove();
+        node.append(...blocks);
+        under = blocks;
+      }
       const cards = new Map();
       const resize = new window.ResizeObserver(entries => {
         for (const entry of entries) {
@@ -332,8 +341,8 @@ export function installModelsUI(environment) {
       function render() {
         controls();
         const failure = state.historyFailure;
-        if (failure !== null) { span.textContent = ''; body.replaceChildren(failureNotice('history', failure, () => { state.historyFailure = null; historyRefresher.restart(); render(); })); return; }
-        if (state.history === null) { span.textContent = ''; body.replaceChildren(h('p', { class: 'models-status', role: 'status' }, 'Reading the history…')); return; }
+        if (failure !== null) { span.textContent = ''; show([failureNotice('history', failure, () => { state.historyFailure = null; historyRefresher.restart(); render(); })]); return; }
+        if (state.history === null) { span.textContent = ''; show([h('p', { class: 'models-status', role: 'status' }, 'Reading the history…')]); return; }
         const description = describeHistory(state.history, { role: selection.role, purpose: selection.purpose }, app);
         if (span.textContent !== description.span) span.textContent = description.span;
         tiles.replaceChildren(...description.tiles.map(tileNode));
@@ -344,7 +353,7 @@ export function installModelsUI(environment) {
           draw(card); table(card);
         }
         foot.textContent = description.foot;
-        if (tiles.parentNode !== body) body.replaceChildren(tiles, charts, foot);
+        show(figures);
       }
       return { node, render, stop() { resize.disconnect(); if (state.redraw !== null) { window.cancelAnimationFrame(state.redraw); state.redraw = null; } } };
     }

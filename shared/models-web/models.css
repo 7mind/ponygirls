@@ -148,6 +148,9 @@
 .models .notice > .grow > p + p { margin-top: var(--space-1); }
 .models .tile-value .muted { font-weight: var(--weight-regular); }
 .models-foot { color: var(--text-muted); font-size: var(--text-xs); }
+/* The range's line is in the part before it has a text (it is the live region that announces a switch of the range):
+   while it is empty it takes no gap of the part. */
+.models-foot:empty { margin-top: calc(-1 * var(--space-3)); }
 @media (max-width: 1100px) {
   .models-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .models-charts { grid-template-columns: minmax(0, 1fr); }

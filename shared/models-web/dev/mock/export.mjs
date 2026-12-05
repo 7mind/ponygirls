@@ -1,7 +1,7 @@
 // Writes, from the confirmed mockups of the Models view, what the comparison of the module with them reads:
 //   <page>.json            the page's data as the answers of /api/models/v1 (answers.mjs)
 //   <page>.expected.json   what the page shows (extract.js, run on the mockups' own page), with the differences on
-//                          purpose applied and counted
+//                          purpose applied and counted, and the vertical distances between its blocks
 // The mockups are not kept in the repository; this is run once, by hand, with the path of their generator, in the
 // pinned Chromium of the development shell, and its output is committed:
 //   nix develop .#chronicle --command node shared/models-web/dev/mock/export.mjs /path/to/mockups/build.py
@@ -12,7 +12,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { mockAnswers } from './answers.mjs';
-import { extractView } from './extract.js';
+import { extractView, measureDistances } from './extract.js';
 import { niceScale } from '../../models-client.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -21,7 +21,8 @@ const VIEWPORT = { width: 1440, height: 900 };
 // ---------------------------------------------------------------------------------------------
 // MUST BE EQUAL: every item of a page's list, in order, after the differences below; the comparison itself is
 // compare.mjs (texts and structures exactly; a chart's every x and every bar's width to one decimal, its y where its
-// value scale is the mockups').
+// value scale is the mockups'). And the vertical distance between each two consecutive blocks of the view
+// (extract.js, measureDistances), which no difference below changes: a distance does not depend on a block's height.
 //
 // DIFFERENT ON PURPOSE: each entry says which pages it touches and what the module shows instead; `apply` rewrites the
 // mockups' list into what the module must show and returns how many items it changed.
@@ -115,7 +116,9 @@ async function expectations(buildPath, { data, pages }) {
     for (const page of pages) {
       const tab = await context.newPage();
       await tab.goto(pathToFileURL(join(dirname(buildPath), `${page.name}.html`)).href, { waitUntil: 'load' });
+      await tab.evaluate(() => document.fonts.ready);
       const items = await tab.evaluate(extractView);
+      const distances = await tab.evaluate(measureDistances);
       await tab.close();
       // Which tile notes belong to a view of all purposes: the answer's entry `all` has no number in flight.
       const all = page.selection !== null && page.selection.purpose === 'all';
@@ -123,8 +126,8 @@ async function expectations(buildPath, { data, pages }) {
       const purposeful = [];
       for (const difference of DIFFERENT_ON_PURPOSE) { const count = difference.apply(items, { largest: largestValues(page.name, data) }); if (count > 0) purposeful.push({ name: difference.name, what: difference.what, items: count }); }
       for (const item of items) delete item.all;
-      writeFileSync(join(HERE, `${page.name}.expected.json`), `${JSON.stringify({ page: page.name, viewport: VIEWPORT, purposeful, items })}\n`);
-      summary.push(`${page.name}: ${items.length} items, ${purposeful.map(entry => `${entry.name} ${entry.items}`).join(', ') || 'no difference on purpose'}`);
+      writeFileSync(join(HERE, `${page.name}.expected.json`), `${JSON.stringify({ page: page.name, viewport: VIEWPORT, purposeful, items, distances })}\n`);
+      summary.push(`${page.name}: ${items.length} items, ${distances.length} distances, ${purposeful.map(entry => `${entry.name} ${entry.items}`).join(', ') || 'no difference on purpose'}`);
     }
   } finally { await browser.close(); }
   return summary;
