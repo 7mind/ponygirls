@@ -17,8 +17,11 @@ object ModelsRecording {
 
 /** The embedding of a serving process as its measurements take it: the binding, the adoption of the bound manifest
   * as the ledger gave it to the start ([[EmbeddingStart.adopted]]), and the recording the binding's client was made
-  * with. */
-final class MeasuredEmbedding(val binding:BoundEmbedding,val adopted:AdoptedManifest,val recording:ModelsRecording)
+  * with. `adoption` is that adoption's key, made here once: the loop writes the index's readings under it and the
+  * plane answers the index under it, so the two are given one key and cannot differ. */
+final class MeasuredEmbedding(val binding:BoundEmbedding,adopted:AdoptedManifest,val recording:ModelsRecording) {
+  val adoption:AdoptionKey=AdoptionKey.of(adopted)
+}
 
 /** The Models view of a serving process on a store that keeps the models' readings ([[ModelMeasurements]]): the
   * loop that writes the readings and the plane that answers `/api/models/v1`, composed here for `Main` and for the
@@ -40,14 +43,16 @@ final class ServingModels(measurements:ModelMeasurements,embedding:Option[Measur
     * records nothing and writes nothing, and rows of an earlier time with the block stay as they are until a server
     * with the block expires them. */
   val loop:Option[IO[Nothing]]=embedding.map(measured=>new ModelReadingsWriter(measured.recording.recorder,measurements.recording,measured.recording.writer,
-    Some(AdoptionKey.of(measured.adopted)),measurements.probe(clock),clock,sleep,say).run)
+    Some(measured.adoption),measurements.probe(clock),clock,sleep,say).run)
   /** The plane behind the routes' own admission (`settings`). Its binding is the live one: the state of the
-    * identity is read at each answer. `rebuilding` is a constant false: what Haystack embeds again after a change
+    * identity is read at each answer. The index it answers is the last reading under the adoption this process is
+    * bound under, which is the key its loop writes under ([[MeasuredEmbedding.adoption]]): none until the loop has
+    * written one, whatever an earlier process read under another adoption. `rebuilding` is a constant false: what Haystack embeds again after a change
     * of manifest is seen in the index's counts. Haystack calls no annotation model. A lexical-only server answers
     * `embedding: null`, and its histories nothing: the plane reads a history of whatever store it is given, so it is
     * given [[ServingModels.NothingRead]], and it asks the ledger nothing without a binding. */
   def plane(settings:ModelsPlaneSettings):ModelsPlane=
-    new ModelsPlane(embedding.fold(ServingModels.NothingRead)(_=>measurements.readings),embedding.map(measured=>ModelsBinding.of(measured.binding,ServingModels.NotRebuilding)),
+    new ModelsPlane(embedding.fold(ServingModels.NothingRead)(_=>measurements.readings),embedding.map(measured=>ModelsBinding.of(measured.binding,measured.adoption,ServingModels.NotRebuilding)),
       measurements.adoptions,None,clock,settings)
 }
 object ServingModels {
