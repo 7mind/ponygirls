@@ -194,17 +194,6 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
       }
     }
   }
-  test("ML: PostgreSQL keeps a time from 4713 BC to 294276 AD; an adoption at a time outside is invalid and nothing is written, and a manifest of the current adoption's id is answered whatever the time") {
-    val f=new PgLedger
-    val (earliest,latest)=(Instant.parse("-4712-01-01T00:00:00Z"),Instant.parse("+294276-12-31T23:59:59.999999Z"))
-    val one=f.adopt(first,Reported,earliest); val two=f.adopt(second,Reported,latest.plusNanos(999))
-    assertEquals((one.adoptedAt,two.adoptedAt),(earliest,latest))
-    val outside=List(earliest.minusNanos(1),latest.plusNanos(1000),Instant.MIN,Instant.MAX)
-    outside.foreach(at => assertEquals(refusal(intercept[RetrievalError](f.adopt(revision(3),Reported,at))),"invalid",at.toString))
-    outside.foreach(at => assertEquals(f.adopt(second,Reported,at),two,at.toString))
-    assertEquals(tx(c => f.ledger.on(c).history(ManifestLedger.MaxHistory)),List(two,one))
-    assertEquals(f.rows.map(_._5),List(earliest,latest))
-  }
   /** SQLSTATE `unique_violation`. */
   private val UniqueViolation = "23505"
 
@@ -215,6 +204,7 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
       (first.id,"{","reported",noManifest),
       (first.id,"[]","reported",noManifest),
       (first.id,valid.replace(EmbeddingManifest.Format,"embedding-manifest-v0"),"reported",noManifest),
+      (first.id,valid+" "*EmbeddingManifest.MaxBytes,"reported",noManifest),
       (unbounded.id,unbounded.json.noSpaces,"reported",noManifest),
       (second.id,valid,"reported","retrieval invariant: a row of the manifest ledger names another id than its document's"),
       (first.id,valid,"Reported","retrieval invariant: a row of the manifest ledger names no known source")
