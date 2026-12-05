@@ -132,8 +132,9 @@ export function App() {
 
   useEffect(() => {
     void refresh();
-    // The shared account module signs out and reports account changes; Haystack revalidates its identity.
-    const onAccountChanged = () => { void refresh(); };
+    // The shared account module signs out and reports account changes; Haystack revalidates its identity. The session
+    // that was current ends here: a late answer to one of its requests, a 401 among them, is not the next session's.
+    const onAccountChanged = () => { api.clearSessionWrites(); void refresh(); };
     document.addEventListener("account:changed", onAccountChanged);
     return () => document.removeEventListener("account:changed", onAccountChanged);
   }, [refresh]);
