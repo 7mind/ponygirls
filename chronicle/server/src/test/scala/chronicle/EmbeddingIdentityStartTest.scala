@@ -138,7 +138,7 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
       assertEquals(List(first,second).map(receipt => job(store.db,receipt.jobId)._1),List("Complete","Complete"))
     }
   }
-  test("a start after the service's manifest changed adopts it and retargets the owners of its annotation identity: their targets move, the start tells the record of the retargeting, their Activity reads and ingest are answered, a retry of the earlier profile's job is refused, the published session is queued under the adopted manifest's profile and the worker embeds it again, after which semantic search answers; a rebuild stays the owner's") {
+  test("a start after the service's manifest changed adopts it and retargets the owners of its annotation identity: their targets move, the start tells the record of the retargeting, and until the job that it queued has run what is published stays, word search answers and semantic and hybrid search are refused as before; then their Activity reads and ingest are answered, a retry of the earlier profile's job is refused, the published session is queued under the adopted manifest's profile and the worker embeds it again, after which semantic search answers; a rebuild stays the owner's") {
     scenario(identity) { (config,store,stub) =>
       withoutLedger(store.db)
       val earlier=manifest(config); stub.serve(earlier)
@@ -156,7 +156,13 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
       assertEquals(kept.map(_._1).distinct,List(config.profile))
       val annotated=stub.chatCalls.get
       assert(annotated>0,"the session was annotated under the earlier profile")
-      serving(file) { server =>
+      /** The generation that the session publishes, with its profile. */
+      def publication(): Option[(UUID,String)] = store.db.transaction(c => Sql.one(c,"SELECT g.id,g.profile FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",receipt.sessionId)(r => (r.getObject(1,classOf[UUID]),r.getString(2))))
+      val published=(publication(),vectors(store.db))
+      assertEquals(published._1.map(_._2),Some(config.profile))
+      // The start that retargets is of a process without workers: no lane claims the job that it queues, so what the
+      // start left is read before that job has run.
+      standby(file) { server =>
         // U7.R8: the adoption's line, no line of owners left behind, and the line of the retargeting's record: three
         // owners moved, and the one published session queued to be embedded again.
         assertEquals(manifestLines(server.startLines),List(ManifestEvent.Adopted(Some(earlier.id),changed).line))
@@ -165,6 +171,18 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
         assert(registered(store.db)._1.contains(changed.id) && registered(store.db)._2.contains(next.profile))
         // U7.R1, U7.R3: every owner targets the adopted manifest's profile, at its next epoch.
         assertEquals(owners(),kept.map((_,epoch) => (next.profile,epoch+1)))
+        // U7.R6: the start wrote nothing else. The session publishes the generation of the earlier profile that it
+        // published, every stored vector is as it was, and word search answers; semantic and hybrid search are
+        // refused as they were before this unit for a publication of another embedding space.
+        val queued=store.db.transaction(c => Sql.one(c,"SELECT j.id FROM ch_jobs j WHERE j.session_id=? AND j.profile=?",receipt.sessionId,next.profile)(_.getObject(1,classOf[UUID]))).getOrElse(fail("no job under the adopted manifest's profile"))
+        assertEquals((publication(),vectors(store.db)),published,"what is published stays")
+        assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
+        List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+          assertEquals(total(server.search(token,"archive",mode)),Left(("unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")),mode.toString)
+        }
+        assertEquals((server.claims.get,job(store.db,queued)),(0,("Queued",0,None,None)),"the job under the adopted manifest's profile has not run")
+      }
+      serving(file) { server =>
         def refused(work: => Any): (String,String) = { val error=intercept[DomainError](work); (error.code,error.detail) }
         under(next) { (db,archive) =>
           // U7.R5: the session published under the earlier profile has a job under the adopted one, which the worker
