@@ -213,7 +213,7 @@ it.
 ```json
 {
   "operationUrl":"http://127.0.0.1:8080/v1/embeddings",
-  "manifestUrl":"http://127.0.0.1:8080/v1/embedding-manifest",
+  "manifestUrl":"http://127.0.0.1:8080/v1/embeddings/manifest",
   "credentialFile":"/run/credentials/manure/embedding-token",
   "deadlineMs":30000, "maxResponseBytes":4194304,
   "maxBatch":8, "maxInputBytes":262144, "maxRequestBytes":4194304,

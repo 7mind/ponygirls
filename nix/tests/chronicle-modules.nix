@@ -241,6 +241,10 @@ assert embeddingFailures (embeddingAccess // embeddingIdentity // embeddingManif
 assert lib.all (option: embeddingFailures (embeddingAccess // embeddingManifest // { ${option} = embeddingIdentity.${option}; }) == [ embeddingRule ]
   && embeddingFailures (embeddingAccess // builtins.removeAttrs embeddingIdentity [ option ]) == [ embeddingRule ]) (builtins.attrNames embeddingIdentity);
 assert builtins.elem "embedding-key:/run/secrets/embedding-key" reportedServer.systemd.services.chronicle.serviceConfig.LoadCredential;
+# The migrate unit of a declared block is described as before; of a reported one, as asking the embedding server.
+assert enabledServer.systemd.services.chronicle-migrate.description == "Chronicle database-scoped migrations without HTTP/models";
+assert lib.hasInfix "asks the embedding server for its manifest" reportedServer.systemd.services.chronicle-migrate.description;
+assert lib.all (key: reportedServer.systemd.services.chronicle-migrate.${key} == enabledServer.systemd.services.chronicle-migrate.${key}) [ "after" "requires" "wants" "wantedBy" ];
 # Beside the managed embedding role, which derives its manifest from the block's declared options, manifestUrl is refused.
 assert builtins.elem managedRoleRule (map (a: a.message) (ownAssertions reportedBesideManagedRole));
 assert lib.any (a: !a.assertion && lib.hasPrefix "Chronicle: database.ssdTuning" a.message) retiredSsd.assertions;
