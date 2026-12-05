@@ -233,6 +233,18 @@ test("a row whose summary can no longer be read falls back to the entry's own ac
   assert.equal(s.draw(WIDTH).at(-1), "↑↓ select  ⏎ inbox  s settings  tab all widgets  esc close");
 });
 
+test("a summary whose actions have a hole is a failed row with the entry's own actions, and the pane still draws", (t) => {
+  const s = screen(t, DEFAULTS);
+  s.board.summaries.inbox = { state: { text: "automation on", state: "ok" }, facts: [], actions: Array(1) };
+  t.mock.timers.tick(REFRESH_MS);
+  s.press(DOWN);
+  assert.equal(s.draw(WIDTH)[2], `▌ 📥 Inbox            ${FAILED_STATE}`);
+  assert.equal(s.draw(WIDTH)[3], "     Error  summary.actions[0] is missing");
+  assert.equal(s.draw(WIDTH).at(-1), "↑↓ select  ⏎ inbox  s settings  tab all widgets  esc close");
+  s.press("s");
+  assert.deepEqual(s.ran.map((action) => action.command), ["inbox settings"]);
+});
+
 test("the summaries are read again once a second, and the screen is drawn again only when one changed", (t) => {
   const s = screen(t, DEFAULTS);
   assert.equal(REFRESH_MS, 1000);

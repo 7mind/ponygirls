@@ -133,8 +133,12 @@ function record(value: unknown, what: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+/** A list without holes: `map` and `flatMap` skip an empty slot, so a hole would pass as a list of fewer items. */
 function list(value: unknown, what: string): readonly unknown[] {
   if (!Array.isArray(value)) throw new Error(`${what} is not a list`);
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) throw new Error(`${what}[${index}] is missing`);
+  }
   return value;
 }
 
