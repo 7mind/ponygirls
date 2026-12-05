@@ -1,0 +1,419 @@
+# Embedding models: identity reported by the service, fewer dimensions, models and performance in the dashboards
+
+Status: **proposal, 2026-12-05. Nothing is implemented.** Written from the owner's request of 2026-12-04 and a
+read-only survey of the four services. Section 8 lists what the owner is asked to decide; sections 4 to 6 say what the
+assistant decided itself and why, so that each choice can be struck.
+
+Provenance marks: **[C]** read in the code of `main` at `2cea0bd98` (by a survey agent, the lines named were read
+again by the coordinator where the text says "checked"); **[D]** read in the deployment repository `paddock` at
+`7c774bc`, which is a description and not the live state; **[L]** observed on a live service on 2026-12-05;
+**[P]** a production figure quoted from `docs/drafts/20261204-2000-chronicle-word-search-spec.md` (not measured
+again); **[V]** a figure published by the model's vendor; **[X]** measured in `ptx-experiments` in October 2026
+(another repository, another workload); **[I]** an inference, with its basis.
+
+The survey reports are beside this file, in `20261205-0030-embedding-models/`: one per service
+(`survey-*.md`) and the reading of Chronicle's indexing code (`chronicle-reembed-feasibility.md`).
+
+## 1. What was asked
+
+The owner, 2026-12-04:
+
+1. "It should be easy to switch between embedding models/checkpoints. I guess we need an embedding service trait which
+   also returns model identity/manifest, when we start embedding, we save active manifest. If we see that last saved
+   manifest differs from what the service returns - it means that embeddings can't be used and we need to re-embed."
+2. "currently we store long embedding gemma 2 vectors. […] I want to switch to lower dimensions to save space/improve
+   latency. embedding gemma 2 is matryoshka, so we can cut dimensions. That might be not enough. In
+   […]/ptx-experiments we did, among other things, distillation from qwen 8b to embedding gemma 2 […]
+   Perhaps, we can repeat the trick?"
+3. "The UIs of the services should allow the users to see what models are currently in use and their performance stats
+   (currently only chronicle does that and it does not show historical performance charts, only just in time
+   readings)."
+
+And the same day: "we cannot reuse our checkpoints from ptx-experiments, they were distilled and fine-tuned for web
+search. For our search we will need different benchmarks/tuning."
+
+## 2. What exists today
+
+### 2.1 Identity is what the operator wrote into each service's configuration
+
+- The shared layer names an embedding space by seven configured values: model, revision, dimensions, `sendDimensions`,
+  query prefix, document prefix, normalization. Its id is the SHA-256 of
+  `["embedding-space-v2", …those seven]` (`shared/retrieval-core/…/Retrieval.scala:38-40`, checked). A retrieval
+  profile is that space plus a corpus policy.
+- No service asks the embedding endpoint what it serves **[C]**. The endpoint is plain vLLM behind
+  `/v1/embeddings`; Chronicle's operations guide says so itself: "Chronicle cannot detect a server silently replacing
+  weights behind the same model name" (`chronicle/docs/operations.md:599`).
+- The identity is spelled out per service. In the team deployment the revision is assembled by hand as
+  `<commit>:vllm-0.32.0:bf16:text-only:8192:mean:768` **[D]** (`deploy/team-services/render.py:47`).
+- Live check **[L]**: a semantic hit of the team's Haystack carries the space id `dd7f554c…26be`. That is exactly the
+  hash of `google/embeddinggemma-2`, that revision string, 768 dimensions, `sendDimensions=false`, the prefixes
+  `task: search result | query: ` and `title: none | text: `. So Haystack and Chronicle are on the same space today.
+  (The `paddock` files read configure no embedding for Haystack; where the live configuration comes from was not
+  established.)
+
+### 2.2 Haystack, Manure and Blabber already embed again when the configured identity changes
+
+Read in all three and in both shared index adapters **[C]** (`PostgresRetrieval.scala:148-174, 398-421`, checked):
+
+- At every start each service projects everything it holds again. A source whose stored target profile differs from
+  the configured one gets a new indexing job; the worker embeds it again after the service is up.
+- Semantic and hybrid queries read only publications of the configured profile (`ch.profile=?` and
+  `vector_dims(...)=d`). Old vectors are never ranked against a new model. What is not embedded again yet is counted
+  as `pending`; lexical search is unaffected.
+- No operator step exists or is needed, although four documents say a change "requires explicit rebuild/cutover".
+- Nothing is cleaned up afterwards: on PostgreSQL the accepted vectors of finished jobs (a second copy of every
+  vector), old generations, old profile rows and the HNSW index of the former dimension stay; on ClickHouse nothing is
+  collected at all.
+- What is missing is therefore not the rebuild but (a) an identity that comes from the service, (b) a record of the
+  identity in use, (c) a defined behaviour when the service's identity changes while a server runs.
+
+### 2.3 Chronicle is where a switch is hard
+
+**[C]** (`IndexProfiles.scala` read in full by the coordinator; the rest by the survey):
+
+- Chronicle's profile id binds the embedding space and the annotation model in one hash.
+- After a start with another embedding space the owners keep their old target profile. Their old jobs are never
+  claimed, their ingest is refused while their indexing is on, and semantic and hybrid search is refused as a whole
+  (`unavailable`) while any visible owner or publication is still in another space (`IndexProfiles.scala:92-95`).
+- "Switch without backfill" refuses another embedding space. The only way forward is "Rebuild archive index", per
+  owner, confirmed in a browser session.
+- That rebuild takes no earlier work: it runs the annotation model again over the whole archive
+  (`IndexCheckpoints.scala:62, 88-92`). An embedding-only change therefore costs a complete re-annotation today **[I]**.
+- Chronicle's contract is that a semantic answer is never partial: "Search modes do not silently degrade"
+  (`Mcp.scala:232`, checked); a leg that cannot be completed answers `unavailable`.
+- A new publication of a session removes the replaced generation's search rows only; its rows in `ch_chunks`
+  (text, word list, vector) stay unless an owner's rebuild retires them, and embedding checkpoints are never deleted
+  (`PassageStorage.scala:388-394`, `ReindexCohort.scala:94-101`).
+- Scale **[P]**: 5.8 million passages; `ch_chunks` 128 GB; `ch_search_chunks` 47 GB with an HNSW and a GIN index.
+
+### 2.4 Where the vector bytes are
+
+- Shared PostgreSQL index: every vector twice (`pony_retrieval_accepted`, `pony_retrieval_chunks`), both untyped
+  `vector` columns of 4-byte floats, plus one partial HNSW index per dimension over `halfvec(d)` **[C]**.
+- Chronicle: every vector three times **[C]**: as JSON text in `ch_index_checkpoints`, in `ch_chunks.embedding`, in
+  `ch_search_chunks.embedding`; plus the HNSW index over `halfvec(d)`.
+- Computed for 5.8 million vectors, not measured **[I]**:
+
+  | | 768 | 256 | 128 |
+  |---|---:|---:|---:|
+  | one table copy, 4-byte floats (4·d + 8 bytes each) | 17.9 GB | 6.0 GB | 3.0 GB |
+  | the vectors inside the HNSW index, 2-byte floats | 8.9 GB | 3.0 GB | 1.5 GB |
+  | one checkpoint copy as JSON text, before compression | 52 GB | 17 GB | 9 GB |
+
+  The text figure scales the repository's own measurement, 190 KiB for a part of 16 vectors of 1,024 dimensions
+  (`chronicle/README.md:510`): 11.6 bytes a component. The size of `ch_index_checkpoints` on production and how TOAST
+  compresses the text are not known here. Every rebuild adds another such copy, and none is ever deleted; if the
+  copies are as large as computed, removing them saves more than a dimension change.
+- The Haystack, Manure and Blabber corpora are small (Haystack: 278 records in the semantic window **[L]**); their
+  vector storage is negligible at any dimension. **The space and latency question is Chronicle's.**
+
+### 2.5 What truncation is known to cost
+
+EmbeddingGemma 2 is trained for 768, 512, 256 and 128 dimensions; a shortened vector must be normalised again **[V]**.
+
+| | 768 | 512 | 256 | 128 |
+|---|---:|---:|---:|---:|
+| MTEB (eng, v2), mean over tasks **[V]** | 68.46 | 68.41 | 67.78 | 65.68 |
+| MTEB (code, v1), mean over tasks **[V]** | 78.68 | 77.24 | 76.18 | 71.41 |
+| MTEB (eng, v2), stock model, measured in `ptx-experiments` **[X]** | 68.37 | 68.30 | 67.59 | 65.77 |
+| the same after distillation from Qwen3-Embedding-8B **[X]** | 69.95 | 69.77 | 69.32 | 68.51 |
+
+- Our texts are session transcripts, code and tool output; the code benchmark is the nearest public proxy. There 256
+  dimensions cost 2.5 points and 128 cost 7.3.
+- In `ptx-experiments` the distilled student at 128 dimensions equalled the stock model at 768 on the general
+  benchmark **[X]**. That was a general-purpose corpus and then a web-search corpus; nothing of it says how either
+  model ranks our passages.
+- The served vLLM refuses a `dimensions` request for this model today: its configuration declares no Matryoshka
+  dimensions, and vLLM 0.32 accepts the parameter only when it does (`vllm/pooling_params.py:175`, read in the
+  packaged runtime). With the declaration added as a launch override, vLLM cuts and then normalises (read in
+  `vllm/model_executor/layers/pooler/seqwise/heads.py:85-108`; not run).
+
+### 2.6 Models and performance in the dashboards
+
+**[C]**:
+
+- Chronicle keeps a 10-second window of 100 ms buckets per (owner, purpose) in memory: calls, in flight, tokens as
+  the provider reports them. No latency, no model name, nothing stored. Its dashboard shows these readings; the
+  annotation model's name appears only on the MCP tab, the embedding model's nowhere.
+- Haystack, Manure and Blabber pass a no-op telemetry to the embedding client. They have no status route. Their
+  dashboards show the search modes and the `pending` notice only.
+- No dashboard has chart code or a charting library. The shared interface rules allow no inline styles
+  (`shared/ui-web/README.md:21`); SVG geometry attributes are not styles.
+- One part of every dashboard is already shared across the four: the account pages (`shared/account-web`, plain
+  JavaScript mounted into an outlet, over `/api/account/v1`).
+- Blabber's wire contract is frozen (a change needs the contract owner's ruling); Manure's and Haystack's contracts
+  are closed (older clients reject a changed answer).
+
+## 3. What follows from the survey
+
+1. The owner's sketch for item 1 is right and mostly maps onto machinery that exists: "saved manifest" is the profile a
+   source targets, "differs" is another profile id, "re-embed" is the job a projection queues. The new parts are the
+   service that reports its identity, the explicit record, and Chronicle.
+2. "Easy to switch" is decided in Chronicle: without a way to embed again without annotating again, a switch costs a
+   re-annotation of 5.8 million passages and a browser confirmation per owner.
+3. Fewer dimensions change little unless the superseded vectors are also removed, and in Chronicle possibly less than
+   the checkpoint copy costs. Both need a measurement on production before a number is promised.
+4. 256 dimensions by truncation is a plausible first step; 128 is where distillation would have to earn its place.
+   Neither is known for our queries: there is no benchmark of our own search beyond 12 questions on 25 synthetic
+   sessions (`chronicle/eval/relevance/RESULTS.md`).
+5. History needs new measurements (latency is not measured anywhere), new storage in each service, an interface and
+   chart code; the account pages show how to build it once for four dashboards.
+
+## 4. Design, part 1: the embedding service reports its identity
+
+### 4.1 The manifest
+
+A JSON document that the embedding service publishes about itself:
+
+```json
+{ "format": "embedding-manifest-v1",
+  "model": "google/embeddinggemma-2",
+  "revision": "914f7f89…:vllm-0.32.0:bf16:text-only:8192:mean:768",
+  "dimensions": 768, "sendDimensions": false,
+  "queryPrefix": "task: search result | query: ", "documentPrefix": "title: none | text: ",
+  "normalization": "cosine",
+  "details": { "name": "EmbeddingGemma 2", "weights": "sha256 of the verified file list",
+               "runtime": "vllm 0.32.0", "dtype": "bfloat16", "pooling": "mean", "maxInputTokens": 8192,
+               "nativeDimensions": 768, "matryoshka": [768, 512, 256, 128] } }
+```
+
+- **Identity is the existing space.** The seven values are exactly those of `embedding-space-v2`; the manifest's id is
+  that space's id. `details` describe the model for people and take no part in the identity.
+  *Why:* a deployment whose manifest repeats the values configured today keeps its space id, so introducing the
+  mechanism embeds nothing again. A new descriptor version would change every id and force a full rebuild, or a
+  mapping migration of the kind that was built and retired in November (`docs/drafts/20261105-2142-…`).
+- **The prefixes and the dimension are the service's, not each client's.** A checkpoint is trained with its prompts
+  and its dimensions; they are part of what a vector means. The shared client applies the prefixes the manifest
+  names. A switch then changes one deployment, not four configurations.
+- **`revision` is derived, not typed.** The publisher builds it from the verified weight files, the runtime and the
+  serving settings (the NixOS module already derives its `managedRevision` this way,
+  `nix/nixos/chronicle-models.nix:38-48`); for the first rollout the present string can be kept verbatim.
+  *Why:* two checkpoints of one model share name, shape and norm; in November a service was believed to be on a new
+  fine-tune while it served the old one, and the two agreed at cosine 0.98 (Haystack draft
+  `corporate-activity:skill-draft-served-artifact-identity-audit`, quoted, not installed: "The service exposes a hash
+  computed from the bytes it loaded: read that instead").
+
+### 4.2 Where the manifest comes from
+
+- **Reported.** The model server serves the manifest and stamps every embedding response with the space id
+  (a response header). For vLLM this is a small ASGI middleware loaded with vLLM's own `--middleware` option; the
+  launcher that already verifies the weight files before it starts vLLM (`nix/pkg/chronicle/model-runtime.py`) refuses
+  to start when the manifest's weight digest is not the one it verified. No extra process and no proxy.
+- **Declared.** For an endpoint that cannot serve a manifest (a third-party provider), the configuration states the
+  seven values as today. The dashboards say "declared" for it.
+- A service's configuration says which of the two it uses: the present keys mean declared; one new key,
+  `manifestUrl`, means reported, and then the identity keys must be absent. No fallback from one to the other.
+- Rejected: a proxy process in front of the model server (another hop and another deployment for what a middleware
+  does); composing an identity from vLLM's `/v1/models` and `/version` (covers neither precision nor pooling nor
+  prompts, and only vLLM).
+
+### 4.3 The trait and the saved manifest
+
+```scala
+trait EmbeddingService {
+  /** What the service serves, asked now. */
+  def current: IO[EmbeddingManifest]
+  /** A client bound to one manifest: it applies that manifest's prefixes and dimensions, and a call fails
+    * `model-identity` unless the answer was produced under it. */
+  def bound(manifest: EmbeddingManifest): EmbeddingClient
+}
+trait ManifestLedger {            // in a unit of work of the service's store
+  def current: Option[AdoptedManifest]
+  def adopt(manifest: EmbeddingManifest, at: Instant): AdoptedManifest
+  def history(limit: Int): List[AdoptedManifest]
+}
+```
+
+At start, before the index is opened:
+
+1. Read the last adopted manifest from the store.
+2. Ask the service, with a bound on the wait.
+   - The same: go on.
+   - Another one, or none saved: record it as adopted. The index is opened under its profile, and the projection at
+     start queues everything to be embedded again (the existing mechanism of 2.2). One log line names both
+     identities and the number of sources.
+   - Not reachable: go on with the saved manifest, marked unverified. Without a saved one the service runs lexical
+     only. *Why the saved manifest matters here:* a start during an outage of the model server must not be read as
+     "no profile", which would supersede every job.
+3. While the service runs, a watcher asks again every 30 s, and every embedding response is checked against the bound
+   manifest. When the service reports another identity, the server **holds**: document embedding stops, semantic and
+   hybrid queries answer `unavailable` (clients that chose the mode by default fall back to lexical, as they do
+   today), status and log say "the embedding service serves another model; restart to rebuild". A restart adopts.
+
+*Why hold instead of rebuilding at once:* an unintended change of the model server (a wrong rollout) then costs
+nothing: put the old model back and everything continues, no vector was replaced. A deliberate switch is one more
+restart, which a rollout performs anyway. The alternative is a server that exits by itself when it has seen the new
+identity for a set time and rebuilds after its supervisor restarts it: owner decision D1.
+
+The ledger is a small port with three implementations (in memory, PostgreSQL, ClickHouse), as the index port has;
+Chronicle implements it on its own tables.
+
+### 4.4 Chronicle
+
+- The catalog's profile is built from the adopted manifest instead of the configuration.
+- **An embedding-space change never calls the annotation model.** Passages, summaries and tags of what is published
+  stay; vectors are replaced. Owners are retargeted at start without a confirmation, because the cost is local GPU
+  time and database work only. "Rebuild archive index" stays as the way to annotate again.
+- **How vectors are replaced: the normal indexing job, taking the annotation decisions of the published generation**
+  (the feasibility reading's mechanism A2). What makes it possible **[C]**:
+  - the annotation input and the cutting of a session into windows do not depend on the embedding configuration, so a
+    job under the new profile meets exactly the inputs the published decisions were accepted for;
+  - a job under a new profile cannot take the old generation as its incremental parent (`p.profile=?`,
+    `Database.scala:719`), so it publishes a whole new generation and vector spaces never mix inside one;
+  - the publication validates every window's decision against the source again.
+
+  What blocks it today: the reuse key holds the profile id, the lookup filters by profile, and the reference read
+  re-checks the key (`IndexCheckpoints.scala:88-89, 108, 145`).
+- **Reuse or fail.** A job of this kind never calls the annotation model: a window whose earlier decision cannot be
+  matched fails the job with a code of its own, and that session waits for a decision instead of being annotated
+  differently without anyone asking.
+- Rejected: a dedicated job that copies a generation with new vectors and replays nothing. It needs new chunk ids
+  inside stored JSON, the carried-over state for later appends, new reads of the store on every backend, and still
+  the normal job for every session whose head is ahead of its publication.
+- **Search during the change keeps Chronicle's rule.** Lexical search is complete throughout. Semantic and hybrid
+  search stay refused for a reader until everything that reader can see is embedded again (the existing check,
+  per reader); the refusal and the dashboard say that a model change is in progress and how far it is. The
+  alternative, partial results with a count as in the other three services, contradicts "never a partial answer"
+  and is wrong by inclusion for a negated semantic term of an archive expression: owner decision D2.
+- **The replaced generation's rows are removed** as an owner's rebuild removes them. Without this the 128 GB
+  table doubles during a change.
+- Costs read from the code, none measured: four passes over a session's source per job; one checkpoint write per 16
+  vectors; 5.8 million insertions into the HNSW index; large sessions one at a time in one lane; the order is the
+  claim order's (by source id by default), not "newest first". The search index for a new dimension is created
+  inside the start transaction, over a 47 GB table.
+- At 5.8 million passages of about 1.4 KB **[P]** the embedding itself is a few GPU hours **[I]**; the pipeline
+  around it decides the elapsed time, which is not estimated yet.
+- **One unknown can change the plan:** checkpoints written before the reuse bookkeeping existed (migration 027) carry
+  no content key. How many published generations rest on them is a count on production (D7). They can still be
+  matched by their position and input hash, which the specification of this unit has to show.
+- This unit touches files that the word-search campaign is changing now (`Search.scala`, `ArchiveIndex.scala`,
+  shared `CandidateSql`). It starts after that campaign's release unit has landed, and its production rebuild should
+  be planned together with that campaign's: both walk every passage.
+
+### 4.5 After a switch: removing what was superseded
+
+A unit of its own: the accepted vectors of finished jobs and the generations, jobs, profile rows and per-dimension
+index of profiles that nothing targets any more (shared PostgreSQL adapter); embedding checkpoints of superseded runs
+and retired generations (Chronicle). Deleting rows makes space reusable inside PostgreSQL and does not shrink the
+files; shrinking them is a table rewrite and stays a manual, planned operation.
+
+## 5. Design, part 2: fewer dimensions
+
+Order: measure, then truncate if the measurement allows, then distil only if truncation is not enough.
+
+### 5.1 A benchmark of our own search
+
+- **Corpus.** Chronicle's published passages as indexed (a sample of sessions, read through the read API at a low
+  rate) and Haystack's records. Manure's names and Blabber's messages are guards, not targets.
+- **Queries.** Real ones first: every `search_sessions` and `retrieve` call that agents made is in the archived
+  transcripts on this host (60 and 76 of the 489 main sessions contain one; the 15,753 subagent sessions were not
+  counted). Split by time; the newer part is held out and scored once. Synthetic queries, written by a language model
+  from sampled passages, are a second slice and the training material for 5.3.
+- **Labels.** The top results of every arm and of the teacher model are pooled and graded by a language model with a
+  fixed prompt; the grades are spot-checked by a person. A label-free figure accompanies it: how much of the 768-
+  dimension top 10 a shorter vector keeps.
+- **Measures.** nDCG@10 and recall@10 per session (Chronicle ranks sessions by their best passage), with a paired
+  bootstrap interval over queries; storage and query latency of PostgreSQL with pgvector at each dimension, on a
+  local database of production's row count.
+- **Rule, fixed before the first score.** Proposed: adopt the smallest dimension whose nDCG@10 on Chronicle's
+  queries is at most 1.0 point below 768 (the interval's upper bound at most 2.0) and whose Haystack score does not
+  fall by more than its noise; confirm once on the held-out part.
+- Private text stays on this host; reports carry aggregates. Which model may read it as judge and query writer is
+  owner decision D4.
+
+### 5.2 Truncation
+
+Arms: the stock model at 768, 512, 256, 128. When the rule admits a dimension, the model server is started with that
+dimension declared and the manifest names it. That is the first real switch through part 1, and the services embed
+again by themselves.
+
+Independent of the model, two storage measures are evaluated in the same run: 2-byte floats for the stored vectors
+(the HNSW index uses them already), and no text copy of vectors in the checkpoints after publication.
+
+### 5.3 Distillation, only if 5.2 leaves a gap
+
+The method of `ptx-experiments`, on our texts: teacher Qwen3-Embedding-8B, student EmbeddingGemma 2 from the stock
+weights, a relational loss on the teacher's full-width geometry with extra weight on the target dimension, anchors
+against forgetting, our passages and queries as the domain data. Accepted only against the truncated stock model at
+the same dimension, by the rule of 5.1, with the public general and code benchmarks as a regression check. None of
+the October checkpoints is used (owner, 2026-12-04).
+
+One fact for the record, because the instruction names web search: the October stage-1 student ("M3 F1") was
+distilled on a general public corpus, and only the later stage was tuned on web-search data **[X]**
+(`ptx-experiments/docs/drafts/20261021-0747-experiment-summary.md`, "general-purpose distilled EG2 →
+domain-specialized EG2"). It is excluded here as instructed. Whether it may serve as a free comparison arm in the
+benchmark is owner decision D5.
+
+Training code stays in `ptx-experiments` (that repository is not public; this one is); this repository gets
+the benchmark's harness and, in the end, a manifest.
+
+## 6. Design, part 3: models and performance in the dashboards
+
+One implementation for four dashboards, on the pattern of the account pages.
+
+- **Measured** at the shared client, per role (embedding; annotation in Chronicle) and purpose (documents, queries):
+  calls, failures by fixed code, cancellations; waiting time for admission and time in the request, as histograms
+  with fixed bounds; texts, bytes and (where the provider reports them) tokens; the highest number in flight. And per
+  minute the index's state: sources, embedded under the manifest in use, pending, failed.
+- **Stored** by each service in its own store, one row per series and minute, kept 30 days; the same three
+  implementations as the ledger. Percentiles are computed from the histograms when read.
+- **Served** as plain JSON under `/api/models/v1` by shared code, behind each service's own authentication; outside
+  the four wire contracts, as `/api/account/v1` is. No address, credential, owner or text appears in it.
+- **Shown** by a shared module `shared/models-web` (plain JavaScript and SVG, colours from the shared tokens), mounted
+  into an outlet of each dashboard:
+  1. *Models in use*: per role the name, the checkpoint, dimensions ("256 of 768"), prompts, runtime, whether the
+     identity is reported or declared, when it was last verified, since when it is in use; a warning when the service
+     reports another model than the index was built with.
+  2. *Index*: embedded of total, pending, failed; while a model change is being worked off, its progress and rate;
+     the list of earlier manifests with their dates.
+  3. *Performance* over 1 hour, 24 hours, 7 days or 30 days: latency (median, 95th and 99th percentile), throughput,
+     failures by kind, backlog; a mark on every chart where the model changed; the same data as a table.
+  Chronicle keeps its live per-owner table beside it.
+- Mockups come before any of it is built (owner decision D6).
+
+## 7. Units and order
+
+| Unit | What | Depends on | Size |
+|---|---|---|---|
+| U1 | Shared: manifest, `EmbeddingService`, bound client with the response check, ledger port with its three implementations, tests | – | medium |
+| U2 | Model server: the middleware, the launcher's check, the NixOS module's manifest, a run against the real model on a local GPU (manifest, stamp, `dimensions`) | – | medium |
+| U3 U4 U5 | Haystack, Manure, Blabber: `manifestUrl`, adoption at start, hold, documents corrected | U1 | small each |
+| U6 | Chronicle: identity from the manifest, ledger, hold; switch behaviour unchanged | U1 | medium |
+| C0 | Chronicle: the specification of U7 (matching of earlier decisions, the new job kind, retarget at start, removal of replaced rows, what a reader is told meanwhile) | D2, D7's count | small |
+| U7 | Chronicle: embed again without annotating, as specified | U6, C0, the word-search release | large |
+| U8 | Removal of superseded vectors (shared adapter, Chronicle) | U3 to U7 | medium |
+| V1 | Shared: measurements, minute rows and their store, `/api/models/v1` | U1 | medium |
+| V2 | Shared web module with charts | mockups confirmed | medium |
+| V3 to V6 | Mounting in the four services and dashboards, browser tests | V1, V2 | small each |
+| B1 | Benchmark: export, queries, labels, harness | D3, D4 | medium |
+| B2 | Truncation arms, storage and latency at each dimension, the decision by the rule | B1 | small |
+| B3 | Distillation and its evaluation | B2 shows a gap | large |
+| R | Rollout in the team deployment (`paddock`): manifest, model server flags, the switch | separate request | – |
+
+- Every unit is verified with `scripts/verify <service>` (`all` for shared changes) on its final tree, reviewed, and
+  merged into local `main` by the coordinator; nothing is pushed or deployed without a request.
+- U1 and U2 follow the owner's own description of item 1 and start now. V2 waits for the mockups' confirmation, B1
+  for D3 and D4, U7 for the word-search release.
+
+## 8. Decisions asked of the owner
+
+| | Question | Recommended |
+|---|---|---|
+| D1 | When the model server reports another model while a service runs: hold until restart, or exit and rebuild at once | hold (4.3) |
+| D2 | Chronicle during a model change: semantic search refused for a reader until everything that reader sees is embedded again (today's rule, with progress shown), or partial results with a "not yet embedded" count | refused until complete (4.4) |
+| D3 | May the benchmark read a sample of the team's Chronicle and Haystack through the read API (low rate), and keep it under `/mnt/jade-locust/pshirshov/`; which GPUs of bigvm0 may be used | yes; GPUs 1 to 7 |
+| D4 | Judge and query writer: a local model only, or Tokenfactory as Chronicle's annotation already uses | local first; Tokenfactory if the local judge's agreement with a person is poor |
+| D5 | May the October general-purpose student be scored as a comparison arm (never deployed) | owner's call; costs one embedding run |
+| D6 | The mockups of the Models pages (published separately) | – |
+| D7 | Three read-only readings of the production database: sizes (`ch_index_checkpoints` by stage, `ch_chunks`, `ch_search_chunks`, their indexes), the number of published generations whose checkpoints have no content key, and the configured claim order: authorise the assistant, or run them | either |
+
+## 9. Not verified
+
+- No server was started and no test run for this document; vLLM's behaviour is read from its source.
+- The production figures are quoted; the computed sizes of 2.4 are arithmetic, and the checkpoint figure assumes
+  uncompressed text.
+- That vector length matters for Chronicle's search latency is not shown by any measurement; the timeouts
+  investigated in the word-search campaign were in text matching.
+- The live deployment's configuration was not read; only one Haystack hit's ids were.
+- The reading of Chronicle's indexing code (4.4) is one agent's; the coordinator read `IndexProfiles.scala`,
+  `IndexCheckpoints.scala` and the worker's window code itself, not the publication code.
