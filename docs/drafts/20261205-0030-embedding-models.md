@@ -403,7 +403,10 @@ the same vectors (`20261205-0030-embedding-models/u2-model-server-vllm-0.34.0.md
   least 270 of the 303. The verdict says that the changed runtime meets these two bounds, which are the
   coordinator's, and no more: the one upgrade that was benchmarked, 0.32.0 to 0.34.0, gave 0.999913 and 280, and the
   bounds admit a little more difference than that. Otherwise the benchmark's comparison is owed before that runtime
-  serves an index that another runtime built. The check refuses one runtime given twice.
+  serves an index that another runtime built. The check refuses a reference that is the changed runtime's own
+  program file; it cannot tell two different files that start one build apart (their figures are those of two
+  starts of one runtime: 1.000000 and all 303), so giving the pin before the change as the reference is the
+  caller's to do.
 - **Names.** A revision text names the weights and what changes the vectors by design; a new identity does not
   name the runtime's version. A text in use stays the name of its space through an upgrade that the comparison
   covers: the deployments' text says `vllm-0.32.0` and keeps saying it under 0.34.0. An unchanged text does not

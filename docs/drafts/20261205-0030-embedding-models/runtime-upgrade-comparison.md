@@ -255,10 +255,11 @@ end. The projection sent after five minutes (the pass ending between 19:09 and
 - One model, one data type (`bfloat16`), 768 dimensions, exact search over a sample of 3,953 of about 12,400
   sessions. An approximate index, the full archive, other widths and other runtimes than these two were not
   measured.
-- Retrieval was not ranked from the 4-byte floats the servers returned. Every arm was ranked from the 2-byte
-  floats of the harness's layout, documents and queries (`rank.py:64-71`, `:84-97`), as the benchmark's other arms
-  are; the 4-byte vectors of the queries were used for section 6 only. The two starts of 0.32.0, whose 4-byte
-  vectors differ in 247 of 1,613 rows, have the same 2-byte files, so the control's zero is the zero of that layout.
+- Retrieval was not ranked from the 4-byte floats the servers returned. Every embedding arm was ranked from the
+  2-byte floats of the harness's layout, documents and queries (`rank.py:64-71`, `:84-97`), as the benchmark's
+  other embedding arms are (the random control reads no vectors: `rank.py:49-57`); the 4-byte vectors of the
+  queries were used for section 6 only. The two starts of 0.32.0, whose 4-byte vectors differ in 247 of 1,613
+  rows, have the same 2-byte files, so the control's zero is the zero of that layout.
 - Why a quarter of the short queries have identical vectors on the two runtimes (section 6); what separates the
   server's vectors from the stock arm's (section 4); what made the pass's rate change (section 8).
 - No person checked the new grades.

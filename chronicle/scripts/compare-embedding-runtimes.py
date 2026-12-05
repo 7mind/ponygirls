@@ -26,12 +26,21 @@ below, else "beyond what was benchmarked" (exit status 3). "Within" says that th
 on these texts and nothing more: the bounds admit a little more difference than the one upgrade that was measured
 on the benchmark showed, and a candidate that meets them was not itself benchmarked.
 
-Every other ending is no verdict: a line that says what was refused or what failed, and exit status 1 (2 for
-arguments the parser refuses). One runtime given twice is refused, in `run` and in `compare`, by the real path of
-the program each role starts: it would compare nothing and meet both bounds. Two builds of one vLLM version at two
-store paths are two programs and are compared. `compare` checks the saved vectors before it computes a figure:
-every start's file, 303 vectors of 768 finite numbers for each prefix, one version and one program for the two
-starts of a role.
+These are the statuses of a comparison attempt, `run` or `compare`. An attempt that reaches no verdict ends with a
+line that says what was refused or what failed, and exit status 1 (2 for arguments the parser refuses). `--help`
+prints the usage and exits 0 without a verdict.
+
+What the check refuses of a reference is one thing: a reference that is the candidate's own program file, in `run`
+and in `compare`, by the file's real path, a link to it included. It cannot tell two different files that start one
+build apart (a copy of the packaged wrapper at another path starts the same build): given such a pair it compares
+one runtime with itself and does not say so. Such a run reads so: the figures between the two "runtimes" are those
+between two starts of one, a smallest cosine of 1.000000 and the same ten for all 303 queries, where the one
+benchmarked upgrade gave 0.999913 and 280. Whoever changes the pin gives the pin before the change as the
+reference; the check does not establish that for them. Two builds of one vLLM version at two store paths are two
+programs and are compared.
+
+`compare` checks the saved vectors before it computes a figure: every start's file, 303 vectors of 768 finite
+numbers for each prefix, one version and one program for the two starts of a role.
 
 The texts are public (this repository's tracked Markdown at TEXTS_COMMIT, read from git, and three sentences); no
 private text is part of this check. A commit that is not in the repository (a shallow clone) ends the run with a
@@ -41,9 +50,10 @@ copy of the weights and the list they were verified against (EmbeddingGemma 2 at
 --temporary is a directory with a short path, in which vLLM binds a socket. --gpu is the GPU's index as nvidia-smi
 shows it; the server is given the same number with CUDA_DEVICE_ORDER=PCI_BUS_ID, and the run ends where nvidia-smi
 does not number the GPUs in that order (`memory_used`), so the GPU that is probed is the GPU that is used. Nothing
-is started while nvidia-smi shows memory in use on the GPU or the port answers. A key is made for each start, kept
-in a file of mode 0600 and removed however the start ends; nothing of a key is printed. Needs Python 3.12, nix,
-git and nvidia-smi.
+is started while nvidia-smi shows memory in use on the GPU or the port answers. A key is made for each start and
+kept in a file of mode 0600; it is removed on every way out of the script by return or exception, and a signal that
+ends the interpreter without unwinding does not run the cleanup (the stop of the server and the removal of the
+key). Nothing of a key is printed. Needs Python 3.12, nix, git and nvidia-smi.
 
 When the verdict is "beyond what was benchmarked", the benchmark's comparison is owed. It is, in five lines:
 1. Start the reference and the candidate through the launcher with the deployment's manifest text unchanged.
@@ -120,8 +130,9 @@ MIN_COSINE_BETWEEN_RUNTIMES = 0.9999
 MIN_QUERIES_WITH_THE_SAME_TEN = 270
 MEASURED_COSINE, MEASURED_SAME_TEN = "0.999913", 280
 WITHIN, BEYOND = "within what was benchmarked", "beyond what was benchmarked"
-# The exit status of each verdict. Every other ending is 1 (a refusal or a failure, with its line) or 2 (the
-# argument parser's), so that no status of a verdict is also that of a run that reached none.
+# The exit status of each verdict of a comparison attempt (`run` or `compare`). An attempt that reaches no verdict
+# ends with 1 (a refusal or a failure, with its line) or 2 (the argument parser's), so that no verdict's status is
+# also that of an attempt that reached none. `--help` is no attempt: it exits 0 without a verdict.
 VERDICT_STATUS = {WITHIN: 0, BEYOND: 3}
 
 
@@ -231,7 +242,8 @@ def one_start(arguments, name, program, spec, texts):
     credentials = directory / "credentials"
     credentials.mkdir(mode=0o700)
     (credentials / "api-key").touch(mode=0o600)
-    # The key's file exists from here to the end of this block and no longer, however the block is left.
+    # The key's file exists from here to the end of this block and no longer, whether the block is left by return or
+    # by exception. A signal that ends the interpreter without unwinding runs none of the cleanup below.
     try:
         key = secrets.token_urlsafe(32)
         (credentials / "api-key").write_text(key)
@@ -304,6 +316,8 @@ def run(arguments):
     spec = json.loads(Path(arguments.weights_spec).read_text())
     texts = public_texts()
     programs = {"reference": built_runtime(arguments.reference), "candidate": built_runtime(f"git+file://{REPOSITORY}")}
+    # Refuses the candidate's own program file as the reference, and no more: two different files that start one
+    # build are not told apart (the header says how such a run reads).
     if programs["reference"] == programs["candidate"]:
         sys.exit(f"refused: --reference {arguments.reference} is the program {programs['reference']}, which is also the candidate's, the pin of this tree: "
                  "one runtime given twice compares nothing. Give the runtime before the change.")
@@ -381,8 +395,9 @@ def saved_starts(work):
     """The vectors `run` saved, checked before any figure is computed from them. Every start has its file, which
     names its runtime's version and program and holds for each prefix TEXT_COUNT vectors of NATIVE_DIMENSIONS finite
     numbers, none of them all zeros; the two starts of a role name one version and one program; and the two roles
-    name two programs by their real paths, for one runtime given twice compares nothing and meets both bounds.
-    Anything else ends the comparison with a line that says what was found."""
+    do not name one program file, by the files' real paths. That refuses the candidate's own program file given as
+    the reference. Two different files that start one build are not told apart here: their figures are those of
+    two starts of one runtime. Anything else ends the comparison with a line that says what was found."""
     starts = {}
     for name, _ in STARTS:
         file = work / f"vectors-{name}.json"
@@ -445,7 +460,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     operations = parser.add_subparsers(dest="operation", required=True)
     running = operations.add_parser("run")
-    running.add_argument("--reference", required=True, help="the runtime before the change: a store path, or a flake reference of this repository")
+    running.add_argument("--reference", required=True, help="the runtime before the change: a store path, or a flake reference of this repository. The candidate's own program "
+                         "file is refused; another file that starts the same build is not recognised, so giving the runtime before the change is the caller's to do")
     running.add_argument("--weights-root", required=True, help="the launcher's root of verified weights")
     running.add_argument("--weights-spec", required=True, help="the list the weights were verified against: a JSON file of repository, revision and files")
     running.add_argument("--driver-lib", required=True, help="a directory that holds the host's NVIDIA driver libraries and nothing else")
