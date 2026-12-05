@@ -19,7 +19,9 @@ import java.time.temporal.ChronoUnit
   * names it. The name is written into the statements, so it is a plain identifier as the code writes one: lower-case
   * ASCII letters, digits and underscores, no digit first, at most [[PostgresManifestLedger.MaxTableBytes]] bytes, else
   * `config`. PostgreSQL reads an unquoted name without regard to case; one spelling is taken here, so that one table
-  * has one name and with it one lock.
+  * has one name and with it one lock. The name is not quoted: a reserved word of PostgreSQL passes this check and
+  * fails the first statement that names it, with PostgreSQL's own error. It is a constant of the caller's code, never
+  * a value of a configuration.
   *
   * '''With the adapter's table''' the ledger needs the adapter's tables and no index. A service applies
   * [[PostgresRetrieval.migrate]] in its start transaction, reads and adopts here, and only then constructs its
@@ -43,10 +45,14 @@ import java.time.temporal.ChronoUnit
   * (`pg_advisory_xact_lock(key)`: the adapter's migration lock, the account library's locks, a service's fixed keys)
   * is in another key space of PostgreSQL and never meets a ledger's, whatever its number. Ledgers of different tables
   * or namespaces have different texts and so do not wait for each other, unless their texts hash to the same 32
-  * bits: then an adoption of one waits for an adoption of the other to end, and nothing else follows. The lock is by
+  * bits: then an adoption of one waits for an adoption of the other to end, as it waits for one of its own
+  * namespace, and like every wait for a lock it ends by the transaction's lock timeout where one is set; the rows of
+  * the two stay apart. The lock is by
   * the table's name: tables of one name in two schemas of one database share their ledgers' locks the same way.
   *
-  * '''What the table holds is checked at every read.''' A row is what `adopt` writes or it is a fault: its document
+  * '''What decides an identity is checked at every read.''' A row's document, id and source are what `adopt` writes
+  * or the row is a fault; its time is read as stored, because nothing is decided by it (the bounds of
+  * [[ManifestLedger.adopt]] are of the time `adopt` is given). Its document
   * is a valid manifest and, letter for letter, the compact document of that manifest (a text that a reader of JSON
   * would take for the same manifest is not: a member stated twice, a space, another order or escape); its id is its
   * document's; its source is one of [[ManifestSource]]. The call that reads any other row fails with an
