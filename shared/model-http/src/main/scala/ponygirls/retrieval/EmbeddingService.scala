@@ -1,6 +1,7 @@
 package ponygirls.retrieval
 
 import cats.effect.{IO,Resource}
+import org.http4s.Headers
 import java.time.Instant
 import scala.concurrent.duration.*
 
@@ -65,11 +66,35 @@ object EmbeddingService {
   val SpaceHeader = "X-Embedding-Space"
 }
 
+/** What a binding asks of every embedding request to its service: the two checks by which the clients of
+  * [[BoundEmbedding.client]] keep what is stated there ("What keeps vectors of another model out", "The hold"). A
+  * caller that makes the embedding request itself, because it has admission and accounting of its own around the
+  * call, asks them in the same two places and has the same guarantees; a caller of the binding's clients never needs
+  * them. For a declared identity both pass always. */
+trait EmbeddingGuard {
+  /** Asked when a call begins, and again immediately before the request is handed to the transport (after any wait
+    * for admission or for a credential): fails `model-identity` while the binding's state is `Changed`. */
+  def before: IO[Unit]
+  /** Given the headers of an answer of a successful status before its body is read: fails `model-identity` unless
+    * they carry exactly one [[EmbeddingService.SpaceHeader]] whose value is the bound manifest's id, and makes the
+    * binding ask its service again at once. A caller reads no body of an answer that failed here. */
+  def answer(headers: Headers): IO[Unit]
+}
+object EmbeddingGuard {
+  /** The guard of a declared identity: nothing is asked and nothing is checked. */
+  val none: EmbeddingGuard = new EmbeddingGuard {
+    def before: IO[Unit] = IO.unit
+    def answer(headers: Headers): IO[Unit] = IO.unit
+  }
+}
+
 /** An embedding service bound to one manifest: the one the index of its service is built with. */
 trait BoundEmbedding {
   def manifest: EmbeddingManifest
   def source: ManifestSource
   def state: IO[IdentityState]
+  /** The checks of this binding, for a caller that makes the embedding request itself ([[EmbeddingGuard]]). */
+  def guard: EmbeddingGuard
   /** A client of the bound manifest with admission bounds of its own (as [[EmbeddingClient.make]]): it applies the
     * manifest's prefixes, sends its dimensions where the manifest says so, and accepts vectors of exactly its
     * dimensions.
