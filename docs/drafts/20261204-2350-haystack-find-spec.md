@@ -210,6 +210,9 @@ answer is `invalid-query`, decided before a model is called:
 | D5 | `a semantic or hybrid query has at most 8 search texts; use mode:lexical for more` | the first atom of the ninth search text |
 | D6 | `a search text of a semantic or hybrid query has at most 2048 characters; use mode:lexical for a longer one` | from the first atom of that search text to its last |
 
+One diagnostic is reported, as the parser reports one: D5 when the query has more than 8 search texts, else D6 for
+the first search text, by number, that is too long (ruled on 2026-12-05 on a question of H1a).
+
 In lexical mode, and for a query that falls back to lexical mode because the server offers no hybrid, neither applies.
 A query text holds no U+0000 and no unpaired surrogate: the envelope decoder refuses both **[C `http/Wire.scala`,
 `shared/lossless-json/…/LosslessJson.scala`]**, so the index's refusal of such a text cannot be reached.
@@ -469,7 +472,10 @@ final case class NearestSet(members: Vector[NearestMember], pending: Long)
 object Nearest {
   val Audience = "authenticated"
   def read(index: RetrievalReads, text: SearchText, vector: List[Double], includeArchived: Boolean, now: Instant,
-    bounds: FindBounds, passes: Vector[ItemKey] => Vector[Option[Boolean]]): NearestSet                 // R11 to R13
+    bounds: FindBounds, verdicts: Vector[ItemKey] => Vector[ContextVerdict]): NearestSet                // R11 to R13
+  // enum ContextVerdict { Passes, Fails, Absent }: one verdict for each key, in the keys' order. Absent: the store
+  // holds no current item of that key; `read` fails the answer on the first one as on a malformed identity (R11).
+  // A callback that answers another number of verdicts than keys is refused with IllegalArgumentException.
 }
 final case class FindInput(plan: FindPlan, mode: Option[RetrievalMode], vectors: Map[Int, List[Double]], order: FindOrder,
   after: Option[FindPosition], limit: Int, evidence: Boolean, now: Instant, bounds: FindBounds)
@@ -495,8 +501,8 @@ object FindKernel {   // one answer over all current items of one state: memory 
 
 `FindPlan.of` builds the tree of section 3: in each `And` the positive text atoms become one `Matches` at the place
 of the first; everything under a `Not` stays an `AstNode` for `Evaluator.evaluate`. `FindKernel.answer` reads the
-nearest sets (`Nearest.read`, `passes` by `Evaluator.evaluate` over the context: for each key, in order, `None` when no current
-item has it, else whether its current revision satisfies the context; a `None` fails the answer, R11), selects by section 4, orders by
+nearest sets (`Nearest.read`, `verdicts` by `Evaluator.evaluate` over the context: for each key, in order, `Absent` when no
+current item has it, else `Passes` or `Fails` by its current revision; an `Absent` fails the answer, R11), selects by section 4, orders by
 section 6, cuts `limit` rows after `after` with one row of lookahead for `more`, and builds scores and evidence. Exact
 names of the cursor codec's arguments are H1a's; the format is R24.
 
@@ -539,7 +545,7 @@ R30; `PostgresFind` must refuse a connection that is not in a repeatable-read tr
 `chronicle/…/ReindexCohort.scala` does **[C]** (that the driver reports a level set by a statement is for H1b to
 see, **[S H1b]**). Its statements, all with bound values only:
 
-1. For each search text, when the mode needs nearest sets: `Nearest.read` over `index.reads(c)`. `passes` is one
+1. For each search text, when the mode needs nearest sets: `Nearest.read` over `index.reads(c)`. `verdicts` is one
    statement a page:
    `SELECT h.ord, i.project_id IS NOT NULL AS present, <context> AS passes FROM unnest(?::text[], ?::text[]) WITH
    ORDINALITY AS h(project_id, item_id, ord) LEFT JOIN items i ON i.project_id = h.project_id AND i.item_id =
