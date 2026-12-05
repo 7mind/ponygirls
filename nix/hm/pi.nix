@@ -1070,6 +1070,13 @@ in
             "${piExtensions}/ponygirls-subagents"
             # Shared project journals outside repositories; explicitly selected model, default off.
             "${piExtensions}/ponygirls-historian"
+            # The local Chronicle collector daemon in /pony and /chronicle: its
+            # state, pause/resume of uploads, exclusion of the current project.
+            # It runs `chronicle-collector` from PATH, which reads
+            # ~/.config/chronicle/collector.json (both installed by
+            # smind.hm.dev.llm.chronicle.collector.enable), and shows a quiet
+            # row where there is none.
+            "${piExtensions}/ponygirls-chronicle"
             # Background shell tasks: the `bg_task` tool, the /bg terminal
             # output inspector, and completion notices that wake an idle
             # session. Runtime executables come from piWrapped above; state
