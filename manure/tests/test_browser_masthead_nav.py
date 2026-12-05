@@ -5,8 +5,9 @@ moves the strip: a navigation that keeps the entry current leaves it where the r
 strip is narrower than an entry, the entry shows from its start. With path-mode hosting, in a window of 1100 px and narrower,
 the hosting chip shows its warning icon and the connection pill its dot without their labels: the end group is then no
 wider than with subdomain hosting for the same user (browser/masthead-hostings.mjs), the masthead fits the window for
-the fixture's user and at 390 px the strip has room; above that width, with subdomain hosting and for the chip of
-unknown isolation the labels show and the boxes are a desktop's (browser/masthead-nav.mjs)."""
+the fixture's user and at 390 px the strip has room; above that width, and with subdomain hosting, the labels show and
+the boxes that the cases compare are a desktop's; for the chip of unknown isolation the labels show, and its case
+checks nothing else: the geometry of that state is not compared (browser/masthead-nav.mjs)."""
 import json
 from pathlib import Path
 import subprocess

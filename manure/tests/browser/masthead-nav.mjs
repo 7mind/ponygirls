@@ -6,7 +6,8 @@
 // With path-mode hosting, in a window of 1100 px and narrower, the hosting chip shows its warning icon and the connection
 // pill its dot without their labels: the masthead then fits the window for the fixture's user (masthead-hostings.mjs: its
 // end group is no wider than with subdomain hosting for the same user) and at 390 px the strip has room. Above that width,
-// with subdomain hosting, and for the chip of unknown isolation, the labels show and the boxes are the desktop's.
+// and with subdomain hosting, the labels show and the boxes that the cases compare are the desktop's. For the chip of
+// unknown isolation the labels show; its case checks nothing else: the geometry of that state is not compared.
 // Runnable alone: `node masthead-nav.mjs < payload.json` (payload from test_browser_masthead_nav.py).
 // Credentials arrive over stdin and never appear in the output.
 import assert from "node:assert/strict";
