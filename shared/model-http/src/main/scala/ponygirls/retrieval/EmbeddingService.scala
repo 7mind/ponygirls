@@ -1,0 +1,137 @@
+package ponygirls.retrieval
+
+import cats.effect.{IO,Resource}
+import java.time.Instant
+import scala.concurrent.duration.FiniteDuration
+
+/** How an embedding operation is reached, without the identity of what it serves: the full operation URL, the explicit
+  * credential reference and the bounds of one call, as [[EmbeddingEndpoint]] has them. With a space it is an endpoint. */
+final case class EmbeddingTransport(operationUrl: String,credentialFile: String,deadline: FiniteDuration,maxResponseBytes: Int,maxBatch: Int,maxInputBytes: Int,maxRequestBytes: Int) {
+  override def toString: String = "EmbeddingTransport(<redacted>)"
+  def endpoint(space: EmbeddingSpace): EmbeddingEndpoint =
+    EmbeddingEndpoint(operationUrl,space.model,space.revision,space.dimensions,space.sendDimensions,space.documentPrefix,space.queryPrefix,space.normalization,credentialFile,deadline,maxResponseBytes,maxBatch,maxInputBytes,maxRequestBytes)
+}
+
+/** What a binding knows of the identity of its embedding service. */
+enum IdentityState {
+  /** The identity is declared in configuration: nothing reports it and nothing is checked. */
+  case Declared
+  /** The service reported the bound manifest when it was last asked, at `at`. */
+  case Verified(at: Instant)
+  /** The service has not answered since `since`: the bound manifest is the saved one, or the one verified before. */
+  case Unverified(since: Instant)
+  /** The service reports `reported`, a manifest of another id than the bound one, since `since`. The binding holds. */
+  case Changed(reported: EmbeddingManifest,since: Instant)
+}
+
+/** An embedding service that says what it serves.
+  *
+  * Two kinds exist. A '''reported''' identity: the service publishes its manifest (`embedding-manifest-v1`,
+  * [[EmbeddingManifest]]) at a URL of its own, answered to a GET with the credential of the embedding operation, and
+  * stamps every successful answer of the embedding operation with the header [[EmbeddingService.SpaceHeader]], whose
+  * value is the id of the manifest the vectors were made under. A reported manifest has details. A '''declared'''
+  * identity: the configuration states the embedding space, nothing is asked, and no answer is checked for a stamp.
+  * Which of the two a service uses is its configuration's to say; one never stands in for the other.
+  *
+  * No call here writes anything, and none reads what a service stores: what was adopted last is the
+  * [[ManifestLedger]]'s, and [[Adoption]] decides at a service's start what the two together mean. */
+trait EmbeddingService {
+  def source: ManifestSource
+  /** What the service serves, asked now. Declared: the declared manifest, without a call. Reported: the manifest the
+    * service publishes; `model-identity` when the answer is no valid manifest or has no details, and the transport's
+    * own codes (`model-timeout`, `model-transport`, `model-http`, `model-response-bound`, `config`) otherwise. Never a
+    * text of the answer. */
+  def current: IO[EmbeddingManifest]
+  /** Binds the service to `manifest` for the life of the resource. `verified`: the service reported exactly this
+    * manifest just now; false for the saved manifest of a service that could not be asked.
+    *
+    * A reported identity is watched: the binding asks [[current]] again at the service's watch interval, and at once
+    * after an answer that carried another stamp. Its [[BoundEmbedding.state]] follows what it learns: `Verified` when
+    * the service reports the bound manifest, `Unverified` while it cannot be asked, `Changed` while it reports a
+    * manifest of another id. A binding never rebinds: a `Changed` binding holds until its service reports the bound
+    * manifest again (then it is `Verified` again, and nothing was lost) or the resource ends. A declared identity is
+    * `Declared` throughout and nothing is asked. */
+  def bind(manifest: EmbeddingManifest,verified: Boolean): Resource[IO,BoundEmbedding]
+}
+object EmbeddingService {
+  /** The header of an embedding answer that names the id of the manifest its vectors were made under. */
+  val SpaceHeader = "X-Embedding-Space"
+}
+
+/** An embedding service bound to one manifest: the one the index of its service is built with. */
+trait BoundEmbedding {
+  def manifest: EmbeddingManifest
+  def source: ManifestSource
+  def state: IO[IdentityState]
+  /** A client of the bound manifest with admission bounds of its own (as [[EmbeddingClient.make]]): it applies the
+    * manifest's prefixes, sends its dimensions where the manifest says so, and accepts vectors of exactly its
+    * dimensions.
+    *
+    * '''What keeps vectors of another model out''' (reported identities). A call fails `model-identity`, and gives no
+    * vector, unless its answer carries the bound manifest's id in [[EmbeddingService.SpaceHeader]]: an answer without
+    * the stamp or with another one is not accepted, whatever it holds. While the state is `Changed`, a call fails
+    * `model-identity` without reaching the service. So a caller that binds its index's profile to the manifest never
+    * stores, and never ranks by, a vector made under another one; a query whose embedding fails so is `unavailable`
+    * as any failed query embedding is ([[QueryVector]]), and an indexing attempt that fails so is returned with its
+    * back-off as any failed attempt is ([[IndexingWorker]]). */
+  def client(maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): IO[EmbeddingClient]
+}
+
+/** A manifest ledger for code that runs units of work of its own, as [[RetrievalStore]] is for the index: `work` runs
+  * once, as one unit of work of the store, atomic and isolated; what it wrote is durable when the effect succeeds and
+  * absent when `work` threw. The failures of the store itself are those [[RetrievalStore]] states. */
+trait ManifestLedgerStore {
+  def unit[A](work: ManifestLedger => A): IO[A]
+}
+
+/** What a service's log is told of its embedding identity: ids and fixed codes, the model's name, revision and
+  * dimensions; never an address, a credential or a text of an answer. */
+enum ManifestEvent {
+  /** At start: the service reports the manifest adopted last. */
+  case Kept(id: String)
+  /** At start: `manifest` is adopted in place of the manifest of id `replaced` (None: the first adoption). Everything
+    * the index holds is embedded again by the service's projection at start. */
+  case Adopted(replaced: Option[String],manifest: EmbeddingManifest)
+  /** At start, or while running: the service could not be asked (`code`); the manifest of `id` stays bound. */
+  case Unverified(id: String,code: String)
+  /** While running: the service reports `reported`, another manifest than the bound one of id `bound`: the binding
+    * holds, and a restart of the service adopts. */
+  case Changed(bound: String,reported: EmbeddingManifest)
+  /** While running: the service reports the bound manifest again after it could not be asked or reported another. */
+  case Restored(id: String)
+  def line: String = this match {
+    case Kept(id) => s"embedding manifest kept id=$id"
+    case Adopted(replaced,manifest) => s"embedding manifest adopted id=${manifest.id} model=${manifest.space.model} revision=${manifest.space.revision} dimensions=${manifest.space.dimensions} replaced=${replaced.getOrElse("none")}: everything is embedded again"
+    case Unverified(id,code) => s"embedding manifest unverified id=$id code=$code: the saved manifest stays bound"
+    case Changed(bound,reported) => s"embedding service reports another manifest bound=$bound reported=${reported.id} model=${reported.space.model} revision=${reported.space.revision} dimensions=${reported.space.dimensions}: embedding is held; restart to adopt"
+    case Restored(id) => s"embedding manifest verified again id=$id"
+  }
+}
+
+/** What a service's start makes of the manifest saved last and of what its embedding service reports. */
+enum Adoption {
+  /** The service reports the saved manifest: nothing changes. */
+  case Kept(manifest: EmbeddingManifest)
+  /** The service reports a manifest of another id than the saved one, or nothing was saved: it is adopted, and what
+    * the index holds is embedded again. */
+  case Adopted(manifest: EmbeddingManifest,replaced: Option[EmbeddingManifest])
+  /** The service could not be asked and a manifest is saved: the start goes on with it, unverified. */
+  case Unverified(manifest: EmbeddingManifest,code: String)
+  def manifest: EmbeddingManifest
+  def verified: Boolean = this match {
+    case _: Unverified => false
+    case _ => true
+  }
+}
+object Adoption {
+  /** The decision, without any effect. `reported`: what the service answered, or the fixed code of why it could not
+    * be asked. Nothing saved and no answer is no adoption: `model-identity-unknown`, which fails a start, because a
+    * service that has embedded nothing yet and cannot learn what it would embed with has no profile to open its index
+    * under, and "no profile" would be taken for "lexical only" and supersede every indexing job. */
+  def decide(saved: Option[AdoptedManifest],reported: Either[String,EmbeddingManifest]): Adoption = (saved,reported) match {
+    case (Some(last),Right(manifest)) if last.manifest.id==manifest.id => Kept(manifest)
+    case (last,Right(manifest)) => Adopted(manifest,last.map(_.manifest))
+    case (Some(last),Left(code)) => Unverified(last.manifest,code)
+    case (None,Left(code)) => throw RetrievalError("model-identity-unknown",s"the embedding service did not report its manifest ($code) and none is saved")
+  }
+}

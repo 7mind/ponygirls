@@ -1,0 +1,473 @@
+{
+ "comment": "Manifest documents of embedding-manifest-v1 with the id every reader must derive (the id of the embedding space: SHA-256 of the compact JSON array [\"embedding-space-v2\",model,revision,dimensions,sendDimensions,queryPrefix,documentPrefix,normalization]) or the refusal. Read by the Scala codec's test and by the publisher's test.",
+ "valid": [
+  {
+   "name": "the space the services embed with today, as a service reports it",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    }
+   },
+   "id": "dd7f554c00b0b4e81b7bd053acd393da715d046892b5e130c4b224b9439f26be"
+  },
+  {
+   "name": "the same space declared, without details: details take no part in the id",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine"
+   },
+   "id": "dd7f554c00b0b4e81b7bd053acd393da715d046892b5e130c4b224b9439f26be"
+  },
+  {
+   "name": "details given as null are none",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": null
+   },
+   "id": "dd7f554c00b0b4e81b7bd053acd393da715d046892b5e130c4b224b9439f26be"
+  },
+  {
+   "name": "cut to a Matryoshka width, the dimensions sent with a request",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 256,
+    "sendDimensions": true,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    }
+   },
+   "id": "7ccc20583e82f9a694fd6b5851f125877ef9659938a7e6f65fb574f019680012"
+  },
+  {
+   "name": "empty prefixes",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/model",
+    "revision": "r1",
+    "dimensions": 4,
+    "sendDimensions": false,
+    "queryPrefix": "",
+    "documentPrefix": "",
+    "normalization": "cosine"
+   },
+   "id": "de0c98965041c5bec8fec1decaa318468357d74bfab6ae1db5f342270a233c98"
+  }
+ ],
+ "refused": [
+  {
+   "name": "another format",
+   "document": {
+    "format": "embedding-manifest-v2",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    }
+   }
+  },
+  {
+   "name": "a member beyond the format's",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    },
+    "endpoint": "http://127.0.0.1:1/v1/embeddings"
+   }
+  },
+  {
+   "name": "a missing member",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    }
+   }
+  },
+  {
+   "name": "a member of another type",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": "768",
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    }
+   }
+  },
+  {
+   "name": "dimensions that are neither native nor a Matryoshka width",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 300,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    }
+   }
+  },
+  {
+   "name": "dimensions above the native ones",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 512,
+     "matryoshka": [
+      512,
+      256
+     ]
+    }
+   }
+  },
+  {
+   "name": "weights that are no SHA-256",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    }
+   }
+  },
+  {
+   "name": "a detail beyond the format's",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ],
+     "endpoint": "x"
+    }
+   }
+  },
+  {
+   "name": "a missing detail",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    }
+   }
+  },
+  {
+   "name": "a repeated Matryoshka width",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      256,
+      256
+     ]
+    }
+   }
+  },
+  {
+   "name": "a Matryoshka width above the native dimensions",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      1024,
+      768
+     ]
+    }
+   }
+  },
+  {
+   "name": "another normalization",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b:vllm-0.32.0:bf16:text-only:8192:mean:768",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "dot",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    }
+   }
+  },
+  {
+   "name": "an empty revision",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "google/embeddinggemma-2",
+    "revision": "",
+    "dimensions": 768,
+    "sendDimensions": false,
+    "queryPrefix": "task: search result | query: ",
+    "documentPrefix": "title: none | text: ",
+    "normalization": "cosine",
+    "details": {
+     "name": "EmbeddingGemma 2",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "vllm 0.32.0",
+     "dtype": "bfloat16",
+     "pooling": "mean",
+     "maxInputTokens": 8192,
+     "nativeDimensions": 768,
+     "matryoshka": [
+      768,
+      512,
+      256,
+      128
+     ]
+    }
+   }
+  },
+  {
+   "name": "no object",
+   "document": [
+    "embedding-manifest-v1"
+   ]
+  }
+ ]
+}
