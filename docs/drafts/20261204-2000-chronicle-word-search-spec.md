@@ -911,17 +911,17 @@ returns as a scan of the whole materialized corpus: as many rows as the reader h
   the archive's statement is with it "the corpus's two reads and one for each row of another origin"; it was "the
   corpus's two reads" (changed by ruling: U6-B of section 14).
 - *Cost.* A candidate costs a probe of the hash table and, for a row of the reader's sessions, a lookup by key: 0.07
-  to 0.20 s a part on production for a reader with 12,800 sessions, where the previous text took 2.2 to 3.0 s, 2.1 to
-  2.9 s of it the scans of the corpus **[M, the coordinator's derived text; the product's statement is measured after
-  the landing]**. *Known limit:* the set is hashed while its estimated size fits the hash memory
-  (`subplan_is_hashable`: the planner's estimate of the set's rows × 40 bytes within `work_mem` ×
-  `hash_mem_multiplier`: about 210,000 rows at a `work_mem` of 4 MB, 840,000 at the 16 MB that a search with a word
-  part sets at least, 3.4 million at the 64 MB of production's role) **[C the author's reading of PostgreSQL 18.7,
-  `subselect.c`]**. Beyond that the corpus is scanned for every candidate again: with the hash refused, 4.7 to 7 ms a
-  candidate at 20,000 sessions, against 17 to 21 ms for the previous text **[O the same log]**. The restrictions are
-  then evaluated for every corpus row for every candidate, where the previous text compared the session first; with a
-  restriction that is costly to evaluate this can exceed the measured figure **[C the reader's note; not measured]**.
-  Nothing is specified for such a reader.
+  to 0.19 s a part on production for a reader with 12,900 sessions, where the previous text took 2.2 to 3.0 s, 2.1 to
+  2.9 s of it the scans of the corpus **[M, the product's statement at `f92bdf1f1`: the membership hashed, the corpus
+  scanned once, 1,000 lookups of `ch_sources`, 12 of `ch_generations`; section 14]**. *Known limit:* the set is hashed
+  while its estimated size fits the hash memory (`subplan_is_hashable`: the planner's estimate of the set's rows × 40
+  bytes within `work_mem` × `hash_mem_multiplier`: about 210,000 rows at a `work_mem` of 4 MB, 840,000 at the 16 MB
+  that a search with a word part sets at least, 3.4 million at the 64 MB of production's role) **[C the author's
+  reading of PostgreSQL 18.7, `subselect.c`]**. Beyond that the corpus is scanned for every candidate again: with the
+  hash refused, 4.7 to 7 ms a candidate at 20,000 sessions, against 17 to 21 ms for the previous text **[O the same
+  log]**. The restrictions are then evaluated for every corpus row for every candidate, where the previous text
+  compared the session first; with a restriction that is costly to evaluate this can exceed the measured figure **[C
+  the reader's note; not measured]**. Nothing is specified for such a reader.
 - *Unchanged:* the exact pass of a part, the corpus, the count of the visible pieces, the second pass, the order of
   the statement's arguments (the restrictions keep their place between the two vector arguments), and R40 to R52.
 - *Tests.* `SemanticLegCorpusTest` (PostgreSQL): "specified: a semantic leg reads the corpus once, not once for every
@@ -1333,7 +1333,14 @@ production's parameters, read-only; the reader who owns all 12,818 sessions of t
   needed more than about 20 s can therefore now run into the deadline, and one that needed a few seconds into the 5 s
   of an admitted read (the dashboard's MCP tester). A search for a negated word alone reads every list, as before. A
   design with durable headroom is a later proposal to the owner.
-- Hybrid mode's statement for many matches was not measured on production before the landing.
+- *Hybrid mode and a scope, measured with the product's statements* (the same day, section 14). Hybrid mode's
+  statement for many matches took 9.8 to 10.0 s for the word in 1.51 million pieces, where lexical mode's took 9.6 s:
+  the profile test is a filter of the scan of the lists and runs for every matching row before the join with the
+  reader's sessions, about 1.2 s for 1.5 million. Under a scope a frequent word takes the statement for many matches
+  as well, because the count knows no scope: for a scope of three sessions lexical mode took 2.3 to 2.4 s after the
+  count, where R65's scoped statement took 2.5 to 2.6 s, and hybrid mode 3.6 to 3.7 s, where it took 2.3 to 2.9 s.
+  Before and after the unit a scoped search reads every matching list row of every owner: a scope has no index on the
+  lists.
 
 **R77. Texts.** `CONTRACT.md`: the paragraph on lexical search and the one on Hybrid's lexical candidates each have a
 sentence of R74 with the two numbers, "counted inside the scope where the search has one". The tool description of
@@ -1799,6 +1806,32 @@ the product's own at `e0fe68337`, lexical mode (`…/campaign/review-u6/producti
 | MCP lexical, `test` (4.51 million, 78 % of all lists) | 16.4 s | rows 3.1 s; join and piece test 4.5 s; sort 4.6 s (292 MB on disk); numbering 0.7 s; 96,433 lists ranked 3.4 s. With `work_mem` 1 GB: 18.0 s |
 | MCP lexical, the phrase `error message` (71,117 pieces, all ranked) | 0.7 s and 7.7 s (before: 5.6 s) | 236,791 rows removed by the recheck in both |
 
-The archive grew from 6,063,534 to 6,135,361 indexed pieces between 12:33 and 18:31 UTC that day (12,000 an hour). Not
-measured before the landing: the product's own archive statement with R73, hybrid mode's statement for many matches,
-generic plans of a prepared statement, a cold cache, concurrent load.
+The archive grew from 6,063,534 to 6,135,361 indexed pieces between 12:33 and 18:31 UTC that day (12,000 an hour).
+
+**Measured on production with the product's statements of both units (2026-12-05, 19:58 to 20:06 UTC).** An agent
+without access to production extracted the statements at `f92bdf1f1`, the two units on `main`, from the server's log
+of the product's own calls on an owned cluster, and showed each to run through `psql` with the product's result
+(`…/campaign/measure2/STATEMENTS.md`). Against the extraction at `3dcf9958a`: the MCP statements for few matches are
+byte for byte the same, and the archive's statements differ in `a0` and `a1` alone. The coordinator ran them
+read-only, each planned first, each with what the product sends before it in the same transaction
+(`…/campaign/measure-run/RESULTS-product-statements-u6u7.md`).
+
+| Statement | Time | Of it |
+|---|---|---|
+| Search view, `lense subagent` | 4.3 s, 3.5 s (before the units: 7.2 s) | corpus 0.8 s; word parts 0.07 to 0.09 s (7,197 pieces) and 2.3 to 3.1 s (479,937); semantic parts 0.07 to 0.19 s each |
+| Search view, `subagent` | 3.4 s, 3.1 s (before: 5.0 s, 6.4 s) | word part 2.1 to 2.4 s; semantic part 0.13 to 0.14 s |
+| Search view, `error` | 6.7 s (before: 7.2 s) | word part 5.7 s (1,514,077 pieces); semantic part 0.12 s |
+| Search view, `mode:semantic subagent` | 0.90 s, 0.94 s | corpus 0.7 s; semantic part about 0.15 s |
+| MCP lexical, `lense subagent` (the count: 1,726) | 59 ms, 77 ms | R65's statement |
+| MCP lexical, `lense` (7,197) | 186 ms, 265 ms | R65's statement |
+| MCP hybrid, `lense subagent` (1,726) | 371 ms, 396 ms | R65's statement |
+| MCP lexical, `error` (the count stops at 200,001) | 9.6 s | 1,514,082 list rows matched, 92,306 lists ranked, 12,177 sessions |
+| MCP hybrid, `error` | 10.0 s, 9.8 s | the profile test for every matched list row: about 1.2 s |
+| MCP lexical, `error`, a scope of three sessions | 2.3 s, 2.4 s (R65's scoped statement: 2.5 s, 2.6 s) | 1,514,082 list rows read, 757 pieces ranked |
+| MCP hybrid, `error`, the same scope | 3.6 s, 3.7 s (R65's scoped statement: 2.3 s, 2.9 s) | the profile test for every matched list row |
+
+In every semantic part the plan is R73's: the scan of the vector index as the access path, the membership hashed, the
+corpus scanned once (12,880 rows), 1,000 lookups of `ch_sources`, 12 of `ch_generations` under the one-time filter.
+Not run: an exact pass (the product sends one only for a visible set of at most 20,000 pieces or under a scope), the
+most frequent words in hybrid mode. Not measured: generic plans of a prepared statement, a cold cache, concurrent
+load, the embedding call.
