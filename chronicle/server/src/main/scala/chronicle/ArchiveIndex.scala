@@ -340,6 +340,21 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   private def annRows(index: Int): String = s"ann_rows_$index"
   /** A search row `ch` that is a piece of the published generation of corpus row `c` (which holds its lineage and version). */
   private val published=s"(c.indexing_allowed AND ${GenerationRows.piece("c.published","c.lineage","c.lineage_version","ch")})"
+  /** What the index pass of a semantic leg asks of each row `ch` the vector index returns, beside its profile: that its
+    * session is one of the corpus whose owner's indexing is on and that passes the metadata restrictions, and then that
+    * the row is a piece of that session's published generation. The same rows as `EXISTS corpus c: c.id=ch.session_id
+    * AND published AND restrictions` (the corpus has one row a session, and for one with `indexing_allowed` its
+    * `published`, `lineage` and `lineage_version` are those of the generation `ch_sources.published` names), asked so
+    * that a row costs no scan of the corpus. Written as one subquery correlated on the row over `corpus`, each row the
+    * index returned scanned the whole materialized CTE: as many rows as the reader has sessions.
+    *
+    * The membership's set does not depend on the row: PostgreSQL reads it from the corpus once and hashes it (a hashed
+    * SubPlan, while its estimated size fits hash_mem; beyond that it scans the corpus for every row again). The CASE
+    * fixes the order, which the planner chooses by estimated cost between conditions joined by AND: a row of a session
+    * outside the set costs the probe of the hash table and no lookup. Nothing inside a CASE is pulled up into a join,
+    * so the vector index with its order and LIMIT stays the access path. */
+  private def indexPassTests(restrictions: String): String =
+    s"CASE WHEN ch.session_id IN (SELECT c.id FROM corpus c WHERE c.indexing_allowed AND ($restrictions)) THEN ${GenerationRows.publishedPiece("ch")} END"
   /** The semantic operands' visible set (it is the same for every operand): pieces of the corpus's published generations
     * passing the metadata restrictions, of a compatible profile, counted up to the second pass's cap. */
   private def visibleCount(c: Connection,reader: String,parsed: ParsedArchiveExpression): Long = {
@@ -387,7 +402,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
         val value=SearchPolicy.vector(vector.values,config)
         passes.getOrElse(index,LegPass.Index) match {
           case LegPass.Index =>
-            ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND (SELECT true FROM corpus c WHERE c.id=ch.session_id AND $published AND (${restrictions.text}) OFFSET 0) ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg})"
+            ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND ${indexPassTests(restrictions.text)} ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args; args+=value
           case LegPass.Exact =>
             ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) ORDER BY distance,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})"
