@@ -333,11 +333,11 @@ The measurement of 2.4 makes this the first unit for space, before any model cha
   published, and when the run ends for good without one; annotation decisions stay (0.17 GiB, and they are what
   spares the annotation model). What is given up: a session that is published again from its start under the same
   model embeds its pieces again instead of reading them back, which is local GPU time. The parts that exist today are
-  removed once, in bounded batches. Owner decision D9.
+  removed once, in bounded batches. Decided by the owner (D9).
 - **Chronicle, pieces that search no longer serves (about 11.5 million rows: about 35 GiB of vectors, and about as
   much text and word lists).** They exist so that an earlier view of a session (a revision and generation that a
-  search hit or a link named) stays readable; nothing bounds how long. Options: keep as today; keep the text and
-  drop only the vectors; remove the payload of generations replaced longer ago than a set time. Owner decision D8.
+  search hit or a link named) stays readable; nothing bounds how long. Decided by the owner (D8): the text
+  stays and the vectors go; a limit in time for earlier views is not set.
 - **Shared PostgreSQL index.** The accepted vectors of finished jobs, and the generations, jobs, profile rows and
   per-dimension index of profiles that nothing targets any more.
 - **After a model switch**, per session: the replaced generation's rows, as an owner's rebuild removes them (4.4).
@@ -438,8 +438,9 @@ One implementation for four dashboards, on the pattern of the account pages.
 | U2 | Model server: the middleware, the launcher's check, the NixOS module's manifest, a run against the real model on a local GPU (manifest, stamp, `dimensions`) | – | medium |
 | U3 U4 U5 | Haystack, Manure, Blabber: `manifestUrl`, adoption at start, hold, documents corrected | U1 | small each |
 | U6 | Chronicle: identity from the manifest, ledger, hold; switch behaviour unchanged | U1 | medium |
-| E1 | Chronicle: embedding checkpoints removed at publication, the existing ones removed once (4.5) | D9 | small to medium |
-| E2 | Chronicle: pieces that search no longer serves, as the owner decides (4.5) | D8 | medium |
+| ES | Chronicle: the specification of E1 and E2 (which rows nothing can read any more, in terms of the stored state) | – | small |
+| E1 | Chronicle: embedding checkpoints removed at publication, the existing ones removed once (4.5; decided, D9) | ES | small to medium |
+| E2 | Chronicle: a piece that search no longer serves keeps its text and loses its vector (4.5; decided, D8) | ES | medium |
 | C0 | Chronicle: the specification of U7 (matching of earlier decisions, with and without a content key; the new job kind; retarget at start; removal of replaced rows; what a reader is told meanwhile) | – | small |
 | U7 | Chronicle: embed again without annotating, as specified | U6, C0, E1, the word-search release | large |
 | U8 | Shared PostgreSQL index: removal of what nothing targets | U3 to U5 | small |
@@ -453,8 +454,7 @@ One implementation for four dashboards, on the pattern of the account pages.
 
 - Every unit is verified with `scripts/verify <service>` (`all` for shared changes) on its final tree, reviewed, and
   merged into local `main` by the coordinator; nothing is pushed or deployed without a request.
-- U1, U2 and B1 are under way. V2 waits for the mockups' confirmation, E1 and E2 for D9 and D8, U7 for the
-  word-search release.
+- U1, U2, B1 and ES are under way. V2 waits for the mockups' confirmation (D6), U7 for the word-search release.
 
 ## 8. Decisions of the owner
 
@@ -468,14 +468,14 @@ Answered in the inbox on 2026-12-05:
 | D4 (Q423) | Which model may read private text as judge and query writer | "Local models only, whatever the agreement" |
 | D5 (Q424) | The October general-purpose student as a comparison arm | "Yes, as a comparison arm only" |
 | D7 (Q425) | Three read-only readings of the production database | "The assistant takes the three readings read-only" (taken: 2.4, 4.4) |
+| D8 (Q427) | Pieces that search no longer serves (about 11.5 million rows) | "Keep the text, drop the vectors of pieces that search no longer serves" |
+| D9 (Q426) | Embedding checkpoints (103 GiB): remove a run's parts when its generation is published, and the existing ones once | "Yes: remove embedding checkpoints at publication, and the existing ones once" |
 
 Open:
 
 | | Question | Recommended |
 |---|---|---|
-| D6 | The mockups of the Models pages (published separately) | – |
-| D8 | Pieces that search no longer serves (about 11.5 million rows): keep as today; keep their text and drop their vectors; or remove the payload of generations replaced longer ago than a set time | drop the vectors, keep the text: nothing reads those vectors, and earlier views stay readable |
-| D9 | Embedding checkpoints (103 GiB): remove a run's parts when its generation is published, and the existing ones once | yes: the copy costs a quarter of the database and saves only local GPU time in a rare case |
+| D6 (Q428) | The mockups of the Models pages (Manure artifact `9b76e72d5eda0f2b50a1d471f5a8e3b8`; a copy in `.local/embedding-models-20261205/mockups/` of the main checkout, not kept in the repository) | – |
 
 ## 9. Not verified
 
