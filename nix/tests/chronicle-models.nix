@@ -58,7 +58,7 @@ let
   native = invalid { smind.services.chronicle.models.annotation.backend = "native"; };
   badImage = invalid { smind.services.chronicle.models.annotation.image = "vllm/vllm-openai:latest"; };
   dimensionsRequest = invalid { smind.services.chronicle.embedding.sendDimensions = true; };
-  runtimeChange = invalid { smind.services.chronicle.models.embedding.image = "docker.io/vllm/vllm-openai@sha256:${lib.concatStrings (lib.replicate 64 "a")}"; };
+  runtimeChange = role: invalid { smind.services.chronicle.models.${role}.image = "docker.io/vllm/vllm-openai@sha256:${lib.concatStrings (lib.replicate 64 "a")}"; };
   semanticChange = invalid { smind.services.chronicle.models.embedding.dtype = "float16"; };
   missingNativePackage = invalid { smind.services.chronicle.models.annotation = { backend = "native"; package = null; }; };
   badManagedRevision = invalid { smind.services.chronicle.embedding.revision = "stale-identity"; };
@@ -71,6 +71,8 @@ let
   manifestId = builtins.hashString "sha256" (builtins.toJSON [ "embedding-space-v2" profile.model profile.revision profile.dimensions profile.sendDimensions profile.queryPrefix profile.documentPrefix "cosine" ]);
   # Embedding roles of the native backend, each of its own package and runtime text.
   versioned = pkgs.writeShellScriptBin "chronicle-embedding-runtime-0.34.0" "exit 1";
+  # The generated revision of a role on the native backend with a package.
+  nativeRevision = role: package: (server { imports = [ managed ]; smind.services.chronicle.models.${role} = { backend = "native"; package = lib.mkForce package; }; }).smind.services.chronicle.${role}.revision;
   nativeEmbedding = { package, runtime }: (server { imports = [ managed ]; smind.services.chronicle.models.embedding = { backend = "native"; package = lib.mkForce package; manifest.runtime = lib.mkForce runtime; }; }).systemd.services.chronicle-model-embedding;
   operationalChange = invalid { smind.services.chronicle.models.embedding = { port = 48000; cudaVisibleDevices = [ "3" ]; readinessTimeoutSeconds = 15; apiKeyFile = "/run/secrets/rotated-key"; hfTokenFile = "/run/secrets/hf-token"; }; };
 in
@@ -136,7 +138,14 @@ assert failures untrainedDimensions != [ ];
 assert codeChange.smind.services.chronicle.embedding.revision != evaluated.smind.services.chronicle.embedding.revision;
 assert semanticChange.smind.services.chronicle.embedding.revision != evaluated.smind.services.chronicle.embedding.revision;
 assert dimensionsRequest.smind.services.chronicle.embedding.revision != evaluated.smind.services.chronicle.embedding.revision;
-assert runtimeChange.smind.services.chronicle.embedding.revision != evaluated.smind.services.chronicle.embedding.revision;
+# The runtime (the image, or the native package) is part of the annotation role's generated revision and no part of the
+# embedding role's, whose label says so: an upgrade of the embedding runtime keeps the embedding space.
+assert (runtimeChange "embedding").smind.services.chronicle.embedding.revision == evaluated.smind.services.chronicle.embedding.revision;
+assert (runtimeChange "annotation").smind.services.chronicle.annotation.revision != evaluated.smind.services.chronicle.annotation.revision;
+assert nativeRevision "embedding" versioned == nativeRevision "embedding" stub;
+assert nativeRevision "annotation" versioned != nativeRevision "annotation" stub;
+assert lib.hasInfix ":chronicle-embedding-profile-v2:" evaluated.smind.services.chronicle.embedding.revision;
+assert lib.hasInfix ":chronicle-vllm-profile-v1:" evaluated.smind.services.chronicle.annotation.revision;
 assert operationalChange.smind.services.chronicle.embedding.revision == evaluated.smind.services.chronicle.embedding.revision;
 assert !(builtins.elem 47331 evaluated.networking.firewall.allowedTCPPorts);
 assert evaluated.smind.services.chronicle.models.annotation.image == "docker.io/vllm/vllm-openai@sha256:082ca6f035279109041ffd3fe0695cb568b29bc580b35c4f297a66a08b216c1b";
