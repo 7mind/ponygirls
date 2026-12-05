@@ -7,7 +7,7 @@ import ponygirls.storage.StorageFailure
 import cats.effect.IO
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
-import java.sql.{Connection,PreparedStatement,ResultSet}
+import java.sql.{Connection,PreparedStatement,ResultSet,Types}
 import java.time.{Instant,OffsetDateTime,ZoneOffset}
 import java.time.temporal.ChronoUnit
 import java.util.{Base64,UUID}
@@ -15,7 +15,12 @@ import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 
 private[postgres] object Jdbc {
-  type Value = String | Int | Long | Boolean | Array[Byte] | BigDecimal | Instant
+  /** A vector in pgvector's text form (`Vectors.sql`), for a placeholder that its statement casts, `?::vector`. It is
+    * bound without a declared type, so the server gives the parameter the type of the cast when it parses the
+    * statement and reads the text once for an execution. A `String` is declared character varying by the driver, and
+    * the cast then converts it wherever the expression is evaluated: in a generic plan, for every row. */
+  final case class VectorText(text: String)
+  type Value = String | Int | Long | Boolean | Array[Byte] | BigDecimal | Instant | VectorText
   def bind(p: PreparedStatement,args: Seq[Value]): Unit = args.zipWithIndex.foreach { (value,i) => value match {
     case x: String => p.setString(i+1,x)
     case x: Int => p.setInt(i+1,x)
@@ -24,6 +29,7 @@ private[postgres] object Jdbc {
     case x: Array[Byte] => p.setBytes(i+1,x)
     case x: BigDecimal => p.setBigDecimal(i+1,x.bigDecimal)
     case x: Instant => p.setObject(i+1,OffsetDateTime.ofInstant(x,ZoneOffset.UTC))
+    case x: VectorText => p.setObject(i+1,x.text,Types.OTHER)
   } }
   def exec(c: Connection,sql: String,args: Value*): Int = Using.resource(c.prepareStatement(sql)) { p => bind(p,args); if(sql.startsWith("SELECT") || sql.startsWith("SET")) { p.execute(); 0 } else p.executeUpdate() }
   def rows[A](c: Connection,sql: String,args: Value*)(read: ResultSet => A): List[A] = Using.resource(c.prepareStatement(sql)) { p => bind(p,args); Using.resource(p.executeQuery()) { r => val out=List.newBuilder[A]; while(r.next()) out+=read(r); out.result() } }
@@ -295,7 +301,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val p=profile.filter(_.id==claim.profile).getOrElse(throw RetrievalError("unavailable","retrieval profile not executable"))
     RetrievalChecks(firstOrdinal>=0 && vectors.nonEmpty && firstOrdinal.toLong+vectors.size<=claim.chunks.size,"invalid","invalid accepted batch range")
     vectors.zipWithIndex.foreach { (vector,i) =>
-      val rendered=Vectors.sql(vector,p.space.dimensions)
+      val rendered=VectorText(Vectors.sql(vector,p.space.dimensions))
       val hash=RetrievalChecks.hash(Json.arr(vector.map(Json.fromDoubleOrNull)*).noSpaces)
       exec(c,"INSERT INTO pony_retrieval_accepted VALUES(?,?,?,?,?::vector) ON CONFLICT DO NOTHING",ns,claim.jobId,firstOrdinal+i,hash,rendered)
       RetrievalChecks(one(c,"SELECT digest=? FROM pony_retrieval_accepted WHERE namespace=? AND job_id=? AND ordinal=?",hash,ns,claim.jobId,firstOrdinal+i)(_.getBoolean(1)).contains(true),"conflict","accepted embedding batch changed")
@@ -389,7 +395,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       (s"WITH $scored,sessions AS(SELECT DISTINCT ON(source_id) * FROM scored ORDER BY source_id,score DESC,id)",scoredArgs,RetrievalPlan("SELECT 0::bigint AS n",Nil))
     } else {
       val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
-      val v=Vectors.sql(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)),p.space.dimensions)
+      val v=VectorText(Vectors.sql(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)),p.space.dimensions))
       // Declared partial readiness: in-scope sources whose current head has no publication under the active profile.
       val pending=RetrievalPlan(s"SELECT count(*) AS n FROM pony_retrieval_sources s WHERE $headScope AND NOT EXISTS(SELECT 1 FROM pony_retrieval_generations g WHERE g.namespace=s.namespace AND g.id=s.published AND g.version=s.version AND g.profile=? AND ${allowed("g.owner_keys")})",scopeArgs:+p.id)
       val fields="ch.id,ch.chunk_id,ch.source_id,g.version,ch.generation,ch.profile,g.space,ch.body,ch.provenance,ch.document,ch.embedding"
