@@ -27,7 +27,8 @@ import scala.util.control.NonFatal
   *   pass's own read ([[Statements.OneRowAnswer]], 128 bytes), the read-back of a slot ([[Statements.SlotAnswer]],
   *   4 096), a slot read with the floor ([[Floor.HeldBytes]], 1 024), a page of the chain ([[Statements.pageAnswer]]:
   *   46 bytes for each of [[UnitLimits.chainPage]] headers, 460 128 in production), and the engine's own row as a
-  *   pass's unit and a unit that records a stage read it at their snapshot ([[Floor.RowBytes]], 410). A refusal of
+  *   pass's unit and a unit that records a stage whose age passes read it at their snapshot
+  *   ([[Floor.RowBytes]], 410). A refusal of
   *   the server is told whatever this bound, by its status and its code
   *   ([[HttpWire]]). A collection pass's own reads are not held to it either: whether its user may delete, its
   *   counts and its looks at the server's list by their form (128 bytes), its counts by kind under a bound for the
@@ -52,8 +53,8 @@ final case class EngineConfig(endpoint: Endpoint, statements: StatementLimits, u
   }
 }
 object EngineConfig {
-  /** The production bounds for a server at `endpoint`: 20 s per statement on the server and 25 s on the client, units
-    * of at most 60 s, 64 waiting writers, 8 readers at once. */
+  /** The production bounds for a server at `endpoint`: 20 s per statement on the server and 25 s on the client, a unit
+    * duration of 60 s, 64 waiting writers, 8 readers at once. */
   def production(endpoint: Endpoint): EngineConfig = EngineConfig(endpoint, StatementLimits(20, 25.seconds), UnitLimits.production,
     AdmissionConfig(1, 64, 30.seconds), AdmissionConfig(8, 64, 30.seconds), 5.seconds, ProductionAnswerBytes)
   /** The largest answer body the client of a production engine accepts. */
@@ -77,7 +78,8 @@ object EngineConfig {
   *  - '''Ordered.''' In this process, units that may write run one at a time, in the order they arrive, each after the
   *    one before it is resolved. Units that only read do not wait for them.
   *  - '''Durable''' against a crash of the server process when [[write]] succeeds (the block is acknowledged and read
-  *    back; the table syncs every part). Power loss was not tested (design 10).
+  *    back; the table syncs every part that an `INSERT` writes). Power loss: an acceptance run on demand (the
+  *    README's "Power loss").
   *  - '''Fenced.''' The server refuses a block of a writer it does not know since its start, of a unit older than the
   *    bound, or after a lease the unit relied on ended (I7).
   *
@@ -100,8 +102,8 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     *    tenth of a second: the clock was stepped back under it ([[ServerClock]]; owner decision Q317). A state of
     *    this engine as well: the units it has open carry stamps of a clock that is no longer the server's. An
     *    engine opened anew reads the clock as it is and serves.
-    * From then on every unit that starts fails `store-fault` ([[ClickHouseFailure.Kind.Fault]]); a unit that was open
-    * when the fault was raised by another sends no block from then on ([[ServerClock]]). Nothing is to
+    * From then on every unit that starts fails `store-fault` ([[ClickHouseFailure.Kind.Fault]]), and no block of a
+    * unit that is open passes the look at the handoff ([[ServerClock]]). Nothing is to
     * be continued from the engine: the service stops (design 5.2 step 1). The engine ends nothing itself; a service races
     * this with its serving and ends with the failure, whichever unit met the fault, a request's or its own. */
   def faulted: IO[Unit] = IO.fromCompletableFuture(IO(fault.whenRaised.thenApply[Unit](_ => ())))
@@ -147,9 +149,8 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
   private[clickhouse] def waiting: Int = queue.waiting
 
   /** A unit of work that only reads: it does not wait for writing units and holds none back. `work` sees one state
-    * (see [[ReadView]]). Fails with what `work` threw, with the storage failure `unit-too-long` (a read after the
-    * snapshot's deadline, or one that the store answers where a collection pass has recorded a floor above the
-    * unit's head), with a [[ClickHouseFailure]] (`store-unavailable`, `store-fault`), or with the readers'
+    * (see [[ReadView]]). Fails with what `work` threw, with the storage failure `unit-too-long` (a read's, as
+    * [[ReadView]] says), with a [[ClickHouseFailure]] (`store-unavailable`, `store-fault`), or with the readers'
     * admission failure. */
   def read[A](work: ReadView => A): IO[A] = readers.run(IO.blocking { tables.verify(Nil, made = false); reader.run(work) })
 
@@ -238,7 +239,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     *     header, and every unit that records a stage whose
     *     age passes reads the stage floor.
     *  2. The rows of `control` at the recorded floor, the keys in as many buckets as their number needs: the row
-    *     versions that a newer version at or below the floor supersedes; then, when that delete has ended, the
+    *     versions that a newer version at or below the floor supersedes; then the
     *     deletes that are the only version of their key at or below the floor; and last the headers below the floor.
     *  3. The staged tables among `staged` that declare what names their stages ([[StagedTable.named]]): the rows of
     *     the stages that no version left in `control` names and that were opened before a recorded stage floor,
@@ -249,8 +250,8 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     *
     * What units are promised beside a pass and after it. Every unit whose head is not below a recorded floor reads
     * its one state, whole: no read returns a row that a unit deleted, none lacks a row its snapshot holds, whichever
-    * parts a delete has rewritten when the read runs; and a unit whose head a floor has passed is refused at its
-    * next read of the store, `unit-too-long` (time is no fence: below). That is the order of the deletes: a delete
+    * parts a delete has rewritten when the read runs; and a read that a check of the recorded floor refuses
+    * fails `unit-too-long` (time is no fence: below). That is the order of the deletes: a delete
     * of a row is removed only once every older version of its
     * key is gone, and never in one statement with them (a statement removes part after part, and a reader between
     * two parts got the deleted row back: `CollectionSuite`). A unit that opened before the floor moved is a unit like
