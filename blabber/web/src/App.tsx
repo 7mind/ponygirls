@@ -236,17 +236,18 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   const entry = room === null ? null : (snapshot.rooms.value ?? []).find((candidate) => candidate.room.id === room) ?? null;
   // 3c on every route: the room page has it in its connection bar, the other pages as their first notice.
   const update = snapshot.updateRequired ? <UpdateNotice /> : null;
-  // Search (U18): from the masthead every room of which the account is a member, from a room's menu that room (choice 10).
+  // Search (U18): the masthead's field searches its query string as typed (without a room: term every room of which the
+  // account is a member); a room's menu opens the page with that room's term as the draft (choice 10).
   const searchOrigin = room ?? (shown.name === "search" ? snapshot.search.origin : null);
   const mastSearch = {
     offline, updateRequired: snapshot.updateRequired,
     search: (query: string) => {
-      workspace.submitSearchAfresh(searchOrigin, { query, mode: "automatic", kind: "all", sender: "", includeArchived: false, room: null });
+      workspace.submitSearchAfresh(searchOrigin, query);
       location.hash = SEARCH_HASH;
     },
   };
   const searchActions: SearchActions = useMemo(() => ({
-    submit: (spec) => workspace.submitSearch(spec), page: (offset) => workspace.searchPage(offset), retry: () => workspace.retrySearch(),
+    submit: (query) => workspace.submitSearch(query), page: (offset) => workspace.searchPage(offset), retry: () => workspace.retrySearch(),
     open: (id, seq) => workspace.openHit(id, seq), wantModes: () => workspace.wantSearchModes(),
   }), [workspace]);
 

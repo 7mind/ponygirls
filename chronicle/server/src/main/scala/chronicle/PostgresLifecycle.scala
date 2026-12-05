@@ -7,7 +7,8 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
 /** [[ArchiveLifecycle]] on PostgreSQL: the start that migrates `db` and reconciles it with a declaration, the reseed and
   * the diagnostics. `config` is the deployment's, for what the declaration does not carry and only this backend builds
   * (the vector index of the configured dimensions); `startupCandidateIndexBytes` is the largest heap a start builds the
-  * candidate index on.
+  * candidate index on; `startupWordRows` and `startupWordHeads` are the most search rows and sources of an archive whose
+  * word lists a start builds itself.
   *
   * How the port's guarantees are kept here. The first phase and the last are one transaction each; the middle one, the
   * backfill, is a transaction that checks and can refuse the start, then one committed transaction for each batch of
@@ -24,8 +25,14 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * the sessions are rows of `ponygirls_account_sessions`, the fingerprints of the declared directory rows of
   * `ponygirls_account_users`, and the library's installation reconciles both with the declaration, with Chronicle's
   * projection (`ch_users`) written inside it. The tokens stay in `ch_tokens` until their own move. An earlier release
-  * cannot start on a database whose sessions have moved until chronicle/scripts/down-034-shared-sessions.sql has run. */
-final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexBytes: Long) extends ArchiveLifecycle {
+  * cannot start on a database whose sessions have moved until chronicle/scripts/down-034-shared-sessions.sql has run.
+  *
+  * The first phase also makes the objects of the word lists (migration 036; the word-search specification
+  * docs/drafts/20261204-2000-chronicle-word-search-spec.md, R25 to R29) and, on an archive within `startupWordRows` and
+  * `startupWordHeads`, the lists and their index; a larger archive whose lists are not built refuses the start with the
+  * operator's script (`wordLists`). An earlier release serves unchanged on a database that has them. */
+final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int) extends ArchiveLifecycle {
+  def this(db: Database,config: Config,startupCandidateIndexBytes: Long) = this(db,config,startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads)
   def this(db: Database,config: Config) = this(db,config,Database.startupCandidateIndexBytes)
   private def migrate(c: Connection,name: String): Unit = {
     val stream=getClass.getResourceAsStream(s"/$name")
@@ -58,6 +65,38 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
     Check(index!="invalid","migration-required",s"index ${Database.candidateIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.candidateIndex}; ${Database.candidateIndexBuild};")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_archive_fragments has $bytes bytes, more than the $inlineBytes a start builds index ${Database.candidateIndex} on; before starting this release, $psql ${Database.candidateIndexBuild};")
+  }
+  /** The word lists (migration 036). Ledger row 36 says that every search row has its list, every head its metadata
+    * lists and that [[Database.wordIndex]] is valid. With the row, the index must be there and valid; the migration file
+    * then finds every object and takes no lock. Without it, a start builds the lists itself, in this transaction, only
+    * for an archive of at most `startupWordRows` search rows and `startupWordHeads` sources: the lists of the search
+    * rows that have none (the expression of the trigger ch_search_words_written), the metadata lists of the heads that
+    * have none, the index, the row. A larger archive refuses the start with the operator's script, which builds beside
+    * the serving release. An invalid index (an interrupted concurrent build) refuses the start at any size. Nothing is
+    * repeated here: a statement that fails (a search row retired meanwhile by a serving process, a chunk outside the
+    * functions' domain) fails the start, which leaves nothing. From the migration file on, the triggers keep the lists
+    * complete whichever release writes, so no start compares the tables of a large archive. */
+  private def wordLists(c: Connection): Unit = {
+    val (built,index)=Sql.one(c,"SELECT EXISTS(SELECT 1 FROM ch_schema_migrations WHERE version=36),coalesce((SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index WHERE indexrelid=to_regclass(?)),'missing')",
+      Database.wordIndex)(r => (r.getBoolean(1),r.getString(2))).get
+    val script=Database.wordListsScript+" (docs/operations.md, \"Word lists\")"
+    Check(index!="invalid","migration-required",s"index ${Database.wordIndex} is invalid (an interrupted concurrent build); before starting this release, in psql as the table's owner (the serving release may keep running): DROP INDEX CONCURRENTLY ${Database.wordIndex}; then run $script again")
+    if(built) {
+      Check(index=="valid","migration-required",s"index ${Database.wordIndex} is missing although the word lists are recorded as built; before starting this release run $script")
+      migrate(c,"036_search_words.sql")
+    } else {
+      def more(table: String,bound: Int): Boolean = Sql.one(c,s"SELECT count(*) FROM (SELECT 1 FROM $table LIMIT ?) bounded",bound+1)(_.getInt(1)).get>bound
+      List("ch_search_chunks" -> startupWordRows,"ch_sources" -> startupWordHeads).foreach { (table,bound) =>
+        Check(!more(table,bound),"migration-required",s"$table has more than $bound rows and the word lists of this release are not built; before starting this release run $script")
+      }
+      migrate(c,"036_search_words.sql")
+      Sql.exec(c,"""INSERT INTO ch_search_words(id,generation,session_id,revision,profile,ordinal,words)
+        SELECT s.id,s.generation,s.session_id,s.revision,s.profile,ch.ordinal,ch_passage_words(ch.value) FROM ch_search_chunks s JOIN ch_chunks ch ON ch.id=s.id
+        WHERE NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id=s.id)""")
+      Sql.exec(c,"UPDATE ch_revision_info i SET words=ch_metadata_words(i.metadata,i.source) FROM ch_sources s WHERE i.session_id=s.id AND i.revision=s.revision AND i.words IS NULL")
+      Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ${Database.wordIndex} ON ch_search_words USING gin(words)")
+      Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(36) ON CONFLICT DO NOTHING")
+    }
   }
   /** The projection of the directory into `ch_users`, written inside the library's installation (its `installing`, at
     * every start: also at one that finds every fingerprint current, since the master switch changes the projection
@@ -132,6 +171,7 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
         def sessionEnded(owner: String,sessionId: String): Unit = ()
       }).install(c,accountsEnabled,directory,directory.users,None)
     } catch { case failure: AccountFailure => throw DomainError(failure.code,"configured users conflict with imperative accounts or their schema") }
+    wordLists(c)
     StaticTokens.reconcile(c,declaration.tokens)
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users ON CONFLICT DO NOTHING",declaration.profiles.preferred.profile)
     }

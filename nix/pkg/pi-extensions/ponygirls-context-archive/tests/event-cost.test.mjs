@@ -3,8 +3,8 @@ import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { registerContextArchive } from "../index.ts";
 import { RECALL_TOOL } from "../src/archive.ts";
-import { apply, eventBus, LARGE_PAYLOAD_CHARS, manifests, MemoryPreferences, recentTurns, toolGroup } from "./fixtures.mjs";
-import { hashesDuring, hashesIn } from "./work-count.mjs";
+import { apply, assistant, eventBus, frozen, LARGE_PAYLOAD_CHARS, manifests, MemoryPreferences, recentTurns, toolGroup } from "./fixtures.mjs";
+import { hashesDuring, hashesIn, workIn } from "./work-count.mjs";
 
 /** One extension instance on a session manager, as pi binds it; context usage is far above the high watermark. */
 function instance(manager) {
@@ -26,6 +26,13 @@ function instance(manager) {
   const boundary = (name) => handlers.get(name)({ entries: [], outcome: "completed", context: { contextEntries: manager.buildSessionProjection().entries } }, ctx);
   return {
     context: () => handlers.get("context")({ messages: structuredClone(manager.buildSessionProjection().messages) }, ctx),
+    /** The two events of a request, on messages frozen with all they hold, and the messages the second event leaves of them. */
+    request: () => {
+      const messages = frozen(structuredClone(manager.buildSessionProjection().messages));
+      handlers.get("context")({ messages }, ctx);
+      const returned = handlers.get("context_with_system")({ messages }, ctx);
+      return returned === undefined ? messages : returned.messages;
+    },
     turnEnd: () => boundary("turn_end"), beforeSettle: () => boundary("agent_before_settle"),
     command: (args) => commands.get("context-archive").handler(args, ctx),
     recall: async (params) => (await tools.get(RECALL_TOOL).execute("call", params, undefined, undefined, ctx)).details,
@@ -98,4 +105,30 @@ test("what an extension instance verified is released when its session shuts dow
   assert.deepEqual([hashesIn(extension.context).hashes, hashesIn(extension.context).hashes], [archived, 0]);
   extension.shutdown();
   assert.equal(hashesIn(extension.context).hashes, archived, "nothing is held any more, so everything would be verified again");
+});
+
+test("leaving stale thinking blocks out of a request adds no hash, serialisation or copy, and no second reading of the branch", async () => {
+  const manager = SessionManager.inMemory();
+  manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+  for (let i = 0; i < 4; i++) toolGroup(manager, `call-${i}`, 0);
+  const extension = instance(manager);
+  /** The counted work of a request's two events, and the thinking blocks the request still holds. */
+  const work = () => {
+    const { value, ...counted } = workIn(extension.request);
+    return { ...counted, thoughts: value.reduce((n, message) => message.role === "assistant" ? n + message.content.filter((part) => part.type === "thinking").length : n, 0) };
+  };
+  const idle = work();
+  assert.deepEqual([idle.hashes, idle.serialisations, idle.thoughts], [0, 0, 0], "no answer has a thinking block: the branch is not walked");
+  // Recent turns of the size `recentTurns` gives them, as answers of the Anthropic API with a thinking block each.
+  const thoughts = 7;
+  for (let i = 0; i < thoughts; i++) manager.appendMessage(assistant([{ type: "thinking", thinking: `thought ${i}`, thinkingSignature: "signature" }, { type: "text", text: "t".repeat(12000) }], { api: "anthropic-messages", timestamp: 10 + i }));
+  manager.appendMessage({ role: "user", content: "more", timestamp: 100 });
+  manager.appendMessage(assistant([{ type: "text", text: "last" }], { timestamp: 101 }));
+  assert.deepEqual(work(), { ...idle, thoughts }, "a walk of the branch that finds nothing stale");
+  apply(manager, extension.turnEnd().entries);
+  work(); // The new archives are verified here.
+  assert.deepEqual(work(), { ...idle, thoughts: 0 }, "the pass made the blocks stale: they are gone, for the same counted work");
+  assert.equal(extension.branchReadsIn(extension.request), 1, "ON: the second handler is handed the branch the first one read");
+  await extension.command("off");
+  assert.equal(extension.branchReadsIn(extension.request), 1, "OFF");
 });

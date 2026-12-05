@@ -45,6 +45,7 @@ const rows = page => searchMain(page).locator('[data-row-id]');
 const hits = scope => scope.locator('[data-hit="match"]');
 const hitGroups = scope => scope.locator('[data-match-kind]');
 const bar = page => page.locator('[data-view-bar]');
+const presentation = page => bar(page).getByRole('group', { name: 'Presentation', exact: true });
 const link = (scope, name) => scope.getByRole('link', { name, exact: true });
 async function ready(page) { await hits(page).first().waitFor(); }
 async function barText(page, expected) {
@@ -139,6 +140,7 @@ try {
     assert.ok(field.y >= MASTHEAD_HEIGHT && field.y < MASTHEAD_HEIGHT + STICKY_SLACK, `the query field stays under the masthead (${field.y})`);
     assert.ok(counter.y >= MASTHEAD_HEIGHT && counter.y < MASTHEAD_HEIGHT + STICKY_SLACK, 'the counter stays under the masthead');
     assert.ok(field.x + field.width <= counter.x, 'query bar and counter do not overlap'); assert.ok(Math.abs(field.y + field.height / 2 - (counter.y + counter.height / 2)) < STICKY_SLACK, 'one row');
+    const group = await presentation(page).boundingBox(); assert.ok(group.x >= counter.x && group.x + group.width <= counter.x + counter.width && group.y >= counter.y && group.y + group.height <= counter.y + counter.height, 'the presentation switch lies inside the bar, in the same row');
     await barText(page, `${TOTAL_ROWS} conversations · ${TOTAL_ROWS} loaded`); await context.close();
   });
   await group('loaded rows, scroll and the opener survive a session round trip and a tab round trip; reload restores the query', async () => {
@@ -569,10 +571,29 @@ try {
     const request = calls(fixture, api.Operation_ReadMessageContext)[0]; assert.equal(request.anchor.start, request.anchor.end); assert.equal(Buffer.byteLength(await rows(page).first().locator('[data-hit-text]').first().textContent()), 512); await context.close();
   });
   for (const [width, theme] of [[1024, 'light'], [1024, 'dark'], [390, 'light'], [390, 'dark']]) await group(`layout ${width}px ${theme}: no horizontal overflow and no clipped hits`, async () => {
-    const { page, context } = await scene(undefined, { width, height: width === 390 ? 844 : 700, theme }); await submit(page); await ready(page);
+    const { page, context } = await scene(undefined, { width, height: width === 390 ? 844 : 700, theme });
+    const inside = box => box.x >= 0 && box.x + box.width <= width;
+    assert.ok(inside(await presentation(page).boundingBox()), 'the presentation switch fits the viewport before a submission');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'No horizontal document overflow before a submission');
+    await submit(page); await ready(page);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'No horizontal document overflow');
+    assert.ok(inside(await bar(page).boundingBox()) && inside(await presentation(page).boundingBox()), 'the bar and its presentation switch fit the viewport');
     assert.equal(await page.evaluate(() => [...document.querySelectorAll('[data-hit]')].every(element => element.getBoundingClientRect().right <= innerWidth)), true, 'every hit fits the viewport');
     await scrollAt(page, 600); const field = await input(page).boundingBox(); assert.ok(field.y >= MASTHEAD_HEIGHT && field.y < MASTHEAD_HEIGHT + STICKY_SLACK && field.x >= 0 && field.x + field.width <= width, 'the query field stays visible after scrolling'); await context.close();
+  });
+  await group('layout 390px, a long counter: its whole text on a row of its own, the switch and the info button on the next row, nothing overlapping', async () => {
+    const TOTAL = 9007199254740993n, width = 390;
+    const { page, context } = await scene(f => { f.archiveSearchTransform = result => result.with({ page: result.page.with({ total: TOTAL }) }); }, { width, height: 844 });
+    await submit(page); await ready(page); await barText(page, `${TOTAL} conversations · ${FIRST_BATCH} loaded`);
+    const counter = bar(page).getByRole('status');
+    assert.equal(await counter.evaluate(element => element.scrollWidth <= element.clientWidth), true, 'the counter loses no text');
+    const parts = await bar(page).locator('> *').evaluateAll(items => items.map(item => { const box = item.getBoundingClientRect(); return { left: box.left, right: box.right, top: box.top, bottom: box.bottom }; }));
+    assert.equal(parts.length, 3);
+    assert.ok(parts.every((part, index) => part.left >= 0 && part.right <= width && parts.slice(index + 1).every(other => part.right <= other.left || other.right <= part.left || part.bottom <= other.top || other.bottom <= part.top)), `no part of the bar leaves the viewport or overlaps another: ${JSON.stringify(parts)}`);
+    const [status, group, info] = parts;
+    assert.ok(status.bottom <= group.top && group.top === info.top && group.right <= info.left, `the counter's row is above the row of the switch and the info button: ${JSON.stringify(parts)}`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'No horizontal document overflow');
+    await context.close();
   });
   assert.deepEqual(errors, []); assert.deepEqual(dialogs, [], 'no native dialogs');
   console.log(`Search browser: ${results.length} groups passed`);
