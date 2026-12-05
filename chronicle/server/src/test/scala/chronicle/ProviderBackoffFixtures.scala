@@ -13,10 +13,27 @@ import org.http4s.ember.server.EmberServerBuilder
   * gives for the call's number (1-based, per path); a 200 carries a valid answer (an annotation covering the request's
   * fragments as one Problem part, or one vector per input), any other status the body `{}`. `partial`: that 200 answer of
   * `/chat` stops at the request's middle fragment boundary (a kept answer under annotation continuations); `stall`: the
-  * call is answered after `stallFor` (beyond the client's deadline); `beforeChat` runs before a `/chat` call is answered. */
+  * call is answered after `stallFor` (beyond the client's deadline); `beforeChat` runs before a `/chat` call is answered.
+  *
+  * As an embedding service that reports its identity (the cases of the embedding identity): `/manifest` answers the text
+  * of `manifest` with 200, or 503 while there is none (a service that cannot be asked); a 200 answer of `/embedding`
+  * carries the header `X-Embedding-Space` with `stamp` when there is one, and its vectors have `dimensions` components.
+  * Without any of it the stub is the endpoint of a declared identity of three dimensions, as before. `embeddingRequests`
+  * keeps the bodies of the `/embedding` calls; `beforeManifest` runs before a `/manifest` call is answered. */
 final class ProviderStub(val base: String) {
   val chatCalls = new AtomicInteger(0)
   val embeddingCalls = new AtomicInteger(0)
+  val manifestCalls = new AtomicInteger(0)
+  @volatile var manifest: Option[String] = None
+  @volatile var stamp: Option[String] = None
+  @volatile var dimensions: Int = 3
+  @volatile var beforeManifest: Int => Unit = _ => ()
+  val embeddingRequests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+  /** Runs before an `/embedding` call is answered, after its stamp was taken. */
+  @volatile var beforeEmbedding: Int => Unit = _ => ()
+  /** Publishes `served` and stamps the embedding answers with its id, as a service that serves it does. */
+  def serve(served: ponygirls.retrieval.EmbeddingManifest): Unit = { manifest=Some(served.json.noSpaces); stamp=Some(served.id); dimensions=served.space.dimensions }
+  def manifestUrl: String = s"$base/manifest"
   @volatile var chat: Int => Int = _ => 200
   @volatile var embedding: Int => Int = _ => 200
   @volatile var partial: Int => Boolean = _ => false
@@ -43,9 +60,9 @@ object ProviderStub {
       "continuePrevious"->Json.fromBoolean(previous),"summary"->Json.fromString("synthetic goal"),"tags"->Json.arr(Json.fromString("synthetic")))))
     Json.obj("choices"->Json.arr(Json.obj("finish_reason"->Json.fromString("stop"),"message"->Json.obj("content"->Json.fromString(parts.noSpaces))))).noSpaces
   }
-  private def embeddingAnswer(body: String): String = {
+  private def embeddingAnswer(body: String,dimensions: Int): String = {
     val inputs=Wire.parse(body).hcursor.get[List[Json]]("input").toOption.get.size
-    Json.obj("data"->Json.arr((0 until inputs).map(i => Json.obj("index"->Json.fromInt(i),"embedding"->Json.arr(Json.fromInt(1),Json.fromInt(0),Json.fromInt(0))))*)).noSpaces
+    Json.obj("data"->Json.arr((0 until inputs).map(i => Json.obj("index"->Json.fromInt(i),"embedding"->Json.arr((Json.fromInt(1)::List.fill(dimensions-1)(Json.fromInt(0)))*)))*)).noSpaces
   }
   def resource: Resource[IO,ProviderStub] = Resource.suspend(IO {
     val holder=new java.util.concurrent.atomic.AtomicReference[ProviderStub]()
@@ -54,16 +71,20 @@ object ProviderStub {
       val path=request.uri.path.renderString
       val (call,status,answer)=path match {
         case "/chat" => val n=stub.chatCalls.incrementAndGet(); stub.beforeChat(n); (n,stub.chat(n),() => chatAnswer(body,stub.partial(n)))
-        case "/embedding" => val n=stub.embeddingCalls.incrementAndGet(); (n,stub.embedding(n),() => embeddingAnswer(body))
+        case "/embedding" => val n=stub.embeddingCalls.incrementAndGet(); stub.embeddingRequests.add(body); val dimensions=stub.dimensions; (n,stub.embedding(n),() => embeddingAnswer(body,dimensions))
+        case "/manifest" => val n=stub.manifestCalls.incrementAndGet(); val served=stub.manifest; stub.beforeManifest(n); (n,served.fold(503)(_ => 200),() => served.get)
         case other => (0,404,() => "{}")
       }
-      (path,call,status,answer)
-    }.flatMap { (path,call,status,answer) =>
+      // The stamp of an embedding answer is the one the service has when the request arrives.
+      val stamped=if(path=="/embedding") stub.stamp else None
+      if(path=="/embedding") stub.beforeEmbedding(call)
+      (path,call,status,answer,stamped)
+    }.flatMap { (path,call,status,answer,stamped) =>
       val stub=holder.get
       val chunk=fs2.Chunk.array(("{\"choices\":[" + " "*8180).getBytes(java.nio.charset.StandardCharsets.UTF_8).take(8192))
       val response=
         if(status==200 && path=="/chat" && stub.oversized(call)) Response[IO](Status.Ok).withBodyStream(fs2.Stream.chunk(chunk).repeatN((stub.oversizedBytes/8192).toLong))
-        else if(status==200) Response[IO](Status.Ok).withEntity(answer())
+        else if(status==200) stamped.foldLeft(Response[IO](Status.Ok).withEntity(answer()))((response,id) => response.putHeaders(org.http4s.Header.Raw(org.typelevel.ci.CIString("X-Embedding-Space"),id)))
         else Response[IO](Status.fromInt(status).toOption.get).withEntity("{}")
       if(holder.get.stall(path,call)) IO.sleep(holder.get.stallFor).as(response) else IO.pure(response)
     }}
@@ -136,13 +157,13 @@ object ProviderBackoffFixtures {
   /** A worker of `config` over the stub through the production annotator, embedder and ModelHttp. */
   def worker(archive: SessionArchive,config: Config,client: org.http4s.client.Client[IO],logger: logstage.IzLogger): Worker = {
     val http=ProviderBackoffFixtures.http(client,config)
-    new Worker(archive,new OpenAIProblemPassageAnnotator(http,config),new OpenAIEmbedder(http,config),config,IndexProfileCatalog.current(config),
+    new Worker(archive,new OpenAIProblemPassageAnnotator(http,config),ModelFixtures.embedder(http,config),config,IndexProfileCatalog.current(config),
       ModelAdmission.make(config.indexing).unsafeRunSync(),logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots)
   }
   /** As `worker`, with its model admission and its lanes' cool-down given. */
   def workerWith(archive: SessionArchive,config: Config,client: org.http4s.client.Client[IO],logger: logstage.IzLogger,admission: ModelAdmission,coolDown: Worker.CoolDown): Worker = {
     val http=ProviderBackoffFixtures.http(client,config)
-    new Worker(archive,new OpenAIProblemPassageAnnotator(http,config),new OpenAIEmbedder(http,config),config,IndexProfileCatalog.current(config),
+    new Worker(archive,new OpenAIProblemPassageAnnotator(http,config),ModelFixtures.embedder(http,config),config,IndexProfileCatalog.current(config),
       admission,logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots,Worker.Leases.production,coolDown)
   }
   /** The production ModelHttp of `config` (its statuses typed when `indexing.providerBackoff` is on) over `client`. */

@@ -52,9 +52,11 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   def publicationPermits: Int = gate.permits
   def close(): Unit = runtime.close()
   /** The start of this database by what its own configuration declares: [[PostgresLifecycle.start]] with
-    * ArchiveDeclaration.of(config, profiles), for fixtures and tools. The server starts through [[ArchiveLifecycle]]. */
+    * ArchiveDeclaration.of(config, profiles), under the embedding identity the configuration states
+    * ([[EmbeddingResolution.declared]]; what the start settles with the ledger is told to no one), for fixtures and
+    * tools. The server starts through [[ArchiveLifecycle]]. */
   def initialize(startupCandidateIndexBytes: Long = Database.startupCandidateIndexBytes,report: String => Unit = _ => ()): Unit =
-    new PostgresLifecycle(this,config,startupCandidateIndexBytes).start(ArchiveDeclaration.of(config,profiles),report)
+    new PostgresLifecycle(this,config,EmbeddingResolution.declared(config),_ => (),startupCandidateIndexBytes).start(ArchiveDeclaration.of(config,profiles),report)
 }
 object Database {
   /** The index of migration 017 through which a HEAD switch reads the session's head candidates (S1). */
