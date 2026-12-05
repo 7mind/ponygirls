@@ -74,8 +74,6 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     * still-current identity/transport after that asynchronous read completes. */
   private def revalidate(r:Request[IO],captured:Authenticated,mutate:Boolean=false,mcp:Boolean=false):IO[Authenticated]=
     accounts.caller(callers.recheck(r,route(mutate,mcp),AccountService.captured(captured)))
-  private def authorizedBody(r:Request[IO],captured:Authenticated,mutate:Boolean=false,mcp:Boolean=false):IO[Json]=
-    body(r).flatTap(_=>revalidate(r,captured,mutate,mcp).void)
   private def version(r:Request[IO]):Unit={
     val offered=all(r,"X-Haystack-Version")
     if(offered.size>1 || offered.exists(_!=Wire.versions.current)) throw Fault("version-mismatch","unsupported API version")
@@ -92,20 +90,22 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
   /** `current` is the last check before delivery: its principal labels the log row and its browser session is renewed. */
   private def delivered(response:Response[IO],current:Authenticated):Response[IO]=
     callers.renewed(labelled(response,current),AccountService.captured(current))
-  /** The last check before an answer that follows a wait. When `waited` has its outcome, a failure as well as a
-    * result, the captured identity is checked once more, and only then is the outcome answered: a caller revoked
-    * meanwhile is unauthorized and a failure of the check is the answer, whatever the outcome was. Otherwise a result
-    * is answered by `succeeded`; a failure by `failed`, as it would have been without the check, with the label of
-    * its log row and without a renewal of the session. */
-  private def lastCheck[A](r:Request[IO],captured:Authenticated,mutate:Boolean,mcp:Boolean)(waited:IO[A])(succeeded:(A,Authenticated)=>Response[IO],failed:Throwable=>Response[IO]):IO[Response[IO]]=
-    waited.attempt.flatMap(outcome=>revalidate(r,captured,mutate,mcp).map(current=>outcome.fold(error=>labelled(failed(error),current),succeeded(_,current))))
-  /** A handler that waits (a read, a write): the captured identity is checked once more when its outcome exists, and
-    * only then is a result rendered or a failure answered ([[lastCheck]]). A caller revoked meanwhile is unauthorized,
-    * whatever `render` or the handler's failure would answer. */
-  private def authedResult[A](r:Request[IO],mutate:Boolean)(f:Authenticated=>IO[A])(render:A=>Response[IO]):IO[Response[IO]]=
-    admitted(r,mutate).flatMap(resolved=>lastCheck(r,resolved,mutate,mcp=false)(f(resolved))((result,current)=>delivered(render(result),current),failure))
-  /** A handler that waits and renders its own response. */
-  private def authed(r:Request[IO],mutate:Boolean=false)(f:Authenticated=>IO[Response[IO]]):IO[Response[IO]]=authedResult(r,mutate)(f)(identity)
+  /** The check that follows a wait. When `waited` has its outcome, a failure as well as a result, the captured
+    * identity is checked once more. A failure of that check is raised: it is the answer (a caller revoked meanwhile
+    * is unauthorized), whatever the outcome was, and no later check replaces it. Otherwise a failure of `waited` is
+    * answered by `failed`, as it would have been without the check, with the label of its log row and without a
+    * renewal of the session; and a result goes on to `succeeded`, with the identity of this check. */
+  private def afterWait[A](r:Request[IO],captured:Authenticated,mutate:Boolean,mcp:Boolean)(waited:IO[A])(failed:Throwable=>Response[IO])(succeeded:(A,Authenticated)=>IO[Response[IO]]):IO[Response[IO]]=
+    waited.attempt.flatMap(outcome=>revalidate(r,captured,mutate,mcp).flatMap(current=>outcome.fold(error=>IO.pure(labelled(failed(error),current)),succeeded(_,current))))
+  /** A body, then a handler that waits (a read, a write): two waits, each followed by its check ([[afterWait]]). The
+    * handler is given the body only after the check that follows the reading; its result is rendered, or its failure
+    * answered, only after the check that follows the handler. A caller revoked meanwhile is unauthorized, whatever
+    * `render` or a failure would answer. */
+  private def authedResult[A](r:Request[IO],mutate:Boolean)(f:(Authenticated,Json)=>IO[A])(render:A=>Response[IO]):IO[Response[IO]]=
+    admitted(r,mutate).flatMap(resolved=>afterWait(r,resolved,mutate,mcp=false)(body(r))(failure)((raw,_)=>
+      afterWait(r,resolved,mutate,mcp=false)(IO.defer(f(resolved,raw)))(failure)((result,current)=>IO(delivered(render(result),current)))))
+  /** A body, then a handler that waits and renders its own response. */
+  private def authed(r:Request[IO],mutate:Boolean=false)(f:(Authenticated,Json)=>IO[Response[IO]]):IO[Response[IO]]=authedResult(r,mutate)(f)(identity)
   /** A handler that cannot wait: its response follows the check that admitted the request without any wait, so that
     * check is also the one before delivery. */
   private def authedPure(r:Request[IO])(f:Authenticated=>Response[IO]):IO[Response[IO]]=
@@ -113,7 +113,7 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
   /** A body, then a handler that cannot wait: the check after the body is the one before delivery, also where the
     * body's reading failed. */
   private def authedBodyPure(r:Request[IO])(f:Json=>Response[IO]):IO[Response[IO]]=
-    admitted(r,mutate=false).flatMap(resolved=>lastCheck(r,resolved,mutate=false,mcp=false)(body(r))((raw,current)=>delivered(f(raw),current),failure))
+    admitted(r,mutate=false).flatMap(resolved=>afterWait(r,resolved,mutate=false,mcp=false)(body(r))(failure)((raw,current)=>IO(delivered(f(raw),current))))
   private def status(code:String):Status=code match {
     case "unauthorized"|"ambiguous-credentials"=>Status.Unauthorized
     case "forbidden"=>Status.Forbidden
@@ -193,50 +193,50 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
       accounts.logoutLegacy(a) *> hub.endSession(a.token).as(ok(api.Ack.codecJson,api.Ack(true)).putHeaders(Header.Raw(CIString("Set-Cookie"),Sessions.serialize(None,a.secureCookie))))
     }}
     case r @ GET -> Root / "api" / "v1" / "whoami" =>handled {authedPure(r) { a=>ok(api.Identity.codecJson,Wire.identity(a.principal,getAuth().config.activityProjectId)) }}
-    case r @ POST -> Root / "api" / "v1" / "get" =>handled {authed(r) { a=>authorizedBody(r,a).flatMap { raw=>
+    case r @ POST -> Root / "api" / "v1" / "get" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.GetRequest.codecJson,raw)
       service.get(input.key,input.revision.map(_.toLong)).map(item=>ok(api.Item.codecJson,Wire.item(item)))
-    }}}
-    case r @ POST -> Root / "api" / "v1" / "put" =>handled {authed(r,true) { a=>authorizedBody(r,a,mutate=true).flatMap { raw=>
+    }}
+    case r @ POST -> Root / "api" / "v1" / "put" =>handled {authed(r,true) { (a,raw)=>
       val input=Wire.decode(api.PutRequest.codecJson,raw)
       service.put(input.key,input.document.json,input.expectedRevision,input.requestId.toString,a.principal).map(result=>ok(api.PutResult.codecJson,api.PutResult(input.key,result.revision.toInt,Wire.metadata(result.metadata),result.replayed)))
-    }}}
-    case r @ POST -> Root / "api" / "v1" / "search" =>handled {authed(r) { a=>authorizedBody(r,a).flatMap { raw=>
+    }}
+    case r @ POST -> Root / "api" / "v1" / "search" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.SearchRequest.codecJson,raw)
       service.search(SearchInput(input.query,input.project,input.limit,input.cursor,SearchSort(input.sort.field,input.sort.direction))).map(result=>ok(api.SearchResult.codecJson,api.SearchResult(result.items.map(Wire.summary).toList,result.cursor)))
-    }}}
-    case r @ POST -> Root / "api" / "v1" / "find" =>handled {authed(r) { a=>authorizedBody(r,a).flatMap { raw=>
+    }}
+    case r @ POST -> Root / "api" / "v1" / "find" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.FindRequest.codecJson,raw)
       finder.answer(input.query,input.limit,input.cursor,SearchSort(input.sort.field,input.sort.direction),input.preferRelevance,input.evidence).map(answer=>ok(api.FindResult.codecJson,Wire.found(answer)))
-    }}}
+    }}
     case r @ POST -> Root / "api" / "v1" / "find-analyze" =>handled {authedBodyPure(r) { raw=>
       val input=Wire.decode(api.QueryRequest.codecJson,raw); val diagnostics=FindService.analyze(input.query)
       ok(api.AnalyzeResult.codecJson,api.AnalyzeResult(diagnostics.isEmpty,diagnostics.map(d=>api.Span(d.message,d.span.start,d.span.end)).toList))
     }}
     // `Wire.retrieved` refuses a page with an invalid or incompatible published identity: it renders after the check.
-    case r @ POST -> Root / "api" / "v1" / "retrieve" =>handled {authedResult(r,mutate=false) { a=>authorizedBody(r,a).flatMap { raw=>
+    case r @ POST -> Root / "api" / "v1" / "retrieve" =>handled {authedResult(r,mutate=false) { (_,raw)=>
       val input=Wire.decode(api.RetrieveRequest.codecJson,raw)
       val mode=Wire.retrievalMode(input.mode)
       retrieval.search(input.query,mode,input.project,input.includeArchived,input.offset,input.limit).map(mode->_)
-    }} { (mode,page)=>ok(api.RetrieveResult.codecJson,Wire.retrieved(retrieval,mode,page)) }}
+    } { (mode,page)=>ok(api.RetrieveResult.codecJson,Wire.retrieved(retrieval,mode,page)) }}
     case r @ GET -> Root / "api" / "v1" / "capabilities" =>handled {authedPure(r) { _=>ok(api.RetrievalCapabilities.codecJson,Wire.capabilities(retrieval)) }}
-    case r @ POST -> Root / "api" / "v1" / "history" =>handled {authed(r) { a=>authorizedBody(r,a).flatMap { raw=>
+    case r @ POST -> Root / "api" / "v1" / "history" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.HistoryRequest.codecJson,raw)
       service.history(input.key).map(revisions=>ok(api.HistoryResult.codecJson,api.HistoryResult(revisions.map(v=>api.RevisionInfo(v.revision.toInt,v.modifiedAt.toString,v.modifiedBy,v.tokenId)).toList)))
-    }}}
+    }}
     case r @ POST -> Root / "api" / "v1" / "query" / "analyze" =>handled {authedBodyPure(r) { raw=>
       val input=Wire.decode(api.QueryRequest.codecJson,raw); val diagnostics=Search.analyze(input.query)
       ok(api.AnalyzeResult.codecJson,api.AnalyzeResult(diagnostics.isEmpty,diagnostics.map(d=>api.Span(d.message,d.span.start,d.span.end)).toList))
     }}
-    case r @ POST -> Root / "api" / "v1" / "complete" =>handled {authed(r) { a=>authorizedBody(r,a).flatMap { raw=>
+    case r @ POST -> Root / "api" / "v1" / "complete" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.QueryRequest.codecJson,raw)
       if(input.query.length>Query.MaxChars) throw new InvalidQuery(Vector(QueryDiagnostic(s"query exceeds ${Query.MaxChars} characters",Span(0,input.query.length))))
       if(input.caret<0 || input.caret>input.query.length ||
           input.caret>0 && input.caret<input.query.length && Character.isHighSurrogate(input.query.charAt(input.caret-1)) && Character.isLowSurrogate(input.query.charAt(input.caret)))
         throw Fault("bad-envelope","invalid caret")
       service.complete(input.query.take(input.caret).split("\\s+").lastOption.getOrElse("")).map(values=>ok(api.CompletionResult.codecJson,api.CompletionResult(values.toList)))
-    }}}
-    case r @ POST -> Root / "api" / "v1" / "values" =>handled {authed(r) { a=>authorizedBody(r,a).flatMap(raw=>service.values(Wire.decode(api.ValuesRequest.codecJson,raw).field)).map(values=>ok(api.ValuesResult.codecJson,api.ValuesResult(values.toList))) }}
+    }}
+    case r @ POST -> Root / "api" / "v1" / "values" =>handled {authed(r) { (_,raw)=>service.values(Wire.decode(api.ValuesRequest.codecJson,raw).field).map(values=>ok(api.ValuesResult.codecJson,api.ValuesResult(values.toList))) }}
     case r @ GET -> Root / "api" / "v1" / "live" =>handled {socket(r,ws)}
     case r @ POST -> Root / "mcp" =>IO.defer {
       IO(version(r)) *> accounts.resolve(headers(r),mcp=true).flatMap { a=>
@@ -244,8 +244,9 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
         val accept=all(r,"Accept").mkString(",")
         if(!accept.contains("application/json") || !accept.contains("text/event-stream")) throw Fault("bad-envelope","unsupported accept")
         if(all(r,"MCP-Protocol-Version").exists(_!="2025-11-25")) throw Fault("bad-envelope","unsupported MCP version")
-        lastCheck(r,a,mutate=false,mcp=true)(authorizedBody(r,a,mcp=true).flatMap(raw=>new Mcp(service,retrieval).handle(a.principal,raw)))(
-          (result,current)=>labelled(result.fold(json(Status.Accepted,Json.Null))(json(Status.Ok,_)),current),mcpFailure)
+        afterWait(r,a,mutate=false,mcp=true)(body(r))(mcpFailure)((raw,_)=>
+          afterWait(r,a,mutate=false,mcp=true)(new Mcp(service,retrieval).handle(a.principal,raw))(mcpFailure)((result,current)=>
+            IO.pure(labelled(result.fold(json(Status.Accepted,Json.Null))(json(Status.Ok,_)),current))))
       }
     }.handleError(mcpFailure)
     case r if r.uri.path.renderString=="/mcp"=>IO.pure(json(Status.MethodNotAllowed,Json.Null).putHeaders(Header.Raw(CIString("Allow"),"POST")))
