@@ -91,10 +91,10 @@ in {
   retained message is embedded again ("Search", "The identity of the embedding service").
 - **No credential in a value.** `database.jdbcUrl` is `jdbc:postgresql://HOST[:PORT]/DATABASE` and
   `retrieval.embedding.operationUrl` and `manifestUrl` http(s) URLs, all without user information, query or fragment:
-  the password and the key come from `database.passwordFile` and `retrieval.embedding.credentialFile`. Another form is refused at
-  evaluation and never rendered (a query is refused although the server admits one: the module cannot tell a key from
-  a parameter). Haystack's and Manure's modules leave this to their servers, which refuse such a JDBC URL at start;
-  the shared model client refuses user information in an operation URL but admits a query.
+  the password and the key come from `database.passwordFile` and `retrieval.embedding.credentialFile`. Another form
+  is refused at evaluation and never rendered (a query is refused although the server admits one: the module cannot
+  tell a key from a parameter). Haystack's and Manure's modules leave this to their servers, which refuse such a JDBC
+  URL at start; the shared model client refuses user information in an operation URL but admits a query.
 - **Accounts the module adds.** `operator`: a person and an administrator by default, with a login and no token of any
   kind. Its password hash is `operator.passwordHashFile`, or, without one, setup generates a password of 64
   hexadecimal characters once into `credentials/blabber-operator.password` (read it there to sign in) and its hash
