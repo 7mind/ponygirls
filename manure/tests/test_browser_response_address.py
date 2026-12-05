@@ -10,7 +10,7 @@ import urllib.parse
 
 import browser_fixtures as bf
 
-CHECKS = 19
+CHECKS = 20
 # More artifacts of one name than the list's page of 25, so that their list has a further page.
 PAGED = 30
 
