@@ -224,9 +224,10 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * carries of the corpus in a statement whose corpus has the lists. */
   private val columnsWithoutLists = List("id","owner","revision","published","metadata","source","completion","redacted","last_timestamp","last_timestamp_order","message_count","indexed_revision","generation","published_format","lineage","lineage_version","indexing_allowed",
     "job_id","job_state","job_attempts","job_error","failure_stage","completed_windows","total_windows","tags").map(column => s"c.$column").mkString(",")
+  private val wordWitnesses = "word_witnesses"
   /** `literalPositions`: by text operand index, the first matching message positions of the head's epoch, for the operands
     * whose candidates name every match (none for a legacy head). */
-  private[chronicle] final case class PageRow(value: ArchiveRow,key: Option[String],relevanceScore: Option[String],witnesses: List[ArchiveSemanticWitness],literalPositions: Map[Int,List[Int]],indexingAllowed: Boolean)
+  private[chronicle] final case class PageRow(value: ArchiveRow,key: Option[String],relevanceScore: Option[String],witnesses: List[ArchiveSemanticWitness],literalPositions: Map[Int,List[Int]],wordWitnesses: List[ArchiveWordWitness],indexingAllowed: Boolean)
   private def insensitive(column: String,value: String): ArchiveSql = ArchiveSql(s"COALESCE(lower(($column) $unicode)=lower(? $unicode),false)",List(value))
   private def predicate(value: ArchivePredicate): ArchiveSql = value match {
     case ArchivePredicate.User(user) => ArchiveSql("c.owner=?",List(user))
@@ -433,8 +434,14 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       val candidates=positives.map(i => s"SELECT $i AS operand,id,ordinal,distance FROM a$i WHERE session_id=page.id").mkString(" UNION ALL ")
       s"(SELECT coalesce(jsonb_agg(to_jsonb(w)), '[]'::jsonb) FROM (SELECT operand,id,page.indexed_revision AS revision,page.generation AS generation FROM ($candidates) candidates ORDER BY distance,operand,ordinal,id LIMIT ${ArchiveSearchPolicy.maximumMatches}) w)"
     } else "'[]'::jsonb"
+    // The word witnesses of a page row: for the operands that are not negated, in their order, the lowest ordinal of a
+    // matching piece of the row's published generation; as many as a row has matches at most.
+    val wordReferences=if(witnesses && worded.nonEmpty) {
+      val candidates=worded.zipWithIndex.map((i,place) => s"SELECT $place AS place,$i AS operand,ordinal FROM w$i WHERE session_id=page.id").mkString(" UNION ALL ")
+      s",(SELECT coalesce(jsonb_agg(jsonb_build_object('operand',w.operand,'ordinal',w.ordinal) ORDER BY w.place),'[]'::jsonb) FROM (SELECT place,operand,ordinal FROM ($candidates) candidates ORDER BY place LIMIT ${ArchiveSearchPolicy.maximumMatches}) w) AS $wordWitnesses"
+    } else ""
     val legRows=if(semantic) parsed.textOperands.indices.map(index => s",(SELECT count(*) FROM a$index) AS ${annRows(index)}").mkString else ""
-    ArchiveSql("WITH "+ctes.result().mkString(",")+s" SELECT counted.total,page.*,page.sort_key::text AS sort_value,page.relevance::text AS relevance_value,$references AS witnesses$positions$legRows FROM (SELECT count(*) AS total FROM matched) counted LEFT JOIN LATERAL(SELECT r.* FROM matched r WHERE (${cursor.text}) ORDER BY ${order("r")} LIMIT ?) page ON true ORDER BY ${order("page")}",args.result()++literal.map(parsed.textOperands)++cursor.args++List(query.limit+1))
+    ArchiveSql("WITH "+ctes.result().mkString(",")+s" SELECT counted.total,page.*,page.sort_key::text AS sort_value,page.relevance::text AS relevance_value,$references AS witnesses$positions$wordReferences$legRows FROM (SELECT count(*) AS total FROM matched) counted LEFT JOIN LATERAL(SELECT r.* FROM matched r WHERE (${cursor.text}) ORDER BY ${order("r")} LIMIT ?) page ON true ORDER BY ${order("page")}",args.result()++literal.map(parsed.textOperands)++cursor.args++List(query.limit+1))
   }
   private def row(r: ResultSet): ArchiveRow = {
     val id=r.getObject("id",classOf[UUID])
@@ -466,7 +473,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),ArchiveSearchPolicy.statementDeadlineMillis)
       val (page,selected)=execute(c,reader,query,parsed,vectors,Some(bounded))
       val evidence=selected.map { value =>
-        ArchiveSearchEvidence(value.value.head.id,ArchiveSearchWitnesses.read(c,archive,reader,value.value,parsed,value.witnesses,value.literalPositions,value.indexingAllowed,bounded))
+        ArchiveSearchEvidence(value.value.head.id,ArchiveSearchWitnesses.read(c,archive,reader,value.value,parsed,value.witnesses,value.literalPositions,value.wordWitnesses,value.indexingAllowed,bounded))
       }
       ArchiveSearchPolicy.result(ArchiveSearchResult(page,evidence))
     } catch {
@@ -489,11 +496,13 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     def pageSql(passes: Map[Int,LegPass]): ArchiveSql = compile(reader,query,parsed,vectors,position,materialization.nonEmpty,passes)
     def legRows(r: ResultSet): Map[Int,Long] = legs.map(index => index -> r.getLong(annRows(index))).toMap
     val literal=if(materialization.isEmpty) Nil else literalCandidates(parsed)
+    val worded=materialization.nonEmpty && wordOperands(parsed).nonEmpty
     def decode(r: ResultSet): (Long,Option[PageRow]) = {
       val result=Option(r.getObject("id",classOf[UUID])).map { _ =>
         val refs=if(materialization.isEmpty) Nil else ArchiveSearchWitnesses.decode(Sql.json(r,"witnesses"))
         val positions=literal.flatMap(index => Option(r.getString(literalPositions(index))).map(value => index -> ArchiveSearchWitnesses.positions(Wire.parse(value)))).toMap
-        PageRow(row(r),Option(r.getString("sort_value")),if(ranked) Some(r.getString("relevance_value")) else None,refs,positions,r.getBoolean("indexing_allowed"))
+        val words=if(worded) ArchiveSearchWitnesses.words(Sql.json(r,wordWitnesses)) else Nil
+        PageRow(row(r),Option(r.getString("sort_value")),if(ranked) Some(r.getString("relevance_value")) else None,refs,positions,words,r.getBoolean("indexing_allowed"))
       }
       (r.getLong("total"),result)
     }
