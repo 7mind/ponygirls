@@ -166,7 +166,9 @@ Models view".
   server expires them itself; nothing is configured and no Nix option exists for it.
 - "of N records" on the page counts the records the index is to hold: not those whose creator or last author
   refuses indexing, and whatever model they were last prepared for. After a change of model a record is "waiting"
-  unless its current revision is already embedded with the new model.
+  unless its current revision is already embedded with the new model; the line itself is absent until the
+  restarted server has taken its first reading, within a minute of its start, and the count under the earlier
+  model stands beside that model.
 - A server without `retrieval.embedding` shows "Not configured" and records nothing. Readings left from a time with
   the block then stay until a server with the block expires them: at most two days of minutes and thirty days of
   hours.
