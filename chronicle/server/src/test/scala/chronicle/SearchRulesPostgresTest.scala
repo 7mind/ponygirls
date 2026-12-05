@@ -842,6 +842,16 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     creditsTheList(listed,other,store.search.search("a",_,Some(ProblemPublicationFixtures.vector)))
   }}
 
+  test("specified: the oracle reads the list of each stored chunk and takes the rewritten text") { database { store =>
+    val (listed,other)=listedAndDocument(store)
+    creditsTheList(listed,other,store.search.searchLegacy("a",_,Some(ProblemPublicationFixtures.vector)))
+    val dotted=piece(store,"lists-dotted","update flake.lock and commit","synthetic",Nil)
+    def oracle(text: String): Set[UUID] = store.search.searchLegacy("a",lexicalQuery(text),None).hits.map(_.session.id).toSet
+    val expected=List[(String,Set[UUID])]("listedword" -> Set(listed),"documentword" -> Set.empty,"flake.lock" -> Set(dotted),"lock" -> Set(dotted),"chunk" -> Set(listed,other))
+    assertEquals(expected.map((text,_) => text -> oracle(text)),expected)
+    assertEquals(expected.map((text,_) => text -> found(store,text)),expected)
+  }}
+
   /** A session of the archive as a case ingests it: by the layout before epochs or by epochs, and its revisions in
     * their order, the last of which is its head. */
   private final case class Planned(label: String,legacy: Boolean,revisions: List[IngestRequest]) {
