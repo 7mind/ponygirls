@@ -1,0 +1,49 @@
+package haystack
+
+import cats.effect.IO
+import haystack.storage.ModelMeasurements
+import ponygirls.retrieval.{AdoptedManifest,AdoptionKey,BoundEmbedding,ModelReadingsWriter,ModelRecorder,ModelsBinding,ModelsPlane,ModelsPlaneSettings,MonotonicNanos}
+import java.time.Instant
+import scala.concurrent.duration.FiniteDuration
+
+/** What a serving process that measures its embedding calls has before its embedding service is bound: the recorder
+  * its one embedding client is given (`recorder.embedding`), and the id under which the process writes what the
+  * recorder held. A process draws both once, where it wires its client; a restart is another writer. */
+final class ModelsRecording private(val recorder:ModelRecorder,val writer:String)
+object ModelsRecording {
+  /** A recorder on the system's monotonic clock and a drawn writer id (`ModelReadingsWriter.drawWriter`). */
+  val draw:IO[ModelsRecording]=ModelReadingsWriter.drawWriter.map(new ModelsRecording(new ModelRecorder(MonotonicNanos.system),_))
+}
+
+/** The embedding of a serving process as its measurements take it: the binding, the adoption of the bound manifest
+  * as the ledger gave it to the start ([[EmbeddingStart.adopted]]), and the recording the binding's client was made
+  * with. */
+final class MeasuredEmbedding(val binding:BoundEmbedding,val adopted:AdoptedManifest,val recording:ModelsRecording)
+
+/** The Models view of a serving process on a store that keeps the models' readings ([[ModelMeasurements]]): the
+  * loop that writes the readings and the plane that answers `/api/models/v1`, composed here for `Main` and for the
+  * suite that holds the composition. `embedding`: the measured embedding of a server whose configuration has the
+  * block `retrieval.embedding`; none for a lexical-only server. `clock` names the minutes of the readings and gives
+  * the time of an answer; `sleep` is how the loop waits (`IO.sleep` in a server); `say` is the server's log, told
+  * the loop's lines: fixed texts, numbers and codes.
+  *
+  * Whose figures these are: the whole server's. Nothing here takes an account, a request's text, an address or a
+  * credential, and none is in a series, a stored value, a line of the loop or an answer. */
+final class ServingModels(measurements:ModelMeasurements,embedding:Option[MeasuredEmbedding],clock:IO[Instant],sleep:FiniteDuration=>IO[Unit],say:String=>IO[Unit]) {
+  /** The loop a serving process starts once, beside its other loops, and cancels with them while its store is open
+    * (`ModelReadingsWriter.run`): each minute what the recorder held and the index's state, under the process's
+    * writer id and the adoption of its bound manifest. None for a lexical-only server: it calls no model, so it
+    * records nothing and writes nothing, and rows of an earlier time with the block stay as they are until a server
+    * with the block expires them. */
+  val loop:Option[IO[Nothing]]=embedding.map(measured=>new ModelReadingsWriter(measured.recording.recorder,measurements.recording,measured.recording.writer,
+    Some(AdoptionKey.of(measured.adopted)),measurements.probe(clock),clock,sleep,say).run)
+  /** The plane behind the routes' own admission (`settings`). Its binding is the live one: the state of the
+    * identity is read at each answer. `rebuilding` is a constant false: what Haystack embeds again after a change
+    * of manifest is seen in the index's counts. Haystack calls no annotation model. A lexical-only server answers
+    * `embedding: null` and reads nothing. */
+  def plane(settings:ModelsPlaneSettings):ModelsPlane=
+    new ModelsPlane(measurements.readings,embedding.map(measured=>ModelsBinding.of(measured.binding,ServingModels.NotRebuilding)),measurements.adoptions,None,clock,settings)
+}
+object ServingModels {
+  private val NotRebuilding:IO[Boolean]=IO.pure(false)
+}

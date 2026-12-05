@@ -6,10 +6,10 @@ import distage.*
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,ClickHouseWaitFailure,EngineConfig}
 import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcPoolSizing,CatsIOInjector,RuntimeFailure,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage,StageFailure}
-import ponygirls.retrieval.{BoundEmbedding,ManifestLedger,RetrievalError,RetrievalProfile}
+import ponygirls.retrieval.{BoundEmbedding,EmbeddingTelemetry,ManifestLedger,RetrievalError,RetrievalProfile}
 import haystack.auth.{Auth,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
-import haystack.storage.{HaystackStorage,IndexManifests,ItemRepository,PieceBounds,Retirement,StoreImport,StoreMigration,StoreMigrationRefusal,StoreMigrationRefused,StoreReturn,TransferRefused}
+import haystack.storage.{HaystackStorage,IndexManifests,ItemRepository,ModelMeasurements,PieceBounds,Retirement,StoreImport,StoreMigration,StoreMigrationRefusal,StoreMigrationRefused,StoreReturn,TransferRefused}
 import haystack.storage.clickhouse.ClickHouseStorage
 import haystack.storage.postgres.{MigrationRefused,PostgresStorage}
 import haystack.application.ItemService
@@ -116,19 +116,28 @@ object Main extends IOApp {
     * profile it serves under), and what ends a serving process from below the ports: `fault` fails when the store can
     * no longer be continued from. The ClickHouse engine says so when its log contradicts itself (`store-fault`: every
     * unit fails from then on, and the service must stop, design 5.2 step 1); PostgreSQL has no such state, and its
-    * `fault` never ends. */
-  private final class Opened(val storage:Option[RetrievalProfile]=>HaystackStorage & IndexManifests,val fault:IO[Nothing])
+    * `fault` never ends.
+    *
+    * `measurements`: what the store keeps for the Models view of the dashboard under a profile ([[ModelMeasurements]]).
+    * PostgreSQL keeps the models' readings. On ClickHouse there are none to give: the readings' store for that engine
+    * is not built, so a server on it has no Models view, which is no recorder, no loop and no route, and it says so
+    * at its start ([[ModelsViewAbsent]]). */
+  private final class Opened(val storage:Option[RetrievalProfile]=>HaystackStorage & IndexManifests,val measurements:Option[RetrievalProfile]=>Option[ModelMeasurements],val fault:IO[Nothing])
+  /** What a server says at its start on a store that keeps no readings of its models. */
+  private[haystack] val ModelsViewAbsent="models view: not on this store"
+
   private def opened(config:Config,serving:Boolean):Resource[IO,Opened]={
     def waitLine(line:String):Unit=System.err.println("haystack "+line)
     config.store match {
       case StoreConfig.Postgresql(section)=>
         Resource.eval(stage("database-wait",IO.interruptibleMany(DatabaseWait.await(section.database,section.startWait,waitLine)))) *>
           JdbcDatabase.service(section.database,poolSizing(section,serving)).adaptError(staged("database"))
-            .map(database=>new Opened(PostgresStorage(database,config.retrieval.policy,_,config.indexingPolicy),IO.never))
+            .map(database=>new Opened(PostgresStorage(database,config.retrieval.policy,_,config.indexingPolicy),
+              profile=>Some(PostgresStorage(database,config.retrieval.policy,profile,config.indexingPolicy)),IO.never))
       case StoreConfig.ClickHouse(section)=>
         Resource.eval(stage("database-wait",IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,waitLine)))) *>
           ClickHouseEngine.resource(EngineConfig.production(section.endpoint)).adaptError(staged("database"))
-            .map(engine=>new Opened(ClickHouseStorage(engine,config.retrieval.policy,_,config.indexingPolicy),
+            .map(engine=>new Opened(ClickHouseStorage(engine,config.retrieval.policy,_,config.indexingPolicy),_=>None,
               engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault))))
     }
   }
@@ -192,6 +201,9 @@ object Main extends IOApp {
     (start,ImperativeRuntime.resource(Clock.systemUTC(),PasswordHasher.Pbkdf2)).tupled.use { (embedding,imperative)=>
       val profile=embedding.map(_.profile)
       val storage=store.storage(profile)
+      // What the store keeps for the Models view under the profile; none on a store that keeps no readings.
+      val measurements=store.measurements(profile)
+      val say=(line:String)=>IO.println("haystack: "+line)
       for{
       initial<-stage("config",IO.blocking(Auth.load(config.auth)))
       reference=new AtomicReference[Either[Throwable,Auth]](Right(initial))
@@ -207,22 +219,28 @@ object Main extends IOApp {
       // Every reload is fail-closed; invalid/unreadable replacement config
       // revokes access until repaired, rather than retaining stale authority.
       reload=(IO.sleep(config.authReloadMs.millis) *> accounts.reloaded(IO.blocking { val next=Config.load(file);if(next.auth.activityProjectId!=config.auth.activityProjectId)throw haystack.domain.Fault("config","activity namespace mismatch");Auth.load(next.auth) }).flatMap(value=>IO(reference.set(value)))).foreverM
+      _<-IO.whenA(measurements.isEmpty)(say(ModelsViewAbsent))
+      // A server whose embedding calls are measured (the block, on a store that keeps the readings) draws its recorder
+      // and its writer id before its client exists; any other server's client is told nothing.
+      measured<-(measurements,embedding).tupled.traverse(_=>ModelsRecording.draw)
       // The service is bound to the manifest once the projection has queued what the profile leaves to embed.
-      _<-embedding.traverse(_.bound).adaptError(staged("embedding")).use { bound=>
+      _<-embedding.traverse(_.bound(measured.fold(EmbeddingTelemetry.noop)(_.recorder.embedding))).adaptError(staged("embedding")).use { bound=>
         val retrieval=new HaystackRetrieval(config.retrieval.policy,profile,storage.index,storage.background,bound.map(_.client),config.retrieval.batchSize)
+        val models=measurements.map(kept=>new ServingModels(kept,(embedding,bound,measured).mapN((start,served,recording)=>new MeasuredEmbedding(served.binding,start.adopted,recording)),
+          IO.realTimeInstant,duration=>IO.sleep(duration),say))
         val graph=new ModuleDef{
           make[ItemRepository].fromValue(storage.items)
           make[LiveHub].fromValue(hub)
           make[ItemService].from((repo:ItemRepository,live:LiveHub)=>new ItemService(repo,(key,revision)=>live.changed(key,revision,accounts)))
           make[HaystackRetrieval].fromValue(retrieval)
           make[Option[BoundEmbedding]].fromValue(bound.map(_.binding))
-          make[Http].from((service:ItemService,live:LiveHub)=>new Http(getAuth,service,live,config.webRoot,retrieval,accounts))
+          make[Http].from((service:ItemService,live:LiveHub)=>new Http(getAuth,service,live,config.webRoot,retrieval,accounts,models))
           make[Services]
         }
         stage("wiring",CatsIOInjector().produceGet[Services](graph).use { services=>
           stage("bind",EmberServerBuilder.default[IO].withHost(address._1).withPort(address._2)
             .withShutdownTimeout(2.seconds).withMaxConnections(128).withMaxHeaderSize(16384).withMaxWebSocketMessageSize(1024*1024).withHttpWebSocketApp(ws=>services.http.routes(ws).orNotFound).build.use { _=>
-              IO(unobserved.settle(None)) *> IO.println("haystack: ready") *> stage("serve",(reload,services.retrieval.run(event=>IO.println("haystack: "+event.line)),store.fault).parTupled.void)
+              IO(unobserved.settle(None)) *> IO.println("haystack: ready") *> stage("serve",(reload,services.retrieval.run(event=>IO.println("haystack: "+event.line)),store.fault,models.flatMap(_.loop).getOrElse(IO.never)).parTupled.void)
             },Some(config.listenPort))
         })
       }
