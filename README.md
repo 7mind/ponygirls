@@ -851,6 +851,70 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   `config.lib.ponygirls.chronicleServer.{proxyHttpConfig,proxyLocations}` fragments
   can be included by an independently configured nginx listener.
 
+- **`homeManagerModules.embeddingServer`** — a user-owned vLLM embedding
+  server on a loopback port, the one `nixosModules.chronicle` manages with
+  `models.embedding`, for a host without root. Configure
+  `smind.hm.services.embeddingServer`: the pinned weights (`repository`,
+  `revision`, `files` with their SHA-256), `servedModelName`, `apiKeyFile`,
+  `cudaVisibleDevices`, `maxModelLength`, the embedding space under
+  `identity` (`dimensions`, `sendDimensions`, `queryPrefix`,
+  `documentPrefix`) and the model's description under `manifest`, whose
+  `runtime` is a text for people. The revision the server reports is
+  generated from the weights and these options and holds nothing of
+  `package`: another package of the runtime leaves the embedding space's
+  name as it is, as for the role the NixOS module manages. The unit
+  `embedding-server-weights.service` downloads the listed files once into
+  `embedding-server` under `xdg.stateHome` and checks them at every start;
+  `embedding-server.service` serves them, with its cache in
+  `embedding-server` under `xdg.cacheHome`, and counts as started only when
+  its readiness check has seen the server answer with the manifest
+  generated from these options (`embedding-manifest-v1`, with the stamp
+  `X-Embedding-Space` on a probe's answer). `package` defaults to
+  this repository's packaged runtime (`nix/pkg/chronicle/embedding-runtime.nix`,
+  unfree, x86_64-linux), which needs `nvidiaDriverLibraryDirectory`; the
+  NVIDIA driver is the host's. `package` differs from its NixOS counterpart
+  on purpose: the NixOS module starts `bin/vllm` of a supplied package, and
+  this module starts the package's main program (`meta.mainProgram`), and
+  `bin/vllm` when the package declares none. The reason is that the
+  repository's own runtime must be started through its wrapper on a host
+  that is not NixOS: the wrapper sets the NVIDIA driver's library path.
+  An empty `apiKeyFile` means no authorisation.
+  The module configures no client. The read-only options under `client`
+  hold what one needs:
+
+  ```nix
+  { config, inputs, ... }: {
+    imports = [ inputs.ponygirls.homeManagerModules.embeddingServer ];
+    smind.hm.services.embeddingServer = {
+      enable = true;
+      nvidiaDriverLibraryDirectory = "/run/opengl-driver/lib";
+      repository = "google/embeddinggemma-2";
+      revision = "914f7f89142e33e77833254d9c9b90c3cef7303b";
+      files = { "config.json" = "<sha256>"; /* every served file */ };
+      servedModelName = "google/embeddinggemma-2";
+      apiKeyFile = "/run/user/1000/secrets/embedding-api-key";
+      cudaVisibleDevices = [ "0" ];
+      maxModelLength = 8192;
+      identity = {
+        dimensions = 768;
+        sendDimensions = false;
+        queryPrefix = "task: search result | query: ";
+        documentPrefix = "title: none | text: ";
+      };
+      manifest = {
+        name = "EmbeddingGemma 2";
+        nativeDimensions = 768;
+        matryoshka = [ 768 512 256 128 ];
+        pooling = "mean";
+        runtime = "vLLM 0.34.0";
+      };
+    };
+    # A client that reads the identity from the server:
+    # inherit (config.smind.hm.services.embeddingServer.client)
+    #   operationUrl manifestUrl credentialFile;
+  }
+  ```
+
 For existing deployments, explicitly retain `stateDirectory`, `unitPrefix`,
 listener ports, static listing/auth names and external dependencies. Changing
 those values is a migration, not a harmless module rename. In particular, retain
