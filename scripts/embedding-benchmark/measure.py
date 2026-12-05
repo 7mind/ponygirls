@@ -31,8 +31,10 @@ SELF = "baseline against itself"
 WIDTH_ORDER = ["eg2-128", "eg2-256", "eg2-512"]
 TWO_STAGE_ORDER = ["eg2-128>256", "eg2-128>768", "eg2-256>768"]
 EMBEDDING_MODES = ("semantic", "hybrid")
-# Arms also compared with another arm than the baseline: a two-stage arm with the arm of its second stage.
-DIRECT = {"eg2-128>256": "eg2-256"}
+# Arms also compared with another arm than the baseline: a two-stage arm with the arm of its second stage; and, for
+# the comparison of two runtimes of the model server, the arms whose queries a second start or another runtime
+# embedded with the arm of the first runtime's first start (vectors of embed_server.py, ranked with --arms full).
+DIRECT = {"eg2-128>256": "eg2-256", "vllm032-again-full": "vllm032-full", "vllm034q-full": "vllm032-full"}
 
 
 def rankings_of(run, name):
