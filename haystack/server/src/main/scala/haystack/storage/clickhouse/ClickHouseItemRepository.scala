@@ -86,6 +86,7 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     }
   }
 
+  def find(input: haystack.query.FindInput): IO[haystack.query.FindPage] = IO.raiseError(Fault("unavailable", "find is not built on this store"))
   def commit(operation: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] = engine.write { view =>
     val identity = Keys.write(principal, operation.requestId)
     view.get(HaystackKinds.Write, identity).map(WriteRow.of) match {
