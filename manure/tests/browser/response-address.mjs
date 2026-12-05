@@ -43,18 +43,22 @@ const check = async (name, run) => {
       // waits for, completes when the case calls release (null: nothing is held). A release in the task that changes
       // the address therefore reaches the dashboard after the address changed and before `hashchange`, as an answer
       // does that arrives in between.
+      // fault: { request, how } for the next request of that kind (null: none). how "refuse": a controlled failure
+      // answers it and it is not sent; "lose": it is sent and its answer is lost.
       // sent: the requests sent; records: what the workspace showed after each change, with the address at that moment,
       // and each `hashchange` with what it showed then, before the dashboard handles it (this listener is added before
       // the dashboard's).
-      const state = window.__answers = { hold: null, failing: false, release: null, sent: [], records: [] };
+      const state = window.__answers = { hold: null, failing: false, release: null, fault: null, sent: [], records: [] };
+      const artifactPage = () => document.querySelector('[data-view="artifact"]');
       const shown = () => ({
         address: location.hash,
         status: document.querySelector("#list-status").textContent,
         names: [...document.querySelectorAll('#catalogue-table a[data-action="details"], #result-cards a[data-action="details"]')].map((link) => link.textContent),
         empty: !document.querySelector("#empty-state").hidden,
         notice: document.querySelector("#list-notice").hidden ? null : document.querySelector("#list-notice-text").textContent,
-        artifact: document.querySelector('[data-view="artifact"]').hidden ? null : document.querySelector('[data-view="artifact"] h1').textContent,
-        page: document.querySelector('[data-view="artifact"]').hidden ? null : document.querySelector('[data-view="artifact"]').dataset.state,
+        artifact: artifactPage().hidden ? null : artifactPage().querySelector("h1").textContent,
+        page: artifactPage().hidden ? null : artifactPage().dataset.state,
+        pageNotice: artifactPage().hidden || document.querySelector("#detail-notice").hidden ? null : document.querySelector("#detail-status").textContent,
         files: [...document.querySelectorAll('[data-list="manifest"] > tr')].map((row) => row.dataset.path),
         filesStatus: document.querySelector("#files-status").textContent,
         progress: document.querySelector("#upload-received").textContent,
@@ -71,11 +75,19 @@ const check = async (name, run) => {
         if (command === null) return original(url, options);
         const kind = command.ListArtifacts && command.ListArtifacts.query.cursor != null ? further : Object.keys(command)[0];
         state.sent.push(kind);
+        const failure = () => new Response(JSON.stringify({ requestId: envelope.requestId, result: { Error: { failure: { code: "Unavailable", message: "controlled fixture", retryAfterSeconds: 1 } } } }),
+          { status: 503, headers: { "Content-Type": "application/json" } });
+        if (state.fault !== null && state.fault.request === kind) {
+          const how = state.fault.how;
+          state.fault = null;
+          if (how === "refuse") return Promise.resolve(failure());
+          return original(url, options).then((answer) => answer.text()).then(() => { throw new Error("test-response-lost"); });
+        }
         if (state.hold !== kind) return original(url, options);
         state.hold = null;
         const failing = state.failing;
         return original(url, options).then(async (answer) => {
-          const body = failing ? JSON.stringify({ requestId: envelope.requestId, result: { Error: { failure: { code: "Unavailable", message: "controlled fixture", retryAfterSeconds: 1 } } } }) : await answer.text();
+          const body = failing ? await failure().text() : await answer.text();
           const held = new Response(body, { status: failing ? 503 : answer.status, headers: { "Content-Type": "application/json" } });
           held.text = () => new Promise((resolve) => { state.release = () => resolve(body); });
           return held;
@@ -130,6 +142,7 @@ const holdAnswer = (page, request, failing) => page.evaluate(([wanted, failure])
 }, [request, failing]);
 const hold = (page, request) => holdAnswer(page, request, false);
 const holdFailure = (page, request) => holdAnswer(page, request, true);
+const fault = (page, request, how) => page.evaluate((spec) => { window.__answers.fault = spec; }, { request, how });
 const held = (page) => settled(page, "a held answer", page.waitForFunction(() => window.__answers.release !== null));
 // One task changes the address and completes the held answer.
 const releaseAt = (page, next) => page.evaluate((hash) => { location.hash = hash; window.__answers.release(); }, next);
@@ -148,7 +161,22 @@ const artifactShown = (page, name) => settled(page, `the page of ${name}`, page.
 // What the workspace showed while the address was `at` that only the held answer could put there (none: []).
 const renderedUnder = async (page, at, rendered, what) => (await records(page)).filter((record) => record.address === at && rendered(record)).slice(0, 1)
   .map((record) => `${what} was rendered under ${at}: ${JSON.stringify({ status: record.status, artifacts: record.names.length, notice: record.notice, artifact: record.artifact, page: record.page,
-    files: record.files, filesStatus: record.filesStatus, progress: record.progress })}`);
+    pageNotice: record.pageNotice, files: record.files, filesStatus: record.filesStatus, progress: record.progress })}`);
+// An artifact's page, loaded.
+const open = async (page, id, name) => {
+  await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(id));
+  await artifactShown(page, name);
+};
+// The delete of the artifact shown, confirmed in its dialog.
+const confirmDelete = async (page) => {
+  await page.getByRole("button", { name: "Delete artifact…", exact: true }).click();
+  await page.getByRole("dialog", { name: "Delete artifact?" }).getByRole("button", { name: "Delete artifact", exact: true }).click();
+};
+const openAccountPage = async (page) => {
+  await page.getByRole("button", { name: input.userId }).click();
+  await page.getByRole("menuitem", { name: "Access tokens" }).click();
+  await page.getByRole("heading", { name: "Access tokens", exact: true }).waitFor();
+};
 const toEnd = (page) => page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
 
 for (const [what, view, expression, command] of [
@@ -350,6 +378,44 @@ await check("a list whose answer was discarded under another address loads again
   assert.equal(await sent(page, "ListArtifacts"), requests + 1, "the list was requested again, once");
 });
 
+await check("the re-read after a delete that could not be confirmed writes nothing into a page shown under another address, and names the artifact it was asked for", async (page) => {
+  const other = artifactAddress(BETA_ID);
+  const outcomes = [];
+  // The delete was refused and the artifact is still there: off its page the failure is reported in the list's notice.
+  await open(page, input.staying, "address staying");
+  await fault(page, "DeleteArtifact", "refuse");
+  await hold(page, "GetArtifact");
+  await confirmDelete(page);
+  await held(page);
+  await releaseAt(page, other);
+  await artifactShown(page, BETA_NAME);
+  outcomes.push(...await renderedUnder(page, other, (record) => record.pageNotice !== null && record.pageNotice.startsWith("Delete could not be confirmed"), "the failed delete of address staying"));
+  outcomes.push("the list's notice: " + await page.locator("#list-notice-text").textContent());
+  // The delete was applied and its answer lost: the artifact is gone, which the toast says; the other artifact is not
+  // reported as missing.
+  await open(page, input.vanishing, "address vanishing");
+  await fault(page, "DeleteArtifact", "lose");
+  await hold(page, "GetArtifact");
+  await confirmDelete(page);
+  await held(page);
+  await releaseAt(page, other);
+  await artifactShown(page, BETA_NAME);
+  await page.getByText("Artifact deleted", { exact: true }).waitFor();
+  outcomes.push(...await renderedUnder(page, other, (record) => record.page === "not-found", "the missing page of address vanishing"));
+  // Under an account page the artifact's page beneath is the workspace's route: it says which artifact is gone.
+  await open(page, input.fading, "address fading");
+  await fault(page, "DeleteArtifact", "lose");
+  await hold(page, "GetArtifact");
+  await confirmDelete(page);
+  await held(page);
+  await openAccountPage(page);
+  await page.evaluate(() => window.__answers.release());
+  await settled(page, "the missing page beneath the account page", page.waitForFunction(() => document.querySelector('[data-view="artifact"]').dataset.state === "not-found"));
+  outcomes.push("beneath the account page: " + await page.locator("#detail-missing-text").textContent());
+  assert.deepEqual(outcomes, ["the list's notice: Delete could not be confirmed (unavailable). The artifact still exists.",
+    `beneath the account page: No artifact has the ID ${input.fading}. It may have been deleted, or the link is incomplete.`]);
+});
+
 await check("an answer released in the task that respells the address of its own route is rendered at once, and the list is not requested again", async (page) => {
   const before = async (rendered, hash) => {
     await settled(page, "hashchange", page.waitForFunction((wanted) => window.__answers.records.some((record) => record.hashchange === wanted), hash));
@@ -379,8 +445,7 @@ await check("the list that follows a delete on an artifact's page loads, also wh
   // address of the list after the delete, which no navigation handles.
   await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(input.doomed) + "?query=" + encodeURIComponent("expired:false doomed"));
   await artifactShown(page, "address doomed");
-  await page.getByRole("button", { name: "Delete artifact…", exact: true }).click();
-  await page.getByRole("dialog", { name: "Delete artifact?" }).getByRole("button", { name: "Delete artifact", exact: true }).click();
+  await confirmDelete(page);
   await idleList(page, "artifacts");
   assert.equal(await page.evaluate(() => location.hash), "#/artifacts?query=mode%3Acatalogue+doomed");
   assert.equal(await statusText(page), "No matches");
@@ -396,9 +461,7 @@ await check("an answer that arrives while an account page is open is there on re
     await hold(page, command);
     await apply(page, expression);
     await held(page);
-    await page.getByRole("button", { name: input.userId }).click();
-    await page.getByRole("menuitem", { name: "Access tokens" }).click();
-    await page.getByRole("heading", { name: "Access tokens", exact: true }).waitFor();
+    await openAccountPage(page);
     await page.evaluate(() => window.__answers.release());
     await page.goBack();
     await idleList(page, view);

@@ -10,7 +10,7 @@ import urllib.parse
 
 import browser_fixtures as bf
 
-CHECKS = 15
+CHECKS = 16
 # More artifacts of one name than the list's page of 25, so that their list has a further page.
 PAGED = 30
 
@@ -28,6 +28,8 @@ class ResponseAddressTests(unittest.TestCase):
         for index in range(PAGED):
             put(f"address gamma {index:02}", {"note.txt": b"x"})
         doomed = put("address doomed", {"note.txt": b"x"})
+        # One artifact for each case that deletes one, or tries to.
+        staying, vanishing, fading = (put("address " + name, {"note.txt": b"x"}) for name in ("staying", "vanishing", "fading"))
         # An unfinished upload: one of its two files received.
         auth = {"Authorization": f"Bearer {fix.identity.token}"}
         blobs = {"part-a.bin": b"aaaa", "part-b.bin": b"bbbb"}
@@ -41,6 +43,7 @@ class ResponseAddressTests(unittest.TestCase):
         self.assertEqual(chunk.status, 200)
         payload = {"base": fix.api_base, "login": fix.identity.login, "loginPassword": fix.identity.password, "userId": fix.identity.user_id,
                    "alpha": alpha, "beta": beta, "paged": PAGED, "uploading": uploading, "doomed": doomed,
+                   "staying": staying, "vanishing": vanishing, "fading": fading,
                    "core": bf.playwright_core_path(), "browser": bf.chromium_bin(), "resolver": bf.HOST_RESOLVER_RULES}
         result = subprocess.run([bf.node_bin(), str(Path(__file__).resolve().parent / "browser/response-address.mjs")],
                                 input=json.dumps(payload).encode(), capture_output=True, timeout=300)

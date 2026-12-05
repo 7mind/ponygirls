@@ -68,7 +68,8 @@ export function createDetail(ctx, catalogue) {
 
   // ── Page state ─────────────────────────────────────────────────────────
   // loading | loaded | not-found | expired | error (section[data-state]; CSS hides what a state has no data for).
-  function setPageState(state, error) {
+  // id: the artifact the page was asked for, which a state without data names (null: the cleared page, asked for none).
+  function setPageState(state, error, id) {
     section.dataset.state = state;
     var missing = MISSING[state];
     $("detail-missing").hidden = missing === undefined;
@@ -79,13 +80,12 @@ export function createDetail(ctx, catalogue) {
     if (previous !== null) { previous.remove(); }
     box.prepend(overlays.iconNode(missing.icon, ""));
     setText("detail-missing-title", missing.title);
-    $("detail-missing-text").replaceChildren.apply($("detail-missing-text"), missing.text(currentRouteId(), error).map(function (part) {
+    $("detail-missing-text").replaceChildren.apply($("detail-missing-text"), missing.text(id, error).map(function (part) {
       return typeof part === "string" ? part : element("span", part.id, "hex");
     }));
     $("detail-retry-button").hidden = !missing.retry;
     $("detail-expired-link").hidden = !missing.expired;
   }
-  function currentRouteId() { return readRoute().id; }
   // An answer read for an artifact's page is rendered only while the workspace's route is that page (catalogue.routeIs).
   function onPage(id) { return routeIs(function (route) { return route.id === id; }); }
   function notifier(boxId, textId, actionsId) {
@@ -173,7 +173,7 @@ export function createDetail(ctx, catalogue) {
     renderOverview(info, id);
     if (info.visibility !== "external") { hidePassword(); }
     $("upload-pending").hidden = info.state === "ready";
-    setPageState("loaded", null);
+    setPageState("loaded", null, id);
     updateDetailActions();
   }
   function updateDetailActions() {
@@ -251,7 +251,7 @@ export function createDetail(ctx, catalogue) {
     setText("detail-name", "Loading artifact…");
     $("detail-back-button").href = routeHash(null);
     $("detail-missing-back").href = routeHash(null);
-    setPageState("loading", null);
+    setPageState("loading", null, id);
     updateDetailActions();
     $("dashboard-section").hidden = true; section.hidden = false;
     apiFetch(current.artifact(id)).then(function (info) {
@@ -268,7 +268,7 @@ export function createDetail(ctx, catalogue) {
       // The artifact is gone: no list may keep showing it (or the retrieval evidence that matched it).
       if (label === "not-found" || label === "expired") { invalidateCatalogue(); }
       setText("detail-name", "Artifact");
-      setPageState(label === "not-found" || label === "expired" ? label : "error", error);
+      setPageState(label === "not-found" || label === "expired" ? label : "error", error, id);
       updateDetailActions();
     });
   }
@@ -541,9 +541,11 @@ export function createDetail(ctx, catalogue) {
 
   // The delete may have been applied although its answer was lost: the artifact is read again (fenced to the same
   // session and page) and the lists drop what they showed. Gone → not-found; unreadable → nothing stale stays usable.
+  // Off the artifact's page (the delete came from a list row, or the reader has left) nothing is written into a page:
+  // the toast says that the artifact is gone, the list's notice anything else.
   function reconcileDelete(id, epoch, generation, error) {
     var failure = "Delete could not be confirmed (" + errorLabel(error) + ").";
-    var here = function () { return epoch === ctx.sessionEpoch && generation === detailGeneration && currentDetailId === id && !section.hidden; };
+    var here = function () { return epoch === ctx.sessionEpoch && generation === detailGeneration && currentDetailId === id && !section.hidden && onPage(id); };
     invalidateCatalogue();
     return apiFetch(current.artifact(id)).then(function (info) {
       if (epoch !== ctx.sessionEpoch) { return; }
@@ -560,7 +562,7 @@ export function createDetail(ctx, catalogue) {
       if (gone) {
         currentDetailId = null;
         setText("detail-name", "Artifact");
-        setPageState(label, readError);
+        setPageState(label, readError, id);
         overlays.toast("Artifact deleted");
         return;
       }
@@ -947,7 +949,7 @@ export function createDetail(ctx, catalogue) {
   }
   function clear() {
     resetView();
-    setPageState("loading", null);
+    setPageState("loading", null, null);
     updateDetailActions();
   }
   function cancelOpen() { openGeneration++; hidePassword(); }
