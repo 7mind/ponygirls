@@ -90,16 +90,19 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Check(!remaining,"migration-required","generations that are not retired remain in an old publication format; retire them with the legacy-retirement procedure before starting this release")
   }
   /** What a gate of an index that a start builds decides on: the state of the index `index` (`valid`, `invalid`,
-    * `missing`) and the bytes of the main relation of the table `table` (0 where there is none). Both are looked for in
+    * `missing`) and the bytes of the table `table` as PostgreSQL's function `size` measures a relation (0 where there
+    * is none). Both are looked for in
     * the schema where a start makes its relations (the first of the connection's search path, as `CREATE TABLE IF NOT
     * EXISTS` and `CREATE INDEX IF NOT EXISTS` look), not along the path: a relation of the name in a later schema is
     * another archive's. The schema is found by its name as `current_schema()` gives it, as [[EmbeddingLedger.saved]]
     * finds it. The read of the size locks the table for as long as it reads and keeps no lock: it waits for a
     * transaction that holds the table exclusively. */
-  private def indexAndHeap(c: Connection,index: String,table: String): (String,Long) = {
+  private def indexAndSize(c: Connection,index: String,table: String,size: String): (String,Long) = {
     val own="FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()"
-    Sql.one(c,s"SELECT coalesce((SELECT CASE WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=(SELECT r.oid $own)),'missing'),coalesce((SELECT pg_relation_size(r.oid) $own),0)",index,table)(r => (r.getString(1),r.getLong(2))).get
+    Sql.one(c,s"SELECT coalesce((SELECT CASE WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=(SELECT r.oid $own)),'missing'),coalesce((SELECT $size(r.oid) $own),0)",index,table)(r => (r.getString(1),r.getLong(2))).get
   }
+  /** [[indexAndSize]] with the bytes of the table's main relation, its heap. */
+  private def indexAndHeap(c: Connection,index: String,table: String): (String,Long) = indexAndSize(c,index,table,"pg_relation_size")
   /** Migration 017 builds [[Database.candidateIndex]] inside the start's transaction only on a heap that this gate measures
     * at most `inlineBytes`; above it a missing index, and an invalid one (an interrupted concurrent build) at any size, refuse
     * the start with the operator's psql commands. The bound is of the heap as measured: on a first application of
@@ -149,14 +152,30 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     * index's predicate for every search row, also for a number of dimensions that no row has: that reads each row's
     * vector, which is stored out of line unless it is short, under a lock that stops every writer of search rows
     * until the start's transaction ends. So the size measured is the table's with its out-of-line values and without
-    * its indexes (`pg_table_size`); 0 where no start made the table yet. Asked before the start's first migration, so
-    * a refused start has taken no table, and the size is measured before the start's locks, as
-    * [[requireEmbeddingPartIndex]] measures its heap. The index is found by its name and its validity: a valid index
-    * of the name with another definition is not detected. The name is the start's own, and the command of the
-    * refusal builds the definition a start builds ([[StoredVector.indexBuild]]). */
+    * its indexes (`pg_table_size`, which counts the index of the table's out-of-line store as well: a table without
+    * a row measures one page); 0 where the start's schema has no such table yet. The index and the table are looked
+    * for in the schema where the start makes its relations ([[indexAndSize]]).
+    *
+    * Asked twice, under the start lock both times, as [[requireEmbeddingPartIndex]] is. The first ask, before the
+    * start's first migration, refuses a start before it has taken a table: the start holds its advisory lock by
+    * then and nothing of the table, which the read of the size locks only while it reads. The second, immediately
+    * before the statement that builds the index, applies the rule to what is there then: an index dropped or left
+    * invalid, and a table grown across the bound, since the first ask refuse the start by it, and its transaction
+    * rolls back, with what its migrations did. It reads what is committed when it is made, since the phase runs at
+    * READ COMMITTED. No lock is taken for it. Every start holds the table from migration 002's `CREATE INDEX IF NOT
+    * EXISTS ch_search_fts` on in `SHARE` mode, and from migration 028's `ALTER TABLE` on exclusively, both to the end
+    * of its transaction (observed in `pg_locks` with the statements of the migration files in psql, on a database
+    * that had them, PostgreSQL 18.7): a drop of the index, a concurrent build of it and a write of a search row by
+    * another transaction can complete after the first ask only until migration 002 has its lock. Those locks, which
+    * are not the gate's, keep all three out between the second ask and the build: without them what remains there
+    * is two consecutive statements of one transaction. So the bound is of the table as the second ask measures it.
+    *
+    * The index is found by its name and its validity: a valid index of the name with another definition is not
+    * detected. The name is the start's own, and the command of the refusal builds the definition a start builds
+    * ([[StoredVector.indexBuild]]). */
   private def requireSearchIndex(c: Connection,dimensions: Int,inlineBytes: Long): Unit = {
     val name=StoredVector.index(dimensions); val build=StoredVector.indexBuild(dimensions)
-    val (index,bytes)=Sql.one(c,"SELECT coalesce((SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index WHERE indexrelid=to_regclass(?)),'missing'),coalesce(pg_table_size(to_regclass('ch_search_chunks')),0)",name)(r => (r.getString(1),r.getLong(2))).get
+    val (index,bytes)=indexAndSize(c,name,"ch_search_chunks","pg_table_size")
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
     Check(index!="invalid","migration-required",s"index $name is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY $name; $build;")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_search_chunks has $bytes bytes, more than the $inlineBytes a start builds index $name on; before starting this release, $psql $build;")
@@ -254,7 +273,9 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
     AnnotationPartials.supersededAtStart(c)
-    // Within the bound, or the index is there (requireSearchIndex, above): the build, or nothing.
+    // Again: the index can have been dropped, and the table have grown, since the first ask. Within the bound, or the
+    // index is there: the build, or nothing.
+    requireSearchIndex(c,dimensions,startupSearchIndexBytes)
     Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ${StoredVector.index(dimensions)} ${StoredVector.indexDefinition(dimensions)}")
     // The ledger of adopted manifests, before the space of the manifest is registered.
     EmbeddingLedger.record(c,identity)

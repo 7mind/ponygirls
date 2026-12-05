@@ -3,8 +3,10 @@ package chronicle
 import chronicle.api.*
 import java.sql.{Connection,DriverManager,SQLException}
 import java.util.UUID
+import java.util.concurrent.{Callable,Executors,TimeUnit}
 import ponygirls.retrieval.{AdoptedManifest,Adoption,EmbeddingManifest,ManifestEvent,ManifestSource}
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.*
 import scala.util.Using
 
 /** A start that changes the embedding space on PostgreSQL
@@ -27,15 +29,13 @@ final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(
   private val built="CREATE INDEX ch_search_hnsw_d7 ON public.ch_search_chunks USING hnsw (((l2_normalize(embedding))::halfvec(7)) halfvec_cosine_ops) WHERE (vector_dims(embedding) = 7)"
   private val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
   private def space(config: Config): String = EmbeddingSpaceDescriptor.from(config.embedding).id
-  /** The start of a process of `config` on the suite's database, on a pool of its own: it builds the vector index
-    * itself over search rows of at most `bound` bytes; every other bound is the production one. */
-  private def start(config: Config,bound: Long): Unit = {
-    val catalog=IndexProfileCatalog.current(config)
-    Using.resource(new Database(config,catalog)) { db =>
-      new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => (),Database.startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads,Database.startupEmbeddingPartIndexBytes,bound)
-        .start(ArchiveDeclaration.of(config,catalog),_ => ())
-    }
-  }
+  /** The start of a process of `config` on `db`: it builds the vector index itself over search rows of at most
+    * `bound` bytes; every other bound is the production one. */
+  private def started(db: Database,config: Config,bound: Long): Unit =
+    new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => (),Database.startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads,Database.startupEmbeddingPartIndexBytes,bound)
+      .start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
+  /** That start on the suite's database, on a pool of its own. */
+  private def start(config: Config,bound: Long): Unit = Using.resource(new Database(config,IndexProfileCatalog.current(config)))(started(_,config,bound))
   private def refused(config: Config,bound: Long): String = {
     val error=intercept[DomainError](start(config,bound))
     assertEquals(error.code,"migration-required"); error.detail
@@ -45,6 +45,11 @@ final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(
     db.transaction(c => Sql.one(c,"SELECT i.indexrelid::bigint,pg_get_indexdef(i.indexrelid),i.indisvalid FROM pg_index i WHERE i.indexrelid=to_regclass(?)",index)(r => (r.getLong(1),r.getString(2),r.getBoolean(3))))
   /** What the start measures of the search rows: the heap and the out-of-line values, without the indexes. */
   private def searchBytes(db: Database): Long = db.transaction(c => Sql.one(c,"SELECT pg_table_size('ch_search_chunks')")(_.getLong(1)).get)
+  /** The index of the suite's width in the schema where the connections of `db` make their relations: whether it is
+    * valid, and none where that schema has none. */
+  private def own(db: Database): Option[Boolean] = db.transaction(c => Sql.one(c,"SELECT i.indisvalid FROM pg_index i JOIN pg_class r ON r.oid=i.indexrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()",index)(_.getBoolean(1)))
+  /** The search rows of the schema `schema`, as the start measures them. */
+  private def searchBytes(db: Database,schema: String): Long = db.transaction(c => Sql.one(c,s"SELECT pg_table_size('$schema.ch_search_chunks')")(_.getLong(1)).get)
   /** What a refused start leaves as it was: the ledger of adopted manifests, the registered spaces and profiles, the
     * owners' targets, the records of a retargeting, and the index. */
   private def left(db: Database): (List[(String,String,Boolean)],(List[String],List[String]),List[String],Option[Int],Option[(Long,String,Boolean)]) =
@@ -124,6 +129,63 @@ final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(
     val byStart=indexed(store.db)
     assertEquals(byStart.map(found => (found._2,found._3)),byOperator.map(found => (found._2,found._3)))
     assert(byStart.map(_._1)!=byOperator.map(_._1),"the start built an index of its own")
+  }}
+
+  test("the gate looks where the start builds: an own table above the bound without its index refuses the start, naming its size, although the search path has another archive's valid index of the name behind it") { published { (store,next) =>
+    operator(store.config,build)
+    assertEquals(indexed(store.db).map(_._3),Some(true),"the other archive: its index valid")
+    val other=searchBytes(store.db)
+    Fixtures.ownSchema(next,IndexProfileCatalog.current(next)) { (schema,scoped) =>
+      // The own archive, started under the space: its table of search rows, and its index, which then goes.
+      started(scoped,next,Database.startupSearchIndexBytes)
+      assertEquals(own(scoped),Some(true))
+      scoped.transaction { c => Sql.exec(c,s"DROP INDEX $schema.$index"); () }
+      val bytes=searchBytes(scoped,schema)
+      assert(bytes>0 && bytes!=other,s"own $bytes, the other archive's $other")
+      assertEquals((own(scoped),indexed(scoped).map(_._3)),(None,Some(true)),"the name resolves to the other archive's index along the path")
+      val error=intercept[DomainError](started(scoped,next,0L))
+      assertEquals((error.code,error.detail),("migration-required",s"ch_search_chunks has $bytes bytes, more than the 0 a start builds index $index on; before starting this release, $psql $build;"))
+      assertEquals(own(scoped),None,"the refused start built nothing")
+    }
+  }}
+
+  test("the gate looks where the start builds: a fresh schema of its own starts and gets its index, although the other archive behind it on the search path has a table above the bound without its index") { published { (store,next) =>
+    val other=searchBytes(store.db)
+    Fixtures.ownSchema(next,IndexProfileCatalog.current(next)) { (schema,scoped) =>
+      assertEquals(scoped.transaction(c => Sql.one(c,"SELECT to_regclass('ch_search_chunks')='public.ch_search_chunks'::regclass")(_.getBoolean(1))),Some(true),"the name resolves to the other archive's table along the path")
+      // The other archive's table is above this bound; the table that the start makes in its own schema is within it.
+      started(scoped,next,other-1)
+      assertEquals(own(scoped),Some(true))
+      val bytes=searchBytes(scoped,schema)
+      assert(bytes<other,s"own $bytes, the other archive's $other")
+    }
+    assertEquals(indexed(store.db),None,"the other archive's table got no index")
+  }}
+
+  test("the gate is asked again before the build: an index dropped after the start's first ask refuses the start, which builds none and leaves nothing") { published { (store,next) =>
+    operator(store.config,build)
+    assertEquals(indexed(store.db).map(_._3),Some(true))
+    val before=left(store.db)
+    val pool=Executors.newSingleThreadExecutor()
+    try {
+      val starting=store.db.transaction { held =>
+        // Migration 001 asks for ch_jobs (the SHARE lock of its index) after the gate's first ask and before a
+        // migration takes ch_search_chunks (002): the start waits there, holding nothing of the table.
+        Sql.exec(held,"LOCK TABLE ch_jobs IN ACCESS EXCLUSIVE MODE")
+        val starting=pool.submit(new Callable[Either[DomainError,Unit]] { def call(): Either[DomainError,Unit] = try Right(start(next,0L)) catch { case refused: DomainError => Left(refused) } })
+        def waiting: Boolean = store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_locks WHERE relation='ch_jobs'::regclass AND NOT granted")(_.getInt(1)).get)>0
+        val guard=Deadline.now+2.minutes
+        var blocked=false
+        while(!starting.isDone && !blocked && guard.hasTimeLeft()) blocked=waiting
+        assert(blocked,"the start did not wait for ch_jobs")
+        operator(store.config,s"DROP INDEX CONCURRENTLY $index")
+        assertEquals(indexed(store.db),None,"the drop completed while the start waited")
+        starting
+      }
+      val refused=starting.get().left.toOption.getOrElse(fail("the start built the index inside its transaction, above the bound"))
+      assertEquals((refused.code,refused.detail),("migration-required",s"ch_search_chunks has ${searchBytes(store.db)} bytes, more than the 0 a start builds index $index on; before starting this release, $psql $build;"))
+      assertEquals(left(store.db),before.copy(_5=None),"the refused start left nothing, and no index")
+    } finally { pool.shutdownNow(); assert(pool.awaitTermination(30,TimeUnit.SECONDS)) }
   }}
 
   private val tables=List("ch_embedding_space_changes","ch_run_continuations")
