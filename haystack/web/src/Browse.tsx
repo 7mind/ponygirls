@@ -336,8 +336,8 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
       if (load.kind !== "append") phase.current = "settled";
       refreshing.current = false;
     } catch (err) {
-      // The session's end is the session's end whichever request its 401 answers, also one superseded meanwhile: the
-      // client reports it once (api.ts).
+      // A 401 ends the session whichever request it answers, also one superseded meanwhile: the client reports it once
+      // (api.ts).
       if (err instanceof AuthError) {
         onAuthLost();
         return;
