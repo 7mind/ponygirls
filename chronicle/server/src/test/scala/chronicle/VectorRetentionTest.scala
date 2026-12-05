@@ -157,7 +157,7 @@ private[chronicle] object VectorRetentionFixtures {
     def retire(): Unit = maintenance.retire.unsafeRunSync()
     private val maintenance=new PostgresMaintenance(db.maintenance,log.logger)
     /** The lines with which the passes named the retirements that they left queued for chunks that a staged or a
-      * published generation holds (PassageStorage.Kept.warning), in the order in which they were written. */
+      * published generation holds (PassageStorage.warn), in the order in which they were written. */
     def warnings: List[String] = log.lines.filter(_.startsWith("search row retirement left queued"))
     /** The queued retirements: generations (with whether a rebuild asked for their rows), lineages, ranges. */
     def queued: (List[(UUID,Boolean)],List[UUID],List[(UUID,Int,Int)]) = db.transaction { c =>
@@ -219,8 +219,8 @@ private[chronicle] object VectorRetentionFixtures {
   }
   def archive(run: Archive => Unit): Unit = PostgresAdapter.database(Fixtures.config())(store => run(new Archive(store)))
 
-  /** The line with which a pass names a retirement that it left queued (PassageStorage.Kept.warning): of a
-    * generation, or of a range of an origin's pieces. */
+  /** The line with which a pass names a retirement that it left queued (PassageStorage.warn): of a generation, or of
+    * a range of an origin's pieces. */
   def leftQueued(generation: UUID,chunks: Int): String =
     s"search row retirement left queued: it names chunks that a staged or a published generation holds generation=$generation chunks=$chunks"
   def leftQueued(origin: UUID,lo: Int,hi: Int,chunks: Int): String =
@@ -720,7 +720,7 @@ final class VectorRetentionTest extends munit.FunSuite {
       try intercept[java.sql.SQLException](Using.resource(c.createStatement())(_.execute(sql))).getSQLState finally c.rollback(point)
     }
     f.db.transaction { unit =>
-      assertEquals(PassageStorage.retireStep(unit,origin,PassageStorage.Retirement.start),PassageStorage.Step(Option.empty[PassageStorage.Retirement],Some(PassageStorage.Kept(s"generation=$origin",3L))))
+      assertEquals(PassageStorage.retireStep(unit,origin,PassageStorage.Retirement.start),PassageStorage.Step(Option.empty[PassageStorage.Retirement],Some(PassageStorage.Kept(origin,None,3L))))
       assertEquals(VectorRetentionFixtures.chunks(unit,origin),before.map(row => if(held(row.id)) row else row.unserved))
       OwnedDatabase.connected(f.config) { other =>
         other.setAutoCommit(false)

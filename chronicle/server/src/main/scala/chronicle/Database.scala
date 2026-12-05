@@ -919,7 +919,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * PostgresMaintenance.partsPerStatement parts, each a transaction of its own, until one removes fewer. Of the claim's
     * run alone: the parts of the source's other ended runs are the maintenance's, which paces them. */
   def retire(claim: Claim): Unit = {
-    def warn(kept: Option[PassageStorage.Kept]): Unit = kept.foreach { value => val line=value.warning; logger.warn(s"$line jobId=${claim.jobId}") }
+    def warn(kept: Option[PassageStorage.Kept]): Unit = kept.foreach(PassageStorage.warn(logger,_,Some(claim.jobId)))
     db.transaction(c => PassageStorage.retiringLineages(c,Some(claim.sessionId))).foreach(PassageStorage.retireLineage(db.maintenance,_))
     db.transaction(c => PassageStorage.retiring(c,Some(claim.sessionId))).foreach(generation => warn(PassageStorage.retire(db.maintenance,generation)))
     db.transaction(c => PassageStorage.retiringRanges(c,Some(claim.sessionId))).foreach((origin,lo) => warn(PassageStorage.retireRange(db.maintenance,origin,lo)))

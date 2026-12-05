@@ -986,7 +986,8 @@ run can still present a claim.
 
   The first is of a row of `ch_generation_retirements` (`generation`), the second of a row of
   `ch_search_retirements` (`origin`, `piece_lo`, `piece_hi`); the worker's retirement after a switch adds
-  ` jobId=<id>`. `<n>` is the number of such chunks in the unit that met them, at most 1,250, not in the whole
+  ` jobId=<id>`. (The server's log prints each value after its field's name, as in its other lines:
+  `generation=generation=<id> chunks=chunks=<n>`.) `<n>` is the number of such chunks in the unit that met them, at most 1,250, not in the whole
   generation or range: every call ends at that unit, so what lies behind it is not retired while the row is as it
   is. The maintenance pass logs the line again every 60 s for as long as the row is there. The pass does not fail
   for it: its other retirements and its other steps run, and each pass reads the retirement's chunks up to that

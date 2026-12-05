@@ -82,7 +82,7 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     * another transaction held) stays queued, and the next pass takes it up from its row. So does one whose unit met
     * chunks that a staged or a published generation holds (`PassageStorage.unserve`): no writer of this release queues
     * such a retirement, the unit changed nothing of those chunks, and the pass says so in one warning line for the
-    * retirement (`PassageStorage.Kept.warning`: its key and the number of the chunks that the unit met) and goes on
+    * retirement (`PassageStorage.warn`: its key and the number of the chunks that the unit met) and goes on
     * to the next. The line comes again with every pass until the queued row is looked at. Then the
     * embedding parts of ended runs, whichever way their runs ended. */
   def retire: IO[Unit] =
@@ -90,7 +90,7 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
       transaction(PassageStorage.retiring(_,None)).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.retire(db,generation)).flatMap(warn))) *>
       transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)).flatMap(warn))) *>
       removeEndedParts
-  private def warn(kept: Option[PassageStorage.Kept]): IO[Unit] = kept.traverse_ { value => val line=value.warning; IO(logger.warn(s"$line")) }
+  private def warn(kept: Option[PassageStorage.Kept]): IO[Unit] = kept.traverse_(value => IO(PassageStorage.warn(logger,value,None)))
   /** The embedding parts of every ended run, the last work of a pass's last step (a failure of it keeps no other step
     * from running): removal units (`IndexCheckpoints.removeEnded`) one after another, at most `statementsPerPass` of
     * them, until one removes fewer parts than `partsPerStatement` (none are left, or it passed some over); the next
