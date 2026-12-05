@@ -19,7 +19,12 @@ import scala.concurrent.duration.*
   * through the hook the storage is built with ([[HeldSteps]]) where a case places something between a pull's answer
   * and its step; what falls inside a step is the engine's to show, by its own fixtures: a second engine over the
   * database, the server killed around the step's block, the engine's queue of units that may write full. The cases
-  * that the store that writes later and this storage have in common are `blabber.storage.ClickHouseHeldPullSuite`. */
+  * that the store that writes later and this storage have in common are `blabber.storage.ClickHouseHeldPullSuite`.
+  *
+  * The last cases are of the order of one participant's pulls ([[PullSteps]], "One participant's pulls"; owner
+  * decision Q405). There nothing holds the steps: an earlier pull's read is held, by a judgement at which its unit
+  * that only reads stays open or by a unit of the case's own in the engine's one place for such units, and what a
+  * case waits for is a state of the storage ([[ClickHouseBlabberStorage.pullsLined]]). */
 final class ClickHousePullSuite extends PullFixture {
   override protected def bound: FiniteDuration = ClickHouseAdapter.bound
   private val later = Start.plusSeconds(60)
@@ -589,6 +594,250 @@ final class ClickHousePullSuite extends PullFixture {
         many <- stepped(rooms)
         // Four rows a session where each is of another room: 64 sessions are 256 keys.
         _ = assertEquals(many, (Vector(64, 1), twoSteps, 65L, 2L))
+      } yield ()
+    })
+  }
+
+  // The order of one participant's pulls. Nothing holds the steps in these cases: a pull that has joined the queue
+  // is written and answered, so one that is not answered while an earlier pull of its participant reads is held by
+  // that pull alone.
+
+  /** A judgement at which a pull's unit that only reads stays open until the case lets it go on. */
+  private def heldAt(gate: Gate): CallerStanding => Unit = _ => gate.pass()
+  /** A pull that was started: its fiber, and whether it has been answered or failed by now. */
+  private final class Started(val fiber: cats.effect.FiberIO[Either[Throwable, Option[Pending]]], val ended: IO[Boolean])
+  private def started(pulling: IO[Option[Pending]]): IO[Started] =
+    IO.ref(false).flatMap(ended => (pulling.attempt <* ended.set(true)).start.map(new Started(_, ended.get)))
+  /** Waits until a pull that was made while an earlier pull of its participant reads has read its own answer: it
+    * then waits in its line, the one pull there whose answer is read; or, where nothing kept it there, it has been
+    * answered, which the case that expects it to wait then finds. */
+  private def hasRead(storage: ClickHouseBlabberStorage, pull: Started): IO[Unit] =
+    eventually("the later pull has read its answer")((storage.pullsLined, pull.ended).mapN((lined, ended) => lined == (1, 1) || ended))
+  /** Whether the fiber has ended, asked for no longer than a state that the system reaches by itself is. */
+  private def ended(fiber: cats.effect.FiberIO[?]): IO[Boolean] = fiber.join.as(true).timeoutTo(100.millis, IO.pure(false))
+  /** Asks for the cancellation of `fiber` and ends when it is asked for; the fiber it ends with waits for the
+    * cancelled fiber's end. Whoever calls a fiber's `cancel` returns only when that fiber has ended, and a pull
+    * that is cancelled while its unit waits for a reader's place ends only when the engine's admission gives it the
+    * place (the shared runtime's `Admission`): a case that has the place given must know that the cancellation is
+    * asked for by then, and cannot wait for the call to return. A fiber's `cancel` marks the fiber as cancelled in
+    * its first step and waits for the fiber's end in its second, the first that is asynchronous (cats-effect 3.7.1,
+    * `IOFiber`); `syncStep` runs an effect here and now as far as its first asynchronous step. Were that otherwise
+    * in another version, the case that uses this would find the cancelled pull's caller judged. */
+  private def cancelling(fiber: cats.effect.FiberIO[?]): IO[cats.effect.FiberIO[Unit]] =
+    IO(fiber.cancel.syncStep(Int.MaxValue).unsafeRunSync()).flatMap(_.fold(identity, IO.pure).start)
+
+  test("two pulls of one participant that overlap, the earlier one's read still open when the later one has read its answer: the later pull waits in its participant's line, outside the queue, and is neither written nor answered although nothing holds the steps; when the earlier read ends, the two join the queue in the order in which they reached the storage and one step writes them so: the later pull's sight and activity stand over the earlier one's") {
+    run(one().use { f => import f.*
+      val gate = new Gate
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        _ <- (1 to 3).toList.traverse_(n => post(store, alice, s"message $n"))
+        before <- (recorded(store, bob.id), steps.steps, written(database, "blabber.seen")).tupled
+        earlier <- store.pull(asked(bob, after = 3, at = Start.plusSeconds(30), activity = Some(Activity.Busy)), heldAt(gate)).attempt.start
+        _ <- awaited(gate.opened)
+        later <- started(pull(store, bob, after = 1, at = Start.plusSeconds(10), activity = Some(Activity.Idle)))
+        _ <- hasRead(storage, later)
+        held <- (later.ended, storage.pullsLined, steps.waiting, steps.steps, recorded(store, bob.id), written(database, "blabber.seen")).tupled
+        _ = assertEquals(held, (false, (1, 1), 0, before._2, before._1, before._3))
+        _ <- IO(gate.go.countDown())
+        answers <- List(earlier, later.fiber).traverse(outcome)
+        after <- (recorded(store, bob.id), steps.steps, written(database, "blabber.seen"), storage.pullsLined).tupled
+        _ = assertEquals(answers.map(_.map(_.map(pending => (pending.head, pending.messages.map(_.seq))))), List(Right(Some((3, Vector.empty))), Right(Some((3, Vector(2, 3))))))
+        // One step took both, the earlier first: one version of the acknowledged state in one block, with the
+        // earlier pull's sequence and, over its sight and its activity, the later pull's.
+        _ = assertEquals(after, ((3, Some(Start.plusSeconds(10)), Activity.Idle, true), before._2 :+ 2, (before._3._1 + 1, before._3._2 + 1), (0, 0)))
+      } yield ()
+    })
+  }
+
+  test("an earlier pull that answers empty lets the later pull of its participant go: it read a state in which the session had no participant, and its unit is still open when the session has attached and the later pull has read its answer, which waits in the line meanwhile; when the earlier pull has ended, empty, the later one joins the queue and is answered, and its report stands") {
+    run(one().use { f => import f.*
+      val gate = new Gate
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        _ <- post(store, alice, "one")
+        before <- steps.steps
+        // The session has no participant yet: the earlier pull reads that state, and answers empty when it goes on.
+        earlier <- store.pull(SessionPull(MainRoom, "bob", "pi:b1", 0, 50, Start.plusSeconds(30), Some(Activity.Busy)), heldAt(gate)).attempt.start
+        _ <- awaited(gate.opened)
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        later <- started(pull(store, bob, after = 1, at = Start.plusSeconds(10), activity = Some(Activity.Idle)))
+        _ <- hasRead(storage, later)
+        held <- (later.ended, storage.pullsLined, steps.waiting).tupled
+        _ = assertEquals(held, (false, (1, 1), 0))
+        _ <- IO(gate.go.countDown())
+        answers <- (outcome(earlier), outcome(later.fiber)).tupled
+        after <- (recorded(store, bob.id), steps.steps, storage.pullsLined).tupled
+        _ = assertEquals((answers._1, answers._2.map(_.map(_.head)), after),
+          (Right(Option.empty[Pending]), Right(Some(1)), ((1, Some(Start.plusSeconds(10)), Activity.Idle, true), before :+ 1, (0, 0))))
+      } yield ()
+    })
+  }
+
+  test("an earlier pull that fails lets the later pull of its participant go: its judgement throws when its unit, open while the later pull has read its answer and waits in the line, goes on; when the earlier pull has failed with that, the later one joins the queue and is answered, and its report stands; nothing of the earlier pull exists") {
+    run(one().use { f => import f.*
+      val gate = new Gate
+      val refused = new IllegalStateException("the caller of the earlier pull stands no longer")
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        _ <- post(store, alice, "one") *> post(store, alice, "two")
+        before <- steps.steps
+        earlier <- store.pull(asked(bob, after = 2, at = Start.plusSeconds(30), activity = Some(Activity.Busy)), _ => { gate.pass(); throw refused }).attempt.start
+        _ <- awaited(gate.opened)
+        later <- started(pull(store, bob, after = 1, at = Start.plusSeconds(10), activity = Some(Activity.Idle)))
+        _ <- hasRead(storage, later)
+        held <- (later.ended, storage.pullsLined, steps.waiting).tupled
+        _ = assertEquals(held, (false, (1, 1), 0))
+        _ <- IO(gate.go.countDown())
+        answers <- (outcome(earlier), outcome(later.fiber)).tupled
+        after <- (recorded(store, bob.id), steps.steps, storage.pullsLined).tupled
+        // The earlier pull's cursor, 2, is acknowledged nowhere, and its activity is not the participant's.
+        _ = assertEquals((answers._1.left.toOption, answers._2.map(_.map(_.messages.map(_.seq))), after),
+          (Option[Throwable](refused), Right(Some(Vector(2))), ((1, Some(Start.plusSeconds(10)), Activity.Idle, true), before :+ 1, (0, 0))))
+      } yield ()
+    })
+  }
+
+  test("an earlier pull that is cancelled while it reads lets the later pull of its participant go: cancelled while its unit waits for the engine's one reader's place, it ends when that place is given to it, its caller never judged, and stands in its line no longer; the later pull, admitted behind it, then reads, joins the queue and is answered, and its report stands; nothing of the earlier pull exists") {
+    run(one(engine = config => config.copy(readers = AdmissionConfig(1, 64, 30.seconds))).use { f => import f.*
+      val (gate, judged) = (new Gate, new AtomicInteger(0))
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        _ <- post(store, alice, "one") *> post(store, alice, "two")
+        before <- steps.steps
+        // The engine's one place for a unit that only reads is held, by a unit of the case's own.
+        holding <- engine.read(_ => gate.pass()).start
+        _ <- awaited(gate.opened)
+        earlier <- store.pull(asked(bob, after = 2, at = Start.plusSeconds(30), activity = Some(Activity.Busy)), _ => { judged.incrementAndGet(); () }).start
+        _ <- eventually("the earlier pull is admitted and stands in its line")(storage.pullsLined.map(_ == (1, 0)))
+        later <- pull(store, bob, after = 1, at = Start.plusSeconds(10), activity = Some(Activity.Idle)).attempt.start
+        _ <- eventually("the later pull is admitted and stands behind it")(storage.pullsLined.map(_ == (2, 0)))
+        canceller <- cancelling(earlier)
+        _ <- IO(gate.go.countDown()) *> holding.joinWithNever
+        _ <- eventually("whoever cancelled the earlier pull has returned")(ended(canceller))
+        cancelled <- earlier.join.map(_.isCanceled)
+        answer <- outcome(later)
+        after <- (recorded(store, bob.id), steps.steps, storage.pullsLined).tupled
+        // The earlier pull's cursor, 2, is acknowledged nowhere, and its activity is not the participant's.
+        _ = assertEquals((cancelled, judged.get, answer.map(_.map(_.messages.map(_.seq))), after),
+          (true, 0, Right(Some(Vector(2))), ((1, Some(Start.plusSeconds(10)), Activity.Idle, true), before :+ 1, (0, 0))))
+      } yield ()
+    })
+  }
+
+  test("a pull that is cancelled while it waits in its line for an earlier pull of its participant leaves nothing: whoever cancelled it has returned while the earlier pull reads still, the pull stands in the line no longer, and nothing of it is written, then or later; a third pull of the participant, made afterwards, waits for the earlier pull alone, and when that one's read ends one step writes the two, in their order, as if the cancelled pull had never come") {
+    run(one().use { f => import f.*
+      val gate = new Gate
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        _ <- (1 to 3).toList.traverse_(n => post(store, alice, s"message $n"))
+        before <- (recorded(store, bob.id), steps.steps, written(database, "blabber.seen")).tupled
+        earlier <- store.pull(asked(bob, after = 1, at = Start.plusSeconds(30), activity = Some(Activity.Busy)), heldAt(gate)).attempt.start
+        _ <- awaited(gate.opened)
+        // No other pull of the case has its cursor, 3, or its activity: what it wrote would show.
+        waiting <- started(pull(store, bob, after = 3, at = Start.plusSeconds(20), activity = Some(Activity.Idle)))
+        _ <- hasRead(storage, waiting)
+        canceller <- waiting.fiber.cancel.start
+        _ <- eventually("whoever cancelled the waiting pull has returned")(ended(canceller))
+        left <- (waiting.fiber.join.map(_.isCanceled), storage.pullsLined, recorded(store, bob.id)).tupled
+        third <- started(pull(store, bob, after = 2, at = Start.plusSeconds(10)))
+        _ <- hasRead(storage, third)
+        held <- (third.ended, storage.pullsLined, steps.waiting, steps.steps).tupled
+        _ = assertEquals((left, held), ((true, (1, 0), before._1), (false, (1, 1), 0, before._2)))
+        _ <- IO(gate.go.countDown())
+        answers <- List(earlier, third.fiber).traverse(outcome)
+        after <- (recorded(store, bob.id), steps.steps, written(database, "blabber.seen"), storage.pullsLined).tupled
+        _ = assertEquals(answers.map(_.map(_.map(_.messages.map(_.seq)))), List(Right(Some(Vector(2, 3))), Right(Some(Vector(3)))))
+        // The sequence is the third pull's and the activity the earlier one's, which the third, giving none, left:
+        // one version of the acknowledged state in one block, by one step of two pulls.
+        _ = assertEquals(after, ((2, Some(Start.plusSeconds(10)), Activity.Busy, true), before._2 :+ 2, (before._3._1 + 1, before._3._2 + 1), (0, 0)))
+      } yield ()
+    })
+  }
+
+  test("the order is each participant's own: while a pull's read is open, a pull of another session of the same account in the room and a pull of another account's session are each read, written by a step and answered, and their reports are read at once; nothing of the pull that reads still is written meanwhile, and it is answered when its read ends") {
+    run(one().use { f => import f.*
+      val gate = new Gate
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        second <- agent(store, "bob", "pi:b2", "second")
+        carol <- agent(store, "carol", "pi:c1", "worker")
+        _ <- post(store, alice, "one")
+        before <- (recorded(store, bob.id), steps.steps).tupled
+        open <- store.pull(asked(bob, after = 1, at = Start.plusSeconds(30), activity = Some(Activity.Busy)), heldAt(gate)).attempt.start
+        _ <- awaited(gate.opened)
+        // One after the other, so that each has a step of its own.
+        others <- List(second, carol).traverse { of => for {
+          made <- started(pull(store, of, after = 1, at = later, activity = Some(Activity.Idle)))
+          _ <- eventually(s"the pull of ${of.handle.text} has read its answer")((made.ended, storage.pullsLined).mapN((ended, lined) => ended || lined._2 > 0))
+          now <- (made.ended, storage.pullsLined).tupled
+          _ = assertEquals(now, (true, (1, 0)), s"the pull of ${of.handle.text} is answered while the read of bob/reviewer's pull is open")
+          answer <- outcome(made.fiber)
+          seen <- recorded(store, of.id)
+        } yield (answer.map(_.map(_.head)), seen) }
+        held <- (recorded(store, bob.id), steps.steps).tupled
+        _ = assertEquals((others, held), (List.fill(2)((Right(Some(1)), (1, Some(later), Activity.Idle, true))), (before._1, before._2 ++ Vector(1, 1))))
+        _ <- IO(gate.go.countDown())
+        answer <- outcome(open)
+        after <- (recorded(store, bob.id), steps.steps, storage.pullsLined).tupled
+        _ = assertEquals((answer.map(_.map(_.head)), after), (Right(Some(1)), ((1, Some(Start.plusSeconds(30)), Activity.Busy, true), before._2 ++ Vector(1, 1, 1), (0, 0))))
+      } yield ()
+    })
+  }
+
+  test("three pulls of one participant that overlap, each admitted while the one before it reads, their reads ending in the reverse of that order: the third and then the second wait in the line with their answers, and nothing of them is written or answered; when the first read ends, one step writes the three in the order in which they reached the storage: the largest sequence, the activity of the second, which the third, giving none, left, and the sight of the third") {
+    run(one().use { f => import f.*
+      val gates = Vector.fill(3)(new Gate)
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        _ <- (1 to 3).toList.traverse_(n => post(store, alice, s"message $n"))
+        before <- (recorded(store, bob.id), steps.steps, written(database, "blabber.seen")).tupled
+        // Each is made when the one before it is in its read, where its caller is judged, and stays there.
+        first <- store.pull(asked(bob, after = 1, at = Start.plusSeconds(30), activity = Some(Activity.Busy)), heldAt(gates(0))).attempt.start <* awaited(gates(0).opened)
+        second <- started(store.pull(asked(bob, after = 3, at = Start.plusSeconds(20), activity = Some(Activity.Idle)), heldAt(gates(1)))) <* awaited(gates(1).opened)
+        third <- started(store.pull(asked(bob, after = 2, at = Start.plusSeconds(10)), heldAt(gates(2)))) <* awaited(gates(2).opened)
+        _ <- IO(gates(2).go.countDown()) *> eventually("the third pull has read its answer")((storage.pullsLined, third.ended).mapN((lined, ended) => lined == (2, 1) || ended))
+        _ <- IO(gates(1).go.countDown()) *> eventually("the second pull has read its answer")((storage.pullsLined, second.ended).mapN((lined, ended) => lined == (1, 2) || ended))
+        held <- (List(second, third).traverse(_.ended), storage.pullsLined, steps.waiting, steps.steps, recorded(store, bob.id)).tupled
+        _ = assertEquals(held, (List(false, false), (1, 2), 0, before._2, before._1))
+        _ <- IO(gates(0).go.countDown())
+        answers <- List(first, second.fiber, third.fiber).traverse(outcome)
+        after <- (recorded(store, bob.id), steps.steps, written(database, "blabber.seen"), storage.pullsLined).tupled
+        _ = assertEquals(answers.map(_.map(_.map(_.messages.map(_.seq)))), List(Right(Some(Vector(2, 3))), Right(Some(Vector.empty)), Right(Some(Vector(3)))))
+        // Of the six orders in which a step could write the three, this is the one that leaves these two values.
+        _ = assertEquals(after, ((3, Some(Start.plusSeconds(10)), Activity.Idle, true), before._2 :+ 3, (before._3._1 + 1, before._3._2 + 1), (0, 0)))
+      } yield ()
+    })
+  }
+
+  test("what a pull holds while it waits in its line: its place among the pulls the storage holds, and no place of the engine: with two pulls held at once and two places for units that only read, while the earlier pull reads and the later one waits behind it a pull of another participant fails admission-full before it reads, its caller not judged, and a unit that only reads has the second reader's place at once; when the two are answered a pull is admitted again") {
+    run(one(admissions = ClickHouseAdapter.Admissions.copy(pulls = 2), engine = config => config.copy(readers = AdmissionConfig(2, 64, 30.seconds))).use { f => import f.*
+      val (gate, judged) = (new Gate, new AtomicInteger(0))
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        carol <- agent(store, "carol", "pi:c1", "worker")
+        _ <- post(store, alice, "one")
+        before <- (recorded(store, bob.id), recorded(store, carol.id)).tupled
+        earlier <- store.pull(asked(bob, after = 1, at = Start.plusSeconds(30), activity = Some(Activity.Busy)), heldAt(gate)).attempt.start
+        _ <- awaited(gate.opened)
+        waiting <- started(pull(store, bob, after = 1, at = Start.plusSeconds(10)))
+        _ <- hasRead(storage, waiting)
+        beyond <- store.pull(asked(carol, after = 1, at = later, activity = Some(Activity.Busy)), _ => { judged.incrementAndGet(); () }).attempt
+        // The earlier pull's unit has one of the two readers' places; this unit has the other.
+        read <- (recorded(store, bob.id), recorded(store, carol.id)).tupled
+        held <- (waiting.ended, storage.pullsLined, steps.waiting).tupled
+        _ = assertEquals((beyond.left.toOption, judged.get, read, held), (Option[Throwable](RuntimeFailure("admission-full")), 0, before, (false, (1, 1), 0)))
+        _ <- IO(gate.go.countDown())
+        answers <- List(earlier, waiting.fiber).traverse(outcome)
+        made <- pull(store, carol, after = 1, at = later)
+        _ = assertEquals((answers.map(_.map(_.map(_.head))), made.map(_.head)), (List(Right(Some(1)), Right(Some(1))), Some(1)))
       } yield ()
     })
   }
