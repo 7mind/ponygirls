@@ -15,9 +15,10 @@ final class EmbeddingHoldTest extends munit.FunSuite {
   private val oneLane: Config => Config = config => config.copy(indexing=config.indexing.copy(annotationSessions=1))
   private def total(found: Either[Failure,SearchResult]): Either[(String,String),Int] = found.map(_.total).left.map(failure => (failure.code,failure.message))
   private def complete(store: PostgresStore,id: UUID): Unit = awaited(s"the job is indexed: ${job(store.db,id)}")(job(store.db,id)._1=="Complete")
-  private val held=Left(("unavailable","semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected"))
+  private val held=Left(("embedding-held","semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected"))
+  private val stampRefused=Left(("unavailable","semantic and hybrid search failed: an answer of the embedding service does not carry the stamp of the model the index was built with; word search is not affected"))
 
-  test("while the service reports another manifest: no embedding request for indexing or for a query, no claim and no job change, the job in flight charged once, semantic search unavailable, lexical search and stored vectors untouched; the service back, both work again without a restart") {
+  test("while the service reports another manifest: no embedding request for indexing or for a query, no claim and no job change, the job in flight charged once, semantic and hybrid search answered embedding-held, lexical search and stored vectors untouched; the service back, both work again without a restart") {
     scenario(oneLane) { (config,store,stub) =>
       withoutLedger(store.db)
       val bound=manifest(config); val other=manifest(revised(config,"other-"+UUID.randomUUID()))
@@ -61,7 +62,7 @@ final class EmbeddingHoldTest extends munit.FunSuite {
       }
     }
   }
-  test("an answer that does not carry the bound manifest's stamp gives no vector, for an indexing batch and for a query; outside a hold the refusal is the charged failure it is, and the lanes keep claiming") {
+  test("an answer that does not carry the bound manifest's stamp gives no vector, for an indexing batch and for a query; outside a hold the refusal is the charged failure it is, the lanes keep claiming, and a search is unavailable with the stamp's sentence, never the hold's") {
     scenario(oneLane) { (config,store,stub) =>
       withoutLedger(store.db)
       val bound=manifest(config); stub.serve(bound)
@@ -80,7 +81,7 @@ final class EmbeddingHoldTest extends munit.FunSuite {
           assertEquals(vectors(store.db),published,"nothing of the refused answers is stored")
           assertEquals(store.db.transaction(c => Sql.one(c,"SELECT published IS NULL FROM ch_sources WHERE id=?",unstamped.sessionId)(_.getBoolean(1))),Some(true))
           val before=stub.embeddingCalls.get
-          List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(total(server.search(token,"archive",mode)),held,mode.toString))
+          List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(total(server.search(token,"archive",mode)),stampRefused,mode.toString))
           assertEquals(stub.embeddingCalls.get-before,2,"each query's request reached the service, and its answer was refused")
           assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
         }
@@ -114,7 +115,7 @@ final class EmbeddingHoldTest extends munit.FunSuite {
       }
     }
   }
-  test("a process that serves without workers holds too: while the service reports another manifest its semantic and hybrid searches are unavailable, its lexical search answers and it sends no embedding request; another process's start adopts that manifest beside it, and its answers stay as they are until it is started again") {
+  test("a process that serves without workers holds too: while the service reports another manifest its semantic and hybrid searches are answered embedding-held, its lexical search answers and it sends no embedding request; another process's start adopts that manifest beside it, and its answers stay as they are until it is started again") {
     scenario(oneLane) { (config,store,stub) =>
       withoutLedger(store.db)
       val bound=manifest(config); val next=revised(config,"other-"+UUID.randomUUID()); val other=manifest(next)
