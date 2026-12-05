@@ -1,7 +1,7 @@
 /** Behavioral-Active × Blackbox × Atomic; what the overview reads from its entries and how one entry's failure stays its own. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EMPTY_TEXT, FAILED_STATE, overviewText, readRows, stateCounts } from "../src/overview.ts";
+import { EMPTY_TEXT, FAILED_STATE, overviewText, readRows, rowActions, stateCounts } from "../src/overview.ts";
 import { ENTRIES, board, entry } from "./fixtures.ts";
 import { PONY_ORDER } from "@ponygirls/pi-ui";
 
@@ -21,6 +21,19 @@ test("a summary that throws is that entry's failed row with the reason; the othe
     facts: [[{ label: "Error", value: [{ text: "Inbox unavailable: database is locked", state: "error" }] }]] });
   assert.deepEqual(rows.map((row) => row.summary.state.state), ["attention", "error", "ok", "ok", "settled"]);
   assert.equal(rows[1]!.entry.actions.length, 2, "the failed entry keeps its actions");
+});
+
+test("a row's actions are those its summary carries, and the entry's own when it carries none or failed", () => {
+  const state = board();
+  const now = [{ key: "p", label: "pause automation", command: "inbox pause" }];
+  state.summaries.inbox = { state: { text: "automation on", state: "ok" }, facts: [], actions: now };
+  state.summaries.cuckoo = new Error("record unreadable");
+  state.summaries.fast = { state: { text: "off · global", state: "settled" }, facts: [], actions: [] };
+  const [agents, inbox, cuckoo, , fast] = readRows(ENTRIES, state);
+  assert.deepEqual(rowActions(agents!), ENTRIES[0]!.actions);
+  assert.deepEqual(rowActions(inbox!), now);
+  assert.deepEqual(rowActions(cuckoo!), ENTRIES[2]!.actions);
+  assert.deepEqual(rowActions(fast!), [], "a summary may say that no action applies now");
 });
 
 test("a malformed summary and a throw without a displayable message are failed rows too", () => {
