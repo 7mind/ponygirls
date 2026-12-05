@@ -63,7 +63,7 @@ object ClickHouseFailure {
       * than twice the stale bound of the `control` the engine verified where it started ([[Collector]]).
       * Told by the pass, before it records a floor.
       *
-      * Nothing was written by the unit that is told so. Waiting does not change it: the store, the release or the
+      * No block of a unit that is told so was written. Waiting does not change it: the store, the release or the
       * configuration is the wrong one, and a start that meets it ends. A running service that meets it is not
       * stopped by the engine: [[ClickHouseEngine.faulted]] does not end and its reads go on, while its writes of
       * the two kinds above are refused, until the release that keeps the store's layout replaces it. */
@@ -82,7 +82,7 @@ object ClickHouseFailure {
     *  - `ConflictWithWriter` when another commit follows the head the unit read (5.2 step 4, 5.4): the server's
     *    check of the head refused the unit's block, or another commit holds the slot the unit needed. Run again,
     *    it reads the new head;
-    *  - `UnitTooLong` when the unit is refused as too old to go on, by time or by a recorded floor above its head:
+    *  - `UnitTooLong` when the unit is refused by time or by a recorded floor above its head:
     *    here before its block was sent, by the server's `not_stale` constraint (after a commit in doubt: once the
     *    slot is decided against it), or at a read, as [[ReadView]] says;
     *  - `UnitTooLarge` when the unit's block would exceed the rows or the bytes one block may have (5.2 step 3), or
