@@ -4374,7 +4374,9 @@ difference that the port allows):
   beside the heads' own while the owner's indexing is on; the read is refused `unavailable` while a publication of
   the reader's corpus is not in a current format, and ends with the indexing epoch read again, as PostgreSQL's.
   The published tags are filtered by the prefix's fold, bounded and ordered by one statement of the server; the
-  heads' own values stay evaluated in the process, as slice A4a left them for A4c.
+  heads' own values stay evaluated in the process, as slice A4a left them for A4c. The heads' side is as A4a built it
+  (`ChronicleHints.heads`, unchanged since this slice's base and the same for every field of the archive): in the
+  process, until A4c (the integrator's ruling 10).
 
 ### 17.3 Where the design and the code differed
 
@@ -4598,6 +4600,9 @@ floats of the query.
 - **The tags' bound** (ruling 4): a bound of the store's own on a generation's distinct tags, refused with a state
   of its own before the fold, or a fold in several units. Until then a generation beyond the block's bytes cannot
   be published and its job fails at every switch (17.8).
+- **A4c, the hints over the heads.** For every field of the archive, the tag fields among them, the hints read the
+  reader's every head into the process (`ChronicleHints.heads`, slice A4a's); to bound it the heads' tags have to be
+  stored with their folds (17.12; ruling 10).
 - **The owner's Q-C6 to Q-C8**, with the README's figures; and a measurement at a size where the pieces are many
   granules, which the two sizes measured are not.
 - **No migration** from layout 5 is built or owed (ruling 2): no configuration selects this store, and a store of
@@ -4660,7 +4665,10 @@ Built, each with a case that failed first on the unchanged source (`round-3/runs
   it now and then answer the empty corpus; 17.1's sentence of the scope holds of this store there too. Case:
   `ClickHouseSearchTest`, "a scope is bounded for an enabled reader whose indexing is off…"; mutations m18, m19.
 - **"Publications in that queue"** (`b2f66e805`, text: ruling 7): every figure is of one named run with the rows of
-  the search (tree `56a0e7542`, the engine of the base, load 69 to 74).
+  the search (tree `56a0e7542`, the engine of the base, load 69 to 74). The two comparisons that it still carried,
+  with runs that the kept evidence does not name (the earlier engine's figures; the renewals alone), were removed
+  after the second review (ruling 11): the paragraph quotes that one run and the design's assumption, and nothing
+  else.
 
 **Not built, and why** (ruling 8: its correction crosses a limit): *the archive's tag hints materialize every head*.
 It is true of the code: for `Tag` and `Tags` of the archive, as for every other field of the archive since slice
@@ -4673,7 +4681,7 @@ stored under the owner, by the ingest that switches a head. That is a stored row
 wider `ch.srcby`: the existing cases that pin an ingest's block change their assertions
 (`ClickHouseIngestTest.scala:112` and `:359`), which ruling 8 excludes, and `ch.srcby` is the archive index's row
 (A4b-2). Until it is built the read's heap grows with the reader's sources for every field of the archive, the tag
-fields among them: it belongs with the archive index's head rows (A4b-2) or the hints' slice (A4c).
+fields among them: it goes to A4c, with the store's read budget (the integrator's ruling 10; 17.9).
 
 Advisories taken as text: the reads by key of an admitted read are the engine's and are not ended after 5 seconds
 (README, `SearchPorts`' Scaladoc); the README's paragraph of the layout says what 6 changed; 17.8's two lines moved
