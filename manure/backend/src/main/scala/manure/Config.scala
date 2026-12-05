@@ -200,6 +200,7 @@ object Config:
     def poolKey(key: String): Option[Int] = b.get[Option[Int]](key).getOrElse(throw DomainError("bad-envelope"))
     val pool = JdbcPoolSizing.partitioned(database.limits,poolKey("requestConnections"),poolKey("backgroundConnections"),0).getOrElse(throw DomainError("bad-envelope"))
     val embedding = c.get[Option[Json]]("embedding").getOrElse(throw DomainError("bad-envelope")).map { value =>
+      Require(value.isObject, "bad-envelope")
       val e = value.hcursor
       // A key is stated when the block holds it with a value: absent and null are the same, as for `embedding` itself.
       def stated(key: String): Boolean = e.downField(key).focus.exists(!_.isNull)

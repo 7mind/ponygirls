@@ -8,6 +8,7 @@ import manure.{api => wire}
 import munit.FunSuite
 import ponygirls.retrieval.*
 import ponygirls.runtime.JdbcDatabase
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.concurrent.duration.*
 
 /** The embedding identity of the started service, on either store: `Main.resources`' start on PostgreSQL (the
@@ -405,6 +406,30 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
         assertEquals(untouched,(0,true,Vector.empty))
       }
     yield () }
+  }}
+
+  test("a start that meets a failure of the store at a unit of the manifests' ledger ends with the stage and the failure's code: after a refused unit nothing is adopted, and an adoption whose answer was lost is the one the next start keeps") { scene { sc =>
+    val first = manifest("v1",3)
+    val faults = new StoreFaults
+    ControlledEmbedding.serving(first).use { service => val config = sc.reported(service)
+      /** A start whose unit of the ledger after `skip` others fails with `cause` at `point`: the line it ends with. */
+      def failing(skip: Int,cause: StorageFailure,point: FaultPoint): IO[Unit] =
+        faults.fail("manifests",cause,point,skip) *>
+          sc.deployment.store.startOver(config,s => StartStores(s.metadata,faults.search(s.search),s.binding),_ => IO.unit).use(_ => IO.unit).attempt.map { result =>
+            val code = cause.failureClass.code
+            assertEquals(refusal(result),Some(s"""manure failure stage=embedding code=$code error=StorageFailure message="$code""""))
+          }
+      for
+        // The unit that reads the adoption made last, then the unit that records an adoption: every class at each.
+        _ <- List(0,1).traverse_(skip => StorageFailureClass.values.toList.traverse_(failureClass => failing(skip,StorageFailure(failureClass,None),FaultPoint.Refused)))
+        _ <- sc.adoptions.map(assertEquals(_,Nil))
+        _ <- failing(1,StoreFaults.unknown,FaultPoint.AfterCommit)
+        _ <- sc.adoptions.map(assertEquals(_,List((first,ManifestSource.Reported))))
+        _ <- sc.lines
+        _ <- sc.start(config,quick).use(s => sc.search(s,wire.SearchMode.Semantic).map(expect(_,Set.empty,Some(first.id),0L)))
+        _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Kept(first.id)))))
+      yield ()
+    }
   }}
 
 final class EmbeddingIdentityMemorySuite extends EmbeddingIdentityContract(MemoryLeg)
