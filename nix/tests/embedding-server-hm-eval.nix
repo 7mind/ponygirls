@@ -10,6 +10,8 @@ let
     modules = [
       ./user-services-stub.nix
       { options.xdg.cacheHome = lib.mkOption { type = lib.types.str; default = "${home}/.cache"; }; }
+      # Home Manager's option, with its type and its default there.
+      { options.systemd.user.servicesStartTimeoutMs = lib.mkOption { type = lib.types.ints.unsigned; default = 0; }; }
       embeddingServerModule
       extra
     ];
@@ -136,6 +138,11 @@ assert builtins.elem ''"CHRONICLE_NVIDIA_DRIVER_LIB=/opt/NVIDIA Driver/lib"'' aw
 assert builtins.elem ''"HF_HOME=${home}/Local State/embedding-server/download-cache"'' awkwardWeights.Service.Environment;
 assert serving.Service.TimeoutStartSec == sample.readinessTimeoutSeconds + startMarginSeconds;
 assert serving.Service.Restart == "on-failure";
+# An activation of Home Manager waits at least as long as the serving unit may take to stop and to start; a host's own
+# value is kept, and without the server nothing is said.
+assert enabled.systemd.user.servicesStartTimeoutMs >= (serving.Service.TimeoutStopSec + serving.Service.TimeoutStartSec) * 1000;
+assert (evaluate { systemd.user.servicesStartTimeoutMs = 5000; smind.hm.services.embeddingServer = sample; }).systemd.user.servicesStartTimeoutMs == 5000;
+assert disabled.systemd.user.servicesStartTimeoutMs == 0;
 # The weights unit: once, with the token as a credential only when one is configured, into the user's state directory.
 assert weights.Service.Type == "oneshot" && weights.Service.RemainAfterExit;
 assert weights.Service.ExecStart == "${launcher} fetch ${launcherConfig}";
