@@ -581,6 +581,20 @@ try {
     assert.equal(await page.evaluate(() => [...document.querySelectorAll('[data-hit]')].every(element => element.getBoundingClientRect().right <= innerWidth)), true, 'every hit fits the viewport');
     await scrollAt(page, 600); const field = await input(page).boundingBox(); assert.ok(field.y >= MASTHEAD_HEIGHT && field.y < MASTHEAD_HEIGHT + STICKY_SLACK && field.x >= 0 && field.x + field.width <= width, 'the query field stays visible after scrolling'); await context.close();
   });
+  await group('layout 390px, a long counter: its whole text on a row of its own, the switch and the info button on the next row, nothing overlapping', async () => {
+    const TOTAL = 9007199254740993n, width = 390;
+    const { page, context } = await scene(f => { f.archiveSearchTransform = result => result.with({ page: result.page.with({ total: TOTAL }) }); }, { width, height: 844 });
+    await submit(page); await ready(page); await barText(page, `${TOTAL} conversations · ${FIRST_BATCH} loaded`);
+    const counter = bar(page).getByRole('status');
+    assert.equal(await counter.evaluate(element => element.scrollWidth <= element.clientWidth), true, 'the counter loses no text');
+    const parts = await bar(page).locator('> *').evaluateAll(items => items.map(item => { const box = item.getBoundingClientRect(); return { left: box.left, right: box.right, top: box.top, bottom: box.bottom }; }));
+    assert.equal(parts.length, 3);
+    assert.ok(parts.every((part, index) => part.left >= 0 && part.right <= width && parts.slice(index + 1).every(other => part.right <= other.left || other.right <= part.left || part.bottom <= other.top || other.bottom <= part.top)), `no part of the bar leaves the viewport or overlaps another: ${JSON.stringify(parts)}`);
+    const [status, group, info] = parts;
+    assert.ok(status.bottom <= group.top && group.top === info.top && group.right <= info.left, `the counter's row is above the row of the switch and the info button: ${JSON.stringify(parts)}`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'No horizontal document overflow');
+    await context.close();
+  });
   assert.deepEqual(errors, []); assert.deepEqual(dialogs, [], 'no native dialogs');
   console.log(`Search browser: ${results.length} groups passed`);
 } finally { await browser.close(); await server.close(); }
