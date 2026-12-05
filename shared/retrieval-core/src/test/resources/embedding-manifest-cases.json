@@ -628,6 +628,31 @@
    }
   },
   {
+   "name": "a text of the details with a control character of U+007F to U+009F",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/model",
+    "revision": "r1",
+    "dimensions": 4,
+    "sendDimensions": false,
+    "queryPrefix": "",
+    "documentPrefix": "",
+    "normalization": "cosine",
+    "details": {
+     "name": "Synthetic",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "runtime 1",
+     "dtype": "float32",
+     "pooling": "mean",
+     "maxInputTokens": 512,
+     "nativeDimensions": 4,
+     "matryoshka": [
+      4
+     ]
+    }
+   }
+  },
+  {
    "name": "no object",
    "document": [
     "embedding-manifest-v1"
