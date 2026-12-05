@@ -198,8 +198,11 @@ queries was not found.
 - **Refused: none.** 0 of the 1,858,117 pieces, 0 of the 4,300 chunks and 0 of the 1,613 queries of each start
   (bound for a stop: 0.1 % of the corpus). `embed_server.py` would have sent a refused request again one text at a
   time, kept a row of zeros for a text refused alone (cosine 0 with every query) and counted it by status, error
-  type and whether the message names the context length; the documents of every arm are the same vectors, so such
-  a row would have been the same in every arm. The harness's stock arm had no refusal: `embed.py` calls the
+  type and whether the message names the context length. That is all the script does: it counts refusals and
+  writes zeros. It does not itself stop a pass at the bound (the count was this unit's to read), and it does not
+  align refusals across arms: the documents of every arm are the same vectors, so a refused document would have
+  been the same row in every arm, but a query that one start refused and another answered would have been a row
+  of zeros in one arm only. None occurred. The harness's stock arm had no refusal: `embed.py` calls the
   tokenizer without a limit, cuts nothing (its longest text has 2,057 tokens, against the server's limit of 8,192)
   and does not use the model's multimodal processor.
 - **New graded pairs: 37** (R 3, T 23, H 11): the pairs of the three arms' top lists that the pool of `tuning` did
@@ -252,9 +255,16 @@ end. The projection sent after five minutes (the pass ending between 19:09 and
 - One model, one data type (`bfloat16`), 768 dimensions, exact search over a sample of 3,953 of about 12,400
   sessions. An approximate index, the full archive, other widths and other runtimes than these two were not
   measured.
+- Retrieval was not ranked from the 4-byte floats the servers returned. Every arm was ranked from the 2-byte
+  floats of the harness's layout, documents and queries (`rank.py:64-71`, `:84-97`), as the benchmark's other arms
+  are; the 4-byte vectors of the queries were used for section 6 only. The two starts of 0.32.0, whose 4-byte
+  vectors differ in 247 of 1,613 rows, have the same 2-byte files, so the control's zero is the zero of that layout.
 - Why a quarter of the short queries have identical vectors on the two runtimes (section 6); what separates the
   server's vectors from the stock arm's (section 4); what made the pass's rate change (section 8).
 - No person checked the new grades.
+- Beside the measurement, on the managed embedding role (noted by the review of this unit, and older than it):
+  the role's `manifest.nativeDimensions` changes what the launcher tells vLLM (`embedding_size`, and whether the
+  pooler cuts) without changing the role's generated revision. Not changed here.
 
 Evidence, on the host that ran it and not in the repository: under
 `/mnt/jade-locust/pshirshov/ponygirls-embedding-models/r1-runtime-comparison/` the starts' directories (manifest,

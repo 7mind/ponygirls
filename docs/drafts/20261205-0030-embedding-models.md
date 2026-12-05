@@ -400,12 +400,17 @@ the same vectors (`20261205-0030-embedding-models/u2-model-server-vllm-0.34.0.md
   the change and the changed one each started twice through the launcher. Its verdict is "within what was
   benchmarked" when the smallest cosine of a text's two vectors between the runtimes is at least 0.9999 and the
   changed runtime's queries against the earlier one's documents give the same ten as the earlier one alone for at
-  least 270 of the 303 (0.32.0 to 0.34.0: 0.999913 and 280). Otherwise the benchmark's comparison is owed before
-  that runtime serves an index that another runtime built.
+  least 270 of the 303. The verdict says that the changed runtime meets these two bounds, which are the
+  coordinator's, and no more: the one upgrade that was benchmarked, 0.32.0 to 0.34.0, gave 0.999913 and 280, and the
+  bounds admit a little more difference than that. Otherwise the benchmark's comparison is owed before that runtime
+  serves an index that another runtime built. The check refuses one runtime given twice.
 - **Names.** A revision text names the weights and what changes the vectors by design; a new identity does not
-  name the runtime's version. A text in use stays the name of its space whatever runs: the deployments' text says
-  `vllm-0.32.0` and keeps saying it. The managed embedding role's generated revision no longer holds the runtime's
-  image or package (`nix/nixos/chronicle-models.nix`, the label `chronicle-embedding-profile-v2`).
+  name the runtime's version. A text in use stays the name of its space through an upgrade that the comparison
+  covers: the deployments' text says `vllm-0.32.0` and keeps saying it under 0.34.0. An unchanged text does not
+  show a later runtime compatible; the check above is what covers an upgrade. The managed embedding role's
+  generated revision no longer holds the runtime's image or package (`nix/nixos/chronicle-models.nix`, the label
+  `chronicle-embedding-profile-v2`); a host that uses the role gets a new revision once, and its Chronicle owners
+  must then rebuild their archive index.
 
 ## 5. Design, part 2: fewer dimensions
 

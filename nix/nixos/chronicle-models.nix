@@ -48,7 +48,9 @@ let
       # What the generated revision is a hash of, under a label that names its content. The annotation role's holds
       # its runtime: the image's reference, or the native package's store path. The embedding role's holds none and
       # has a label of its own: its revision names an embedding space, by the weights and what changes the vectors
-      # by design, and a changed image or package of the embedding runtime leaves that name as it is.
+      # by design, and a changed image or package of the embedding runtime leaves that name as it is. The unchanged
+      # name does not show that the changed runtime's vectors fit an index the earlier one built: the comparison of
+      # the two runtimes (chronicle/scripts/compare-embedding-runtimes.py) is run for that.
       profileLabel = if role == "embedding" then "chronicle-embedding-profile-v2" else "chronicle-vllm-profile-v1";
       profileIdentity = {
         version = profileLabel;
