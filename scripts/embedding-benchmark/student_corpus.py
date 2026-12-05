@@ -190,6 +190,29 @@ def tuning_texts(data):
     return found
 
 
+_COMMON = {}
+
+
+def _common_start(sample):
+    _COMMON["sample"] = sample
+
+
+def _common_strings(items):
+    """Of (row, string, family) items, the rows whose string is too common in the sample (student_data.too_common)."""
+    return [row for row, text, family in items if student_data.too_common(text, _COMMON["sample"], family, student_data.COMMON_STRING_MAX)]
+
+
+def common_strings(strings, sample, workers):
+    """The rows of the string queries that occur in too many sampled passages of other families; in processes, for
+    a hundred thousand strings are each looked for in twenty thousand passages."""
+    import multiprocessing
+    chunks = [strings[start:start + 500] for start in range(0, len(strings), 500)]
+    if not chunks:
+        return set()
+    with multiprocessing.Pool(workers, initializer=_common_start, initargs=(sample,)) as pool:
+        return {row for rows in pool.imap_unordered(_common_strings, chunks) for row in rows}
+
+
 def table(arguments):
     import pyarrow
     import pyarrow.parquet
@@ -215,6 +238,7 @@ def table(arguments):
                                                              "equal to a query of slice S", "a string in more than %d of %d passages of other families" % (student_data.COMMON_STRING_MAX, len(sample)),
                                                              "equal to an earlier written query"))
     names = list(dropped)
+    common = common_strings([(query["row"], query["text"], families[query["row"]][0]) for query in written if query["kind"] == "string"], sample, arguments.workers)
     seen, queries = set(), []
     for query in written:
         row, text = query["row"], query["text"]
@@ -223,7 +247,7 @@ def table(arguments):
             dropped[names[0]] += 1
         elif form in tuning:
             dropped[names[2] if tuning[form] == {"S"} else names[1]] += 1
-        elif query["kind"] == "string" and student_data.too_common(text, sample, families[row][0], student_data.COMMON_STRING_MAX):
+        elif query["kind"] == "string" and row in common:
             dropped[names[3]] += 1
         elif form in seen:
             dropped[names[4]] += 1
@@ -403,6 +427,7 @@ def main():
     two.add_argument("--student-dir", required=True)
     two.add_argument("--name", required=True)
     two.add_argument("--max-results", required=True, type=int, help="the most results a query may carry; a longer list is refused, never cut")
+    two.add_argument("--workers", required=True, type=int, help="processes that look for the common strings")
     three = commands.add_parser("check")
     three.add_argument("--student-dir", required=True)
     three.add_argument("--name", required=True)
