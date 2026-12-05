@@ -68,7 +68,7 @@ object ChroniclePlugin extends PluginDef {
   make[UploadStore].from[PostgresUploads]
   make[RawStream.Policy].fromValue(RawStream.Policy.production)
   make[RawStream]
-  make[StorageMaintenance].from { (db: Database) => new PostgresMaintenance(db.maintenance) }
+  make[StorageMaintenance].from { (db: Database,logger: logstage.IzLogger) => new PostgresMaintenance(db.maintenance,logger) }
   make[EpochMaintenance].fromResource[EpochMaintenanceResource]
   make[BrowserRpc]
   make[Http]
