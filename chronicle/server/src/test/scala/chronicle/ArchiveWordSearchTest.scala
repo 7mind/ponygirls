@@ -3,6 +3,7 @@ package chronicle
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import io.circe.Json
+import java.sql.Connection
 import java.util.UUID
 import scala.concurrent.duration.*
 
@@ -73,6 +74,26 @@ final class ArchiveWordSearchTest extends munit.FunSuite {
   }
   private def count(s: PostgresStore,sql: String,args: Sql.Param*): Int = s.db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1)).get)
   private def published(s: PostgresStore,owner: String,session: UUID): ContentView = { val view=s.postgres.session(owner,session).view; assert(view.generationId.nonEmpty); view }
+  private val generic="force_generic_plan"
+  private val automatic="auto"
+  /** The plan of a statement as a prepared statement of the connection's session under the plan cache mode given, for
+    * the rest of the transaction: planned, not executed. Under `force_generic_plan` it is the plan that serves every
+    * execution, in which no argument is a constant. */
+  private def preparedPlan(c: Connection,sql: ArchiveSql,mode: String): String = {
+    val pieces=sql.text.split("\\?",-1).toList
+    assertEquals(pieces.size-1,sql.args.size,"every question mark of the statement is a parameter")
+    val numbered=pieces.head+pieces.tail.zipWithIndex.map((piece,index) => s"$$${index+1}$piece").mkString
+    def constant(value: Sql.Param): String = value match {
+      case text: String => "'"+text.replace("'","''")+"'"
+      case id: UUID => s"'$id'"
+      case other => other.toString
+    }
+    Sql.exec(c,"PREPARE ch_test_page AS "+numbered)
+    try {
+      Sql.exec(c,s"SET LOCAL plan_cache_mode = $mode")
+      Sql.rows(c,s"EXPLAIN EXECUTE ch_test_page(${sql.args.map(constant).mkString(",")})")(_.getString(1)).mkString("\n")
+    } finally Sql.exec(c,"DEALLOCATE ch_test_page")
+  }
 
   test("specified: hybrid finds an operand's words or its parts as a phrase, in a path, a file name and a camel-case name, and not a part of a word") { database { s =>
     val corpus=new Corpus(s); import corpus.found
@@ -254,6 +275,19 @@ final class ArchiveWordSearchTest extends munit.FunSuite {
     }
     assertEquals(columns("needle"),columns("mode:semantic needle"))
   }}
+  test("specified: an operand's query is evaluated once, also in a generic plan") { database { s =>
+    val conditions=List("Index Cond","Recheck Cond","Filter")
+    // An operand of one word, one with parts of its own (the guard's form), and both in one statement.
+    for(expression <- List("needle","ArchiveIndex","needle OR ArchiveIndex"); mode <- List(generic,automatic)) {
+      val parsed=ArchiveExpression.parse(expression)
+      val page=s.archiveIndex.statement("a",query(expression),parsed,vectors(parsed),None)
+      val plan=s.db.transaction(c => preparedPlan(c,page,mode)).linesIterator.toList
+      val conditional=plan.filter(line => conditions.exists(line.contains))
+      // The pieces part and the metadata part compare with the query, in a condition that does not compute it.
+      assert(conditional.exists(_.contains("words @@")) && conditional.exists(_.contains("list @@")),s"$expression $mode\n${plan.mkString("\n")}")
+      assertEquals(conditional.filter(_.contains("phraseto_tsquery")),Nil,s"$expression $mode\n${plan.mkString("\n")}")
+    }
+  }}
   test("regression: a word in every passage is read through the index") { database { s =>
     val passages=5000
     val session=s.postgres.ingest("a",snapshot("plan",List("plan"))).sessionId
@@ -278,12 +312,22 @@ final class ArchiveWordSearchTest extends munit.FunSuite {
       Sql.exec(c,"CREATE INDEX ch_test_words_copy_fts ON ch_test_words_copy USING gin(words)")
       Sql.exec(c,"ANALYZE ch_search_words"); Sql.exec(c,"ANALYZE ch_test_words_copy")
       assertEquals(Sql.rows(c,"SELECT tablename::text FROM pg_stats WHERE attname='words' AND tablename IN('ch_search_words','ch_test_words_copy')")(_.getString(1)),List("ch_test_words_copy"))
-      // Planned, not executed: the subject is the planner's choice.
+      // Planned, not executed: the subject is the planner's choice. The page statement, whatever plan the cache serves.
+      List(automatic,generic).foreach { mode =>
+        val indexed=preparedPlan(c,page,mode)
+        assert(indexed.contains("Bitmap Index Scan on ch_search_words_fts") && !indexed.contains("Seq Scan on ch_search_words"),s"$mode\n$indexed")
+      }
+      // The reproduction of what the missing statistics prevent (R22). The statement itself cannot show it any more: its
+      // query reaches the predicate as the result of a sub-select, which the planner does not see. So the predicate is
+      // put in its inline form with the text as a constant, as a custom plan sees an argument.
+      val asked="(SELECT query FROM q0)"
+      assertEquals(page.text.sliding(asked.length).count(_==asked),2,"the pieces part and the metadata part read the operand's query")
+      val inline=page.text.replace(asked,"phraseto_tsquery('english','everyword')")
       def plan(text: String): String = Sql.rows(c,"EXPLAIN "+text,page.args*)(_.getString(1)).mkString("\n")
-      val indexed=plan(page.text)
+      val indexed=plan(inline)
       assert(indexed.contains("Bitmap Index Scan on ch_search_words_fts") && !indexed.contains("Seq Scan on ch_search_words"),indexed)
-      assert(page.text.contains("ch_search_words w"))
-      val copied=plan(page.text.replace("ch_search_words w","ch_test_words_copy w"))
+      assert(inline.contains("ch_search_words w"))
+      val copied=plan(inline.replace("ch_search_words w","ch_test_words_copy w"))
       assert(copied.contains("Seq Scan on ch_test_words_copy") && !copied.contains("ch_test_words_copy_fts"),copied)
     }
   }}
