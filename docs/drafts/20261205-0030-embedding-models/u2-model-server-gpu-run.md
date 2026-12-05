@@ -196,3 +196,16 @@ scripts that started the servers and made the requests (the repository ignores `
 and 7 that need no GPU, and the unpacked vLLM 0.33.0 wheel of section 4. The figures above are taken from it. An
 earlier run of the first script, in which 1 of 70 checks failed, is the one in which `dimensions: 768` was refused,
 before the launcher declared `embedding_size`.
+
+## 9. Since then: vLLM 0.34.0
+
+The embedding runtime now pins vLLM 0.34.0, and the demonstration was repeated on it:
+`u2-model-server-vllm-0.34.0.md`. Two statements of this record are true of 0.32.0 and false of 0.34.0. Section 1's
+table says that for `today-768` the launcher adds the middleware alone: it now also adds `--hf-overrides` with
+`matryoshka_dimensions: [768]` and `embedding_size: 768`, for every manifest. And section 6, item 3 rested on vLLM
+refusing every `dimensions` request of a server to which no width is declared (section 2: "On `today-768` every
+`dimensions` request was refused as before"): 0.34.0 declares four widths for EmbeddingGemma 2 by itself, and such a
+server gave 256 and 128 components under the 768 manifest's stamp. The statement of item 3 holds again on both
+runtimes with the declaration, and `ready` now asks the started server for another width (section 7 names two
+requests; there are three). With the declaration `dimensions: 768` is answered on `today-768`, where section 2 has it
+refused. Item 4's ground, that vLLM's own `embedding_size` is wrong for this model, is true of 0.32.0 only.
