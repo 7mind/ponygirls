@@ -457,8 +457,8 @@ server that is reached without a proxy in between.
 ## Artifact workspace
 
 The dashboard uses the shared design system (`shared/ui-web`): a masthead with
-Artifacts / Upload / CLI views (fragment routes `#/artifacts`, `#/artifact/<id>`,
-`#/upload`, `#/cli`), a System / Light / Dark theme menu and a user menu with the
+Artifacts / Search / Upload / CLI views (fragment routes `#/artifacts`, `#/search`,
+`#/artifact/<id>`, `#/upload`, `#/cli`), a System / Light / Dark theme menu and a user menu with the
 account pages, Access tokens and Sign out. The catalogue is a table in the document
 (one page scroller; the view bar and the table header stick), stays a table down to
 tablet widths, and shows newest artifacts first. It loads batches of 25 as the page
@@ -500,6 +500,25 @@ case-sensitive. Python structured `list_artifacts` / `search` accept `tags`,
 hostname/project fields are rejected. Expressions allow up to 131072 UTF-16
 units, independently of the 4096 UTF-16-unit compiled search-text limit.
 
+The **Search** view (`#/search?query=…`) shows the same expression as cards, under the same
+query bar, shortcut row and syntax help. A card has the artifact's kind, name (the link
+to its page), access, ID, file count and size, creator, creation and expiry, every tag and the
+supplied hostname and project path; a ranked hit adds its score and one line per matched
+field (`Matched` · `Manifest path: …`; a name match is the line `Name`, because the card's
+title is that name), then **Open** and **Copy link** as in the list. With nothing applied the
+view requests nothing. An expression without search text lists the catalogue as cards in
+the order it asks for, in batches of 25 with the list's end marker. A ranked expression
+asks for one page of the advertised max list limit, because retrieval has no further pages;
+the line above the cards names the mode, whether the expression chose it, and what the count
+is (`Mode hybrid (default) · 37 artifacts in the candidate window of 2000`, `Mode lexical
+(chosen) · 4 exact matches`). A **List | Cards** switch in the view bar of both views leads
+to the other one with the applied expression, never a draft. The view it enters runs a
+retrieval at once when the view it leaves has run it (Search or Refresh was pressed for it
+there); otherwise, and when the switch's link is opened as an address, it waits for Search.
+Each of the Artifacts and Search navigation entries returns to the expression last applied
+in its own view. An artifact page opened from a card belongs to Search: its back control
+returns to the cards with their results, scroll position and focus.
+
 Metadata filters are conjunctive, not Boolean expressions; retrieval text keeps
 its existing search-engine semantics. Use `text:"..."` for literal colons or
 arbitrary retrieval syntax. Unknown, duplicate (except distinct tags) and incompatible fields are
@@ -510,8 +529,9 @@ remains usable but semantic/hybrid remain visibly unavailable, never silently
 falling back. Lexical/hybrid text search uses English full-text words/stems,
 quoted phrases, OR and -negation, not catalogue substring matching. Retrieval
 supports access, kind and creator filters and returns only ready, unexpired
-artifacts, in relevance order with a single bounded page (at most 25 or the
-advertised max list limit, whichever is smaller). Exact matches count matching
+artifacts, in relevance order with a single bounded page (in the list at most 25 or the
+advertised max list limit, whichever is smaller; in the Search view the advertised max
+list limit). Exact matches count matching
 artifacts; candidate-window counts are bounded ranked candidates, **not** the
 whole corpus. Results show representative inert name/path evidence from a pinned
 source snapshot; opening details makes a fresh GetArtifact request. Catalogue
@@ -532,7 +552,7 @@ creator filter. Incoming unauthenticated shared links survive login but do not
 auto-submit retrieval.
 
 Details show metadata and the file manifest, with same-origin attachment
-Downloads. **Open** (catalogue row and artifact page) is a link that opens the content in a new tab
+Downloads. **Open** (catalogue row, card and artifact page) is a link that opens the content in a new tab
 (`target="_blank"`, `rel="noopener noreferrer"`); the dashboard tab keeps its route, list and scroll position and holds
 no handle on the new tab. Public and external artifacts link to the configured content endpoint. Internal artifacts link
 to `#/artifact/<id>?open`: that tab (signing in first when needed) shows the artifact page, obtains the one-time grant and
