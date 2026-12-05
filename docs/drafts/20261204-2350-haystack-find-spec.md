@@ -160,10 +160,12 @@ orders a semantic page by the distance of a record's nearest chunk and then by i
 record once, and counts in `total` the records among its candidates **[C `shared/retrieval-core/…/RetrievalUnit.scala`,
 `RetrievalReads.search`, "Order"]**. A hit's id is the record's qualified key and its version is
 `<revision>/<policy id>` **[C `retrieval/HaystackRetrieval.scala`, `ProjectionPolicy.project`]**. A hit whose id is no
-qualified key, whose version names no revision, or whose key names no current item must fail the answer as `Fault("unavailable", "invalid published
+qualified key, whose version is not `<revision>/<policy id>` with a revision from 1 to 2147483647, or whose revision
+the store does not hold (its key names no current item, or the item's current revision is below the hit's: revisions
+are contiguous, so no history is read) must fail the answer as `Fault("unavailable", "invalid published
 projection identity")`, the text `Wire.retrieved` has **[C `http/Wire.scala`]**, on every store: an item and
-its projection are committed together and nothing is removed, so a hit without its item is a violated invariant, and
-it is never dropped. The context is evaluated on the
+its projection are committed together and nothing is removed, so a hit without its revision is a violated invariant,
+and it is never dropped (the revision's check: ruled on 2026-12-05 after the review of H1a). The context is evaluated on the
 record's current revision although the hit can be of an earlier, published one; negated atoms by Browse's rule.
 
 **R12 (c5.4, confirmed with two additions).** `filters(T)` are the equality filters of the context members that are
@@ -267,14 +269,16 @@ order the request gets by R18; `mode` and `reason` are possible for the query (R
 and `item` are valid key components; `value` passes the checks `Search.decodeCursor` makes for the sort field; `score`
 matches `(0|[1-9][0-9]*)\.[0-9]{30}` (a score is not below 1 by construction: in lexical mode 62 search texts joined by
 `OR` give a matching record 62 contributions of rank 1, `1.016393442622950819672131147542`: the sum of the rounded
-contributions of R19, not 62/61 rounded once); `modifiedAt` is an instant as `Search.decodeCursor` accepts for `modified-at`. So a cursor binds
+contributions of R19, not 62/61 rounded once); `modifiedAt` is an instant as `Search.decodeCursor` accepts for `modified-at` (years 0001 to 9999; a record whose
+time lies outside them cannot be continued past, in either order, as in `search`: its cursor is refused. The server's
+clock sets these times; recorded after the review of H1a as an inherited limit, not changed). So a cursor binds
 the exact query text, the limit, the column order, the preference, the kind of order, the mode that answered and the
 reason. `evidence` is not bound. A cursor of `search` is refused, and `search` refuses these. The cursor is checked
 before a model is called or the store is read.
 
 **R26.** A relevance page holds the records after the cursor's position in the order of R21; a column page those after
 it in the column order. Pages are live views, as today: between two pages records and nearest sets can change, so a
-record can be missed or met twice. The answer has a cursor exactly when records follow the page at its state.
+record can be missed or met twice. The answer has a cursor exactly when records follow the page at its state (it is refused in the case R25 names).
 
 ## 7. Mode: default, fallback, refusal
 
@@ -474,10 +478,12 @@ final case class NearestSet(members: Vector[NearestMember], pending: Long)
 object Nearest {
   val Audience = "authenticated"
   def read(index: RetrievalReads, text: SearchText, vector: List[Double], includeArchived: Boolean, now: Instant,
-    bounds: FindBounds, verdicts: Vector[ItemKey] => Vector[ContextVerdict]): NearestSet                // R11 to R13
-  // enum ContextVerdict { Passes, Fails, Absent }: one verdict for each key, in the keys' order. Absent: the store
-  // holds no current item of that key; `read` fails the answer on the first one as on a malformed identity (R11).
-  // A callback that answers another number of verdicts than keys is refused with IllegalArgumentException.
+    bounds: FindBounds, verdicts: Vector[PublishedRevision] => Vector[ContextVerdict]): NearestSet      // R11 to R13
+  // final case class PublishedRevision(key: ItemKey, revision: Long): the record and the revision a hit was built from.
+  // enum ContextVerdict { Passes, Fails, Absent }: one verdict for each entry, in the entries' order. Absent: the store
+  // holds no current item of that key whose current revision is at least that revision; `read` fails the answer on the
+  // first one as on a malformed identity (R11). Passes, Fails: the context on the item's current revision.
+  // A callback that answers another number of verdicts than entries is refused with IllegalArgumentException.
 }
 final case class FindInput(plan: FindPlan, mode: Option[RetrievalMode], vectors: Map[Int, List[Double]], order: FindOrder,
   after: Option[FindPosition], limit: Int, evidence: Boolean, now: Instant, bounds: FindBounds)
@@ -551,8 +557,9 @@ see, **[S H1b]**). Its statements, all with bound values only:
 
 1. For each search text, when the mode needs nearest sets: `Nearest.read` over `index.reads(c)`. `verdicts` is one
    statement a page:
-   `SELECT h.ord, i.project_id IS NOT NULL AS present, <context> AS passes FROM unnest(?::text[], ?::text[]) WITH
-   ORDINALITY AS h(project_id, item_id, ord) LEFT JOIN items i ON i.project_id = h.project_id AND i.item_id =
+   `SELECT h.ord, (i.project_id IS NOT NULL AND <the item's current revision> >= h.revision) AS present, <context> AS
+   passes FROM unnest(?::text[], ?::text[], ?::bigint[]) WITH ORDINALITY AS h(project_id, item_id, revision, ord)
+   LEFT JOIN items i ON i.project_id = h.project_id AND i.item_id =
    h.item_id LEFT JOIN item_search s ON s.project_id = i.project_id AND s.item_id = i.item_id ORDER BY h.ord`.
    It keeps every hit: one that is not `present` fails the answer (R11), and `passes` is read of a present one only.
    `<context>` is compiled by `PostgresSearch.node` from `And(context)` and is `TRUE` for an empty context: `node`
@@ -766,10 +773,10 @@ configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
 | S1 | `query/FindScoreTest` | the pinned decimals of R19; a sum is exact; `FindBounds.Production` is 100 and 100, `MaxSemanticTexts` 8, `Chars` 240, `Lead` 60 | H1a |
 | S2 | | the order of R21 with equal scores and equal times | H1a |
 | C1 | `query/FindCursorTest` | both kinds round-trip; a change of each bound input, a `search` cursor, each malformed member and each impossible mode or reason is `invalid-cursor`; a score above 1 round-trips; a query with a directive and no search text accepts its cursor, whose mode and reason are empty | H1a |
-| N1 | `query/NearestTest` | over a scripted `RetrievalReads`: pages until the bound, until a short page, until `total`; a repeated record ignored; `pending` of the first page; a nearest set shorter than a page; an empty context; a hit whose key no item has fails the answer; the query sent (audience, filters, flag, `EpochSeconds`) | H1a |
+| N1 | `query/NearestTest` | over a scripted `RetrievalReads`: pages until the bound, until a short page, until `total`; a repeated record ignored; `pending` of the first page; a nearest set shorter than a page; an empty context; a hit whose key no item has fails the answer, and so does one whose revision is above the item's current one, 0, or 2147483648; the full window: 1 000 hits whose only passing record is on page ten, and no request at offset 1 000; the query sent (audience, filters, flag, `EpochSeconds`) | H1a |
 | E1 | `query/FindEvidenceTest` | `Words`: the segment by distinct words, field and pointer of title, description, tag, nested field; window, both flags, marks, a surrogate pair at each edge, a match without a run | H1a |
 | E2 | | `Meaning` from a hit, with an earlier revision and a later chunk; the description beginning | H1a |
-| K1 | `storage/FindContract` | `type:decision`: the rows and pages of `search`, no nearest set read, `pending` 0, no total; `limit` 1 and 100 | legs |
+| K1 | `storage/FindContract` | `type:decision`: the rows and pages of `search`, no nearest set read (the request passes on a storage whose index fails when searched), `pending` 0, no total; `limit` 1 and 100 | legs |
 | K2 | | `mode:lexical tag:nix "flake lock"`: the rows of `search` for `tag:nix "flake lock"` | legs |
 | K3 | | `mode:semantic how do we roll back`: exactly the nearest set, in its order | legs |
 | K4 | | `type:decision deploy rollback`, hybrid: decisions with both words and decisions of the nearest set; no other type | legs |
@@ -777,16 +784,16 @@ configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
 | K6 | | `(rollback deploy) OR "flake lock"`: two nearest sets; a record of both scores higher | legs |
 | K7 | | the bound: the nearest 3 that pass the context, read over several pages of 2; the others only by words | legs |
 | K8 | | context members the index cannot filter (tag, date, author, link, field, an `OR` of predicates) narrow the nearest set | legs |
-| K9 | | relevance order, the scores' texts, `total`; a traversal with limit 1 meets every record once; a lexical query of 62 alternatives, whose record scores `1.016393442622950819672131147542` (62 rounded contributions of rank 1), is traversed with limit 1 | legs |
+| K9 | | relevance order, the scores' texts, `total`; a traversal with limit 1 meets every record once; a lexical query of 62 alternatives, whose record scores `1.016393442622950819672131147542` (62 rounded contributions of rank 1), is traversed with limit 1; records of equal score and equal time, whose keys order differently by UTF-8 bytes and by UTF-16 units, come in the order of R21 and are traversed with limit 1 | legs |
 | K10 | | a text query in column order: `search`'s order, no score, no total | legs |
-| K11 | | preferences: an account that disallows is found by `type:` and by key, not by words; by meaning as R31, with an earlier revision | legs |
+| K11 | | preferences: an account that disallows is found by `type:` and by key, not by words; a record whose creator alone disallows (its current author allows) is not found by words; by meaning as R31, with an earlier revision | legs |
 | K12 | | the archive default and each selector, in every mode | legs |
 | K13 | | `pending` is the largest of two search texts with different filters | legs |
 | K14 | | the entries and descriptions of a page, equal to the kernel's for the same records | legs |
 | K15 | | vectors on a storage without a profile: `unavailable`, not-configured | legs |
-| K16 | | `deploy OR archived:all`, hybrid: a search text without context; its nearest set is taken among all records | legs |
+| K16 | | `deploy OR archived:all`, hybrid: a search text without context; its nearest set is taken among all records; the records that match no search text (score zero) are traversed with limit 1, each once | legs |
 | K17 | | a cursor whose record changed or left the selection: the page continues after its position; a relevance page that begins after the last record is empty and carries the total | legs |
-| K18 | | a source put into the storage's index store without an item and published: `find` fails `unavailable` | legs |
+| K18 | | a source put into the storage's index store without an item and published: `find` fails `unavailable`; so does a source of an existing item published for a revision above its current one | legs |
 | X1 | `PostgresFindTest` | `PostgresFind` refuses a read-committed transaction; `find` through the port passes | H1b |
 | X2 | `ClickHouseFindTest` | one find opens one unit of the engine, and it only reads | H1c |
 | X3 | `MemoryFindTest` | 150 records nearest to `nix` under production bounds: 100 by meaning, the others only by the word | H1a |
