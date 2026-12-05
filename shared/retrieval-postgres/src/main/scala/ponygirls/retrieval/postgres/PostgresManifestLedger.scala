@@ -6,26 +6,45 @@ import java.sql.{Connection,ResultSet}
 import java.time.{Instant,OffsetDateTime}
 import java.time.temporal.ChronoUnit
 
-/** The ledger of the manifests adopted for one namespace on PostgreSQL ([[ManifestLedger]]): the adapter's table
-  * `pony_retrieval_manifests`, a row for each adoption with its place in their order, the manifest's id and its
-  * document. `namespace` is the index's. Every call runs on the caller's Connection and in the caller's transaction,
-  * as every call of [[PostgresRetrieval]] does: nothing here begins or ends a transaction, and a connection in
-  * autocommit is `config`.
+/** The ledger of the manifests adopted for one namespace on PostgreSQL ([[ManifestLedger]]): a table that the caller
+  * names, a row for each adoption with its place in their order, the manifest's id and its document. Every call runs
+  * on the caller's Connection and in the caller's transaction, as every call of [[PostgresRetrieval]] does: nothing
+  * here begins or ends a transaction, and a connection in autocommit is `config`.
   *
-  * It needs the adapter's tables and no index. A service applies [[PostgresRetrieval.migrate]] in its start
-  * transaction, reads and adopts here, and only then constructs its [[PostgresRetrieval]] with the profile of the
-  * adopted manifest and initializes it. From `migrate` on such a transaction holds the adapter's lock, so two starts
-  * run one after the other as wholes: the second reads what the first adopted.
+  * '''The table.''' `table` is the name of a table of the definition [[PostgresManifestLedger.definition]] gives,
+  * which the connection resolves by its search path. The adapter's own is
+  * [[PostgresManifestLedger.AdapterTable]], created by its fourth migration: a service that keeps its index in the
+  * adapter's tables names that one, and `namespace` is its index's. A service with a schema and migrations of its own
+  * and none of the adapter's tables (Chronicle) creates a table from the definition in a migration of its own and
+  * names it. The name is written into the statements, so it is a plain identifier as the code writes one: lower-case
+  * ASCII letters, digits and underscores, no digit first, at most [[PostgresManifestLedger.MaxTableBytes]] bytes, else
+  * `config`. PostgreSQL reads an unquoted name without regard to case; one spelling is taken here, so that one table
+  * has one name and with it one lock.
   *
-  * '''Adoptions of one namespace are made one after another''', whatever else their transactions do. `adopt` takes an
-  * advisory lock of the namespace, which lasts until the transaction ends, and reads the last adoption after it has
+  * '''With the adapter's table''' the ledger needs the adapter's tables and no index. A service applies
+  * [[PostgresRetrieval.migrate]] in its start transaction, reads and adopts here, and only then constructs its
+  * [[PostgresRetrieval]] with the profile of the adopted manifest and initializes it. From `migrate` on such a
+  * transaction holds the adapter's lock, so two starts run one after the other as wholes: the second reads what the
+  * first adopted. A transaction that also applies the adapter's migrations or initializes an index does so before it
+  * adopts: the adapter's lock before the ledger's.
+  *
+  * '''Adoptions of one namespace of one table are made one after another''', whatever else their transactions do.
+  * `adopt` takes an advisory lock, which lasts until the transaction ends, and reads the last adoption after it has
   * the lock. Under read committed that read holds what a transaction it waited for committed: of two transactions
   * that adopt manifests of one id, the second answers the first's adoption and writes nothing; of two that adopt
   * manifests of different ids, the second is the later adoption. Under an isolation level whose statements read the
   * state at the transaction's start, a transaction that adopts after another committed an adoption it does not read
   * fails by the table's key, and nothing of it exists. So no two transactions make the adoption of one place in the
-  * order. `current` and `history` take no lock and wait for no transaction. A transaction that also applies the
-  * adapter's migrations or initializes an index does so before it adopts: the adapter's lock before the namespace's.
+  * order. `current` and `history` take no lock and wait for no transaction.
+  *
+  * '''The lock''' is PostgreSQL's advisory lock of two keys, `pg_advisory_xact_lock(key1, key2)`: `key1` is
+  * [[PostgresManifestLedger.AdoptionLockClass]] for every ledger, and `key2` is `hashtext` of the table's name, `:`
+  * and the namespace's key (the base64url form of its UTF-8 bytes, without padding). A lock of one key
+  * (`pg_advisory_xact_lock(key)`: the adapter's migration lock, the account library's locks, a service's fixed keys)
+  * is in another key space of PostgreSQL and never meets a ledger's, whatever its number. Ledgers of different tables
+  * or namespaces have different texts and so do not wait for each other, unless their texts hash to the same 32
+  * bits: then an adoption of one waits for an adoption of the other to end, and nothing else follows. The lock is by
+  * the table's name: tables of one name in two schemas of one database share their ledgers' locks the same way.
   *
   * '''What the table holds is checked at every read.''' A row is what `adopt` writes or it is a fault: its document
   * is a valid manifest and, letter for letter, the compact document of that manifest (a text that a reader of JSON
@@ -33,9 +52,10 @@ import java.time.temporal.ChronoUnit
   * document's; its source is one of [[ManifestSource]]. The call that reads any other row fails with an
   * `IllegalStateException` ("retrieval invariant"), and the row is neither left out nor rewritten. `current` and
   * `adopt` read the last row, `history` the rows it answers with. */
-final class PostgresManifestLedger(val namespace: String) {
+final class PostgresManifestLedger(val table: String,val namespace: String) {
   import Jdbc.*
   import PostgresManifestLedger.*
+  plain(table)
   RetrievalChecks.text(namespace,128)
   private val ns=key(namespace)
   /** The ledger inside the caller's transaction. The caller owns the transaction: nothing here begins or ends it. */
@@ -50,18 +70,18 @@ final class PostgresManifestLedger(val namespace: String) {
     private def transaction(): Unit = RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
     /** The adoptions from the last one on, at most `limit`, each with its place in the order. */
     private def last(limit: Int): List[(Long,AdoptedManifest)] =
-      rows(c,"SELECT ordinal,id,document,source,adopted_at FROM pony_retrieval_manifests WHERE namespace=? ORDER BY ordinal DESC LIMIT ?",ns,limit)(read)
+      rows(c,s"SELECT ordinal,id,document,source,adopted_at FROM $table WHERE namespace=? ORDER BY ordinal DESC LIMIT ?",ns,limit)(read)
     def current: Option[AdoptedManifest] = { transaction(); last(1).headOption.map(_._2) }
     def adopt(manifest: EmbeddingManifest,source: ManifestSource,at: Instant): AdoptedManifest = {
       transaction()
       manifest.validate()
       RetrievalChecks(!at.isBefore(ManifestLedger.FirstTime) && !at.isAfter(ManifestLedger.LastTime),"invalid","adoption time outside its bounds")
-      exec(c,"SELECT pg_advisory_xact_lock(hashtextextended(?,?))",AdoptionLock+ns,AdoptionLockSeed)
+      exec(c,"SELECT pg_advisory_xact_lock(?,hashtext(?))",AdoptionLockClass,table+LockSeparator+ns)
       last(1).headOption match {
         case Some((_,held)) if held.manifest.id==manifest.id => held
         case latest =>
           val adopted=AdoptedManifest(manifest,source,at.truncatedTo(ChronoUnit.MICROS))
-          exec(c,"INSERT INTO pony_retrieval_manifests(namespace,ordinal,id,document,source,adopted_at) VALUES(?,?,?,?,?,?)",ns,latest.fold(FirstOrdinal)(_._1+1),manifest.id,manifest.json.noSpaces,code(source),adopted.adoptedAt)
+          exec(c,s"INSERT INTO $table(namespace,ordinal,id,document,source,adopted_at) VALUES(?,?,?,?,?,?)",ns,latest.fold(FirstOrdinal)(_._1+1),manifest.id,manifest.json.noSpaces,code(source),adopted.adoptedAt)
           adopted
       }
     }
@@ -72,13 +92,27 @@ final class PostgresManifestLedger(val namespace: String) {
     }
   }
 }
-private[postgres] object PostgresManifestLedger {
-  /** What names a namespace's advisory lock, before the namespace's key, and the seed of its hash: the number of the
-    * adapter's own lock. */
-  val AdoptionLock = "pony-retrieval-manifests:"
-  val AdoptionLockSeed = 71393722L
-  val FirstOrdinal = 1L
-  def code(source: ManifestSource): String = source match {
+object PostgresManifestLedger {
+  /** The ledger's table among the adapter's own, which its fourth migration creates. */
+  val AdapterTable = "pony_retrieval_manifests"
+  /** The most bytes of a table's name: what PostgreSQL keeps of an identifier. */
+  val MaxTableBytes = 63
+  /** The first key of every ledger's advisory lock, in PostgreSQL's key space of the locks of two keys. */
+  val AdoptionLockClass = 71393726
+  /** Between the table's name and the namespace's key in the text a lock's second key is the hash of: neither holds
+    * it, so two ledgers have one text only when they have one table's name and one namespace. */
+  private val LockSeparator = ":"
+  private val FirstOrdinal = 1L
+  private val PlainIdentifier = "[a-z_][a-z0-9_]*"
+  private def plain(table: String): Unit = RetrievalChecks(table.matches(PlainIdentifier) && table.length<=MaxTableBytes,"config","the manifest ledger's table is no plain identifier")
+  /** The statement that creates a ledger's table under `table`, for a caller's own migration: for
+    * [[AdapterTable]], letter for letter the statement of the adapter's fourth migration. `config` for a name that is
+    * no plain identifier, as the ledger's constructor refuses it. */
+  def definition(table: String): String = {
+    plain(table)
+    s"CREATE TABLE $table(namespace text NOT NULL,ordinal bigint NOT NULL,id text NOT NULL,document text NOT NULL,source text NOT NULL,adopted_at timestamptz NOT NULL,PRIMARY KEY(namespace,ordinal));"
+  }
+  private def code(source: ManifestSource): String = source match {
     case ManifestSource.Reported => "reported"
     case ManifestSource.Declared => "declared"
   }
