@@ -260,9 +260,13 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 }
 
 /* ── Search page ────────────────────────────────────────────────────────── */
-.search-page .querybar input { font-family: var(--font-sans); }
-.search-sender { width: 180px; height: var(--control-h-sm); }
-.search-filters .segmented { height: var(--control-h-sm); }
+.search-filters .filter:disabled { opacity: 0.5; cursor: not-allowed; }
+/* A room id has up to 63 characters: a label that holds one ends where its row does (its title holds the id whole), and
+ * a sentence that names one breaks inside it. */
+.search-filters .filter, .search-filters .chip, .hit-room { max-width: 100%; }
+.search-summary, .search-results .empty p, .search-results .notice { overflow-wrap: anywhere; }
+.search-syntax { display: flex; flex-direction: column; gap: var(--space-3); color: var(--text); font-size: var(--text-sm); }
+.search-syntax dt { color: var(--text); font-family: var(--font-mono); font-size: var(--text-xs); }
 .search-summary { padding: 0 var(--gutter) var(--space-3); color: var(--text-muted); font-size: var(--text-sm); }
 .search-summary strong { color: var(--text); }
 .search-notices { display: flex; flex-direction: column; gap: var(--space-2); padding: 0 var(--gutter) var(--space-3); }
@@ -283,7 +287,7 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 .hit-note { color: var(--text-muted); font-size: var(--text-xs); }
 .hit-sk { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-4); }
 .hit-sk .skeleton + .skeleton { margin-top: 0; }
-@media (max-width: 720px) { .search-sender { flex: 1 1 160px; } .search-filters .filter-divider { display: none; } }
+@media (max-width: 720px) { .search-filters .filter-divider { display: none; } }
 
 /* ── Connect an agent ───────────────────────────────────────────────────── */
 .steps { counter-reset: step; display: flex; flex-direction: column; gap: var(--space-3); max-width: 760px; }
