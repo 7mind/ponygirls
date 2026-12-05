@@ -3,11 +3,12 @@
 Status: specification of two units of the campaign "embedding models" (design
 `docs/drafts/20261205-0030-embedding-models.md`, sections 2.3, 2.4, 4.4, 4.5 and 7). No production code and no test
 code was written for it; no test suite and no service was run and no database of a service was touched. Corrected
-after two independent reviews (section 11). Base: the line `task/embedding-models` at `0dc407f04`, which holds local
-`main` as of 2026-12-05 with migration 036 and the word lists; every file-and-line reference is of that tree.
-Statements about what PostgreSQL does under concurrency are shown by experiments on a scratch PostgreSQL 18.7 with
-pgvector, in `docs/drafts/20261205-0100-chronicle-vector-retention-spec/experiments/` (cited as **[X** file**]**),
-or are marked as not shown (section 9).
+after two independent reviews, and again after their check of the corrections (section 11). Base: the line
+`task/embedding-models` at `0dc407f04`, which holds local `main` as of 2026-12-05 with migration 036 and the word
+lists; every file-and-line reference is of that tree. Statements about what PostgreSQL does under concurrency are
+shown by experiments on a scratch PostgreSQL 18.7 with pgvector, in
+`docs/drafts/20261205-0100-chronicle-vector-retention-spec/experiments/` (cited as **[X** file**]**), or are marked
+as not shown (section 9).
 
 The implementing units follow this document. Each requirement `E1.R<n>` or `E2.R<n>` names the suite and the case that
 fails without it. Section 1 lists the decisions and who made each. Section 7 lists what only the owner can decide.
@@ -27,7 +28,7 @@ Labels:
 - **[X** file**]** shown by the experiment of that name under
   `docs/drafts/20261205-0100-chronicle-vector-retention-spec/experiments/`: synthetic rows on a scratch PostgreSQL
   18.7 with pgvector; each file holds its sessions' statements and their output, and `README.md` there says how to
-  read them.
+  read them. The experiments of 2.4 run on a database that the repository's migration files made.
 - **[I]** inferred; the facts it rests on are named. Every size, duration and amount of write-ahead log (WAL) below
   that is not marked [M] is computed, not measured.
 
@@ -48,9 +49,13 @@ Labels:
   sets the piece's `ch_chunks.embedding` to NULL. The text stays, so every earlier view of a session reads as before.
 - The existing rows are cleared once by an operator's script beside the serving release. It rewrites 11.5 million rows:
   section 4.6 counts what that does.
-- No statement of either unit waits for a row lock while it holds one. What a unit cannot lock at once it passes
-  over and takes later, so neither unit can form a deadlock with the purge of a session (E1.R21, E2.R17). The first
-  version of this specification could; experiments on PostgreSQL 18.7 show both the fault and its absence now.
+- No statement of either unit waits for a row lock while its unit holds one. What a unit cannot lock at once it
+  passes over and takes later, so neither unit is in a cycle of row locks, with the purge of a session or with
+  anything else (E1.R21, E2.R17). The first version of this specification could be; experiments on PostgreSQL 18.7
+  show both the fault and its absence now.
+- Table locks are another matter. Beside the start of a second process on the database a unit can be ended as a
+  deadlock's victim, or the start can. That kind of failure exists today, for requests and for the retirement units
+  of the release before E2; E1 adds one instance of it and E2 none (2.4).
 - Neither unit returns disk space to the operating system. Both make it reusable inside PostgreSQL. Section 3.5 and
   section 4.6 say what an operator can run to return it, and what that locks.
 
@@ -93,7 +98,7 @@ Labels:
 | C7 | E2: the vector is cleared in the transaction that deletes the search row, 2,500 rows a transaction. | (a) A later sweep. (b) 10,000 rows a transaction, today's bound. | (a) needs a way to find the rows: `ch_chunks` has no index for it. (b) would write about four times today's WAL a transaction **[I]** (E2.R8). |
 | C8 | E2: the existing rows are cleared by an operator's script, beside the serving release. | (a) The maintenance pass. (b) A rewrite of `ch_chunks`. | (a) would scan 17.45 million rows; in steady state there is nothing to find. (b) locks the table that every search hit reads (`Search.scala:417`). |
 | C9 | E2: an incremental publication that finds a parent's piece without a vector fails `stale-claim` when its parent is no longer published, and `internal` otherwise (E2.R4). | `internal` in both cases. | `internal` ends the worker's run "and with it the server" (`Models.scala:621`, `:901-902`; `Main.scala:114`); a replaced parent is a state the switch already handles (`PublicationRules.scala:52-54`). |
-| C10 | E1 and E2: no statement of either unit waits for a row lock. Every row a unit deletes or updates it has locked first with `SKIP LOCKED`; what it could not lock it passes over, and a later unit takes it (E1.R8, E2.R6, E2.R7). | A lock order shared with purge. | Purge deletes a source's chunks and then its jobs, and each deletion cascades (`Auth.scala:526`); its order inside a cascade is PostgreSQL's, not the code's. Both first forms deadlocked with it **[X** `k1-earlier-form.txt`, `k2-earlier-form.txt`**]**. |
+| C10 | E1 and E2: no statement of either unit waits for a row lock while its unit holds one. Every row a unit deletes or updates it has locked first with `SKIP LOCKED`; what it could not lock it passes over, and a later unit takes it (E1.R8, E2.R6, E2.R7). | A lock order shared with purge. | Purge deletes a source's chunks and then its jobs, and each deletion cascades (`Auth.scala:526`); its order inside a cascade is PostgreSQL's, not the code's. Both first forms deadlocked with it **[X** `k1-earlier-form.txt`, `k2-earlier-form.txt`**]**. |
 
 ## 2. What both units rest on
 
@@ -207,9 +212,10 @@ a rebuild's supersession at the head).
 - **Phase P** (`Database.scala:707-719`): P0 finds or stages the run's generation (`:746-760`); P1 writes passages
   (`:761-780`); P2 writes the chunks with their vectors, read back from the run's embedding parts for every window from
   the step it resumes at (`:792-817`; `Models.scala:502-520`); P3 copies the staged chunks into search rows
-  (`:812-842`); then the switch (`:847-880`). A part that P2 does not find is the fault `internal` "accepted window
-  result missing for the publication" (`Models.scala:411`), and `internal` is raised out of the worker: such faults
-  "end the worker run (and with it the server)" (`Models.scala:621`, `:901-902`; `Main.scala:114`).
+  (`Database.scala:822-852`); then the switch (`Database.scala:857-890`). A part that P2 does not find is the fault
+  `internal` "accepted window result missing for the publication" (`Models.scala:411`), and `internal` is raised out
+  of the worker: such faults "end the worker run (and with it the server)" (`Models.scala:621`, `:901-902`;
+  `Main.scala:114`).
 - A staged generation of a job that is not `Queued` or `Running` with the staging run is swept
   (`PassageStorage.scala:188-193`; `StorageMaintenance.scala:93-98`). So the retry of a Failed job stages anew and
   replays every window in P2, unless the retry commits before the sweep reaches the staged generation: then it is
@@ -220,6 +226,96 @@ a rebuild's supersession at the head).
   (`EpochMaintenance.scala:11-15`, `:23`, `:28`; `PostgresMaintenance.scala:27-30`, `:63-66`, `:99-100`;
   `Database.scala:41-43`). A step loops until it has nothing left (`PostgresMaintenance.scala:30`): nothing bounds what
   one pass does.
+
+### 2.4 Table locks: a start beside a serving process
+
+The rules of E1.R21 and E2.R17 are about row locks. This subsection says what is true of table locks. It requires
+nothing of a statement; E1.R18 and E2.R15 carry it into the operations text.
+
+**A start and its tables [C].** A start runs its migrations in one transaction (`PostgresLifecycle.scala:122-177`),
+and many of their statements ask for a table's lock whether or not they change anything (E2.R1). The operations
+text describes what follows for requests, in the paragraph "A start beside a serving stand-by, after the first
+application" (`docs/operations.md:526-549`). The start's transaction "takes tables in the order of its migrations
+and holds each to its end". "PostgreSQL ends a request, or the start, only where each holds what the other waits
+for (`deadlock detected`, after its deadlock timeout): the request is answered `503` or `500` `unavailable` and can
+be sent again, or the start fails, leaves nothing and is started again." The paragraph then lists the requests that
+"can still meet a start that way". The maintenance is not in that list.
+
+**The order of a later start [X** `start-table-locks.txt`**]** on the tables that the units use, with the lines
+that ask **[C]**:
+
+| Asked by | Table | Lock |
+|---|---|---|
+| `migrations/001.sql:14` | `ch_jobs` | `SHARE` (`CREATE INDEX IF NOT EXISTS`) |
+| `migrations/001.sql:16` | `ch_chunks` | `ACCESS EXCLUSIVE` (`ADD COLUMN IF NOT EXISTS`) |
+| `migrations/002.sql:12-13` | `ch_search_chunks` | `SHARE` |
+| `migrations/003_index_progress.sql:1` | `ch_jobs` | `ACCESS EXCLUSIVE` |
+| `migrations/008_problem_passages.sql:1` | `ch_generations` | `ACCESS EXCLUSIVE` |
+| `migrations/009_transient_security_epoch.sql:29` | `ch_sources` | `ACCESS EXCLUSIVE` (`DROP TRIGGER IF EXISTS`) |
+| `migrations/010_index_checkpoints.sql:18` | `ch_index_checkpoints` | `ACCESS EXCLUSIVE` (`ALTER COLUMN … TYPE`) |
+| `migrations/027_window_reuse.sql:29` | `ch_index_checkpoint_refs` | `SHARE` |
+| `migrations/028_generation_lineage.sql:63` | `ch_search_chunks` | `ACCESS EXCLUSIVE` |
+
+These files ask for no lock on `ch_generation_retirements`, `ch_search_retirements` or `ch_staged_generations`. The
+migrations of E1.R9 and E2.R1 add nothing to this order: E1's asks for `SHARE` on `ch_index_checkpoints`, which the
+start holds exclusively from 010 on, and E2's guarded statement asks for no lock at a later start **[X**
+`k5-start-lock.txt`**]**.
+
+**Who can meet a start [C].** A process alone meets its own start only if that start still runs 60 s after the
+process's graph was made: its workers begin after its start (`Main.scala:43`, `:114`), and its maintenance makes
+its first pass then (`EpochMaintenance.scala:23`, `:28`; `Main.scala:35-43`). A later start that waits for nothing
+has ended long before ("29 to 80 ms" on the test host, `docs/operations.md:532-533`). Otherwise it takes a second
+process on the database whose start runs beside a serving one: a stand-by (`serve-standby` makes the same graph,
+with the maintenance and without workers: `Main.scala:31-47`, `:95-96`; `plugins/ChroniclePlugin.scala:71-74`), a
+server started beside a serving stand-by, or the `migrate` command beside a server (`Main.scala:23-26`). The team's
+deployment runs one process (section 9).
+
+**The units' orders and their cycles [X].**
+
+- **A unit of E1.R8** asks for `ch_index_checkpoints`, then for `ch_jobs`, `ch_sources` and
+  `ch_index_checkpoint_refs`. The start takes `ch_jobs` exclusively in 003 and asks for `ch_index_checkpoints` in
+  010. A unit that begins while the start is between the two holds `ch_index_checkpoints` and waits for `ch_jobs`;
+  the start then waits for `ch_index_checkpoints`, and PostgreSQL ends one of the two: the start in run 1, at line
+  18 of 010, and the unit in run 2 **[X** `k1-start-beside-unit.txt`**]**. Which of the two is a matter of timing;
+  the runs arrange each by the moment at which the start goes on.
+- **A unit of a generation's retirement** reads `ch_sources` in its first statement and asks for `ch_chunks` in
+  its second (`PassageStorage.scala:385`, `:388-391`). The start takes `ch_chunks` exclusively in 001 and asks for
+  `ch_sources` in 009. A unit that begins while the start is between the two holds `ch_sources` and waits for
+  `ch_chunks`; the start then waits for `ch_sources`. **This cycle exists in the release before E2:** PostgreSQL
+  ended today's unit **[X** `k2-start-beside-todays-unit.txt`**]**. A unit of E2.R6 asks for the same tables in the
+  same order, in stronger modes on `ch_chunks` and `ch_search_chunks`, and meets the start in the same place: the
+  unit was ended in run 1, the start in run 2, at line 29 of 009 **[X** `k2-start-beside-unit.txt`**]**.
+- **A unit of a range's retirement** of the release before E2 asks for `ch_search_chunks`, which it deletes from,
+  and then for `ch_chunks` (`PassageStorage.scala:368`). The start takes `ch_chunks` in 001 and asks for `SHARE` on
+  `ch_search_chunks` in 002: a cycle of its own, in which PostgreSQL ended today's unit **[X**
+  `k2-start-beside-todays-unit.txt`, the last part**]**. The statement of E2.R7 asks for `ch_chunks` first, as the
+  start does; in the same arrangement it waited holding nothing that the start asks for, the start committed, and
+  the unit went on **[X** `k2-start-beside-unit.txt`**]**. That is a consequence of locking the chunks first
+  (E2.R7), not a goal of it.
+
+So E1 and E2 add no new kind of failure. The kind exists today: for requests by the operations text, for the
+maintenance by these experiments. E2's units have the instance of a generation's unit as it is today and not the
+one of a range's unit. E1's unit is one more instance.
+
+**What the one that is ended leaves [X, C].** A start that is ended fails with `deadlock detected` and its
+transaction leaves nothing; the process ends with the one line of a failed start and is started again
+(`Main.scala:74-81`). A unit that is ended changes nothing. A unit of E1 fails its caller, and the next pass repeats
+it (E1.R6, E1.R8): in run 2 every part was there afterwards, and a later unit removed them. A retirement unit leaves
+its retirement queued, and the next call takes it (E2.R17): in its runs no search row and no vector had changed.
+
+**The scripts.** The batch statement of E2's script is a transaction of its own and asks for `ch_chunks` first;
+beside a start it waited holding no table and went on when the start had committed **[X**
+`k2-start-beside-unit.txt`, the last part**]**. The counting script of E1.R12 reads several tables in one read-only
+transaction and can meet a start as a request can **[I]**; it is then run again.
+
+**Not pursued.** With the relations of `parts` in the start's order (`ch_jobs`, `ch_sources`, then
+`ch_index_checkpoints`) a unit of E1 waits for `ch_jobs` holding no table, and the cycle does not form **[X**
+`k1-start-beside-unit.txt`, run 3**]**. The statement of E1.R8 is not changed for that: the class remains for the
+retirement units and for requests, and an order of locks that follows the migrations' order would have to be kept
+by every later editor of the statement and of the migrations.
+
+*Test:* none in a suite: the cycle needs the start of a second process. Section 9 lists it with what only an
+experiment shows.
 
 ## 3. E1: embedding checkpoints are not kept beyond their use
 
@@ -466,13 +562,16 @@ this specification allowed are withdrawn.
   (read from `pg_constraint`).
 
 **E1.R21. No statement of E1 waits for a row lock.** Every row that a unit deletes, a reference included, the same
-statement has locked before with `SKIP LOCKED`; what it cannot lock it passes over (E1.R8). A deadlock is a cycle of
-transactions each of which waits for the next; a unit waits for no row lock, so it is in no such cycle, and no
-transaction is ended as a deadlock's victim because of E1. The rule is specified against the purge of a session. A
-purge deletes the source's chunks, generations, jobs and revisions in one transaction (`Auth.scala:526`); the
-deletion of a job cascades to its parts (`migrations/010_index_checkpoints.sql:7`) and to its references
-(`migrations/027_window_reuse.sql:13`), in an order that is PostgreSQL's and not the code's. Shown on PostgreSQL
-18.7 against the purge's statements (`experiments/purge.sql`):
+statement has locked before with `SKIP LOCKED`; what it cannot lock it passes over (E1.R8). So no unit is in a
+cycle of row locks: not with a purge, not with a worker (its run has not ended, and no unit selects its rows, 3.2),
+not with another unit. That is all this requirement claims. Table locks are another matter: beside the start of
+another process a unit can be ended as a deadlock's victim, or the start can (2.4).
+
+The rule is specified against the purge of a session. A purge deletes the source's chunks, generations, jobs and
+revisions in one transaction (`Auth.scala:526`); the deletion of a job cascades to its parts
+(`migrations/010_index_checkpoints.sql:7`) and to its references (`migrations/027_window_reuse.sql:13`), in an
+order that is PostgreSQL's and not the code's. Shown on PostgreSQL 18.7 against the purge's statements
+(`experiments/purge.sql`):
 
 | Arrival | What happens | Experiment |
 |---|---|---|
@@ -489,21 +588,24 @@ the snapshot. E1's release records no reference to an embedding part (E1.R1); on
 does (E1.R22), and then the unit fails on the foreign key and changes nothing **[X**
 `k4-reference-after-snapshot.txt`**]**. **Not shown:** the check waiting because a third transaction holds such a
 late reference at that moment. It needs a process of an earlier release and a purge within one statement's time,
-and is outside the precondition of E1.R22.
+and is outside the precondition of E1.R22. Review A reproduced it when it checked the corrections: under a lock
+timeout the check ended `55P03`, and the part and the reference stayed.
 
-A unit can still wait for a lock on a whole table, as every statement on that table does today: the index build of
-a start (E1.R9), a `VACUUM FULL` (3.5), the rollback script of 027. A unit that removes fewer parts than its bound,
-because it passed some over or because none are left, ends its caller's loop (E1.R5, E1.R6); the next pass takes
-what was passed over.
+A unit can still wait for a lock on a whole table, as every statement on that table does today: behind a start
+(2.4), a `VACUUM FULL` (3.5), the rollback script of 027. A unit that removes fewer parts than its bound, because
+it passed some over or because none are left, ends its caller's loop (E1.R5, E1.R6); the next pass takes what was
+passed over.
 *Tests:* `EmbeddingPartRetirementTest`, PostgreSQL only, with a second and a third connection and no trigger:
 - "a unit beside a purge that holds a reference waits for nothing". Planted: source S1 with a Complete job that
-  holds an embedding part; source S2 with a Complete job that holds a reference to that part. A second connection
-  locks a row that the purge deletes after the jobs (S2's row of `ch_revisions`, `FOR UPDATE`) and keeps its
-  transaction open. A thread runs the operation `Purge` of S2 on a third connection: it deletes S2's jobs, the
-  reference with them, and waits at its last statement. The case waits until `pg_stat_activity` shows that backend
-  waiting for a lock. It then runs the maintenance's `retire` and asserts that it returns, within a bound of
-  seconds, while the purge still waits, and that the part and the reference are in place. The second connection
-  commits; the purge ends without an error; a second `retire` removes the part.
+  holds an embedding part; source S2 with a Complete job that holds a reference to that part. The server never
+  writes such a reference: its lookup is confined to the claim's source and profile (`IndexCheckpoints.scala:145`).
+  The case plants it only to arrange the locks. A second connection locks a row that the purge deletes after the
+  jobs (S2's row of `ch_revisions`, `FOR UPDATE`) and keeps its transaction open. A thread runs the operation
+  `Purge` of S2 on a third connection: it deletes S2's jobs, the reference with them, and waits at its last
+  statement. The case waits until `pg_stat_activity` shows that backend waiting for a lock. It then runs the
+  maintenance's `retire` and asserts that it returns, within a bound of seconds, while the purge still waits, and
+  that the part and the reference are in place. The second connection commits; the purge ends without an error; a
+  second `retire` removes the part.
 - "a purge beside a unit waits for it and completes". The case executes the unit's statement in a transaction of
   its own and keeps it open. A thread runs `Purge` of the part's source; the case waits until `pg_stat_activity`
   shows it waiting, and commits. The purge ends without an error, and no job, part or reference of the source is
@@ -588,8 +690,10 @@ possible. Neither loses a row that a run needs:
 
 - A removal takes the part between that worker's read and its reference. The reference fails on the foreign key
   (`23503`) and that worker's transaction changes nothing **[X** `k4-earlier-release.txt`**]**. The earlier release
-  fails the attempt and charges it to the job (review B's reading of that release's worker; not read again for this
-  specification). Its next attempt finds no part to take and embeds.
+  takes that for a fault of the store and records the attempt as failed (`PostgresFailures.scala:49`;
+  `Models.scala:624-636`) **[C]**. Such a failure counts against the job's attempts like any other, so a job can
+  end `Failed` by them (`Database.scala:912`). While the job has attempts left, its next attempt finds no part to
+  take and embeds.
 - That worker commits its reference after a removal's snapshot and before the removal locks the part. The removal
   fails on the foreign key and changes nothing **[X** `k4-reference-after-snapshot.txt`**]**; it fails its caller
   (E1.R8). The next pass finds the part named by a reference of a run that has not ended, and keeps it.
@@ -699,7 +803,10 @@ for the suites whose number of cases changes. `docs/operations.md`: the section 
 (`:144-152`) corrected for embedding parts, and a new section for E1's release with: what the first hours after the
 deployment do (E1.R13), the script of E1.R12 and when to run it (before the deployment, and after), the log line of
 E1.R11, the whole of 3.5, that a rollback needs no script (E1.R14), and the precondition of E1.R22 in these words: no
-process of an earlier release works on the database beside this one; with what happens where it does.
+process of an earlier release works on the database beside this one; with what happens where it does. The section
+also says what 2.4 says of a removal's unit beside the start of another process, in the manner of the paragraph "A
+start beside a serving stand-by, after the first application" (`:526-549`) and with a reference to it: the unit
+joins that paragraph's list of what can still meet a start, with what each of the two leaves when it is ended.
 *Test:* by review.
 
 **E1.R19. The relevance workflow no longer asks for embedding checkpoints.** `eval/relevance/workflow_v3.py`:
@@ -953,14 +1060,16 @@ over.**
 (`PassageStorage.scala:366`, `:385`); the unit holds no row then. After that, every other row the unit deletes or
 updates the same statement has locked before with `SKIP LOCKED` (E2.R6, E2.R7). The word list of a deleted search
 row goes with it by the foreign key of `ch_search_words` (`migrations/036_search_words.sql:49`). No statement locks
-a stored
-word list except by deleting its search row: the lists are only inserted
+a stored word list except by deleting its search row: the lists are only inserted
 (`scripts/build-036-search-words.sql:26`; `PostgresLifecycle.scala:93`; the trigger at
 `migrations/036_search_words.sql:67`). Nothing but the word lists refers to a search row. An update of `embedding`
 changes no key, so it touches neither of the two tables that refer to a chunk (`migrations/002.sql:4`;
 `migrations/008_problem_passages.sql:32`). No trigger fires on a statement of a unit (grep of `CREATE TRIGGER` over
-`migrations/`) **[C]**. So a unit that holds a row waits for none, is in no cycle of waits, and no deadlock involves
-it.
+`migrations/`) **[C]**. So a unit that holds a row lock waits for no row lock, and no unit is in a cycle of row
+locks: not with a purge, not with the script, not with another unit. That is all this requirement claims of locks.
+Table locks are another matter: a unit holds its retirement's row and the tables of its first statement while it
+asks for those of its second, as today's unit does, and beside the start of another process it can be ended as a
+deadlock's victim, or the start can (2.4).
 
 The rule is specified, as E1.R21 is, against the purge of a session (`Auth.scala:526`). A purge deletes the
 source's chunks, and their deletion cascades to their search rows (`migrations/002.sql:4`); then the source's
@@ -1116,6 +1225,10 @@ the repository's operator scripts (`scripts/down-027-window-reuse.sql:9-12` for 
   `cleared` (it reached the last generation and passed over nothing), `incomplete` (it passed over rows: run it
   again), or `slice-complete` with `UNSERVED.next_generation|<id>` (it stopped after `max_batches`: run it again with
   `from_generation`).
+  An outcome speaks of the generations that its run went through: of a run that began at `from_generation`, of
+  those from there on. `cleared` at the end of such a run says nothing of the generations before it, in which an
+  earlier run may have passed rows over. What certifies the whole table is the preflight: its `chunks.to_clear`
+  is 0.
 - It can be interrupted at any point and run again: what is cleared is passed over.
 - The order is by generation and ordinal because that is the order in which P2 wrote the rows
   (`Database.scala:806-816`), so the chunks of a statement share heap pages and TOAST pages **[I]**; in the order of
@@ -1154,9 +1267,10 @@ run clears it"; "runs of `max_batches` 1 with `from_generation` clear together w
 after `cleared` changes nothing"; "a statement clears at most `batch_rows` chunks".
 
 **E2.R12. The script beside the serving release.** It never waits for a row lock while it holds one (`SKIP
-LOCKED`), so it can form no deadlock with a statement of the server; it sets `lock_timeout` to 5 s, so that it does
-not wait long behind a statement that locks the whole table; it holds no lock while it pauses. What it can meet
-**[I from C]**:
+LOCKED`), so it is in no cycle of row locks with a statement of the server. Its batch statement is a transaction of
+its own and asks for `ch_chunks` first: beside a start it waited holding no table, and went on when the start had
+committed (2.4). It sets `lock_timeout` to 5 s, so that it does not wait long behind a statement that locks the
+whole table; it holds no lock while it pauses. What it can meet **[I from C]**:
 
 | The server's statement | Why the script neither harms it nor waits for it |
 |---|---|
@@ -1215,10 +1329,16 @@ model (`MemoryPublications.scala:94`, `:118`) and the ClickHouse store, which ha
 `PostgresMaintenance.scala:7-17`, `:61-62` say that a retirement of search rows takes the vectors of their chunks.
 `docs/operations.md`: the sentence "Earlier generations' chunk and passage rows stay, as before" (`:133-135`) gains
 "without their vectors", and a new section for E2's release holds the migration and its lock (E2.R1), the script
-with its modes and outcomes (E2.R11 to E2.R13), the whole of 4.6, and that a rollback needs no script (E2.R16). The
-on-demand upload harness bounds the "chunk updates and deletes" of an incremental publication by the pieces it wrote
-(`scripts/upload-bounds.py:2059`); with E2 the updates are the parent's pieces that the version superseded, and the
-unit restates that bound. The harness is on demand (`README.md:88-91`); the unit's report says whether it was run.
+with its modes and outcomes (E2.R11 to E2.R13), the whole of 4.6, and that a rollback needs no script (E2.R16). It
+says that an outcome of the script speaks of the generations its run went through, and that the preflight's
+`chunks.to_clear` of 0 is what certifies the table (E2.R11). It also says what 2.4 says of a retirement's units
+beside the start of another process, in the manner of the paragraph "A start beside a serving stand-by, after the
+first application" (`:526-549`) and with a reference to it: the units join that paragraph's list of what can still
+meet a start, as before this release, with what each of the two leaves when it is ended.
+The on-demand upload harness bounds the "chunk updates and deletes" of an incremental publication by the pieces it
+wrote (`scripts/upload-bounds.py:2059`); with E2 the updates are the parent's pieces that the version superseded,
+and the unit restates that bound. The harness is on demand (`README.md:88-91`); the unit's report says whether it
+was run.
 *Test:* by review.
 
 **E2.R16. The previous release still starts and works** on a database that E2's release and the script have
@@ -1412,25 +1532,45 @@ rests on it. Where it, or the design's summary of it, differs from what section 
 - **Writers outside the server's main sources.** P1 to P4 were derived by reading every statement of
   `chronicle/server/src/main` that writes `ch_jobs.state`, `ch_jobs.run_id`, `ch_sources.revision`,
   `ch_sources.published`, a search row or a segment row. The rollback scripts write some of these with the server
-  stopped. A branch that adds such a writer (other campaigns hold some: **[W]** spec `:1205-1211`) has to keep the
-  four properties; the cases of E1.R4 and of section 4 are what would show a break.
+  stopped. Two statements of the migrations run at every start and keep the properties: 001 ends the jobs below
+  their source's head that are still `Queued` or `Running` (`migrations/001.sql:19-20`), which only makes runs
+  ended; the copy of 002 selects nothing once the ledger holds row 2 (`migrations/002.sql:14-18`; P4). A branch
+  that adds such a writer (other campaigns hold some: **[W]** spec `:1205-1211`) has to keep the four properties;
+  the cases of E1.R4 and of section 4 are what would show a break.
 
-**Not shown by an experiment.** The experiments use a handful of synthetic rows on tables with the real keys and
-none of the real triggers. They show which row locks a statement takes, what it waits for and how it ends beside
-another transaction. They do not show:
+**Shown by an experiment only.** Two things have no case in a suite, because a suite cannot arrange them:
+
+- the two failures of a process of an earlier release beside E1's (E1.R22): a suite runs one release, and the
+  second failure needs a commit between a statement's snapshot and its first row lock;
+- the cycle of table locks between a unit and the start of another process (2.4): it needs a second process's
+  start.
+
+**Not shown by an experiment.** The experiments use a handful of synthetic rows: those of sections 3 and 4 on
+tables with the real keys and none of the real triggers, those of 2.4 on a database that the repository's migration
+files made. They show which locks a statement takes, what it waits for and how it ends beside another transaction.
+They do not show:
 
 - the foreign key's check of a removal waiting for a reference that was committed after the removal's snapshot and
-  that a third transaction holds at that moment (E1.R21). It is outside the precondition of E1.R22;
-- the locks on whole tables that this specification names from PostgreSQL's documentation: `SHARE` of an index
-  build (E1.R9), `SHARE UPDATE EXCLUSIVE` of `VACUUM` and `ACCESS EXCLUSIVE` of `VACUUM FULL` (3.5, 4.6), and what
-  waits behind each. The `ACCESS EXCLUSIVE` of the two `ALTER TABLE` statements of E2.R1 is shown;
-- the cascade of a purge in every order that PostgreSQL may choose. The experiments stop a purge at four points;
-  for any other order the argument is that a unit waits for no row lock (E1.R21, E2.R17);
+  that a third transaction holds at that moment (E1.R21). It is outside the precondition of E1.R22; review A
+  reproduced the wait;
+- the locks on whole tables that this specification names from PostgreSQL's documentation: `SHARE` of the index
+  build of E1.R9 when it is first applied, `SHARE UPDATE EXCLUSIVE` of `VACUUM` and `ACCESS EXCLUSIVE` of `VACUUM
+  FULL` (3.5, 4.6), and what waits behind each. The table locks of a later start (2.4) and the `ACCESS EXCLUSIVE`
+  of the two `ALTER TABLE` statements of E2.R1 are shown;
+- a start as the server makes it. The experiments of 2.4 run the migration files and the index statement of
+  `PostgresLifecycle.scala:146` in psql, in the start's order. They do not run the lifecycle's own statements
+  between the files, migration 034 with the account tables, or the start's later transactions (migration 017 is in
+  the second);
+- cycles of more than two sessions, and cycles through a row lock and a table lock together. A unit of E1 is one
+  statement and asks for its tables before it reads a row (in the runs of 2.4 it waits for `ch_jobs` so). A unit of
+  E2 holds its retirement's row while it asks for the tables of its second statement, as today's unit does; review
+  B read no cycle out of that, and nothing here shows it;
+- the cascade of a purge in every order that PostgreSQL may choose. The experiments stop a purge at four points,
+  and review B ran the other order of the cascade; for any other the argument is that a unit waits for no row lock
+  (E1.R21, E2.R17);
 - the operation `Purge` and the units as the server runs them: its JDBC transactions, the statement on
   `ch_uploads`, the security triggers of `migrations/009_transient_security_epoch.sql`. The experiments run the
   statements in psql. The cases of E1.R21 and E2.R17 are what shows them in the server;
-- how a worker of an earlier release records a reference that fails on the foreign key (E1.R22): taken from
-  review B;
 - any cost: the plans of the units' statements, their duration and their WAL on rows of production's size
   (E1.R10, E2.R8).
 
@@ -1469,3 +1609,16 @@ figures of 3.5 and 4.6 are restated as amounts before compression, with the char
 
 The requirement numbers of the first version are kept. The three new requirements have the next free numbers and
 stand where they belong: E1.R21 after E1.R8, E1.R22 after E1.R14, E2.R17 after E2.R7.
+
+**After the check of the corrections.** Review B found them sound. Review A found K1 to K8 closed and one new
+fault, in a sentence that the correction of K1 had added. The coordinator's list is L1 to L4.
+
+| | What was wrong | What changed |
+|---|---|---|
+| L1 | E1.R21 concluded that no transaction is ended as a deadlock's victim because of E1. A cycle can run through table locks: the start of another process beside a unit (review A, by experiment) | E1.R21, E2.R17 and E2.R12 claim what is shown: no cycle of row locks. 2.4 is new: the order of a start's table locks, who can meet a start, the cycles of E1's unit and of the retirement units of today's release and of E2, and what the one that is ended leaves. E1.R18 and E2.R15 carry it into the operations text. Four experiments. No statement is changed |
+| L2 | E1.R22 did not say that the failed attempts of an earlier release's worker count against the job; E2.R11 did not say which generations an outcome speaks of | both say it, and E2.R15 carries the second into the operations text |
+| L3 | two references of 2.3 were of the tree before the merge | corrected; every reference without a file name was checked against the file it continues |
+| L4 | the first case of E1.R21 plants a reference that the server never writes | the case says so |
+
+From the same round: section 9 names the two statements of the migrations that write a job's state or a search row
+at every start, and lists what only an experiment shows.

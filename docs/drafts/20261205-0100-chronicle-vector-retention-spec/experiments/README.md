@@ -43,3 +43,34 @@ How to read them:
   buffering can change by a moment; the purge's seconds are what tells who waited.
 - Process and transaction numbers are replaced by `N` and `T`; long lines are cut at 240 characters. Times are those
   of one run and differ by tenths of a second between runs.
+
+## A start beside a unit (the table locks of section 2.4)
+
+Four more files, of the last correction: `start-table-locks.txt`, `k1-start-beside-unit.txt`,
+`k2-start-beside-todays-unit.txt`, `k2-start-beside-unit.txt`. They differ from the experiments above in three things.
+
+- **The database is made by the repository's migration files**, not by `setup.sql`: `start.sql` runs them in the
+  order of `PostgresLifecycle.start`, with the index statement of `PostgresLifecycle.scala:146` (`start-index.sql`)
+  and migration 036, once to make the database and again, in one transaction, as the start of another process. Not
+  run: the lifecycle's own statements between the files, migration 034 with the account tables, and the start's
+  later transactions (migration 017). `start-standin.sql` makes the one table that migration 032 needs from the
+  shared library. `units-migrations.sql` holds what the migrations of E1.R9 and E2.R1 execute; the runs of today's
+  unit are made before it is applied.
+- **The start is held** for some seconds after one of its files (`pg_sleep`), a stand-in for a start that is at
+  that point when the unit begins. Nothing else is arranged: the unit's statements are run as they are.
+- **`deadlock_timeout` is 2 s** (PostgreSQL's default is 1 s), to leave time for an observer's reading of
+  `pg_locks` (`locks.sql`) while both sessions wait. Which of the two PostgreSQL ends depends on which of them began
+  to wait last; the runs arrange each.
+
+Statements: `removal.sql` (E1.R8), `removal-jobs-first.sql` (not the statement of E1.R8: its relations in the
+start's order), `todays-unit.sql` and `todays-range-unit.sql` (a generation's and a range's unit of the release
+before E2), `unit-plain.sql` and `range-unit-plain.sql` (the same two as E2.R6 and E2.R7 have them),
+`script-statement.sql`, `own-locks.sql` (a session's own table locks), `fixture-real-k1.sql`,
+`fixture-real-k2.sql`. A line `[file:n] ERROR` names the file and the line of the statement that failed.
+
+| File | What it shows |
+|---|---|
+| `start-table-locks.txt` | the table locks of a later start, file by file |
+| `k1-start-beside-unit.txt` | a unit of E1.R8: the start ended (run 1), the unit ended (run 2); with its relations in the start's order it only waits (run 3) |
+| `k2-start-beside-todays-unit.txt` | the release before E2: a generation's unit ended, and a range's unit ended |
+| `k2-start-beside-unit.txt` | E2: a generation's unit ended (run 1), the start ended (run 2); a range's unit and the script's statement only wait |
