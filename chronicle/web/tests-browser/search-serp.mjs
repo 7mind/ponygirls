@@ -196,7 +196,7 @@ try {
       await input(page).fill(`mode:${mode} source`); await submit(page); await ready(page);
       await barText(page, `${fixture.archiveSearchCount} conversations · ${FIRST_BATCH} loaded`);
       await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
-      await page.getByText('Up to 1000 published chunks per text operand, not a row cap. Hybrid also includes exact lexical HEAD matches.').waitFor();
+      await page.getByText('Up to 1000 published chunks per text operand, not a row cap. Hybrid also includes whole-word matches in published passages and metadata.').waitFor();
       await page.keyboard.press('Escape');
       if (mode === 'semantic') { await loadAll(page); assert.equal(await rows(page).count(), 12); assert.equal(await page.locator('[data-list-foot="end"]').textContent(), 'End of results · 12 conversations'); }
       else assert.equal(await page.locator('[data-list-foot="end"]').count(), 0, 'a long list is not at its end');
