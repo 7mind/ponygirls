@@ -57,8 +57,11 @@ import ponygirls.clickhouse.{ClickHouseEngine,Parameter,SnapshotQuery,SnapshotTa
   *    unit writes of them is in the unit's one block with its other rows. The start-up of the account rows
   *    (`AuthTxn.initialize`) is the layout of the account kinds, recorded or found recorded, which the start's unit
   *    of the binding has written already ([[ClickHouseStartup]]). Manure's part of the identity history of the
-  *    imperative accounts is [[CreatorCheck]]. A refusal of the account storage that a work kept to itself is
-  *    raised when the work has returned, by the library, as the fence's is: such a unit commits nothing.
+  *    imperative accounts is [[CreatorCheck]]. A failure that a work kept to itself is raised when the work has
+  *    returned, as the fence's refusal is, and such a unit commits nothing: a failure of a call of the account
+  *    rows, which the library's row store keeps for the unit (`ClickHouseAccounts.writing`), and a refusal of the
+  *    bring-up, which is no call of that row store and which this storage keeps ([[UnitRows.kept]]): a store whose
+  *    account kinds another layout wrote is written by no unit that brought the accounts up.
   *
   * Where it cannot equal PostgreSQL:
   *
@@ -89,7 +92,7 @@ private[clickhouse] final class ClickHouseUnits(engine: ClickHouseEngine,root: R
     val result = root.run {
       val rows = UnitRows.writing(view,fence)
       val result = ClickHouseAccounts.writing(view,clock,fingerprints => fingerprints,AccountRules.standard,AccountEffects.none) { store =>
-        work(new WritingUnit(rows,new StoreAuthTxn(store,() => ClickHouseAccounts.initialize(view),CreatorCheck.created(rows,_))))
+        work(new WritingUnit(rows,new StoreAuthTxn(store,() => rows.kept(ClickHouseAccounts.initialize(view)),CreatorCheck.created(rows,_))))
       }
       rows.verify()
       result

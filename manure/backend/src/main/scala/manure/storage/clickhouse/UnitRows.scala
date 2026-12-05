@@ -9,9 +9,13 @@ import scala.collection.mutable
   * rows are the unit's own: they are held by this object, which is made for one unit and not used after it.
   *
   * A point read is one statement; several keys and ranges are one (`ReadView.getAll`), and where their rows measure
-  * more than one such call may be answered, the same keys and ranges are read one by one. Only rows of the store's
-  * own kinds are asked for here: the rows of the accounts and of the index are their adapters', which read and write
-  * them through the unit's view, and a row that another writes is never held here.
+  * more than one such call may be answered, the same keys and ranges are read one by one. The rows that a range
+  * returned are the unit's as the rows of keys are, whether the range was read with keys or by itself: none of them
+  * is asked of the store again by its key. A range itself is never answered from what the unit holds: asked again,
+  * it is a statement again. So what a unit holds grows with what it reads, and a unit that pages through a kind
+  * holds every page until it ends. Only rows of the store's own kinds are asked for here: the rows of the accounts
+  * and of the index are their adapters', which read and write them through the unit's view, and a row that another
+  * writes is never held here.
   *
   * '''The fence''' ([[RootFence]]). Every unit that may write is judged: the two rows of `manure.root` are read at
   * the unit's head and compared with what the start accepted. The unit's first use is judged: the two rows ride with
@@ -25,13 +29,18 @@ import scala.collection.mutable
   * the same way, and [[verify]] raises the refusal when the work has returned, so a work that kept it to itself
   * commits nothing and is answered the refusal. A unit that only reads is not fenced.
   *
+  * '''A refusal that is the unit's''' ([[kept]]). What a call made for the unit beside the store's rows throws, the
+  * bring-up of the accounts, is kept as the fence's refusal is: every later use of the unit raises it again, and so
+  * does [[verify]].
+  *
   * Used by the one thread that runs the unit's work.
   */
 private[clickhouse] final class UnitRows private (reads: ReadView,writes: Option[WriteView],fence: Option[(RootFence,RootAccepted)]):
   private val known = mutable.HashMap.empty[(String,String),Option[Row]]
   /** In a unit that may write: whether the fence is still to be judged, which the unit's first use does. */
   private var unjudged = fence.nonEmpty
-  private var refused = Option.empty[StoreRefusal]
+  /** The failure that ends this unit whatever its work makes of it: the fence's refusal, or what [[kept]] caught. */
+  private var refused = Option.empty[Throwable]
   private def invariant(what: String): Nothing = throw new IllegalStateException("store invariant: " + what)
   private def own(kind: String): Unit = if !kind.startsWith(ManureKinds.Prefix) then invariant("a row of another adapter's kind asked of the store's own rows")
 
@@ -82,14 +91,17 @@ private[clickhouse] final class UnitRows private (reads: ReadView,writes: Option
           // read for a unit that the fence refuses, whatever becomes of the reads after it.
           alone()
           single(first,ranges)
-      later.grouped(ReadLimits.MaxKeys).foreach(one(_,Vector.empty))
+      further(later)
       found
     else if unknown.isEmpty && ranges.isEmpty then Vector.empty
     else
-      val calls = unknown.grouped(ReadLimits.MaxKeys).toVector
-      val found = one(calls.headOption.getOrElse(Vector.empty),ranges)
-      calls.drop(1).foreach(one(_,Vector.empty))
+      val (first,later) = unknown.splitAt(ReadLimits.MaxKeys)
+      val found = one(first,ranges)
+      further(later)
       found
+  /** The keys beyond a read's first call, in calls of their own: those that the unit does not hold now that the
+    * first call's ranges were answered. */
+  private def further(later: Vector[(String,String)]): Unit = later.filterNot(known.contains).grouped(ReadLimits.MaxKeys).foreach(one(_,Vector.empty))
   /** A use of the unit that is no read of the store's own rows by [[read]]: where it is the first use of a unit that
     * may write, the fence's two rows are read by a statement of their own and judged.
     * @throws StoreRefusal `root-binding-changed` where the fence refuses the unit, and from then on */
@@ -97,18 +109,27 @@ private[clickhouse] final class UnitRows private (reads: ReadView,writes: Option
     refused.foreach(throw _)
     if unjudged then alone()
   /** The end of the work of a unit that may write, before its block and before its answer. It raises the fence's
-    * refusal of this unit where its work kept it to itself: such a unit does not commit, and its caller is answered
-    * the refusal and not what the work returned. And a unit that no use has judged is judged now, by one statement
-    * for the fence's two rows: every unit that may write is judged, also one whose work used nothing of it.
+    * refusal of this unit, and what [[kept]] caught, where its work kept it to itself: such a unit does not commit,
+    * and its caller is answered that failure and not what the work returned. And a unit that no use has judged is
+    * judged now, by one statement for the fence's two rows: every unit that may write is judged, also one whose
+    * work used nothing of it.
     * @throws StoreRefusal `root-binding-changed` where the fence refuses the unit, or has refused it */
   def verify(): Unit = use()
+  /** A call that is made for the unit beside the store's own rows, by an adapter that shares the unit: what it
+    * throws is the unit's failure from then on. It is passed on to the work, every later use of the unit raises it
+    * again, and [[verify]] raises it when the work has returned: a work that kept it to itself commits nothing. */
+  def kept[A](call: => A): A =
+    try call
+    catch case failure: Throwable =>
+      if refused.isEmpty then refused = Some(failure)
+      throw failure
 
   def get(kind: String,key: String): Option[Row] = { read(Vector(kind -> key),Vector.empty); known((kind,key)) }
   /** The rows of `keys`, each at the place of its key. */
   def all(keys: Vector[(String,String)]): Vector[Option[Row]] = { read(keys,Vector.empty); keys.map(known) }
   /** One range by the engine's range statement, which reads what it returns; inside [[read]] a range costs a read of
-    * every version under its prefix, whatever its limit. Its rows are not kept. */
-  def range(range: KeyRange): Vector[Row] = { own(range.kind); use(); reads.range(range) }
+    * every version under its prefix, whatever its limit. Its rows are kept as a read's are. */
+  def range(range: KeyRange): Vector[Row] = { own(range.kind); use(); keep(Vector.empty,Found(Vector.empty,Vector(reads.range(range)))).head }
   /** A statement of the storage's own at the unit's snapshot (`ReadView.select`). */
   def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = { use(); reads.select(query)(decode) }
   private def writer: WriteView = writes.getOrElse(invariant("a write in a unit of work that only reads"))

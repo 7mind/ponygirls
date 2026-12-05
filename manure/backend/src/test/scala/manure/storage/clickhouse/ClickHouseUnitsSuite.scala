@@ -220,7 +220,7 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
-  test("the bring-up of the accounts in a unit records the layout of the account kinds in a store that has none, in the unit's block, and finds it recorded afterwards, writing nothing; a store whose account kinds another layout wrote is refused by the account library's own refusal") {
+  test("the bring-up of the accounts in a unit records the layout of the account kinds in a store that has none, in the unit's block, and finds it recorded afterwards, writing nothing; a store whose account kinds another layout wrote is refused by the account library's own refusal, and a work that keeps that refusal to itself beside a row it wrote, and returns, is answered the refusal and commits nothing") {
     // The store of this case was bound through the port over the root's rows, which prepares no accounts.
     serving(RootLeaseKind.Shared).use { s =>
       def layout: IO[Option[String]] = s.store.own.read(_.get("account.layout","version").map(_.body))
@@ -234,21 +234,32 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
         again <- IO.blocking(this.units(s))
         _ <- s.store.own.write(_.put(Row("account.layout","version","1",Columns.empty)))
         other <- failed(units.transaction(_.accounts.initialize()))
+        log <- IO.blocking(this.units(s))
+        kept <- failed(units.transaction { unit =>
+          unit.rows.put(row("beside","a bring-up that was refused"))
+          try unit.accounts.initialize()
+          catch case _: AccountFailure => ()
+          "the work returned"
+        })
+        after <- (IO.blocking(this.units(s)),committed(s,"beside")).tupled
       yield
         assertEquals((before._1,recorded._1,recorded._2 - before._2,again - recorded._2),(None,Option("2"),1L,0L))
-        assertEquals(other,AccountFailure("config"))
+        assertEquals((other,kept),(AccountFailure("config"): Throwable,AccountFailure("config"): Throwable))
+        assertEquals(after,(log,None),"a unit whose bring-up of the accounts was refused committed")
     }.unsafeRunSync()
   }
 
-  test("a read of the store's rows by keys and ranges is one statement where one may hold it: the rows of a range are kept as the keys' are, and more keys than one call takes are read in calls of 256, the first of a unit that may write with the fence's two rows among them") {
+  test("a read of the store's rows by keys and ranges is one statement where one may hold it: the rows of a range are kept as the keys' are, inside a read and by itself, more keys than one call takes are read in calls of 256, the first of a unit that may write with the fence's two rows among them, and no further call is made for keys whose rows a range of the first call returned") {
     recorded(None).use { (s,wire) =>
       val keys = Vector.tabulate(300)(index => Password -> f"k$index%03d")
       val present = keys.map(_._2).zipWithIndex.collect { case (key,index) if index % 3 == 0 => key }.toSet
       val expected = keys.map((_,key) => Option.when(present(key))("body of " + key))
+      /** Four rows after the others, which one range returns. */
+      val beyond = Vector("z1","z2","z3","z4")
       for
         process <- started(s,true)
         units = process._1
-        _ <- units.transaction(unit => present.foreach(key => unit.rows.put(row(key,"body of " + key))))
+        _ <- units.transaction(unit => (present ++ beyond).foreach(key => unit.rows.put(row(key,"body of " + key))))
         ranged <- sent(wire)(units.transaction { unit =>
           val found = unit.rows.read(Vector(Password -> "k001"),Vector(KeyRange(Password,"k00",None,3,reverse = false),KeyRange(Password,"k29",None,100,reverse = true)))
           (found.map(_.map(_.key)),unit.rows.get(Password,"k003").map(_.body),unit.rows.get(Password,"k001"),unit.rows.get(Password,"k297").map(_.body))
@@ -256,7 +267,25 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
         first <- sent(wire)(units.transaction(_.rows.all(keys).map(_.map(_.body))))
         later <- sent(wire)(units.transaction { unit => unit.rows.get(Password,"a"); unit.rows.all(keys).map(_.map(_.body)) })
         reading <- sent(wire)(units.read(_.rows.all(keys).map(_.map(_.body))))
+        alone <- sent(wire)(units.read { unit =>
+          val found = unit.rows.range(KeyRange(Password,"k00",None,3,reverse = false)).map(_.key)
+          (found,unit.rows.get(Password,"k003").map(_.body),unit.rows.all(Vector(Password -> "k000",Password -> "k006")).map(_.map(_.body)))
+        })
+        judged <- sent(wire)(units.transaction { unit =>
+          (unit.rows.range(KeyRange(Password,"k00",None,3,reverse = false)).map(_.key),unit.rows.get(Password,"k006").map(_.body))
+        })
+        covered <- sent(wire)(units.read { unit =>
+          // 256 keys, and four more that the range of the first call returns.
+          val asked = keys.take(256) ++ beyond.map(Password -> _)
+          val found = unit.rows.read(asked,Vector(KeyRange(Password,"z",None,10,reverse = false)))
+          (found.map(_.map(_.key)),unit.rows.all(asked).map(_.map(_.body)))
+        })
       yield
+        assertEquals(alone,((Vector("k000","k003","k006"),Option("body of k003"),Vector(Option("body of k000"),Option("body of k006"))),2),
+          "the opening read and the range: a row that the range returned was asked for again by its key")
+        assertEquals(judged,((Vector("k000","k003","k006"),Option("body of k006")),3),"the opening read, the fence's two rows and the range")
+        assertEquals(covered,((Vector(beyond),expected.take(256) ++ beyond.map(key => Option("body of " + key))),2),
+          "the opening read and one call of 256 keys with the range: a second call was made for keys whose rows the range had returned")
         assertEquals(ranged,((Vector(Vector("k000","k003","k006"),Vector("k297","k294","k291")),Option("body of k003"),None,Option("body of k297")),2),
           "the opening read, and one statement for the key, the two ranges and the fence's two rows: a row of a range was asked for again")
         assertEquals(first,(expected,3),"the opening read, a call of the fence's two rows and 254 keys, and a call of the other 46")
