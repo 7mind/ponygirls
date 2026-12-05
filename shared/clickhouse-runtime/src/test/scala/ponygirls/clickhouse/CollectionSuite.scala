@@ -571,7 +571,7 @@ final class CollectionSuite extends ServerSuite {
 
   // The two schedules of the second review of X1a-E-3, which no choice of a cutoff by the clock closes. What closes
   // them is the chain: a pass records a stage floor in a unit of its own before it decides what nothing names, and a
-  // unit that records a stage reads the stage floor of its own head.
+  // unit that records a stage whose age passes reads the stage floor of its own head.
   // Staging horizons that disagree: a collector that takes a stage after four seconds beside a writer that records
   // one for thirty. Both are configurations the engine admits, the log is empty, no floor row is there, and the
   // writer was open before the first pass ran.
@@ -645,7 +645,7 @@ final class CollectionSuite extends ServerSuite {
   // floor's argument rests on a block landing only directly after the head its unit read. Until the server checked
   // the head, a block that it judged after the head had moved was kept out by the token of its slot while the server
   // retained it and by `not_stale` afterwards, which is the clock. Here neither stands: the token of the block's
-  // slot has left a window of three blocks, and the block is judged while the table is without its two bounds
+  // slot has left a window of three entries, and the block is judged while the table is without its two bounds
   // against the clock, as under a clock that was set back far enough for them to admit it. (It landed, and its row
   // named a stage without rows.) The server's check of the head refuses it at its judgement.
   store.test("a block that names a stage and is judged only after a pass took the stage's rows is refused by the server's check of the head, also where the server has forgotten the token of its slot and its clock was set back so that the table's bounds admit the block: no row names the removed stage") { db =>
@@ -1495,10 +1495,11 @@ final class CollectionSuite extends ServerSuite {
   }
 
   // The second review's third round (`collector-floor-row-still-uses-data-cap`). A pass reads the engine's own row at
-  // its unit's snapshot, and so does a unit that records a stage: a row of some 130 bytes as an answer. Read as data
+  // its unit's snapshot, and so does a unit that records a stage whose age passes: a row of some 130 bytes as an
+  // answer. Read as data
   // is read, under the engine's bound for an answer, an engine bounded at 40 bytes recorded its first floor (there is
   // no row to read then) and failed every pass after it `store-unavailable`, where it read that floor back; and every
-  // unit of it that recorded a stage failed the same way.
+  // unit of it that recorded a stage whose age passed failed the same way.
   store.test("an engine whose answers are bounded at 40 bytes records a floor, runs a second pass that reads it back, and records a stage in a unit: the read of the engine's row at a unit's snapshot has a bound of its own, by the row's form") { db =>
     // One old header and no garbage: the first pass takes that header for its floor and has nothing to remove.
     val log = new Planted(db)
