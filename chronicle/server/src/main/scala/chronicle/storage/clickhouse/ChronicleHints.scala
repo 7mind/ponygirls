@@ -14,8 +14,8 @@ import scala.concurrent.duration.FiniteDuration
   *
   *  - In the archive: of the heads of the reader's own sources (the sources of an owner that shares with the reader
   *    come with groups, slice A5), each head revision's description: its owner, project, branch, producer, model,
-  *    recorded yolo profile, tags and latest time. The tags of a published generation come with publications (slice
-  *    A3): until then a head's tags are its description's.
+  *    recorded yolo profile, tags and latest time; and for the tag fields the tags of the published generation of
+  *    each of those sources, while the owner's indexing is on ([[published]]: slice A4b-1).
   *  - Of Activity's collectors: the ids of the reader's reported collectors and of the collectors its heads are under,
   *    and the times its reports were received, in microseconds.
   *  - Of Activity's jobs, in a scope and under a collector where one is given: what the job list shows of each job
@@ -66,14 +66,40 @@ final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseSt
       (request.metadata, request.source, revision.messageTime.orElse(ArchiveProjection.parsedTime(request.metadata.endedAt).map(_.toString)).orElse(ArchiveProjection.parsedTime(request.metadata.startedAt).map(_.toString)))
     }
   }
+  /** The archive's fields whose values include the tags of what is published (PostgreSQL's `generatedTagFields`). */
+  private val generatedTagFields: Set[HintField] = Set(HintField.Tag, HintField.Tags)
+  /** The tags of the published generations of the reader's sources that the archive's tag fields offer beside the
+    * heads' own, while the owner's indexing is on: those whose fold begins with `folded`, the first `limit` that a
+    * hint can carry, and whether another was left out for its size, by one statement of the server
+    * ([[SearchStatements.generated]]). As PostgreSQL's hint store, the read is refused `unavailable` while a
+    * publication of the reader's corpus is not in a current format (and not retired), and it is a read of indexed
+    * content: it ends with the indexing epoch read again (`storage.indexed`). */
+  private def published(view: ReadView, reader: String, folded: String, limit: Int): (Vector[String], Boolean) = if (!storage.ownersIndexing.allowed) (Vector.empty, false) else {
+    val (query, decode) = SearchStatements.generated(reader, folded, ExpressionHintBounds.literalBytes, limit, Some(statement))
+    val (tags, omitted, facts) = view.select(query)(decode) match { case Vector(row) => row; case _ => throw DomainError("projection", "hint projection missing") }
+    Check(facts.stale == 0L, "unavailable", "a visible publication is not in the current passage format")
+    (tags, omitted)
+  }
   /** One unit that only reads, whatever is asked: the reader, `unauthorized` unless it is an enabled user, and the rows
     * the field's values come from, of one state. */
   def read(reader: String, target: ExpressionHintTarget, field: Option[HintField], prefix: String, limit: Int): HintValues = {
     val now = clock.instant()
     def enabled(view: ReadView): Unit = Check(Keys.fits(reader) && view.get(User.name, User.key(reader)).map(UserRow.value).exists(_.enabled), "unauthorized", "reader disabled")
+    val folded = TextFold.fold(prefix)
+    // The published generations' own tags that the archive's tag fields offer beside the heads' ([[published]]).
+    var generated = (Vector.empty[String], false)
     val universe: List[String] = field match {
       case None => storage.reading(enabled); Nil
       case Some(selected) => target match {
+        case _: ExpressionHintTarget.Archive if generatedTagFields(selected) =>
+          val (own, offered) = storage.indexed { view =>
+            val found = if (Keys.fits(reader)) Reads.all(view, Vector(User.name -> User.key(reader), ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey)).rows else Vector(None, None)
+            Check(found(0).map(UserRow.value).exists(_.enabled), "unauthorized", "reader disabled")
+            val offered = published(view, reader, folded, limit)
+            (heads(view, reader), offered) -> found(1).map(EpochRow.value).getOrElse(Epochs.indexing(view))
+          }
+          generated = offered
+          own.flatMap((metadata, source, last) => described(reader, metadata, source, last, selected))
         case _: ExpressionHintTarget.Archive => storage.reading { view => enabled(view); heads(view, reader) }.flatMap((metadata, source, last) => described(reader, metadata, source, last, selected))
         case _: ExpressionHintTarget.ActivityCollectors =>
           val rows = activity.read(reader, now, statement)
@@ -94,11 +120,12 @@ final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseSt
           }}
       }
     }
-    val folded = TextFold.fold(prefix)
     val distinct = universe.distinct.filter(value => TextFold.fold(value).startsWith(folded))
     def bytes(value: String): Int = value.getBytes(UTF_8).length
-    val candidates = distinct.filter(value => bytes(value) >= 1 && bytes(value) <= ExpressionHintBounds.literalBytes)
+    // The published tags come as candidates already: the first `limit` of them in this order, so the first `limit`
+    // of the union are among the two lists' first `limit`.
+    val candidates = (distinct.filter(value => bytes(value) >= 1 && bytes(value) <= ExpressionHintBounds.literalBytes) ++ generated._1).distinct
       .sortBy(value => TextFold.fold(value) -> value)(using Ordering.Tuple2(using TextOrder.codePoints, TextOrder.codePoints)).take(limit)
-    HintValues(now, candidates, distinct.exists(value => value.isEmpty || bytes(value) > ExpressionHintBounds.literalBytes))
+    HintValues(now, candidates, generated._2 || distinct.exists(value => value.isEmpty || bytes(value) > ExpressionHintBounds.literalBytes))
   }
 }

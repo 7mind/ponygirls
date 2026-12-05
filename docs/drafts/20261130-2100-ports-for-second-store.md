@@ -5181,3 +5181,395 @@ choice of a pin's size by the revision's layout (the contract's hook and `RawStr
 
 The contract has fourteen cases on each leg. The statement traces were made again on the round's head, and the new
 guards have their mutations (the evidence index).
+
+## 19. Chronicle's search on a third store, first part (slice A4b-1, 2026-12-04)
+
+Branch `agent/chronicle-clickhouse-search`, base `6081211b2`; evidence
+`.local/storage-ports/evidence/chronicle-clickhouse-search/`. The design's slice A4b
+(`20261201-1717-chronicle-clickhouse-design.md`, section 7) is cut in two. This is the first part: the rows a
+published generation contributes to search, the lexical rule `words` and its column, the port `SearchIndex` under a
+`SessionScope`, and the published tags in the expression hints. The port `ArchiveIndex` (`browse`, `sourceSearch`,
+`producerSessions`, `ranking`) and what `ch.srcby` holds beyond today are the second part, A4b-2, and are not touched.
+**No statement of PostgreSQL is changed, and no contract case's body, name, assertion or bound.** (No line of code
+of a source that PostgreSQL shares changed: `Search.scala` gained comments, `SearchWords.scala` is new and
+PostgreSQL does not use it. Five cases of the ClickHouse storage alone that pin what the adapter writes or sends
+follow the new rows, in a commit of their own: 19.6.)
+
+### 19.1 The sentences of `SearchIndex` (the design's S2-PC2, for this port alone)
+
+The design planned a slice S2-PC2 that restates the ports of F5, F6 and F8 for a second store; it was never made.
+This slice does it for `SearchIndex` only (`Search.scala`, the trait's Scaladoc), before any code: comments, no
+statement and no case. The rule is this file's: a sentence may become weaker than PostgreSQL gives and never
+stronger. "Memory": `MemorySearch`; "PG": `PostgresSearch`; "here": the storage on ClickHouse as this slice builds
+it.
+
+| Where | Before | Now | Read in the three stores |
+|---|---|---|---|
+| ''What a backend defines'' | "which pieces a non-empty text matches (the lexical query language) and every score. So two backends may answer one text with different sessions in a different order" | ''What the port fixes, and what a backend defines'': the port's are the identities (a session's and a piece's id, a generation and its revision, a tag as stored), the limits (`SearchPolicy`, `TagSearchPolicy`, `SessionScopePolicy`), the stored data a read returns, and the rules in the port's own terms (corpus, filters and times, scope, the tag catalog's match and order, the order of facet values, the order of hits given their scores, the charges); a backend's own are the lexical language and every score. No value of the port carries a backend's ranking from one read to the next: a page of `search` is an offset into the order of the backend that answers, in that read's state; the cursor of `tags` is a tag, which every backend reads alike | All three page `search` by `offset` and `tags` by the last tag. Q254's "a cursor of another backend is refused, never read" has nothing to refuse in this port: its only cursor is a value of the port. The cursors that name a ranking are `ArchiveIndex`'s (`ArchiveRanking`): A4b-2 |
+| `search`, a semantic leg | "a backend that cannot give a leg its nearest pieces fails `unavailable` and returns no partial window" | the same, and: "A backend whose leg is exact (it compares every piece of the filtered corpus with the vector) is complete by construction and never fails so" | Memory: exact. PG: the vector index, then the second pass or `unavailable`. Here: exact, no vector index (Q261) |
+| `search`, under a scope | "its window is the nearest pieces of the scope's sessions, each compared exactly, and no read is refused for a leg that could not reach them" | the same, and: the comparison is linear in the scope's pieces; a store may end it at the read's statement deadline, and the read then fails and returns no partial window (`unavailable` on PostgreSQL; `DeadlineExceeded` on a store that classifies the ended statement as its own failure) | PG: `SemanticLeg.scoped` answers its cancelled statement `unavailable`, which the old sentence did not say. Memory has no deadline. Here: an admitted read's statement is ended after 5 s and the read fails `DeadlineExceeded`, `ReadBudget`'s class |
+| `search`, a hit | "A hit is the session as its published view shows it" | the same, and: the view is selected as a session read selects a view it is given, so what that read refuses of it fails the search that would return the hit (`indexed-view-retired`, `unavailable`), and a page without that hit is answered | Memory: `readable` of each hit of the page. PG: `archive.selectView` of each reference of the page. The contract case "a published leftover in an old format…" already asserted it |
+| `facets` (and `tags`, which "fails `unavailable` as `facets` does") | "Fails `unavailable` while a publication of the reader's corpus is not in the current passage format" | the same, "whatever `f` and `scope` leave of the corpus; a publication that an explicit rebuild retired does not count for this" | Memory: `requireCurrent` over the whole corpus, `retired || current`. PG: `PassageStorage.requireCurrentPublications`, `NOT g.retired` |
+
+**Found while restating, and not changed** (each is a sentence that holds of all three as it stands, or a
+difference that the port allows):
+
+- The order of a read's refusals is the port's and is kept here as the two stores keep it: `facets`: the corpus's
+  `unavailable`, then a malformed scope, then a malformed filter, then the scope's bound; `tags`: the query, the
+  filter and the scope are validated first, then the corpus's `unavailable`, then the bound; `search`: the page and
+  the text's length, then for a semantic leg `unauthorized` and `unavailable`, then scope and filter, then the
+  bound, then the vector.
+- "Charged before delivery" (`ReadBudget`) is kept by each store in its own way for the rows of `facets` and of a
+  tag page, which are aggregates and no stored rows: PostgreSQL measures them by a statement and selects them by a
+  second; the in-memory index and this storage measure the at most 300, or 100, values in the process, after the
+  statement that aggregated them and before the port returns one.
+
+### 19.2 What was built
+
+- **The rows of a published generation** (`ChronicleKinds`, `ChronicleSearchRows.scala`; the layout number is 6).
+  The record of a part of pieces counts the tags of the pieces the part *adds* (the ordinals above the last one a
+  recorded part of the run added: a repeat's copies lie at or below it) as the staged generation's change of its
+  lineage's counts, `ch.gcount`; for a version less the tags of the parent's pieces at those ordinals, read by one
+  statement in the record's unit. The switch folds the changes into the lineage's counts, `ch.ltag` (a count that
+  reaches 0 is deleted), deletes them, and writes what a search reads of the source, also for a generation without
+  pieces: the scope row `ch.pub` and the tags' row `ch.pubtag` (`PublishedRows.publish`). Discarded embedding
+  parts, a deleted staged generation and a replaced lineage lose their counts in the bounded units that remove
+  their recorded parts or their vectors' names (`Publication.rewrite`, `Retiring.step`): a unit changes at most
+  `StorageLimits.maintenanceRows` rows of both together.
+- **The rule `words` and its column.** `chronicle.SearchWords` is the rule, stated once in main sources (the
+  in-memory reference's `MemorySearch.Words`, moved as it was: the integrator's ruling 3). `ch_pieces.words` holds
+  the words of a piece's document (its text, summary and tags), joined by single spaces: the engine's text index
+  splits at ASCII characters that are no letter or digit, of which a word holds none, and lowers ASCII letters, of
+  which a folded word holds no capital, so the index's tokens are the rule's words. A piece matches a text when the
+  index holds every word of the text (`hasAllTokens`, in calls of at most 64 words); its score is the number of its
+  stored words that are words of the text. Chronicle has no dependency on `shared/retrieval-clickhouse`.
+- **`SearchIndex`** (`ChronicleSearch.scala`: `SearchStatements`, `SearchPorts`, mixed into `ClickHouseStorage`).
+  `search` in three modes, `facets` and `tags`, each one unit that only reads and the port's last step. The corpus
+  comes from `ch.pub` inside the statement that ranks, counts or lists, read once into arrays of the statement;
+  the filter and the scope are predicates of that reading, before every limit and count. A semantic leg is an
+  exact ordered scan of the vectors of the corpus's runs (Q261), under a scope too; a hybrid one adds the pieces
+  that match the text best and fuses the two ranks by reciprocals of 60 plus the rank. A scope is resolved by one
+  statement (`ch.srcby` by the keys of its session ids, `ch.producer` under the prefixes of its producers' ids), at
+  most 1,001 rows, refused beyond 1,000 and never cut. A page's references, views and rows are charged in the
+  port's order from stored costs before a revision's row or a chunk is fetched.
+- **The hints' union** (`ChronicleHints.scala`). The archive's tag fields offer the published generations' tags
+  beside the heads' own while the owner's indexing is on; the read is refused `unavailable` while a publication of
+  the reader's corpus is not in a current format, and ends with the indexing epoch read again, as PostgreSQL's.
+  The published tags are filtered by the prefix's fold, bounded and ordered by one statement of the server; the
+  heads' own values stay evaluated in the process, as slice A4a left them for A4c. The heads' side is as A4a built it
+  (`ChronicleHints.heads`, unchanged since this slice's base and the same for every field of the archive): in the
+  process, until A4c (the integrator's ruling 10).
+
+### 19.3 Where the design and the code differed
+
+- **`ch.pub` holds more than the stages** (the design's 2.2: "the stages, with their ranges of ordinals"): also
+  what a read asks of its whole corpus, so that no statement reads a generation's or a revision's row for a session
+  that is no hit: the generation and its revision (a hit's view), the profile, whether the generation is in a
+  current format and whether it is retired, the cost of the revision's description, and the published revision's
+  filter values (project, branch, the microsecond of its start by `SearchPolicy.microsecond`). The switch takes
+  them from the claim's snapshot, which is the published revision's stored envelope (`RevisionBinding`): it reads
+  no revision's row. The runs are computed in the switch's unit by the join that every read of a generation uses
+  (`Generations.runs`), over the unit's own segments.
+- **`ch.pubtag` is new.** The design read tags, facets and hints "over `ch.srcby`, `ch.gtag`, `ch.ltag` … under
+  owner prefixes" (5.3), but `ch.ltag` is keyed by lineage: a statement cannot select an owner's lineages by a
+  prefix, and a row for each tag of each lineage is some fifty times the rows of an owner's sources. So the tags of
+  what a source has published are one row under its owner: the generation's tag set and the metadata's tags that
+  are not among it, each with its fold beside it (the tag catalog matches folds, and the server cannot compute the
+  port's fold). It is a kind of its own, beside `ch.pub`, because a declared table reads every column of its rows:
+  a search without a tag filter reads no tag.
+- **`ch.ltag` and `ch.gcount` are keyed by a digest of the tag**, with the tag in `s1`: a tag is any text (a case's
+  fixture stores one of 4,096 characters), a key is bounded.
+- **`ch.gtag` is not written, and its declaration is removed**: PostgreSQL reads a generation's own tags for a
+  generation without a version, and every generation of this store gets a version at its switch.
+- **`ch.producer` is new**: the access path that the session-scope design asks of this store
+  (`20261202-1955-chronicle-session-scoped-search.md`, 9), one row for each source under its owner and a digest of
+  its producer's session id, put by the ingest that makes the source (its block: 11 rows and the header, 12 now;
+  `ClickHouseIngestTest` counts the header too, 12 and 13).
+- **The design's "tags … are put if absent, which a repeat cannot double"** was `ch.gtag`'s; what keeps a repeat
+  from doubling a count here is the range a part adds, read at the unit's head.
+- **A new bound**: a published generation's runs of pieces are at most `StorageLimits.lineageSegments` (16,384),
+  refused `unit-too-large` (state `published-runs`) by the switch before it puts the scope row, as the switch's
+  open segments are bounded. No bound was added for tags: a switch's block holds two row versions for each distinct
+  tag of its generation's pieces (16 a passage at the most: `ProblemPassages.maximumTags`), and `ch.pubtag` grows
+  with the tag set. (Corrected by the second author: this sentence said that "a generation of some 500,000 distinct
+  tags would pass the engine's block", which is the block's bound of rows; its bound of bytes is met first, at
+  some 131,000 to 206,000 distinct tags: 19.8.)
+
+### 19.4 For A4b-2, A5 and the engine
+
+- **A4b-2 (`ArchiveIndex`).** `ch.pub` and `ch.pubtag` serve it as they are: the published view of each of an
+  owner's sources, the published revision's filter values, and the published generation's tags (the leading `n1`
+  tags of `ch.pubtag`) for an archive row's tags. `ch.producer` is the access path of `producerSessions`: its rows
+  hold the subagent id. `StorePart.Archive` is the part its cases wait for: every case of
+  `SearchMaintenanceContract`, and `SearchIndexContract`'s case of the scope's bound. Nothing of `ch.srcby` was
+  changed.
+- **A5.** A purge deletes the source's `ch.pub`, `ch.pubtag` and `ch.producer` rows with its other rows, and its
+  lineages' `ch.ltag` and its staged generations' `ch.gcount` in bounded units. An explicit rebuild's publication
+  retires a generation through `PublishedRows.relabel`, which writes the generation's row and the scope row's flag
+  in one unit. With groups, the statements take the prefixes of the owners a reader may read (one declared table of
+  several prefixes, at most 128) and the rule of names chooses between the reader's own sources and the shared
+  ones; today a reader reads its own, and the corpus of every owner is on while the configuration's indexing is.
+- **The engine.** A declared table reads every column of every version under its prefix: a table that leaves out
+  the body and the arrays a statement does not ask for (the follow-up that A1-2 left) would let `ch.pub` and
+  `ch.pubtag` be one row again.
+
+### 19.5 Two authors, and the evidence
+
+The first author built items 0 to 6 of the slice in ten commits (`9010b744d` to `27fe0afe2`) and handed over at the
+end of its context with the costs and the mutations in work and no lane run; 19.1 to 19.4 are its text. A second
+author (slice A4b-1-2, from `94227fb92`) finished the mutations and the costs, established three things that the
+first had marked as said nowhere (19.8), wrote 19.5 and what follows, and verified and delivered the whole. The
+integrator's rulings on what the first author decided where the brief was silent are
+`.local/storage-ports/rulings/a4b-1.md`.
+
+Evidence, under `.local/storage-ports/evidence/chronicle-clickhouse-search/` (the first author's at its top, the
+second's under `round-2/`):
+
+| What | Where |
+|---|---|
+| The rule moved to main sources as it was: the fast lane's 81 suites and 953 cases the same before and after | `words-move/` |
+| The 43 registrations by part: the lists of cases of the in-memory and the PostgreSQL legs equal before and after | `registrations/` |
+| `SearchIndexContract` on the leg: 26 of its 38 registrations run and pass | `runs/search-2.txt` |
+| The nine suites that the new rows touch; the pins | `runs/affected-1.txt`, `runs/pins-1.txt` |
+| `ClickHouseSearchTest`, 7 cases; `ClickHouseSearchCostsTest`, 2 cases, with the figures of the README (begun on a quiet host, load 42 to 44) | `round-2/runs/own-2.log`; `round-2/runs/costs-2.log`, `.txt`, `.log.gate` |
+| The mutations | `round-2/mutations/summary.txt`, each with its diff, its log and its failing cases beside it |
+| `java.lang.String.toLowerCase` against the port's fold on the JDK of the build | `round-2/fold/Lower.java` |
+| The lanes and the Nix check, run on the commit that holds this section | `round-2/lanes/`; their figures are in the delivery report and in the README's "Tests." |
+
+### 19.6 The pinned costs, old and new
+
+No contract case pins a cost. Five cases of the ClickHouse storage alone pin what the adapter writes or sends, and
+follow the search's rows (commit `56a0e7542`, whose message has each list in full):
+
+| Case | Before | Now |
+|---|---|---|
+| `ClickHouseKindsTest`, "every kind of the design is declared once…" | 50 kinds | 51: `ch.gtag` gone, `ch.pubtag` and `ch.producer` new |
+| `ClickHouseIngestTest`, "a source's first revision is one block…" and "two engines on one database…" | a block of 12 rows with its header | 13: `ch.producer` |
+| `ClickHousePublicationTest`, "the maintenance deletes in bounded units…" | the units after the sweep's change the staged generation's parts and the entry | its parts, its changes of tag counts and the entry |
+| `ClickHousePublicationCostsTest`, "what a publication costs…" | 25 statements; blocks of 1, 5, 2 and 12 row versions | 28: the record of the part of pieces reads the staged counts of its tags (one statement), the switch asks the runs of pieces (a statement of the storage's and `floor`); blocks of 1, 5, 6 and 22 (four tags: 14 and two a tag) |
+| `ClickHousePublicationCostsTest`, "what an incremental version, a retirement and a sweep cost…" | the version's switch 7 statements; the unit of a part of its pieces 5 | 10: a range of the lineage's counts, the runs of pieces and `floor`; the part's unit 8: the tags of the parent's pieces by a statement of the storage's, `floor`, the staged counts. A retirement's unit is 7 as before: the source's row now comes in one statement with a range of the replaced lineage's counts |
+| `ClickHousePublicationCostsTest`, "a large generation…" (10 000 pieces) | 322 statements, no block above 12 rows | 356, no block above 30 (eight tags) |
+
+New pins, `ClickHouseSearchCostsTest`: a search with hits 9 statements in each mode (opening read; the reader's row
+and the indexing epoch; the ranking statement; `floor`; the page's sources; the revisions; the chunks of the hits;
+`floor`; the last step's opening read), 5 without a hit, 11 under a scope; facets and a tag page 5, facets under a
+scope 7, facets with a malformed filter 4 and the refusal; the hints' published tags one statement after the
+reader's row. **The engine's own** among them, which follow a change of the engine's protocol: the opening read of
+each unit and `floor` after each statement of the storage's own (4 of a search's 9, 3 of the 5 of facets and of a tag
+page); in the publication's lists also the block, its read-back, the engine's row where a unit records a stage, and
+the clock before a staging call. The first case of the costs suite passed as the first author wrote it: no pin of
+the search was changed by the second author. The times and the rows the server read, at 2 000 and 8 000 pieces of an
+owner, are in the README ("The reads of the search index at two sizes of an owner"), with the figures for the
+design's Q-C6 to Q-C8, which are the owner's to decide.
+
+### 19.7 Mutations
+
+Sixteen, each applied alone to the main sources and reverted; each fails a named case on the leg, by an assertion
+and none by time. `SearchIndexClickHouseTest` is the contract's leg, `ClickHouseSearchTest` the store's own suite.
+
+| Mutation | Fails |
+|---|---|
+| m01 the tags are counted of every piece a part stages, a repeat's copies too | `ClickHouseSearchTest`, "the tag counts of a lineage are of the pieces its published generation holds…" (545 for 540 after a repeated part) |
+| m02 a switch writes no scope row | 23 cases of `SearchIndexClickHouseTest` |
+| m03 a scope is applied to the page, after the statement ranked, counted and cut | 3 cases of `SearchIndexClickHouseTest`, "a scope confines search of every mode…" among them |
+| m04 a version's part does not take off the tags of the parent's pieces it replaces | `ClickHouseSearchTest`, "a version of a lineage leaves the tag counts of the pieces it holds…" |
+| m05 discarded embedding parts leave the staged counts of their pieces | `ClickHouseSearchTest`, "the tag counts of a lineage…" |
+| m06 a version's switch folds its changes without reading its lineage's counts | `ClickHouseSearchTest`, "a version of a lineage…" |
+| m07 the lexical score counts the distinct words a piece shares with the text | `ClickHouseSearchTest`, "the lexical rule of the store is the port's reference of it…" |
+| m08 a piece's words are cut from `toLowerCase` of its text, not from the port's fold | the same case, at the text U+0391 U+0031 U+03A3 |
+| m09 the tags' row holds the generation's tags alone | 12 cases of `SearchIndexClickHouseTest` |
+| m10 a session without a start passes an upper time bound | `SearchIndexClickHouseTest`, "filters narrow the corpus before counting…" |
+| m11 a scope over the bound is cut to its first 1,000 sessions | `ClickHouseSearchTest`, "a scope names at most 1,000 sessions of the reader…" |
+| m12 a hit of a retired generation is returned | `SearchIndexClickHouseTest`, "a published leftover in an old format…" |
+| m13 facets and the tag catalog answer a corpus with a publication that is not in a current format | the same case |
+| m14 among a session's pieces of the best score the one of the highest ordinal represents it | `ClickHouseSearchTest`, "the lexical rule of the store…" |
+| m15 the archive's tag hints offer the heads' own tags alone | `ExpressionHintsClickHouseTest`, "…Archive uses authorized live HEAD metadata plus the published tag union…" |
+| m16 a retirement leaves the tag counts of the lineage that a root replaced | `ClickHouseSearchTest`, "a root that replaces a lineage leaves the replaced lineage's tag counts to its retirement…" |
+
+Two of the first author's fifteen had failed no case, and each showed a hole in a case, not in the product. m01:
+the fixture's steps never staged a repeat's copies in one part with pieces the part adds; the first author rewrote
+the case over steps of nine pieces (a part is cut at 500 rows, inside a step), and the second ran the mutation
+again. m08: for every text of the case's alphabet Java's lower-casing and the port's fold gave the same words. They
+differ where the rule of a final sigma does: Java (25.0.5) looks back and forward within a word, past digits, and
+takes a modifier letter for a cased one; the fold passes only case-ignorable characters. The alphabet gained three
+words that tell them apart (alpha, 1, capital sigma; alpha, capital sigma, 1, alpha; alpha, capital sigma, U+02B0),
+whose folds `TextFoldCorpus` pins; m07 and m14, which fail the same case, were run again on the new alphabet.
+
+### 19.8 Three things the first author left unsaid (the integrator's rulings 4 and 5)
+
+**What bounds a generation's tags, and which bound of the engine they meet first.** This store has no bound of its
+own on them (ruling 4), and none is built. Before they reach the store: a model's annotation gives a passage at
+most 16 tags, each once and of 1 to 64 scalar values, so of at most 256 bytes (`ProblemPassages.maximumTags` and
+`tagScalars`, `ProblemPassages.scala:25-26`, held at `:479-484`); the publication's validation holds every passage
+that closes to the same bounds (`ProblemsPublication.scala:122-123`), and a piece carries its passage's tags; an
+ingest's validation gives a revision's metadata at most 32 tags of 128 UTF-16 units (`UploadValidation.scala:44`).
+Nothing bounds how many passages a generation has but its revision's size, so nothing bounds the number of its
+distinct tags. In the store a tag of the generation is a row version in the record of the part that changes its
+count (at most 16 times 500 a part, some 7 MB by the engine's measure: no bound is near), and at the switch two row
+versions (its staged change deleted, its count of the lineage put) and a member of the tags' row with its fold. By
+the engine's measure of a block (`Rows.measure`: 512 bytes and its text for a row version, 16 bytes more for an
+item of an array) a tag of b bytes costs the switch's block 1,274 + 3b bytes, and a block holds 268,402,943
+(`UnitLimits.MaxBytes`): **the bytes of the switch's block are the first bound**, at some 206,000 distinct tags of
+8 bytes or 131,000 of 256, a generation of 8,200 to 12,900 passages whose tags all differ. The block's bound of rows
+would take 524,000, and the tags' row as it travels (a JSON object of 512 MiB) far more; no read brings a tags' row
+into the process (the statements of the search unfold it on the server and answer a page), so the bound of an answer
+is not met. **The failure** is the engine's `unit-too-large`, which `Failures.ofStore` passes on as it is raised and
+`chronicle.StorageFailure.classOf` answers `UnitTooLarge`: raised where the unit's block is measured
+(the engine's `Units.scala:1308-1309`), before anything of it is sent, so nothing of the switch exists, the parts stay recorded
+with their changes of the counts, and the switch made again fails again. The port names "the generation's tags"
+among what a store that bounds a unit has to keep within its bounds (`Core.scala:404-406`); this store does not yet
+(19.9). A case holds the failure and what it leaves under a block of 300,000 bytes: `ClickHouseSearchTest`, "a
+generation's tags are bounded by a block of the engine, at its switch…". Not measured: a switch of that many tags
+at production's bound (its unit also reads the staged changes in pages of 1,000 rows, 130 to 200 statements, inside
+the 60 seconds of a unit).
+
+**Which production path removes a replaced lineage's tag counts.** The contracts' publication hook removes them
+itself: `ClickHouseAdapter.storePublication` deletes the `ch.ltag` rows of the lineage that the source had published
+(`ClickHouseAdapter.scala:542`), because it writes a publication's rows directly and leaves no entry for a
+retirement. So no contract case shows what production does. Production: a root's switch that replaces a lineage puts
+an entry `lineage` for it in its own unit (`ChroniclePublication.scala:276`); the worker calls `retire` of its claim
+after the switch (`Models.scala:576`; `PublicationPorts.retire`, `ChroniclePublication.scala:497`), and where a
+worker stopped between the two, the maintenance's pass calls `retire` (`EpochMaintenance.scala:15`,
+`ClickHouseMaintenance.retire`). Both complete the entry by `Retiring.step` (`ChronicleMaintenance.scala:51-75`),
+which in units of at most `StorageLimits.maintenanceRows` rows takes the names of the lineage's vectors' stages
+away and deletes its counts (`:63-70`), and deletes the entry in the last one; a lineage whose version is published
+again loses neither. The case is `ClickHouseSearchTest`, "a root that replaces a lineage leaves the replaced
+lineage's tag counts to its retirement…": two sources each published twice as roots through `publishProblems`,
+under a bound of 2; `retire` of the claim for one and the maintenance's `retire` for the other each take three units
+of two changes and leave none of the replaced lineage's four counts, while the published lineages' counts and every
+answer of search, facets and the tag catalog stay. Mutation m16 (the step leaves the counts) fails it. A purge is
+the other path that must remove them, with the source's other rows: slice A5 (19.9).
+
+**How the fixture counts search rows; `document`; the query vector.**
+`ContractStore.searchRows` on this store (`ClickHouseAdapter.scala:580-583`): `entries` is the sum of the lengths of
+the runs of every scope row, which is the pieces that the published generations hold, because this store keeps no
+search entry beside a piece (its publication has no last phase); `tags` is the number of `ch.ltag` rows, of every
+lineage, a replaced one's until its retirement. Only `SearchMaintenanceContract` reads the count, and none of its
+cases runs here yet (19.9). **`document` moved with `Words`**: ruling 3 of the brief let `MemorySearch.Words` move
+to main sources; the first author moved the definition of a piece's document with it (`SearchWords.document`,
+`SearchWords.scala:17`: the text, the summary and the tags, joined by spaces), because the store's column is the
+words of that document (`Generations.words`, `ChronicleGenerations.scala:162`) and one definition must serve the
+reference and the store; `MemorySearch.document` and `MemorySearch.Words` remain as names of the moved code, and
+the fast lane's cases are the same before and after (19.5). **The query vector** travels as the text of one
+parameter of the statement, of the type `Array(Float32)`: each number narrowed to a float and written by
+`java.lang.Float.toString`, the shortest decimal that reads back as that float (`ChronicleSearch.scala:167`;
+`SearchPolicy.vector` has refused a number that is not finite as a float, and a vector of zeros). A number takes at
+most 18 bytes of the request's line, so the 4,000 dimensions that a configuration may have at the most are 72 KB of
+the 131,072 bytes a field's value may be. The statement widens the parameter and the stored vectors alike to
+`Float64` (`:143`, `:168`), so the distance is computed in doubles between the floats that the store holds and the
+floats of the query.
+
+### 19.9 What is left, and for which slice
+
+- **A4b-2, the archive index** (`ArchiveIndex`: `browse`, `sourceSearch`, `producerSessions`, the rankings) **and
+  the leg of `SearchMaintenanceContract`.** Its five registrations wait for `StorePart.Archive`: every case reads
+  the archive index. Three of them stand behind `StoreAdapter.lastPhase` (ruling 1) and are cases of the in-memory
+  and the PostgreSQL legs alone: "a maintenance pass changes no answer of search, facets, the tag catalog, the
+  archive or a source search, whatever it removes…", "the worker's retirement after its switch changes no answer of
+  the indexes either, and leaves nothing of its source for the maintenance…" and "a purge takes a session's hits,
+  tags and archive row from every reader at once, and the store keeps nothing of it for search…". Each asserts
+  search entries of what is not published, or stops a publication in its search entries, which a store without that
+  phase does not have. What they hold of such a store is A4b-2's to show by cases of the store's own (the purge's:
+  A5's). This slice's own cases already hold, for `SearchIndex`'s reads alone: that a retirement by either path
+  changes no answer and leaves nothing of the replaced lineage's counts (19.8), and that a staged generation's
+  changes of the counts go with its parts (`ClickHousePublicationTest`, "the maintenance deletes in bounded
+  units…"). `SearchIndexContract`'s case of the scope's bound waits for Accounts and Archive;
+  `ClickHouseSearchTest` holds the bound until then.
+- **A5, the account plane.** The purge of the new rows: a source's `ch.pub`, `ch.pubtag` and `ch.producer`, its
+  lineages' `ch.ltag` and its staged generations' `ch.gcount`, in bounded units. Sharing (the statements take the
+  owners' prefixes, at most 128 a table), an owner's indexing choice, and an explicit rebuild's retirement through
+  `PublishedRows.relabel`. Eleven registrations of `SearchIndexContract` wait for Accounts.
+- **The tags' bound** (ruling 4): a bound of the store's own on a generation's distinct tags, refused with a state
+  of its own before the fold, or a fold in several units. Until then a generation beyond the block's bytes cannot
+  be published and its job fails at every switch (19.8).
+- **A4c, the hints over the heads.** For every field of the archive, the tag fields among them, the hints read the
+  reader's every head into the process (`ChronicleHints.heads`, slice A4a's); to bound it the heads' tags have to be
+  stored with their folds (19.12; ruling 10).
+- **The owner's Q-C6 to Q-C8**, with the README's figures; and a measurement at a size where the pieces are many
+  granules, which the two sizes measured are not.
+- **No migration** from layout 5 is built or owed (ruling 2): no configuration selects this store, and a store of
+  another layout is refused at its start.
+
+### 19.10 Found, and not changed
+
+- **A version's switch reads its lineage's whole tag set** (`TagCounts.fold`: a range of 1,000 rows a statement),
+  though its parts changed few counts, because the tags' row is written whole from the folded set. It is a
+  statement for each 1,000 distinct tags of the lineage, inside the switch's unit; with the tags' bound this is
+  what a fold in several units would change.
+- **The costs suite cannot show what a scope or a filter spares**: at 2,000 and 8,000 pieces every staged table is
+  a granule or a few, and a statement under a scope of 10 sessions read as many rows as one without (4,710 and
+  4,729). Its lexical read under a scope found a hit in one or two of five samples, so the statements it prints for
+  that read are a read's without a hit (7; 11 with one, which its first case pins).
+- **The hints' published tags are pinned by the first four statements of the read and the last**, not by the whole
+  list, which the heads' pages lengthen.
+- **The contracts' publication hook** (`storePublication`) leaves the replaced lineage's vectors named and puts no
+  entry, where a root's switch puts one: it is a fixture's shortcut, and `SearchMaintenanceContract`'s cases, which
+  count `retirements`, meet it in A4b-2.
+- **Corrected, not left**: the README's row of an ingest said a block of 11 rows (12 with `ch.producer`); its
+  paragraph on the bounds of a publication's units still said that a root's switch is 12 rows whatever it publishes;
+  19.3 said that the block's rows bound the tags (19.8: its bytes do, at a third of that number); a printed label of
+  the costs suite said "two words" of a text of one.
+
+### 19.11 The lists of cases against the base, and the merge with the integration branch (2026-12-04)
+
+Before the merge, on `3d8bda22b`: `Test/compile`; the fast lane, 81 suites and 953 cases; the PostgreSQL lane, 235
+suites and 2,524 cases, each begun on a quiet host and passed. **The lists of cases of the in-memory and the
+PostgreSQL legs are the base's**: the base's PostgreSQL lane, run once in a scratch worktree at `6081211b2`, has the
+same 235 suites and 2,524 cases, name for name (the two lists are one file); `SearchIndexContract` has 44 cases on
+each of the two legs and `SearchMaintenanceContract` 5, the three behind the last phase among them, at the base and
+now; the fast lane's list is the one the first author took before the rule moved. Nothing is to be named
+(`round-2/lists/`; neither lane clears `chronicle/target/test-reports`, so a lane's cases are cut from it by the
+window of the lane: `round-2/lists/README.txt`).
+
+Then the integration branch was merged once, at the integrator's word (`agent/storage-ports-2` at `a2be93dad`, the
+merge `5286c190c`), without a conflict; git merged `chronicle/README.md`, `StoreAdapter.scala` and
+`ClickHouseAdapter.scala`, which both sides had changed. The slice needs one thing of it: the contract case "T5
+worker run" of `ClaimOrderLargeContract` waits for a worker's publication of a job of more than 100 windows, and
+this slice's rows make a publication slower (19.6: a root of 10,000 pieces is 356 statements where it was 322); its
+waits were two minutes each, of which the second took 84 to 108 s on this leg before the search's rows, and since
+slice H14-4 each is the case's bound on this leg, 10 minutes. `Test/compile`, the fast lane, the ClickHouse lane and
+the check `chronicle-clickhouse-jvm` are run on the commit that holds this section; the PostgreSQL lane was run
+again on it too, for the README's tables (235 suites, 2,527 cases: three more than before the merge, the merge's own).
+Their figures, and that case's time, are in the delivery report (`round-2/lanes/final/` and `final-2/`).
+
+### 19.12 After the first review of `c0cd06fd0` (2026-12-04; the integrator's rulings 7 to 9)
+
+Built, each with a case that failed first on the unchanged source (`round-3/runs/fails-first.log`) and a mutation
+(`round-3/mutations/`):
+
+- **A page of the tag catalog after a tag under a lower bound of the start** (`9ec4a8f84`). The cursor and the
+  filter's bound were one parameter of the statement, `after`: the engine refused the second page ("duplicate
+  parameter"). The cursor is `after_tag`. Case: `ClickHouseSearchTest`, "the tag catalog pages under a filter's lower
+  bound of the start…"; mutation m17.
+- **A scope is bounded for an enabled reader whose indexing is off** (`25294c9c5`). `search`, `facets` and `tags`
+  answered a reader without a corpus before they resolved its scope, so 1,001 sessions under one producer's id were
+  answered nothing where the port, the in-memory reference and PostgreSQL refuse `invalid`. They resolve and bound
+  it now and then answer the empty corpus; 19.1's sentence of the scope holds of this store there too. Case:
+  `ClickHouseSearchTest`, "a scope is bounded for an enabled reader whose indexing is off…"; mutations m18, m19.
+- **"Publications in that queue"** (`b2f66e805`, text: ruling 7): every figure is of one named run with the rows of
+  the search (tree `56a0e7542`, the engine of the base, load 69 to 74). The two comparisons that it still carried,
+  with runs that the kept evidence does not name (the earlier engine's figures; the renewals alone), were removed
+  after the second review (ruling 11): the paragraph quotes that one run and the design's assumption, and nothing
+  else.
+
+**Not built, and why** (ruling 8: its correction crosses a limit): *the archive's tag hints materialize every head*.
+It is true of the code: for `Tag` and `Tags` of the archive, as for every other field of the archive since slice
+A4a, `ClickHouseExpressionHints` reads the reader's every head and its revision's row into the process
+(`ChronicleHints.scala:62-68`, called at `:99`) and folds, filters and orders their tags there (`:123-130`); this
+slice bounded the published generations' tags alone, by a statement over rows that hold each tag's fold
+(`ch.pubtag`). To bound the heads' tags on the server the server needs their folds, which it cannot compute (the
+port's fold is `TextFold.fold`, not a function of the server: 19.3), so the heads' tags and folds would have to be
+stored under the owner, by the ingest that switches a head. That is a stored row more in an ingest's block or a
+wider `ch.srcby`: the existing cases that pin an ingest's block change their assertions
+(`ClickHouseIngestTest.scala:112` and `:359`), which ruling 8 excludes, and `ch.srcby` is the archive index's row
+(A4b-2). Until it is built the read's heap grows with the reader's sources for every field of the archive, the tag
+fields among them: it goes to A4c, with the store's read budget (the integrator's ruling 10; 19.9).
+
+Advisories taken as text: the reads by key of an admitted read are the engine's and are not ended after 5 seconds
+(README, `SearchPorts`' Scaladoc); the README's paragraph of the layout says what 6 changed; 19.8's two lines moved
+by the merge; 19.11 said that the PostgreSQL lane was not run after the merge, and it was. Left, and found true:
+the scope row keeps whether its generation was in a current format when the row was written (`PubRow.Current`), so
+after a release that no longer answers a stored format the rows written before it would still say current, where
+the session reads decide by the running release's formats; no release has changed that list and nothing selects
+this store, and a start of such a release would have to rewrite the flags (`PublishedRows.relabel`).
+
