@@ -22,6 +22,8 @@ spec.loader.exec_module(runtime)
 emitted_config = json.loads(Path(sys.argv.pop(1)).read_text()) if len(sys.argv) > 1 else None
 emitted_embedding_config = json.loads(Path(sys.argv.pop(1)).read_text()) if len(sys.argv) > 1 else None
 emitted_manifest_id = sys.argv.pop(1) if len(sys.argv) > 1 else None
+# Embedding roles of the native backend: of the package `vllm` (no version), then of `chronicle-embedding-runtime-0.34.0`.
+emitted_native_embedding_configs = [json.loads(Path(sys.argv.pop(1)).read_text()) for _ in sys.argv[1:]]
 middleware_path = Path(emitted_embedding_config["manifest"]["middleware"]) if emitted_embedding_config is not None else Path(runtime.__file__).with_name("embedding_manifest.py")
 
 
@@ -501,6 +503,18 @@ class ContainerTests(unittest.TestCase):
         command = runtime.container_command(emitted_embedding_config, "/store/runtime.json", 12345, 12346, [44, 303], "/run/model/credentials")
         for path in (named["document"], named["middleware"]):
             self.assertIn(f"{path}:{path}:ro", command)
+
+    @unittest.skipIf(emitted_config is None, "Nix-emitted configuration only available in Nix check")
+    def test_nix_manifest_states_its_runtime_as_a_text_for_people_and_no_details_text_holds_a_store_path(self):
+        stated = []
+        for emitted in (emitted_embedding_config, *emitted_native_embedding_configs):
+            details = runtime.checked_manifest(emitted, emitted["weights"])[1].document["details"]
+            for name, text in details.items():
+                self.assertNotIn("/nix/store", str(text), name)
+            stated.append((emitted["image"], emitted["executable"].endswith("/bin/vllm"), details["runtime"]))
+        image = emitted_embedding_config["image"]
+        self.assertRegex(image, "^docker[.]io/vllm/vllm-openai@sha256:[0-9a-f]{64}$")
+        self.assertEqual(stated, [(image, False, image), (None, True, "vllm"), (None, True, "chronicle-embedding-runtime 0.34.0")])
 
 
 class ServedManifestReadinessTests(unittest.TestCase):
