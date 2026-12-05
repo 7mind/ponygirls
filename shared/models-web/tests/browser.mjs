@@ -372,6 +372,7 @@ try {
     assert.match(await fact(page, 'embedding', 'Identity').textContent(), /checked 12 s ago$/);
     for (let read = 0; read < 3; read++) await oneInterval(page, 'summary', SUMMARY_REFRESH_MS);
     assert.equal(await made(page, 'summary'), 4);
+    assert.match(await fact(page, 'embedding', 'Identity').textContent(), /checked 12 s ago$/, 'a minute and a half of the page\'s clock later: an age is the answer\'s, no timer ages it');
     // The next answer was made 30 s later: only the ages say so. The focused button is the node it was.
     const summary = mock('haystack-models').summary;
     await answer(page, 'summary', { answer: { ...summary, at: new Date(Date.parse(summary.at) + 30_000).toISOString().replace('.000Z', 'Z') } });
@@ -516,6 +517,10 @@ try {
     await view(page).locator('.models-tiles > .tile').first().waitFor();
     assert.deepEqual((await asked(page)).filter(call => call.resource.startsWith('history/')), [{ resource: 'history/24h', aborted: true, answered: false }, { resource: 'history/1h', aborted: false, answered: true }]);
     assert.deepEqual([await pressed(page, 'Range'), await span.textContent()], [['1 h'], 'From 2026-12-05 13:00 to 14:00 UTC.']);
+    assert.equal(await page.evaluate(() => window.location.hash), '#models', 'the selected range is not in the address');
+    // Every request is a GET of its path with the session and one header, and nothing of the selection.
+    assert.deepEqual(await page.evaluate(() => window.__modelsFake.calls.map(call => [call.resource, call.method, call.query, call.headers, call.credentials])),
+      [['summary', 'GET', '', 'Accept', 'same-origin'], ['history/24h', 'GET', '', 'Accept', 'same-origin'], ['history/1h', 'GET', '', 'Accept', 'same-origin']]);
     assert.deepEqual(await page.evaluate(() => [document.activeElement.textContent, document.activeElement.getAttribute('aria-pressed')]), ['1 h', 'true']);
     // "Calls" narrows what is shown of the same answer: no request.
     await button(group(page, 'Calls'), 'Queries').focus();
@@ -574,6 +579,10 @@ try {
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), manifest.revision);
     await page.clock.runFor(TOAST_MS);
     assert.equal(await toast.count(), 0);
+    // A page without a clipboard (no secure context): the button says that nothing was copied.
+    await page.evaluate(() => { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }); });
+    await button(view(page), 'Copy the manifest id').click();
+    await toast.getByText('The manifest id could not be copied: the clipboard is not available.', { exact: true }).waitFor();
   });
   await run('headings, names and the order of the keyboard: copy buttons, the three controls, each "Data"; nothing inside a chart or a table', async ({ page, open }) => {
     await open('chronicle-models', AS_DRAWN);
@@ -705,7 +714,13 @@ try {
   await run('a host\'s mistakes are refused with their reason: two outlets, another kind of outlet, no data-app', async ({ page, open, errors }) => {
     await open('state-signed-out', { steps: false, hash: '#/browse' });
     const add = kind => page.evaluate(value => { const outlet = document.createElement('div'); outlet.setAttribute('data-models-outlet', value); outlet.hidden = true; document.querySelector('[data-host-main]').after(outlet); }, kind);
-    const reported = async pattern => { await page.waitForFunction(() => true); await assert.doesNotReject(async () => { for (let turn = 0; turn < 50 && !errors.some(error => pattern.test(error)); turn++) await page.evaluate(() => new Promise(resolve => { const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(null); channel.port2.postMessage(null); })); }); assert.ok(errors.some(error => pattern.test(error)), `${pattern}: ${errors.join(' | ')}`); errors.length = 0; };
+    // An error thrown in the page reaches the case a turn later: a bounded number of frames is waited for it.
+    const REPORT_FRAMES = 60;
+    const reported = async pattern => {
+      for (let frame = 0; frame < REPORT_FRAMES && !errors.some(error => pattern.test(error)); frame++) await page.evaluate(() => new Promise(resolve => window.requestAnimationFrame(() => resolve(null))));
+      assert.ok(errors.some(error => pattern.test(error)), `${pattern}: ${errors.join(' | ')}`);
+      errors.length = 0;
+    };
     await add('sideways');
     await reported(/\[data-models-outlet\] is "routed" or "embedded", not "sideways"/);
     await page.evaluate(selector => { document.querySelector(selector).remove(); }, OUTLET);
@@ -719,6 +734,44 @@ try {
     assert.deepEqual(await asked(page), []);
     await page.evaluate(selector => { document.querySelector(selector).remove(); document.documentElement.dataset.app = 'haystack'; }, OUTLET);
     errors.length = 0;
+  });
+
+  await run('an installation uses the document, window and fetch it is given and nothing else; dispose() ends it', async ({ page, open }) => {
+    // A second installation in a frame of its own, beside the page's own, which stays idle on another fragment.
+    await open(ROUTED, { steps: false, hash: '#/browse' });
+    await page.evaluate(async summary => {
+      const { installModelsUI } = await import('/models.js');
+      const frame = document.createElement('iframe');
+      frame.setAttribute('width', '900'); frame.setAttribute('height', '600'); frame.setAttribute('title', 'A second host');
+      document.body.append(frame);
+      const inner = frame.contentDocument;
+      inner.documentElement.dataset.app = 'manure';
+      const outlet = inner.createElement('div');
+      outlet.setAttribute('data-models-outlet', 'embedded');
+      inner.body.append(outlet);
+      const calls = [];
+      const fetch = async input => { calls.push(String(input)); return String(input) === '/api/models/v1' ? new Response(JSON.stringify(summary), { status: 200 }) : new Response('{}', { status: 503 }); };
+      window.__second = { handle: installModelsUI({ document: inner, window: frame.contentWindow, fetch }), calls, inner, outlet };
+    }, examples['summary/declared']);
+    await page.waitForFunction(() => window.__second.outlet.querySelector('[data-notice="history-unavailable"]') !== null);
+    const shown = await page.evaluate(() => { const { inner, outlet, calls } = window.__second; return { calls, ownDocument: [...outlet.querySelectorAll('*')].every(node => node.ownerDocument === inner), cards: outlet.querySelectorAll('article.model-card').length, unit: outlet.querySelector('.index-figures').textContent.includes('artifacts'), outer: document.querySelectorAll('[data-view="models"]').length }; });
+    assert.deepEqual(shown, { calls: ['/api/models/v1', '/api/models/v1/history/24h'], ownDocument: true, cards: 1, unit: true, outer: 0 });
+    assert.deepEqual(await asked(page), [], 'the page\'s own installation asked nothing: the second used its own fetch');
+    // Disposed, it has left its outlet and no longer follows its document.
+    const after = await page.evaluate(async () => {
+      const { handle, inner, outlet, calls } = window.__second;
+      handle.dispose();
+      const emptied = outlet.childElementCount;
+      outlet.remove();
+      const again = inner.createElement('div');
+      again.setAttribute('data-models-outlet', 'embedded');
+      inner.body.append(again);
+      inner.dispatchEvent(new Event('visibilitychange'));
+      // Two turns of the frame's rendering: an observer still connected would have opened the view by now.
+      await new Promise(resolve => { const observer = new ResizeObserver(() => { observer.disconnect(); resolve(null); }); observer.observe(again); });
+      return [emptied, again.childElementCount, calls.length];
+    });
+    assert.deepEqual(after, [0, 0, 2]);
   });
 
   // ---- One scenario as a dashboard's suite runs it against its server (tests/e2e/view.mjs) --------------------------
