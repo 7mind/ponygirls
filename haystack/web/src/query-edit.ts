@@ -9,8 +9,15 @@ const BARE_VALUE = /^[A-Za-z0-9._~-]+$/;
  * there. Every edit and the completion's token use this one predicate.
  */
 const lexerSpace = (char: string) => char === " " || char === "\t" || char === "\n" || char === "\r";
+/**
+ * Whether the server reads `query` as no query at all (`Parser.blank`: every character is white space by Java's
+ * `Character.isWhitespace` or `Character.isSpaceChar`, or U+FEFF). ECMAScript's `trim()` removes that same set but for
+ * U+001C to U+001F. A blank query has no terms and an empty body for every edit.
+ */
+const blank = (query: string) => query.trim() === "";
 /** `query` without the separators at its end, and at both ends: any other character there belongs to a term. */
 function withoutTrailingSpace(query: string): string {
+  if (blank(query)) return "";
   let end = query.length;
   while (end > 0 && lexerSpace(query[end - 1]!)) end--;
   return query.slice(0, end);
@@ -79,6 +86,7 @@ interface Term { readonly text: string; readonly start: number; readonly end: nu
 /** Top-level terms of an expression: the lexer's white space outside JSON strings, parentheses and brackets separates them. */
 function termsOf(query: string): Term[] {
   const terms: Term[] = [];
+  if (blank(query)) return terms;
   let start = -1, quoted = false, escaped = false, depth = 0;
   const close = (end: number) => { if (start !== -1) terms.push({ text: query.slice(start, end), start, end }); start = -1; };
   for (let index = 0; index < query.length; index++) {
