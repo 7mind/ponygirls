@@ -21,6 +21,8 @@ const [BETA_NAME, BETA_ID] = Object.entries(input.beta)[0];
 const OTHER = "mode:catalogue beta";
 const PAGED = "mode:catalogue gamma";
 const FURTHER_PAGE = "ListArtifacts after the first page";
+// More microtask turns than the dashboard takes from a completed body to its judgement of the answer (a dozen at most).
+const JUDGED_AFTER_TURNS = 200;
 const results = [];
 
 const check = async (name, run) => {
@@ -34,19 +36,23 @@ const check = async (name, run) => {
     await page.addInitScript((further) => {
       // hold: the request whose next answer is held (null: none): a command, or FURTHER_PAGE for a list's page after
       // its first, which "ListArtifacts" does not name. The request is sent and answered, and the dashboard is handed
-      // the answer at once; reading its body, the last thing the dashboard waits for, completes when the case calls
-      // release (null: nothing is held). A release in the task that changes the address therefore reaches the
-      // dashboard after the address changed and before `hashchange`, as an answer does that arrives in between.
+      // the answer at once (failing: a controlled failure in its place); reading its body, the last thing the dashboard
+      // waits for, completes when the case calls release (null: nothing is held). A release in the task that changes
+      // the address therefore reaches the dashboard after the address changed and before `hashchange`, as an answer
+      // does that arrives in between.
       // sent: the requests sent; records: what the workspace showed after each change, with the address at that moment,
       // and each `hashchange` before the dashboard handles it (this listener is added before the dashboard's).
-      const state = window.__answers = { hold: null, release: null, sent: [], records: [] };
+      const state = window.__answers = { hold: null, failing: false, release: null, sent: [], records: [] };
       const shown = () => ({
         address: location.hash,
         status: document.querySelector("#list-status").textContent,
         names: [...document.querySelectorAll('#catalogue-table a[data-action="details"], #result-cards a[data-action="details"]')].map((link) => link.textContent),
         empty: !document.querySelector("#empty-state").hidden,
+        notice: document.querySelector("#list-notice").hidden ? null : document.querySelector("#list-notice-text").textContent,
         artifact: document.querySelector('[data-view="artifact"]').hidden ? null : document.querySelector('[data-view="artifact"] h1').textContent,
+        page: document.querySelector('[data-view="artifact"]').hidden ? null : document.querySelector('[data-view="artifact"]').dataset.state,
         files: [...document.querySelectorAll('[data-list="manifest"] > tr')].map((row) => row.dataset.path),
+        filesStatus: document.querySelector("#files-status").textContent,
         progress: document.querySelector("#upload-received").textContent,
       });
       state.watch = () => new MutationObserver(() => state.records.push(shown()))
@@ -62,9 +68,10 @@ const check = async (name, run) => {
         state.sent.push(kind);
         if (state.hold !== kind) return original(url, options);
         state.hold = null;
+        const failing = state.failing;
         return original(url, options).then(async (answer) => {
-          const body = await answer.text();
-          const held = new Response(body, { status: answer.status, headers: { "Content-Type": "application/json" } });
+          const body = failing ? JSON.stringify({ requestId: envelope.requestId, result: { Error: { failure: { code: "Unavailable", message: "controlled fixture", retryAfterSeconds: 1 } } } }) : await answer.text();
+          const held = new Response(body, { status: failing ? 503 : answer.status, headers: { "Content-Type": "application/json" } });
           held.text = () => new Promise((resolve) => { state.release = () => resolve(body); });
           return held;
         });
@@ -111,10 +118,13 @@ const apply = async (page, expression) => {
   await query(page).fill(expression);
   await query(page).press("Enter");
 };
-// The next answer of a request is held; what the workspace showed before is of no interest to the case.
-const hold = (page, request) => page.evaluate((wanted) => {
-  window.__answers.hold = wanted; window.__answers.release = null; window.__answers.records.length = 0;
-}, request);
+// The next answer of a request is held (holdFailure: a controlled failure in its place); what the workspace showed
+// before is of no interest to the case.
+const holdAnswer = (page, request, failing) => page.evaluate(([wanted, failure]) => {
+  window.__answers.hold = wanted; window.__answers.failing = failure; window.__answers.release = null; window.__answers.records.length = 0;
+}, [request, failing]);
+const hold = (page, request) => holdAnswer(page, request, false);
+const holdFailure = (page, request) => holdAnswer(page, request, true);
 const held = (page) => settled(page, "a held answer", page.waitForFunction(() => window.__answers.release !== null));
 // One task changes the address and completes the held answer.
 const releaseAt = (page, next) => page.evaluate((hash) => { location.hash = hash; window.__answers.release(); }, next);
@@ -132,7 +142,8 @@ const idleList = async (page, view) => {
 const artifactShown = (page, name) => settled(page, `the page of ${name}`, page.getByRole("heading", { level: 1, name, exact: true }).waitFor());
 // What the workspace showed while the address was `at` that only the held answer could put there (none: []).
 const renderedUnder = async (page, at, rendered, what) => (await records(page)).filter((record) => record.address === at && rendered(record)).slice(0, 1)
-  .map((record) => `${what} was rendered under ${at}: ${JSON.stringify({ status: record.status, artifacts: record.names.length, artifact: record.artifact, files: record.files, progress: record.progress })}`);
+  .map((record) => `${what} was rendered under ${at}: ${JSON.stringify({ status: record.status, artifacts: record.names.length, notice: record.notice, artifact: record.artifact, page: record.page,
+    files: record.files, filesStatus: record.filesStatus, progress: record.progress })}`);
 const toEnd = (page) => page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
 
 for (const [what, view, expression, command] of [
@@ -258,6 +269,55 @@ await check("an artifact's manifest and upload progress are not rendered under t
   await artifactShown(page, ALPHA_NAME);
   rendered.push(...await renderedUnder(page, artifactAddress(ALPHA_ID), (record) => record.progress !== "", "the upload progress of the unfinished artifact"));
   assert.deepEqual(rendered, []);
+});
+
+await check("a failure released in the task that changes the address is not reported under the new address: the list, an artifact's page, its manifest and its upload progress", async (page) => {
+  const reported = [];
+  await holdFailure(page, "ListArtifacts");
+  await apply(page, "mode:catalogue alpha");
+  await held(page);
+  const next = address("artifacts", OTHER);
+  await releaseAt(page, next);
+  await listed(page, BETA);
+  reported.push(...await renderedUnder(page, next, (record) => record.notice !== null, "the failure of mode:catalogue alpha"));
+  await holdFailure(page, "GetArtifact");
+  await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(ALPHA_ID));
+  await held(page);
+  await releaseAt(page, artifactAddress(BETA_ID));
+  await artifactShown(page, BETA_NAME);
+  reported.push(...await renderedUnder(page, artifactAddress(BETA_ID), (record) => record.page === "error", `the failure of the page of ${ALPHA_NAME}`));
+  await holdFailure(page, "GetManifest");
+  await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(ALPHA_ID));
+  await held(page);
+  await releaseAt(page, artifactAddress(BETA_ID));
+  await artifactShown(page, BETA_NAME);
+  await page.getByRole("table", { name: "Content manifest" }).getByText("beta-notes.txt", { exact: true }).waitFor();
+  reported.push(...await renderedUnder(page, artifactAddress(BETA_ID), (record) => record.filesStatus.startsWith("Files could not be loaded"), `the failure of the manifest of ${ALPHA_NAME}`));
+  await holdFailure(page, "GetUploadStatus");
+  await page.evaluate((hash) => { location.hash = hash; }, artifactAddress(input.uploading));
+  await held(page);
+  await releaseAt(page, artifactAddress(ALPHA_ID));
+  await artifactShown(page, ALPHA_NAME);
+  reported.push(...await renderedUnder(page, artifactAddress(ALPHA_ID), (record) => record.progress !== "", "the failure of the upload progress of the unfinished artifact"));
+  assert.deepEqual(reported, []);
+});
+
+await check("a list whose answer was discarded under another address loads again when the address returns before that other address was handled", async (page) => {
+  await hold(page, "ListArtifacts");
+  await apply(page, "mode:catalogue alpha");
+  await held(page);
+  const requests = await sent(page, "ListArtifacts");
+  const away = address("artifacts", OTHER);
+  // One task: the address leaves, the held answer completes, and when the dashboard has judged it the address returns.
+  await page.evaluate(([other, turns]) => {
+    const own = location.hash;
+    let left = turns;
+    const turn = () => { left -= 1; if (left > 0) { queueMicrotask(turn); } else { location.hash = own; } };
+    location.hash = other; window.__answers.release(); queueMicrotask(turn);
+  }, [away, JUDGED_AFTER_TURNS]);
+  await listed(page, ALPHA);
+  assert.deepEqual(await renderedUnder(page, away, (record) => record.names.some((name) => ALPHA.includes(name)), "the answer of mode:catalogue alpha"), []);
+  assert.equal(await sent(page, "ListArtifacts"), requests + 1, "the list was requested again, once");
 });
 
 await check("an answer released in the task that respells the address of its own route is rendered at once, and the list is not requested again", async (page) => {
