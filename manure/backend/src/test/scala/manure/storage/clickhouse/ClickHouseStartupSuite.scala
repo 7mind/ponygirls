@@ -3,15 +3,21 @@ package manure.storage.clickhouse
 import cats.effect.{IO,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import java.nio.file.Path
+import java.nio.file.{Files,Path}
+import java.util.concurrent.{CopyOnWriteArrayList,CountDownLatch}
+import java.util.concurrent.atomic.AtomicReference
 import manure.*
-import manure.storage.RootLeaseKind
+import manure.storage.{RootLeaseKind,RootReplaced}
 import ponygirls.auth.AccountFailure
-import ponygirls.clickhouse.{ClickHouseEngine,Columns,Row}
+import ponygirls.clickhouse.{ClickHouseEngine,Columns,Engines,Holding,KeyRange,Row,Wire,WireAnswer,WireRequest}
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 /** The start-up port of a serving storage on ClickHouse ([[ClickHouseStartup]], through [[ClickHouseStorage]]): what
   * it adds to the port over the root's rows, whose own cases are `ClickHouseRootPortsSuite`'s. Each case has a
-  * database and a payload root of its own. None is decided by time. */
+  * database and a payload root of its own. None is decided by time: a unit is kept inside its work by a latch, a
+  * step is made at a statement of the unit by a wire that calls the case before it sends, and a wait for the other
+  * side has the guard of 20 s that the engine's suites' waits have, which decides no case that passes. */
 final class ClickHouseStartupSuite extends munit.FunSuite:
   import ManureKinds.Password
   private val changed = StoreRefusal(StoreRefusal.Reason.RootBindingChanged)
@@ -19,13 +25,31 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
   private def plan(database: RootMigrationDatabase,legacy: PhysicalRootBinding): RootMigrationPlan =
     RootMigrationPlan(database,Path.of("/payload"),None,legacy,legacy,volume,None,None,Vector.tabulate(RootMarker.Bytes)(_.toByte),"evidence of the suite")
   private def failed[A](call: IO[A]): IO[Throwable] = call.attempt.map(_.fold(identity,_ => fail("the call succeeded")))
-  private final case class Serving(config: Config,files: RootDirectories,store: ClickHouseDeployment,storage: ClickHouseStorage):
+  private final case class Serving(config: Config,files: RootDirectories,store: ClickHouseDeployment,engine: ClickHouseEngine,storage: ClickHouseStorage):
     def own: PhysicalRootBinding = RootBinding.physical(files.payload)
+  private def storage(config: Config,files: RootDirectories,engine: ClickHouseEngine): ClickHouseStorage =
+    new ClickHouseStorage(engine,files.lease,ClickHouseStorage.index(config))
   private val serving: Resource[IO,Serving] = for
     owned <- ClickHouseLeg.owned
     files <- RootDirectories.resource(owned._1.config,true,RootLeaseKind.Shared)
     engine <- ClickHouseLeg.engine(owned._2.database)
-  yield Serving(owned._1.config,files,owned._2,new ClickHouseStorage(engine,files.lease,ClickHouseStorage.index(owned._1.config)))
+  yield Serving(owned._1.config,files,owned._2,engine,storage(owned._1.config,files,engine))
+  /** The real wire, which calls the case before it sends a statement. */
+  private final class Tapped(inner: Wire,before: WireRequest => Unit) extends Wire:
+    def send(request: WireRequest): WireAnswer = { before(request); inner.send(request) }
+  /** A process whose engine calls `before` ahead of every statement it sends. */
+  private def tapped(before: WireRequest => Unit): Resource[IO,Serving] = for
+    owned <- ClickHouseLeg.owned
+    files <- RootDirectories.resource(owned._1.config,true,RootLeaseKind.Shared)
+    engine <- Engines.over(owned._2.database,Engines.Units,new Tapped(owned._2.database.wire(),before))
+  yield Serving(owned._1.config,files,owned._2,engine,storage(owned._1.config,files,engine))
+  /** Another process on the same store and payload root, with a storage and an engine of its own. */
+  private def another[A](s: Serving)(body: ClickHouseStorage => IO[A]): IO[A] =
+    ClickHouseLeg.engine(s.store.database).use(engine => body(storage(s.config,s.files,engine)))
+  /** The fence's signal, which has ended when a unit was refused: a case in which it has not fails here. */
+  private def signalled(signal: IO[Unit]): IO[Unit] = signal.timeoutTo(20.seconds,IO.raiseError(new AssertionError("the fence's signal did not end")))
+  /** The keys of the rows that the units of the cases wrote. */
+  private def written(s: Serving): IO[Vector[String]] = s.store.own.read(_.range(KeyRange(Password,"",None,10,reverse = false)).map(_.key))
   private def begin(s: Serving): IO[Unit] = ClickHouseLeg.engine(s.store.database).use { engine =>
     new ClickHouseRootMigration(engine,s.store.database.endpoint).exclusive(unit => unit.begin(plan(unit.view.database,s.own)))
   }
@@ -81,27 +105,99 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
         stale <- failed(s.storage.binding.initialize(_ => ()))
         after <- IO.blocking(blocks(s))
         // Another process's storage, which has observed nothing: its unit of the binding is held to no observation.
-        other <- ClickHouseLeg.engine(s.store.database).use(engine => new ClickHouseStorage(engine,s.files.lease,ClickHouseStorage.index(s.config)).binding.initialize(_ => ()).attempt)
+        other <- another(s)(_.binding.initialize(_ => ()).attempt)
       yield assertEquals((stale,after,other),(changed,log,Right(())))
     }.unsafeRunSync()
   }
 
-  test("the fence goes by what the start accepted through this port: after a start whose work asked for the binding the storage writes until the receipt or the binding changes, and after one whose work asked for none a replaced binding does not refuse it, a receipt does") {
-    List(true,false).traverse_ { asked => serving.use { s =>
+  test("the fence goes by what the start accepted through this port: after a start whose work adopted the binding, and after one whose work only read the binding that the store holds, a replaced binding refuses the next unit that may write, which writes nothing; after one whose work asked for no binding a replaced binding does not refuse it, and a receipt does; before a start has ended the storage runs no unit that may write") {
+    List("adopted","read","not asked").traverse_ { start => serving.use { s =>
       for
         _ <- s.storage.binding.observe() *> s.storage.binding.migrate()
         unstarted <- failed(write(s,"before the unit of the binding"))
-        _ <- s.storage.binding.initialize(_.adopt(s.own))
-        // A later start of the process's storage whose work asks for no binding, as a start does that enforces none.
-        _ <- if asked then IO.unit else s.storage.binding.initialize(_ => ())
+        _ <- start match
+          case "adopted" => s.storage.binding.initialize(_.adopt(s.own))
+          // The store has its binding from an earlier process. This process's start reads it and adopts nothing, as
+          // every restart of the service does; or asks for none, as a start does that enforces none.
+          case _ => another(s)(_.binding.initialize(_.adopt(s.own))) *>
+            s.storage.binding.initialize(unit => if start == "read" then assert(unit.stored.nonEmpty))
         _ <- write(s,"a")
-        _ <- if asked then IO.unit else s.store.rebind(PhysicalRootBinding(0x1234L,0x5678L).bytes)
+        _ <- s.store.rebind(PhysicalRootBinding(0x1234L,0x5678L).bytes)
         rebound <- write(s,"b").attempt
         _ <- begin(s)
         fenced <- failed(write(s,"c"))
-        _ <- s.storage.fenced
+        _ <- signalled(s.storage.fenced)
+        stored <- written(s)
       yield
         assert(unstarted.isInstanceOf[IllegalStateException],unstarted)
-        assertEquals((rebound,fenced),(Right(()),changed),s"asked=$asked")
+        assertEquals((rebound,fenced,stored),if start == "not asked" then (Right(()),changed,Vector("a","b")) else (Left(changed),changed,Vector("a")),s"the binding of the start: $start")
     }}.unsafeRunSync()
+  }
+
+  test("what the start-up port adds to the unit of the binding runs inside the root lease, and the root is validated after it, before the unit's block: a root replaced under its path while the layout of the accounts is read fails the unit, and neither the binding it adopted, nor a layout's row, nor a mark is written") {
+    val step = new AtomicReference[() => Unit](() => ())
+    tapped(request => if request.query.contains("param_kind" -> "account.layout") then step.getAndSet(() => ()).apply()).use { s =>
+      val path = s.config.dataDir
+      val aside = path.resolveSibling("payloads-moved")
+      for
+        _ <- s.storage.binding.migrate()
+        log <- IO.blocking(blocks(s))
+        // The root is replaced when the unit, whose work has returned, reads the layout of the accounts.
+        _ <- IO(step.set { () => Files.move(path,aside); Files.createDirectory(path); () })
+        replaced <- failed(s.storage.binding.initialize(_.adopt(s.own)))
+        // The root is put back before anything else uses it.
+        _ <- IO.blocking { Files.delete(path); Files.move(aside,path) }
+        after <- (IO.blocking(blocks(s)),s.storage.binding.observe()).tupled
+        again <- s.storage.binding.initialize(_.adopt(s.own)).attempt
+      yield
+        assert(replaced.isInstanceOf[RootReplaced],replaced)
+        assertEquals((after._1,after._2.binding),(log,None),"the unit of a start on a replaced root wrote")
+        assertEquals(again,Right(()))
+    }.unsafeRunSync()
+  }
+
+  test("the unit of the binding of a serving storage holds its caller: a start that is cancelled while its work is inside is let go only when its unit has ended, with the block committed; it gave the fence nothing, and the storage runs no unit that may write until a start has ended") {
+    serving.use { s =>
+      val events = new CopyOnWriteArrayList[String]
+      val (inside,release) = (new CountDownLatch(1),new CountDownLatch(1))
+      (for
+        _ <- s.storage.binding.migrate()
+        caller <- s.storage.binding.initialize { unit => unit.adopt(s.own); inside.countDown(); Engines.await(release); events.add("the work ended") }
+          .onCancel(IO.blocking(events.add(s"the caller was let go with ${blocks(s).size} blocks committed")).void).start
+        _ <- IO.blocking(Engines.await(inside))
+        cancelling <- caller.cancel.start
+        _ <- IO.blocking(Holding.await(s.engine,1))
+        held <- IO(events.asScala.toList)
+        _ <- IO(release.countDown())
+        _ <- cancelling.joinWithNever
+        outcome <- caller.join
+        unstarted <- failed(write(s,"after a cancelled start"))
+        bound <- s.storage.binding.observe().map(_.binding)
+        started <- (s.storage.binding.initialize(_ => ()) *> write(s,"a")).attempt
+      yield
+        assertEquals(held,Nil,"the caller was let go while the work of its unit was inside")
+        assert(outcome.isCanceled,outcome)
+        // The block of `migrate` and the block of the unit.
+        assertEquals(events.asScala.toList,List("the work ended","the caller was let go with 2 blocks committed"))
+        assert(unstarted.isInstanceOf[IllegalStateException],unstarted)
+        assertEquals((bound,started),(Option[RootBinding](s.own),Right(())))
+      ).guarantee(IO(release.countDown()))
+    }.unsafeRunSync()
+  }
+
+  test("an index whose jobs of the layout before the queue are more than the unit of the binding lays out is a store that another layout wrote: the unit is refused by the storage's own failure, store-layout-unknown, and neither the binding it adopted, nor a layout's row, nor a mark is written") {
+    serving.use { s =>
+      // The index's keys begin with its namespace in base64, and a unit lays out a page of 1 000 jobs. No build has
+      // written such rows for Manure: these are jobs, in no state the index writes, without the layout's row.
+      val namespace = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString("manure".getBytes("UTF-8"))
+      val jobs = Vector.tabulate(1000)(index => Row("retrieval.job",namespace + f"/$index%04d","{\"queue\":0}",Columns.empty))
+      for
+        _ <- s.storage.binding.migrate() *> s.store.own.write(view => jobs.foreach(view.put))
+        log <- IO.blocking(blocks(s).size)
+        refused <- failed(s.storage.binding.initialize(_.adopt(s.own)))
+        after <- (IO.blocking(blocks(s).size),s.storage.binding.observe()).tupled
+      yield
+        assertEquals(refused,StoreRefusal(StoreRefusal.Reason.OtherLayout))
+        assertEquals((refused.getMessage,after._1,after._2.binding),("store-layout-unknown",log,None))
+    }.unsafeRunSync()
   }

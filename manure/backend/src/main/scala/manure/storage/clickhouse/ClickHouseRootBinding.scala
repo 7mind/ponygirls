@@ -88,23 +88,27 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,Row,WriteView}
 final class ClickHouseRootBinding(engine: ClickHouseEngine,root: RootLease) extends RootBindingStore:
   def observe(): IO[RootOwnershipState] = ClickHouseRootBinding.observe(engine,Some(root))
   def migrate(): IO[Unit] = StoreLayout.readable(engine) *> engine.createTables(Nil) *> engine.write(StoreLayout.settle)
-  def initialize(work: RootBindingUnit => Unit): IO[Unit] = unit(work)((_,_) => ())
+  def initialize(work: RootBindingUnit => Unit): IO[Unit] = unit(work,holding = false)((_,_) => ())
   /** The unit of [[initialize]], with what a storage does in it beside the binding: the one implementation of that
     * unit, which the start-up port of a serving storage runs as well ([[ClickHouseStartup]]). `after` is called once,
-    * when `work` has returned and the root was validated again, and before the mark of the start is put: with the
-    * unit's view, through which it reads and writes in this unit, and with what the unit holds of the binding. What
-    * it returns is the unit's answer when the unit has committed; what it throws fails the unit, which then wrote
-    * nothing. It runs outside the root lease. */
-  private[clickhouse] def unit[A](work: RootBindingUnit => Unit)(after: (WriteView,ClickHouseRootBindingUnit) => A): IO[A] =
-    StoreLayout.readable(engine) *> engine.write { view =>
+    * when `work` has returned, inside the same entry of the root lease: with the unit's view, through which it reads
+    * and writes in this unit, and with what the unit holds of the binding. When both have returned the root is
+    * validated once more, as after the work of every unit that may write; only then is the mark of the start put and
+    * the unit's block sent. What `after` returns is the unit's answer when the unit has committed; what it throws
+    * fails the unit, which then wrote nothing.
+    *
+    * `holding`: whether the unit holds a caller that is cancelled once it runs, until it has been answered
+    * (`engine.writeHolding`), as the start of a serving storage does; or lets such a caller go and runs to its end
+    * behind it (`engine.write`), as this port's own `initialize` does, whose cases hold that. */
+  private[clickhouse] def unit[A](work: RootBindingUnit => Unit,holding: Boolean)(after: (WriteView,ClickHouseRootBindingUnit) => A): IO[A] =
+    def body(view: WriteView): A =
       val unit = ClickHouseRootBindingUnit.open(view)
-      root.run(work(unit))
-      // The root as it is now that `work` has returned: before the unit's block is sent.
+      val result = root.run { work(unit); after(view,unit) }
+      // The root as it is now that the work has returned: before the unit's block is sent.
       root.validate()
-      val result = after(view,unit)
       view.put(ManureRows.start(view.stamp))
       result
-    }
+    StoreLayout.readable(engine) *> (if holding then engine.writeHolding(body) else engine.write(body))
 
 object ClickHouseRootBinding:
   import ManureKinds.*
