@@ -180,6 +180,8 @@ const SPOOL_FILE = 'spool.sqlite';
 /** How long a statement of the spool waits for a lock that another connection holds before it gives up: a control
  * command or the daemon waits for a short transaction of another process instead of failing. */
 const SPOOL_BUSY_TIMEOUT_MS = 10_000;
+/** The wait of `--summary`, which runs beside a daemon every few seconds and answers a pane. */
+export const SUMMARY_BUSY_TIMEOUT_MS = 2_000;
 /** SQLite's result code for a database that another connection keeps locked; an extended result code holds it in its low byte. */
 const SQLITE_BUSY = 5;
 /** Whether `error` is SQLite giving up on a statement of the spool after that wait. node:sqlite throws a failure of
@@ -190,7 +192,7 @@ export const spoolBusy = (error: unknown): boolean => error instanceof Error && 
 export class SqliteStorage implements Storage {
   private readonly db: DatabaseSync;
   /** `create` makes and secures the directory, database and table when absent; `read-only` opens an existing database and changes nothing.
-   * `busyTimeoutMs` is the wait of its statements for another connection's lock: the commands give none, a test may give a short one. */
+   * `busyTimeoutMs` is the wait of its statements for another connection's lock: the commands give none, except `--summary` with its own; a test may give a short one. */
   constructor(directory: string, access: 'create' | 'read-only' = 'create', busyTimeoutMs: number = SPOOL_BUSY_TIMEOUT_MS) {
     const path = join(directory, SPOOL_FILE);
     if (access === 'read-only') { rejectSymlinks(path); this.db = new DatabaseSync(path, { readOnly: true }); this.db.exec(`PRAGMA busy_timeout=${busyTimeoutMs};`); return; }
@@ -504,24 +506,37 @@ class DurableSpool implements Spool {
 export class MemorySpool extends DurableSpool { constructor() { super(new InMemoryStorage()); } }
 /** `busyTimeoutMs` as for `SqliteStorage`. */
 export class SqliteSpool extends DurableSpool { constructor(directory: string, busyTimeoutMs?: number) { super(new SqliteStorage(directory, 'create', busyTimeoutMs)); } }
-/** The spool in `directory` opened read-only: nothing is created, initialised or chmod-ed and writes fail; null when there is no initialised spool. */
-export function readOnlySpool(directory: string): Spool | null {
+/** The spool in `directory` opened read-only: nothing is created, initialised or chmod-ed and writes fail; null when there is no initialised spool.
+ * `busyTimeoutMs` as for `SqliteStorage`. */
+export function readOnlySpool(directory: string, busyTimeoutMs?: number): Spool | null {
   if (!existsSync(join(directory, SPOOL_FILE))) return null;
-  const storage = new SqliteStorage(directory, 'read-only');
+  const storage = new SqliteStorage(directory, 'read-only', busyTimeoutMs);
   const namespace = storage.initialized() ? storage.get<string>('meta', 'namespace') : undefined;
   if (namespace === undefined) { storage.close(); return null; }
   return new DurableSpool(storage, namespace);
 }
 
+const DAEMON_LOCK_FILE = 'daemon-lock.sqlite';
 /** How long `DaemonLock` waits for its lock before it reports a running collector. A command that asks whether the lock
  * is held reads through the lock database and holds it for an instant; a start at that instant waits instead of failing. */
 export const DAEMON_LOCK_WAIT_MS = 250;
+/** Whether a process holds the daemon lock of `directory`. Nothing is created, changed or write-locked: one read through
+ * the lock database without a wait. The holder's exclusive transaction refuses it; an absent file is no lock. */
+export function daemonLockHeld(directory: string): boolean {
+  const path = join(directory, DAEMON_LOCK_FILE);
+  if (!existsSync(path)) return false;
+  rejectSymlinks(path);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try { db.exec('PRAGMA busy_timeout=0;'); db.prepare('SELECT count(*) FROM sqlite_master').get(); return false; }
+  catch (error) { if (spoolBusy(error)) return true; throw error; }
+  finally { db.close(); }
+}
 export class DaemonLock {
   private readonly db: DatabaseSync;
   /** `waitMs`: the commands give none, a test may give another. */
   constructor(directory: string, waitMs: number = DAEMON_LOCK_WAIT_MS) {
     secureDirectory(directory);
-    const path = join(directory, 'daemon-lock.sqlite'); secureFile(path); this.db = new DatabaseSync(path);
+    const path = join(directory, DAEMON_LOCK_FILE); secureFile(path); this.db = new DatabaseSync(path);
     try { this.db.exec(`PRAGMA busy_timeout=${waitMs}; BEGIN EXCLUSIVE;`); }
     catch { this.db.close(); throw new CollectorError('collector-already-running'); }
   }

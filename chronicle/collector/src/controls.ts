@@ -16,6 +16,11 @@ export function pathAliases(path: string): string[] {
     }
   }
 }
+/** The exclusion that covers `path` or what it links to, if any. */
+export function coveringExclusion(path: string, exclusions: string[]): string | undefined {
+  const aliases = pathAliases(path);
+  return exclusions.find(exclusion => aliases.some(alias => excludedPath(alias, [exclusion])));
+}
 function paths(value: unknown): value is string[] { return Array.isArray(value) && value.every(p => typeof p === 'string' && isAbsolute(p) && resolve(p) === p); }
 export function decodeControls(value: unknown): Controls {
   if (!object(value) || Object.keys(value).length !== 2 || typeof value['paused'] !== 'boolean' || !paths(value['exclusions'])) throw new CollectorError('invalid-collector-controls');
