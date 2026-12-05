@@ -16,7 +16,7 @@ import { resolveProject } from "../ponygirls-inbox/src/project.ts";
 import type { Collector } from "./src/collector.ts";
 import { ARGUMENTS, completeChronicleArguments, parseChronicleCommand } from "./src/command.ts";
 import { chroniclePane } from "./src/pane.ts";
-import { COMMAND, ENTRY_ACTIONS, TITLE, chronicleOverview, chronicleText, projectNotice, uploadsNotice, type Control, type Notice } from "./src/presentation.ts";
+import { COMMAND, ENTRY_ACTIONS, TITLE, chronicleOverview, chronicleText, outsideText, projectNotice, uploadsNotice, type Control, type Notice } from "./src/presentation.ts";
 import { ANSWER_LIMIT_BYTES, ANSWER_TIMEOUT_MS, PROGRAM_VARIABLE, ProgramCollector, collectorProgram } from "./src/program.ts";
 import { collectedProject } from "./src/project.ts";
 import { Readings, type Project, type Reading } from "./src/readings.ts";
@@ -55,7 +55,8 @@ export function registerChronicle(pi: ExtensionAPI, options: ChronicleOptions): 
     try {
       return { kind: "resolved", path: collectedProject(cwd, options.resolveProject(cwd)) };
     } catch (error) {
-      return { kind: "unresolved", reason: error instanceof Error ? error.message : String(error) };
+      // The message names the working directory.
+      return { kind: "unresolved", reason: outsideText(error instanceof Error ? error.message : String(error)) };
     }
   };
   /** The session a command or event belongs to: Pi starts one before it runs either. */

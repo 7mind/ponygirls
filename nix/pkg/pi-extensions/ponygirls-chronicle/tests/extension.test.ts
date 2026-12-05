@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { PLAIN_THEME, PONY_ENTER, PONY_ORDER, checkPonySummary, collectPonyEntries } from "@ponygirls/pi-ui";
+import { PLAIN_THEME, PONY_ENTER, PONY_ORDER, checkPonySummary, collectPonyEntries, operatorDisplay } from "@ponygirls/pi-ui";
 import { registerChronicle } from "../index.ts";
 import { HEALTHY, HOME, HOUR, MINUTE, MemoryCollector, NOW, PROJECT, settled } from "./fixtures.ts";
 import { ESC, startPiSession, terminal, type NotifyLevel, type Pane, type PiSession, type Terminal } from "./pi-session.ts";
@@ -414,4 +414,20 @@ test("a collector whose state appears while the pane is open is asked for its co
   assert.deepEqual(text(pane).slice(1, -2), ["Chronicle collector status", "Queue: 2 pending"]);
   pane.handleInput(ESC);
   await running;
+});
+
+test("a project that cannot be determined in a directory with an escape sequence in its name: the reason is shown escaped", async (t) => {
+  const notified: [string, NotifyLevel][] = [];
+  const reason = "Cannot resolve Git project at /work/clear\x1b[2Jscreen: fatal: bad config";
+  const s = await startPiSession(t, {
+    extensions: [(pi) => { registerChronicle(pi, { collector: new MemoryCollector(), clock: () => NOW, home: HOME, resolveProject: () => { throw new Error(reason); } }); }],
+    extensionPaths: [], ui: { mode: "rpc", notify: (message, level) => { notified.push([message, level]); } },
+  });
+  await settled();
+  await s.session.prompt("/chronicle");
+  await s.session.prompt("/chronicle exclude");
+  assert.deepEqual(notified, [
+    [`Chronicle: status unreadable\nError: ${operatorDisplay(reason)}`, "info"],
+    [`Chronicle: this session's project could not be determined: ${operatorDisplay(reason)}`, "error"],
+  ]);
 });

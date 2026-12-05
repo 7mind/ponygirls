@@ -2,7 +2,7 @@
  * What a reading of the collector looks like: the state and the facts of the `/pony` row, its actions, the
  * groups of the status pane, and the same as text. Everything here is formatted from one reading and a clock.
  */
-import { PONY_ENTER, formatAgo, formatBytes, formatCount, homeRelative, type Fact, type FactGroup, type FactSegment, type FactsState, type PonyAction, type PonySummary } from "@ponygirls/pi-ui";
+import { PONY_ENTER, formatAgo, formatBytes, formatCount, homeRelative, operatorDisplay, type Fact, type FactGroup, type FactSegment, type FactsState, type PonyAction, type PonySummary } from "@ponygirls/pi-ui";
 import type { ControlsAnswer, TextAnswer, Unanswered } from "./collector.ts";
 import type { CollectorSummary, PathCoverage, ScanCounters } from "./contract.ts";
 import type { Reading } from "./readings.ts";
@@ -32,6 +32,22 @@ const UNPRINTABLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g;
 /** A text of the collector as one line of a pane: it cannot move the cursor or restyle anything. */
 function printed(value: string): string {
   return value.replace(CONTROL_CHARACTERS, " ").trim();
+}
+
+/** What the kit's display of text from outside leaves as it is: printable ASCII. */
+const PLAIN = /^[\x20-\x7e]*$/;
+
+/**
+ * Text that names something of the file system, as a pane or a notice may show it: as it is when it is printable
+ * ASCII, else in the kit's escaped form. A directory may be named anything, an escape sequence included.
+ */
+export function outsideText(text: string): string {
+  return PLAIN.test(text) ? text : operatorDisplay(text);
+}
+
+/** A path as the pane and the notices show it: relative to the home directory, and safe to print. */
+function shownPath(path: string, home: string): string {
+  return outsideText(homeRelative(path, home));
 }
 
 function counted(count: number, one: string, several: string): string {
@@ -125,7 +141,7 @@ function coverageText(covered: Coverage, home: string): string {
   switch (covered.kind) {
     case "collected": return "this project is collected";
     case "project": return "this project is excluded";
-    case "above": return `this project is excluded with ${homeRelative(printed(covered.directory), home)}`;
+    case "above": return `this project is excluded with ${shownPath(covered.directory, home)}`;
     case "configuration": return "this project is excluded by the collector's configuration";
   }
 }
@@ -257,14 +273,14 @@ export function chronicleOverview(reading: Reading, shown: Shown): PonySummary {
 export function chronicleFacts(reading: Reading, shown: Shown): FactGroup[] {
   if (reading.kind !== "summary") return [withoutSummary(reading)];
   const { summary } = reading;
-  const exclusions = summary.controls.exclusions.map((exclusion) => ({ text: homeRelative(printed(exclusion), shown.home) }));
+  const exclusions = summary.controls.exclusions.map((exclusion) => ({ text: shownPath(exclusion, shown.home) }));
   return [
     [daemonFact(summary, shown.now), uploadsFact(summary, shown.home), serverFact(summary, shown.now)],
     summary.lastRun === null
       ? [{ label: "Last scan", value: [{ text: "none yet" }] }, queueFact(summary)]
       : [paneScanFact(summary.lastRun.counters), uploadedFact(summary.lastRun.counters), queueFact(summary)],
     [
-      { label: "Project", value: [{ text: homeRelative(reading.project, shown.home) }] },
+      { label: "Project", value: [{ text: shownPath(reading.project, shown.home) }] },
       { label: "Excluded", value: exclusions.length > 0 ? exclusions : [{ text: "nothing" }] },
     ],
   ];
@@ -330,7 +346,7 @@ export function uploadsNotice(control: UploadsControl, answer: ControlsAnswer): 
  * whether the project is collected again, and what still excludes it when it is not.
  */
 export function projectNotice(control: ProjectControl, answer: ControlsAnswer, after: Reading, project: string, home: string): Notice {
-  const name = homeRelative(project, home);
+  const name = shownPath(project, home);
   if (answer.kind !== "controls") {
     return { text: `${name} was not ${control === "exclude" ? "excluded from Chronicle" : "included in Chronicle again"}: ${why(answer)}.`, level: "error" };
   }
@@ -338,8 +354,8 @@ export function projectNotice(control: ProjectControl, answer: ControlsAnswer, a
   const covered = after.kind === "summary" ? coverage(after.summary.path) : storedCoverage(answer.controls.exclusions, project);
   switch (covered.kind) {
     case "collected": return { text: `Chronicle collects ${name} again.`, level: "info" };
-    case "above": return { text: `${name} is still excluded from Chronicle: ${homeRelative(printed(covered.directory), home)} is excluded and covers it.`, level: "warning" };
-    case "project": return { text: `${name} is still excluded from Chronicle: the exclusion ${homeRelative(printed(covered.exclusion), home)} remains.`, level: "warning" };
+    case "above": return { text: `${name} is still excluded from Chronicle: ${shownPath(covered.directory, home)} is excluded and covers it.`, level: "warning" };
+    case "project": return { text: `${name} is still excluded from Chronicle: the exclusion ${shownPath(covered.exclusion, home)} remains.`, level: "warning" };
     case "configuration": return { text: `${name} is still excluded from Chronicle by the collector's configuration.`, level: "warning" };
   }
 }
