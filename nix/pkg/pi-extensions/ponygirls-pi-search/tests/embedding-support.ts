@@ -84,7 +84,7 @@ export function scripted(answering: Answering): { readonly dependencies: Embeddi
       assert.equal(path, CREDENTIAL_FILE);
       return new TextEncoder().encode(`${CREDENTIAL}\n`);
     },
-    timer: { now: () => 0, schedule: () => () => undefined },
+    timer: { schedule: () => () => undefined },
   };
   return { dependencies, sent };
 }
@@ -130,15 +130,6 @@ export class ManualTimer implements DeadlineTimer {
   private time = 0;
   private readonly pending: Scheduled[] = [];
   readonly delays: number[] = [];
-
-  now(): number {
-    return this.time;
-  }
-
-  /** Time that passes while nothing else can run: the clock moves, and no action runs before `advance` is called. */
-  block(milliseconds: number): void {
-    this.time += milliseconds;
-  }
 
   schedule(delayMs: number, action: () => void): () => void {
     const scheduled: Scheduled = { at: this.time + delayMs, action, cancelled: false };

@@ -1,5 +1,5 @@
 import { readCredential } from './credential.ts';
-import type { EmbeddingDependencies, HttpAnswer } from './dependencies.ts';
+import type { EmbeddingDependencies } from './dependencies.ts';
 import { EmbeddingError } from './errors.ts';
 
 /** The header of an embedding answer that names the id of the manifest its vectors were made under. */
@@ -34,27 +34,16 @@ export function refuseCancelled(signal: AbortSignal): void {
  *  `work` is aborted when the run ends, so that nothing of an abandoned request stays open. */
 async function withinDeadline<T>(dependencies: EmbeddingDependencies, deadlineMs: number, signal: AbortSignal, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
   refuseCancelled(signal);
-  const { timer } = dependencies;
   const request = new AbortController();
-  const began = timer.now();
   let cancelTimer = (): void => undefined;
   let onAbort = (): void => undefined;
   const ended = new Promise<never>((_resolve, reject) => {
-    cancelTimer = timer.schedule(deadlineMs, () => reject(new EmbeddingError({ kind: 'deadline', deadlineMs })));
+    cancelTimer = dependencies.timer.schedule(deadlineMs, () => reject(new EmbeddingError({ kind: 'deadline', deadlineMs })));
     onAbort = () => reject(new EmbeddingError({ kind: 'cancelled' }));
     signal.addEventListener('abort', onAbort);
   });
-  const worked = async (): Promise<T> => {
-    try {
-      return await work(request.signal);
-    } finally {
-      // No timer runs while the work computes without a pause, so the clock is asked before an outcome is given:
-      // work that crossed the deadline is late, whatever it came to.
-      if (timer.now() - began >= deadlineMs) throw new EmbeddingError({ kind: 'deadline', deadlineMs });
-    }
-  };
   try {
-    return await Promise.race([worked(), ended]);
+    return await Promise.race([work(request.signal), ended]);
   } finally {
     cancelTimer();
     signal.removeEventListener('abort', onAbort);
@@ -72,59 +61,68 @@ async function transported<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/** Begins the cleanup of a body that is read no further. Nothing waits for it, and nothing it does is an outcome:
+ *  the exchange is aborted when it ends, which is what closes the body. */
+function abandoned(chunks: AsyncIterator<Uint8Array>): void {
+  if (chunks.return === undefined) return;
+  try {
+    void Promise.resolve(chunks.return()).catch(() => undefined);
+  } catch {
+    // A cleanup that throws at once is as one that fails later.
+  }
+}
+
 /** The bytes of a body of at most `maxBytes`; null for a longer one, of which nothing is read after the chunk that
  *  crosses the bound. */
 async function bodyWithin(body: AsyncIterable<Uint8Array> | null, maxBytes: number): Promise<Uint8Array | null> {
   if (body === null) return new Uint8Array(0);
-  const chunks: Uint8Array[] = [];
+  const chunks = body[Symbol.asyncIterator]();
+  const kept: Uint8Array[] = [];
   let length = 0;
-  for await (const chunk of body) {
-    length += chunk.byteLength;
-    if (length > maxBytes) return null;
-    chunks.push(chunk);
+  for (;;) {
+    const next = await chunks.next();
+    if (next.done === true) break;
+    length += next.value.byteLength;
+    if (length > maxBytes) {
+      abandoned(chunks);
+      return null;
+    }
+    kept.push(next.value);
   }
   const bytes = new Uint8Array(length);
   let offset = 0;
-  for (const chunk of chunks) {
+  for (const chunk of kept) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
   return bytes;
 }
 
-interface Received {
-  readonly status: number;
-  readonly stamp: string | null;
-  readonly body: HttpAnswer['body'];
-}
-
+/** The checks of an answer in their order: the status; the stamp, where one is required; then the body. Nothing of
+ *  an answer is touched before the checks before it have passed. */
 async function answered(dependencies: EmbeddingDependencies, exchange: Exchange, signal: AbortSignal): Promise<Uint8Array> {
   const credential = await readCredential(dependencies, exchange.credentialFile);
   const headers: (readonly [string, string])[] = [];
   if (exchange.payload !== null) headers.push(['Content-Type', 'application/json']);
   if (credential.length > 0) headers.push(['Authorization', `Bearer ${credential}`]);
-  const received = await transported<Received>(async () => {
-    const answer = await dependencies.fetch(exchange.url, { method: exchange.payload === null ? 'GET' : 'POST', headers, body: exchange.payload, signal, redirect: 'manual' });
-    return { status: answer.status, stamp: answer.headers.get(SPACE_HEADER), body: answer.body };
-  });
-  const isAnswer = exchange.payload === null
-    ? received.status >= GET_ANSWERED_FROM && received.status < GET_ANSWERED_BELOW
-    : received.status < POST_ANSWERED_BELOW;
-  if (!isAnswer) throw new EmbeddingError({ kind: 'status', status: received.status });
-  // The stamp decides before anything of the body is read.
+  const answer = await transported(() => dependencies.fetch(exchange.url, { method: exchange.payload === null ? 'GET' : 'POST', headers, body: exchange.payload, signal, redirect: 'manual' }));
+  const status = await transported(async () => answer.status);
+  const isAnswer = exchange.payload === null ? status >= GET_ANSWERED_FROM && status < GET_ANSWERED_BELOW : status < POST_ANSWERED_BELOW;
+  if (!isAnswer) throw new EmbeddingError({ kind: 'status', status });
   if (exchange.stamp !== null) {
-    if (received.stamp === null) throw new EmbeddingError({ kind: 'stamp', stamp: 'absent' });
-    if (received.stamp.replace(AROUND_A_HEADER_VALUE, '') !== exchange.stamp) throw new EmbeddingError({ kind: 'stamp', stamp: 'other' });
+    const stamp = await transported(async () => answer.headers.get(SPACE_HEADER));
+    if (stamp === null) throw new EmbeddingError({ kind: 'stamp', stamp: 'absent' });
+    if (stamp.replace(AROUND_A_HEADER_VALUE, '') !== exchange.stamp) throw new EmbeddingError({ kind: 'stamp', stamp: 'other' });
   }
-  const body = await transported(() => bodyWithin(received.body, exchange.maxBytes));
+  const body = await transported(async () => bodyWithin(answer.body, exchange.maxBytes));
   if (body === null) throw new EmbeddingError({ kind: 'response-bound', maxBytes: exchange.maxBytes });
   return body;
 }
 
-/** One bounded exchange, one attempt: what `decoded` makes of the answer's body, or the failure. The deadline is
- *  that of the whole of it, the reading of the credential and `decoded` included. */
-export function exchanged<T>(dependencies: EmbeddingDependencies, exchange: Exchange, signal: AbortSignal, decoded: (body: Uint8Array) => T): Promise<T> {
-  return withinDeadline(dependencies, exchange.deadlineMs, signal, async (requestSignal) => decoded(await answered(dependencies, exchange, requestSignal)));
+/** One bounded exchange, one attempt: the body of the answer, or the failure. The deadline is that of the exchange:
+ *  the reading of the credential, the request, the answer's headers and the reading of its body. */
+export function exchanged(dependencies: EmbeddingDependencies, exchange: Exchange, signal: AbortSignal): Promise<Uint8Array> {
+  return withinDeadline(dependencies, exchange.deadlineMs, signal, (requestSignal) => answered(dependencies, exchange, requestSignal));
 }
 
 /** The text of an answer's body as strict UTF-8; null for bytes that are none. */

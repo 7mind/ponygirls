@@ -42,30 +42,40 @@ function utf8Bytes(text: string): number {
 }
 
 class HttpBoundEmbedder implements BoundEmbedder {
-  readonly manifest: EmbeddingManifest;
+  // The one snapshot of the bound manifest: what is shown as `manifest`, and what every request's prefix, expected
+  // dimensions and stamp are taken from. It is private and has no setter, so nothing outside can put another in.
+  readonly #manifest: EmbeddingManifest;
+  readonly #stamped: boolean;
   private readonly transport: EmbeddingTransport;
   private readonly dependencies: EmbeddingDependencies;
-  private readonly stamp: string | null;
-  private readonly payloadHead: string;
-  private readonly payloadTail: string;
 
-  /** `manifest` is a snapshot: the prefixes, the dimensions and the stamp of every request are those of one value. */
-  constructor(manifest: EmbeddingManifest, transport: EmbeddingTransport, dependencies: EmbeddingDependencies, stamp: string | null) {
-    this.manifest = manifest;
+  /** `manifest` is a snapshot that nothing can change; `stamped`: whether an answer must carry its id as its stamp. */
+  constructor(manifest: EmbeddingManifest, transport: EmbeddingTransport, dependencies: EmbeddingDependencies, stamped: boolean) {
+    this.#manifest = manifest;
+    this.#stamped = stamped;
     this.transport = transport;
     this.dependencies = dependencies;
-    this.stamp = stamp;
-    const { model, dimensions, sendDimensions } = manifest.space;
-    // The request's body is `{"model":…,"input":[…],"encoding_format":"float"}`, with `"dimensions"` last where the
-    // manifest says that they are sent. It is put together from its parts so that its size is known for every
-    // batch before a batch is made.
-    this.payloadHead = `{"model":${JSON.stringify(model)},"input":[`;
-    this.payloadTail = `],"encoding_format":${JSON.stringify(ENCODING_FORMAT)}${sendDimensions ? `,"dimensions":${dimensions}` : ''}}`;
+  }
+
+  get manifest(): EmbeddingManifest {
+    return this.#manifest;
+  }
+
+  // The request's body is `{"model":…,"input":[…],"encoding_format":"float"}`, with `"dimensions"` last where the
+  // manifest says that they are sent. It is put together from its parts so that its size is known for every batch
+  // before a batch is made.
+  private get payloadHead(): string {
+    return `{"model":${JSON.stringify(this.#manifest.space.model)},"input":[`;
+  }
+
+  private get payloadTail(): string {
+    const { dimensions, sendDimensions } = this.#manifest.space;
+    return `],"encoding_format":${JSON.stringify(ENCODING_FORMAT)}${sendDimensions ? `,"dimensions":${dimensions}` : ''}}`;
   }
 
   async documents(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]> {
     refuseCancelled(signal);
-    const batches = this.batches(texts, this.manifest.space.documentPrefix);
+    const batches = this.batches(texts, this.#manifest.space.documentPrefix);
     const vectors: Float32Array[] = [];
     for (const batch of batches) vectors.push(...await this.embedded(batch, signal));
     return vectors;
@@ -73,7 +83,7 @@ class HttpBoundEmbedder implements BoundEmbedder {
 
   async query(text: string, signal: AbortSignal): Promise<Float32Array> {
     refuseCancelled(signal);
-    const batches = this.batches([text], this.manifest.space.queryPrefix);
+    const batches = this.batches([text], this.#manifest.space.queryPrefix);
     const [batch] = batches;
     if (batch === undefined || batches.length !== 1) throw new Error('one text was not made one request');
     const [vector] = await this.embedded(batch, signal);
@@ -116,9 +126,9 @@ class HttpBoundEmbedder implements BoundEmbedder {
   private async embedded(batch: Batch, signal: AbortSignal): Promise<Float32Array[]> {
     const { operationUrl, credentialFile, deadlineMs, maxResponseBytes } = this.transport;
     const payload = `${this.payloadHead}${batch.inputs.join(INPUT_SEPARATOR)}${this.payloadTail}`;
-    const { dimensions } = this.manifest.space;
-    return exchanged(this.dependencies, { url: operationUrl, credentialFile, payload, deadlineMs, maxBytes: maxResponseBytes, stamp: this.stamp }, signal,
-      (body) => vectorsOf(body, batch.inputs.length, dimensions));
+    const stamp = this.#stamped ? manifestId(this.#manifest) : null;
+    const body = await exchanged(this.dependencies, { url: operationUrl, credentialFile, payload, deadlineMs, maxBytes: maxResponseBytes, stamp }, signal);
+    return vectorsOf(body, batch.inputs.length, this.#manifest.space.dimensions);
   }
 }
 
@@ -196,16 +206,16 @@ class ReportedService implements EmbeddingService {
   }
 
   async current(signal: AbortSignal): Promise<EmbeddingManifest> {
-    return exchanged(this.dependencies, {
+    return reportedManifestOf(await exchanged(this.dependencies, {
       url: this.manifestUrl, credentialFile: this.transport.credentialFile, payload: null,
       deadlineMs: MANIFEST_DEADLINE_MS, maxBytes: MAX_MANIFEST_BYTES, stamp: null,
-    }, signal, reportedManifestOf);
+    }, signal));
   }
 
   bound(manifest: EmbeddingManifest): BoundEmbedder {
     const snapshot = manifestSnapshot(manifest);
     validateManifest(snapshot);
-    return new HttpBoundEmbedder(snapshot, this.transport, this.dependencies, manifestId(snapshot));
+    return new HttpBoundEmbedder(snapshot, this.transport, this.dependencies, true);
   }
 }
 
@@ -232,7 +242,7 @@ class DeclaredService implements EmbeddingService {
     validateManifest(snapshot);
     if (manifestId(snapshot) !== manifestId(this.declared)) throw new EmbeddingError({ kind: 'manifest', fault: 'not-the-declared' });
     // Nothing reports a declared identity, so no answer is checked for a stamp.
-    return new HttpBoundEmbedder(snapshot, this.transport, this.dependencies, null);
+    return new HttpBoundEmbedder(snapshot, this.transport, this.dependencies, false);
   }
 }
 

@@ -262,7 +262,7 @@ model or revision, dimensions outside 1 to 4000, a normalization other than `cos
 usable and outside a manifest's bounds is the `manifest` failure.
 
 **The dependencies** (`EmbeddingDependencies`) are everything the client touches: `fetch` (one HTTP exchange, which
-gives the body in the bytes received), the reader of the credential file, and the clock and timer of the deadlines.
+gives the body in the bytes received), the reader of the credential file, and the timer of the deadlines.
 `nodeEmbeddingDependencies()` gives those of a Node process; its exchange is made by Node's `http` and `https`
 modules on a connection of its own, not by Node's `fetch`, which decodes a compressed body before its bytes can be
 counted and refuses the ports that a browser refuses. The client holds no state beside what `embeddingService` was
@@ -283,8 +283,8 @@ anything a transport or a file system threw.
 **`bound(manifest)`** throws the `manifest` failure for a manifest outside its bounds, and under a declared identity
 for a manifest of another id than the declared one. Under a reported identity a manifest without details can be
 bound (the saved one of an identity that was declared before). A binding is of the manifest as it is when it is
-bound: it keeps a copy that nothing can change, and its `manifest`, its prefixes, its dimensions and its stamp are
-those of that copy. The manifest that a declared service gives cannot be changed either.
+bound: it keeps a copy that nothing can change, and its `manifest` (which has no setter), its prefixes, its
+dimensions and its stamp are those of that copy. The manifest that a declared service gives cannot be changed either.
 
 **A request** is a POST of `{"model":…,"input":[…],"encoding_format":"float"}`, with `"dimensions"` after them
 exactly when the manifest's `sendDimensions` is true. Each input is the text with the manifest's `documentPrefix`
@@ -300,12 +300,13 @@ UTF-8 (`input-bound`) or an unpaired surrogate (`not-encodable`), and a text who
 `maxRequestBytes` when it holds that text alone (`request-bound`). Nothing is cut. A call without a text is
 refused too (`no-text`).
 
-**An answer** is taken in this order. A status that is no answer is `status` (a POST is answered by every status
-below 400, as in the reference). Under a reported identity the header `X-Embedding-Space` must then be the bound
-manifest's id, once: an answer without it (`stamp` / `absent`), with another value or with two (`stamp` / `other`) is
-refused before anything of its body is read. Under a declared identity no stamp is examined. The body is read up to
-`maxResponseBytes` of the bytes received, whatever its `Content-Encoding`; reading stops with the chunk that crosses
-the bound, the request is aborted, and the failure is `response-bound`. A body that is no UTF-8 or no JSON is
+**An answer** is taken in this order, and nothing of it is touched before the checks before it have passed. A
+status that is no answer is `status` (a POST is answered by every status below 400, as in the reference). Under a
+reported identity the header `X-Embedding-Space` must then be the bound manifest's id, once: an answer without it
+(`stamp` / `absent`), with another value or with two (`stamp` / `other`) is refused before its body is touched.
+Under a declared identity no header is examined. The body is read up to `maxResponseBytes` of the bytes received,
+whatever its `Content-Encoding`; with the chunk that crosses the bound the failure is `response-bound` and the
+request is aborted at once, without waiting for the body to close. A body that is no UTF-8 or no JSON is
 `not-json`, a compressed one included: none is decoded. Then `data` must hold as many entries as the request had
 texts, each with its `index` (0 to the count less one, each once, in any order; a whole number as it is written,
 which `1.0` and `10e-1` are and `1e-400` is not) and its `embedding`:
@@ -313,10 +314,9 @@ exactly the manifest's dimensions, every member a finite number that is finite a
 every place as 4-byte floats; else `output`. A vector is given as a `Float32Array` of the numbers the service sent:
 it is neither normalised nor refused for its norm, as in the reference.
 
-**Deadline and cancellation.** A request that has not ended `deadlineMs` after it began fails as `deadline` and is
-aborted. The reading of the credential, of the answer's body and the examination of the answer are part of the
-request: the clock is asked before an outcome is given, so an answer whose examination crosses the deadline is late
-too. A call whose caller's signal is aborted fails as `cancelled` and its request is aborted; a call whose signal is
+**Deadline and cancellation.** An exchange that has not ended `deadlineMs` after it began fails as `deadline` and
+is aborted. The exchange is the reading of the credential, the request, the answer's headers and the reading of its
+body; the body that was read is decoded and checked after it, and that is not timed. A call whose caller's signal is aborted fails as `cancelled` and its request is aborted; a call whose signal is
 aborted when it is made fails so before anything else, a declared `current` and a call with texts that would be
 refused included. One call is one attempt for each request.
 
@@ -357,6 +357,9 @@ refused included. One call is one attempt for each request.
   The reference uses the parser of its HTTP library; texts that the two read differently were not looked for.
 - **A credential with a character above U+00FF** is `credential` / `invalid`: `fetch` cannot put it into a header.
   The reference hands it to its HTTP library.
+- **Decoding is not timed.** The reference's timeout encloses the decoding of an answer. Here the deadline bounds
+  the exchange up to the last byte of the body; the size of the body is bounded, and its decoding and checking are
+  not timed.
 - **One connection for each request.** The exchange of `nodeEmbeddingDependencies()` opens a connection, sends
   `Connection: close` and keeps none; the reference's HTTP client keeps connections for further requests.
 - **An answer of the largest size is examined in one piece**, without a pause: reading the indices as they are
@@ -387,4 +390,5 @@ node live-check.mjs <operation URL> <manifest URL> <path of the credential file>
 It prints the manifest's id, its dimensions and the lengths of its texts, whether the stamp of each answer equals
 the id computed from the manifest, the vectors' lengths and norms, and whether a query is nearer to a sentence that
 answers it than to an unrelated one. It prints no credential, and no text that the service chose (a model's name, a
-revision, a prefix, a stamp), because a service can put into those what it was sent.
+revision, a prefix, a stamp), because a service can put into those what it was sent. Every line it prints passes
+through one function that puts `<credential>` in the place of the credential's text.

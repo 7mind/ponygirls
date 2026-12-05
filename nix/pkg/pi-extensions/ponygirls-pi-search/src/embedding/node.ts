@@ -4,7 +4,6 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isAbsolute } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import type { EmbeddingDependencies, HttpAnswer, HttpRequest } from './dependencies.ts';
 
 const HTTPS_PROTOCOL = 'https:';
@@ -66,13 +65,12 @@ function exchangedOverHttp(url: string, request: HttpRequest): Promise<HttpAnswe
   });
 }
 
-/** The dependencies of a process of Node: its HTTP client, its file system, its monotonic clock and its timers. */
+/** The dependencies of a process of Node: its HTTP client, its file system and its timers. */
 export function nodeEmbeddingDependencies(): EmbeddingDependencies {
   return {
     fetch: exchangedOverHttp,
     readCredentialFile: readRegularFile,
     timer: {
-      now: () => performance.now(),
       schedule: (delayMs, action) => {
         const handle = setTimeout(action, delayMs);
         return () => clearTimeout(handle);
