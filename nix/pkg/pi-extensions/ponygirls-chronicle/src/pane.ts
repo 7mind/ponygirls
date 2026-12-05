@@ -4,7 +4,7 @@
  * when it opened. It has no action keys.
  */
 import { FactsView, type FactsViewOptions, type InlinePane } from "@ponygirls/pi-ui";
-import type { Collector, TextAnswer } from "./collector.ts";
+import type { TextAnswer } from "./collector.ts";
 import { TITLE, chronicleDetails, chronicleFacts, chronicleState } from "./presentation.ts";
 import type { Readings } from "./readings.ts";
 
@@ -12,14 +12,13 @@ export type ChroniclePaneHost = Pick<FactsViewOptions, "theme" | "keys" | "rows"
 
 export interface ChroniclePaneDeps {
   readonly readings: Readings;
-  readonly collector: Collector;
   /** Milliseconds since the epoch. */
   readonly clock: () => number;
   readonly home: string;
 }
 
 export function chroniclePane(deps: ChroniclePaneDeps, host: ChroniclePaneHost): InlinePane {
-  const { readings, collector, clock, home } = deps;
+  const { readings, clock, home } = deps;
   let status: TextAnswer | null = null;
   let open = true;
   const view = new FactsView({
@@ -35,7 +34,7 @@ export function chroniclePane(deps: ChroniclePaneDeps, host: ChroniclePaneHost):
     host.requestRender();
   };
   const unwatch = readings.watch(redraw);
-  void collector.statusText().then((answer) => {
+  void readings.statusText().then((answer) => {
     if (!open) return;
     status = answer;
     redraw();

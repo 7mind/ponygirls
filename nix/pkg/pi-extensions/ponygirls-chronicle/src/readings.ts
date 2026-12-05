@@ -3,7 +3,7 @@
  * keeps it fresh: once at the start, then once a minute, every few seconds while the status pane is open, and
  * whenever something asks for a fresh one. What the overview and the pane show is formatted from this.
  */
-import type { Collector, SummaryAnswer } from "./collector.ts";
+import type { Collector, SummaryAnswer, TextAnswer } from "./collector.ts";
 import type { CollectorSummary } from "./contract.ts";
 
 /** How often the collector is asked while nothing of the extension is on screen. */
@@ -24,6 +24,46 @@ export type Reading =
 /** The session's project directory, or why it could not be determined. */
 export type Project = { readonly kind: "resolved"; readonly path: string } | { readonly kind: "unresolved"; readonly reason: string };
 
+/** What a question answers that came to its turn after the session ended. */
+const ENDED: TextAnswer = { kind: "failed", reason: "the Pi session ended" };
+
+/**
+ * One question, asked one at a time. While an answer is under way at most one more question waits behind it,
+ * and whoever asks meanwhile joins that one: a slow collector is never owed more than two answers. An answer
+ * always comes from a question that started after it was asked for, so it shows what was changed before.
+ */
+class Fresh<Answer> {
+  private readonly ask: () => Promise<Answer>;
+  private underWay: Promise<Answer> | null = null;
+  private waiting: Promise<Answer> | null = null;
+
+  constructor(ask: () => Promise<Answer>) {
+    this.ask = ask;
+  }
+
+  get busy(): boolean {
+    return this.underWay !== null;
+  }
+
+  answer(): Promise<Answer> {
+    if (this.underWay === null) return this.begin();
+    if (this.waiting === null) {
+      this.waiting = this.underWay.then(() => {
+        this.waiting = null;
+        return this.begin();
+      });
+    }
+    return this.waiting;
+  }
+
+  private begin(): Promise<Answer> {
+    const asked = this.ask();
+    this.underWay = asked;
+    void asked.then(() => { if (this.underWay === asked) this.underWay = null; });
+    return asked;
+  }
+}
+
 export interface ReadingsDeps {
   readonly collector: Collector;
   readonly project: Project;
@@ -38,8 +78,8 @@ export class Readings {
   /** Open panes: while there is one, the short interval applies. */
   private watchers = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
-  /** The newest reading asked for, until it is held. */
-  private underWay: Promise<Reading> | null = null;
+  private readonly summaries = new Fresh(() => this.read());
+  private readonly statuses = new Fresh(() => this.readStatus());
   private stopped = false;
 
   constructor(deps: ReadingsDeps) {
@@ -83,20 +123,24 @@ export class Readings {
     };
   }
 
-  /** A reading that starts now, or after the one under way: it shows what was changed before this call. */
+  /**
+   * A reading that starts now, or after the one under way: it shows what was changed before this call. Those who
+   * ask while one already waits get that one.
+   */
   refresh(): Promise<Reading> {
-    const before = this.underWay;
-    const next = before === null ? this.read() : before.then(() => this.read());
-    this.underWay = next;
-    void next.then(() => { if (this.underWay === next) this.underWay = null; });
-    return next;
+    return this.summaries.answer();
+  }
+
+  /** The collector's complete status as text, asked for with the bound of the readings. It is not held. */
+  statusText(): Promise<TextAnswer> {
+    return this.statuses.answer();
   }
 
   private arm(): void {
     this.disarm();
     this.timer = setInterval(() => {
       // A reading that takes longer than the interval is not joined by a second one.
-      if (this.underWay === null) void this.refresh();
+      if (!this.summaries.busy) void this.refresh();
     }, this.watchers > 0 ? PANE_INTERVAL_MS : BACKGROUND_INTERVAL_MS);
     // Reading the collector's state is no reason to keep the process alive.
     this.timer.unref();
@@ -124,6 +168,15 @@ export class Readings {
       case "absent":
       case "disabled":
       case "uninitialized": return { kind: answer.kind, at };
+    }
+  }
+
+  private async readStatus(): Promise<TextAnswer> {
+    if (this.stopped) return ENDED;
+    try {
+      return await this.deps.collector.statusText();
+    } catch (error) {
+      return { kind: "failed", reason: error instanceof Error ? error.message : String(error) };
     }
   }
 

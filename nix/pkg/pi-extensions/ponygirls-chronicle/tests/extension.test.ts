@@ -343,3 +343,30 @@ test("a session that ends while a control is under way reads nothing after it", 
   assert.deepEqual(s.collector.asked, [SUMMARY, "pause"], "the control's answer came after the session's end: no reading follows it");
   assert.deepEqual(s.errors, []);
 });
+
+test("a pane opened again and again while the complete status is slow asks for it once more at most", { timeout: 15_000 }, async (t) => {
+  const screen = terminal(t, PLAIN_THEME);
+  const collector = new MemoryCollector();
+  const s = await start(t, collector, screen, []);
+  collector.holdStatus();
+  const statuses = (): number => collector.asked.filter((asked) => asked === "status").length;
+  for (let opened = 0; opened < 3; opened += 1) {
+    const running = s.session.prompt("/chronicle");
+    const pane = await screen.next();
+    await settled();
+    pane.handleInput(ESC);
+    await running;
+  }
+  const running = s.session.prompt("/chronicle");
+  const pane = await screen.next();
+  await settled();
+  assert.equal(statuses(), 1, "one request is under way; the later panes wait for one more, together");
+  collector.release();
+  await settled();
+  assert.equal(statuses(), 2);
+  pane.handleInput("d");
+  assert.deepEqual(text(pane).slice(1, -2), ["Chronicle collector status", "Queue: 2 pending"], "the open pane shows the answer it waited for");
+  pane.handleInput(ESC);
+  await running;
+  assert.deepEqual(s.errors, []);
+});

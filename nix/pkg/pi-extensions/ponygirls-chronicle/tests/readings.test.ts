@@ -214,3 +214,49 @@ test("after the stop no reading asks the collector: one that waited behind the r
   await settled();
   assert.deepEqual(s.collector.asked, [ASKED], "nor is one that is asked for after the stop");
 });
+
+test("while a reading is under way at most one more waits: every refresh asked for meanwhile joins it", async (t) => {
+  const s = schedule(t, RESOLVED);
+  s.collector.hold();
+  s.readings.start();
+  await settled();
+  // A slow collector, and a pane that is opened and closed again and again.
+  for (let opened = 0; opened < 3; opened += 1) s.readings.watch(() => {})();
+  const asked = [s.readings.refresh(), s.readings.refresh()];
+  await settled();
+  assert.deepEqual(s.collector.asked, [ASKED], "one reading is under way");
+  s.collector.controls = { paused: true, exclusions: [] };
+  s.collector.release();
+  const answers = await Promise.all(asked);
+  await settled();
+  assert.deepEqual(s.collector.asked, [ASKED, ASKED], "one reading followed it, for all who asked meanwhile");
+  assert.equal(answers[0], answers[1]);
+  assert.equal(answers[1].kind === "summary" && answers[1].summary.controls.paused, true, "it started after they asked: it shows what was changed before");
+  assert.equal(s.readings.last, answers[1]);
+});
+
+test("the complete status has the same bound, and is not asked for after the stop", async (t) => {
+  const s = schedule(t, RESOLVED);
+  s.readings.start();
+  await settled();
+  const statuses = (): number => s.collector.asked.filter((asked) => asked === "status").length;
+  s.collector.holdStatus();
+  const asked = [s.readings.statusText(), s.readings.statusText(), s.readings.statusText()];
+  await settled();
+  assert.equal(statuses(), 1);
+  s.collector.release();
+  const text = { kind: "text", text: s.collector.status };
+  assert.deepEqual(await Promise.all(asked), [text, text, text]);
+  assert.equal(statuses(), 2, "the one under way, and one for the two that asked meanwhile");
+
+  s.collector.holdStatus();
+  const underWay = s.readings.statusText();
+  const waiting = s.readings.statusText();
+  await settled();
+  s.readings.stop();
+  s.collector.release();
+  assert.deepEqual(await underWay, text);
+  assert.deepEqual(await waiting, { kind: "failed", reason: "the Pi session ended" });
+  assert.deepEqual(await s.readings.statusText(), { kind: "failed", reason: "the Pi session ended" });
+  assert.equal(statuses(), 3);
+});

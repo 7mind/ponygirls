@@ -75,7 +75,7 @@ export function registerChronicle(pi: ExtensionAPI, options: ChronicleOptions): 
 
   const showStatus = async (ctx: ExtensionContext, { readings, view }: Session): Promise<void> => {
     if (ctx.mode === "tui" && ctx.hasUI) {
-      await view.toggle(ctx.ui, (tui, theme, keys, done) => chroniclePane({ readings, collector, clock, home },
+      await view.toggle(ctx.ui, (tui, theme, keys, done) => chroniclePane({ readings, clock, home },
         { theme, keys, rows: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done }));
       return;
     }
