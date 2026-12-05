@@ -517,8 +517,8 @@ final class GenerationLineageTest extends munit.FunSuite {
     val parsed=ArchiveExpression.parse("mode:semantic goal")
     val archive=f.index.statement("a",ArchiveQuery("mode:semantic goal",ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true),parsed,parsed.textOperands.map(ArchiveVector(_,hiddenVector)),None)
     val (read,_)=loops(archive.text,archive.args)
-    // The corpus reads each readable source's published generation once; the semantic leg reads none.
-    assert(read.getOrElse("ch_generations",0L)<=2,read.toString)
+    // The corpus reads each readable source's published generation once; the semantic leg reads it only for a row of another origin.
+    assert(read.getOrElse("ch_generations",0L)<=2+h.otherOrigin,read.toString)
     assert(read.getOrElse("ch_lineage_segments",0L)<=h.otherOrigin,read.toString)
   }}
 
