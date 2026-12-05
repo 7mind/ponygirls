@@ -626,8 +626,9 @@ await check("an answer that arrives while an account page is open is there on re
   assert.deepEqual(onReturn, variants.map(([view, expression, _command, status]) => `#/${view} ${expression}: ${status}, ${ALPHA.length} artifacts, 0 further requests`));
 });
 
-await scenario("a defaulted hybrid that the server refuses is run again lexically, but not for a read whose list was left", true, async (page) => {
+await scenario("a defaulted hybrid that the server refuses is run again lexically only for the list still shown, and the answer of that lexical request is not rendered under another address", true, async (page) => {
   const refused = "Hybrid search is not available on this server: semantic retrieval is not configured; showing lexical results";
+  const outcomes = [];
   // Under its own address the refusal is followed by the lexical request, whose answer is shown with the notice.
   await hold(page, "Search");
   await apply(page, "alpha");
@@ -635,17 +636,29 @@ await scenario("a defaulted hybrid that the server refuses is run again lexicall
   let searches = await sent(page, "Search");
   await page.evaluate(() => window.__answers.release());
   await listed(page, ALPHA);
-  assert.deepEqual([await statusText(page), await page.locator("#list-notice-text").textContent(), await sent(page, "Search") - searches], [`${ALPHA.length} hits · lexical`, refused, 1]);
+  outcomes.push(`under its own address: ${await statusText(page)}, ${await page.locator("#list-notice-text").textContent()}, ${await sent(page, "Search") - searches} lexical requests`);
   // Released in the task that names another expression, the refusal is followed by nothing.
   await hold(page, "Search");
   await apply(page, "beta");
   await held(page);
   searches = await sent(page, "Search");
-  const next = address("artifacts", PAGED);
-  await releaseAt(page, next);
+  const paged = address("artifacts", PAGED);
+  await releaseAt(page, paged);
   await settled(page, "the other list", page.waitForFunction((count) => document.querySelectorAll("#artifact-list > tr").length === count && / loaded/.test(document.querySelector("#list-status").textContent), PAGE));
-  assert.equal(await sent(page, "Search") - searches, 0, "no lexical request was made for the list that was left");
-  assert.deepEqual(await renderedUnder(page, next, (record) => record.notice !== null || record.names.some((name) => BETA.includes(name)), "the refusal or the lexical answer of beta"), []);
+  outcomes.push(`the refusal released under another address: ${await sent(page, "Search") - searches} lexical requests`,
+    ...await renderedUnder(page, paged, (record) => record.notice !== null || record.names.some((name) => BETA.includes(name)), "the refusal or the lexical answer of beta"));
+  // The lexical request that was made under its own address, answered in the task that names another expression: the
+  // refusal is let through while the request that follows it is held.
+  await hold(page, "Search");
+  await apply(page, "alpha");
+  await held(page);
+  await page.evaluate(() => { const refusal = window.__answers.release; window.__answers.hold = "Search"; window.__answers.release = null; refusal(); });
+  await held(page);
+  const other = address("artifacts", OTHER);
+  await releaseAt(page, other);
+  await listed(page, BETA);
+  outcomes.push(...await renderedUnder(page, other, (record) => record.notice !== null || record.names.some((name) => ALPHA.includes(name)), "the lexical answer of alpha"));
+  assert.deepEqual(outcomes, [`under its own address: ${ALPHA.length} hits · lexical, ${refused}, 1 lexical requests`, "the refusal released under another address: 0 lexical requests"]);
 });
 
 await browser.close();
