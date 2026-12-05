@@ -344,9 +344,22 @@ commit that landed. Nothing is pushed or deployed.
 | Unit | State | Landed as | Verification of record |
 |---|---|---|---|
 | B1 Blabber: mode, kind, sender, archived rooms and the room as query terms | landed 2026-12-05 | merge `7e7525d7e` | `scripts/verify blabber` at `7e7525d7e`, exit 0: 5 member checks built (`blabber`, `blabber-browser` 137 cases, `blabber-contract-native` 140 cases, `blabber-hm-server`, `blabber-native` 8 cases; no failure, error or skip), 11 reused |
-| C1 Chronicle: List / Cards switch | in review | | |
+| C1 Chronicle: List / Cards switch | landed 2026-12-05 | merge `30e163a00` | `scripts/verify chronicle` at `30e163a00`, exit 0: 4 member checks built (`chronicle`, `chronicle-web`, `chronicle-browser` 15 cases, `chronicle-account-e2e` 1 case; no failure, error or skip), 11 reused |
 | M1 Manure: Search tab with cards | in work | | |
 | H1 Haystack server, H2 Haystack dashboard | in work; specification `docs/drafts/20261204-2350-haystack-find-spec.md` on branch `agent/su-haystack` | | |
+
+Details of C1 beyond §7 (`chronicle/web/README.md`, "Interface"), decided while building, by the coordinator:
+- "Cards" in Archive carries the text of Archive's query field when Archive itself would apply it after its pause
+  (a complete expression, no composition in progress), else the applied expression. "List" in Search carries the
+  submitted expression, never a draft, and leaves Archive its own column order and relevance preference.
+- An address that differs from Archive's state when Archive is shown again is an arrival and is applied (an
+  explicit argument of the route-sync hook; Search and Activity keep their rule). Consequence, accepted: Back to
+  an Archive entry that was left within the pause shows that entry's expression, and the text typed in that last
+  moment is not applied. The session page's link to its list follows the list's retained route, as the masthead's.
+- Different from the mockup: at phone widths the counter of Archive and of Search has a row of its own, and the
+  switch stands on the next row.
+- With no applied expression "Cards" leads to Search without one: a retained search with an expression is dropped
+  and the intro shows; a retained blank submission stays.
 
 Details of B1 beyond §6: the dialect, the compiled request, the shortcut row and the checks before sending are in
 `blabber/web/README.md` ("Search"). Decided while building, by the coordinator: an inserter pressed while the draft
