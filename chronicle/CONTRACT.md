@@ -287,9 +287,16 @@ Archive is all authorized live raw HEADs, not the published-only Search corpus.
 Empty/metadata-only browsing never requires annotation, embeddings or an available
 semantic profile. Default mode is Hybrid; initial browsing sort is LastTimestamp Desc.
 The explicit relevance preference is described below.
-Text membership is exact normalized HEAD literal matching in Lexical, bounded
-published ANN membership in Semantic, and the UNBOUNDED exact lexical union with
-bounded ANN in Hybrid. annChunkLimitPerOperand=1000 bounds chunks before session
+Text membership is exact normalized HEAD literal matching in Lexical and bounded
+published ANN membership in Semantic. In Hybrid it is that ANN membership or a
+word match: a piece of the published generation, or a metadata value of the HEAD,
+holds the operand's words as a phrase under the store's word rule. The word match
+has no candidate bound. On PostgreSQL the rule cuts at every character that is
+not a letter or a digit, also at a change of case while keeping the compound, and
+stems with the `english` configuration (`WordRule`,
+`docs/drafts/20261204-2000-chronicle-word-search-spec.md`). A HEAD that is not
+published, and text newer than its publication, match in Hybrid only by metadata;
+Lexical finds them. annChunkLimitPerOperand=1000 bounds chunks before session
 deduplication, not Archive rows. A short ANN operand is completed or fails `unavailable` as in
 Indexed search. NOT excludes the retrieved set, not a proof of
 semantic unrelatedness. Mode directives must be outer conjuncts; operators,
@@ -329,25 +336,30 @@ alone do not reject an absent or incorrectly typed field.
 
 Boolean membership, HEAD substring fragments, published ANN candidate sets,
 authorization and `matchedView` provenance are unchanged. For every distinct
-positive text operand, Lexical/Hybrid literal membership contributes `1/61`.
+positive text operand, Lexical literal membership and Hybrid word membership
+contribute `1/61`.
 Semantic/Hybrid contributes `1/(60+rank)`, where SQL `rank()` orders sessions by
 their nearest original full-vector cosine distance among that operand's same
 bounded ANN candidates. Chunks are deduplicated into sessions before ranking;
 equal distances share a rank. Sum contributions as PostgreSQL numeric, then order
 by score descending, last message time descending with nulls last, and UUID
 ascending. Negative operands contribute nothing; rows admitted only through
-metadata/negative branches remain with score zero. Literal HEAD membership stays
-unbounded, including stale or unindexed heads beyond the ANN chunk limit.
+metadata/negative branches remain with score zero. Lexical literal membership
+stays unbounded, including stale or unindexed heads; Hybrid word membership is
+unbounded over published pieces and HEAD metadata.
 
 Literal evidence is binary, not a graded full-text score. Lexical AND matches
 can all tie and therefore retain recency order; OR can reward matching more
 operands. Semantic noise is ordered, not removed. RRF scores are not confidence
-and have no acceptance threshold. Dashboard HEAD substring/per-operand retrieval
-remains distinct from MCP's published-passage websearch/RRF algorithm.
+and have no acceptance threshold. Dashboard Lexical substring retrieval remains
+distinct from MCP's published-passage websearch/RRF algorithm.
 
-Column ordering retains version2 opaque cursors. Relevance uses version3 with
-exact numeric score text and nullable timestamp, binding the exact expression,
-reader, requested column tuple and UUID. Mixed ordering versions and malformed
+Column ordering retains version2 opaque cursors. Relevance uses version4 with
+the name of the store's ranking (`postgres-words-1`), exact numeric score text
+and nullable timestamp, binding the exact expression, reader, requested column
+tuple and UUID. A relevance cursor of another ranking, or the unnamed version3
+cursor of a release before the word search, fails `invalid`: the page is asked
+again from its start. Mixed ordering versions and malformed
 numeric positions fail before embedding calls. Counts retain their existing
 retrieved-set scope. These are live keysets, not search snapshots: publication,
 ACL, ANN or query-vector changes can shift ranks and cause duplicates or omissions
@@ -548,25 +560,29 @@ REPEATABLE READ transaction for page selection and evidence. The selected page
 transaction-local relation; admission does not rerun candidate retrieval.
 
 Each `ArchiveSourceMatch{view,span,kind,operand,summary}` has its own immutable
-view and exact normalized-source UTF8 byte span. Literal evidence selects actual
-HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never metadata
-fragments or a fabricated first chunk. Whole-field folded character coordinates
+view and exact normalized-source UTF8 byte span. In Lexical, literal evidence
+selects actual HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never
+metadata fragments or a fabricated first chunk. Whole-field folded character coordinates
 are mapped to original scalar boundaries by bounded binary search over lengths
 of PostgreSQL-lowercased original prefixes, then converted to UTF8 byte offsets.
 Under pinned `pg_unicode_fast` default Unicode lower, U+0130 expands, while
 contextual sigma changes character value but not length; prefix lengths remain
 strictly monotone. Matches inside an expansion round outward to the original
 scalar. SQL checks the enclosing prefix-length inequalities; a violated
-projection invariant fails rather than returning an unrelated preview.
+projection invariant fails rather than returning an unrelated preview. In
+Hybrid, `Literal` evidence is a word match: the published view and the bytes
+where the operand's words stand in the lowest matching piece's text as typed,
+else that piece's whole span (a match by stem, or in the piece's summary or
+tags).
 
 Semantic evidence comes only from retained positive-operand ANN candidate IDs,
 ordered deterministically by original full distance, operand order, the chunk's
 place in its session and chunk ID. The selected chunk is fetched without
 retrieval or model calls, after validating
 its exact same-session generation/revision pin. At most two representative
-matches are returned: when both kinds exist, one literal span and one semantic
-span; otherwise up to two literals, or the first real spans from at most two
-selected candidate chunks. Representatives are bounded, not exhaustive and not
+matches are returned: word or literal places first (in Hybrid one a positive
+operand, in the operands' order), then semantic chunks not already shown, two in
+all. Representatives are bounded, not exhaustive and not
 proof of every Boolean term. Negated operands do not supply evidence (double
 negation is positive). Metadata-only, negative-only and metadata-text-only rows
 may have no evidence. HEAD and older published matches can coexist without
@@ -589,7 +605,7 @@ changes retrieval membership nor silently falls back. PostgreSQL may inspect
 full stored message bodies internally; these limits bound application transfer,
 not independent database CPU. Lexical/Hybrid text execution sets transaction-local
 `work_mem` to at least16MB (preserving a higher inherited setting) to reduce lossy
-trigram bitmap rechecks, without forcing GIN or correlated scans for every query. PostgreSQL applies this budget per plan node,
+bitmap rechecks, without forcing GIN or correlated scans for every query. PostgreSQL applies this budget per plan node,
 not per request or process; it is not a global memory cap. Ordinary Archive browse
 shares this memory policy, retaining unrestricted materialization and its existing
 page-size contract.
