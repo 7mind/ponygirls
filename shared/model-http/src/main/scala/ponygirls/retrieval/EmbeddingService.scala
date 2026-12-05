@@ -137,7 +137,8 @@ object ManifestLedgerStore {
   * and revision. Those two are texts their publisher chose: a line gives each as a JSON string in which every
   * character outside printable ASCII is escaped, so that a line is printable ASCII throughout: no control character,
   * no line or paragraph separator and no character that changes the direction of text reaches a log as such. A line
-  * never holds the address or the credential of the service, a prefix, or a text of any other answer. */
+  * holds nothing of the service's configuration (its address, its credential), no prefix and no text of any other
+  * answer; a manifest's model and revision are in it as their publisher wrote them, whatever they say. */
 enum ManifestEvent {
   /** At start: the service reports the manifest adopted last. */
   case Kept(id: String)
@@ -199,5 +200,25 @@ object Adoption {
     case (last,Right(manifest)) => Adopted(manifest,last.map(_.manifest))
     case (Some(last),Left(code)) => Unverified(last.manifest,code)
     case (None,Left(code)) => throw RetrievalError("model-identity-unknown",s"the embedding service did not report its manifest ($code) and none is saved")
+  }
+  /** A start's decision made durable. Called inside the unit of work in which the start has made sure that the store
+    * is its own to write and opens its index under the decided manifest's profile, so that a start which is refused
+    * or fails there leaves the ledger as it was. `saved` is the adoption the decision was made on (what the start
+    * read before it asked its embedding service, with no unit of work open while it asked).
+    *
+    * The ledger's current adoption must still be `saved`: else `conflict` (another start adopted while the service was
+    * asked; this start writes nothing and is made again, and decides then on what it finds). After that an `Adopted`
+    * decision is written with `source` and `at`; a kept and an unverified one write nothing.
+    *
+    * The comparison is exact where the unit holds what makes starts run one after another (on PostgreSQL the index
+    * adapter's lock, which a transaction holds from `PostgresRetrieval.migrate` on, or a service's own start lock).
+    * Where nothing does, two units that adopt at once are still told apart by the store (the later one fails), and a
+    * unit that writes nothing does not see an adoption committed after it read. */
+  def record(ledger: ManifestLedger,saved: Option[AdoptedManifest],decision: Adoption,source: ManifestSource,at: Instant): Unit = {
+    RetrievalChecks(ledger.current==saved,"conflict","the manifest ledger changed while the embedding service was asked")
+    decision match {
+      case Adopted(manifest,_) => ledger.adopt(manifest,source,at); ()
+      case _ => ()
+    }
   }
 }
