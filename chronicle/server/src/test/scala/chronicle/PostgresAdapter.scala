@@ -202,12 +202,14 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   private val units=new PostgresAccountUnits(db)
   def accounts: AccountUnits = { synchronized { baseline(); asked=true }; units }
   def auth(declared: Config): Auth = { synchronized { baseline(); asked=true }; new Auth(db,declared) }
-  def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult =
-    auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,scopes))) match {
-      case Result.Token(minted) => minted
-      case other => throw DomainError("test",s"a mint was to answer its token: ${other.getClass.getSimpleName}")
-    }
-  def revoke(auth: Auth,session: Identity,token: UUID): Unit = { auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(token))); () }
+  def auth(declared: Config,jobs: JobBudget): Auth = { synchronized { baseline(); asked=true }; new Auth(db,declared,jobs,java.time.Clock.systemUTC()) }
+  def mutations: OwnerMutations = { synchronized { baseline(); asked=true }; new PostgresOwnerMutations(units) }
+  def receipts(owner: String): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_mutations WHERE owner=?",owner)(_.getInt(1)).get)
+  /** The fixture's own statement: the row's end becomes the `now()` of this transaction, which no later transaction's
+    * `now()` precedes. */
+  def endInvitation(invitation: UUID): Unit = db.transaction { c =>
+    Check(Sql.exec(c,"UPDATE ch_invites SET expires=now() WHERE id=?",invitation)==1,"test","no such invitation"); ()
+  }
   def now: Instant = db.transaction(c => Sql.one(c,"SELECT clock_timestamp()")(_.getTimestamp(1).toInstant).get)
   /** The database's clock runs on by itself: every stored end of a lease or a hold moves back instead, and with them
     * the lease ends of the Open upload attempts and the times at which the ended ones ended. */
@@ -314,6 +316,7 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   def leftover(generation: UUID)(body: => Unit): Unit = Fixtures.leftover(db,generation)(body)
   def headSnapshot(reader: String,id: UUID): IngestRequest = PostgresAdapter.headSnapshot(postgres,reader,id)
   def raw(reader: String,id: UUID,revision: Int): RawResult = postgres.raw(reader,id,Some(revision))
+  def raws(windowBytes: Int): RawStore = new PostgresRawStore(db,postgres,config,RawStream.Policy(windowBytes,windowBytes,RawStream.maxStreams))
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = postgres.messages(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = db.transaction { c =>
     Sql.one(c,"SELECT state,attempts,error,failure_stage,transient_failures,lease_until FROM ch_jobs WHERE id=?",id) { r =>

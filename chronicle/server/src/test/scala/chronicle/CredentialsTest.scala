@@ -16,7 +16,7 @@ import ponygirls.auth.{AccountFailure,AccountJson,AccountOrigin}
   * (ContractStore.accounts). The in-memory leg has three cases of its own, of a unit begun inside an open unit and of
   * a view used after its unit has ended, both of which that store refuses (CredentialsDummyTest). An issued token is
   * arranged by a hook of the store (ContractStore.mint, revoke): the mint and the revocation themselves, with every
-  * other mutation of an owner, have their cases when they have their port (slice C3c). Not here, PostgreSQL's alone:
+  * other mutation of an owner, have their cases in OwnerMutationsContract. Not here, PostgreSQL's alone:
   * a session's end set, moved or passed (no port writes one; PersistentBrowserSessionTest, RunAuthorizationTest), the
   * waits behind a row or a table that a case holds (AccountHttpTest, PersistentBrowserSessionTest), the indexing
   * dispatcher (the in-memory store keeps the owners' indexing choices itself) and the replies of the routes
@@ -154,8 +154,8 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
   // (OwnerTokens.Gated), and the shared account library judges a token's owner by the directory of the process that
   // checks, without the owner's fingerprint: a process whose declaration is older than the last start's, and still has
   // the owner enabled, is not fenced by the library. The owner's projection row fences it: the installing start
-  // writes it for every process and every resolution reads it. (At a job mutation: JobOperationsHttpTest on
-  // PostgreSQL, and slice C3c.)
+  // writes it for every process and every resolution reads it. (At a job mutation: OwnerMutationsContract, and
+  // JobOperationsHttpTest on PostgreSQL through the routes.)
   on(StorePart.Accounts)("after a start with another declaration disabled the owner, a process that still declares the owner enabled refuses the owner's tokens at their resolution, configured and issued, and nothing is revoked or removed: after a start that declares the owner enabled again the same tokens resolve") { store { s =>
     val (token,tokenSecret)=configured("a")
     val declared=s.config.copy(staticTokens=List(token))

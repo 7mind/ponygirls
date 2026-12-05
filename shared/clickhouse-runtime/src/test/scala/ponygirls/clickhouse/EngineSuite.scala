@@ -467,7 +467,8 @@ final class EngineSuite extends ServerSuite {
         _ <- IO.blocking {
           ServerSuite.done(db.direct.execute(Statements.register("intruder")))
           val now = db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp").head.whole("stamp")
-          ServerSuite.done(db.direct.execute(Statements.commit(3, Rows.block(Header(3, 1, "intruding", void = false, "intruder", now, Rows.Forever), Nil))))
+          // No such header passes the server's check of the head: it is put there while the table is without the check.
+          Planted.unfenced(db)(ServerSuite.done(db.direct.execute(Statements.commit(3, Rows.block(Header(3, 1, "intruding", void = false, "intruder", now, Rows.Forever), Nil)))))
         }
         faulted <- Engines.code(engine.write(_.put(row("item", "a", "3"))))
         later <- Engines.code(engine.write(_.put(row("item", "a", "4"))))

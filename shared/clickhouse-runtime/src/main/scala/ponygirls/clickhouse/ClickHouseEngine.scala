@@ -101,7 +101,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     *    this engine as well: the units it has open carry stamps of a clock that is no longer the server's. An
     *    engine opened anew reads the clock as it is and serves.
     * From then on every unit that starts fails `store-fault` ([[ClickHouseFailure.Kind.Fault]]); a unit that was open
-    * when the fault was raised by another runs to its end and may still send its block ([[ServerClock]]). Nothing is to
+    * when the fault was raised by another sends no block from then on ([[ServerClock]]). Nothing is to
     * be continued from the engine: the service stops (design 5.2 step 1). The engine ends nothing itself; a service races
     * this with its serving and ends with the failure, whichever unit met the fault, a request's or its own. */
   def faulted: IO[Unit] = IO.fromCompletableFuture(IO(fault.whenRaised.thenApply[Unit](_ => ())))
@@ -188,6 +188,37 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     Floor.check(Floor.read(client), config.units)
   }
 
+  /** Which of the engine's two tables, `control` and `incarnation`, are in the endpoint's database: neither, both,
+    * or one, and which ([[EngineTables]]). One statement over `system.tables`, which shows a service's user the
+    * tables of its own database. It makes nothing and writes nothing. For an adapter whose port states what a store
+    * answers that was never laid out, where no unit can be asked: on a database without the tables a unit of an
+    * engine whose `createTables` was not called fails `store-unavailable`, and `createTables` would make them.
+    *
+    * It answers by the tables' names and, but for one state, verifies nothing: a table of one of the two names
+    * that is not the engine's is told as there, and refused where an engine starts on it or runs its first unit
+    * (`store-layout`, [[TableCheck]]). Where one of the two is there and the other is not, the answer says which:
+    * with either missing a unit fails `store-unavailable`, and `createTables` would make the one that is missing
+    * and leave the other; whether that is right for a `control` that has lost its `incarnation` is the adapter's to
+    * say. The answer is of the instant of the statement; another process's start may make the tables after it.
+    *
+    * The one state: `incarnation` there and `control` not. There a start would make `control` first and refuse an
+    * `incarnation` that is not the engine's only then, so that a caller who was told of a database without the log
+    * would be told `store-layout` once that start had been refused. So the question judges this `incarnation`
+    * itself, by the comparison a start makes of the table and one statement more, the read of its definition, and
+    * fails `store-layout` where it is not the engine's own; nothing is made by that, and nothing counts as verified
+    * for a start.
+    *
+    * Fails `store-unavailable` when the server did not answer a statement or refused it (with the server's
+    * exception code: 81 where the database does not exist, 60 where `incarnation` went between the two statements). */
+  def laidOut: IO[EngineTables] = IO.blocking {
+    client.bounded(TableCheck.present, Statements.OneRowAnswer)(row => EngineTables(row.whole("control") != 0, row.whole("incarnation") != 0)) match {
+      case Answer.Done(Vector(present)) =>
+        if (present.incarnation && !present.control) tables.alone()
+        present
+      case other => throw Statements.unavailable(other)
+    }
+  }
+
   /** One collection pass (the Chronicle design's section 3): removes what no unit that is still in use can read.
     *
     * What a pass does, in order. Before anything else it asks the server whether its user holds what its deletes
@@ -242,13 +273,13 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * back, and the next pass waits for it, counts again and sends what is left. Two passes at once, in one process
     * or two, are each safe at the floor that their own unit recorded or read, and need not do the same work: their
     * floors are units, ordered by their slots, each pass sends its deletes at its own floor and below its own stage
-    * floor, and a delete of what is gone removes nothing. A collected slot is kept empty by the server's clock and
-    * not by its token: the server lets
+    * floor, and a delete of what is gone removes nothing. A collected slot is kept empty by the server's check of
+    * the head and not by its token: the server lets
     * go of the tokens of a part that a delete left without a row, and a unit's block or a void header for such a
-    * slot is then refused by `not_stale` alone, on the stamp it carries, where the server evaluates it; a block
-    * that was evaluated before and is published after the token went is refused by nothing (the README's "What
-    * remains believed", the first entry).
-    * That holds provided the horizon is at least twice the stale bound of the table, which a pass holds against
+    * slot is refused where the server judges it, a floor being a header above the slot; a block
+    * that was judged before the head moved and is published after the token went is refused by nothing (the
+    * README's "What remains believed", the first entry).
+    * A pass collects only with a horizon of at least twice the stale bound of the table, which it holds against
     * the table the engine verified where it started (`store-layout` otherwise, before a floor is recorded). A unit
     * that reads its slot empty beside a floor above it is not told that it is absent. The one account of all this,
     * with what was measured and what remains believed of the server's clock, is the README's "Collection" ("The

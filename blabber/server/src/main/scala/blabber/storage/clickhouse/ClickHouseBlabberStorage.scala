@@ -62,8 +62,12 @@ final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickH
     def read[A](work: ChatReads => A): IO[A] = readers.run(store.read(work))
     def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = store.pull(pull, judge)
   }
-  /** How many pulls have read their answer and wait for a step to record them ([[PullSteps]]). */
+  /** How many pulls have read their answer and wait in the queue for a step to record them ([[PullSteps]]). */
   def pullsWaiting: IO[Int] = store.waiting
+  /** How many pulls stand in the line of their participant and not yet in that queue ([[PullSteps]], "One
+    * participant's pulls"): those whose answer is not read yet, and those that have read it and wait for an
+    * earlier pull of their participant. */
+  def pullsLined: IO[(Int, Int)] = store.lined
   /** How many units of the background that only read hold a place of its admission or wait for one. */
   def backgroundReads: IO[Int] = readers.held
   val accounts: ClickHouseAccountStorage =

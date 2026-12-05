@@ -21,9 +21,9 @@ enum StagedPart {
   * | Unit | Reads at its head | Writes |
   * |---|---|---|
   * | start | the claim's authority, the job's staged generations, the security epoch | the run's staged generation; every other staged generation of the job deleted, each a step of the security epoch |
-  * | a part's record | the claim's authority, the run's staged generation | a `ch.batch` row for each kind of row the part adds, the staged generation (its step, the last points added); with the last part of the passages the generation's row, staged |
+  * | a part's record | the claim's authority, the run's staged generation; of a part of pieces the staged generation's counts of the tags it changes and, for a version, the tags of the parent's pieces it replaces | a `ch.batch` row for each kind of row the part adds, the staged generation (its step, the last points added); with the last part of the passages the generation's row, staged; of a part of pieces the staged generation's changes of its lineage's tag counts (`ch.gcount`) |
   * | discarded pieces | the same, and the recorded parts of the pieces, a bounded number | those parts deleted; with the last of them the step of the pieces back at 0 |
-  * | switch | the claim's authority (with it the source and what it has published), the run's staged generation, the generation's row; for a version the lineage's latest version and its open segments from this version's ranges on | the generation published, its segments and its version, the source's published generation, the job Complete, the staged generation deleted; for a root the replaced lineage's retirement |
+  * | switch | the claim's authority (with it the source and what it has published), the run's staged generation, the generation's row, the staged generation's tag counts; for a version the lineage's latest version, its open segments from this version's ranges on and its tag counts; the runs of pieces the published version holds, where it has pieces | the generation published, its segments and its version, the source's published generation, the job Complete, the staged generation deleted; the staged generation's tag counts folded into its lineage's (`ch.ltag`) and deleted, and what a search reads of the source (`ch.pub`, `ch.pubtag`: [[PublishedRows.publish]]); for a root the replaced lineage's retirement |
   *
   * '''The staged generation as the call holds it.''' The engine orders units; it does not order what a call
   * computes between two of them. A call holds the staged generation's row as its start read it and as each of its
@@ -157,12 +157,18 @@ private[clickhouse] object Publication {
   /** The record of a part of the pieces: the pieces of `ordinals` staged under the first stage of `stages`, their
     * vectors under the second. Of the windows before the parent's cut, those whose first piece the part adds are
     * windows this run wrote again. */
-  def pieces(view: WriteView, staging: StoredStaging, step: Int, ordinals: Vector[Long], stages: Option[(Stage, Stage)], parent: Option[PublicationParent]): StoredStaging = {
+  def pieces(view: WriteView, owner: String, staging: StoredStaging, step: Int, tagged: Vector[(Long, List[String])], stages: Option[(Stage, Stage)], parent: Option[PublicationParent]): StoredStaging = {
     Check(staging.phase == StagedPhase.Pieces && !staging.invalid, "internal", "staged generation resume point not recorded")
     val last = staging.added(RowKind.Piece)._2
+    val ordinals = tagged.map(_._1)
     val fresh = ordinals.filter(_ > last).toSet
     var next = staging.copy(step = step)
     for ((staged, vectors) <- stages if fresh.nonEmpty) {
+      // The tags are counted of the pieces the part adds, once: a repeat's copies lie at or below `last`. A version's
+      // pieces replace its parent's at their ordinals, whose tags are read before this unit puts a row.
+      val replaced = parent.toVector.flatMap(value => Generations.tags(view, Generations.Held.version(owner, staging.source, value.lineage, value.version, RowKind.Piece), fresh.min, fresh.max + 1L)
+        .collect { case (ordinal, tags) if fresh(ordinal) => tags })
+      TagCounts.change(view, staging.generation, tagged.collect { case (ordinal, tags) if fresh(ordinal) => tags }, replaced)
       view.put(BatchRow.row(StoredBatch(staging.lineage, RowKind.Piece, staging.generation, staging.parts, view.record(staged), view.record(vectors), (0, last + 1), (0, fresh.max + 1), step,
         staged.rows)))
       val windows = parent.toVector.flatMap(value => PublicationRules.rewriteWindows(value.cut).map(_._1)).filter(fresh)
@@ -174,9 +180,12 @@ private[clickhouse] object Publication {
   /** Discarded embedding parts (`rewritePieces`): a bounded number of the recorded parts of the pieces deleted, whose
     * stages thereby lose their names; with the last of them the pieces are written again from the first step. */
   def rewrite(view: WriteView, staging: StoredStaging, bound: Int): StoredStaging = {
-    val rows = view.range(KeyRange(Batch.name, BatchRow.of(staging.lineage, RowKind.Piece, staging.generation), None, bound, reverse = false))
-    rows.foreach(row => view.delete(Batch.name, row.key))
-    if (rows.size == bound) staging else {
+    // With the parts go the tag counts of their pieces: the pieces are counted again as they are written again.
+    val found = view.getAll(Nil, Vector(KeyRange(Batch.name, BatchRow.of(staging.lineage, RowKind.Piece, staging.generation), None, bound, reverse = false),
+      GCount.page(staging.generation)(None, bound))).ranges
+    val rows = found.flatMap(range => range.map(row => row.kind -> row.key)).take(bound)
+    rows.foreach((kind, key) => view.delete(kind, key))
+    if (found.map(_.size).sum > rows.size || found.exists(_.size == bound)) staging else {
       val next = staging.copy(step = 0, invalid = false, last = staging.last - RowKind.Piece, rewritten = Vector.empty)
       view.put(SGenRow.row(next))
       next
@@ -244,7 +253,7 @@ private[clickhouse] object Publication {
     * its parent's, the source's published generation, the job Complete, and deletes the staged generation; a root
     * that replaces a published generation of another lineage leaves that lineage's retirement. */
   def switch(view: WriteView, standing: Standing, staged: Option[StoredStaging], described: Option[StoredGeneration], call: StoredStaging, parent: Option[PublicationParent],
-    segments: Int): Boolean = {
+    segments: Int, counts: => Vector[(String, String, Long)]): Boolean = {
     val claim = standing.claim
     val current = standing.current
     val published = standing.source.flatMap(_.published)
@@ -268,7 +277,9 @@ private[clickhouse] object Publication {
           case Some(value) => incremental(view, staging, value, version, segments)
         }
         view.put(LVerRow.row(StoredVersion(staging.lineage, version, generation, claim.runId, claim.jobId)))
-        view.put(GenRow.row(row.copy(version = Some(version), published = true)))
+        val switched = row.copy(version = Some(version), published = true)
+        PublishedRows.publish(view, claim, switched, TagCounts.fold(view, staging.lineage, version, counts), segments)
+        view.put(GenRow.row(switched))
         view.put(SrcRow.row(source.copy(published = Some(PublishedGeneration(generation, claim.revision, staging.lineage, version)))))
         view.delete(SGen.name, SGenRow.key(staging.job, staging.run))
         JobRows.put(view, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))
@@ -313,8 +324,9 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
         // which a completed switch refuses (`internal`) before it puts a row.
         val whole = if (valid.step < counts.steps) writePieces(claim, valid, counts, rows) else valid
         leased(false)(unit(Units.PublishSwitch) { view =>
-          val (found, read, _) = standing(view, claim, Vector(staged(claim), Gen.name -> GenRow.key(claim.sessionId, whole.generation)))
-          Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, storageLimits.lineageSegments)
+          val (found, read, ranges) = standing(view, claim, Vector(staged(claim), Gen.name -> GenRow.key(claim.sessionId, whole.generation)), Vector(TagCounts.page(GCount, whole.generation)))
+          Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, storageLimits.lineageSegments,
+            TagCounts.rest(view, GCount, whole.generation, ranges(0)))
         })
     }
   } catch { case _: Publication.Stale => false }
@@ -443,7 +455,7 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
         (pieces, vectors)
       })
       current = part(claim, current, Units.PublishPieces, Some(StagedPart.Pieces(batch.map(_.ordinal).toSet)))((view, staging) =>
-        Publication.pieces(view, staging, step, batch.map(_.ordinal.toLong), stages, rows.parent))
+        Publication.pieces(view, claim.owner, staging, step, batch.map(piece => piece.ordinal.toLong -> piece.chunk.tags), stages, rows.parent))
       ClickHouseAttempt.of(claim).advance()
     }
     val batches = new PublicationRules.Batches[ProblemRows.Piece](PublicationRules.pieceBytes, (batch, step) => record(batch, step))

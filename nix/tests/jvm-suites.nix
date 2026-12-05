@@ -1,7 +1,7 @@
 # Full JVM suites as exact-input checks (Tier F): each runs its suite runner on an owned PostgreSQL cluster in the sandbox
-# (clickhouse-runtime-jvm, service-auth-clickhouse-jvm, retrieval-clickhouse-jvm, haystack-clickhouse-jvm, chronicle-clickhouse-jvm and
-# blabber-clickhouse-jvm: on an owned ClickHouse server; haystack-clickhouse-provisioned-jvm: on one the managed provider made; haystack-both-stores-jvm: on
-# an owned cluster and an owned ClickHouse server together).
+# (clickhouse-runtime-jvm, service-auth-clickhouse-jvm, retrieval-clickhouse-jvm, haystack-clickhouse-jvm, chronicle-clickhouse-jvm,
+# blabber-clickhouse-jvm and manure-clickhouse-jvm: on an owned ClickHouse server; haystack-clickhouse-provisioned-jvm: on one the managed provider made;
+# haystack-both-stores-jvm: on an owned cluster and an owned ClickHouse server together).
 { pkgs, squishLib }:
 let
   sources = pkgs.callPackage ../pkg/chronicle/source.nix { };
@@ -9,6 +9,8 @@ let
   ownedPostgres = pkgs.lib.concatStringsSep " " (pkgs.lib.mapAttrsToList (name: value: "${name}=${pkgs.lib.escapeShellArg value}")
     (import ./owned-postgres-environment.nix { inherit pkgs; }));
   withOwnedPostgres = "env ${ownedPostgres} python3 ${./with-owned-postgres.py}";
+  # The POSIX bridge through which Manure's suites claim their payload roots: the library of manure-backend.
+  manurePosix = pkgs.callPackage ../pkg/manure/posix.nix { };
   # The fixture interlock of blabber/scripts/test-postgres.sh: outside the owned fixture, with an unmarked fixture
   # root, with a database named by the caller inside the fixture, or with a live fixture's root paired with a
   # descriptor of another cluster or of another database of the same cluster, the runner refuses before it starts sbt.
@@ -111,6 +113,16 @@ in {
     nativeBuildInputs = [ ];
     runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash blabber/scripts/test-clickhouse.sh";
     reports = [ "blabber/server/target/test-reports" ];
+  };
+  # Manure's storage on ClickHouse: the ClickHouse legs of the backend's contract suites and what only that store has
+  # (the configuration ClickHouseSuites of manureServer), against a ClickHouse server the runner owns, as
+  # clickhouse-runtime-jvm owns one. The in-memory and PostgreSQL legs of the same suites are manure-backend.
+  manure-clickhouse-jvm = suite {
+    name = "manure-clickhouse-jvm";
+    source = sources.manureClickhouseJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse MANURE_POSIX_LIBRARY=${manurePosix.shared}/lib/libmanure_posix.so bash manure/scripts/test-clickhouse.sh";
+    reports = [ "manure/backend/target/test-reports" ];
   };
   shared-jvm = suite {
     name = "shared-jvm";

@@ -459,7 +459,8 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     *    the reading that showed that `prev` as the head (its unit's opening read, or of a void header its close's
     *    round), so of a later reading; and it is the floor only once that stamp is older than the
     *    horizon. So from the pass's stamp on the block is older than the horizon, and the table refuses it
-    *    (`not_stale`) if the horizon is at least `bound`. Nothing else keeps it out: the slot's token comes free
+    *    (`not_stale`) if the horizon is at least `bound`. So does the server's check of the head, whatever the
+    *    block's stamp: the floor is a header above the slot. The slot's token comes free
     *    once the server has dropped the part that the pass's deletes left empty (the README's "Collection"). The
     *    floor's own slot keeps its header, hence its part and its token. A void header is no different: it carries
     *    the stamp of a read that showed its slot to follow the head. (A slot below the floor that never held a
@@ -468,7 +469,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     *    such a unit from a wrong answer: the floor's check of its reads is.
     *
     * A horizon is no fence: beside the second item, the first leaves the time the server takes between judging a
-    * block and publishing its part, and the server's clock (the README's "What remains believed"). What the rule
+    * block and publishing its part (the README's "What remains believed"). What the rule
     * gives: no engine that the table admits is refused at its start for a horizon (`n2`) that a pass records
     * ([[TableCheck]] takes its unit duration in whole seconds; [[Floor.check]], which
     * [[ClickHouseEngine.createTables]] makes, compares the horizon with twice that duration in whole milliseconds). */
@@ -746,9 +747,9 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * waits that slot is read once more with the recorded floor, and the block goes on only where no floor is
     * above it (a token used up without a block), to no slot where one is (a pass may have emptied it). After the
     * caller was told `outcome-unknown` at its deadline, the block goes on by the empty read-back alone, also past
-    * a slot that a pass emptied: what keeps it from being published there is the server, by the table's bound on
-    * a block's age on a clock that keeps time (a slot is emptied only when a header above it is a horizon old,
-    * and the block is older) and by the token of the slot it is sent for, and not this engine. Where the server
+    * a slot that a pass emptied: what keeps it from being published there is the server and not this engine, by
+    * its check of the head (a slot is emptied only below a floor, which is a header above the unit's `prev`).
+    * Where the server
     * publishes a block, nothing keeps the premise but the token of the slot the block was sent for, and the
     * server forgets a token in two ways that need different things. When the window has passed it,
     * 100 000 deduplication entries later (the blocks that landed, and the tokens used up without a block, which
@@ -757,13 +758,12 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * staged tables alone empties no part: a naming block for `C` that the server holds from its constraints on
     * is published beside the pass's header). And when a pass has deleted the slot's part, half a minute after
     * the delete: only this way waits for the collector's horizon, since the slot has to be taken by another unit
-    * and a later header to become a pass's floor. `not_stale` does not stand in for the token: it judged the
-    * block earlier, when its constraints were evaluated, and it is a bound against the server's clock, so a
-    * clock that steps forward under a pass and back admits a block that was on its way. In each case the row
+    * and a later header to become a pass's floor. No constraint stands in for the token: the
+    * server's check of the head and `not_stale` judged the block earlier, when its constraints were evaluated,
+    * while its `prev` was the head. In each case the row
     * that the block wrote names a stage whose rows are gone. The conditions and their figures are in the README
-    * ("What remains believed", the first two entries). No fence is built here: the one that closes them is a
-    * later slice's (the pass waits for the commits in flight before it reclaims, with the server's own check of
-    * the head where a block lands). What the stage floor did remove is the clock's judgement
+    * ("What remains believed", the first entry). What closes them is a later slice's: the pass waits for the
+    * commits in flight before it reclaims. What the stage floor did remove is the clock's judgement
     * of a stage: the staging horizons of two engines need not agree, and what a pass may take is no cutoff by the
     * time at which a block was judged. */
   def remove(moved: Moved, conflicts: Int, floorTime: FiniteDuration, tables: List[StagedTable]): Collected = {

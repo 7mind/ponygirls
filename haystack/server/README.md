@@ -268,6 +268,11 @@ ClickHouseEngine.resource(EngineConfig.production(Endpoint(uri, database, user, 
 ClickHouseStorage(engine, policy, profile, indexingPolicy): HaystackStorage                    // as PostgresStorage(database, …)
 ```
 
+A store that was laid out before the engine's `control` had the server's check of the head is refused at the
+start (`stage=migrate code=store-layout`), and no upgrade is built: an operator of a test store has an
+administrator of the server drop the store's tables and starts the server again, whose start lays the store out;
+nothing of the old store is carried over (`shared/clickhouse-runtime/README.md`, "The tables it starts on").
+
 It composes three parts over that one engine (`shared/clickhouse-runtime`), each of which opens no unit of work inside
 another's: the items (`ClickHouseItemRepository`), the accounts (`shared/service-auth-clickhouse`) and the index
 (`shared/retrieval-clickhouse`, bound to the accounts' preference rows by `IndexingPreferenceLayout`).

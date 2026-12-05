@@ -84,6 +84,26 @@ final class Planted(val db: TestDatabase, age: FiniteDuration = 20.minutes, stal
   }
 }
 object Planted {
+  /** `insert`, sent while `control` is without the server's check of the head and without its two bounds against the
+    * clock: for a block that a case puts where the server takes none any more. That is a header beside the chain,
+    * which is damage; or a block as the server would publish it that had judged it while its `prev` was the head,
+    * and by its stamp, and took until now, where a case does not hold one inside the server. The three constraints
+    * are put back in their order (the server appends a constraint that is added), and the table's definition is
+    * then again, byte for byte, the one the engine's statement makes. `stale`: the table's bound in seconds. */
+  def unfenced[A](db: TestDatabase, stale: Int = ControlTable.StaleSeconds)(insert: => A): A = {
+    db.command(s"ALTER TABLE control DROP CONSTRAINT ${ControlTable.FollowsHead}, DROP CONSTRAINT ${ControlTable.NotStale}, DROP CONSTRAINT ${ControlTable.Lease}")
+    try insert finally db.command(s"ALTER TABLE control ADD CONSTRAINT ${ControlTable.FollowsHead} CHECK ${ControlTable.followsHead(db.name)}, " +
+      s"ADD CONSTRAINT ${ControlTable.NotStale} CHECK issued_at >= now64(3) - INTERVAL $stale SECOND, ADD CONSTRAINT ${ControlTable.Lease} CHECK valid_until >= now64(3)")
+  }
+  /** `insert`, sent while `control` is without the server's check of the head alone: what the table's other
+    * constraints and the token of a slot make of a block that the check refuses. The constraints are back in their
+    * order afterwards, and the table's definition is the engine's own again. `stale`: the table's bound in seconds. */
+  def unchecked[A](db: TestDatabase, stale: Int = ControlTable.StaleSeconds)(insert: => A): A = {
+    db.command(s"ALTER TABLE control DROP CONSTRAINT ${ControlTable.FollowsHead}")
+    try insert finally db.command(s"ALTER TABLE control DROP CONSTRAINT ${ControlTable.NotStale}, DROP CONSTRAINT ${ControlTable.Lease}, " +
+      s"ADD CONSTRAINT ${ControlTable.FollowsHead} CHECK ${ControlTable.followsHead(db.name)}, " +
+      s"ADD CONSTRAINT ${ControlTable.NotStale} CHECK issued_at >= now64(3) - INTERVAL $stale SECOND, ADD CONSTRAINT ${ControlTable.Lease} CHECK valid_until >= now64(3)")
+  }
   def put(kind: String, key: String, body: String): Change = Change.Put(Row(kind, key, body, Columns.empty))
   def gone(kind: String, key: String): Change = Change.Delete(kind, key)
   /** The key of row `number` of a generated unit. */

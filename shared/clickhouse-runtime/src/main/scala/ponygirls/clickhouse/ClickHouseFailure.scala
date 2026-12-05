@@ -81,8 +81,9 @@ object ClickHouseFailure {
     *    resolving it and starts no other writing unit of this process until it knows. Also when a unit finds its slot
     *    empty beside a recorded floor above it: a collection pass may have removed the unit's header, nothing is left
     *    to resolve the unit by, and it ends so ([[Writer]]);
-    *  - `ConflictWithWriter` when another writer's commit holds the slot the unit needed (5.2 step 4, 5.4): the head
-    *    moved after the unit read it. Run again, it reads the new head;
+    *  - `ConflictWithWriter` when another commit follows the head the unit read (5.2 step 4, 5.4): the server's
+    *    check of the head refused the unit's block, or another commit holds the slot the unit needed. Run again,
+    *    it reads the new head;
     *  - `UnitTooLong` when the unit outlived the bound from its opening read: refused here before its block was sent,
     *    by the server's `not_stale` constraint (after a commit in doubt: once the slot is decided against it), or by
     *    the deadline every snapshot read carries; and when a collection pass recorded a floor above the unit's head,

@@ -35,12 +35,13 @@ final class UnitMachineSuite extends munit.FunSuite {
       """{"seq":1,"kind":"commit","key":"00000000000000000001","deleted":0,"body":"","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2","prev":0,"void":0,"writer":"id-1","issued_at":"1700000000.000","valid_until":"1700000005.000"}""",
       """{"seq":1,"kind":"item","key":"a","deleted":0,"body":"x","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2","prev":0,"void":0,"writer":"id-1","issued_at":"1700000000.000","valid_until":"1700000005.000"}"""))
     // Its query id is the writer's third: after the registration and the opening read. One block for the slot's token and
-    // one block for the unit, whatever the server's profile.
+    // one block for the unit, whatever the server's profile; and the read that the server's check of the head makes of
+    // `control`, where it judges the block, is of the table's parts whatever a profile says of deletes that wait.
     assertEquals(commit.request.query, List("query" -> "INSERT INTO control FORMAT JSONEachRow", "query_id" -> "query-3", "database" -> "db", "wait_end_of_query" -> "1",
       "max_execution_time" -> "20", "async_insert" -> "0") ++ ClickHouseClient.OverflowModes.map(_ -> "throw") ++ ClickHouseClient.AsWritten ++
       List("insert_deduplication_token" -> "slot-1", "insert_deduplicate" -> "1", "deduplicate_insert" -> "enable", "max_insert_block_size" -> "1048449",
         "max_insert_block_size_bytes" -> "0", "min_insert_block_size_rows" -> "1048449", "min_insert_block_size_bytes" -> "268402944", "use_strict_insert_block_limits" -> "0",
-        "max_threads" -> "1", "max_insert_threads" -> "1", "input_format_json_max_object_size" -> "536870912"))
+        "max_threads" -> "1", "max_insert_threads" -> "1", "input_format_json_max_object_size" -> "536870912", "apply_mutations_on_fly" -> "0"))
   }
 
   test("the next unit of the writer does not register again, opens at the slot it committed and commits in the next") {
@@ -124,6 +125,54 @@ final class UnitMachineSuite extends munit.FunSuite {
     begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("of-another-writer") }
     assertEquals(b.unit(write), Left("conflict-with-writer"))
     ended(b)
+  }
+
+  // The server's check of the head (owner decision Q317): a block whose `prev` is not the head when the server judges
+  // it is refused `follows_head`, whatever its stamp and whether or not the server still holds the token of its slot.
+  test("the only attempt refused by the server's check of the head: another header follows the head the unit read, the unit fails conflict-with-writer, and no slot is read for it") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => refused("follows_head") }
+    assertEquals(b.unit(write), Left("conflict-with-writer"))
+    // The session stays, and the next unit checks the header that passed this one.
+    b.script.step { case Sent.Open => opened(1, Stamp0) }.step { case Sent.Headers("00000000000000000000", Slot1, "10000") => links(1L -> 0L) }
+    assertEquals(b.unit(_.head), Right(1L))
+    ended(b)
+    // The same after a used-up token: the block for the next slot is the unit's only one that could land.
+    val skipped = bench()
+    begin(skipped, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Vacancy(Slot1) => untouched }
+      .step { case Sent.Commit(2, _, _) => refused("follows_head") }
+    assertEquals(skipped.unit(write), Left("conflict-with-writer"))
+    ended(skipped)
+  }
+
+  test("a repeat refused by the server's check of the head is decided by one read of the slot with the recorded floor: the unit's own header is the unit committed, once; another's, and an empty slot that the head has passed, are conflict-with-writer; an empty slot below a recorded floor is outcome-unknown") {
+    def repeat(inSlot: Reply): (Either[String, String], Bench) = {
+      val b = bench()
+      begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("follows_head") }.step { case Sent.Vacancy(Slot1) => inSlot }
+      (b.unit(write), b)
+    }
+    // The attempt in doubt had landed, and is what moved the head; another writer holds the slot; other writers passed the slot over its
+    // used-up token; a pass may have removed the unit's own header from it.
+    val (landed, afterLanded) = repeat(vacancy(List("id-2"), None))
+    val (taken, afterTaken) = repeat(vacancy(List("of-another-writer"), None))
+    val (passed, afterPassed) = repeat(untouched)
+    val (collected, afterCollected) = repeat(vacancy(Nil, Some(5L -> Floor.Layout.toString)))
+    assertEquals((landed, taken, passed, collected), (Right("result"), Left("conflict-with-writer"), Left("conflict-with-writer"), Left("outcome-unknown")))
+    List(afterLanded, afterTaken, afterPassed, afterCollected).foreach { b =>
+      ended(b)
+      assertEquals(b.script.commits.size, 2, "the block and its repeat, and no void header")
+    }
+    // The unit that committed is the head: the next unit opens at it without a chain read.
+    afterLanded.script.step { case Sent.Open => opened(1, Stamp0) }
+    assertEquals(afterLanded.unit(_.head), Right(1L))
+    ended(afterLanded)
+    // A caller that was told at its deadline is told nothing more, and the floor is not read for it: the slot is read by itself.
+    val late = bench()
+    begin(late, 0).step { case Sent.Commit(1, _, _) => request => { late.pace.advance(Limits.duration); lost(request) } }
+      .step { case Sent.Commit(1, _, _) => refused("follows_head") }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+      .step { case Sent.Open => opened(1, Stamp0) }
+    assertEquals((late.unit(write), late.unit(_.head)), (Left("outcome-unknown"), Right(1L)))
+    ended(late)
   }
 
   test("the restart exit: a repeat refused `registered` ends in a fresh registration and one read of the slot, with no void header") {
@@ -213,6 +262,25 @@ final class UnitMachineSuite extends munit.FunSuite {
       .step { case Sent.Slot(Slot1, _) => holder("id-2/void") }
     assertEquals(unknown.unit(write), Left("lease-ended"))
     ended(unknown)
+  }
+
+  test("a void header refused by the server's check of the head: the head moved after the round's read of it, no void header lands, and the slot, read once with the recorded floor, says what became of the unit") {
+    def close(inSlot: Reply): (Either[String, String], Bench) = {
+      val b = bench()
+      begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("lease") }
+        .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Open => opened(0, Stamp0 + 7000) }
+        .step { case Sent.Commit(1, _, _) => refused("follows_head") }.step { case Sent.Vacancy(Slot1) => inSlot }
+      (b.unit(write), b)
+    }
+    val (passed, afterPassed) = close(untouched)
+    val (landed, afterLanded) = close(vacancy(List("id-2"), None))
+    val (taken, afterTaken) = close(vacancy(List("of-another-writer"), None))
+    val (collected, afterCollected) = close(vacancy(Nil, Some(5L -> Floor.Layout.toString)))
+    assertEquals((passed, landed, taken, collected), (Left("lease-ended"), Right("result"), Left("lease-ended"), Left("outcome-unknown")))
+    List(afterPassed, afterLanded, afterTaken, afterCollected).foreach { b =>
+      ended(b)
+      assertEquals(b.script.commits.size, 3, "the block, its repeat and the one void header")
+    }
   }
 
   // The independent review's finding 1: a void header carries a fresh stamp, so only its slot still being the one
@@ -960,6 +1028,16 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals(own, List(ClickHouseFailure.Kind.LeaseEnded, ClickHouseFailure.Kind.Unavailable, ClickHouseFailure.Kind.Unavailable, ClickHouseFailure.Kind.Fault).map(ClickHouseFailure(_)))
     assertEquals((own.map(StorageFailure.classOf).distinct, own.map(_.getMessage)), (List(None), List("lease-ended", "store-unavailable", "store-unavailable", "store-fault")))
     List(closing, broken, taken, late, stale, expired, large, lease, restarted, unreachable, faulted).foreach(ended)
+  }
+
+  // The duration was held to whole seconds through its milliseconds, which leave out what is below one: a unit of
+  // 1 000 500 microseconds was taken, and its table was made and verified with a bound of 1 s (entry 1 of the code
+  // list of slice X9-7's follow-up).
+  test("a unit's duration is a whole number of seconds: one with a part below a millisecond is refused as one with half a second is") {
+    List(1000500.micros, 1000000001.nanos, 60.seconds + 1.nano, 1500.millis, 999999999.nanos).foreach { duration =>
+      intercept[IllegalArgumentException](UnitLimits.production.copy(duration = duration).validate())
+    }
+    List(1.second, 1000000.micros, 60.seconds, 159.seconds).foreach(duration => UnitLimits.production.copy(duration = duration).validate())
   }
 
   test("the production bounds: 60 s, one block below 1 048 449 rows and 256 MiB, a quarter of a second between repeats") {
@@ -1904,10 +1982,11 @@ final class UnitMachineSuite extends munit.FunSuite {
     ended(b)
   }
 
-  // What the fault does to a unit that is open when it is raised: nothing. It fails every later unit; the unit that
-  // was open runs to its end and may still send its block (the governor's ruling on the second review of slice X8:
-  // this is pinned and said, and the fence in the commit path is the next slice's, which rewrites the resending).
-  test("the clock's fault, raised by another reading while a writer's unit is open, fails every later unit and not that one: its work goes on, and its block is sent and committed") {
+  // What the fault does to a unit that is open when it is raised: it fences its sending. The unit's work goes on and
+  // its reads are answered; no block of it is sent from then on. (Until the commit path asked the latch, the unit
+  // that was open ran to its end and its block was sent and committed: the second review of slice X8, whose ruling
+  // left the fence to the slice that rewrites the resending.)
+  test("the clock's fault, raised by another reading while a writer's unit is open, fences that unit's sending: before its first block the unit fails store-fault and sends none; between two attempts of a block in doubt no further attempt is sent and the caller is told outcome-unknown, never that the unit is absent") {
     val b = bench()
     begin(b, 0)
     var detected = Option.empty[(Either[String, Long], Boolean)]
@@ -1915,14 +1994,99 @@ final class UnitMachineSuite extends munit.FunSuite {
       // The unit is open at Stamp0. A reading unit of the same engine opens meanwhile and is answered a clock five seconds earlier.
       b.script.step { case Sent.Open => opened(0, Stamp0 - 5000) }
       detected = Some((coded(b.reader.run(_.stamp)), b.faulted))
-      b.script.step { case Sent.Point("item", "b") => rows() }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+      // The open unit's reads go on.
+      b.script.step { case Sent.Point("item", "b") => rows() }
       unit.get("item", "b")
       write(unit)
-    }, Right("result"))
-    assertEquals(detected, Some((Left("store-fault"), true)))
-    // The block went out after the fault was raised, with the stamp of the unit's opening read: what bounds it is the table's `not_stale`.
-    assertEquals((b.script.commits.size, field(b.script.commits.head, "issued_at").asString.map(_.toDouble)), (1, Some(Stamp0 / 1000.0)))
+    }, Left("store-fault"))
+    assertEquals((detected, b.script.commits.size), (Some((Left("store-fault"), true)), 0), "nothing of the unit was sent")
     assertEquals((b.unit(_.head), coded(b.reader.run(_.head))), (Left("store-fault"), Left("store-fault")))
+    ended(b)
+
+    // A block in doubt: its first attempt had no answer, and the fault is raised by a reader inside the pause before the repeat.
+    val doubt = bench()
+    begin(doubt, 0).step { case Sent.Commit(1, _, _) => request => {
+      doubt.pace.duringNextPause { () =>
+        doubt.script.step { case Sent.Open => opened(0, Stamp0 - 5000) }
+        assertEquals(coded(doubt.reader.run(_.stamp)), Left("store-fault"))
+      }
+      lost(request)
+    } }
+    assertEquals((doubt.unit(write), doubt.faulted, doubt.script.commits.size), (Left("outcome-unknown"), true, 1), "the attempt in doubt, and no repeat")
+    assertEquals(doubt.unit(_.head), Left("store-fault"))
+    ended(doubt)
+
+    // In a close, between the round's read of the head and its void header: the latch is asked before the void header as before any block.
+    val closing = bench()
+    begin(closing, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("not_stale") }
+      .step { case Sent.Slot(Slot1, _) => vacant }
+      .step { case Sent.Open => request => {
+        // While the round's read is on its way a reader, whose statement was sent after it, is answered a clock five seconds earlier.
+        val answer = opened(0, Stamp0 + 10)(request)
+        closing.script.step { case Sent.Open => opened(0, Stamp0 - 5000) }
+        assertEquals(coded(closing.reader.run(_.stamp)), Left("store-fault"))
+        answer
+      } }
+    assertEquals((closing.unit(write), closing.faulted, closing.script.commits.size), (Left("outcome-unknown"), true, 2), "the block and its repeat, and no void header")
+    ended(closing)
+  }
+
+  // The same fault, raised later still: while the request of a block is built, after the block was encoded and the
+  // wait for its answer computed, and before the request is handed to the wire. (The latch was asked before the block
+  // was encoded: a fault that a reader raised during that preparation went unseen, and the block was sent. The first
+  // review of the server's check of the head.) Each case raises the fault where the client draws the request's query
+  // id, and states everything that reached the wire: the reader's opening read, which raised the fault, is the last.
+  /** While the client builds its next request, a reading unit of the same engine opens and is answered a clock five
+    * seconds earlier. */
+  private def stepBackWhileNextRequestIsBuilt(b: Bench): Unit = b.whileNextRequestIsBuilt { () =>
+    b.script.step { case Sent.Open => opened(0, Stamp0 - 5000) }
+    assertEquals(coded(b.reader.run(_.stamp)), Left("store-fault"))
+  }
+  /** What reached the wire, in order. */
+  private def reached(b: Bench): List[String] = b.script.sent.map {
+    case Sent.Register(_) => "registration"
+    case Sent.Open => "head"
+    case commit: Sent.Commit => (if (field(commit, "void") == Json.fromInt(1)) "void header for slot " else "block for slot ") + commit.slot
+    case Sent.Slot(_, _) => "slot"
+    case Sent.Vacancy(_) => "slot with the floor"
+    case other => other.toString
+  }
+
+  test("the clock's fault, raised while the request of a unit's first block is built, keeps that request from the wire: nothing of the unit is sent, and it fails store-fault") {
+    val b = bench()
+    begin(b, 0)
+    val told = b.unit { unit => stepBackWhileNextRequestIsBuilt(b); write(unit) }
+    assertEquals(reached(b), List("registration", "head", "head"), "the unit's opening read and the reader's, and no block after it")
+    assertEquals((told, b.faulted), (Left("store-fault"), true))
+    ended(b)
+  }
+
+  test("the clock's fault, raised while the request of a repeat is built, keeps that request from the wire: the block in doubt is not sent again, and the caller is told outcome-unknown") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => stepBackWhileNextRequestIsBuilt(b); lost }
+    val told = b.unit(write)
+    assertEquals(reached(b), List("registration", "head", "block for slot 1", "head"), "the attempt in doubt, the reader's opening read, and no repeat after it")
+    assertEquals((told, b.faulted), (Left("outcome-unknown"), true))
+    ended(b)
+  }
+
+  test("the clock's fault, raised while the request of a block for the next slot is built, keeps that request from the wire: after a slot whose token was used up no block is sent for the next, and the caller is told outcome-unknown") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => vacant }
+      .step { case Sent.Vacancy(Slot1) => stepBackWhileNextRequestIsBuilt(b); untouched }
+    val told = b.unit(write)
+    assertEquals(reached(b), List("registration", "head", "block for slot 1", "slot", "slot with the floor", "head"), "the reader's opening read, and no block for slot 2 after it")
+    assertEquals((told, b.faulted), (Left("outcome-unknown"), true))
+    ended(b)
+  }
+
+  test("the clock's fault, raised while the request of a void header is built, keeps that request from the wire: after the round's read that admitted it no void header is sent, and the caller is told outcome-unknown") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("not_stale") }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Open => stepBackWhileNextRequestIsBuilt(b); opened(0, Stamp0 + 10) }
+    val told = b.unit(write)
+    assertEquals(reached(b), List("registration", "head", "block for slot 1", "block for slot 1", "slot", "head", "head"), "the round's read of the head, the reader's opening read, and no void header after it")
+    assertEquals((told, b.faulted), (Left("outcome-unknown"), true))
     ended(b)
   }
 

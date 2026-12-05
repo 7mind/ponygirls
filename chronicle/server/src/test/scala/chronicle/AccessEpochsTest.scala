@@ -16,10 +16,10 @@ import ponygirls.auth.{AccountFailure,AccountJson}
   * sign-in, a resolution, a re-check, a renewal and a token list advance neither. Not here: a session's update (an
   * end set, moved earlier or passed), because no port writes a session's end and so only rows written by SQL have
   * one, which PostgresRunAuthorizationTest and PersistentBrowserSessionTest hold on PostgreSQL; that a mint and a
-  * revocation of a token advance neither epoch, which is a case of the owner's mutations (slice C3c). What a start
-  * does to the users, the sessions and the tokens is ArchiveLifecycleContract's. By how much a change advances an
-  * epoch is each store's own and no case's. A third store, on ClickHouse, runs the cases whose parts it has
-  * (StorePart). */
+  * revocation of a token advance neither epoch, which is a case of the owner's mutations (OwnerMutationsContract,
+  * with what a membership and the WebSocket's sign-out advance). What a start does to the users, the sessions and
+  * the tokens is ArchiveLifecycleContract's. By how much a change advances an epoch is each store's own and no
+  * case's. A third store, on ClickHouse, runs the cases whose parts it has (StorePart). */
 abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import ArchiveStateFixtures.*
