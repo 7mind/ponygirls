@@ -54,7 +54,19 @@ export function acquireSettingsLock(directory: string, key: string, scope: Setti
   return acquireLock(directory, key, SETTINGS_LOCK_TIMEOUT_MS, `Historian ${scope} settings`);
 }
 
-export class JournalStore {
+/** Where a piece of evidence came from, as the journal's Markdown names it; never its body. */
+export interface EvidenceSource { at: string; actor: string; session: string }
+/** The episodes of a journal as a reader of them sees it; nothing here writes. */
+export interface JournalReader {
+  /** The latest revision of every episode, the newest first. */
+  latest(): Revision[];
+  /** The number of the latest revision of an episode; 0 for an episode the journal does not have. */
+  revisionCount(episodeId: string): number;
+  revision(episodeId: string, revision: number): Revision | null;
+  evidenceSource(ref: string): EvidenceSource;
+}
+
+export class JournalStore implements JournalReader {
   private readonly db: DatabaseSync;
   private readonly path: string;
   private closed = false;
@@ -201,6 +213,24 @@ export class JournalStore {
   recent(limit: number): Revision[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Invalid episode limit');
     return this.db.prepare('SELECT body FROM revisions r WHERE revision=(SELECT max(revision) FROM revisions x WHERE x.episode=r.episode) ORDER BY seq DESC LIMIT ?').all(limit).map(row => JSON.parse(String(row.body)) as Revision);
+  }
+  hasEpisode(): boolean { return this.db.prepare('SELECT EXISTS(SELECT 1 FROM revisions) AS present').get()!.present === 1; }
+  latest(): Revision[] {
+    return this.db.prepare('SELECT body FROM revisions r WHERE revision=(SELECT max(revision) FROM revisions x WHERE x.episode=r.episode) ORDER BY seq DESC').all().map(row => JSON.parse(String(row.body)) as Revision);
+  }
+  revisionCount(episodeId: string): number {
+    const latest = this.db.prepare('SELECT max(revision) AS n FROM revisions WHERE episode=?').get(episodeId)!.n;
+    return latest === null ? 0 : Number(latest);
+  }
+  revision(episodeId: string, revision: number): Revision | null {
+    const row = this.db.prepare('SELECT body FROM revisions WHERE episode=? AND revision=?').get(episodeId, revision);
+    return row === undefined ? null : JSON.parse(String(row.body)) as Revision;
+  }
+  evidenceSource(ref: string): EvidenceSource {
+    // The body is read inside SQLite: the text of the evidence is never brought into the process.
+    const row = this.db.prepare("SELECT json_extract(body,'$.at') AS at, json_extract(body,'$.actor') AS actor, json_extract(body,'$.nativeSessionId') AS session FROM evidence WHERE ref=?").get(ref);
+    if (row === undefined || row.at === null) throw new Error('Journal evidence unavailable');
+    return { at: String(row.at), actor: String(row.actor), session: String(row.session) };
   }
   commit(batch: Batch, proposals: Proposal[], meta: ReceiptMeta): Revision[] {
     return this.transaction(() => {
