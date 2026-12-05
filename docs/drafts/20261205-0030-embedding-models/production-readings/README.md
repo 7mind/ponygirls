@@ -136,7 +136,7 @@ same wrapper; restart counts zero before and after; one session of ours at the e
 
 | File | What | Answer |
 |---|---|---|
-| `34-chunk-relations` | `ch_chunks` and its two `(generation, …)` indexes, from the catalogue | `ch_chunks_order` on `(generation, ordinal)`: **not unique**, 1.31 GB; `ch_chunks_generation_identity` on `(generation, id)`: unique, 1.29 GB; the table's heap 22.1 GB (the vectors are stored outside it), 2,675,732 of 2,685,534 pages all-visible; about 18.9 million rows by the catalogue's estimate |
+| `34-chunk-relations` | `ch_chunks` and its two `(generation, …)` indexes, from the catalogue | `ch_chunks_order` on `(generation, ordinal)`: **not unique**, 1.31 GB; `ch_chunks_generation_identity` on `(generation, id)`: unique, 1.29 GB; the table's main relation 22.1 GB (of the 130 GiB that reading `02` gives for the table with what is stored out of line), 2,675,732 of its 2,685,534 pages all-visible; about 18.9 million rows by the catalogue's estimate |
 | `35-equal-ordinals-plan` | the plan only of the count of `(generation, ordinal)` pairs held by more than one chunk | an index-only pass over all of `ch_chunks_order`, estimated cost 706,363 |
 | `36-equal-ordinals` | that count | **not obtained**: cancelled by its own 40 s statement timeout (`out/36-equal-ordinals.err`); not repeated |
 | `37-equal-ordinal-zero-plan` | the plan only of the narrower count: generations with more than one chunk at ordinal 0 | an index-only scan with the condition on both columns, estimated cost 26,671 |
