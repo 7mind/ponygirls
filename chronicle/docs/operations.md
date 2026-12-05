@@ -580,6 +580,15 @@ below).
 
   It prints `BUILD036.<key>|<value>` lines (names, counts and ids, never stored text) and ends with
   `BUILD036.result|built` once the ledger row is written.
+- **How long.** Measured on production on 2026-12-05 (read-only, the functions' bodies written out): the work of
+  2,000 search rows took 10.3 to 11.3 s in one session and 7.3 to 8.0 s in each of six concurrent sessions, 85 % of it
+  waiting for reads of the chunk's row and its out-of-line JSON. So one session needs about 9 hours for 5.9 million
+  search rows, and six sessions over disjoint ranges about 1.1 hours each; more sessions were not measured. The ids are version-3 UUIDs, so ranges by
+  the first hexadecimal digit are equal shares: `-v from=00000000-0000-0000-0000-000000000000 -v
+  until=30000000-0000-0000-0000-000000000000` is three sixteenths. `from` and `until` are both exclusive: a search row
+  whose id is a bound itself is left to the last run. Sessions over ranges: start one, wait until it has printed
+  `BUILD036.objects|present`, then start the others (started together they would race in step 2); when all have ended
+  `range-complete`, run the script once without a range for steps 4 to 6.
 - **As the owner of the service's tables.** The script compares its role with the owner of `ch_search_chunks` and
   `ch_revision_info` before it makes anything, and stops (`refused-another-role`, with the `SET ROLE` command) when they
   differ. Objects made by another role, a superuser included, would belong to that role: the trigger then runs the
@@ -591,23 +600,37 @@ below).
   counts, and a probe (about 10 s): a digest of the word lists of every character, which must be the one the tests
   hold; a database host whose text search parser or Unicode tables give another digest is refused before anything is
   made (`refused-another-probe`; what to do then is a decision of its own). (2) The objects, by the migration file a
-  start runs. (3) The lists of the search rows that have none, 2,000 rows a batch in id order, each batch committed.
+  start runs. (3) The lists of the search rows that have none, 200 rows a batch in id order, each batch committed.
   (4) The metadata lists of the heads that have none. (5) `CREATE INDEX CONCURRENTLY IF NOT EXISTS
   ch_search_words_fts`. (6) The final check (no search row without a list, no head without metadata lists, the index
   valid), and only then ledger row 36.
 - **Beside the serving release.** The script only inserts lists, sets the `words` of head rows that have none and
-  creates objects. From step 2 on the triggers list everything the serving release writes. A batch that fails because
-  the serving release retired a search row the batch had selected (`foreign_key_violation`) is run again, at most 5
-  times in a row; the script says so in a notice and counts it (`BUILD036.batches.repeated`). It can be interrupted at
-  any point and run again; what exists is passed over. Several sessions can share step 3: `-v from=<uuid> -v
-  until=<uuid>` confines a run to the search rows with `from < id < until`, and such a run ends after step 3
-  (`range-complete`); a last run without them does the rest.
-- **When it stops.** A chunk whose stored JSON has no `text` or `summary` string, or `tags` that are no array, has no
-  list: the batch fails, the error names the ids of such search rows of that batch and nothing else, every earlier
-  batch stays committed and no ledger row is written. What is done with such a row is a decision of its own; the
-  script goes on from there when it is run again. An interrupted index build leaves an invalid index, which the final
-  check reports (`check-failed`) and a start refuses: `DROP INDEX CONCURRENTLY ch_search_words_fts;` and the script
-  again.
+  creates objects. From step 2 on the triggers list everything the serving release writes. A batch locks the search
+  rows it lists until it commits and never waits for a row: a search row that the serving release is deleting at that
+  moment is passed over. So the script cannot deadlock with a statement of the serving release; a delete of the
+  serving release (a retirement, a purge) that meets a row of the running batch waits for that one batch, about a
+  second. A row that was passed over is gone when its deletion commits; if the deletion is rolled back the row has no
+  list, and the next run lists it. The script can be interrupted at any point and run again; what exists is passed
+  over. Several sessions can share step 3: `-v from=<uuid> -v until=<uuid>` confines a run to the search rows with
+  `from < id < until`, and such a run ends after step 3 (`range-complete`, with
+  `BUILD036.range.search_rows_without_list`: how many search rows of its range have no list); a last run without them
+  does the rest. The index build of step 5 waits, as every concurrent build, for the transactions that have written
+  the table.
+- **When it stops, and what to do then.** A run that ends otherwise than `built` or `range-complete` has written no
+  ledger row; after the remedy the same command is run again and goes on where it stopped.
+  - `refused-another-role`: run it as the owner (the printed `BUILD036.as_owner` line). `refused-invalid-range`:
+    `from` and `until` must be UUIDs. `refused-missing-tables`: the session's schema is not the service's.
+    `refused-another-server`, `refused-another-probe`: this database host is not the tested one; do not upgrade, and
+    ask for a decision. Nothing was made in any of these cases.
+  - `canceling statement due to lock timeout` in step 2 (no result line): a transaction of the service held the table
+    for more than 5 s; nothing of that statement was done. Run the script again.
+  - A failed batch (an error `build-036: a batch of word lists failed`, no result line): a chunk whose stored JSON has
+    no `text` or `summary` string, or `tags` that are no array, has no list. The error names the ids of such search
+    rows of that batch and nothing else; every earlier batch stays committed. What is done with such a row is a
+    decision of its own; once the row is repaired or removed, run the script again.
+  - `check-failed`: the three counts are printed. Search rows without a list are rows that were passed over while a
+    deletion that was then rolled back was in flight: run the script again. An index that is not valid was left by an
+    interrupted build, and a start refuses it too: `DROP INDEX CONCURRENTLY ch_search_words_fts;` and the script again.
 - **Locks of step 2.** The script runs the migration file under `lock_timeout` 5 s, each statement in its own
   transaction. `ALTER TABLE ch_revision_info ADD COLUMN words` takes ACCESS EXCLUSIVE on `ch_revision_info` and waits
   for every open transaction that has read or written the table; while it waits, at most 5 s, every statement of the
@@ -623,10 +646,11 @@ below).
   previous release must not serve beside it.
 - **Cost.** From step 2 on, the release that serves pays for the list of every search row it inserts: about 0.8 to
   0.95 ms a row on the test host, so about 0.4 to 0.6 s for a statement of 500 search rows. Estimates for an archive
-  of 5.8 million search rows, from measurements on a loaded test host and not on production: 1.4 to 1.9 hours of one
-  session's CPU for step 3 (less wall time with several sessions over ranges), 3 to 4 minutes for the index, about
-  18 GB of disk and write-ahead log of the same order while it runs. The time to read the chunk values from disk was
-  not measured.
+  of 5.8 million search rows, from measurements on a loaded test host and not on production: 3 to 4 minutes for the
+  index, about 18 GB of disk and write-ahead log of the same order while it runs (step 3's duration: "How long"
+  above). A batch's row locks write each listed search row's page once more: besides the lists' own write-ahead log
+  expect up to the search table's heap again (3.9 GB) in page images per checkpoint interval; an estimate, not
+  measured.
 - **Rollback.** The previous release starts and serves on a database with these objects without any script; the
   triggers keep the lists complete meanwhile, and this release starts again afterwards. To remove the objects, stop
   the server and run `chronicle/scripts/down-036-search-words.sql` as the tables' owner (read-only preflight, then

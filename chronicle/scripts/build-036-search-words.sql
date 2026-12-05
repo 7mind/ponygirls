@@ -10,27 +10,39 @@
 --   psql -X -q -v ON_ERROR_STOP=1 -v from=<uuid> -v until=<uuid> -f …    (only the lists of the search rows with from < id < until)
 -- It works in the schema where its session makes relations (current_schema()), as a start does.
 --
--- Steps. (1) A preflight that reads only and creates nothing: the role, the server (PostgreSQL 18, Unicode 16.0), the
--- counts of search rows, lists and sources, and the probe: a digest of the word lists of every scalar value, which must
--- be the one the tests hold (WordRulePostgresTest); a database whose parser or Unicode tables give another digest is
--- refused. (2) The objects: migrations/036_search_words.sql, the file a start runs, under lock_timeout 5 s; a
--- statement that does not get its lock in time fails and has changed nothing, and the script is run again. (3) The
--- lists of the search rows that have none, 2,000 rows a batch in id order, each batch committed. A batch that fails
--- foreign_key_violation (the serving release retired a search row the batch had selected) is run again, at most 5 times
--- in a row. A batch that fails for another reason stops the script: the error names the ids, and nothing but the ids,
--- of the batch's search rows whose chunk is outside the functions' domain (no text or summary string, or tags that are
--- no array); every earlier batch stays committed. (4) The metadata lists of the head revisions that have none. (5) The
--- index ch_search_words_fts, built concurrently. (6) The final check (no search row without a list, no head without
--- metadata lists, the index valid) and only then the ledger row 36.
+-- Steps. (1) A preflight that reads only and creates nothing: the range, the role, the server (PostgreSQL 18, Unicode
+-- 16.0), the counts of search rows, lists and sources, and the probe: a digest of the word lists of every scalar value,
+-- which must be the one the tests hold (WordRulePostgresTest); a database whose parser or Unicode tables give another
+-- digest is refused. (2) The objects: migrations/036_search_words.sql, the file a start runs, under lock_timeout 5 s.
+-- (3) The lists of the search rows that have none, 200 rows a batch in id order, each batch committed. A batch locks
+-- the search rows it lists (FOR KEY SHARE) and passes over a row that another transaction holds locked (SKIP LOCKED: a
+-- row the serving release is deleting): it never waits for a row lock while it holds one, so it can form no deadlock
+-- with a statement of the serving release, and every row it lists stays until its commit. A delete of the serving
+-- release that meets a row of the running batch waits until that batch commits, about a second. (4) The metadata lists
+-- of the head revisions that have none. (5) The index ch_search_words_fts, built concurrently; like every concurrent
+-- build it waits for the transactions that have written the table. (6) The final check (no search row without a list,
+-- no head without metadata lists, the index valid) and only then the ledger row 36.
 --
 -- It only inserts into ch_search_words, sets the `words` of head rows of ch_revision_info that have none, and creates
--- objects. It can be interrupted at any point and run again: what exists is passed over. An interrupted index build
--- leaves an invalid index, which the final check reports: DROP INDEX CONCURRENTLY ch_search_words_fts; and the script
--- again. A run confined by `from` or `until` ends after step 3 with `BUILD036.result|range-complete`, so that several
--- sessions can share the lists; a run without them does the rest.
+-- objects. It can be interrupted at any point and run again: what exists is passed over. A run confined by `from` or
+-- `until` ends after step 3 with `BUILD036.result|range-complete`, so that several sessions can share the lists; a run
+-- without them does the rest.
 --
--- Prints `BUILD036.<key>|<value>` lines, which carry names, counts and ids and never stored text; the last line is
--- `BUILD036.result|<outcome>`. A refusal of the preflight happens before any object and exits 3.
+-- Where it stops, and what then. A refusal of the preflight happens before any object, prints
+-- `BUILD036.result|refused-…` and exits 3. A statement of step 2 that does not get its lock in time fails and has
+-- changed nothing; a batch that fails, as one does whose chunk is outside the functions' domain (no text or summary
+-- string, or tags that are no array), ends with an error that carries its SQLSTATE and message and names the ids, and
+-- nothing but the ids, of such search rows of that batch, every earlier batch committed: in both cases psql exits 3
+-- at the error and no `BUILD036.result` line is printed. A search
+-- row that was passed over while its deletion was in flight has no list if that deletion is rolled back: a confined run
+-- prints how many search rows of its range have no list (`BUILD036.range.search_rows_without_list`), and the final
+-- check of an unconfined run finds them and ends with `BUILD036.result|check-failed` (exit 3) without the ledger row;
+-- the next run lists them. An interrupted index build leaves an invalid index, which the final check reports the same
+-- way: DROP INDEX CONCURRENTLY ch_search_words_fts; and the script again.
+--
+-- Prints `BUILD036.<key>|<value>` lines, which carry names, counts and ids and never stored text. A run that reaches
+-- its end or a refusal prints `BUILD036.result|<outcome>` as its last line: `built` (ledger row 36 written),
+-- `range-complete`, `check-failed` or `refused-…`.
 -- Tested by chronicle/server/src/test/scala/chronicle/SearchWordsMigrationTest.scala.
 \set ON_ERROR_STOP on
 \pset pager off
@@ -41,8 +53,7 @@
 -- C.UTF-8 (the specification's R14; the probe below is that statement with the functions' bodies written out, since
 -- no function exists yet).
 \set probe_expected 67d02b745ee69cac686c8bf425812dfd
-\set batch_rows 2000
-\set batch_repetitions 5
+\set batch_rows 200
 \set b_confined false
 \if :{?from}
 \set b_confined true
@@ -62,6 +73,12 @@ SET statement_timeout = 0;
 SET lock_timeout = 0;
 
 -- (1) The preflight.
+SELECT pg_input_is_valid(:'from', 'uuid') AND pg_input_is_valid(:'until', 'uuid') AS b_range \gset
+\if :b_range
+\else
+\echo BUILD036.result|refused-invalid-range
+DO $$ BEGIN RAISE EXCEPTION 'build-036 refused before any object: from and until are ids of search rows (uuid)'; END $$;
+\endif
 SELECT current_database() AS b_database, coalesce(current_schema()::text, '') AS b_schema, current_user AS b_user,
   coalesce((SELECT pg_get_userbyid(c.relowner)::text FROM pg_class c
     WHERE c.relname = 'ch_search_chunks' AND c.relkind = 'r' AND c.relnamespace = current_schema()::regnamespace), '') AS b_search_owner,
@@ -124,64 +141,56 @@ SELECT current_setting('lock_timeout') AS b_lock_timeout \gset
 SET lock_timeout = 0;
 \echo BUILD036.objects|present
 
--- (3) The lists of the search rows that have none. The foreign key's check locks each search row it found until the
--- batch commits; the batch takes no row lock of its own (a lock in its select would make a retirement wait for the
--- whole batch and could deadlock with one).
+-- (3) The lists of the search rows that have none. A batch locks the search rows it lists before it lists them and
+-- never waits for one: a row that another transaction holds locked (the serving release is deleting it) is passed over.
+-- So the foreign key's check of every list finds the batch's own lock, and a delete of the serving release that meets
+-- a row of the running batch waits until the batch commits. A row that was passed over lies behind the batches: gone
+-- if its deletion commits, and without a list if it is rolled back, which the counts below and the final check show.
 SELECT set_config('build036.from', :'from', false) IS NOT NULL AND set_config('build036.until', :'until', false) IS NOT NULL
-  AND set_config('build036.batch_rows', :'batch_rows', false) IS NOT NULL
-  AND set_config('build036.batch_repetitions', :'batch_repetitions', false) IS NOT NULL AS b_configured \gset
+  AND set_config('build036.batch_rows', :'batch_rows', false) IS NOT NULL AS b_configured \gset
 DO $$
 DECLARE
   batch_rows constant integer := current_setting('build036.batch_rows')::integer;
-  batch_repetitions constant integer := current_setting('build036.batch_repetitions')::integer;
   until_id constant uuid := current_setting('build036.until')::uuid;
   last_id uuid := current_setting('build036.from')::uuid;
   next_id uuid;
-  failures integer;
   batches bigint := 0;
-  repeated bigint := 0;
   outside text;
 BEGIN
   LOOP
-    failures := 0;
-    LOOP
-      BEGIN
-        WITH batch AS (SELECT s.id FROM ch_search_chunks s WHERE s.id > last_id AND s.id < until_id
-            AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id) ORDER BY s.id LIMIT batch_rows),
-        written AS (INSERT INTO ch_search_words(id,generation,session_id,revision,profile,ordinal,words)
-          SELECT s.id,s.generation,s.session_id,s.revision,s.profile,ch.ordinal,ch_passage_words(ch.value)
-          FROM batch b JOIN ch_search_chunks s ON s.id = b.id JOIN ch_chunks ch ON ch.id = s.id ON CONFLICT DO NOTHING)
-        SELECT id INTO next_id FROM batch ORDER BY id DESC LIMIT 1;
-        EXIT;
-      EXCEPTION
-        WHEN foreign_key_violation THEN
-          failures := failures + 1;
-          IF failures >= batch_repetitions THEN RAISE; END IF;
-          repeated := repeated + 1;
-          RAISE NOTICE 'build-036: a batch failed foreign_key_violation (a search row it had selected was retired meanwhile); it is run again (failure % of at most %)', failures, batch_repetitions;
-        WHEN OTHERS THEN
-          SELECT string_agg(b.id::text, ' ' ORDER BY b.id) INTO outside
-          FROM (SELECT s.id FROM ch_search_chunks s WHERE s.id > last_id AND s.id < until_id
-              AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id) ORDER BY s.id LIMIT batch_rows) b
-            JOIN ch_chunks ch ON ch.id = b.id
-          WHERE (jsonb_typeof(ch.value->'text') = 'string' AND jsonb_typeof(ch.value->'summary') = 'string'
-            AND (ch.value->'tags' IS NULL OR jsonb_typeof(ch.value->'tags') = 'array')) IS NOT TRUE;
-          RAISE EXCEPTION 'build-036: a batch of word lists failed (%: %); search rows of this batch whose chunk is outside the domain: %',
-            SQLSTATE, SQLERRM, coalesce(outside, 'none') USING ERRCODE = SQLSTATE;
-      END;
-    END LOOP;
+    BEGIN
+      WITH batch AS (SELECT s.id FROM ch_search_chunks s WHERE s.id > last_id AND s.id < until_id
+          AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id) ORDER BY s.id LIMIT batch_rows
+          FOR KEY SHARE OF s SKIP LOCKED),
+      written AS (INSERT INTO ch_search_words(id,generation,session_id,revision,profile,ordinal,words)
+        SELECT s.id,s.generation,s.session_id,s.revision,s.profile,ch.ordinal,ch_passage_words(ch.value)
+        FROM batch b JOIN ch_search_chunks s ON s.id = b.id JOIN ch_chunks ch ON ch.id = s.id ON CONFLICT DO NOTHING)
+      SELECT id INTO next_id FROM batch ORDER BY id DESC LIMIT 1;
+    EXCEPTION WHEN OTHERS THEN
+      SELECT string_agg(b.id::text, ' ' ORDER BY b.id) INTO outside
+      FROM (SELECT s.id FROM ch_search_chunks s WHERE s.id > last_id AND s.id < until_id
+          AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id) ORDER BY s.id LIMIT batch_rows
+          FOR KEY SHARE OF s SKIP LOCKED) b
+        JOIN ch_chunks ch ON ch.id = b.id
+      WHERE (jsonb_typeof(ch.value->'text') = 'string' AND jsonb_typeof(ch.value->'summary') = 'string'
+        AND (ch.value->'tags' IS NULL OR jsonb_typeof(ch.value->'tags') = 'array')) IS NOT TRUE;
+      RAISE EXCEPTION 'build-036: a batch of word lists failed (%: %); search rows of this batch whose chunk is outside the domain: %',
+        SQLSTATE, SQLERRM, coalesce(outside, 'none') USING ERRCODE = SQLSTATE;
+    END;
     EXIT WHEN next_id IS NULL;
     last_id := next_id;
     batches := batches + 1;
     COMMIT;
   END LOOP;
-  PERFORM set_config('build036.batches', batches::text, false), set_config('build036.repeated', repeated::text, false);
+  PERFORM set_config('build036.batches', batches::text, false);
 END;
 $$;
-SELECT current_setting('build036.batches') AS b_batches, current_setting('build036.repeated') AS b_repeated \gset
+SELECT current_setting('build036.batches') AS b_batches \gset
 \echo BUILD036.batches|:b_batches
-\echo BUILD036.batches.repeated|:b_repeated
 \if :b_confined
+SELECT count(*) AS b_range_without FROM ch_search_chunks s WHERE s.id > :'from'::uuid AND s.id < :'until'::uuid
+  AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id) \gset
+\echo BUILD036.range.search_rows_without_list|:b_range_without
 \echo BUILD036.result|range-complete
 \quit
 \endif
