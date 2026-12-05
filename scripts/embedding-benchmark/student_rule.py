@@ -190,6 +190,13 @@ def clusters_of(data, student, scan):
     return out
 
 
+def queries_held_by_a_passage(student, run):
+    """The ids of the run's queries whose folded text a training passage holds (student_audit.py queries, A2); None
+    when the audit was not made."""
+    path = os.path.join(student, "runs", run, "results", "audit-queries.jsonl")
+    return {line["id"] for line in store.read_lines(path) if line["passages"]} if os.path.exists(path) else None
+
+
 def per_query_of(run):
     """{slice: {query id: line of results/per-query.jsonl}} of a measured run."""
     out = {}
@@ -280,9 +287,12 @@ def read(arguments):
         if not os.path.exists(graded_record) or not store.read_json(graded_record)["holds"]:
             raise SystemExit("withheld: run %s has no record that every pair is graded (A7)" % run)
     clusters = clusters_of(data, student, arguments.scan)
+    held_by_a_passage = queries_held_by_a_passage(student, arguments.run)
+    primary_lines = [line for name in ("R", "T") for line in per_query_of(whole).get(name, {}).values()]
     out = {"written_at": utc_now(), "run": arguments.run, "reserved_run": arguments.reserved, "judge": arguments.judge,
            "judge_model": store.read_json(os.path.join(view, "identity.json")), "baseline": benchmark_eval.BASELINE, "models": {},
-           "bootstrap": {"resamples": benchmark_eval.BOOTSTRAP_RESAMPLES, "seed": benchmark_eval.BOOTSTRAP_SEED}}
+           "bootstrap": {"resamples": benchmark_eval.BOOTSTRAP_RESAMPLES, "seed": benchmark_eval.BOOTSTRAP_SEED},
+           "scored_queries_of_R_and_T_whose_text_a_training_passage_holds": None if held_by_a_passage is None else sum(1 for line in primary_lines if line["id"] in held_by_a_passage)}
     arms = []
     for model in arguments.models.split(","):
         out["models"][model] = {}
@@ -292,6 +302,10 @@ def read(arguments):
             for label, run in (("whole_corpus", whole), ("reserved", reserved_run)):
                 synthetic = {query["id"]: query["target_group"] for query in store.read_lines(os.path.join(run, "queries", "S.jsonl"))}
                 figures[label] = measured(run, arm, clusters, synthetic)
+            if figures["whole_corpus"] is not None and held_by_a_passage is not None:
+                # A2, beside the rule's figure and never in its place: the primary measure without the queries whose
+                # folded text a training passage holds.
+                figures["primary_without_the_queries_a_training_passage_holds"] = subset(primary_lines, "ndcg", arm, benchmark_eval.BASELINE, clusters, lambda line: line["id"] not in held_by_a_passage)
             out["models"][model][str(width)] = figures
             if figures["whole_corpus"] is not None:
                 arms.append(arm)
@@ -310,8 +324,7 @@ def final(arguments):
             raise SystemExit("withheld: run %s has no record that every pair is graded (A7)" % run)
     meta = {line["id"]: line for line in store.read_lines(arguments.meta or os.path.join(whole, "queries", "meta.jsonl"))}
     clusters = {query_id: line["cluster"] for query_id, line in meta.items()}
-    audit_path = os.path.join(student, "runs", arguments.run, "results", "audit-queries.jsonl")
-    held_by_a_passage = {line["id"] for line in store.read_lines(audit_path) if line["passages"]} if os.path.exists(audit_path) else None
+    held_by_a_passage = queries_held_by_a_passage(student, arguments.run)
     lines = [line for name in ("R", "T") for line in per_query_of(whole).get(name, {}).values()]
     apart = [("Chronicle's queries", lambda line: line["slice"] == "R"), ("Haystack's queries", lambda line: line["slice"] == "T"),
              *((cohort, lambda line, cohort=cohort: meta[line["id"]]["cohort"] == cohort) for cohort in sorted({line["cohort"] for line in meta.values()}))]
