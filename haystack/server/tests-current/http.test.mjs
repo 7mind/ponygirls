@@ -162,22 +162,23 @@ describe('current Scala HTTP/auth/domain',()=>{
    });
    const bot={token:g.tokens.bot};
    // By the provider's vectors the titles are the first, second and third nearest to the query "harbour"; only the first holds the word.
-   for(const [id,title] of [['one','harbour pilot'],['two','quay notes'],['three','lighthouse keeper']])assert.equal((await g.put('near:'+id,document({title}))).status,200);
-   const scored=result=>result.records.map(record=>[record.summary.key,record.score]);
+   const One=['near:one','harbour pilot'];const Two=['near:two','quay notes'];const Three=['near:three','lighthouse keeper'];
+   for(const [key,title] of [One,Two,Three])assert.equal((await g.put(key,document({title}))).status,200);
+   const scored=result=>result.records.map(record=>[record.summary.key,record.summary.title,record.score]);
    const said=result=>[result.mode,result.defaulted,result.fallbackReason,result.relevanceOrdered,result.total,result.nearestPerText,result.pending];
    let semantic;for(const end=Date.now()+PublicationMs;Date.now()<end;){semantic=await found(await find(g,bot,'mode:semantic harbour',20,undefined,Newest,true,false));if(semantic.pending===0n&&semantic.records.length===3)break;await sleep(50);}
-   assert.deepEqual([scored(semantic),said(semantic),semantic.cursor],[[['near:one',Rank1],['near:two',Rank2],['near:three',Rank3]],[api.RetrievalMode.Semantic,false,undefined,true,3n,100,0n],undefined]);
+   assert.deepEqual([scored(semantic),said(semantic),semantic.cursor],[[[...One,Rank1],[...Two,Rank2],[...Three,Rank3]],[api.RetrievalMode.Semantic,false,undefined,true,3n,100,0n],undefined]);
    const title=(kind,text,marks)=>new api.FindEvidence(kind,'title','/title',1,text,false,false,marks);
    const hybrid=await found(await find(g,bot,'harbour',2,undefined,Newest,true,true));
-   assert.deepEqual(hybrid.records.map(record=>[record.summary.key,record.score,record.description,record.evidence]),[
-    ['near:one',TwiceRank1,new api.FindDescription('d',false),[title(api.FindEvidenceKind.Words,'harbour pilot',[new api.FindMark(0,7)]),title(api.FindEvidenceKind.Meaning,'harbour pilot',[])]],
-    ['near:two',Rank2,new api.FindDescription('d',false),[title(api.FindEvidenceKind.Meaning,'quay notes',[])]]]);
+   assert.deepEqual(hybrid.records.map(record=>[record.summary.key,record.summary.title,record.score,record.description,record.evidence]),[
+    [...One,TwiceRank1,new api.FindDescription('d',false),[title(api.FindEvidenceKind.Words,'harbour pilot',[new api.FindMark(0,7)]),title(api.FindEvidenceKind.Meaning,'harbour pilot',[])]],
+    [...Two,Rank2,new api.FindDescription('d',false),[title(api.FindEvidenceKind.Meaning,'quay notes',[])]]]);
    assert.deepEqual(said(hybrid),[api.RetrievalMode.Hybrid,true,undefined,true,3n,100,0n]);
    const next=await found(await find(g,bot,'harbour',2,hybrid.cursor,Newest,true,true));
-   assert.deepEqual([scored(next),said(next),next.cursor],[[['near:three',Rank3]],[api.RetrievalMode.Hybrid,true,undefined,true,3n,100,0n],undefined]);
+   assert.deepEqual([scored(next),said(next),next.cursor],[[[...Three,Rank3]],[api.RetrievalMode.Hybrid,true,undefined,true,3n,100,0n],undefined]);
    outage=true;
    const fallback=await found(await find(g,bot,'harbour',2,undefined,Newest,true,false));
-   assert.deepEqual([scored(fallback),said(fallback)],[[['near:one',Rank1]],[api.RetrievalMode.Lexical,true,EmbeddingFailed,true,1n,undefined,0n]]);
+   assert.deepEqual([scored(fallback),said(fallback)],[[[...One,Rank1]],[api.RetrievalMode.Lexical,true,EmbeddingFailed,true,1n,undefined,0n]]);
    assert.equal((await fault(await find(g,bot,'mode:hybrid harbour',2,undefined,Newest,true,false),503,'unavailable')).message,EmbeddingFailed);
    assert.equal((await fault(await find(g,bot,'harbour',2,hybrid.cursor,Newest,true,true),503,'unavailable')).message,EmbeddingFailed);
   }finally{await g?.stop();await new Promise(resolve=>provider.close(resolve));}
