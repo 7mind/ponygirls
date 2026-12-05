@@ -1,0 +1,841 @@
+# Haystack unified search (`find`): specification (2026-12-05)
+
+Status: specification of unit HS of the campaign "Search unification". Inputs: the plan
+`docs/drafts/20261204-1930-search-unification.md` (approved by the owner, decisions D1 to D10), the coordinator's
+contract `.local/search-unification-20261204/campaign/haystack-contract.md` of the main checkout, and the coordinator's
+rulings of 2026-12-05 on four questions and seven choices of this unit. No production code and no test was written or
+run for it. Base commit `7a5ecf493`.
+
+The implementing units (section 15) follow this document. Normative sentences say "must" and are numbered `R<n>`.
+Contract statements are cited as `c5.2`. Labels: **[C file]** read in the code at the base commit, in the file named
+(paths without a prefix are under `haystack/server/src/main/scala/haystack/`); **[I]** inferred from what was read, not
+run; **[S part]** can only be settled by running, and the named part settles it with a test.
+
+## 1. Summary and scope
+
+- One new, additive HTTP operation for the dashboard, `POST /api/v1/find`. It evaluates one query string that carries
+  attribute terms, search text and the mode, and serves the list and the cards (c1.1).
+- The language is the Browse language plus one directive, `mode:lexical|semantic|hybrid`.
+- The positive text atoms of one `And` node are one *search text*. A record matches it by its words (Browse's rule), by
+  being among the 100 records nearest in meaning that satisfy the text's *context*, or by either (hybrid, the default).
+- Order is by relevance (exact decimal scores) or by a column; cursors continue either.
+- The server chooses the default mode and declares a fallback; an explicit mode is served or refused.
+- One answer is read at one state of the store, on all three stores.
+- `search`, `retrieve`, `capabilities`, the CLI and the MCP tools stay as they are (section 12). Nothing in
+  `shared/retrieval-*` changes. Records, revisions, the index, its projection and the indexing preferences are not
+  changed, and nothing is indexed again (c1.2 to c1.4).
+
+## 2. Language
+
+**What exists.** The grammar and limits are those of `haystack/docs/query.md` §1. A word token runs to the next of
+space, tab, line break, `(`, `)`, `"`, `[`, `]`, `,`, `=`, `<`, `>`, `!`; a colon does not end it **[C
+`query/Parser.scala`, `Lexer.lex`]**. So `mode:lexical` is one token and `mode:"lexical"` is the token `mode:` followed
+by a quoted token. A word token with a colon is an attribute by the text before its first colon, compared without
+case; an unknown one fails `unknown attribute '<name>'` with the token's span, and the first diagnostic ends the parse
+**[C `Parser.scala`, `atom`, `fail`]**. That is what `mode:` gets today.
+
+**R1 (c2.1, as ruled on 2026-12-05).** A *directive* is one word token `mode:<value>` whose name is `mode` and whose
+value is `lexical`, `semantic` or `hybrid`, both compared without case, the value unquoted and in the same token. It
+must stand at the top level: the query's top-level expression has no `OR`, and the directive is an operand of that
+conjunction, not inside parentheses and not under `NOT` or `-`. A query has at most one.
+`(type:fact OR type:decision) deploy mode:lexical` is valid; `type:fact OR mode:lexical deploy` is not.
+
+**R2 (c2.2).** Each violation is one `invalid-query` diagnostic with a half-open UTF-16 span. The parser decides them
+in one pass from left to right, and the first diagnostic of any kind ends the parse, as today.
+
+| | Text | Span | When |
+|---|---|---|---|
+| D1 | `mode must be lexical, semantic, or hybrid` | the value; the token when nothing follows its colon | at a `mode:` token whose value is none of the three: `mode:fast`, `mode:`, `mode: lexical`, `mode:"lexical"` |
+| D2 | `mode directive must be at the top level of the query` | the directive's token | at a directive inside parentheses, under `NOT` or `-`, or after a top-level `OR`; at the first top-level `OR` when a directive was read before it |
+| D3 | `mode directive given twice` | the second directive's token | at a second valid, well-placed directive |
+| D4 | `mode directive is not part of the search language; it belongs to find` | the token | in the language of `search` (R4), at every `mode:` token |
+
+At one token the checks run in the order D1, D2, D3. `"mode:lexical"` in quotes is a phrase and `mode` without a
+colon is a word, by the lexer as it is.
+
+**R3 (c2.3).** The directive is not a predicate and not a node: it does not count towards the 128 nodes, and the
+conjunction it stands in is built from its other operands (none: the query browses everything, as the empty query;
+one: that operand). The token counts towards the 512 tokens.
+
+**R4 (c2.4).** `search` (HTTP, CLI, MCP) refuses the directive with D4. Every other query is read by `search` exactly
+as today, with the same diagnostics and spans; the span of D4 is the span today's `unknown attribute 'mode'` has.
+
+**R5 (c2.5).** `analyze` reads the unified language: it accepts a valid directive and reports D1 to D3. It does not
+report the bounds of R17, which depend on the mode that answers. `complete` offers `mode:` among the fields:
+`Search.Builtins` gains `"mode:"` as its last entry, after `NOT` (ruled on 2026-12-05). For a fragment whose field is
+`mode` it offers `mode:hybrid`, `mode:lexical`, `mode:semantic`, all three whatever follows the colon, as `type:` offers
+every value **[C `query/Search.scala`, `completeChoices`: only tag values are filtered by the typed prefix]**.
+`completeChoices` supplies the three; no store is asked.
+
+*What R5 changes for the CLI and the tests.* `haystack analyze 'mode:lexical x'` prints `Query: valid` where it prints
+`Query: invalid` and `UTF16 0..12: unknown attribute 'mode'` today **[C `haystack/cli/src/human.ts`]**. `haystack
+complete m` and `mo` gain `mode:`, `complete mode:` gains the three values. With an empty fragment the 20 offered are
+today's 20: `Builtins` has 21 entries and `completeChoices` takes 20, so `NOT` is cut today and `mode:` after it **[C
+`Search.scala`]**. `haystack search 'mode:lexical x'` keeps its code and span; the CLI prints no diagnostic text of a
+failure **[C `haystack/cli/src/client.ts`]**. No test pins an output that changes: the suites compare `complete`
+with `Search.complete` or ask for single members (`SearchTest`, `ReviewedQueryContract`, `tests-current/http.test.mjs`,
+`web/tests-browser/browse.mjs`: `["type:", "tag:", "tags:"]` for `t`) **[C those files]**.
+
+## 3. Search texts
+
+Defined on the parsed expression after the archive default (`Query.applyArchiveDefault` **[C `query/Model.scala`]**:
+without an archive selector the expression becomes `And[expression, Not(status:archived)]`).
+
+**R6 (c3.1 to c3.4).** A node is *positive* when it lies under no `Not`. A *text atom* is a `Text` or `Phrase` node.
+- The positive text atoms that are direct children of one `And` node, in source order, are one *search text*,
+  whatever stands between them. A positive text atom that is the whole expression or a direct child of an `Or` is a
+  search text of one atom.
+- A text atom under a `Not` is a *negated atom* (also under two).
+- Search texts are numbered from 0 in the source order of their first atoms.
+- The *embedding text* of a search text is its atoms joined by one space: for a `Text` atom the token as typed
+  (`query.substring(span.start, span.end)`), for a `Phrase` atom the decoded string without its quotes.
+
+The rule is on the tree. Parentheses around one operand leave no node **[C `Parser.scala`, `unary`]**, so
+`(deploy) failed` is one search text.
+
+| Query | Tree after the archive default | Search texts |
+|---|---|---|
+| `deploy type:fact failed` | `And[And[Text(deploy), Pred(type:fact), Text(failed)], Not(status:archived)]` | T0 `deploy failed` |
+| `(rollback deploy) OR "flake lock"` | `And[Or[And[Text(rollback), Text(deploy)], Phrase(flake lock)], Not(status:archived)]` | T0 `rollback deploy`, T1 `flake lock` |
+| `deploy -draft` | `And[And[Text(deploy), Not(Text(draft))], Not(status:archived)]` | T0 `deploy`; `draft` is negated |
+| `deploy (failed OR tag:ops) archived:all` | `And[Text(deploy), Or[Text(failed), Pred(tag:ops)], Pred(archived:all)]` | T0 `deploy`, T1 `failed` |
+| `rollback of a failed deploy` | `And[And[Text × 5], Not(status:archived)]` | T0, the whole sentence |
+
+## 4. Matching
+
+For a record `r` (its current revision), a search text `T` and the mode that answers (section 7):
+
+**R7 (c4.1).** `lex(T, r)` holds when every atom of `T` matches `r` by Browse's rule: a `Text` atom when all its words
+are words of the record, a `Phrase` atom when its words stand side by side in one segment, and neither while the
+record's creator or the author of its current revision does not allow indexing **[C `query/Evaluator.scala`;
+`storage/postgres/PostgresSearch.scala`, `content`]**.
+
+**R8 (c4.2, c4.3).** `sem(T, r)` holds when `r` is in the nearest set `N(T)` (section 5). A search text matches by
+`lex` in lexical mode, by `sem` in semantic mode and by `lex OR sem` in hybrid mode. A negated atom is evaluated by
+Browse's rule in every mode.
+
+**R9 (c4.4).** Predicates, `AND`, `OR`, `NOT`, groups and the archive default keep their meaning in every mode.
+Consequence, which a test pins: in lexical mode the selected records are those `search` selects for the same query
+without the directive.
+
+## 5. Nearest sets
+
+**R10 (c5.1).** The *context* of a search text `T` is every subtree that is conjoined with `T` and holds no positive
+text atom: of `T`'s own `And` node and of every `And` node above it, each child that is not on the path to `T` and
+holds no positive text atom. It may hold negated atoms. Children of an `Or` are never taken. In the table of section 3:
+T0 of row 1 has `{type:fact, NOT status:archived}`; both texts of row 2 `{NOT status:archived}`; T0 of row 3
+`{NOT draft, NOT status:archived}`; both texts of row 4 `{archived:all}` (the `Or` and `deploy` hold positive atoms).
+
+**R11 (c5.2).** `N(T)` is defined by this reading, which every store must follow (`bounds` is `FindBounds`, R37;
+production: 100 nearest, pages of 100):
+
+```text
+offset = 0; kept = []; seen = {}
+repeat
+  page  = index.search(RetrievalQuery(Principals.one("authenticated"), embeddingText(T), Semantic, filters(T),
+            includeArchived, offset, bounds.nearestPage, now), Some(vector(T)))
+  fresh = the hits of page whose record was not seen, in the page's order;  seen += fresh
+  kept ++= those of fresh whose current revision satisfies every subtree of context(T)
+  offset += page.hits.size
+until kept.size >= bounds.nearestPerText or page.hits.size < bounds.nearestPage or offset >= page.total
+N(T) = the first bounds.nearestPerText of kept; rank(r) = position in N(T), from 1; pending(T) = pending of the first page
+```
+
+The index orders a semantic page by the distance of a record's nearest chunk and then by its order of ids, finds a
+record once, and counts in `total` the records among its candidates **[C `shared/retrieval-core/…/RetrievalUnit.scala`,
+`RetrievalReads.search`, "Order"]**. A hit's id is the record's qualified key and its version is
+`<revision>/<policy id>` **[C `retrieval/HaystackRetrieval.scala`, `ProjectionPolicy.project`]**. A hit whose id is no
+qualified key or whose version names no revision must fail the answer as `Fault("unavailable", "invalid published
+projection identity")`, the text `Wire.retrieved` has **[C `http/Wire.scala`]**. The context is evaluated on the
+record's current revision although the hit can be of an earlier, published one; negated atoms by Browse's rule.
+
+**R12 (c5.4, confirmed with two additions).** `filters(T)` are the equality filters of the context members that are
+themselves a `project:`, `type:`, `status:`, `importance:` or `human-attention:` predicate (the five attributes the
+projection holds **[C `HaystackRetrieval.scala`]**), each once, in source order, at most `RetrievalUnit.MaxFilters`
+(64); the index refuses more as `invalid` **[C `RetrievalUnit.scala`]**, and the context check covers the rest.
+`includeArchived` is `Query.hasArchiveSelector` of the query. A record met twice is ignored the second time: within
+one state an exact scan cannot repeat one, an approximate one may (open point O3). A query whose context the filters
+and the archive flag express fully costs one page a search text; any other at most `total / nearestPage` pages, 10 in
+production.
+
+**R13 (c5.3).** At most the index's semantic window, `CandidatePolicy.rankingLimit(Semantic)` = 1000 records, is
+considered for one search text **[C `shared/retrieval-core/…/Retrieval.scala`]**: `total` never exceeds it, so the
+reading never asks beyond it. Where more indexed records are in the filters' scope, `N(T)` is chosen among the 1000
+nearest and can hold fewer than 100 although more would qualify. On PostgreSQL the window is exact up to 20 000
+published chunks and approximate above (`SemanticScan.Adaptive`, **[C `storage/postgres/PostgresStorage.scala`,
+`shared/retrieval-postgres/…/PostgresRetrieval.scala`]**). `query.md` must say both; the answer has no member for it.
+
+**R14 (c5.5).** `pending` of the answer is the largest `pending(T)` of the query's search texts, and 0 when no nearest
+set was read.
+
+**R15.** One query vector is computed for each distinct embedding text, in the source order of first occurrence, one
+call of `EmbeddingClient.query` after the other, through `QueryVector(embedding, Semantic, text)` **[C
+`shared/model-http/…/QueryVector.scala`, `ModelHttp.scala`: one text a call, an admission queue that refuses when
+full]**, before the unit of work opens.
+
+**R16 (weight and cost of a page, c5.4).** A page carries each hit's chunk text, at most `retrieval.maxChunkBytes`
+bytes a hit (production 8 192). PostgreSQL and the in-memory index bound nothing here. On ClickHouse one answer of the
+engine is bounded at 64 MiB and a control character travels as six bytes **[C `shared/retrieval-clickhouse/README.md`
+"One answer is bounded"; `blabber/README.md` "a page of a search"]**: a page of 100 hits fits whatever the text while
+`maxChunkBytes` is at most 111 848, and with production's policy is at most 4.7 MiB **[I]** (open point O4). A
+semantic statement of the ClickHouse index over 1 050 published records took about 100 ms **[C that README]**; a find
+on ClickHouse also reads every current item, as `search` does **[C `haystack/server/README.md` "The exact search"]**.
+The cost of a find on PostgreSQL and on ClickHouse is to be measured **[S H1b, H1c]**.
+
+**R17 (c5.6).** When the mode that answers is semantic or hybrid, a query must have at most `MaxSemanticTexts` = 8
+search texts and each embedding text at most `RetrievalUnit.MaxQueryLength` = 2048 UTF-16 units. Beyond either the
+answer is `invalid-query`, decided before a model is called:
+
+| | Text | Span |
+|---|---|---|
+| D5 | `a semantic or hybrid query has at most 8 search texts; use mode:lexical for more` | the first atom of the ninth search text |
+| D6 | `a search text of a semantic or hybrid query has at most 2048 characters; use mode:lexical for a longer one` | from the first atom of that search text to its last |
+
+In lexical mode, and for a query that falls back to lexical mode because the server offers no hybrid, neither applies.
+A query text holds no U+0000 and no unpaired surrogate: the envelope decoder refuses both **[C `http/Wire.scala`,
+`shared/lossless-json/…/LosslessJson.scala`]**, so the index's refusal of such a text cannot be reached.
+
+## 6. Order, score, total, cursors
+
+**R18 (c6.1).** The request carries a column order (`sort`: field and direction, validated as `search`'s by
+`Search.validateSort`) and `preferRelevance`. The answer is in relevance order exactly when `preferRelevance` is set
+and the query has at least one search text; otherwise in the column order. `relevanceOrdered` says which.
+
+**R19 (c6.2, c6.3).** A contribution is `1 / (CandidatePolicy.reciprocalRankConstant + rank)` rounded half-even to
+`Score.Scale` = 30 fractional digits, computed by the application as a decimal. `lex(T, r)` contributes the value of
+rank 1 (1/61) in lexical and hybrid mode; membership in `N(T)` contributes the value of `rank(r)` in semantic and hybrid
+mode. The score of a record is the exact sum over all search texts of the query. PostgreSQL receives the contributions
+as bound `numeric` values and only adds them. Pinned values: rank 1 `0.016393442622950819672131147541`, rank 2
+`0.016129032258064516129032258065`, rank 100 `0.006250000000000000000000000000`; words and rank 2 of one text
+`0.032522474881015335801163405606`.
+
+**R20 (c9.4).** In a relevance-ordered answer every record carries its score as text: the plain decimal with exactly 30
+fractional digits (`0.000000000000000000000000000000` for a record that matched no search text). In a column-ordered
+answer no record carries one.
+
+**R21 (c6.4).** Relevance order: score descending; then modification time, newest first; then key ascending, project
+and then item, each by its UTF-8 bytes (`Search.compareSearchText`).
+
+**R22 (c6.5).** `total` is present exactly in a relevance-ordered answer: the number of records the query selects, at
+the answer's state, whatever the page.
+
+**R23 (c6.7).** Column order selects by section 4 and orders and pages as `search` does: the same sort fields, the
+same tie-break by key **[C `query/Search.scala`, `compareSearchPositions`]**.
+
+**R24 (c6.6, exact format).** A cursor is the unpadded base64url form of the UTF-8 bytes of a JSON array of strings:
+
+```text
+column     ["haystack-find-v1", fingerprint, mode, reason, "column",    project, item, value]
+relevance  ["haystack-find-v1", fingerprint, mode, reason, "relevance", project, item, score, modifiedAt]
+```
+
+- `mode`: `lexical`, `semantic`, `hybrid`, or the empty string for a query without search text.
+- `reason`: empty, or `not-configured` or `embedding-failed` (`UnavailableReason.id`) when the page was a defaulted
+  lexical answer (R27).
+- `project`, `item`: the key of the page's last record. `value`: its primary sort value as `Search.searchPosition`
+  gives it. `score`: the text of R20. `modifiedAt`: `Instant.toString`.
+- `fingerprint`: lower-case hexadecimal SHA-256 of the UTF-8 bytes of the JSON array
+  `["haystack-find-v1", query, limit, sort.field, sort.direction, preferRelevance, kind, mode, reason]`, `limit` a
+  number, `preferRelevance` `true` or `false`, strings quoted as `Search.fingerprint` quotes them.
+
+**R25.** A cursor is `invalid-cursor` unless: it is non-empty, at most `Search.CursorMaxChars`, of the base64url
+alphabet and canonical; it decodes to an array of that kind's length, of strings; the version is equal; `kind` is the
+order the request gets by R18; `mode` and `reason` are possible for the query (R28); the fingerprint is equal; `project`
+and `item` are valid key components; `value` passes the checks `Search.decodeCursor` makes for the sort field; `score`
+matches `0\.[0-9]{30}`; `modifiedAt` is an instant as `Search.decodeCursor` accepts for `modified-at`. So a cursor binds
+the exact query text, the limit, the column order, the preference, the kind of order, the mode that answered and the
+reason. `evidence` is not bound. A cursor of `search` is refused, and `search` refuses these. The cursor is checked
+before a model is called or the store is read.
+
+**R26.** A relevance page holds the records after the cursor's position in the order of R21; a column page those after
+it in the column order. Pages are live views, as today: between two pages records and nearest sets can change, so a
+record can be missed or met twice. The answer has a cursor exactly when records follow the page at its state.
+
+## 7. Mode: default, fallback, refusal
+
+Applies when the query has at least one search text. Without one no mode is used, no model is called, the answer's
+`mode` is absent, `defaulted` is false, and a directive changes nothing (c7 preamble).
+
+**R27 (c7.1, c7.2, c7.4).**
+
+| Request | Server | Answer |
+|---|---|---|
+| directive `lexical` | | lexical; `defaulted` false |
+| directive `semantic` or `hybrid` | offers it (`HaystackRetrieval.modes` **[C]**) and the vectors arrive | that mode; `defaulted` false |
+| the same | does not offer it | 503 `unavailable`, `semantic retrieval is not configured; lexical-only capability` |
+| the same | a query embedding fails | 503 `unavailable`, `query embedding failed` |
+| no directive, no cursor | offers hybrid and the vectors arrive | hybrid; `defaulted` true |
+| the same | does not offer hybrid | lexical; `defaulted` true; `fallbackReason` the not-configured message |
+| the same | a query embedding fails | lexical; `defaulted` true; `fallbackReason` `query embedding failed` |
+
+The two messages are `UnavailableReason.text` **[C `shared/retrieval-core/…/Retrieval.scala`]**; a refusal is raised as
+`RetrievalError.unavailable(reason)`, which the routes answer as they answer `retrieve`'s **[C `http/Http.scala`,
+`failure`]**. Never provider text. An explicit mode is never replaced. The three clients that apply the default rule
+for `retrieve` keep doing it there.
+
+**R28 (c7.3).** A request with a cursor is answered in the cursor's mode, or refused as an explicit mode is; never
+substituted. The answer's `defaulted` is "the query has no directive", and its `fallbackReason` is the cursor's reason.
+The cursor is `invalid-cursor` when its mode is empty and the query has search text or the reverse; when the query has
+a directive of another mode; when the query has no directive and the mode is `semantic`; or when the reason is not
+empty although the mode is not `lexical` or the query has a directive, or empty although the mode is `lexical` and the
+query has none.
+
+**R29.** Order of the decisions: envelope (limit, sort); parse (D1 to D3); cursor (R25, R28); mode; bounds of R17 when
+the mode is semantic or hybrid; whether the server offers the mode; the vectors; the store.
+
+## 8. One state, preferences
+
+**R30 (c8.1).** Nearest sets, selection, order, `total`, `pending` and evidence of one answer must come from one state
+of the store: one unit of work that only reads, which holds the index's read view of the same store.
+
+| Store | How | Read |
+|---|---|---|
+| In memory | `MemoryRetrieval.read(view => …)`, the item rows read inside it: commits run inside `index.unit` and both take the index rows' lock, so no commit is in progress | **[C `storage/ItemRepository.scala` `MemoryItemRepository.unit`; `shared/retrieval-core/…/MemoryRetrieval.scala` `read`, `Rows.exclusive`]** |
+| PostgreSQL | one `database.transaction` whose first statement is `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`; the index through `PostgresRetrieval.reads(c)` on the same connection | the helper sets no isolation and runs no statement before the callback under its configured bounds **[C `shared/service-runtime/…/JdbcTransactionEngine.scala`, `run`, `limit`]**; `PostgresExport.open` does the same today **[C `storage/postgres/PostgresExport.scala`]**; the index's `search` takes no lock and its read-committed check is only in calls that write or hold a claim **[C `PostgresRetrieval.scala`, `lockedPreferenceEpoch`]** |
+| ClickHouse | one `engine.read`; the index through `ClickHouseRetrieval.reads(view)`; the preferences through the same view | every read of a unit is of the state at the head it opened at **[C `storage/clickhouse/ClickHouseStorage.scala`, `ClickHouseItemRepository.scala` `search`; `shared/retrieval-clickhouse/…/ClickHouseRetrieval.scala` `reads`]** |
+
+In memory an account transaction takes only its own lock, and the index asks a preference at each use: a preference
+that changes during a call can decide one part of the answer and not another, as the in-memory index already says of
+itself **[C `MemoryRetrieval.scala`]**. Tests only.
+
+Nothing is checked again at delivery (ruled on 2026-12-05; it supersedes the plan's sentence in §4.3). `retrieve` asks
+the index about each hit once more in a second unit of work **[C `HaystackRetrieval.scala`, `search`]**. Here that
+would be a later state than the answer's, and on ClickHouse it costs about 27 ms a hit **[C `haystack/server/README.md`
+"Measured through the routes"]**. The index applies scope and preferences in the statement that ranks, at the answer's
+state.
+
+**R31 (c8.2, as ruled on 2026-12-05).** By words, the record's creator and the author of its current revision decide
+(R7). By meaning, the index's rule decides, unchanged: a record is found through its publication while the creator and
+the author of the revision that publication was built from allow indexing, as `retrieve` today **[C
+`RetrievalUnit.scala` "Account-controlled indexing"; `docs/indexing-preferences.md`]**. So a record whose current
+author disallows can still be in a nearest set through an earlier revision, and its `Meaning` entry shows that
+revision. Attribute terms are never bound to a preference. No new mechanism.
+
+## 9. Evidence
+
+Requested by the request's `evidence`; computed for the records of the page only. Without it `evidence` is empty and
+`description` absent.
+
+**R32 (c9.1, as ruled on 2026-12-05: as written).** A record has at most two entries, in this order:
+- `Words`, when the mode is lexical or hybrid and `lex(T, r)` holds for some search text: for the first such `T` in
+  source order.
+- `Meaning`, when the mode is semantic or hybrid and `r` is in some `N(T)`: for the first such `T`.
+
+**R33 (`Words`).** The record's *segments* are, in this order: the title, the description, each tag, each string value
+of `fields` in the order of the stored text **[C `query/Text.scala`, `corpusSegments`; `DocumentCodec.decodeStored`]**.
+The entry is for the segment whose words (`Text.extractWords`) include the most distinct words of `T`'s atoms, the
+first such in that order. It names `field` and `pointer` as the projection names a chunk: `title` `/title`,
+`description` `/description`, `tags` `/tags/<index>`, `fields` with the RFC 6901 pointer under `fields` (empty when
+`fields` itself is the string) **[C `HaystackRetrieval.scala`]**. `revision` is the current revision. One tag is one
+segment: an entry for tags shows the one tag.
+
+**R34 (excerpt and marks, c9.2).** A *run* is a longest run of letters, digits and marks (`[\p{L}\p{N}\p{M}]+`) of the
+segment's string as stored. A run is *marked* when `Text.extractWords(run)` includes a word of `T`'s atoms. Let `m` be
+the start of the first marked run, 0 when none is marked (a word can match through a compatibility symbol that is no
+run). The excerpt starts at `max(0, m - Evidence.Lead)` with `Lead` = 60, one unit later when that splits a surrogate
+pair, and has at most `Evidence.Chars` = 240 UTF-16 units, one fewer when its end would split a pair. `cutBefore` says
+that the string begins before the excerpt, `cutAfter` that it goes on after it. `marks` are the parts of the marked
+runs inside the excerpt, as half-open UTF-16 ranges of the excerpt, ascending.
+
+**R35 (`Meaning`).** The entry is the chunk of the hit that put `r` into `N(T)`: `field` and `pointer` of the chunk's
+provenance (the empty string for a missing pointer), `revision` the revision in the hit's version, `excerpt` the first
+240 units of the chunk's text cut as in R34, `cutBefore` whether the chunk begins after its string's start (provenance
+`start` above 0), `cutAfter` whether the chunk's text goes on after the excerpt, no marks.
+
+**R36 (c9.3).** With `evidence` every record carries `description`: the first 240 units of its description, cut as in
+R34, and `cut`, whether the description goes on.
+
+## 10. Wire model
+
+**R37.** The model stays `haystack.api` 1.0.0, changed in place. This text is added to
+`haystack/models/current.baboon` after `RetrievalCapabilities`; no existing line changes, so no existing type's bytes
+change (c10):
+
+```text
+// Unified search of the dashboard (POST /api/v1/find). Mark offsets are UTF-16 code units of `excerpt`.
+data FindMark { start: i32 end: i32 }
+enum FindEvidenceKind { Words Meaning }
+data FindEvidence { kind: FindEvidenceKind field: str pointer: str revision: i32 excerpt: str cutBefore: bit cutAfter: bit marks: lst[FindMark] }
+data FindDescription { text: str cut: bit }
+// `score`: decimal text, present in a relevance-ordered answer. `description`: present when evidence was requested.
+data FindRecord { summary: Summary score: opt[str] description: opt[FindDescription] evidence: lst[FindEvidence] }
+root data FindRequest { query: str limit: i32 cursor: opt[str] sort: SearchSort preferRelevance: bit evidence: bit }
+// `mode`: absent for a query without search text. `fallbackReason`: the fixed message of a defaulted lexical answer.
+// `total`: present in a relevance-ordered answer. `nearestPerText`: present when nearest sets were read.
+root data FindResult { records: lst[FindRecord] cursor: opt[str] mode: opt[RetrievalMode] defaulted: bit fallbackReason: opt[str] relevanceOrdered: bit total: opt[i64] nearestPerText: opt[i32] pending: i64 }
+```
+
+`Summary`, `SearchSort` and `RetrievalMode` are the existing types. Generated code is refreshed by
+`nix develop .#chronicle --command haystack/scripts/generate.sh`: the shell sets `BABOON` to the pinned 0.0.200
+executable and the script checks its hash **[C `haystack/scripts/generate.sh`, `flake.nix`]**. Both trees
+(`haystack/generated/scala`, `haystack/generated/typescript`) are committed as the compiler emits them, with
+`haystack/models/lock.json`, whose `sigId` of 1.0.0 changes with the model, as in commit `f518229f7`. Whether the
+compiler rewrites the lock's entry or refuses until it is removed was not established by reading **[S H1a]**.
+
+**R38 (route).** `POST /api/v1/find`, `FindRequest` to `FindResult`, authenticated and admitted as `search` (bearer or
+session cookie, the identity checked again before delivery, `authed` **[C `http/Http.scala`]**). The access log's
+`route` label is `find`: it is added to the set of labels in `Http.routes`, without which the row says `unknown`.
+
+| Status | `code` | When |
+|---|---|---|
+| 200 | | `FindResult` |
+| 400 | `invalid-query` | D1 to D3, D5, D6 and every diagnostic of the language, with spans |
+| 400 | `invalid-cursor` | R25, R28 |
+| 400 | `bad-envelope` | a body that is no `FindRequest`; `limit` outside 1 to 100; an invalid `sort`; a query parameter; another content type |
+| 401, 403, 429, 413 | as every route | credentials, origin, rate limit, a body beyond the envelope |
+| 503 | `unavailable` | the two fixed messages of R27; every failure of the store and every other failure, message `unavailable` |
+
+**R39 (members).** `records` in the answer's order, at most `limit`. `mode`, `defaulted`, `fallbackReason` by section 7.
+`nearestPerText` is `FindBounds.nearestPerText` exactly when the mode is semantic or hybrid. `pending` by R14, `total` by
+R22, `score` by R20, `description` and `evidence` by section 9. Baboon's JSON has `i64` as a decimal string, an absent
+optional as `null`, an enum as its name **[C `haystack/generated/scala/haystack/api/RetrieveResult.scala`,
+`RetrievalMode.scala`]**; for `opt[i64]` a string or `null` **[I]**.
+
+A hybrid answer with evidence (`type:fact rollback of a failed deploy`; words and rank 2):
+
+```json
+{"records":[{"summary":{"key":"ponygirls:fact-staging-deploy-rollback","project":"ponygirls","item":"fact-staging-deploy-rollback","revision":4,"title":"Staging deploys: how to roll back","docType":"fact","status":"actual","importance":"high","humanAttention":"cleared","tags":["deploy","runbook","staging"],"modifiedAt":"2026-12-02T15:48:31Z","modifiedBy":"pavel-agent"},"score":"0.032522474881015335801163405606","description":{"text":"Steps for the rollback of a failed deploy on the staging host.","cut":false},"evidence":[{"kind":"Words","field":"description","pointer":"/description","revision":4,"excerpt":"Steps for the rollback of a failed deploy on the staging host.","cutBefore":false,"cutAfter":false,"marks":[{"start":14,"end":22},{"start":23,"end":25},{"start":26,"end":27},{"start":28,"end":34},{"start":35,"end":41}]},{"kind":"Meaning","field":"title","pointer":"/title","revision":4,"excerpt":"Staging deploys: how to roll back","cutBefore":false,"cutAfter":false,"marks":[]}]}],"cursor":null,"mode":"Hybrid","defaulted":true,"fallbackReason":null,"relevanceOrdered":true,"total":"1","nearestPerText":100,"pending":"0"}
+```
+
+A refusal (`mode:semantic rollback` on a server without an embedding endpoint), HTTP 503:
+
+```json
+{"code":"unavailable","message":"semantic retrieval is not configured; lexical-only capability","spans":[],"currentRevision":null}
+```
+
+## 11. Server design
+
+### 11.1 The pure kernel, package `haystack.query`
+
+New files beside the existing ones; `Parser.scala` and `Search.scala` change only as R1 to R5 need. Members of
+`Search` and `PostgresSearch` that the kernel reuses (`Search.summary`, `quote`, the position checks of
+`decodeCursor`; `PostgresSearch.node`, `Context`, `primary`) are widened from `private` or extracted without a change
+of behaviour; `PostgresSearch.compile` keeps its signature and its statement, which `PostgresQueryResourceTest` pins
+**[C]**. `RetrievalMode`, `RetrievalReads`, `RetrievalHit`, `AttributeFilter` are those of `ponygirls.retrieval`.
+
+```scala
+final case class ModeDirective(mode: RetrievalMode, span: Span)
+final case class ParsedQuery(expression: Option[AstNode], directive: Option[ModeDirective])
+// Parser.parseUnified(query: String): ParsedQuery     the unified language (R1 to R3)
+// Parser.parseQuery(query: String): Option[AstNode]   the language of search, signature unchanged (R4)
+
+sealed trait FindNode
+object FindNode {
+  final case class And(children: Vector[FindNode]) extends FindNode
+  final case class Or(children: Vector[FindNode]) extends FindNode
+  final case class Not(child: AstNode) extends FindNode      // Browse's meaning in every mode
+  final case class Pred(pred: Predicate) extends FindNode
+  final case class Matches(text: Int) extends FindNode       // the search text of that number
+}
+final case class SearchText(number: Int, atoms: Vector[AstNode], embeddingText: String, context: Vector[AstNode], span: Span)
+final case class FindPlan(tree: FindNode, texts: Vector[SearchText], includeArchived: Boolean)
+object FindPlan {
+  def of(query: String, parsed: ParsedQuery): FindPlan          // archive default, R6, R10
+  def filters(text: SearchText): Vector[AttributeFilter]        // R12
+  def requireSemanticBounds(plan: FindPlan): Unit               // R17: InvalidQuery with D5 or D6
+}
+final case class FindBounds(nearestPerText: Int, nearestPage: Int)
+object FindBounds { val Production: FindBounds = FindBounds(100, 100); val MaxSemanticTexts = 8 }
+object Score {
+  val Scale = 30; val LexicalRank = 1
+  def contribution(rank: Int): BigDecimal; def text(score: BigDecimal): String   // R19, R20
+}
+sealed trait FindOrder                       // Relevance | Column(sort: SearchSort)
+sealed trait FindPosition                    // Column(position: SearchPosition) | Relevance(score, modifiedAt, project, item)
+final case class NearestMember(key: ItemKey, rank: Int, revision: Long, hit: RetrievalHit)
+final case class NearestSet(members: Vector[NearestMember], pending: Long)
+object Nearest {
+  val Audience = "authenticated"
+  def read(index: RetrievalReads, text: SearchText, vector: List[Double], includeArchived: Boolean, now: Instant,
+    bounds: FindBounds, passes: Vector[ItemKey] => Set[ItemKey]): NearestSet                 // R11 to R13
+}
+final case class FindInput(plan: FindPlan, mode: Option[RetrievalMode], vectors: Map[Int, List[Double]], order: FindOrder,
+  after: Option[FindPosition], limit: Int, evidence: Boolean, now: Instant, bounds: FindBounds)
+enum EvidenceKind { case Words, Meaning }
+final case class Mark(start: Int, end: Int)
+final case class Evidence(kind: EvidenceKind, field: String, pointer: String, revision: Long, excerpt: String,
+  cutBefore: Boolean, cutAfter: Boolean, marks: Vector[Mark])
+final case class DescriptionStart(text: String, cut: Boolean)
+object Evidence {
+  val Chars = 240; val Lead = 60
+  def words(document: ItemDocument, revision: Long, text: SearchText): Evidence               // R33, R34
+  def meaning(member: NearestMember): Evidence                                               // R35
+  def description(description: String): DescriptionStart                                     // R36
+}
+final case class FindRow(summary: SearchSummary, score: Option[BigDecimal], description: Option[DescriptionStart],
+  evidence: Vector[Evidence])
+final case class FindPage(rows: Vector[FindRow], more: Boolean, total: Option[Long], pending: Long)
+object FindCursor {
+  val Version = "haystack-find-v1"                                                           // R24, R25
+  def encode(…): String; def decode(…): …   // inputs: query, limit, sort, preferRelevance, kind, mode, reason, position
+}
+object FindKernel {   // one answer over all current items of one state: memory and ClickHouse
+  def answer(items: Vector[StoredItem], input: FindInput, index: Option[RetrievalReads], indexable: StoredItem => Boolean): FindPage
+}
+```
+
+`FindPlan.of` builds the tree of section 3: in each `And` the positive text atoms become one `Matches` at the place
+of the first; everything under a `Not` stays an `AstNode` for `Evaluator.evaluate`. `FindKernel.answer` reads the
+nearest sets (`Nearest.read`, `passes` by `Evaluator.evaluate` over the context), selects by section 4, orders by
+section 6, cuts `limit` rows after `after` with one row of lookahead for `more`, and builds scores and evidence. Exact
+names of the cursor codec's arguments are H1a's; the format is R24.
+
+**R40 (invariants of an input).** `limit` is 1 to 100; `mode` is present exactly when the plan has search texts;
+`vectors` holds a vector for every search text exactly when the mode is semantic or hybrid; `after` is of the kind of
+`order`; a relevance order needs a search text. The kernel refuses anything else with `IllegalArgumentException`
+(a broken invariant of the service; the routes answer it 503), never by answering something.
+
+### 11.2 The port
+
+`ItemRepository` gains one abstract member. The two test wrappers of the port (`FailingItems`, the counted storage of
+`TestSupport`) gain a delegating member each; no existing case changes.
+
+```scala
+  /** One page of the unified search (`docs/drafts/20261204-2350-haystack-find-spec.md`), read in one unit of work that
+    * only reads: the nearest sets of the input's search texts from the index of this store, the selection, the order,
+    * `total`, `pending` and the evidence are all of one state between two commits. `input` is the service's plan of a
+    * valid request; one that breaks its invariants is refused, never answered. A search text matches by its words,
+    * which follow the accounts' indexing preferences as `search`'s free-text atoms do, by membership in its nearest
+    * set, which follows the index's own rule for a publication, or by either, as `input.mode` says; no other
+    * predicate depends on a preference. Rows are in relevance order (score, then newest, then key by UTF-8 bytes) or
+    * in the column order of `search`; `more` says whether rows follow the page at that state. An input with vectors on
+    * a repository that projects into no index, or whose index has no profile, fails
+    * `RetrievalError.unavailable(NotConfigured)`. Every other failure is the store's own, as for `search`. */
+  def find(input: haystack.query.FindInput): IO[haystack.query.FindPage]
+```
+
+### 11.3 The adapters
+
+**In memory** (`MemoryItemRepository`, `storage/ItemRepository.scala`). With a projection:
+`IO.blocking(index.read(view => FindKernel.answer(latest(rows.state), input, Some(view), indexable)))`, `indexable` as
+its `search` builds it (each account asked once a call). Without one: the kernel with no index.
+
+**ClickHouse** (`ClickHouseItemRepository`). `engine.read { view => FindKernel.answer(everything(view), input,
+projection.map(_.index.reads(view)), indexable) }`, `indexable` from `ClickHouseAccounts.preference(view, …)` as its
+`search` **[C]**. Its cost is `search`'s plus one statement of the index for each page of each search text.
+
+**PostgreSQL** (`PostgresItemRepository.find`; new object `PostgresFind` beside `PostgresSearch`). One transaction as
+R30; `PostgresFind` must refuse a connection that is not in a repeatable-read transaction, as
+`chronicle/…/ReindexCohort.scala` does **[C]**. Its statements, all with bound values only:
+
+1. For each search text, when the mode needs nearest sets: `Nearest.read` over `index.reads(c)`. `passes` is one
+   statement a page:
+   `SELECT h.ord FROM unnest(?::text[], ?::text[]) WITH ORDINALITY AS h(project_id, item_id, ord) JOIN items i USING
+   (project_id, item_id) LEFT JOIN item_search s USING (project_id, item_id) WHERE <context> ORDER BY h.ord`,
+   `<context>` compiled by `PostgresSearch.node` from `And(context)`.
+2. The page. Each search text `k` gives a term `lex_k` (its atoms compiled by `PostgresSearch.node`, joined by `AND`)
+   and, with nearest sets, a join
+   `LEFT JOIN unnest(?::text[], ?::text[], ?::text[]) AS n_k(project_id, item_id, contribution) ON n_k.project_id =
+   i.project_id AND n_k.item_id = i.item_id` over `N(T_k)`. `Matches(k)` compiles to `lex_k`, to
+   `n_k.project_id IS NOT NULL`, or to their `OR`; every other node as `PostgresSearch.node` compiles it.
+
+```sql
+-- relevance order
+WITH selected AS MATERIALIZED (
+  SELECT i.project_id, i.item_id, i.modified_at, <lex_k AS lex_k …>, <n_k.project_id IS NOT NULL AS near_k …>,
+         <(CASE WHEN lex_k THEN ?::numeric ELSE 0::numeric END) + COALESCE(n_k.contribution::numeric, 0) + …> AS score
+  FROM items i LEFT JOIN item_search s USING (project_id, item_id) <joins n_k> WHERE <tree>)
+SELECT counted.total, page.*, <summary columns of i>, <left(i.document->>'description', 241) when evidence>
+FROM (SELECT count(*) AS total FROM selected) counted
+LEFT JOIN LATERAL (SELECT * FROM selected WHERE <after> ORDER BY score DESC, modified_at DESC,
+    project_id COLLATE "C", item_id COLLATE "C" LIMIT ?) page ON true
+LEFT JOIN items i ON i.project_id = page.project_id AND i.item_id = page.item_id
+ORDER BY page.score DESC, page.modified_at DESC, page.project_id COLLATE "C", page.item_id COLLATE "C"
+-- <after>, for a cursor (score s, time t, key p, i):
+--   score < s OR (score = s AND modified_at < t)
+--   OR (score = s AND modified_at = t AND (project_id COLLATE "C", item_id COLLATE "C") > (p, i))
+```
+
+   The limit is `limit + 1`. `total` is read from the first row, which exists also for an empty page. The score is
+   read as a decimal and written by `Score.text`, not taken as PostgreSQL's text. In lexical mode there are no joins
+   and no `near_k`; in semantic mode no `lex_k`. The column order is `PostgresSearch`'s statement with `<tree>` for its
+   filter, the joins, the `lex_k` and `near_k` columns and the description column; it has no `selected` and no total.
+3. With evidence, for the page's records that get a `Words` entry: one statement that reads `document_text` of those
+   keys; the entry is computed by `Evidence.words` from `DocumentCodec.decodeStored`. A page without such a record
+   reads no document, as `search` reads none. `Meaning` entries come from the hits kept in step 1.
+
+The shape, the plans and the cost are to be confirmed against PostgreSQL 18 **[S H1b]**; the rules of sections 4 to 9
+bind, the statement text does not.
+
+### 11.4 The service and the route
+
+`haystack.application.FindService(find: FindInput => IO[FindPage], modes: List[RetrievalMode], embedding:
+Option[EmbeddingClient], bounds: FindBounds, clock: IO[Instant])` with one method that takes the request's members and
+returns the answer's (the mode, `defaulted`, the reason, `relevanceOrdered`, the page, the next cursor). It makes the
+decisions of R29 in that order, embeds by R15, calls `find`, and encodes the cursor from the page's last row when
+`more`. `ItemService` gains `def find(input: FindInput): IO[FindPage] = repo.find(input)`. `Http` keeps its constructor
+(the suites that build it stay as they are) and composes the service from its `service` and `retrieval` with
+`FindBounds.Production` and `IO.realTimeInstant`; `Wire` gains the mapping to `api.FindResult`. `Mcp` does not change.
+
+Named constants: `FindBounds.Production`, `FindBounds.MaxSemanticTexts`, `Score.Scale`, `Score.LexicalRank`,
+`Evidence.Chars`, `Evidence.Lead`, `FindCursor.Version`, `Nearest.Audience`, the texts D1 to D6 (in `Parser` and
+`FindPlan`), `FindService.MaxLimit` = 100; from the shared library `RetrievalUnit.MaxQueryLength`,
+`RetrievalUnit.MaxFilters`, `CandidatePolicy.reciprocalRankConstant`; from `Search` `CursorMaxChars`.
+
+## 12. What does not change
+
+| Unchanged | Pinned by (existing, not edited) |
+|---|---|
+| `search`: grammar, results, order, cursors, on three stores | `query/QueryTest`, `query/SearchTest`, `query/TimestampSubsetTest`, `storage/SearchRepositoryContractTest`, `storage/ReviewedQueryContract`, `storage/PostgresSemanticsTest`, `storage/PostgresQueryResourceTest`, `storage/ClickHouseItemsTest` |
+| `retrieve`, `capabilities`, the 503 reasons, the MCP tools and their default rule | `http/RetrievalSurfaceContract`, `storage/RetrievalCorpusContract`, `storage/IndexingPreferencesContract` |
+| The routes through the executable, the four MCP tools | `server/tests-current/http.test.mjs`, `mcp-live.test.mjs`, `runtime-model.test.mjs` |
+| `analyze` and `complete` through the routes (requests, bounds) | `auth/QueryRequestHttpContract` |
+| The CLI | `haystack/cli/tests/*` |
+| The index, its port and its adapters | the suites of `shared/retrieval-*`, `shared/model-http` |
+
+Changed and visible outside `find`: the diagnostic text of `mode:` in `search` (R4), and `analyze` and `complete`
+(R5). The existing wire types keep their bytes; a client built before this change does not know the new types and
+needs none of them.
+
+## 13. Documents to change
+
+| Document | What becomes false or is missing | Part |
+|---|---|---|
+| `haystack/docs/query.md` | §1 has no directive. "Completion, clear, and typing edit the draft" stays true. §5 "No stemming/fuzzy/vector" and §6 "no total counts; no ranking" hold for `search` only. Missing: search texts, modes, nearest sets with the window and the approximate scan, scores, relevance cursors, evidence | H1d |
+| `haystack/docs/api.md` | the route table lacks `find`; "Content retrieval is distinct from exact browse" needs the third operation; the list of handlers checked again before delivery lacks `find`; "Client default rule (MCP `retrieve`, CLI `retrieve`, dashboard)": the dashboard no longer applies it once H2 lands | H1d, H2 |
+| `haystack/docs/decisions.md` | #10 "Exact Boolean metadata browsing remains provider-free": true for `search` and for a query without search text; a text query of the dashboard calls the model by default | H1d |
+| `haystack/server/README.md` | "Retrieval policy": two operations become three; the ports table (`items`); the list of contract suites; "Storage on ClickHouse": the cost of a find | H1d, H1c |
+| `haystack/docs/browsing.md` | all of "Search (ranked retrieval)": the engine, "the Browse query language does not apply", the route `#/search?q=&mode=&project=&archived=`, the three controls, the client's default rule, counts by candidate window; "Select a column heading to sort" lacks relevance order; "Live notifications reload the current search" (R42) | H2 |
+| `haystack/web/tests-browser/README.md` | the description of `retrieve.mjs` | H2 |
+
+`haystack/cli/README.md`, `nix/hm/haystack/context.md` and the `haystack` skills do not change: the CLI and MCP do not.
+
+## 14. The dashboard (H2)
+
+H2 uses one operation, `find`, for Browse, the four presets and Search, with the generated TypeScript codecs. It needs
+nothing of the server beyond sections 2, 6, 7, 9 and 10.
+
+**R41 (what it sends).** Every request: `query` the applied text exactly, `limit` 20, `sort` the route's column
+(default `modified-at` `desc`), `preferRelevance`, `evidence` true, `cursor` null or the last answer's.
+
+| Interaction | Request | What the answer gives |
+|---|---|---|
+| Apply a query (list or cards) | first page; list: the route's `sort` and `preferRelevance` (default true); cards: `preferRelevance` true, `sort` `modified-at` `desc` | `mode` absent: no mode line, no order control ("No search text: ordered by Modified, newest first" in cards). Else the mode line from `mode`, `defaulted`, `nearestPerText`; the notice from `fallbackReason` (`Hybrid search is not available on this server: <reason>; showing lexical results`); the pending notice when `pending` is above 0; the counter from `total` and the loaded rows when `relevanceOrdered`, else from the loaded rows and whether a cursor came |
+| Next page | the same request with `cursor` | appended; duplicates by key are merged, as today |
+| "Result order": Relevance | first page, `preferRelevance` true | shown only when `mode` is present |
+| "Result order": Modified | first page, `preferRelevance` false, `sort` `modified-at` `desc` | |
+| A column heading | first page, `preferRelevance` false, `sort` that column (again: the other direction) | |
+| List or Cards | the other route with the applied query; first page | the same query, the same operation |
+| 503 with one of the two fixed messages, the query has a directive | nothing is sent | the refusal names the directive's mode and the message; loaded rows stay. "Search lexically instead" applies the query with the directive's value replaced by `lexical` |
+| The same on a next page of a query without directive | the first page again, without cursor | the server answers lexically with the reason, or in hybrid mode again; rankings are not mixed |
+| Any other 503, 502, 504 | | an outage, as today |
+| `invalid-query` | | the spans as diagnostics on the applied text; nothing is shown as its result |
+
+**R42 (ruled on 2026-12-05).** A relevance-ordered answer, list or cards, is not reloaded automatically on a live
+change: the change is announced and the reader applies it. A column-ordered list behaves as today **[C
+`haystack/web/src/Browse.tsx`: an untouched first page reloads in place]**. An automatic reload of a hybrid query would
+call the embedding endpoint at every change of any record and reorder the list under the reader.
+
+**R43 (editing the query).** A valid directive is exactly one top-level term matching `mode:(lexical|semantic|hybrid)`
+without case, so the existing term scan finds it without a second parser **[C `haystack/web/src/query-edit.ts`,
+`topLevelTerms`]**. Every edit that puts the applied body into parentheses (`appendFilter`; `toggleConjunct` over a
+top-level `OR`) must leave the directive outside them, or the result is D2. The `mode:` inserter appends the field
+like the others; the three completions carry the dashboard's own descriptions (mockup 3).
+
+**R44 (routes).** A list route holds the query, the column and direction, and the relevance preference; the Search
+route holds the query. Reload and Back restore them. Old links `#/search?q=&mode=&project=&archived=` migrate once into
+a visible query: `mode=<m>` becomes the term `mode:<m>`, `project=<p>` the term `project:<p>` (quoted as `filterTerm`
+quotes), `archived=true` the term `archived:all`, conjoined with the whole old text in parentheses and the directive
+outside. A link that the local structural gate cannot compose runs nothing and says so, as old Browse links do. The old
+text was web-search syntax: a text the unified language reads otherwise or refuses is shown as migrated and gets the
+server's diagnostics; it is never run in another meaning silently (open point O8).
+
+**R45 (drawing evidence, ruled on 2026-12-05).** A row draws the first entry of `evidence`; a card draws one line for
+each entry and, when there is none, `description`. So the mockups' cards with two `Words` lines and the line that joins
+all tags (page 2 row 4; page 6 cards 2 and 4) are not built: a tag entry is the one tag. `cutBefore`, `cutAfter` and
+`cut` draw the ellipsis; `marks` are ranges of `excerpt`. A `Meaning` entry whose `revision` differs from the summary's
+says so ("revision 3 · the current revision is 4"). The score is drawn from the text of R20, shortened.
+
+## 15. Unit plan
+
+| Part | Content | Owns | Starts from | Hands on |
+|---|---|---|---|---|
+| H1a | The model and generated code; the kernel (11.1) with its pure suites; the port member with its Scaladoc and the two wrappers; the in-memory adapter; the abstract store suite and the HTTP suite with their Memory legs; the service, the route, the label; in the PostgreSQL and ClickHouse adapters a `find` that fails `Fault("unavailable", "find is not built on this store")` | `haystack/models/`, `haystack/generated/`, `haystack/server/src/main/scala/haystack/{query,application,http}/`, `storage/ItemRepository.scala`, one member in each of the two other adapters, the new test files, `FailingStorage.scala`, `TestSupport.scala` | this document | the interface commit |
+| H1b | `PostgresFind`, `PostgresItemRepository.find`; the Postgres legs; case X1; the measured cost | `storage/postgres/`, the Postgres leg classes | H1a's interface commit | the adapter |
+| H1c | `ClickHouseItemRepository.find`; the ClickHouse legs; case X2; the measured cost and the README's section | `storage/clickhouse/`, the ClickHouse leg classes, `haystack/server/README.md` "Storage on ClickHouse" | H1a's interface commit | the adapter |
+| H1d | The transport case T1; the documents of section 13; a check that no adapter holds the refusal of H1a | `haystack/server/tests-current/`, `haystack/docs/{query,api,decisions}.md`, `haystack/server/README.md` | H1a, H1b, H1c merged | the server, complete |
+| H2 | The dashboard (section 14), `browsing.md` | `haystack/web/`, `haystack/docs/browsing.md` | the interface commit for the types; H1b for the browser suite, which runs the executable on PostgreSQL | |
+
+**The interface commit** of H1a holds, compiling and with its suites green on memory: the model text of R37 with both
+generated trees and the lock; all of 11.1 implemented, with the pure suites; the port member of 11.2 and the wrappers;
+the in-memory adapter; the refusing member in the two other adapters; `FindContract` with `MemoryFindTest`. H1b and H1c
+build on it in parallel and touch disjoint paths; each adds its leg classes of both abstract suites (H1a's later commits
+add `FindHttpContract`, onto which they rebase). H1b and H1c do not edit the kernel: a defect of it goes back to H1a.
+
+**Acceptance commands** (inner loop, inside `nix develop .#chronicle`, after `npm ci` in `haystack` and `haystack/cli`;
+new files staged with `git add -N`). They are evidence for the part's report; the verification of record is the
+coordinator's `scripts/verify haystack` on the merged commit.
+
+| Part | Command |
+|---|---|
+| H1a | `haystack/scripts/test.sh jvm` (memory and PostgreSQL legs of everything existing; the new pure suites and Memory legs) and `haystack/scripts/test.sh web cli` (the generated TypeScript compiles for both) |
+| H1b | `haystack/scripts/test.sh jvm` |
+| H1c | `haystack/scripts/test.sh clickhouse` |
+| H1d | `haystack/scripts/test.sh native clickhouse-native` |
+| H2 | `haystack/scripts/test.sh web browser` |
+
+The store cases are one abstract suite, `FindContract(adapter: StorageAdapter)` in
+`haystack/server/src/test/scala/haystack/storage/FindContractTest.scala`, run by `MemoryFindTest`, `PostgresFindTest`
+and `ClickHouseFindTest`; a class whose name holds `ClickHouse` runs in the `clickhouse` part **[C `build.sbt`]**. It
+opens storages by `StoreUnderTest.open` **[C `storage/TestSupport.scala`]**, commits records through the port and
+publishes them with the production worker (`HaystackRetrieval.worker(…).once`) over an `EmbeddingClient` that answers
+scripted vectors by text, as `RetrievalCorpusContract` does **[C]**. Vectors are scripted so that the distances to a
+query vector differ by at least 0.001: the stores compute in different precisions and order nearly equal distances
+differently **[C `storage/MemoryStorage.scala`]**. Cases pass small bounds in `FindInput.bounds` (3 nearest, pages of
+2): a commit and its publication take about 0.3 s on ClickHouse **[C `haystack/server/README.md`]** and a case has
+60 s **[C `TestSupport.scala`, `ContractSuite`]**. One store is built once for the cases that only read. The HTTP
+cases are `FindHttpContract(adapter)` in `http/FindHttpTest.scala`, over three servers on one store (lexical-only,
+configured, failing embedding), as `RetrievalSurfaceContract` **[C]**.
+
+| Case | Suite | Asserts | Part |
+|---|---|---|---|
+| L1 | `query/FindLanguageTest` | a directive at the top level is read, in any case and at any place among the conjuncts; alone it browses | H1a |
+| L2 | | D1, D2, D3: each spelling of R2 with its text and span | H1a |
+| L3 | | quoted `"mode:lexical"` and `mode` are text; `parseQuery` raises D4 and reads the queries of `QueryTest` as before | H1a |
+| L4 | | `analyze` accepts the directive; `complete` offers `mode:` last and the three values; the empty fragment's 20 are unchanged | H1a |
+| P1 | `query/FindPlanTest` | the trees and search texts of section 3; a negated atom is no search text | H1a |
+| P2 | | embedding texts; contexts of R10; filters, at most 64; the archive flag | H1a |
+| P3 | | nine search texts and 2049 units give D5 and D6, and nothing in lexical mode | H1a |
+| S1 | `query/FindScoreTest` | the pinned decimals of R19; a sum is exact; `FindBounds.Production` is 100 and 100, `MaxSemanticTexts` 8, `Chars` 240, `Lead` 60 | H1a |
+| S2 | | the order of R21 with equal scores and equal times | H1a |
+| C1 | `query/FindCursorTest` | both kinds round-trip; a change of each bound input, a `search` cursor, each malformed member and each impossible mode or reason is `invalid-cursor` | H1a |
+| N1 | `query/NearestTest` | over a scripted `RetrievalReads`: pages until the bound, until a short page, until `total`; a repeated record ignored; `pending` of the first page; the query sent (audience, filters, flag) | H1a |
+| E1 | `query/FindEvidenceTest` | `Words`: the segment by distinct words, field and pointer of title, description, tag, nested field; window, both flags, marks, a surrogate pair at each edge, a match without a run | H1a |
+| E2 | | `Meaning` from a hit, with an earlier revision and a later chunk; the description beginning | H1a |
+| K1 | `storage/FindContract` | `type:decision`: the rows and pages of `search`, no nearest set read, `pending` 0, no total | legs |
+| K2 | | `mode:lexical tag:nix "flake lock"`: the rows of `search` for `tag:nix "flake lock"` | legs |
+| K3 | | `mode:semantic how do we roll back`: exactly the nearest set, in its order | legs |
+| K4 | | `type:decision deploy rollback`, hybrid: decisions with both words and decisions of the nearest set; no other type | legs |
+| K5 | | `deploy -draft`: no record with the word `draft`; a nearer record with `draft` takes no place in the nearest set | legs |
+| K6 | | `(rollback deploy) OR "flake lock"`: two nearest sets; a record of both scores higher | legs |
+| K7 | | the bound: the nearest 3 that pass the context, read over several pages of 2; the others only by words | legs |
+| K8 | | context members the index cannot filter (tag, date, author, link, field, an `OR` of predicates) narrow the nearest set | legs |
+| K9 | | relevance order, the scores' texts, `total`; a traversal with limit 1 meets every record once | legs |
+| K10 | | a text query in column order: `search`'s order, no score, no total | legs |
+| K11 | | preferences: an account that disallows is found by `type:` and by key, not by words; by meaning as R31, with an earlier revision | legs |
+| K12 | | the archive default and each selector, in every mode | legs |
+| K13 | | `pending` is the largest of two search texts with different filters | legs |
+| K14 | | the entries and descriptions of a page, equal to the kernel's for the same records | legs |
+| K15 | | vectors on a storage without a profile: `unavailable`, not-configured | legs |
+| X1 | `PostgresFindTest` | `PostgresFind` refuses a read-committed transaction; `find` through the port passes | H1b |
+| X2 | `ClickHouseFindTest` | one find opens one unit of the engine, and it only reads | H1c |
+| X3 | `MemoryFindTest` | 150 records nearest to `nix` under production bounds: 100 by meaning, the others only by the word | H1a |
+| W1 | `http/FindHttpContract` | no directive: hybrid when offered; lexical with each reason when not offered or when the embedding fails | legs |
+| W2 | | a directive is served or refused 503 with the fixed message; the provider's text never appears | legs |
+| W3 | | no search text: no mode, no embedding call, with and without a directive | legs |
+| W4 | | `rollback of a failed deploy`: one call; `(rollback deploy) OR "flake lock"`: two, in order; equal texts: one | legs |
+| W5 | | a cursor is answered in its mode or refused 503; one that contradicts the directive is `invalid-cursor`; the reason is repeated | legs |
+| W6 | | `invalid-query` with spans, `invalid-cursor`, `bad-envelope` (limit 0 and 101, sort), 401 | legs |
+| W7 | | every member of R39 through the generated codec, with and without evidence | legs |
+| T1 | `server/tests-current/http.test.mjs` | `find` through the executable with the TypeScript codec; the log row's route is `find` | H1d |
+| J1 | `haystack/web/tests` | route state; the migration of R44; the directive kept outside parentheses and rewritten (R43) | H2 |
+| J2 | `haystack/web/tests-browser` | Chromium: attributes in Search; text and `mode:` in the list; both order controls; List and Cards; the fallback notice; the refusal and "Search lexically instead"; a refused next page; a live change announced (R42); an old link; screenshots beside the mockups | H2 |
+
+"legs": H1a writes the case and its Memory leg, H1b and H1c run it on their store. Each case is written first and seen
+to fail for the stated reason before its code exists (campaign rule). No case lists expected test names.
+
+## 16. Open points and choices
+
+Ruled by the coordinator on 2026-12-05 and written in above: c8.2 replaced (R31); c9.1 as written against the mockups
+(R32, R45); the directive is one token (R1); no check at delivery (R30); `mode:` last in `Builtins` (R5); no automatic
+reload of a relevance-ordered answer (R42).
+
+Open, with a recommendation:
+
+- **O1. The model lock.** How the pinned compiler treats a changed model under a lock entry was not read. H1a runs
+  the script; if it refuses, the entry of 1.0.0 is replaced as commit `f518229f7` replaced it.
+- **O2. The PostgreSQL statement** was not run. H1b confirms the shape or replaces it within the rules; it measures a
+  find at 1 000 and 20 000 records beside `search` and reports it.
+- **O3. The approximate scan.** Above 20 000 published chunks PostgreSQL's semantic leg can miss records, and two pages
+  of one text may not be cut from one order. (a) Accept and document (R13); the corporate store holds 572 records.
+  (b) Open Haystack's index with `SemanticScan.Exact`: exact at any size, cost linear in the chunks, and it changes
+  `retrieve` too. Recommended: (a).
+- **O4. A page on ClickHouse** beyond the engine's answer bound when `maxChunkBytes` is above 111 848 and the text is
+  control characters. (a) Document it in the README's limits; (b) refuse such a configuration with ClickHouse;
+  (c) smaller pages. Recommended: (a); `retrieve` has the same limit at any `limit` it is asked for.
+- **O5. An excerpt can begin or end inside a word** (R34 cuts by units). (a) Leave it; (b) move the start to the next
+  space within the lead. Recommended: (a) until the cards are seen with real records.
+- **O6. Sequential embedding calls** (R15): a query of 8 search texts can wait 8 deadlines. Parallel calls would be
+  refused by an admission queue of zero (`maxQueued`). Recommended: sequential.
+- **O7. `haystack/web/tests-browser/inventory.json`** lists case names and its README says it is checked exactly; no
+  code that reads it was found under `haystack/web`, `haystack/scripts` or `nix/pkg/haystack`. H2 establishes whether
+  it is dead before adding cases; the repository forbids new lists of expected test names.
+- **O8. Old Search links** (R44) held web-search text, which the unified language reads differently where it holds a
+  colon, brackets or comparison signs. (a) Migrate as R44 and show the server's diagnostics; (b) quote the whole old
+  text as one phrase (changes its meaning to a phrase); (c) refuse every old link with text. Recommended: (a).
+
+Choices of this unit, each with the alternative not taken:
+
+| Choice | Alternative |
+|---|---|
+| `find` is abstract in the port; two test wrappers gain a member | a default in the trait, which a wrapper would inherit without reaching the store it wraps |
+| The bounds travel in `FindInput.bounds` | constants: the three-store suite would need more than 100 published records a case |
+| The cursor carries the fallback reason (R24) | later pages of a defaulted lexical answer without the reason |
+| `limit` out of range is `bad-envelope` | `search`'s `invalid-query` with the span [0, 0) |
+| D5 and D6 come from `find` only | `analyze` would need the server's capability and still not know a failing embedding |
+| `fallbackReason` is the fixed message, as the 503 has it | an enum, and the dashboard maps it to the same two texts |
+| `FindEvidence` is one flat type with a kind | an `adt`; its JSON form in this generator was not read |
+| Scores are text with 30 digits | `f64`: the stores could order equal sums differently, which c6.3 excludes |
+| `Meaning`: `cutBefore` from the chunk's start offset, `cutAfter` from the chunk's own length | both from the string, which the hit does not carry |
+| A repeated hit is ignored (R12) | failing the answer on an index that may repeat one |
+| The service is composed inside `Http` | a new constructor argument, which edits four suites that build `Http` |
+
+## 17. Not covered
+
+- The CLI and the MCP tools on the unified search (decision D6); stemming or another word rule (D5).
+- Relevance quality with the real embedding model; behaviour on the deployed instances; any deployment.
+- What is indexed: `fields` are not embedded under production's policy, so a `Meaning` entry names title, description
+  or a tag there.
+- The cost of `find` on PostgreSQL and ClickHouse: named above, to be measured by H1b and H1c.
+- The dashboard's layout and texts beyond the members it reads: the mockups are its specification.
+
+## 18. Mapping of the contract
+
+"ruled" marks a contract statement as ruled on 2026-12-05. Every statement is adopted; none is left open.
+
+| Contract | Held by | Cases |
+|---|---|---|
+| c1.1 new additive operation, both presentations | §1, R38, R41 | W7, T1, J2 |
+| c1.2 `search`, `retrieve`, `capabilities`, CLI, MCP unchanged | §12, R4 | L3, the suites of §12 |
+| c1.3 no change in `shared/retrieval-*`; one unit of work a store | §1, R30 | X1, X2, K1 to K15 |
+| c1.4 records, index, preferences, archive default, limits unchanged | §1, R3, R9 | K11, K12 |
+| c2.1 the directive (ruled: one token) | R1 | L1, L2 |
+| c2.2 diagnostics and spans; quoted and colon-less forms | R2 | L2, L3 |
+| c2.3 not a predicate | R3 | L1 |
+| c2.4 `search` refuses the directive | R4 | L3 |
+| c2.5 `analyze`, `complete`, the CLI (ruled: `mode:` last) | R5 | L4 |
+| c3.1 positive, text atom | R6 | P1 |
+| c3.2 search texts | R6 | P1 |
+| c3.3 negated atoms | R6, R8 | P1, K5 |
+| c3.4 embedding text | R6 | P2, W4 |
+| c4.1 `lex` | R7 | K2, K11 |
+| c4.2 `sem` | R8 | K3 |
+| c4.3 the mode decides; negated atoms lexical | R8 | K3, K4, K5 |
+| c4.4 everything else keeps its meaning | R9 | K2, K4, K8, K12 |
+| c5.1 context | R10 | P2, K5, K8 |
+| c5.2 `N(T)` | R11 | N1, K3, K7 |
+| c5.3 the window | R13 | N1 |
+| c5.4 [design] filters, pages, weight: confirmed, with the cap of 64 and the repeated hit | R12, R16 | N1, P2, K7, K8 |
+| c5.5 `pending` | R14 | K13, N1 |
+| c5.6 bounds of a semantic query | R17 | P3, W6 |
+| c6.1 column order and preference | R18 | K9, K10 |
+| c6.2 score | R19 | S1, K6, K9 |
+| c6.3 exact decimals | R19, R20 | S1, K9 |
+| c6.4 relevance order | R21 | S2, K9 |
+| c6.5 `total` | R22 | K9, K10 |
+| c6.6 cursors | R24 to R26, R28 | C1, K9, W5 |
+| c6.7 column order pages as `search` | R23 | K1, K10 |
+| c7 preamble: no search text, no mode | §7 | W3, K1 |
+| c7.1 explicit mode served or refused | R27 | W2 |
+| c7.2 default and fallback | R27 | W1 |
+| c7.3 a cursor's mode | R28 | W5, C1 |
+| c7.4 the answer names mode, default, reason | R27, R39 | W1, W7 |
+| c8.1 one state; [design] repeatable read: confirmed | R30 | X1, X2 |
+| c8.2 preferences (ruled: by words the current revision's accounts, by meaning the index's rule) | R31 | K11 |
+| c9.1 at most two entries (ruled: as written) | R32, R45 | K14, E1, E2 |
+| c9.2 excerpt and marks | R34 | E1 |
+| c9.3 description beginning | R36 | E2, K14 |
+| c9.4 score as decimal text | R20 | S1, K9, W7 |
+| c10 [design] request, answer, failures; model in place: confirmed with the members of R37 | R37 to R39 | W6, W7, T1 |
+| c11 what H2 needs | §14 | J1, J2 |
+| c12 the ten examples | K1, K4, K2, K3, K5, W4, K6 with W4, X3 with K7, W1 with W2, K11, in the contract's order | |
