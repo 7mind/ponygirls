@@ -4,6 +4,8 @@ import {
 
 // Fragment routes (spec §5): #/<preset>?q=&sort=&direction=, #/search?q=, #/item/<key>,
 // #/item/<key>/edit. Fragments starting with #account belong to the shared account module and are never routes here.
+// Fragments starting with #models belong to the shared Models module on a server that has a Models view: the workspace
+// then leaves them alone (App.tsx). On a server without the view such a fragment is read here as any unknown one.
 export type Route =
   | { readonly name: "list"; readonly preset: Preset; readonly hash: string; readonly state: BrowseState }
   /** `earlierText`: the address was a link of the earlier Search view with a text, which is now read as a query. */
@@ -16,6 +18,7 @@ export type Origin = Preset | typeof SEARCH_PATH;
 const ITEM_PREFIX = "#/item/";
 const EDIT_SUFFIX = "/edit";
 const ACCOUNT_PREFIX = "#account";
+const MODELS_PREFIX = "#models";
 export const DEFAULT_LIST_HASH = "#/browse";
 
 /**
@@ -38,6 +41,7 @@ function entryState(value: unknown): EntryState | null {
 const entry = (state: EntryState) => ({ [STATE_KEY]: state });
 
 export function isAccountHash(hash: string): boolean { return hash.startsWith(ACCOUNT_PREFIX); }
+export function isModelsHash(hash: string): boolean { return hash.startsWith(MODELS_PREFIX); }
 
 export function itemHash(key: string, edit: boolean): string {
   return `${ITEM_PREFIX}${encodeURIComponent(key)}${edit ? EDIT_SUFFIX : ""}`;

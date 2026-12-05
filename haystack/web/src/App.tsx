@@ -6,7 +6,7 @@ import { DEFAULT_SORT, isLegacyHash, PRESETS, SEARCH_VIEW, viewHash, type View a
 import { RecordPage } from "./Record";
 import { LiveProvider, useLiveUpdates } from "./Live";
 import { Masthead, SignedOutMasthead, type Identity, type NavState } from "./Masthead";
-import { adoptItem, closeEdit, isAccountHash, leaveItem, originOf, parseRoute, pushEdit, pushItem, type Origin, type Route } from "./router";
+import { adoptItem, closeEdit, isAccountHash, isModelsHash, leaveItem, originOf, parseRoute, pushEdit, pushItem, type Origin, type Route } from "./router";
 
 type ListRoute = Extract<Route, { name: "list" }>;
 type SearchRoute = Extract<Route, { name: "search" }>;
@@ -26,6 +26,10 @@ type ScrollAction = { kind: "restore"; position: Position } | { kind: "top" } | 
 
 const INBOX_COUNT_LIMIT = 100;
 const ACCOUNT_PROFILE_PATH = "/api/account/v1/profile";
+const MODELS_PATH = "/api/models/v1";
+const NO_SUCH_OPERATION = 404;
+/** Whether the server has a Models view; `null` until it has answered. */
+type ModelsView = boolean | null;
 
 function routeKey(route: Route): string {
   if (route.name === "item") return `item:${route.key}:${route.edit}:${route.origin}`;
@@ -46,8 +50,9 @@ function currentRoute(): Route {
 
 const FIRST_LIST_ID = 0;
 function initialView(): View {
-  // A first load on an account fragment shows the account page above the default list.
-  const route = isAccountHash(location.hash) ? parseRoute("", null) : currentRoute();
+  // A first load on an account fragment shows the account page above the default list; so does one on a models
+  // fragment, which is read as a route only once the server is known to have no Models view (Workspace).
+  const route = isAccountHash(location.hash) || isModelsHash(location.hash) ? parseRoute("", null) : currentRoute();
   if (route.name === "list") return { route, lists: [{ id: FIRST_LIST_ID, route, position: null }], shown: FIRST_LIST_ID, search: null };
   return { route, lists: [], shown: null, search: route.name === "search" ? { route, position: null } : null };
 }
@@ -97,9 +102,21 @@ async function readAdmin(userId: string): Promise<boolean> {
   return admin === true && typeof user === "object" && user !== null && (user as { id?: unknown }).id === userId;
 }
 
+/**
+ * Whether the server has a Models view. Its store decides (a server whose store keeps no readings of its models has
+ * none), and the page learns it from the view's own resource: only "no such operation" means no view. Any other
+ * outcome, a refusal or a failed request among them, offers the view, which then shows its own state.
+ */
+async function readModelsView(): Promise<boolean> {
+  let response: Response;
+  try { response = await fetch(MODELS_PATH, { headers: { Accept: "application/json" } }); } catch { return true; }
+  return response.status !== NO_SUCH_OPERATION;
+}
+
 export function App() {
   const [principal, setPrincipal] = useState<Principal | null>(null);
   const [admin, setAdmin] = useState(false);
+  const [modelsView, setModelsView] = useState<ModelsView>(null);
   const [boot, setBoot] = useState<"loading" | "login" | "ready" | "unreachable">("loading");
   const [notice, setNotice] = useState("");
   const refreshSequence = useRef(0);
@@ -141,9 +158,12 @@ export function App() {
   const userId = principal === null ? null : principal.userId;
   useEffect(() => {
     setAdmin(false);
+    setModelsView(null);
     if (userId === null) return;
     let current = true;
     void readAdmin(userId).then((value) => { if (current) setAdmin(value); });
+    // Asked once for a signed-in identity of the page, never on a timer.
+    void readModelsView().then((value) => { if (current) setModelsView(value); });
     return () => { current = false; };
   }, [userId]);
 
@@ -172,7 +192,7 @@ export function App() {
   return (
     <LiveProvider key={`${principal.userId}:${principal.tokenId}`} onAuthLost={handleAuthLost}>
       <Workspace identity={{ userId: principal.userId, type: principal.type, activityProjectId: principal.activityProjectId, admin }}
-        notice={notice} onAuthLost={handleAuthLost} />
+        modelsView={modelsView} notice={notice} onAuthLost={handleAuthLost} />
     </LiveProvider>
   );
 }
@@ -207,7 +227,7 @@ function useInboxCount(onAuthLost: () => void): NavState["inbox"] {
   return count;
 }
 
-function Workspace({ identity, notice, onAuthLost }: { identity: Identity; notice: string; onAuthLost: () => void }) {
+function Workspace({ identity, modelsView, notice, onAuthLost }: { identity: Identity; modelsView: ModelsView; notice: string; onAuthLost: () => void }) {
   const [view, setView] = useState<View>(initialView);
   const current = useRef(view);
   current.current = view;
@@ -227,9 +247,24 @@ function Workspace({ identity, notice, onAuthLost }: { identity: Identity; notic
     document.addEventListener("account:route", onRoute);
     return () => document.removeEventListener("account:route", onRoute);
   }, []);
+  // The Models page covers <main> as the account page does: the shared module says when it opens and closes.
+  const [modelsOpen, setModelsOpen] = useState(false);
+  useLayoutEffect(() => {
+    const onRoute = (event: Event) => {
+      if (!(event instanceof CustomEvent) || typeof event.detail !== "object" || event.detail === null || typeof event.detail.open !== "boolean")
+        throw new Error("models:route requires detail.open");
+      setModelsOpen(event.detail.open);
+    };
+    document.addEventListener("models:route", onRoute);
+    return () => document.removeEventListener("models:route", onRoute);
+  }, []);
+  const models = useRef(modelsView);
+  models.current = modelsView;
 
   const sync = useCallback(() => {
     if (isAccountHash(location.hash)) return;
+    // A models fragment is the Models module's unless the server is known to have no Models view.
+    if (models.current !== false && isModelsHash(location.hash)) return;
     const previous = current.current;
     let route = currentRoute();
     if (route.name === "item" && !route.known) {
@@ -251,6 +286,8 @@ function Workspace({ identity, notice, onAuthLost }: { identity: Identity; notic
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, [sync]);
+  // The server has no Models view: a models fragment the page stands on is now read as any unknown fragment.
+  useEffect(() => { if (modelsView === false) sync(); }, [modelsView, sync]);
 
   // Lists are full-bleed on the surface; document-like record and edit pages sit on the canvas (spec §2.2 Layout).
   const onCanvas = view.route.name === "item";
@@ -270,23 +307,24 @@ function Workspace({ identity, notice, onAuthLost }: { identity: Identity; notic
   }, [view]);
 
   const route = view.route;
-  const active: Origin | null = accountOpen ? null : route.name === "list" ? route.preset : route.name === "search" ? "search" : originOf(route.origin);
+  const covered = accountOpen || modelsOpen;
+  const active: Origin | null = covered ? null : route.name === "list" ? route.preset : route.name === "search" ? "search" : originOf(route.origin);
   const openItem = useCallback((key: string) => { pushItem(key, location.hash); sync(); }, [sync]);
 
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main" onClick={(event) => { event.preventDefault(); main.current!.focus(); }}>Skip to main content</a>
-      <Masthead identity={identity} nav={{ active, inbox }} />
+      <Masthead identity={identity} nav={{ active, inbox }} models={modelsView === true} />
       <main ref={main} id="main" className="workspace" tabIndex={-1} data-view={route.name === "item" ? route.edit ? "edit" : "record" : route.name}>
         <PendingWriteNotice />
         {notice !== "" && <p role="status" className="notice">{notice}</p>}
         {view.lists.map((entry) => <div key={entry.id} hidden={route.name !== "list" || entry.id !== view.shown} data-list={entry.route.preset} data-list-entry={entry.id}>
-          <Browse view={{ presentation: "list", preset: entry.route.preset }} initial={entry.route.state} earlierSearchText={false} active={!accountOpen && route.name === "list" && entry.id === view.shown}
+          <Browse view={{ presentation: "list", preset: entry.route.preset }} initial={entry.route.state} earlierSearchText={false} active={!covered && route.name === "list" && entry.id === view.shown}
             userId={identity.userId} activityProjectId={identity.activityProjectId}
             onOpen={openItem} onAuthLost={onAuthLost} />
         </div>)}
         {view.search !== null && <div hidden={route.name !== "search"} data-search-entry="">
-          <Browse view={SEARCH_VIEW} initial={view.search.route.state} earlierSearchText={view.search.route.earlierText} active={!accountOpen && route.name === "search"}
+          <Browse view={SEARCH_VIEW} initial={view.search.route.state} earlierSearchText={view.search.route.earlierText} active={!covered && route.name === "search"}
             userId={identity.userId} activityProjectId={identity.activityProjectId}
             onOpen={openItem} onAuthLost={onAuthLost} />
         </div>}
@@ -296,6 +334,7 @@ function Workspace({ identity, notice, onAuthLost }: { identity: Identity; notic
           onEditDone={() => { if (closeEdit(route.key) === "replaced") sync(); }} />}
       </main>
       <div data-account-outlet="" data-account-user-id={identity.userId} hidden />
+      {modelsView === true && <div data-models-outlet="routed" hidden />}
     </div>
   );
 }
