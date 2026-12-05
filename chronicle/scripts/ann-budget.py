@@ -132,7 +132,7 @@ class Server:
                       maxBodyBytes=268435456, maxFileBytes=268435456, maxMessages=100000)
         for kind, path in (('annotation', '/v1/chat/completions'), ('embedding', '/v1/embeddings')):
             config[kind].update(endpoint=stub_origin + path, credentialFile=str(root / 'empty'), model=f'stub-{kind}', revision='ann-budget', timeoutSeconds=60)
-        config['annotation'].update(requestPolicy='strict-json-schema', maxResponseBytes=1048576)
+        config['annotation'].update(maxResponseBytes=1048576)
         config['embedding'].update(dimensions=DIMENSIONS, sendDimensions=False, maxResponseBytes=16 * 1024 * 1024, queryPrefix='query: ', documentPrefix='passage: ')
         (root / f'{label}.json').write_text(json.dumps(config))
         log = (root / f'{label}.log').open('w')
