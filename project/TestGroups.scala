@@ -39,7 +39,7 @@ object TestGroups {
 /** Settings that run a configuration's suites as concurrent forked groups: group i is one test JVM whose environment gets
   * `environments(i)`, the variables of a database or a server that no other group uses. Suites inside a group stay serial. A group
   * holding a `serial` suite runs while no other task runs (for suites whose own deadlines are CPU-bound, such as a child JVM that must
-  * finish within seconds, or claims that must all be made within the leases they give). */
+  * finish within seconds, or a case of minutes that takes half of its bound and more once other groups run beside it). */
 object TestGroupSettings {
   private val ExclusiveGroup = Tags.Tag("exclusive-test-group")
 

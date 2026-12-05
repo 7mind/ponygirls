@@ -286,8 +286,14 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = archive.pageChunks(reader,id,0,100,Some(view))
   /** The page of a view's chunks with ordinals in [offset, offset+limit). */
   def chunks(reader: String,id: UUID,view: ContentView,offset: Int,limit: Int): ChunksResult = archive.pageChunks(reader,id,offset,limit,Some(view))
-  /** The raw files of a revision: a read both archives have outside a port. */
+  /** The raw files of a revision, whole: the raw store's `raw` ([[RawStore]]) on the stores that have the port
+    * ([[raws]]), and the ClickHouse store's own read until it has it (A6). */
   def raw(reader: String,id: UUID,revision: Int): RawResult
+  /** The raw files of this store as their port answers them ([[RawStore]]), in windows of `windowBytes`: over the
+    * state every other port of the store answers from, with pins that state that size. PostgreSQL: the port's
+    * adapter on the store's database and archive, both of its sizes `windowBytes` (PostgresRawStore; a server's
+    * archive is that adapter with the sizes of its wiring). In memory: the archive's (DummyArchive.raws). */
+  def raws(windowBytes: Int): RawStore
   /** `messages` of the archive with `pageBytes` in the place of the port's bound of a page (SessionReads.messagePageBytes). */
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult
   /** The job as the store keeps it. */
@@ -347,6 +353,9 @@ enum StorePart {
     * that reads the tags of a published generation needs it, the hints' union of a head's and its published
     * generation's tags among them. */
   case Search
+  /** The raw files: the raw store's port (ContractStore.raws), a revision's files whole and in byte windows to a
+    * browser session (A6). */
+  case Raw
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the
@@ -370,6 +379,15 @@ trait StoreAdapter {
     * for the case, a lease the case gives is not shorter than that bound, so that no lease can end before the case's
     * bound does. */
   def caseLease(own: Int,declared: Option[FiniteDuration]): Int = own
+  /** How long a contract case waits, at most, for what its own run does on this backend (the bound of a wait that only
+    * ends a hung run), given the case's own and the bound that the case's leg declares for the case (None: the leg
+    * declares none). Such a wait is a value of the leg, as the lease of [[caseLease]] is (decided by the integrator
+    * under the owner's decision Q394, for a fixture value of a contract case that is not the case's subject and that
+    * only removes a race with real time): the case's own, unless the backend says otherwise, and the in-memory and
+    * the PostgreSQL backend give it as it is. A backend that says otherwise guarantees this: on a leg that declares
+    * a bound for the case, the wait is not shorter than that bound, so that a run which is only slow is failed by the
+    * case's bound and by no wait inside it. */
+  def caseWait(own: FiniteDuration,declared: Option[FiniteDuration]): FiniteDuration = own
   /** Whether a publication on this backend has a last phase, which makes the staged pieces searchable part by part
     * and whose stopping part a job's resume hint names (SessionArchive, ''Publications''). A store that makes a piece
     * searchable as it stages it has none: the cases of that phase (a fault of StoreOperation.SearchEntries, the
@@ -478,6 +496,7 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def headSnapshot(reader: String,id: UUID): IngestRequest = value.headSnapshot(reader,id)
   def ingestLegacy(owner: String,request: IngestRequest): IngestReceipt = value.ingestLegacy(owner,request)
   def raw(reader: String,id: UUID,revision: Int): RawResult = value.raw(reader,id,Some(revision))
+  def raws(windowBytes: Int): RawStore = value.raws(windowBytes)
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = value.messagesWithin(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = value.jobRecord(id)
   def ledger(job: UUID,window: Int): List[LedgerRecord] = value.ledgerRecords(job,window)

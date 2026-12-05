@@ -22,7 +22,8 @@ final class ClickHouseProjectedAgainSuite extends ServerSuite {
     Engines.over(db, Engines.Units, wire).evalTap(_.createTables(index.tables)).map(engine => index.units(engine) -> wire)
   }
   /** What a statement is: a unit's opening read, a read of rows of `control` (one key, a range of keys with its limit,
-    * a statement over whole kinds), a staged `INSERT`, a unit's block and its read-back. */
+    * a statement over whole kinds), the engine's read of the recorded floor after such a statement, a staged `INSERT`,
+    * a unit's block and its read-back. */
   private def named(request: WireRequest): String = {
     val parameters = request.query.toMap
     val statement = parameters.getOrElse("query", new String(request.body, UTF_8))
@@ -31,11 +32,13 @@ final class ClickHouseProjectedAgainSuite extends ServerSuite {
     else if (statement == "INSERT INTO control FORMAT JSONEachRow") "block"
     else if (statement.startsWith("SELECT groupArray(commit_id)")) "read-back"
     else if (statement.startsWith("INSERT INTO retrieval_")) "staged INSERT"
+    else if (statement.startsWith("SELECT (SELECT throwIf(max(n1) > {head:UInt64}, {snapshot_collected:String})")) Floor
     else if (parameters.keysIterator.exists(_.startsWith("param_snapshot_kind_"))) s"statement over $kinds"
     else parameters.get("param_limit").fold(s"key of $kinds")(limit => s"range of $kinds, $limit")
   }
   /** The statements `work` sends, in their order. */
   private def sent[A](wire: RecordingWire)(work: IO[A]): IO[List[String]] = IO(wire.requests.size).flatMap(before => work *> IO(wire.requests.drop(before).map(named)))
+  private val Floor = "floor"
   private def range(kind: String, limit: Int): String = s"range of $kind, $limit"
 
   store.test("outstanding asks for the rows of many sources by one range of keys, and for their publications by one more in an account-controlled index; sources that other rows separate cost a range more, and none costs a statement of its own") { db =>
@@ -79,11 +82,14 @@ final class ClickHouseProjectedAgainSuite extends ServerSuite {
       } yield {
         val preferences = s"statement over ${TestPreferences.Kind}"
         // Heads the index did not hold: no job to replace.
-        assertEquals(fresh, List("opening read", range(Names.Source, 40), preferences) ++ List.fill(40)("staged INSERT") ++ List("block", "read-back"))
+        // A unit that records a stage reads the stage floor of its head, the engine's row, the first time it records.
+        val staged = List("staged INSERT", "key of engine.floor") ++ List.fill(39)("staged INSERT")
+        assertEquals(fresh, List("opening read", range(Names.Source, 40), preferences, Floor) ++ staged ++ List("block", "read-back"))
         assertEquals(kept, List("opening read", range(Names.Source, 40)))
         // New heads over held ones: the jobs they replace by one range, and for each the rows of its earlier job's accepted vectors.
-        assertEquals(replaced, List("opening read", range(Names.Source, 40), preferences, range(Names.Job, 40)) ++
-          List.fill(40)(List("staged INSERT", range(Names.Accepted, RetrievalViews.RowsPerRead))).flatten ++ List("block", "read-back"))
+        assertEquals(replaced, List("opening read", range(Names.Source, 40), preferences, Floor, range(Names.Job, 40)) ++
+          List("staged INSERT", "key of engine.floor", range(Names.Accepted, RetrievalViews.RowsPerRead)) ++
+          List.fill(39)(List("staged INSERT", range(Names.Accepted, RetrievalViews.RowsPerRead))).flatten ++ List("block", "read-back"))
         assertEquals(left, Outstanding(Set.empty, Set.empty))
       }
     })

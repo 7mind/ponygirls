@@ -233,6 +233,9 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
     * runs no unit, the context reads of `Application`. It answers the identity as the session is judged in that
     * unit; a session that is not live there is refused `unauthorized`. */
   def currentBrowser(identity: Identity): Identity = units.read(unit => credentials.current(unit,identity))
+  /** The re-check of a browser session (Credentials.current) on the view of a unit that its caller is given: the
+    * judgement a caller hands to a store that runs it in the unit of a read ([[RawStore]], ''The session''). */
+  private[chronicle] def currentBrowser(unit: AccountReading,identity: Identity): Identity = credentials.current(unit,identity)
   /** The re-check of a browser session (Credentials.current) in the transaction its caller runs on `c`. */
   private[chronicle] def currentBrowser(c: Connection,identity: Identity): Identity = credentials.current(joined(c),identity)
   // The owner's mutations: Auth's rules, each in a unit of the owner's mutations (OwnerMutations.mutate), which has

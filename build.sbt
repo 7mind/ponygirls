@@ -74,8 +74,9 @@ lazy val losslessJson = project.in(file("shared/lossless-json")).settings(scala3
 lazy val manureTestGrouping: Option[TestGrouping] = sys.env.get("MANURE_TEST_GROUP_JDBC").map { databases =>
   TestGrouping(databases.split(' ').toSeq, sys.env.get("MANURE_TEST_GROUP_SEED").fold(0L)(_.toLong))
 }
+// The suites of ClickHouseSuites are no suites of Test (manureServer's filter): they take no place in a group either.
 def manureTestGroupingSettings(isolated: Seq[IsolatedSuite], serial: Seq[IsolatedSuite]): Seq[Setting[?]] =
-  manureTestGrouping.toSeq.flatMap(grouping => TestGroupSettings(grouping, "manure", isolated, serial, "MANURE_TEST_JDBC_URL"))
+  manureTestGrouping.toSeq.flatMap(grouping => TestGroupSettings.of(Test, suite => !onClickHouse(suite), grouping.databases.map(database => Map("MANURE_TEST_JDBC_URL" -> database)), grouping.seed, "manure", isolated, serial))
 lazy val manureStorage = project.in(file("manure/server")).settings(scala3LibrarySettings ++ manureTestChildSettings).settings(
   name := "manure-storage"
 ).settings(manureTestGroupingSettings(Nil, Nil))
@@ -198,7 +199,14 @@ lazy val manureIsolatedSuites = manureSerialSuites ++ Seq(
   IsolatedSuite("manure.PostgresCatalogueSuite", "33 cases, one PostgreSQL fixture each; 16 s"),
   IsolatedSuite("manure.RootMigrationPostgresSuite", "PostgreSQL and payload-root migration cases; 18 s")
 )
-lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings).settings(
+// Manure's storage on ClickHouse (manure.storage.clickhouse) is built on the engine alone; no configuration selects it. Its suites take the engine's owned-server
+// fixtures by a test-to-test dependency. They are the classes of the backend's test sources whose names hold "ClickHouse": the ClickHouse legs of the contract
+// suites, beside their in-memory and Postgres legs, and what only that store has. They need a ClickHouse server the runner owns and run in ClickHouseSuites
+// (manure/scripts/test-clickhouse.sh: manureServer/ClickHouseSuites/testFull); every other suite runs in Test, as before (manure/scripts/test-backend.sh), in
+// its groups. Each suite is in exactly one configuration; both write their JUnit XML to manure/backend/target/test-reports, which each runner moves aside first.
+lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test").configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
+  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
+  ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
   name := "manure-server",
   Compile / mainClass := Some("manure.Main"),
   assembly / mainClass := Some("manure.Main"),
@@ -319,10 +327,10 @@ lazy val chronicleTestGroupingSettings: Seq[Setting[?]] = chronicleTestGrouping.
     Global / concurrentRestrictions := Seq(Tags.limitAll(EvaluateTask.SystemProcessors), Tags.limit(Tags.ForkedTestGroup, grouping.databases.size), Tags.exclusiveGroup(Tags.Clean))
   )
 }
-// Suites of ClickHouseSuites that run while no other group runs, after the other groups have ended: a case of theirs races real time against the leases it
-// gives, and what the other groups take of the host is taken from it. The owner decides which suites: none is added without his word.
+// Suites of ClickHouseSuites that run while no other group runs, before the other groups or after them as sbt orders its tasks: a case of theirs comes near
+// its bound once the other groups take of the host beside it. The owner decides which suites: none is added without his word.
 lazy val chronicleClickHouseSerialSuites = Seq(
-  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "700 claims that raced the leases of 300 s which the case gave on this leg until the owner's decision Q387 (\"T11 (25 Nov restart), flag off\"): 157 to 201 s beside five other groups, 147 to 155 s in the exclusive group; the suite 742 to 772 s. Since Q387 the case gives its own bound there (20 minutes); the suite keeps this group until it has been measured beside the others without that race")
+  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "measured with the suite beside the five other groups (slice H14-4: three lanes at a14946bf4, each passed): \"T5: a Running incremental job whose lease ended ...\" took 152, 146 and 184 s of its bound of 300 s, half of the bound or more in two of the three, against 89 to 139 s in the exclusive group (eleven runs). Those three lanes are judged against the bounds of this tree: \"T5 worker run\" took 148, 178 and 164 s in them, half or more of the 300 s it had when measured in two of the three and under half of the 600 s that this slice declares for it on this leg; the three other cases stayed under half of their bounds, which did not change. The suite took 858 to 936 s beside them and 607 to 786 s in this group, the lane 986 to 1,132 s without the group and 1,246 to 1,653 s with it (ten runs that passed). The race for which the group was made is gone: since the owner's decision Q387 the leases of \"T11 (25 Nov restart), flag off\" are that case's bound on this leg")
 )
 // Suites of ClickHouseSuites that get a group (and server) of their own: slow ones bound the grouped wall time. Beside the exclusive suite there is none: with
 // six groups the five that run side by side share 2,379 s of suites (the longest group 751 s), and a group for one of the longest (PublicationClickHouseTest
