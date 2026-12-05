@@ -89,6 +89,7 @@
           };
           ponygirls-pi-ui = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-ui/package.nix { inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-settings; };
           ponygirls-pi-settings = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-settings/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
+          ponygirls-pi-search = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
           ponygirls-pi-extensions = pkgs.callPackage ./nix/pkg/pi-extensions/package.nix {
             inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings;
           };
@@ -390,6 +391,23 @@
             node --input-type=module -e 'import { parseToggleCommand } from "@ponygirls/pi-settings"; if (parseToggleCommand("on").enabled !== true) throw new Error("Compiled settings import failed")'
             test ! -e ${self.packages.${system}.ponygirls-pi-extensions}/ponygirls-pi-settings
             test "$(readlink ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/pi-settings)" = ${self.packages.${system}.ponygirls-pi-settings}
+            touch $out
+          '';
+          ponygirls-pi-search = pkgs.runCommand "ponygirls-pi-search-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+          } ''
+            export HOME=$TMPDIR
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-pi-search} ponygirls-pi-search
+            chmod -R u+w ponygirls-pi-search
+            cd ponygirls-pi-search
+            mkdir -p node_modules ../node_modules/@ponygirls
+            ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
+            ln -s ${self.packages.${system}.ponygirls-pi-search} ../node_modules/@ponygirls/pi-search
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts
+            cd ..
+            node --input-type=module -e 'import { openSearchIndex } from "@ponygirls/pi-search"; const index = openSearchIndex({ path: null }); index.put({ key: "k", digest: "d", text: "HTTPServer" }); if (index.words("server", { kind: "all" }, { limit: 1, offset: 0 }).total !== 1) throw new Error("Compiled search import failed")'
             touch $out
           '';
           ponygirls-model-picker = pkgs.runCommand "ponygirls-model-picker-test" {
