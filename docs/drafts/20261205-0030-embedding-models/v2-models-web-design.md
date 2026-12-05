@@ -87,7 +87,8 @@ Deliberately not shared with `account-web`, and nothing of it edited:
   aborts both requests, both timers are cleared, the `ResizeObserver` is disconnected, the outlet's children are
   removed and (routed) the host is shown again. **Pausing** (the tab is not visible; an embedded outlet has no box
   because the host hid an ancestor, as Chronicle hides a retained view, `chronicle/web/src/App.tsx:312` **[C]**): the
-  same, with nothing removed; on return a resource older than its interval is asked at once. The installation's
+  same, with nothing removed; on return a resource older than its interval is asked at once ("on return" is a return
+  that the browser reports: section 5). The installation's
   `hashchange` and `visibilitychange` listeners and its observer live with the page and end with `dispose()`.
 
 **The two modules on one page (routed hosts).** `account.js` records the sibling mains that were not `hidden` when it
@@ -271,7 +272,13 @@ During a hold the worker's calls are refused as `model-identity` **[V1 O7]**: re
   refresh of that resource ends; a reader's own act (Retry, another range, reopening) asks once, and ends the same
   way if it meets the same refusal (narrowed after the review: the sentence read "none until Retry or reopening").
   Nothing is asked while paused or after leaving (section 2), and whether the view has a box is looked at each time
-  a request is about to be made, not only when an observer reports.
+  a request is about to be made, not only when an observer reports. Narrowed after the reviewer's check, no code:
+  (a) the 1-hour history read beside another range for a change's rate is a reading of its own: refused, it ends
+  until the view is opened again, whatever the reader reads meanwhile, and the notice then gives the counts alone
+  while another range than 1 h is selected; (b) a refresh that is due while the view has no box is skipped, and the
+  next is at the browser's report of the box's return, or else one interval later: "at once on return" is of a
+  return that the browser reports (a hide and a show inside one rendering frame are reported as nothing, and a
+  refresh skipped across them is made an interval later, for the two long ranges up to an hour).
 - **The largest answer.** V1 bounds it at 2 MiB and 50,000 numbers. **[R]** A history of 288 points, 6 entries and 32
   arrays an entry with large numbers: 430,515 bytes, 55,365 numbers; `JSON.parse` 1.5 ms median (5.8 ms worst of 20);
   shaping one entry into the four charts' paths and 3,168 bar rectangles 4.3 ms median (9.8 ms worst); Node 24 on this
@@ -544,5 +551,8 @@ The coordinator's, of 2026-12-05 (`unit-V2-partB.md` of the campaign, and its me
   (host contract). (6) The view does not open while the account module shows its outlet; what is read is the
   `hidden` attribute of the host's `[data-account-outlet]`, since `account:route` is silent for an enrollment landing.
   (7) A lone point of an area is drawn as a marker. (8) A rate that would read 0 is no rate.
+- **After the reviewer's check** (`evidence/V2/review-2.md`; settled by sentences, section 5). A refused background
+  reading of the rate ends until the view is opened again. A refresh due while the view has no box is skipped; "at
+  once on return" is of a return that the browser reports.
 - **The author's own choices** marked "(mine; …)" stand, with two notes: an age is counted against the answer's `at`
   and changes when an answer arrives; the selected range is not in the address.
