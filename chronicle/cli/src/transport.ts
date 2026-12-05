@@ -111,7 +111,7 @@ export class Http {
         const failure = httpFault(path, data, response.status);
         if (options.pinnedRefusal !== undefined && response.status === 403 && isObject(data) && Object.keys(data).sort().join(',') === 'code,message' && failure.code === PINNED_REFUSAL.code && failure.message === PINNED_REFUSAL.message) throw options.pinnedRefusal;
         if (mutation && !failure.definitive) throw uncertain(null);
-        if (failure.code === 'rate-limited' && path === JOBS_PATH) { const seconds = response.headers.get('retry-after'); throw new RemoteError('unavailable', `Job operation limit reached; retry after ${seconds !== null && /^\d{1,9}$/.test(seconds) ? `${seconds} s` : 'the limit window'}.`, failure.code); }
+        if (failure.code === 'rate-limited' && path === JOBS_PATH) { const seconds = response.headers.get('retry-after'); throw new RemoteError('unavailable', `Job operation limit reached; retry after ${seconds !== null && /^\d{1,9}$/.test(seconds) ? `${seconds} s` : 'the limit window'}.`, failure.code, null); }
         throw remoteFailure(failure.code, { message: failure.message, secrets });
       }
       return { data, headers: response.headers };
@@ -133,7 +133,7 @@ export interface JobAnswer { readonly result: Result; readonly windowsToAnnotate
   * after sending leaves its outcome unknown, recoverable with the same request ID. */
 export async function jobOperation(http: Http, token: string, operation: Operation, requestId: string, mutation: boolean): Promise<JobAnswer> {
   const missingRoute = new CliError('version-mismatch', 'This server predates job operations for tokens; use --auth session or upgrade the server.');
-  const pinnedRefusal = new RemoteError('forbidden', 'The token lacks the OperateJobs scope (with Read) needed for jobs, jobs retry and retry-failed: give it in Settings or mint one with --scopes Read,OperateJobs, or use --auth session.', 'forbidden');
+  const pinnedRefusal = new RemoteError('forbidden', 'The token lacks the OperateJobs scope (with Read) needed for jobs, jobs retry and retry-failed: give it in Settings or mint one with --scopes Read,OperateJobs, or use --auth session.', 'forbidden', null);
   let reply: HttpReply;
   try { reply = await http.request(JOBS_PATH, 'POST', encodeWire('ClientEnvelope', new ClientEnvelope(requestId, operation)), { token }, mutation, { missingRoute, pinnedRefusal }); }
   catch (error) { if (error instanceof CliError && error.code === 'uncertain') throw jobUncertain(requestId); throw error; }
