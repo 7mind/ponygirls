@@ -1,15 +1,15 @@
 /**
  * Layout and accessibility (U15): the narrow layout's drawers (10a to 10c), both themes (11a, 11b) with the precedent's
  * text audit (no text below 12 px, contrast at least 4.5:1), no horizontal overflow, the keyboard in menus and the log
- * region; a room id of the greatest length (63 characters) in the composer's room chip and in the menu of the masthead's
- * room switcher.
+ * region; a room id of the greatest length (63 characters) in the composer's room chip, in the menu of the masthead's room
+ * switcher and in the dialogs that name the room.
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Locator, Page } from "playwright-core";
 import { openWorld, type World } from "./harness.ts";
 import { composer, fillIn, picker } from "./participants.ts";
-import { main, message, roster, same, scene, text, timeline, until } from "./scenes.ts";
+import { main, message, roster, same, scene, shows, text, timeline, until } from "./scenes.ts";
 
 let world: World;
 const MIN_TEXT_PX = 12, MIN_CONTRAST = 4.5;
@@ -192,3 +192,68 @@ test("a room id of the greatest length at 390 px: with the masthead's room switc
       "the menu and the entry end inside the viewport; the entry keeps the whole id in its text and title");
   }, NARROW);
 });
+
+/** A dialog as it opened: whether it is wider inside than its box, how far it is scrolled sideways, whether every part of
+ * it lies inside its box from the left edge to the right one, and whether a part of it holds more than its own width (cut
+ * there, or reaching out of it). */
+const fit = (dialog: Locator) => dialog.evaluate((element) => {
+  const box = element.getBoundingClientRect();
+  const parts = [...element.querySelectorAll("*")];
+  return {
+    wider: element.scrollWidth > element.clientWidth, scrolled: element.scrollLeft,
+    inside: parts.every((part) => { const inner = part.getBoundingClientRect(); return inner.left >= box.left && inner.right <= box.right; }),
+    overfull: parts.some((part) => part.scrollWidth > part.clientWidth),
+  };
+});
+const FITS = { wider: false, scrolled: 0, inside: true, overfull: false };
+
+for (const width of [390, 1440]) {
+  test(`a room id of the greatest length at ${width} px: the Join dialog is not wider inside than its box and does not open scrolled sideways, also with a refusal that names the room; the id wraps, whole, in its heading and its sentences`, async () => {
+    const room = longId(`join${width}`);
+    await world.join("bob", room);
+    await world.archive(room, true);
+    await scene(world, "alice", `#/room/${room}`, async ({ page }) => {
+      await main(page).getByRole("button", { name: "Join…" }).click();
+      // Found by its accessible name: the whole id.
+      const dialog = page.getByRole("dialog", { name: `Join ${room}?` });
+      await dialog.waitFor();
+      same(await fit(dialog), FITS, "the Join dialog holds its heading and its sentence inside its box, not scrolled");
+      same(await text(dialog.locator("strong")), room, "the sentence names the room in full");
+      // The room is archived: joining is refused in words that name it.
+      await dialog.getByRole("button", { name: "Join", exact: true }).click();
+      await shows(dialog.getByRole("alert"), `The room ${room} is archived.`, "the refusal names the room in full");
+      same(await fit(dialog), FITS, "with the refusal the Join dialog still holds everything inside its box, not scrolled");
+    }, { width, height: 844 });
+  });
+
+  test(`a room id of the greatest length at ${width} px: the Archive dialog is not wider inside than its box and does not open scrolled sideways; the id wraps, whole, in its heading`, async () => {
+    const room = longId(`archive${width}`);
+    await world.join("operator", room);
+    await scene(world, "operator", `#/room/${room}`, async ({ page }) => {
+      await composer(page).waitFor();
+      await page.getByRole("button", { name: "Room menu" }).click();
+      await page.getByRole("menu", { name: "Room" }).getByRole("menuitem", { name: "Archive room…" }).click();
+      // Found by its accessible name: the whole id.
+      const dialog = page.getByRole("dialog", { name: `Archive ${room}?` });
+      await dialog.waitFor();
+      same(await fit(dialog), FITS, "the Archive dialog holds its heading inside its box, not scrolled");
+    }, { width, height: 844 });
+  });
+
+  test(`a room id of the greatest length at ${width} px: the Remove dialog is not wider inside than its box and does not open scrolled sideways; the id wraps, whole, in its sentence`, async () => {
+    const room = longId(`remove${width}`);
+    await world.join("operator", room);
+    await world.join("bob", room);
+    await scene(world, "operator", `#/room/${room}`, async ({ page }) => {
+      await composer(page).waitFor();
+      // Narrow, the roster is a drawer.
+      if (width <= 720) await page.getByRole("button", { name: "Roster", exact: true }).click();
+      await roster(page).getByRole("button", { name: "Actions for bob/human" }).click();
+      await page.getByRole("menu", { name: "Actions for bob/human" }).getByRole("menuitem", { name: "Remove…" }).click();
+      const dialog = page.getByRole("dialog", { name: "Remove bob/human?" });
+      await dialog.waitFor();
+      same(await fit(dialog), FITS, "the Remove dialog holds its sentence inside its box, not scrolled");
+      same(await text(dialog.locator("strong").nth(1)), room, "the sentence names the room in full");
+    }, { width, height: 844 });
+  });
+}
