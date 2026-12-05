@@ -354,22 +354,25 @@ export class ProjectSettings {
         const enabled = upload.op === 'inherit' ? null : upload.value;
         const tokenHash = binding === null ? stored.tokenHash : binding.tokenHash;
         const reason = (error: unknown): string => error instanceof Error ? error.message : String(error);
-        saveCapture();
-        try {
-          boundary();
-          if (scope === 'global') {
-            // The global switch and the fingerprint are one write of one file.
-            write({ ...stored, enabled, tokenHash });
-          } else if (scope === 'project') {
-            // Read again: the capture settings of this Apply are in the file by now.
-            this.writeProject(ctx, this.readAt(ctx, projectLocation(ctx, this.project), defaults), defaults, [upload], signal);
-          } else if (alteringHistorianChanges(snapshot.session, [upload]).length > 0) {
-            const data = sessionEnabledData(sessionId, enabled); boundary();
-            this.pi.appendEntry(UPLOAD_TYPE, data); boundary();
+        if (scope === 'project') {
+          // One write holds the capture settings and the switch, at the project location that was read, confirmed
+          // and locked for this Apply: no part of it goes to a location resolved anew.
+          this.writeProject(ctx, fresh, defaults, changes, signal);
+        } else {
+          saveCapture();
+          try {
+            boundary();
+            if (scope === 'global') {
+              // The global switch and the fingerprint are one write of one file.
+              write({ ...stored, enabled, tokenHash });
+            } else if (alteringHistorianChanges(snapshot.session, [upload]).length > 0) {
+              const data = sessionEnabledData(sessionId, enabled); boundary();
+              this.pi.appendEntry(UPLOAD_TYPE, data); boundary();
+            }
+          } catch (error) {
+            if (capture.length === 0) throw error;
+            throw new Error(`The other settings of this Apply were saved; Chronicle upload was not: ${reason(error)}`, { cause: error });
           }
-        } catch (error) {
-          if (capture.length === 0) throw error;
-          throw new Error(`The other settings of this Apply were saved; Chronicle upload was not: ${reason(error)}`, { cause: error });
         }
         if (scope === 'global' || binding === null) return;
         // The destination and its token fingerprint are global, whichever scope is switched on. The fingerprint is

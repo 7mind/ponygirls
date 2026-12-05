@@ -610,6 +610,23 @@ test('review 2: a project ON whose file cannot be written stores no fingerprint'
   assert.deepEqual([storedUpload(f).tokenHash, existsSync(f.projectTarget), controller.pending('project').length], [null, false, 1]);
 });
 
+test('review 4: the upload switch is written to the project location confirmed at the start of its Apply, never to one resolved anew', async t => {
+  const f = adapterFixture(t); withDestination(f);
+  const confirmed = f.ctx.cwd, retargeted = join(f.directory, 'retargeted'), link = join(f.directory, 'link');
+  mkdirSync(retargeted); symlinkSync(confirmed, link); f.ctx.cwd = link;
+  const controller = f.make();
+  controller.selectScope('project'); select(controller, 'upload'); controller.toggleSelected();
+  // The Apply asks for the project's trust each time it resolves the project location. The first question is the
+  // resolution that is confirmed and locked; the link is retargeted at the second, before that one resolves.
+  f.state.beforeApply = () => {
+    let questions = 0;
+    f.ctx.isProjectTrusted = () => { if (++questions === 2) { rmSync(link); symlinkSync(retargeted, link); } return true; };
+  };
+  await run(controller.beginApply());
+  assert.match(controller.state().notice, /^Apply did not complete: Error: Historian project trust or settings target changed before write\./);
+  assert.deepEqual([existsSync(join(retargeted, '.pi', 'historian.json')), existsSync(f.projectTarget), storedUpload(f).tokenHash], [false, false, null]);
+});
+
 async function extensionFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'historian-command-ui-'));
   const agentDir = join(directory, 'agent');
