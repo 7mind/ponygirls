@@ -89,8 +89,9 @@ shows the mode, the server's reason and **Search lexically instead**, which
 rewrites the term to `mode:lexical` in the visible query and applies it. When a
 later batch is refused, a query that names its mode keeps the loaded results
 under the same refusal, which also offers to load that batch again; a query
-that names none is asked again from its first result, so that rankings are not
-mixed. While
+that names none is asked again from its first result, once, so that rankings
+are not mixed, and a batch refused after that is shown with the server's reason
+until the reader loads it again. While
 records are not yet indexed, "N records are not yet indexed for semantic
 search; results may be incomplete" is shown.
 
