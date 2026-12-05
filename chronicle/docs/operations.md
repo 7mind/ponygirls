@@ -743,8 +743,10 @@ run can still present a claim.
   "A start beside a serving stand-by, after the first application" under
   [Browser sessions on the shared account tables](#browser-sessions-on-the-shared-account-tables-migration-034)). A
   later start finds the index and builds nothing. A start builds the index itself only on a heap of at most 1 GiB. It
-  measures the heap when it begins, before its locks: the bound is a threshold of cost, and a heap that grows across
-  it while the start waits for its locks is built inline at about the bound's size. Above the bound a start refuses
+  looks for the index and measures the heap twice, in the schema where it makes its relations: when it begins, and
+  again immediately before the migration. The bound is a threshold of cost, and the second look applies the rule to
+  what is there then: an index dropped above the bound, and a heap grown across it, between the two refuse the start
+  at the second, and it leaves nothing. Above the bound a start refuses
   with `migration-required` and names the command, which is run before the upgrade while the running release keeps
   serving, in psql (autocommit) as the table's owner:
 

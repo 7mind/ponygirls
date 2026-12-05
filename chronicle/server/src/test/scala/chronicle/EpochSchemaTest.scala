@@ -127,6 +127,50 @@ final class EpochSchemaTest extends munit.FunSuite {
     } finally if(state()._1!="valid") { operator(s"DROP INDEX CONCURRENTLY IF EXISTS ${Database.candidateIndex}"); db.initialize() }
   }}
 
+  /** The candidate index in the schema where the connections of `db` make their relations: whether it is valid, and
+    * none where that schema has none. */
+  private def own(db: Database): Option[Boolean] = db.transaction(c => Sql.one(c,"SELECT i.indisvalid FROM pg_index i JOIN pg_class r ON r.oid=i.indexrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()",Database.candidateIndex)(_.getBoolean(1)))
+  /** The relation the name `relation` resolves to along the search path of the connections of `db`, with its schema. */
+  private def resolved(db: Database,relation: String): Option[String] = db.transaction(c => Sql.one(c,"SELECT n.nspname||'.'||r.relname FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.oid=to_regclass(?)",relation)(_.getString(1)))
+  /** The bytes of the main relation of `table`, named with its schema. */
+  private def bytes(db: Database,table: String): Long = db.transaction(c => Sql.one(c,"SELECT pg_relation_size(?::regclass)",table)(_.getLong(1)).get)
+
+  test("the candidate index's gate looks where the start builds: an own table above the threshold without its index refuses the start, naming its size, although the search path has another archive's valid index of the name behind it") { database { (config,db) =>
+    assertEquals((own(db),bytes(db,"public.ch_archive_fragments")),(Some(true),0L),"the other archive: its index valid, its table empty")
+    Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (schema,scoped) =>
+      scoped.initialize()
+      val (session,_)=seed(scoped)
+      scoped.transaction { c =>
+        Sql.exec(c,"INSERT INTO ch_archive_fragments(session_id,revision,ordinal,value) VALUES(?,1,0,'metadata fragment')",session)
+        Sql.exec(c,s"DROP INDEX $schema.${Database.candidateIndex}"); ()
+      }
+      val size=bytes(scoped,s"$schema.ch_archive_fragments")
+      assert(size>0)
+      assertEquals((own(scoped),resolved(scoped,Database.candidateIndex)),(None,Some(s"public.${Database.candidateIndex}")),"the name resolves to the other archive's index along the path")
+      val error=intercept[DomainError](scoped.initialize(0L))
+      assertEquals(error.code,"migration-required")
+      assert(error.detail.contains(s"ch_archive_fragments has $size bytes") && error.detail.contains(Database.candidateIndexBuild),error.detail)
+      assertEquals(own(scoped),None,"the refused start built nothing")
+    }
+  }}
+
+  test("the candidate index's gate looks where the start builds: a fresh schema of its own starts and gets its index, although the other archive behind it on the search path has a table above the threshold without its index") { database { (config,db) =>
+    val (session,_)=seed(db)
+    db.transaction { c =>
+      Sql.exec(c,"INSERT INTO ch_archive_fragments(session_id,revision,ordinal,value) VALUES(?,1,0,'metadata fragment')",session)
+      Sql.exec(c,s"DROP INDEX ${Database.candidateIndex}"); ()
+    }
+    try {
+      assert(bytes(db,"public.ch_archive_fragments")>0)
+      Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (_,scoped) =>
+        assertEquals(resolved(scoped,"ch_archive_fragments"),Some("public.ch_archive_fragments"),"the name resolves to the other archive's table along the path")
+        scoped.initialize(0L)
+        assertEquals(own(scoped),Some(true))
+      }
+      assertEquals(own(db),None,"the other archive's table got no index")
+    } finally db.initialize()
+  }}
+
   test("a restart re-runs 013 and then 024 over existing revisions: the revision guard keeps the epoch columns, the layout check is added once and validated, no indexing row changes") { database { (config,db) =>
     val (session,_)=seed(db)
     changed(db,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
