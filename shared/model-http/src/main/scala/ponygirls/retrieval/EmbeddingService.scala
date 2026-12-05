@@ -75,9 +75,10 @@ trait EmbeddingGuard {
   /** Asked when a call begins, and again immediately before the request is handed to the transport (after any wait
     * for admission or for a credential): fails `model-identity` while the binding's state is `Changed`. */
   def before: IO[Unit]
-  /** Given the headers of an answer of a successful status before its body is read: fails `model-identity` unless
-    * they carry exactly one [[EmbeddingService.SpaceHeader]] whose value is the bound manifest's id, and makes the
-    * binding ask its service again at once. A caller reads no body of an answer that failed here. */
+  /** Given the headers of an answer of a successful status before anything of its body is decoded or checked: fails
+    * `model-identity` unless they carry exactly one [[EmbeddingService.SpaceHeader]] whose value is the bound
+    * manifest's id, and then makes the binding ask its service again at once. A caller gives nothing of an answer
+    * that failed here, and its failure is this one whatever the body holds. */
   def answer(headers: Headers): IO[Unit]
 }
 object EmbeddingGuard {
@@ -102,8 +103,9 @@ trait BoundEmbedding {
     * '''What keeps vectors of another model out''' (reported identities). A call fails `model-identity`, and gives no
     * vector, unless its answer carries exactly one header [[EmbeddingService.SpaceHeader]] whose value is the bound
     * manifest's id (a header's value as HTTP defines it: the whitespace around it on the wire is no part of it). An
-    * answer without the stamp, with another one or with two is not accepted, whatever it holds: its body is not read.
-    * This check alone is what keeps another model's vectors out, and it holds for every call.
+    * answer without the stamp, with another one or with two is not accepted, whatever its body holds (a body that
+    * is no JSON or beyond its bound included: the stamp decides first). This check alone is what keeps another
+    * model's vectors out, and it holds for every call.
     *
     * '''The hold''' spares the service calls that could only be refused: a call that begins while the state is
     * `Changed`, and a call that comes to its turn (its running slot, immediately before the caller's `admit`) while
@@ -125,9 +127,10 @@ trait ManifestLedgerStore {
 }
 
 /** What a service's log is told of its embedding identity: ids, fixed codes and dimensions, and a manifest's model
-  * and revision. Those two are texts their publisher chose: a line gives each as a JSON string, so that no control
-  * character and no line end of them reaches a log as such. A line never holds the address or the credential of the
-  * service, a prefix, or a text of any other answer. */
+  * and revision. Those two are texts their publisher chose: a line gives each as a JSON string in which every
+  * character outside printable ASCII is escaped, so that a line is printable ASCII throughout: no control character,
+  * no line or paragraph separator and no character that changes the direction of text reaches a log as such. A line
+  * never holds the address or the credential of the service, a prefix, or a text of any other answer. */
 enum ManifestEvent {
   /** At start: the service reports the manifest adopted last. */
   case Kept(id: String)
@@ -151,9 +154,12 @@ enum ManifestEvent {
   }
 }
 object ManifestEvent {
-  /** A manifest's model and revision as JSON strings, and its dimensions. */
+  private val ascii=io.circe.Printer.noSpaces.copy(escapeNonAscii=true)
+  /** `text` as a JSON string of printable ASCII: everything else of it is escaped. */
+  private[retrieval] def quoted(text: String): String = ascii.print(io.circe.Json.fromString(text))
+  /** A manifest's model and revision as such strings, and its dimensions. */
   private def named(manifest: EmbeddingManifest): String =
-    s"model=${io.circe.Json.fromString(manifest.space.model).noSpaces} revision=${io.circe.Json.fromString(manifest.space.revision).noSpaces} dimensions=${manifest.space.dimensions}"
+    s"model=${quoted(manifest.space.model)} revision=${quoted(manifest.space.revision)} dimensions=${manifest.space.dimensions}"
 }
 
 /** What a service's start makes of the manifest saved last and of what its embedding service reports. */
