@@ -404,7 +404,7 @@ function OutgoingLink({ relation, target, onAuthLost }: { relation: string; targ
     let current = true;
     api.get(target).then(
       (item) => { if (current) setResolved({ title: item.document.title, archived: item.document.status === "archived" }); },
-      (error: unknown) => { if (error instanceof AuthError) onAuthLost(); else if (current) setResolved("missing"); },
+      (error: unknown) => { if (!current) return; if (error instanceof AuthError) onAuthLost(); else setResolved("missing"); },
     );
     return () => { current = false; };
   }, [target, onAuthLost]);
