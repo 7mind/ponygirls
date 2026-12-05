@@ -10,7 +10,9 @@ import scala.concurrent.duration.*
   * `ef_search` chunks of another owner (2,000 at production's 1,000) nearest the query; a first pass injected to stop
   * after the index's first batch of `ef_search` candidates (`firstScanTuples` 1) meets only those, as production's
   * 200,000-tuple / 16 MiB pass meets ≥ 200,000 staged, in-flight or unvacuumed rows, or the rows a narrow filter
-  * rejects. Fewer hidden chunks than a batch holds would not do: the first batch would reach past them. Reader `a` sees
+  * rejects. With 400 hidden chunks (twice 200) and the constant at 1,000 the two cases that expect a short first pass
+  * found none; the fixture therefore takes its size from the constant (two hidden sessions of
+  * `CandidatePolicy.efSearch` chunks each), with which the eight cases pass at 1,000 and at 200. Reader `a` sees
   * 13 sessions (230 chunks): ten of project `main` near the query and three of project `rare` far from it. */
 class SemanticLegBudgetTest extends munit.FunSuite {
   override val munitTimeout=2.minutes
