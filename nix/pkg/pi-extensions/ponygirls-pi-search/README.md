@@ -499,6 +499,55 @@ answers it than to an unrelated one. It prints no credential, and no text that t
 revision, a prefix, a stamp), because a service can put into those what it was sent. Every line it prints passes
 through one function that puts `<credential>` in the place of the credential's text.
 
+## The search settings
+
+`src/settings/` reads what a host's configuration says about the engine. Today that is one thing, the embedding
+service. Home Manager writes it: the option `programs.pi.search.embedding` of `nix/hm/pi.nix` is the block of
+`nix/lib/embedding-options.nix`, and when it is set the module writes `search-defaults.json` into Pi's agent
+directory:
+
+```json
+{ "version": 1, "embedding": { "operationUrl": "…", "credentialFile": "…", "manifestUrl": "…", "model": null, … } }
+```
+
+`embedding` holds the fifteen members of `EmbeddingConfiguration` under their names, a member that is not stated as
+`null`. With the option unset there is no file.
+
+```ts
+import { embeddingService, nodeEmbeddingDependencies, nodeSearchSettingsDependencies, readSearchSettings } from '@ponygirls/pi-search';
+
+const { embedding } = await readSearchSettings(agentDirectory, nodeSearchSettingsDependencies());
+const service = embedding === null ? null : embeddingService(embedding, nodeEmbeddingDependencies());
+```
+
+**No file is the one case of no service.** `embedding` is `null` when nothing is at the file's path, and only then.
+Everything else that is not a valid file throws `SearchSettingsError`, whose `reason` names the fault:
+
+| `reason.kind` | When |
+|---|---|
+| `unreadable` | Something is at the path and could not be read: no permission, a directory, a link whose target is gone |
+| `too-large` | The file has more than `MAX_SEARCH_SETTINGS_BYTES` bytes |
+| `not-json` | The bytes are no JSON document in UTF-8 |
+| `not-an-object` | The document (`object: 'file'`) or its `embedding` (`object: 'embedding'`) is no JSON object |
+| `another-version` | `version` is a whole number other than `SEARCH_SETTINGS_VERSION`; checked before the other members |
+| `missing-member` | A member is not there; `member` names it |
+| `unknown-member` | An object holds a member that the reader does not know; `object` says which object |
+| `member-kind` | A member is no text, truth value or whole number as its kind asks; `null` only where a member may be unstated |
+| `configuration-refused` | The members state a configuration that `embeddingService` refuses; `failure` is the client's reason |
+
+A whole number is one written in digits only, as Nix writes it. An error holds nothing that the file wrote: no
+value, and no name of a member that the reader does not know (`member` is one of the reader's own names).
+
+The reader reads that one file through `SearchSettingsDependencies.readFileHead`, makes no request and does not
+open the credential file; the client reads the credential at each request. `nodeSearchSettingsDependencies()` gives
+the reader of a Node process. It asks whether anything is at the path of the path itself and not of what a link
+there points to, because Home Manager writes the file as a link into the Nix store.
+
+`tests/settings.test.ts` holds the reader's cases. Two of them read the files that the evaluation of the option
+produced: the flake check `pi-search-hm-eval` evaluates the module for a reported and a declared identity and keeps
+each settings file with the members as they were set, and the flake check of this package names that directory in
+`PI_SEARCH_SETTINGS_FILES`. Those tests fail when the module and the reader drift apart, and without the variable.
+
 ## Semantic and hybrid search
 
 ```ts
