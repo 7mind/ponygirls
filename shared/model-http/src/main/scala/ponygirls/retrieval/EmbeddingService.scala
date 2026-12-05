@@ -2,12 +2,19 @@ package ponygirls.retrieval
 
 import cats.effect.{IO,Resource}
 import java.time.Instant
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 
 /** How an embedding operation is reached, without the identity of what it serves: the full operation URL, the explicit
   * credential reference and the bounds of one call, as [[EmbeddingEndpoint]] has them. With a space it is an endpoint. */
 final case class EmbeddingTransport(operationUrl: String,credentialFile: String,deadline: FiniteDuration,maxResponseBytes: Int,maxBatch: Int,maxInputBytes: Int,maxRequestBytes: Int) {
   override def toString: String = "EmbeddingTransport(<redacted>)"
+  /** The transport's own bounds, those [[EmbeddingEndpoint.validate]] sets for the same members: a full HTTP operation
+    * URL, a credential reference, a deadline of at most a day, positive byte bounds and a batch of 1 to 1024. Else
+    * `config`. A service checks them where it reads its configuration, before anything is bound. */
+  def validate(): Unit = {
+    JsonHttp.operationUri(operationUrl)
+    RetrievalChecks(credentialFile.nonEmpty && deadline>Duration.Zero && deadline<=1.day && maxResponseBytes>0 && maxRequestBytes>0 && maxInputBytes>0 && maxBatch>=1 && maxBatch<=1024,"config","invalid embedding bounds")
+  }
   def endpoint(space: EmbeddingSpace): EmbeddingEndpoint =
     EmbeddingEndpoint(operationUrl,space.model,space.revision,space.dimensions,space.sendDimensions,space.documentPrefix,space.queryPrefix,space.normalization,credentialFile,deadline,maxResponseBytes,maxBatch,maxInputBytes,maxRequestBytes)
 }
