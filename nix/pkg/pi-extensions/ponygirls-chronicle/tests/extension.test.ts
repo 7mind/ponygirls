@@ -329,3 +329,17 @@ test("the entry inside the real overview: the row with its facts, and keys that 
   assert.equal(s.sent.length, 0, "no key reached the model");
   assert.deepEqual(s.errors, []);
 });
+
+test("a session that ends while a control is under way reads nothing after it", async (t) => {
+  const s = await start(t, new MemoryCollector(), null, []);
+  s.collector.hold();
+  const running = s.session.prompt("/chronicle pause");
+  await settled();
+  assert.deepEqual(s.collector.asked, [SUMMARY, "pause"]);
+  await s.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  s.collector.release();
+  await running;
+  await settled();
+  assert.deepEqual(s.collector.asked, [SUMMARY, "pause"], "the control's answer came after the session's end: no reading follows it");
+  assert.deepEqual(s.errors, []);
+});
