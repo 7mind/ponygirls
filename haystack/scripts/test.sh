@@ -4,7 +4,9 @@
 # verification is `scripts/verify haystack`. `native`, `clickhouse-native` and `browser` run against the native ELF built
 # from this tree (`nix build .#haystack.nativeArtifact`: new files must be tracked, `git add -N`), as does
 # `migrate-store-native` (the command migrate-store on an owned PostgreSQL cluster and an owned ClickHouse server); `browser` uses the
-# Chromium and nginx of the flake's pinned nixpkgs. `native` is the transport suite on PostgreSQL, `clickhouse-native`
+# Chromium and nginx of the flake's pinned nixpkgs, and the package is built from this tree for it (`nix build .#haystack`):
+# its leg restart.mjs serves the web root of the package that the NixOS module names, and evaluating the module builds
+# nothing. `native` is the transport suite on PostgreSQL, `clickhouse-native`
 # the same suite with servers whose configuration selects ClickHouse, on a ClickHouse server the runner owns. `jvm` runs
 # the server's suites on memory and PostgreSQL, `clickhouse` their ClickHouse legs and the suites of the ClickHouse
 # storage, against a ClickHouse server the runner owns, `provisioned` the storage as the restricted user of a database
@@ -61,6 +63,8 @@ fi
 if contains browser "${parts[@]}"; then
   chromium=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#chromium)
   nginx=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#nginx)
+  # The package whose web root the leg restart.mjs serves.
+  nix build --no-link .#haystack
 fi
 # Logs stay in the ignored build directory: `nix develop` removes its TMPDIR on exit.
 mkdir -p haystack/target/test-runs

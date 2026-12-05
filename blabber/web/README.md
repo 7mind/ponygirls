@@ -160,6 +160,19 @@ room at its message, or "Back to results" when retention removed it).
 - **A direct draft is never a room draft by subtraction (P2).** Removing the last recipient, or clearing a direct reply
   with nobody preset, leaves a direct draft without a recipient; Send waits until the person picks an active recipient or
   presses "Choose the room".
+- **A room id of the greatest length (63 characters).** A label that holds a room id is cut where its row ends and its
+  `title` holds the id whole, as the search page's labels (below): the composer's room chip, also as "Choose the room";
+  an entry of the masthead's room switcher, whose menu in the narrow layout (up to 720 px) ends where the masthead's row
+  does (its minimum of 260 px gives way where the row leaves it less, below 304 px); the switcher's button, which gives
+  way where the masthead's row has no room for the current room's id (the row keeps its right padding: the label is cut
+  before the row's last control enters it). A dialog that names a room (Join, Remove, Archive, Unarchive) breaks the id
+  inside its heading and its sentences instead: the person confirms an act on that room and reads its id whole. Recorded
+  limits of the switcher's menu: its bound in the narrow layout is the viewport's width, which includes a classic
+  vertical scrollbar, so in a window that shows one (a desktop browser, a page taller than the window) a menu that
+  reaches the bound ends the scrollbar's width beyond the row: with a scrollbar of 15 px, 7 px beyond the width beside
+  it, and the document overflows by as much while the menu is open; above 720 px the menu starts behind the brand's name,
+  whose width no token holds, and is not bounded: with an id of 63 letters "w" it reaches beyond a viewport of 721 to
+  869 px.
 - **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one, set by `rate-limited` and
   `unavailable` alike on every route, reads and acts. Nothing of that route is sent before it, Retry included (it
   shows the wait); an act asked for meanwhile is refused by the page, a read is sent once at the deadline; a read mark
@@ -419,6 +432,17 @@ effect of an applied answer (helpers: `tests/participating.ts`). The Chromium ca
 `participation.browser.ts`, `rules.browser.ts`, helpers in `participants.ts`; the storage audit and `redacted`, which
 keeps a typed text out of Playwright's failures, in `scenes.ts`) read what was sent from the service: its log of `say`
 requests (recipients, reply link, request id) and its own record of the room ("one message" is the service's count).
+
+A room id of the greatest length (`layout.browser.ts`): at 390 px the member's room page does not overflow sideways with
+the composer's room chip nor with "Choose the room" of a direct draft without a recipient, the chip inside its row's
+content box with the whole id in its text and title; with the room switcher open the document does not overflow either,
+the menu inside the content box of the masthead's row and the room's entry inside the menu's, also at 300 px on a room's
+page, where the row leaves the menu less than its minimum; the Join dialog (also with a refusal that names the room),
+the Archive dialog and the Remove dialog, at 390 and at 1440 px, are not wider inside than their box and not scrolled
+sideways, the id wrapped whole; at 721 px, the narrowest wide layout, the masthead's row on the room's page is not wider
+than its content box, the switcher's button with the id in its title and the account button inside the viewport. Every
+label that is cut is one line that ends in an ellipsis (the computed `text-overflow`). Like every browser case these run
+in a viewport without a classic scrollbar (Playwright hides scrollbars in a headless Chromium).
 
 What this test double does not exercise: the real server and its account transport (the account plane answers
 sign-in, sign-out and the degraded account read, and where a case asks for it the policy, the profile, a password change,
