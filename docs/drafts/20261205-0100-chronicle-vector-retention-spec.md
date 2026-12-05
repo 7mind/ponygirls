@@ -966,10 +966,17 @@ NULL (`PassageStorage.scala:251`; `Database.scala:808`). `ch_search_chunks.embed
 constraint: an update there makes new entries in its vector index and its text index **[W** spec `:400-401`**]**).
 
 **E2.R3. The invariant I1.** A chunk has a vector when it has a search row, or its generation has a row in
-`ch_staged_generations`, or it is a piece of the published generation of its source. In every state the server
+`ch_staged_generations`, or a source's published generation holds it (as E2.R18 defines "holds": as that
+generation's own chunk, or through a piece segment of its lineage that is valid at its version, whichever source
+the chunk's generation, the segment's lineage or the `published` pointer is of). In every state the server
 produces, the third implies the first: P3 writes the search row of every staged chunk before the switch
-(`Database.scala:716-717`), and a retirement names only what a switch replaced (4.2) **[I]**.
-*Test:* a helper that counts the rows that break I1. It is asserted to be 0 at the end of every case of
+(`Database.scala:716-717`), and a retirement names only what a switch replaced (4.2) **[I]**. That sentence is of
+the server's writers. The units and the script no longer rest on it: each evaluates the rule of E2.R18 in the
+statement that erases, so a retirement that names something else (a row queued by a fault, by hand or by a later
+writer) erases nothing that I1 needs.
+*Test:* a helper that counts the rows that break I1, computed from every source's `published` pointer and from what
+a view of the generation it names reads (`GenerationRows.members`), with that generation's own chunks. It is
+asserted to be 0 at the end of every case of
 `VectorRetentionTest` and of the script's suite, and after every publication of
 `IncrementalPublicationDifferentialTest`, with one exception: the case of E2.R4 that plants a published piece
 without a vector asserts that the helper counts exactly that one row. That case is also the one that shows that the
@@ -1003,30 +1010,126 @@ Nothing in `Search.scala`, `ArchiveIndex.scala` or the shared `CandidateSql` cha
 
 ### 4.4 Requirements: new retirements
 
+**E2.R18. One rule for every erasure.** A unit of E2.R6 or E2.R7, or a statement of the script (E2.R11), erases the
+vector of a chunk only where, on the snapshot of the statement that erases it,
+
+1. its generation has no row in `ch_staged_generations`, and
+2. no source's published generation **holds** it: neither as that generation's own chunk, nor through a piece
+   segment of that generation's lineage that is valid at its version (`since <= version`, `until` NULL or
+   `> version`, the chunk's ordinal inside `[lo, hi)`).
+
+2 is evaluated as the readers reach a piece: from the `published` pointers of `ch_sources` to their generations,
+then to each one's own chunks and to the segments of its lineage (R3 of 4.1; `GenerationRows.scala:33-43`). It
+assumes nothing of the source that the chunk's generation belongs to, of the source that a segment's origin belongs
+to, or of the source whose `published` names a generation. The schema promises none of the three: a segment's
+`lineage` and `origin` are two references to `ch_generations` with no condition between them
+(`migrations/028_generation_lineage.sql:21-33`), and `ch_sources.published` is a `uuid` without a foreign key
+(`migrations/001.sql:8`) **[C]**. The rule stands here, before the statements that carry it; the script's clauses 3
+and 4 (E2.R10) are its 1 and 2.
+
+**A unit changes nothing of a chunk that fails 1 or 2.** It does not lock the chunk, and the chunk keeps its search
+row as well as its vector. Such a chunk counts as passed over (E2.R17), so its retirement stays queued. The unit
+returns the number of such chunks beside the number passed over, and the pass that ran the unit writes one warning
+line for the retirement, with its key and that number, ids and counts only:
+
+```
+search row retirement left queued: it names chunks that a staged or a published generation holds generation=<id> chunks=<n>
+search row retirement left queued: it names chunks that a staged or a published generation holds origin=<id> pieceLo=<lo> pieceHi=<hi> chunks=<n>
+```
+
+The maintenance's `retire` writes the line as it is, at every pass that meets the retirement; the worker's
+`retire(claim)` adds ` jobId=<id>`. The pass goes on to its other retirements, and it does not fail. `<n>` is of the
+unit that met the chunks, at most `vectorRowsPerStatement`: the call ends at that unit (E2.R17), so it is not the
+number of such chunks in the whole generation or range. A queued retirement that names what a staged or a published
+generation holds is an internal fault of whatever queued it: no writer of this release queues one (4.2). The unit's
+part is to erase nothing for it and to make it visible; the operations text says what an operator does (E2.R15).
+
+*Basis* **[X** the first review of unit E2, `review-1.md` of its evidence**]**. The review reproduced two states that
+the schema admits and no writer of the tree produces, on PostgreSQL 18.7 with `experiments/fixture-real-k2.sql`:
+
+| | The state | What the unit's first form did |
+|---|---|---|
+| 1 | a second source whose published lineage has an open piece segment over `[1, 4)` of a replaced origin, whose search rows are gone | the script's fourth clause began at the source of the chunk's own generation. The preflight printed `to_clear\|3` and `published_without_search_row\|0`; the apply cleared the three vectors that the exact search reads through that segment (published members and their vectors: `3\|3`, then `3\|0`) |
+| 2 | a row of `ch_search_retirements` for `[1, 4)` of a published generation, inserted by hand | the range unit deleted the search row of a published piece and cleared its vector (pieces, vectors, search rows: `1\|1\|1`, then `1\|0\|0`): I1 broken. The generation unit's guard asks whether the generation itself is published, not whether a published descendant holds its pieces |
+
+Before E2 the same units deleted the search rows that such a row names. E2 added the loss of the vector, which
+nothing restores, on an archive that holds the rows of many earlier releases.
+
+*Alternatives rejected.* To trust the queue as before E2, and correct the script alone: the queue is written by two
+switches today, the unit that embeds again will queue every generation of the archive through new code, and the
+statement that erases is the one place that every such writer passes. A refusal by the script alone, when its
+preflight finds a segment or a pointer that crosses sources: it would stop the whole removal for a state in which
+nearly every chunk is still clearable, and it would leave the units as they were.
+
+*Cost* (E2.R8): the rule reads `ch_sources` once for each of its two parts and the segments of the statement's
+generation through `ch_lineage_segments_origin`; 2.5 ms of a unit and of a statement of the script, and no
+write-ahead log. No index on `ch_sources.published` is needed while a source is a row: 12,350 rows are read in
+0.5 ms.
+
+*Table locks.* The rule adds `ACCESS SHARE` locks to a unit's second statement: on `ch_generations` and
+`ch_lineage_segments`, and in a range's unit on `ch_sources` and `ch_staged_generations` as well, which a
+generation's unit holds from its first statement. The statement asks for all of them after `ch_chunks`, and a start
+takes `ch_chunks` before any of them (`experiments/start-table-locks.txt`). So a unit that has `ch_chunks` meets a
+start that waits for that table and holds none of the others, and a unit that waits for `ch_chunks` has not asked
+for them: the cycles of 2.4 are those of the statements before the rule, no more and no fewer. Run on the statements
+as shipped **[X** unit E2, `r18/experiments/units-start-beside.txt` of its evidence**]**: a range's unit beside a
+start held after migration 001 waited for `ch_chunks`, holding its range's table alone, and went on when the start
+had committed; a generation's unit there was in the cycle that 2.4 describes, and PostgreSQL ended one of the two. The
+script's statement keeps its own `FROM` first for the same reason (E2.R11, E2.R12).
+*Tests:* `VectorRetentionTest`: "the first state of the review: of a replaced generation's chunks that another
+source's published generation holds through an open piece segment, the unit of the generation's retirement changes
+nothing; it retires the other chunks of its batch, the retirement stays queued, and each pass that runs the unit
+says so in one line, the worker's retirement with its job; once no generation holds them, the next pass retires
+them"; "a unit locks neither a chunk that it keeps nor that chunk's search row"; "the second state of the review: a
+range queued for pieces of a published generation changes no row of them, stays queued, and the pass names it"; "a
+retirement queued for a generation whose pieces a published descendant holds changes nothing of those pieces and
+retires the generation's other chunks"; "a range queued for chunks of a staged generation changes nothing of them,
+and the stopped publication, resumed, switches"; "of each part of the rule a class of chunks whose answer that part
+decides, each named by a queued retirement" (segments closed before, at and after the published version, of a
+later version, of another kind, of another lineage; a published generation without a lineage; an origin of another
+source; a generation that another source publishes). `ClearUnservedVectorsTest`: the same classes without their
+search rows and with a staged generation, "the preflight's counts and the chunks that an apply clears are those
+that the invariant's helper computes from what the published generations hold"; "the first state of the review:
+such chunks are not counted as to clear, and an apply clears none of them". The helper of E2.R3 is the oracle of
+both suites and starts from the `published` pointers alone.
+
 **E2.R6. A replaced generation.** In `retireStep`, for a retirement without `payload`
 (`PassageStorage.scala:384-395`), a unit works on the next `vectorRowsPerStatement` chunks of the generation after
 its cursor. In one statement, in the unit's one transaction, it
 
-1. locks the chunks of that batch that still have a vector or a search row, passing over the rows that another
-   transaction holds (`FOR NO KEY UPDATE … SKIP LOCKED`);
-2. locks the search rows of the chunks it locked, passing over the rows that another transaction holds
+1. finds the chunks of that batch that still have a vector or a search row (`todo`), and of them those that the rule
+   of E2.R18 holds back (`kept`: the generation is staged, or a source's published generation holds the chunk);
+2. locks the chunks of `todo` that are not kept, passing over the rows that another transaction holds
+   (`FOR NO KEY UPDATE … SKIP LOCKED`);
+3. locks the search rows of the chunks it locked, passing over the rows that another transaction holds
    (`FOR UPDATE … SKIP LOCKED`);
-3. deletes the search rows it locked, and sets `embedding` to NULL for each chunk it locked that then has no search
+4. deletes the search rows it locked, and sets `embedding` to NULL for each chunk it locked that then has no search
    row: its search row is one of those the statement deletes, or it had none.
 
-A chunk of step 1 that the statement could not lock, or whose search row it could not lock, is **passed over**: it
-keeps its search row and its vector, and E2.R17 says how the retirement comes back to it. The batch is the unit's
-chunks, not the search rows it found: a chunk whose search row a unit of an earlier release deleted is cleared too,
-because a call starts from the generation's first chunk (`:223-229`). A chunk that has neither a vector nor a search
-row is not locked and not written. The `payload` branch is unchanged. The statement (`experiments/unit.sql` holds it
-with the unit's other statements):
+A chunk of step 1 that the statement kept, or could not lock, or whose search row it could not lock, is **passed
+over**: it keeps its search row and its vector, and E2.R17 says how the retirement comes back to it. The batch is
+the unit's chunks, not the search rows it found: a chunk whose search row a unit of an earlier release deleted is
+cleared too, because a call starts from the generation's first chunk (`:223-229`). A chunk that has neither a vector
+nor a search row is not locked and not written. The `payload` branch is unchanged. The unit's first statement keeps
+its guard: a generation that is itself published or staged is not retired, its retirement's row goes, and no row of
+it changes (`:385`). The rule in the statement adds what that guard does not ask: whether a published generation of
+the same or of another lineage or source holds pieces of this one through a segment, as a published descendant
+holds its parent's pieces. The statement:
 
 ```sql
 WITH batch AS MATERIALIZED (SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT <bound>),
-  todo AS MATERIALIZED (SELECT ch.id FROM ch_chunks ch JOIN batch b ON b.id=ch.id
+  todo AS MATERIALIZED (SELECT ch.id,ch.ordinal FROM ch_chunks ch JOIN batch b ON b.id=ch.id
     WHERE ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)),
+  holding AS MATERIALIZED (SELECT m.lo,m.hi FROM ch_sources s JOIN ch_generations p ON p.id=s.published
+      JOIN ch_lineage_segments m ON m.lineage=p.lineage AND m.kind='piece' AND m.since<=p.lineage_version
+        AND (m.until IS NULL OR m.until>p.lineage_version)
+    WHERE m.origin=?
+    UNION ALL SELECT -2147483648,2147483648 FROM ch_sources s WHERE s.published=?),
+  kept AS MATERIALIZED (SELECT t.id FROM todo t
+    WHERE EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation=?)
+      OR EXISTS(SELECT 1 FROM holding h WHERE t.ordinal>=h.lo AND t.ordinal<h.hi)),
   held AS MATERIALIZED (SELECT ch.id FROM ch_chunks ch JOIN todo t ON t.id=ch.id
-    FOR NO KEY UPDATE OF ch SKIP LOCKED),
+    WHERE NOT EXISTS(SELECT 1 FROM kept k WHERE k.id=ch.id) FOR NO KEY UPDATE OF ch SKIP LOCKED),
   taken AS MATERIALIZED (SELECT s.id FROM ch_search_chunks s JOIN held h ON h.id=s.id
     FOR UPDATE OF s SKIP LOCKED),
   free AS MATERIALIZED (SELECT h.id FROM held h WHERE EXISTS(SELECT 1 FROM taken t WHERE t.id=h.id)
@@ -1034,11 +1137,17 @@ WITH batch AS MATERIALIZED (SELECT id FROM ch_chunks WHERE generation=? AND id>?
   deleted AS (DELETE FROM ch_search_chunks s USING taken t WHERE s.id=t.id),
   cleared AS (UPDATE ch_chunks ch SET embedding=NULL FROM free f WHERE ch.id=f.id AND ch.embedding IS NOT NULL)
 SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),
-  (SELECT count(*) FROM todo)-(SELECT count(*) FROM free)
+  (SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)
 ```
 
-The two values are the batch's last chunk, as today, and the number of chunks passed over. `todo` to `cleared` are
-written once in the code and used by this unit and by the unit of E2.R7.
+The three values are the batch's last chunk, as today, the number of chunks passed over, and the number of those
+that the rule kept (E2.R18). The three parameters after the batch's two are the unit's generation again: every
+chunk of `todo` is of it, so `holding` are the ordinals `[lo, hi)` of that one generation that published generations
+hold (the second part of `holding`, every ordinal an integer can be, where a source's `published` names the
+generation itself). `holding` to `cleared` are written once in the code and used by this unit and by the unit of
+E2.R7. `experiments/unit.sql` holds the statement as it was before E2.R18, without `holding` and `kept` and with
+the unit's other statements: the experiments of E2.R17 ran that form. The two CTEs read three tables that a unit
+does not write and take rows out of `held`; the cases of E2.R17 run the statement as it is.
 *Tests:* `VectorRetentionTest`: "a root replaces a generation: after `retire` no chunk of the replaced generation
 has a search row or a vector, and its id, generation, value, document and ordinal are what they were; every chunk of
 the published generation has the vector of its search row"; "a root replaces a lineage of three versions: the chunks
@@ -1049,18 +1158,22 @@ the generation is cleared"; "a call on a generation whose chunks are done locks 
 finished generation is queued again by SQL, and after `retire` the `xmax` of each of its chunks is what it was.
 
 **E2.R7. A superseded range.** In `retireRangeStep` (`PassageStorage.scala:365-371`) a unit works on the origin's
-chunks of the ordinals `[lo, until)`, as today. Its statement is that of E2.R6 from `held` on, with `todo` chosen by
-ordinal (`experiments/range-unit.sql`):
+chunks of the ordinals `[lo, until)`, as today. Its statement is that of E2.R6 from `holding` on, with `todo` chosen
+by ordinal and the origin in the place of the unit's generation (`experiments/range-unit.sql` holds the form before
+E2.R18, as `unit.sql` does):
 
 ```sql
-WITH todo AS MATERIALIZED (SELECT ch.id FROM ch_chunks ch
+WITH todo AS MATERIALIZED (SELECT ch.id,ch.ordinal FROM ch_chunks ch
     WHERE ch.generation=? AND ch.ordinal>=? AND ch.ordinal<?
       AND (ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id))),
-  held AS …, taken AS …, free AS …, deleted AS …, cleared AS …
-SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free)
+  holding AS …, kept AS …, held AS …, taken AS …, free AS …, deleted AS …, cleared AS …
+SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)
 ```
 
-A unit that passed over nothing shrinks or deletes the range's row as today (`PassageStorage.scala:369-370`).
+A unit that passed over nothing shrinks or deletes the range's row as today (`PassageStorage.scala:369-370`). A
+range has no guard of its own (its first statement locks the range's row and reads its end). The rule of E2.R18 in
+the statement is all that keeps a range which names pieces of a staged generation, or pieces that a published
+generation holds, from erasing them.
 *Tests:* `VectorRetentionTest`: "an incremental version: the parent's pieces it supersedes lose their vectors with
 their search rows; the pieces it keeps of the parent keep both; the pieces it wrote again carry the parent's
 vectors"; `IncrementalPublicationDifferentialTest` stays green (an incremental publication still reads as a root of
@@ -1114,6 +1227,12 @@ a range from its `piece_lo`. What it finds:
 - the holder committed something else, or rolled back: the chunk is there, with its search row and its vector or
   cleared by the script, and the call takes it or has nothing to do for it.
 
+A chunk that the rule of E2.R18 keeps is passed over as well, and for as long as the rule keeps it. Every call ends
+at the unit that meets it, so what lies behind that unit (the generation's chunks after its batch, in the order of
+their ids; the range's ordinals after its own) is not reached until the retirement is repaired. That is the end
+which such a retirement is meant to have: it names what it must not, nothing of that is erased, and every pass
+names it (E2.R18).
+
 So a generation's retirement row is deleted only by a call that walked every chunk of the generation and passed
 over none. A range's row shrinks only over ordinals whose unit passed over none, and is deleted when no ordinal is
 left. Nothing gives a chunk of a replaced generation or of a superseded range a search
@@ -1123,7 +1242,11 @@ and after the second no chunk has a search row without a vector, and the second 
 `k2-passed-over-rollback.txt`, `k2-search-row-held.txt`, `k2-range-unit.txt`**]**.
 
 The cost of coming back is a walk over the chunks that are done. It reads their rows and locks and writes none
-(E2.R6).
+(E2.R6). Measured on the cluster of E2.R8: a walk over 1,250 done chunks took 15 to 50 ms. The first walk after
+their unit also wrote 7 to 13 MB of write-ahead log, although it wrote no row: page images of the pages on which it
+set hint bits (the cluster has data checksums, as the repository's PostgreSQL policy has). Every later walk wrote
+100 to 350 bytes. A retirement that E2.R18 leaves queued costs each pass that walk and the one unit that meets the
+kept chunks, which read and wrote nothing more (20 ms and 152 bytes for a unit that keeps 490 of its 1,250 chunks).
 *Tests:* `VectorRetentionTest`, with a second and a third connection and no trigger:
 - "a unit beside a purge that holds its chunks waits for nothing". A replaced generation whose retirement is queued
   and not begun. A second connection locks the search row of one of its chunks (`FOR KEY SHARE`) and keeps its
@@ -1144,8 +1267,9 @@ The cost of coming back is a walk over the chunks that are done. It reads their 
   the chunk's search row held (`FOR KEY SHARE`, then a commit), and the same for a superseded range, whose row is
   unchanged after the first call.
 
-**E2.R8. The bound of a unit that clears vectors.** A named constant `vectorRowsPerStatement` = 2,500 bounds the
-chunks of a unit of E2.R6 and the ordinals of a unit of E2.R7. Every other use of `PassageStorage.rowsPerStatement`
+**E2.R8. The bound of a unit that clears vectors.** A named constant `vectorRowsPerStatement` = 1,250 bounds the
+chunks of a unit of E2.R6 and the ordinals of a unit of E2.R7. The derivation below computed 2,500; the measurement
+that this requirement asks for lowered it (after the table). Every other use of `PassageStorage.rowsPerStatement`
 (10,000, `PassageStorage.scala:29`) is unchanged. Derivation **[I from M 02, M 03]**, counting one page image for
 each page that a unit changes for the first time after a checkpoint; the row locks of E2.R6 add two small records
 a row, about 0.3 MB a unit, on pages that the unit changes anyway:
@@ -1161,6 +1285,33 @@ A unit's keys are spread over the whole primary key because a piece's id is a na
 production's shape (a vector of 768 components, a value and a word list of the measured sizes), on the cluster of
 E1.R10, and reports seconds and WAL bytes; it lowers the bound if a unit takes more than 5 s or writes more than
 96 MB.
+
+*The measurement* **[X** unit E2: `measurement/README.md` of its evidence, with the scripts and every output**]**,
+on PostgreSQL 18.7 with full-page writes, data checksums and no WAL compression, 17.5 million chunks and 6 million
+search rows with their word lists, the measured chunks of production's average stored sizes; each unit through
+`retireStep` or `retireRangeStep` in a transaction of `Database.maintenance`, right after a checkpoint. A unit of
+2,500 chunks that are a whole generation wrote 63 MB in 0.4 s, as derived. A unit of 2,500 chunks of a generation of
+50,000 wrote 97 to 106 MB: above the limit. The derivation had counted chunks that lie together. A unit takes a
+generation's chunks in the order of their ids, and in a generation much larger than a unit each chunk of the unit
+then lies on pages of its own in every relation the unit changes (the heaps and the TOAST relations of both tables,
+the word lists, the indexes). So the bound is 1,250:
+
+| A unit of 1,250 chunks | WAL of a unit, MB | A unit, ms |
+|---|---|---|
+| that are a whole generation | 31 to 32 | 140 to 170 |
+| of a generation of 10,000 | 40 to 50 | 130 to 280 |
+| of a generation of 50,000 | 55 to 60 | 170 to 250 |
+| of a range of 5,000 ordinals | 31 to 32 | 125 to 150 |
+
+The upper ends are of the first units of a generation. The second measurement had the rule of E2.R18 in the
+statement and gave the same amounts (of a generation of 50,000: 58.4, 57.8, 56.3 and 55.2 MB, 170 to 250 ms). The
+rule's two CTEs took 2.5 ms of a unit: `ch_sources` (12,350 rows) read twice, and the segments of the unit's
+generation through `ch_lineage_segments_origin`. They wrote no log: no record of a unit was of `ch_sources`,
+`ch_generations` or `ch_lineage_segments`. On production's own rows a unit of a large generation is estimated at 73
+to 77 MB: the search rows' heap is denser on the measurement cluster, and its word lists are half of production's
+size. The script's default `batch_rows` stays 2,500 (E2.R11): its statements take a generation's chunks in the order
+in which they lie, and a statement of 2,500 chunks of production's sizes wrote 39 to 46 MB in 0.3 s. Of narrow rows
+spread over the table a statement wrote 35 to 62 MB: the page of each row and the page that takes its new version.
 *Tests:* `VectorRetentionTest`: "a unit clears at most `vectorRowsPerStatement` chunks" (a generation of one more
 than the bound needs two units) and a case that asserts the production value.
 
@@ -1176,17 +1327,23 @@ archive's content" and "It never removes committed content" hold as written (`St
 
 **E2.R10. A chunk is clearable** when all four hold, on the snapshot of the statement that clears it:
 
-1. `embedding IS NOT NULL`;
+1. it has a generation and a vector (`generation IS NOT NULL`, `embedding IS NOT NULL`);
 2. no row of `ch_search_chunks` has its `id`;
 3. no row of `ch_staged_generations` has its `generation` (the row of an abandoned staged generation counts: it is
    there until that generation's chunks are deleted, `PassageStorage.scala:203-216`);
-4. it is no piece of the published generation `p` of its source, by the rule of `GenerationRows.piece`
-   (`GenerationRows.scala:42-43`): not (`p.id` is its generation), and not (`p.lineage_version IS NOT NULL` and a row
-   of `ch_lineage_segments` has `lineage=p.lineage`, `origin` = its generation, `kind='piece'`,
-   `since<=p.lineage_version`, `until IS NULL OR until>p.lineage_version` and `lo<=ordinal<hi`).
+4. no source's published generation holds it (E2.R18): for no source `s` and its published generation `p`
+   (`p.id = s.published`) is `p.id` the chunk's generation, and for none has a row of `ch_lineage_segments`
+   `lineage=p.lineage`, `origin` = the chunk's generation, `kind='piece'`, `since<=p.lineage_version`,
+   `until IS NULL OR until>p.lineage_version` and `lo<=ordinal<hi`. The two parts are those of
+   `GenerationRows.piece` (`GenerationRows.scala:42-43`), asked of every `published` pointer and not of the pointer
+   of the chunk's own source.
 
-2 is the owner's "no longer serves". 3 is the staged generation of 4.2. 4 is what R2 and R3 read; by I1 it follows
-from 2, and it is stated so that a database in which I1 is already broken loses nothing more.
+2 is the owner's "no longer serves". 3 and 4 are the rule of every erasure (E2.R18): 3 is the staged generation of
+4.2, and 4 is what R2 and R3 read, from wherever a `published` pointer reaches the chunk. By I1, 4 follows from 2 in
+every state the server produces. It is stated so that a database in which I1 is already broken, or in which a
+segment or a pointer names what no writer makes it name, loses nothing more. A chunk without a generation is legal
+(`migrations/001.sql:13`) and written by no statement of the server. The apply goes by generations and never reaches
+such a chunk, so it is never clearable; the preflight counts it apart (E2.R11).
 
 **Property P4 (a clearable chunk stays clearable) [I].** A search row is inserted for a chunk of a staged
 generation (R1), and by the copy of migration 002 (R4), which runs once, on a database from before 002, where the
@@ -1214,18 +1371,37 @@ the repository's operator scripts (`scripts/down-027-window-reuse.sql:9-12` for 
 - It prints `UNSERVED.<key>|<value>` lines that carry names, counts and ids and never stored text; the last line of a
   run that reaches its end or a refusal is `UNSERVED.result|<outcome>`; a refusal happens before any change and exits 3.
 - **Preflight**, read-only: the database and the role; refusals `refused-unknown-mode`, `refused-missing-tables`,
-  `refused-not-nullable` (the column is still `NOT NULL`: start the release of E2.R1 first) and, for `apply`,
-  `refused-unconfirmed`. Then the counts, each one statement: `chunks`; `chunks.with_search_row`; `chunks.staged`;
-  `chunks.cleared` (no vector); `chunks.to_clear` (clearable); and `chunks.published_without_search_row`, the pieces
-  of published generations that have no search row. That last number is expected to be 0. Such rows are never
-  cleared (clause 4), and a number other than 0 is a broken state to be looked at before `apply`. The counts read every
-  row of `ch_chunks` once (minutes); the session sets `statement_timeout` to 0 for them. Outcome
+  `refused-not-nullable` (the column is still `NOT NULL`: start the release of E2.R1 first),
+  `refused-invalid-variable` (a variable outside its domain: `batch_rows` an integer from 1 to 10,000,
+  `pause_seconds` a number of seconds from 0 on, `max_batches` an integer from 1 on, `from_generation` a UUID) and,
+  for `apply`, `refused-unconfirmed`. Then the counts, in one statement of one snapshot: `chunks`;
+  `chunks.with_search_row`; `chunks.staged`; `chunks.cleared` (no vector); `chunks.to_clear` (clearable);
+  `chunks.published_without_search_row`, the chunks that a source's published generation holds (clause 4) and that
+  have no search row; and `chunks.without_generation`, the chunks without a generation that have a vector and no
+  search row. The last two numbers are expected to be 0. Such chunks are never cleared (clauses 4 and 1), and a
+  number other than 0 is a broken state to be looked at before `apply`; chunks without a generation are reported to
+  the owner of the archive, and the script leaves them as they are. The statement reads `ch_chunks` three times:
+  once for the counts that need no join, and once each for `to_clear` and `published_without_search_row`, in which
+  the rule stands in the `WHERE` clause, so that PostgreSQL joins the chunks by hash to the search rows and to what
+  the published generations hold (as a filter of one count it would be evaluated for each row). On the cluster of
+  E2.R8, 17.5 million chunks, the statement took 86 and 100 s; the session sets `statement_timeout` to 0 for it. Outcome
   `preflight-complete`.
 - **Apply**: the generations in the order of their ids from `from_generation`; of each, its clearable chunks in the
   order of their ordinals, `batch_rows` a statement, each statement its own transaction. A statement selects its
   chunks `FOR NO KEY UPDATE … SKIP LOCKED` and sets their `embedding` to NULL; it writes nothing else. It continues
-  after the last chunk of the statement before it (`(ordinal, id)`), so a generation's rows are read once and not
-  once a statement; a generation is finished by a statement that finds fewer chunks than `batch_rows`.
+  after the last chunk of the statement before it (`(ordinal, id)`); a generation is finished by a statement that
+  finds fewer chunks than `batch_rows`. What a statement reads is PostgreSQL's choice, and it was not the same for
+  two forms of this statement. As PostgreSQL 18 plans the statement below on the cluster of E2.R8, it reads its
+  generation's chunks through `ch_chunks_order` from the cursor's ordinal on, in the order of their ordinals, and
+  the limit ends that read once `batch_rows` clearable chunks are found. A generation's first statement has no
+  cursor: it begins at the generation's first chunk and reads the chunks that an earlier run cleared before it
+  finds its own. So a generation's chunks are read once by its statements, and once more by the count of what it
+  has left (statements of 2,500 chunks of a generation of 17,432 narrow chunks spread over the table: 0.12 to
+  0.17 s). With the fourth clause as a join at the statement's top, PostgreSQL read all that the generation had left
+  after the cursor at every statement and sorted it (0.2 to 0.7 s a statement of that generation). The cursor is
+  what lets a statement begin where the one before it ended, in either plan. It also decides a chunk: one that a
+  statement passed over while it was locked is not taken by a later statement of the same run, though its lock has
+  gone by then; the run counts it in `passed_over` and ends `incomplete`.
   The script waits `pause_seconds` each time it has cleared `batch_rows` rows since its last wait, counted across
   generations, after a commit and holding no lock. A wait after every statement would be a wait after nearly every
   generation: most generations hold fewer clearable chunks than one statement takes (4.6).
@@ -1249,40 +1425,64 @@ the repository's operator scripts (`scripts/down-027-window-reuse.sql:9-12` for 
   `:634`).
 - It is listed in `nix/pkg/chronicle/source.nix:49-62`.
 
-The reference form of one statement, for generation `:g`, after the chunk `(:last_ordinal, :last_id)`:
+The statement, as the script composes and executes it: `$1` the generation, `($2, $3)` the last chunk of the
+statement before it (NULL for a generation's first statement), `$4` `batch_rows`:
 
 ```sql
 WITH batch AS MATERIALIZED (
-  SELECT ch.ctid,ch.ordinal,ch.id FROM ch_chunks ch
-  WHERE ch.generation=:g AND (ch.ordinal,ch.id)>(:last_ordinal,:last_id) AND ch.embedding IS NOT NULL
-    AND NOT EXISTS(SELECT 1 FROM ch_search_chunks sc WHERE sc.id=ch.id)
-    AND NOT EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation=ch.generation)
-    AND NOT EXISTS(SELECT 1 FROM ch_generations g JOIN ch_sources s ON s.id=g.session_id
-        JOIN ch_generations p ON p.id=s.published
-      WHERE g.id=ch.generation AND (p.id=ch.generation OR (p.lineage_version IS NOT NULL AND EXISTS(
-        SELECT 1 FROM ch_lineage_segments m WHERE m.lineage=p.lineage AND m.origin=ch.generation AND m.kind='piece'
-          AND m.since<=p.lineage_version AND (m.until IS NULL OR m.until>p.lineage_version)
-          AND ch.ordinal>=m.lo AND ch.ordinal<m.hi))))
-  ORDER BY ch.ordinal,ch.id LIMIT :batch_rows FOR NO KEY UPDATE OF ch SKIP LOCKED),
-cleared AS (UPDATE ch_chunks ch SET embedding=NULL FROM batch b WHERE ch.ctid=b.ctid RETURNING 1)
-SELECT (SELECT count(*) FROM cleared),b.ordinal,b.id FROM batch b ORDER BY b.ordinal DESC,b.id DESC LIMIT 1
+  SELECT ch.ctid, ch.ordinal, ch.id FROM ch_chunks ch
+  WHERE ch.generation = $1 AND ($2::integer IS NULL OR (ch.ordinal, ch.id) > ($2, $3))
+    AND ch.generation IS NOT NULL AND ch.embedding IS NOT NULL
+    AND NOT EXISTS(SELECT 1 FROM ch_search_chunks sc WHERE sc.id = ch.id)
+    AND NOT EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation = ch.generation)
+    AND NOT EXISTS(WITH holding AS MATERIALIZED (
+        SELECT m.origin, m.lo, m.hi FROM ch_sources s JOIN ch_generations p ON p.id = s.published
+          JOIN ch_lineage_segments m ON m.lineage = p.lineage AND m.kind = 'piece' AND m.since <= p.lineage_version
+            AND (m.until IS NULL OR m.until > p.lineage_version)
+        WHERE m.origin = $1
+        UNION ALL SELECT s.published, -2147483648, 2147483648 FROM ch_sources s WHERE s.published = $1)
+      SELECT 1 FROM holding h WHERE h.origin = ch.generation AND ch.ordinal >= h.lo AND ch.ordinal < h.hi)
+  ORDER BY ch.ordinal, ch.id LIMIT $4 FOR NO KEY UPDATE OF ch SKIP LOCKED),
+cleared AS (UPDATE ch_chunks ch SET embedding = NULL FROM batch b WHERE ch.ctid = b.ctid RETURNING 1)
+SELECT (SELECT count(*) FROM batch), (SELECT count(*) FROM cleared), b.ordinal, b.id FROM batch b
+ORDER BY b.ordinal DESC, b.id DESC LIMIT 1
 ```
+
+The four conditions after the cursor are "clearable" (E2.R10). The script writes their parts once, for this
+statement, for the count of what a generation has left, and for the preflight. `holding` is what the published
+generations hold of the statement's generation. It is a CTE of the fourth clause's subquery and not of the
+statement, for two reasons. The statement's own `FROM` is read first, so the statement asks for `ch_chunks` before
+any other table, which E2.R12 rests on: with `holding` at its head it would ask for `ch_sources` first, and beside a
+start that holds `ch_chunks` and has yet to ask for `ch_sources` that is a cycle of table locks (2.4). And
+PostgreSQL 18 evaluates the materialized CTE once a statement and reads its rows for each chunk (in the plan the CTE
+has one loop and its scan one a chunk); written as a derived table in the clause, the same rows were computed again
+for every chunk. The preflight has `holding` of every generation as a CTE of its statement, after the CTE that
+counts over `ch_chunks`, and joins it to the chunks by their generation.
+
+The first value of the result is the number of chunks the statement found, by which the loop ends a generation; the
+second the number it cleared. The first version of this specification gave the statement without `holding` (its
+fourth clause began at the source of the chunk's own generation: E2.R18), with a cursor that a generation's first
+statement could not leave open, and without the count of the chunks found.
 
 *Tests:* new suite `ClearUnservedVectorsTest` (PostgreSQL, running the script as the other script suites do):
 "the preflight changes nothing and its counts are the oracle's"; "it refuses a column that is not nullable, an
-unknown mode and an unconfirmed apply, before any change"; "apply clears exactly the clearable chunks": a fixture
+unknown mode, an invalid variable and an unconfirmed apply, before any change"; "apply clears exactly the clearable
+chunks": a fixture
 with a replaced generation and a superseded range whose search rows are gone and whose vectors are there (as the
 release before E2 leaves them), a staged generation stopped before P3, published pieces, and one published piece
 whose search row was deleted by SQL; after it the first two have no vector, the others have theirs, the last is
 counted in `chunks.published_without_search_row`, and the value, document and ordinal of every chunk are what they
 were; "a chunk whose row another transaction holds locked is passed over, the outcome is `incomplete`, and the next
 run clears it"; "runs of `max_batches` 1 with `from_generation` clear together what one run clears"; "a second run
-after `cleared` changes nothing"; "a statement clears at most `batch_rows` chunks".
+after `cleared` changes nothing"; "a statement clears at most `batch_rows` chunks"; "a chunk that a statement passed
+over while it was locked is not taken again by the later statements of the run, though its lock is released
+meanwhile"; "a chunk without a generation is never cleared and never counted as to clear"; and the cases of E2.R18.
 
 **E2.R12. The script beside the serving release.** It never waits for a row lock while it holds one (`SKIP
 LOCKED`), so it is in no cycle of row locks with a statement of the server. Its batch statement is a transaction of
 its own and asks for `ch_chunks` first: beside a start it waited holding no table, and went on when the start had
-committed (2.4). It sets `lock_timeout` to 5 s, so that it does not wait long behind a statement that locks the
+committed (2.4; run again on the script as shipped, with the rule of E2.R18 in its statement, `r18/experiments/`
+of unit E2's evidence). It sets `lock_timeout` to 5 s, so that it does not wait long behind a statement that locks the
 whole table; it holds no lock while it pauses. What it can meet **[I from C]**:
 
 | The server's statement | Why the script neither harms it nor waits for it |
@@ -1348,6 +1548,9 @@ says that an outcome of the script speaks of the generations its run went throug
 beside the start of another process, in the manner of the paragraph "A start beside a serving stand-by, after the
 first application" (`:526-549`) and with a reference to it: the units join that paragraph's list of what can still
 meet a start, as before this release, with what each of the two leaves when it is ended.
+It says what the warning line of E2.R18 means and what an operator does when it appears, that the script leaves
+chunks without a generation and that their count is reported to the owner (E2.R11), and that the script's apply
+comes after the removal of E1 has ended (5.1: the counting script's `removable` is 0).
 The on-demand upload harness bounds the "chunk updates and deletes" of an incremental publication by the pieces it
 wrote (`scripts/upload-bounds.py:2059`); with E2 the updates are the parent's pieces that the version superseded,
 and the unit restates that bound. The harness is on demand (`README.md:88-91`); the unit's report says whether it
@@ -1635,3 +1838,25 @@ fault, in a sentence that the correction of K1 had added. The coordinator's list
 
 From the same round: section 9 names the two statements of the migrations that write a job's state or a search row
 at every start, and lists what only an experiment shows.
+
+**After the first review of unit E2 as built.** The review confirmed that the units' statements were the reference
+forms, and that among the server's own writers no state and no interleaving erases a vector that is still read. It
+reproduced two states that the schema admits and no writer of the tree produces, in which the unit as built erased
+such vectors. The coordinator took both and ruled one rule for every erasure. The same round writes into section 4
+what the unit had built otherwise than this specification said, as its report named it and the coordinator accepted
+it. The list is M1 to M7.
+
+| | What was wrong or open | What changed |
+|---|---|---|
+| M1 | The fourth clause of "clearable" asked the published generation of the chunk's own source only: the script cleared vectors that another source's published generation holds through a segment (finding 1, reproduced) | E2.R18 is new. Clause 4 of E2.R10 and the statement and the preflight of E2.R11 ask every `published` pointer; E2.R3 states I1 so. Two cases of the script |
+| M2 | A unit erased what a queued row named: a range queued for a published generation; a generation whose pieces a published descendant holds (finding 2, reproduced) | E2.R18: the rule stands in the units' statement (E2.R6, E2.R7). A chunk it keeps is passed over whole (E2.R17), its retirement stays queued, and the pass that ran the unit warns. The sentence of E2.R3 about what a retirement names is of the writers, and the units no longer rest on it. Six cases of the units |
+| M3 | A chunk without a generation was counted in `chunks.to_clear` and never reached by an apply | it is never clearable (E2.R10) and is counted apart, `chunks.without_generation` (E2.R11). One case |
+| M4 | The bound of E2.R8, 2,500, was derived for chunks that lie together | 1,250, with the measurement, made once without the rule and once with it |
+| M5 | E2.R11 had the preflight's counts as one statement each, did not name the refusal of a variable outside its domain, gave the statement with a cursor that a generation's first statement cannot leave open and without the count by which the loop ends a generation, and said that a generation's rows are read once | the preflight is one statement of one snapshot, and E2.R11 says what it reads; `refused-invalid-variable`; the statement as the script executes it; what PostgreSQL reads at each statement and what the cursor gives, with a case for the second |
+| M6 | E2.R17 said of a call that comes back to a retirement only that it writes no row | the page images of the first walk after a unit are measured and stated |
+| M7 | The operations text did not put E1's gate before the script's apply | E2.R15: the apply comes after E1's removal has ended; with the warning line of E2.R18 and the chunks without a generation |
+
+E2.R18 has the next free number and stands at the head of 4.4, before the statements that carry it. The warning line
+needs the process's log where the units run: `PostgresMaintenance` has it from E1, and `PostgresArchive` is given it
+(`plugins/ChroniclePlugin.scala`). No port changes (E2.R14). The files of `experiments/` are as they were: `unit.sql`
+and `range-unit.sql` hold the units' statements before E2.R18, with which the experiments of E2.R17 were run.
