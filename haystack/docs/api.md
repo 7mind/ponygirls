@@ -57,7 +57,31 @@ paths or credentials. Query spans are half-open UTF16 offsets. `too-large` (413)
 a request beyond a size bound of the service: its body, or the unit of work the
 store would have to make for it, where the store bounds one (on ClickHouse one
 block, which no request reaches). It is final: the same request sent again is as
-large. `unavailable` (503) may succeed later and is to be sent again, a write under
+large.
+
+The limit of a request body is 3 MiB, on `/mcp` and on the `POST` routes above
+that read one (the legacy `logout` reads none). Once a body is
+known to be beyond it, by its declared length or by what has arrived, the server
+reads on and drops what it reads, because the HTTP server ends a connection whose
+request body was not read to its end. It reads at most 12 MiB of the body in all
+(and one byte more, which says that the body goes on; what the HTTP server has
+already read into its buffer when the reading stops, at most one piece of its
+reading, is not counted). It stops at the body's end, at that bound, 30 seconds
+after it began to read the body, or when the read fails. The check of the caller's
+identity that follows the reading of a body comes then, and the answer is
+`too-large` only if that check succeeds: a caller revoked meanwhile is answered
+`unauthorized`, and when the check itself fails, its failure is the answer
+(`unavailable` when the account store is away). The refusal is given at once, with
+the body unread, in three cases: the declared length is beyond the 12 MiB; the
+request declares a length beyond the limit and expects `100 Continue`, an interim
+response that the server never sends; the body is read before an identity is
+admitted (the legacy `login`) and its declared length is beyond the limit. A body
+without a declared length that is read before an identity is admitted is read
+until the first byte beyond the limit and no further, and then refused. In these
+three cases, and whenever the reading stopped before the body's end, the connection
+may end under a sender that is still sending.
+
+`unavailable` (503) may succeed later and is to be sent again, a write under
 its request id: the store was away, or did not finish in time (PostgreSQL's
 statement and queue timeouts; on ClickHouse a unit of work of 60 seconds). A read
 that is too slow for the store's time bound by what it reads (a `search`,
@@ -259,7 +283,7 @@ The access log's `route` label of the two routes is `find` and `find-analyze`.
 
 Generated `LiveFrame.kind` is `ping | pong | changed` with optional fields. Ping
 requires bounded nonce and finite clientTs; pong echoes them with serverTs.
-Changed carries canonical key/revision. Session slots are scoped to the actual upgraded stream; invalid/non-upgrade handshakes never reserve capacity and carry no-store. Initial credential validation admits only bounded body reading: all authenticated body routes revalidate the exact captured identity/transport after the read and before dispatch. The result of a handler that waited (`get`, `put`, `search`, `find`, `retrieve`, `history`, `complete`, `values`, an MCP call) is delivered only after one more check of that identity; `whoami`, `capabilities`, `query/analyze` and `find-analyze` cannot wait, so the check that admitted the request, or its body, is the one before delivery.
+Changed carries canonical key/revision. Session slots are scoped to the actual upgraded stream; invalid/non-upgrade handshakes never reserve capacity and carry no-store. Initial credential validation admits only bounded body reading: all authenticated body routes revalidate the exact captured identity/transport after the read and before dispatch. The result of a handler that waited (`get`, `put`, `search`, `find`, `retrieve`, `history`, `complete`, `values`, an MCP call) is delivered only after one more check of that identity; `whoami`, `capabilities`, `query/analyze` and `find-analyze` cannot wait, so the check that admitted the request, or its body, is the one before delivery. A failure that follows a wait (a body that cannot be read, or that is refused after it was read or dropped; a handler that fails after its read or write) is answered after a check of the same kind: a caller revoked meanwhile is `unauthorized` whatever the failure would have said. The failure of any of these checks is the answer, and no later check replaces it. The legacy `logout` is outside this: its transaction checks the session itself, and its failure is answered with no check after it. What a request's head alone refuses (the query, the content type, a declared length that is refused unread, `/mcp`'s `Accept` and protocol version) is no wait and is answered with no check after it.
 
 Only fresh committed writes publish;
 replay/terminal failure does not. Application frame cap1024bytes, transport safety

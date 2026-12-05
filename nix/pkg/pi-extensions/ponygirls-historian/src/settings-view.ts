@@ -11,13 +11,9 @@ import {
 } from '@ponygirls/pi-settings';
 import {
   ScopedSettingsView,
-  confirmOperatorAction,
 } from '@ponygirls/pi-ui';
 import { text } from './model.ts';
 import { modelKey, parseModel } from './preferences.ts';
-import type {
-  ConfirmDisclosure,
-} from './project-settings.ts';
 import {
   HISTORIAN_SETTINGS_ORDER,
   type HistorianSettingsSnapshot,
@@ -35,7 +31,6 @@ export interface HistorianSettingsCallbacks {
     changes: readonly ScopedSettingChange<HistorianValues>[],
     signal: AbortSignal,
     expectedTarget: string,
-    confirm: ConfirmDisclosure,
   ): Promise<void>;
 
   applied(
@@ -61,44 +56,27 @@ function requireCurrent(
   signal.throwIfAborted();
 }
 
-export function createHistorianDisclosureConfirmation(
-  ctx: ExtensionContext,
-  current: () => boolean,
-): ConfirmDisclosure {
-  return async (prompt, signal) => {
-    requireCurrent(current, signal);
-    if (ctx.mode !== 'tui' || !ctx.hasUI) {
-      throw new Error(
-        'Historian disclosure confirmation requires interactive TUI mode',
-      );
-    }
-    const accepted = await confirmOperatorAction(ctx, 'Historian disclosure approval', prompt, signal);
-    requireCurrent(current, signal);
-    return accepted;
-  };
-}
+const CAPTURE_DESCRIPTION = 'Journals this session family: while on, the provider of the worker model receives its eligible evidence.';
+const UPLOAD_LABEL = 'Chronicle upload';
+const UPLOAD_COVERAGE = 'Only summaries committed while it is on are uploaded.';
+const NEEDS_DESTINATION = 'needs a destination';
+const UPLOAD_SETTINGS_UNREADABLE = 'upload settings unreadable';
 
 export function createHistorianSettingsController(
   callbacks: HistorianSettingsCallbacks,
   ctx: ExtensionContext,
 ): ScopedSettingsController<HistorianValues> {
   let latest = callbacks.read();
-  const confirm = createHistorianDisclosureConfirmation(
-    ctx,
-    () => callbacks.current(),
-  );
 
   const fields: ScopedSettingFields<HistorianValues> = {
     enabled: {
       ...scopedBooleanField(
         'Historian capture',
-        'Requested capture intent. Apply is not disclosure approval.',
+        CAPTURE_DESCRIPTION,
       ),
       get description(): string {
         return [
-          'Requested capture intent. Apply is not disclosure approval.',
-          'Project ON additionally needs a live runtime-local grant.',
-          'For unchanged requested project ON, close this dialog and run /historian project on.',
+          CAPTURE_DESCRIPTION,
           `Configured journal root (read-only): ${latest.configuredJournalRoot}.`,
           'Managed journal-root changes require controller reload and do not migrate journals.',
         ].join(' ');
@@ -112,7 +90,6 @@ export function createHistorianSettingsController(
         const managed = latest.managed.model ?? null;
         return [
           'Edit one complete PROVIDER MODEL THINKING value.',
-          'Changing selection does not approve disclosure.',
           `Managed model (read-only): ${modelText(managed)}.`,
           'Use Inherit to remove this scope’s override.',
         ].join(' ');
@@ -216,21 +193,43 @@ export function createHistorianSettingsController(
         };
       },
     },
+
+    upload: {
+      ...scopedBooleanField(UPLOAD_LABEL, UPLOAD_COVERAGE),
+      get description(): string {
+        const settings = latest.uploadSettings;
+        if (!settings.readable) {
+          return `Nothing is uploaded while the upload settings cannot be read: ${settings.reason}`;
+        }
+        const binding = `Switching it on in any scope also stores the fingerprint of the token in ${settings.path}.`;
+        return settings.host === null
+          ? `No destination is configured: /historian chronicle configure URL TOKEN_FILE sets one. ${UPLOAD_COVERAGE}`
+          : `Uploads the summaries that this session commits to ${settings.host}. ${UPLOAD_COVERAGE} ${binding}`;
+      },
+      // The global switch is stored with the destination, not in the file of the capture settings.
+      get targets(): { global: string } {
+        return { global: latest.uploadSettings.path };
+      },
+    },
   };
 
   return new ScopedSettingsController<HistorianValues>({
     fields,
     order: HISTORIAN_SETTINGS_ORDER,
 
-    // What the switch still needs before capture runs; empty when it is off
-    // or already running. Switching it on here is not disclosure approval.
+    // What a switch still needs before capture runs or summaries are
+    // uploaded; empty when it is off or already at work.
     inactive(key, effective): string {
+      if (key === 'upload' && effective.upload) {
+        if (!latest.uploadSettings.readable) return UPLOAD_SETTINGS_UNREADABLE;
+        return latest.uploadSettings.host === null ? NEEDS_DESTINATION : '';
+      }
       if (key !== 'enabled' || !effective.enabled) return '';
       if (effective.model === null) return 'needs a model';
       if (!latest.runtimeRequested) {
         return `not running yet (runtime off by ${latest.runtimeSource} setting)`;
       }
-      return latest.runtimeApproved ? '' : 'needs disclosure approval';
+      return '';
     },
 
     adapter: {
@@ -272,13 +271,11 @@ export function createHistorianSettingsController(
         );
 
         // Shared ScopedSettingsView has already closed its pane.
-        // Domain code previews the whole batch and owns approval.
         await callbacks.apply(
           scope,
           changes,
           signal,
           expectedTarget,
-          confirm,
         );
       },
 

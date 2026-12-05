@@ -54,8 +54,9 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *    bound as any other session does. Its start is returned as it is stored. So no read fails for a stored start,
   *    of the reader's corpus or of any other session, and nothing of an answer is ordered by one.
   *  - '''What a backend defines''' (owner decision Q254): which pieces a non-empty text matches (the lexical query
-  *    language) and every score. So two backends may answer one text with different sessions in a different order.
-  *    What follows holds for each of them.
+  *    language), every score and, where a text matches very many pieces, which of a session's matching pieces its
+  *    score is taken from (PostgreSQL: [[LexicalRanking]]). So two backends may answer one text with different
+  *    sessions in a different order. What follows holds for each of them.
   *  - '''Budget.''' [[ReadBudget]]'s guarantees; each read states its charges in their order.
   *
   * A failure of the store itself is a [[StorageFailure]]; an inconsistency of what it holds is `projection`. */
@@ -129,6 +130,12 @@ object SearchPolicy {
   val reciprocalRankConstant = CandidatePolicy.reciprocalRankConstant
   val facetValuesPerField = 100
   val facetFields = 3
+  /** The number of matching pieces up to which a search with a text ranks every one of them (owner decision Q83):
+    * [[LexicalRanking]]. */
+  val rankedPieces = 200000
+  /** The number of a session's matching pieces by which a search ranks the session when its text matches more than
+    * [[rankedPieces]]: the session's first ones in the order of [[tieBreak]] (owner decision Q83). */
+  val rankedSessionPieces = 8
   /** Exactly equal scores are ordered by these columns of the candidates (ascending; a chunk of an earlier release has no
     * ordinal and comes after the ordered ones): a chunk's place in its session, not its id, which a publication assigns
     * anew (ingest-limits spec §5.6.2 "Ranking"). */
@@ -246,6 +253,31 @@ private[chronicle] object ProducerSessionRows {
     rows.groupMap(_._1)(_._2)
   }
 }
+/** How [[PostgresSearch]] ranks for a text that matches very many pieces, in lexical mode and in the lexical leg of
+  * hybrid mode (owner decision Q83). To rank every matching piece a statement reads the piece's word list, computes
+  * its score and decides the reader's access, piece by piece; a single word that stands in 1.5 million pieces ran
+  * into the statement deadline that way.
+  *
+  *  - While the text matches at most `rankedPieces` pieces of the reader's corpus (after authorization, the filter,
+  *    the scope and, in hybrid, the profile test) every one of them is ranked.
+  *  - Above that every session with a matching piece is still found and counted, and a session is ranked by its first
+  *    `sessionPieces` matching pieces alone, "first" in the order of [[SearchPolicy.tieBreak]] (a piece's place in its
+  *    session, then its id): its score and the piece that represents it are the best of those, and hybrid's lexical
+  *    leg takes its candidates among those. A session with at most `sessionPieces` matching pieces is ranked as ever.
+  *
+  * Two statements serve this ([[PostgresSearch.statement]]). `manyAbove` chooses between them before either runs, by
+  * one count that reads no list ([[PostgresSearch.together]]): the number of word lists that hold the text's words
+  * together, an upper bound of the matching pieces. At most `manyAbove` such lists: the statement that ranks every
+  * matching piece, which is the only one a search ran before this rule and is unchanged by it. More: the statement
+  * for many matches, which counts the reader's matching pieces itself and ranks every one of them while they are at
+  * most `rankedPieces`. The product runs with `manyAbove` equal to `rankedPieces`; a test sets it apart, and -1 sends
+  * every search with a text to the statement for many matches. */
+final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int) {
+  Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1,"config","invalid lexical ranking")
+}
+object LexicalRanking {
+  val production: LexicalRanking = LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,SearchPolicy.rankedPieces)
+}
 /** `ann`: the statement holds a semantic leg (CTE `ann`) whose rows the page reports. */
 private[chronicle] final case class SearchStatement(sql: String,args: List[Sql.Param],ann: Boolean=false)
 /** [[SearchIndex]] on PostgreSQL.
@@ -270,8 +302,21 @@ object PostgresSearch {
     * function whether it reads the text, so the two cannot disagree, and CASE fixes their order: the cast is not
     * evaluated for a text it refuses. No stored value fails the expression, wherever a plan evaluates it. */
   private[chronicle] def start(text: String): String = s"CASE WHEN pg_input_is_valid($text,'timestamptz') THEN ($text)::timestamptz END"
+  /** What `querytree` gives for a query without an indexable part (only negated terms, or a negated term beside
+    * `or`): such a query may match any list. A lexeme stands in quotes in a tree, so no tree of a lexeme is this
+    * text. */
+  private[chronicle] val unindexable = "T"
+  /** The query, in SQL, that matches every word list holding together the words of the query whose tree is `tree`
+    * (an SQL expression: the text `querytree` gives for a `tsquery`, which is the query without its negated parts):
+    * each phrase operator (`<->`, `<2>` ...) of the tree is read as AND. It matches every list the query matches,
+    * and the index answers it without reading a list, where a phrase has every list that holds its words read to
+    * compare their places. The replacement works on the tree's text; it cannot meet a lexeme: the bound text is
+    * [[WordRule.websearch]]'s, whose words are of letters and digits alone, so no lexeme holds a `<`. Not for a tree
+    * that is [[unindexable]]: read as a query, that text is a word. */
+  private[chronicle] def together(tree: String): String = s"regexp_replace($tree,'<(-|[0-9]+)>','&','g')::tsquery"
 }
-final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config,budget: SemanticLegBudget) extends SearchIndex {
+final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config,budget: SemanticLegBudget,ranking: LexicalRanking) extends SearchIndex {
+  def this(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) = this(db,archive,config,budget,LexicalRanking.production)
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
   /** The filters of a relation with ch_sources `s`, the published revision's metadata `r.metadata` and the published
     * ch_generations row `published` (none: the tag filter reads the generation of `s.published`). */
@@ -305,9 +350,16 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   }
   /** The predicate of a scope on `column`, a session's id, and its argument (none without a scope). */
   private def within(column: String,scope: Option[String]): (String,List[Sql.Param]) = scope.fold(("",List.empty[Sql.Param]))(ids => (s" AND $column=ANY(?::uuid[])",List(ids)))
-  private def facetCorpus(reader: String,f: SearchFilter,scope: Option[String]): SearchStatement = {
+  /** The reader's corpus as the relation `corpus`, a term of a WITH list: one row a session the reader may read whose
+    * owner's indexing is on, that has a published generation, passes the filter and is in the scope, with the
+    * generation's id, lineage and lineage version and the metadata of the generation's revision. */
+  private def corpus(reader: String,f: SearchFilter,scope: Option[String]): SearchStatement = {
     val (fs,p)=filter(f,Some("g")); val (in,ids)=within("s.id",scope)
-    SearchStatement(s"WITH corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${archive.indexVisible}$fs$in)",List(reader,reader,reader)++p++ids)
+    SearchStatement(s"corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${archive.indexVisible}$fs$in)",List(reader,reader,reader)++p++ids)
+  }
+  private def facetCorpus(reader: String,f: SearchFilter,scope: Option[String]): SearchStatement = {
+    val relation=corpus(reader,f,scope)
+    SearchStatement("WITH "+relation.sql,relation.args)
   }
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchStatement = statement(reader,q,vector,LegPass.Index)
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass): SearchStatement = statement(reader,q,vector,pass,None)
@@ -323,8 +375,21 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     *
     * The empty query in lexical mode (the typed text empty) has no word to start from and reads no list: every
     * search row is a candidate, of the score `ts_rank_cd` gives an empty query, so that a scope reaches its pieces
-    * through the index of their sessions (`ch_search_session`), which the lists do not have. */
-  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String]): SearchStatement = {
+    * through the index of their sessions (`ch_search_session`), which the lists do not have.
+    *
+    * `many`: the statement for many matches ([[LexicalRanking]]), which [[bound]] chooses for a text in lexical and
+    * in hybrid mode; nothing else differs by it. Where the text selects, the other statement decides the reader's
+    * access, reads the list and computes the score for every matching piece. This one decides the access once a
+    * session: `corpus` is the reader's sessions, as [[facets]] has them, and `matched` the matching pieces of their
+    * published generations ([[GenerationRows.piece]]), found through the lists' index and taken without their
+    * lists. `picked` is all of them while they are at most `rankedPieces`, else each session's first `sessionPieces`
+    * in the order of the tie-break; only their lists are read and ranked, by the same score, and from there the
+    * statement is the other one: lexical mode keeps each session's best piece, hybrid's leg its best
+    * `candidatesPerLeg` pieces. Both statements admit the same pieces: the access check of a piece reads the metadata
+    * of the piece's own revision where the piece is the published generation's own row, and this one that of the
+    * generation's revision, which is the same revision in every row a publication writes. */
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String]): SearchStatement = statement(reader,q,vector,pass,scope,false)
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String],many: Boolean): SearchStatement = {
     val (fs,fp)=filter(q.filter,None); val (in,ids)=within("ch.session_id",scope)
     // OFFSET 0 keeps the live authorization check inside the ordered index scan, before its limit: the row is a piece of
     // the published generation, whose revision's metadata the filters read.
@@ -334,8 +399,19 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     val text=WordRule.websearch(q.query)
     val listed="ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal"
     val sessions=s"scored AS(SELECT *,lex AS score FROM candidates),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,${SearchPolicy.tieBreakSql("")})"
+    // The pieces the statement for many matches ranks, as the relation `picked` after `corpus` and `matched`.
+    // `compatible`: the profile test of hybrid's leg, with its argument.
+    def picked(compatible: String,space: List[Sql.Param]): SearchStatement = {
+      val readable=corpus(reader,q.filter,scope)
+      SearchStatement(s"${readable.sql},matched AS MATERIALIZED(SELECT $listed FROM ch_search_words ch JOIN corpus c ON c.id=ch.session_id WHERE ${compatible}ch.words @@ websearch_to_tsquery('english',?) AND ${GenerationRows.piece("c.published","c.lineage","c.lineage_version","ch")}),"+
+        s"picked AS MATERIALIZED(SELECT x.id,x.generation,x.session_id,x.revision,x.ordinal FROM (SELECT m.*,row_number() OVER(PARTITION BY m.session_id ORDER BY ${SearchPolicy.tieBreakSql("m.")}) AS place FROM matched m) x WHERE (SELECT count(*) FROM matched)<=? OR x.place<=?)",
+        readable.args++space++List[Sql.Param](text,ranking.rankedPieces,ranking.sessionPieces))
+    }
     if(q.mode==SearchMode.Lexical && q.query.isEmpty) {
       SearchStatement(s"WITH candidates AS(SELECT $listed,ch.embedding,0::real AS lex FROM ch_search_chunks ch WHERE $authorized$in),$sessions",acl++ids)
+    } else if(q.mode==SearchMode.Lexical && many) {
+      val chosen=picked("",Nil)
+      SearchStatement(s"WITH ${chosen.sql},candidates AS(SELECT p.id,p.generation,p.session_id,p.revision,p.ordinal,ts_rank_cd(list.words,websearch_to_tsquery('english',?)) AS lex FROM picked p JOIN ch_search_words list ON list.id=p.id),$sessions",chosen.args++List[Sql.Param](text))
     } else if(q.mode==SearchMode.Lexical) {
       SearchStatement(s"WITH candidates AS(SELECT $listed,ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) AS lex FROM ch_search_words ch WHERE ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in),$sessions",List[Sql.Param](text,text)++acl++ids)
     } else {
@@ -354,7 +430,11 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       // In hybrid both legs give a piece the same row, so that their union holds it once: the list row's ordinal (the
       // chunk's own; a search row of a release before migration 028 has none) and the list as `document`.
       val ann=if(hybrid) s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearest) near JOIN ch_search_words list ON list.id=near.id)" else s"ann AS MATERIALIZED($nearest)"
-      val (legs,legArgs)=if(hybrid && q.query.nonEmpty) {
+      val (legs,legArgs)=if(hybrid && q.query.nonEmpty && many) {
+        // The leg's best pieces among the picked ones, each joined to its list and, as the other leg's are, to its vector.
+        val chosen=picked(IndexProfiles.compatibleSql("ch.profile")+" AND ",List(EmbeddingSpaceDescriptor.from(config.embedding).id))
+        (s",${chosen.sql},lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT p.id,p.generation,p.session_id,p.revision,p.ordinal,list.words FROM picked p JOIN ch_search_words list ON list.id=p.id ORDER BY ts_rank_cd(list.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("p.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",chosen.args++List[Sql.Param](text))
+      } else if(hybrid && q.query.nonEmpty) {
         // A list row has no vector: the leg takes its best pieces without the test of the vector's dimension, which
         // stands where the search rows are joined, so that no vector of another dimension reaches a distance.
         (s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id,text)++acl++ids++List(text))
@@ -363,6 +443,23 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       val mode=if(q.mode==SearchMode.Semantic) RetrievalMode.Semantic else RetrievalMode.Hybrid
       SearchStatement(s"WITH $ann$legs,"+CandidateSql.rerankCtes(mode,"session_id",SearchPolicy.tieBreak),annArgs++legArgs++List(text,text,queryVector),ann=true)
     }
+  }
+  /** The one count that chooses the statement of a search with a text ([[LexicalRanking]]): the word lists that hold
+    * the text's words together ([[PostgresSearch.together]]), counted to one past `manyAbove` and no further; NULL,
+    * and nothing counted, for a text without an indexable part, which may match any list. The count applies no
+    * authorization, no filter and no scope (a scope has no index on the lists, and its predicate would make the count
+    * visit every list of a frequent word): it decides which statement runs and never what a search returns. Every
+    * matching piece of every reader is among the lists counted, so a count of at most `manyAbove` means that the
+    * other statement ranks no more pieces than that. The index answers it without reading a list. */
+  private[chronicle] def bound(q: SearchQuery): SearchStatement =
+    SearchStatement(s"SELECT CASE WHEN bound.tree<>'${PostgresSearch.unindexable}' THEN (SELECT count(*) FROM (SELECT 1 FROM ch_search_words ch WHERE ch.words @@ ${PostgresSearch.together("bound.tree")} LIMIT ?) m) END FROM (SELECT querytree(websearch_to_tsquery('english',?)) AS tree) bound",
+      List(ranking.manyAbove+1L,WordRule.websearch(q.query)))
+  /** Whether a search with a text takes the statement for many matches: more lists than `manyAbove` hold its words
+    * together, or the text has no indexable part. As [[visibleCount]], which chooses a leg's pass: asked in the
+    * read's transaction and state, and not charged (a number that never leaves the read). */
+  private def manyMatches(c: Connection,q: SearchQuery): Boolean = {
+    val count=bound(q)
+    Sql.one(c,count.sql,count.args*)(r => Option(r.getObject(1)).map(_ => r.getLong(1))).get.forall(_>ranking.manyAbove)
   }
   /** The leg's visible set from the source side (the session index, not the vector index): pieces of the published
     * generations of visible sessions passing the filters (read as the authorization reads them), of a compatible
@@ -417,8 +514,12 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     if(!scope.isEmpty) { SessionScopePolicy.validate(scope); SearchPolicy.validate(q.filter) }
     val within=scoped(c,reader,scope)
     val semanticLeg= !legacy && q.mode!=SearchMode.Lexical
+    // A text in lexical and in hybrid mode: one count, once a search, chooses the statement of every pass. It is taken
+    // when the first pass has built the statement that ranks every piece: building it refuses what a search refuses
+    // before it reads (a malformed filter, a missing or malformed vector).
+    lazy val many= !legacy && q.query.nonEmpty && q.mode!=SearchMode.Semantic && manyMatches(c,q)
     def execute(pass: LegPass): List[(Int,Option[Reference],Long)] = {
-      val page=pageStatement(if(legacy) legacyStatement(reader,q,vector) else statement(reader,q,vector,pass,within),q)
+      val page=pageStatement(if(legacy) legacyStatement(reader,q,vector) else { val every=statement(reader,q,vector,pass,within); if(many) statement(reader,q,vector,pass,within,true) else every },q)
       Sql.rows(c,page.sql,page.args*) { r =>
         // A null session ID is the LEFT JOIN padding row for an empty page, not a nullable hit.
         val reference=Option(r.getObject("session_id",classOf[UUID])).map { id =>

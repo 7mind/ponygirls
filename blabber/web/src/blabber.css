@@ -8,7 +8,11 @@
 .bb-masthead { gap: var(--space-3); }
 .room-switch-btn { max-width: 240px; color: var(--text); font-weight: var(--weight-medium); }
 .room-switch-btn .truncate { min-width: 0; }
-.room-switch .menu { min-width: 260px; }
+/* Where the masthead's row has no room for the current room's id (the button's title holds it whole) the switcher gives
+ * way: its button shrinks and the label is cut. Without a current room the button has no title and nothing changes. */
+.room-switch:has(> .room-switch-btn[title]) { min-width: 0; }
+.room-switch-btn[title] { flex-shrink: 1; min-width: 0; }
+.room-switch .menu { --bb-menu-min-w: 260px; min-width: var(--bb-menu-min-w); }
 .mast-search { flex: 1; max-width: 440px; min-width: 160px; }
 .mast-search .querybar { height: var(--control-h); min-width: 0; }
 .mast-search .querybar input { font-family: var(--font-sans); }
@@ -17,6 +21,12 @@
   .bb-masthead { gap: var(--space-1); padding: 0 var(--space-2); }
   .bb-masthead .brand-name { display: none; }
   .room-switch-btn { max-width: 150px; padding: 0 var(--space-2); }
+  /* A room id has up to 63 characters: the switcher's menu ends where the masthead's row does, and an entry is cut there
+   * (its title holds the id whole). The menu starts behind the row's padding, the brand mark (24 px wide: the shared
+   * .brand-mark) and one gap; what the row has left bounds the menu, and the menu's minimum too where it is less. The
+   * row's width is taken as the viewport's (100vw), which includes a classic vertical scrollbar: in a window that shows
+   * one the menu ends the scrollbar's width beyond the row. */
+  .room-switch .menu { --bb-menu-max-w: calc(100vw - 2 * var(--space-2) - 24px - var(--space-1)); min-width: min(var(--bb-menu-min-w), var(--bb-menu-max-w)); max-width: var(--bb-menu-max-w); }
   .conn { padding: 0 var(--space-2); }
 }
 
@@ -173,6 +183,8 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 .composer-note > .icon, .composer-own > .icon { margin-top: var(--space-0); }
 .composer-own { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) var(--space-2); border: 1px solid var(--warn-bd); border-radius: var(--radius-md); background: var(--warn-bg); color: var(--warn-fg); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .to-room.is-unavailable { background: none; color: var(--text-muted); box-shadow: inset 0 0 0 1px var(--border-strong); }
+/* A room id has up to 63 characters: a room chip that holds one ends where its row does (its title holds the id whole). */
+.to-room:not(.is-unavailable) { max-width: 100%; }
 .to-suggest li.is-unavailable { color: var(--text-muted); cursor: not-allowed; }
 .to-suggest li.is-unavailable .h-handle { color: var(--text-muted); font-weight: var(--weight-regular); }
 .to-suggest li.is-unavailable span:last-child { color: var(--text-muted); }
@@ -295,6 +307,11 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 .steps .code-block { align-self: stretch; }
 .step-title { font-size: var(--text-md); font-weight: var(--weight-semibold); }
 .step-title::before { counter-increment: step; content: counter(step) ". "; color: var(--accent); }
+
+/* ── Dialogs ────────────────────────────────────────────────────────────── */
+/* A room id has up to 63 characters: a heading or a sentence of a dialog that names one breaks inside it, so that the
+ * dialog is not wider inside than its box and the id is read whole (the account module's dialogs: account.css). */
+.dialog { overflow-wrap: anywhere; }
 
 /* ── Page shell ─────────────────────────────────────────────────────────── */
 #root { display: contents; }
