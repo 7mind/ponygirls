@@ -21,7 +21,7 @@ benchmark's arm `student`; SHA-256 of its weights `3506dd2f…281c65`). Private 
 | Passages, queries | about 1.48 million passages; about 560,000 drawn as sources (at most 200 a session), four prompts, about 470,000 queries kept |
 | Teacher vectors | Qwen3-Embedding-8B, 4,096 dimensions, the benchmark's reference path, over about 1.95 million texts |
 | Arms | K, LK, LK128, two seeds each; about 1,800 steps and 67 minutes a run on one GPU |
-| Reserve | 87 families give no training session: 1,532 sessions of the corpus are of families the student saw no text of (amended: 12, A5) |
+| Reserve | 87 families give no training session: 1,532 sessions of the corpus are of families none of whose sessions was trained on (corrected and amended: 12, A5) |
 | Final test | 96 scored held-out queries and every query after 2026-12-05T01:00Z: about 190 two days later, ±3.0 points (amended: 12, ruling 5, A4, A11) |
 | Budget | about 34 GPU-hours on GPUs 1 to 7, about 9 hours of wall time when the GPUs are free |
 
@@ -169,9 +169,10 @@ prompt. On the hundred sessions: 32,995 pieces, 3,924 by (e), 1 empty, 135 repea
 (`student/plan/pool_estimate.py`); over 1,687,467 pieces about 1.48 million. All of them are the random passages.
 
 **Groups for L [D].** A passage's group is its family, written into the builder's `url`: L never takes a passage
-of the positive's family as a negative (adjacent pieces and a root's copy of a sub-agent's text are not wrong
+of the positive's group as a negative (adjacent pieces and a root's copy of a sub-agent's text are not wrong
 answers). A text that occurs in more than one family (119 of the hundred's 32,128 distinct texts) is a group of
-its own and no query is written from it; otherwise the builder would join whole families. A passage enters the
+its own and no query is written from it; it can therefore be a negative for any query, one of its own families'
+among them (corrected: 12.5); otherwise the builder would join whole families. A passage enters the
 builder's pool as a further "returned passage" (rank 2 and up, never the positive) of a query of its own family
 (amended: 12, A8).
 
@@ -241,8 +242,8 @@ about 0.5. The anchor rows' teacher vectors are copied from N's stage-1 array by
   a source. Not shared: the prompt, the kinds and lengths of the queries (S: 6 to 14 words), the passages (no
   session of the corpus, no equal text). **Therefore** the confirming measure can show for a trained student that
   it has not lost the ability to find the session a paraphrase was written from, and on the reserved corpus that
-  it has it for families it saw no text of. It cannot confirm a gain on real queries: a gain on S can be the
-  student having learnt the writer. The claim rests on the primary measure.
+  it has it for families none of whose sessions was trained on (corrected: 12, A5). It cannot confirm a gain on
+  real queries: a gain on S can be the student having learnt the writer. The claim rests on the primary measure.
 - **The judge is the writer's model.** An arm trained with L has learnt which passage that model takes to fit a
   query, and the same model grades its results. K's queries are that writer's too: what K does not learn is which
   passage a query was written from (corrected: 12, A6). The report gives both side by side (10.8).
@@ -300,7 +301,8 @@ Every arm: the start; N's flags of its K and LK runs (`--kl-weight 1 --mse-weigh
   (Amended: 12, A11: the clustered interval is reported beside; A12: a recipe short of a seed or of the reserved
   run is not eligible.)
 - The same checkpoint's 128 is reported with the same three conditions, not chosen separately. The choice is
-  written down (recipe, weights' SHA-256, the figures) before the final test. The tuning figures of a trained arm
+  written down (recipe, weights' SHA-256, the figures; amended: 12, A4: every file of the delivered directory)
+  before the final test. The tuning figures of a trained arm
   are for choosing only: a tuning query was asked before part of the training text was written, and its family's
   sub-agents may be trained on (3.2). The final test has neither. (Amended: 12, A2: a training passage can hold
   the text of a later query; counted, and the figure shown both ways.)
@@ -341,8 +343,9 @@ Every arm: the start; N's flags of its K and LK runs (`--kl-weight 1 --mse-weigh
 - **What "passes" means.** At 256: on queries asked after everything the student was trained on, its 256-dimension
   vectors are within the rule's bounds of the stock model's 768 on the real queries, on fresh paraphrases and on
   Haystack's records; the benchmark then holds nothing against storing 256 with this student, and the reserved run
-  says whether that also holds for families it saw no text of. At 128: the same for its first 128 coordinates.
-  (Amended: 12, A6 and A10: by this judge; offline, on the sample, by exact search.)
+  says whether that also holds for families none of whose sessions was trained on (corrected: 12, A5). At 128: the
+  same for its first 128 coordinates. (Amended: 12, A6, A7 and A10: by this judge; over the queries for which the
+  measure is defined; offline, on the sample, by exact search.)
 - **If the interval is too wide** (the conditions do not hold and the primary interval still reaches −1.0): the
   unit reports "not decided at this number of queries", with the difference, the interval and the number of
   queries that would give ±2.0: an outcome, not a failure. A loss is "shown" only if the interval lies below −1.0.
@@ -476,7 +479,7 @@ the script that holds it (all in `scripts/embedding-benchmark/`, with `test_*.py
 5. **Final test (10.5)**: its later queries are those of calls from 2026-12-05T01:00:00Z until
    2026-12-08T01:00:00Z, an end that nothing seen afterwards moves; this campaign's own queries do not count (A4).
 6. **Delivered directory (10.6)**: the tokenizer's limit as the stock snapshot's; made from a run's `model/`
-   before the run is scored, and it is what is scored; no repository named; one serving check (12.2, A10).
+   before the run is scored, and it is what is scored; no repository named; one serving check (12.2, A4, A10).
 7. **Additions that remove data (10.7)**: as planned.
 8. **Unused budget (10.8)**: neither more recipes nor a second judge now; both are stated in the report.
 9. **Amended, not rewritten**: this section.
@@ -554,10 +557,14 @@ calls' filters, and their ids as keys (once also against the hashes of the later
 queries, and the queries of calls made from 2026-12-05T01:00:00Z until 2026-12-08T01:00:00Z, read by a scan made
 after the window's end into a directory of its own. The campaign's calls (every session of the coordinator's
 family, a component of that scan as in A5) are removed **before** queries of equal text are made one, in both
-cohorts: a held-out query that only the campaign asked leaves the test (at most the 5 of 12.2). The script
-refuses without the recorded choice. It writes a manifest that names the choice (the SHA-256 of the delivered
-weight files), the scan, the query tables and the corpus export; where a manifest exists it goes on only if every
-one of them is identical (a resumed run), and refuses otherwise. "The run exists" (section 6) is replaced by that.
+cohorts: a held-out query that only the campaign asked leaves the test (at most the 5 of 12.2); the queries so
+removed are reported with the result. The script refuses without the recorded choice. Before anything is scored
+it hashes the chosen run's delivered directory again and refuses unless every file is as `student_deliver.py`
+recorded it before the run was scored and as the choice recorded it. It writes a manifest that names the choice,
+**every file of the delivered directory with its SHA-256** (a tokenizer or pooling file can change vectors
+without a change of a weight), the scan, the query tables and the corpus export; where a manifest exists it goes
+on only if every one of them is identical (a resumed run), and refuses otherwise. A report of a final run whose
+identity cannot be shown withholds the verdict. "The run exists" (section 6) is replaced by that.
 
 **A5. The reserve** (`student_data.py`: `family_components`, `reserve_order`, `reserved`; `student_sessions.py
 list`). A family is a connected component of a scan: sessions with a file under the same root are one family; a
@@ -577,9 +584,10 @@ again on components, from scan 1 (`student/logs/list-scan-1.json`), are therefor
 alone; no score of any student existed. After the export and A1 the training sessions are those of 12.2. **The
 reserved corpus** is the corpus's sessions of families without a training session, of two kinds that the report
 gives apart: of the reserved families, and of other families none of whose sessions is trained on (12.2). **The
-reserved run** is described as what it is: a ranking among the pieces of families the student saw no text of,
-with other competition and another judged pool than the whole-corpus run; it is not unfamiliar families in mixed
-search. The fourth condition stays on it. **Added** from the whole-corpus run, at no further cost
+reserved run** is described as what it is: a restricted ranking, the same queries among the pieces of families
+none of whose sessions was trained on, with other competition and another judged pool than the whole-corpus run.
+It is neither a test on unseen text (a near-copy of a text can lie in another family) nor mixed search. The
+fourth condition stays on it. **Added** from the whole-corpus run, at no further cost
 (`student_rule.py`): for a query's relevant sessions (grade 2 or 3 in its pool) of reserved families and for its
 others apart, the share an arm's top ten holds, student against baseline with its interval; no condition.
 
@@ -598,7 +606,10 @@ every pair of every arm's top lists in R, T and H has a grade before a figure is
 until the store holds every pooled pair. The harness asks a pair once and stores an answer without a grade as
 such (none of the store's 20,408 answers is one **[R]**): if a pair's answer has no grade, the verdict is withheld
 and the count is reported. The decision figures stay the benchmark's (a query with nothing relevant in its pool
-has no value); the figure that counts such a query as zero for every arm (`…_with_zero`) is reported beside.
+has no value). **The verdict is therefore over the scored queries for which the measure is defined** (those with
+something relevant in their pool), and is worded so; the number of the others is given beside it, and so is the
+figure that counts them as zero for every arm (`…_with_zero`). That leaving them out is the stricter reading is
+not claimed: it holds for the mean, not necessarily for a clustered interval.
 
 **A8. The conversion is asserted before the teacher's vectors are computed** (`student_corpus.py table`, `check`;
 its rules in `student_data.py`). The pool is 3.3's. A passage whose text occurs in several families is a group of
@@ -668,12 +679,31 @@ shorten the choice. Section 8's order of cuts is withdrawn.
 | `student_queries.py` | the writer of the training queries (3.4; A3's training side) |
 | `student_corpus.py` | the pool, the builder's table, `check` (A8); the harness's tables, and its vectors as the merge's shards (3.5) |
 | `student_controls.py` | 7.1; A9 (i) to (iv); each run's checks (7.3) |
-| `student_deliver.py` | the delivered form of a run's directory and the SHA-256 of its files (ruling 6) |
+| `student_deliver.py` | the delivered form of a run's directory and the SHA-256 of every file of it (ruling 6; A4) |
 | `student_runs.py` | the reserved run of a run: the same tables, candidates in the reserved corpus (A5) |
 | `student_rule.py` | `graded` (A7); the conditions on both intervals, eligibility, the choice and its record (section 5; A11, A12); the shares by reserved and other families (A5) |
 | `student_audit.py` | A2 |
-| `final_prepare.py` | A3's final side, A4, A6 |
+| `final_prepare.py` | `manifest`, the gate of the one run (A4); the window's queries and A3's final side; S2 and S2r (A6) |
 | `benchmark_eval.py` | `clustered_bootstrap` (A11); nothing else of the harness changes |
 | `student_serving.py` | A10 (stage 3) |
 
 The scripts of `student/plan/` stay as the record of part A. N's work tree is `student/src/` (commit `1461738`).
+
+### 12.5 After the reviewer's one check of this section
+
+The reviewer checked this section once (2026-12-05 16:04 UTC, at `247f6904d`): eight of its twelve findings are
+closed, and on the second it agrees with the coordinator's reason. Four points stayed, none of them a path into
+the final test; the coordinator settled each by narrowing a claim or correcting a text. They are made here in one
+commit, before stage 1 and **before any student was trained or scored**; none changes what stage 1 computes.
+
+1. **A4**: the manifest names every file of the delivered directory with its SHA-256, not the weight files alone;
+   the verdict is withheld if identity cannot be shown; the held-out queries removed with the campaign's calls
+   are reported with the result (`student_deliver.py`; `final_prepare.py manifest`; `test_final_prepare.py`).
+2. **A5, and section 1's row, 3.6 and section 6**: "families the student saw no text of" is now "families none
+   of whose sessions was trained on". The reserved run is a restricted ranking over those families; it is
+   neither unseen text nor mixed search.
+3. **A7**: the verdict is stated as being over the scored queries for which the measure is defined, with the
+   number of the others beside it; the reason that leaving them out is the stricter reading is withdrawn.
+4. **3.3**: L's mask is of the positive's group, not of its family: a text of several families is a group of its
+   own and can be a negative for a query of one of its own families (`student_data.group_of`). The share of the
+   pool that such texts are is given with stage 1's counts.
