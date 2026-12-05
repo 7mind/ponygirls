@@ -34,32 +34,41 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
   private def headers(r:Request[IO]):RequestHeaders=RequestHeaders(all(r,"Host").headOption.getOrElse(""),all(r,"Authorization"),all(r,"Cookie"),all(r,"Origin"),all(r,"Sec-Fetch-Site").headOption,all(r,Sessions.AccountRequestHeader))
   private def json(status:Status,value:Json):Response[IO]=Response[IO](status).withEntity(value.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cache-Control"),"no-store"),Header.Raw(CIString("Referrer-Policy"),"no-referrer"))
   private def ok[A](codec:baboon.runtime.shared.BaboonJsonCodec[A],value:A):Response[IO]=json(Status.Ok,Wire.encode(codec,value))
-  private def body(r:Request[IO]):IO[IO[Json]]=boundedBody(r,Wire.envelopeLimits.maxBytes,Wire.parse)
+  private def body(r:Request[IO],refused:Http.RefusedBody):IO[IO[Json]]=boundedBody(r,Wire.envelopeLimits.maxBytes,refused,Wire.parse)
   /** Whether the request's sender waits for `100 Continue` before it sends the body (RFC 9110, 10.1.1). The HTTP
     * server never sends that interim response: such a sender sends its body when it has waited long enough by its own
     * measure, or not at all. */
   private def expectsContinue(r:Request[IO]):Boolean=all(r,"Expect").flatMap(_.split(",")).exists(_.trim.equalsIgnoreCase(Http.ContinueExpectation))
   /** The body of a request, at most `maxBytes`: a longer one is refused as `too-large`, and nothing of it is kept or
-    * parsed. Before that answer the rest of a refused body is read and dropped, because the HTTP server ends a
-    * connection whose request body was not read to its end, which resets a sender that is still sending and can cost
-    * it the answer. That reading ends with the body, or at `Http.refusedBodyBound` or at `Http.BodyTimeout`, and the
-    * answer is `too-large` however it ended. Two refusals are answered at once, the body unread: a declared length
-    * beyond the bound (the connection may end under its sender), and a declared length beyond `maxBytes` of a sender
-    * that waits for `100 Continue`, which is not sending.
+    * parsed. What becomes of the rest of a refused body is the caller's choice (`refused`).
+    *
+    * `RefusedBody.Dropped`, for a request whose identity was admitted: before that answer the rest is read and
+    * dropped, because the HTTP server ends a connection whose request body was not read to its end, which resets a
+    * sender that is still sending and can cost it the answer. That reading ends with the body, or at
+    * `Http.refusedBodyBound` or at `Http.BodyTimeout`, and the answer is `too-large` however it ended. Two refusals
+    * are answered at once, the body unread: a declared length beyond the bound (the connection may end under its
+    * sender), and a declared length beyond `maxBytes` of a sender that waits for `100 Continue`, which is not sending.
+    *
+    * `RefusedBody.Unread`, for a request that no identity precedes: a declared length beyond `maxBytes` is refused at
+    * once, and of a body without one nothing is read beyond the byte that passes `maxBytes`.
     *
     * In two steps, which the checks of a request's identity keep apart. The outer effect is what the request's head
     * alone decides, without a read and without a wait: the refusals of a query, of another content type and of a
     * declared length that is refused unread are raised by it. Its result is the reading of the body, which is a wait. */
-  private def boundedBody(r:Request[IO],maxBytes:Int,parse:Array[Byte]=>Json):IO[IO[Json]]=IO {
+  private def boundedBody(r:Request[IO],maxBytes:Int,refused:Http.RefusedBody,parse:Array[Byte]=>Json):IO[IO[Json]]=IO {
     if(r.uri.query.nonEmpty) throw Fault("bad-envelope","query parameters are not supported")
     if(!r.contentType.exists(_.mediaType==MediaType.application.json)) throw Fault("bad-envelope","application/json required")
-    val bound=Http.refusedBodyBound(maxBytes)
-    if(r.contentLength.exists(declared=>declared>bound || declared>maxBytes && expectsContinue(r))) throw Fault("too-large","body too large")
+    // The most that is read of the body.
+    val readable=refused match {
+      case Http.RefusedBody.Dropped=>Http.refusedBodyBound(maxBytes)
+      case Http.RefusedBody.Unread=>maxBytes.toLong
+    }
+    if(r.contentLength.exists(declared=>declared>readable || declared>maxBytes && expectsContinue(r))) throw Fault("too-large","body too large")
     // The body so far, never more than `maxBytes` of it: a piece is joined only if it fits. None once the body is
     // refused. One pass: the server's body cannot be read a second time for the rest.
     IO.ref(Option.unless(r.contentLength.exists(_>maxBytes))(Chunk.empty[Byte])).flatMap { kept=>
-      // One byte beyond the bound says that the body goes on.
-      r.body.take(bound+1).chunks.foreach(chunk=>kept.update(_.filter(_.size+chunk.size<=maxBytes).map(_++chunk))).compile.drain.timeout(Http.BodyTimeout)
+      // One byte beyond what is read says that the body goes on.
+      r.body.take(readable+1).chunks.foreach(chunk=>kept.update(_.filter(_.size+chunk.size<=maxBytes).map(_++chunk))).compile.drain.timeout(Http.BodyTimeout)
         .handleErrorWith(error=>kept.get.flatMap(unrefused=>IO.raiseWhen(unrefused.nonEmpty)(error))) *> kept.get.map {
           case None=>throw Fault("too-large","body too large")
           case Some(bytes)=>parse(bytes.toArray)
@@ -106,7 +115,7 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     * `render` or a failure would answer. What the request's head alone refuses of its body is no wait: it is raised
     * before the reading, and no check follows it. */
   private def authedResult[A](r:Request[IO],mutate:Boolean)(f:(Authenticated,Json)=>IO[A])(render:A=>Response[IO]):IO[Response[IO]]=
-    admitted(r,mutate).flatMap(resolved=>body(r).flatMap(reading=>afterWait(r,resolved,mutate,mcp=false)(reading)(failure)((raw,_)=>
+    admitted(r,mutate).flatMap(resolved=>body(r,Http.RefusedBody.Dropped).flatMap(reading=>afterWait(r,resolved,mutate,mcp=false)(reading)(failure)((raw,_)=>
       afterWait(r,resolved,mutate,mcp=false)(IO.defer(f(resolved,raw)))(failure)((result,current)=>IO(delivered(render(result),current))))))
   /** A body, then a handler that waits and renders its own response. */
   private def authed(r:Request[IO],mutate:Boolean=false)(f:(Authenticated,Json)=>IO[Response[IO]]):IO[Response[IO]]=authedResult(r,mutate)(f)(identity)
@@ -117,7 +126,7 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
   /** A body, then a handler that cannot wait: the check after the body is the one before delivery, also where the
     * body's reading failed. */
   private def authedBodyPure(r:Request[IO])(f:Json=>Response[IO]):IO[Response[IO]]=
-    admitted(r,mutate=false).flatMap(resolved=>body(r).flatMap(reading=>afterWait(r,resolved,mutate=false,mcp=false)(reading)(failure)((raw,current)=>IO(delivered(f(raw),current)))))
+    admitted(r,mutate=false).flatMap(resolved=>body(r,Http.RefusedBody.Dropped).flatMap(reading=>afterWait(r,resolved,mutate=false,mcp=false)(reading)(failure)((raw,current)=>IO(delivered(f(raw),current)))))
   private def status(code:String):Status=code match {
     case "unauthorized"|"ambiguous-credentials"=>Status.Unauthorized
     case "forbidden"=>Status.Forbidden
@@ -188,7 +197,7 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     case GET -> Root / "api" / "versions" =>IO.pure(ok(api.VersionInfo.codecJson,Wire.versions))
     case GET -> Root / "api" / "v1" / "health" =>IO.pure(ok(api.Ack.codecJson,api.Ack(true)))
     case r @ POST -> Root / "api" / "v1" / "login" =>handled {
-      IO {version(r);Sessions.validateTransport(getAuth().config,headers(r));Sessions.csrf(getAuth().config,headers(r))} *> body(r).flatten.flatMap { raw=>
+      IO {version(r);Sessions.validateTransport(getAuth().config,headers(r));Sessions.csrf(getAuth().config,headers(r))} *> body(r,Http.RefusedBody.Unread).flatten.flatMap { raw=>
         Wire.decode(api.LoginRequest.codecJson,raw)
         IO.raiseError(Fault("unauthorized","password login required"))
       }
@@ -251,7 +260,7 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
         val accept=all(r,"Accept").mkString(",")
         if(!accept.contains("application/json") || !accept.contains("text/event-stream")) throw Fault("bad-envelope","unsupported accept")
         if(all(r,"MCP-Protocol-Version").exists(_!="2025-11-25")) throw Fault("bad-envelope","unsupported MCP version")
-        body(r).flatMap(reading=>afterWait(r,a,mutate=false,mcp=true)(reading)(mcpFailure)((raw,_)=>
+        body(r,Http.RefusedBody.Dropped).flatMap(reading=>afterWait(r,a,mutate=false,mcp=true)(reading)(mcpFailure)((raw,_)=>
           afterWait(r,a,mutate=false,mcp=true)(new Mcp(service,retrieval).handle(a.principal,raw))(mcpFailure)((result,current)=>
             IO.pure(labelled(result.fold(json(Status.Accepted,Json.Null))(json(Status.Ok,_)),current)))))
       }
@@ -424,6 +433,14 @@ object Http {
     * reading, is not counted: it is not the handler's to control. */
   private val RefusedBodyFactor=4
   private def refusedBodyBound(maxBytes:Int):Long=maxBytes.toLong*RefusedBodyFactor
+  /** What becomes of the rest of a body that is refused as too large: each reader of a body says which. */
+  private enum RefusedBody {
+    /** It is read and dropped, up to `refusedBodyBound`, so that a sender that is still sending reads the answer: for
+      * a request whose identity was admitted. */
+    case Dropped
+    /** It is left unread: for a request that no identity precedes. */
+    case Unread
+  }
   /** The expectation of an `Expect` header that asks for `100 Continue`; it is compared without regard to case. */
   private val ContinueExpectation="100-continue"
   /** Bucket of requests without a socket peer: they share one client address, which is stricter, never weaker. */
