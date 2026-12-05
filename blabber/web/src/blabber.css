@@ -12,7 +12,7 @@
  * way: its button shrinks and the label is cut. Without a current room the button has no title and nothing changes. */
 .room-switch:has(> .room-switch-btn[title]) { min-width: 0; }
 .room-switch-btn[title] { flex-shrink: 1; min-width: 0; }
-.room-switch .menu { min-width: 260px; }
+.room-switch .menu { --bb-menu-min-w: 260px; min-width: var(--bb-menu-min-w); }
 .mast-search { flex: 1; max-width: 440px; min-width: 160px; }
 .mast-search .querybar { height: var(--control-h); min-width: 0; }
 .mast-search .querybar input { font-family: var(--font-sans); }
@@ -23,8 +23,8 @@
   .room-switch-btn { max-width: 150px; padding: 0 var(--space-2); }
   /* A room id has up to 63 characters: the switcher's menu ends where the masthead's row does, and an entry is cut there
    * (its title holds the id whole). The menu starts behind the row's padding, the brand mark (24 px wide: the shared
-   * .brand-mark) and one gap. */
-  .room-switch .menu { max-width: calc(100vw - 2 * var(--space-2) - 24px - var(--space-1)); }
+   * .brand-mark) and one gap; what the row has left bounds the menu, and the menu's minimum too where it is less. */
+  .room-switch .menu { --bb-menu-max-w: calc(100vw - 2 * var(--space-2) - 24px - var(--space-1)); min-width: min(var(--bb-menu-min-w), var(--bb-menu-max-w)); max-width: var(--bb-menu-max-w); }
   .conn { padding: 0 var(--space-2); }
 }
 

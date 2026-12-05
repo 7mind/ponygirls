@@ -214,6 +214,26 @@ test("a room id of the greatest length at 390 px: with the masthead's room switc
   }, NARROW);
 });
 
+/** A width of the narrow layout at which the masthead's row leaves the switcher's menu less than the menu's minimum of
+ * 260 px: 36 px lie before the menu and 8 px of the row's padding after it. */
+const BELOW_MENU_MIN = 300;
+
+test(`a room id of the greatest length at ${BELOW_MENU_MIN} px, on the room's page: the open switcher's menu ends inside the masthead's row although the row leaves it less than its minimum, and the document does not overflow sideways`, async () => {
+  const room = longId("least");
+  await world.join("alice", room);
+  await scene(world, "alice", `#/room/${room}`, async ({ page }) => {
+    await composer(page).waitFor();
+    // Both found by their accessible name: the whole id.
+    await page.getByRole("button", { name: room, exact: true }).click();
+    const menu = page.getByRole("menu", { name: "Switch room" });
+    const entry = menu.getByRole("menuitem", { name: room, exact: true });
+    await entry.waitFor();
+    same(await within(menu, "header.masthead"), true, "the menu ends inside the masthead's row");
+    same([await noOverflow(page), await within(entry, '[role="menu"]')], [true, true], "the document does not overflow sideways and the entry ends inside the menu");
+    same(await cut(entry.locator(".truncate")), CUT_WITH_ELLIPSIS, "the entry's label is cut on one line, with an ellipsis");
+  }, { width: BELOW_MENU_MIN, height: 844 });
+});
+
 /** A dialog as it opened: whether it is wider inside than its box, how far it is scrolled sideways, whether every part of
  * it lies inside its box from the left edge to the right one, and whether a part of it holds more than its own width (cut
  * there, or reaching out of it). */
