@@ -32,6 +32,8 @@ export interface Vectors {
   read(afterId: number, limit: number): readonly StoredVector[];
   /** Of `ids`, those that are still the vector of a chunk of the index. */
   live(ids: readonly number[]): ReadonlySet<number>;
+  /** The stored vectors of live chunks whose id is among `ids`, ids ascending, each with its chunk. */
+  stored(ids: readonly number[]): readonly StoredVector[];
 }
 
 /** The most vectors one `put` stores, and the most chunks or vectors one `missing` or `read` returns. */
@@ -128,6 +130,7 @@ class StoredVectors implements Vectors {
   private readonly pageAll: StatementSync;
   private readonly pageScoped: StatementSync;
   private readonly liveIds: StatementSync;
+  private readonly storedOfIds: StatementSync;
 
   constructor(store: Store, space: VectorSpace) {
     this.space = space;
@@ -146,6 +149,7 @@ class StoredVectors implements Vectors {
     this.pageAll = database.prepare(`${VECTOR_COLUMNS} ${LIVE_VECTORS} ${OF_SPACE_AFTER} ${VECTOR_PAGE}`);
     this.pageScoped = database.prepare(`${VECTOR_COLUMNS} ${LIVE_VECTORS} ${OF_SPACE_AFTER} ${SCOPED_VECTORS} ${VECTOR_PAGE}`);
     this.liveIds = database.prepare(`SELECT v.id AS id FROM json_each(?) AS asked CROSS JOIN vector v ON v.id = asked.value ${LIVE_CHUNK} WHERE v.space = ?`);
+    this.storedOfIds = database.prepare(`${VECTOR_COLUMNS} FROM json_each(?) AS asked CROSS JOIN vector v ON v.id = asked.value ${LIVE_CHUNK} WHERE v.space = ? ORDER BY v.id`);
   }
 
   /** Refuses a space that the index holds with another number of dimensions. */
@@ -213,16 +217,22 @@ class StoredVectors implements Vectors {
   read(afterId: number, limit: number): readonly StoredVector[] {
     if (!Number.isSafeInteger(afterId)) throw new VectorRefusal({ kind: 'id-out-of-range', id: afterId });
     requireLimit(limit);
-    return this.store.reading(() => this.pageAll.all(this.spaceRow(), afterId, limit).map((row) => ({
-      id: integer(row, 'id'),
-      chunk: chunkOf(row),
-      vector: Float32Array.from(storedComponents(blob(row, 'value'), this.space.dimensions)),
-    })));
+    return this.store.reading(() => this.pageAll.all(this.spaceRow(), afterId, limit).map((row) => this.storedOf(row)));
   }
 
   live(ids: readonly number[]): ReadonlySet<number> {
     const wholeIds = ids.filter((id) => Number.isSafeInteger(id));
     return this.store.reading(() => new Set(this.liveIds.all(JSON.stringify(wholeIds), this.spaceRow()).map((row) => integer(row, 'id'))));
+  }
+
+  stored(ids: readonly number[]): readonly StoredVector[] {
+    const wholeIds = [...new Set(ids.filter((id) => Number.isSafeInteger(id)))];
+    if (wholeIds.length > MAX_VECTOR_BATCH) throw new VectorRefusal({ kind: 'too-many-vectors', vectors: wholeIds.length, limit: MAX_VECTOR_BATCH });
+    return this.store.reading(() => this.storedOfIds.all(JSON.stringify(wholeIds), this.spaceRow()).map((row) => this.storedOf(row)));
+  }
+
+  private storedOf(row: Row): StoredVector {
+    return { id: integer(row, 'id'), chunk: chunkOf(row), vector: Float32Array.from(storedComponents(blob(row, 'value'), this.space.dimensions)) };
   }
 
   /** The row of this space, or null while no vector was put in it; refuses one held with other dimensions. */
