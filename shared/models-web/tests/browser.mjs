@@ -12,7 +12,7 @@ import { extractView, measureDistances } from '../dev/mock/extract.js';
 import { differencesFromMockups, distanceDifferences } from '../dev/mock/compare.mjs';
 import { auditView } from './audit.js';
 import { modelsViewFlow } from './e2e/view.mjs';
-import { HISTORY_REFRESH_MS, MODELS_REQUEST_TIMEOUT_MS, SUMMARY_REFRESH_MS } from '../models-client.js';
+import { HISTORY_REFRESH_MS, MODELS_REQUEST_TIMEOUT_MS, SUMMARY_REFRESH_MS, formatRate } from '../models-client.js';
 import { LAYOUT_SCALES, launchWithScrollbars, layoutContext, resizeWindow, assertQuiescentAroundThreshold } from '../../ui-web/tests/layout-quiescence.mjs';
 
 const require = createRequire(new URL('../../../chronicle/web/package.json', import.meta.url));
@@ -105,6 +105,14 @@ const hold = (page, resource) => page.evaluate(name => { window.__modelsFake.hol
 // The charts are drawn for the width they have: a unit of a chart is a pixel.
 const drawn = page => page.waitForFunction(() => { const charts = [...document.querySelectorAll('svg.chart')]; return charts.length === 4 && charts.every(chart => chart.viewBox.baseVal.width > 0 && Math.abs(chart.viewBox.baseVal.width - chart.getBoundingClientRect().width) < 0.01); });
 const audit = page => page.evaluate(auditView);
+// With every "Data" open the whole audit is made of the two pages whose tables have the most columns (failures of
+// every kind: nine; the annotation model's throughput: five); of every other scenario, the measure of its tables.
+const ALL_COLUMNS = 'state-largest', FIVE_COLUMNS = 'chronicle-models-annotation';
+// Opens or closes the table "Data" of every chart of the view, and waits until the tables are there or gone.
+const setData = async (page, open) => {
+  await page.evaluate(([selector, value]) => { for (const details of document.querySelectorAll(`${selector} details.chart-data`)) details.open = value; }, [OUTLET, open]);
+  await page.waitForFunction(([selector, value]) => [...document.querySelectorAll(`${selector} details.chart-data`)].every(details => (details.querySelector('table') !== null) === value), [OUTLET, open]);
+};
 
 // ---- The page's clock ----------------------------------------------------------------------------------------------
 // A routed scenario with the clock held before the view opens: the first read of each resource is made at a known time
@@ -142,20 +150,23 @@ const setVisibility = (page, state) => page.evaluate(value => {
 try {
   // ---- The mockups' pages -------------------------------------------------------------------------------------------
   // What the mockups' audit measured of each page (dev/mock/export.mjs names the pages; README, "The comparison").
-  // A tile is 101 px high with a note of one line and 118 px with one of two. The mockups' tiles are 118 px where the
-  // last note has the number in flight; Chronicle's pages select "All", whose note has none (export.mjs,
-  // "in-flight-of-all"), so their tiles are a line lower than the mockups'.
+  // A tile is 101 px high with notes of one line and 118 px where a note has two. The mockups' tiles are 118 px (the
+  // last note has the number in flight); the module's are too, where the note of Texts or Tokens names its divisor
+  // ("per completed call on average", export.mjs) and so has two lines. A range without calls has short notes.
   // A fact is one line (28 px) but for the two prompts, which are two by design, and for the hold's "Identity", whose
   // text in version 1 ("another model since <time>", export.mjs, "hold-identity") is longer than the mockups' and wraps.
-  const FACT_ROW_PX = 28, TWO_LINES_PX = 45, PROMPTS_PX = 51, LEGEND_PX = 20, TILE_PX = 118, SHORT_TILE_PX = 101, CARD = '568×331';
+  const FACT_ROW_PX = 28, TWO_LINES_PX = 45, PROMPTS_PX = 51, LEGEND_PX = 20, TILE_PX = 118, SHORT_TILE_PX = 101, TALL_TILE_PX = 136, CARD = '568×331';
   const LAYOUT = {
-    'chronicle-models': { cards: [568, 568], tiles: [SHORT_TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] },
-    'chronicle-models-change': { cards: [568, 568], tiles: [SHORT_TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] },
+    'chronicle-models': { cards: [568, 568], tiles: [TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] },
+    'chronicle-models-change': { cards: [568, 568], tiles: [TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] },
     'haystack-models': { cards: [1152], tiles: [TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] },
     'haystack-models-held': { cards: [1152], tiles: [SHORT_TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: ['Identity'] },
     // The first chart's "Data" is open: its card is as high as its rows, and the mockups draw fewer of them.
     'manure-models': { cards: [1152], tiles: [TILE_PX], charts: [null, CARD, CARD, CARD], twoLines: [] },
-    'blabber-models-empty': { cards: [1152], tiles: [], charts: [], twoLines: [] }
+    'blabber-models-empty': { cards: [1152], tiles: [], charts: [], twoLines: [] },
+    // The note of the tile "Tokens" has three lines where the mockups' has two: it names its divisor ("input and output ·
+    // 8,945 per completed call on average"), so this row of tiles is a line higher than drawn.
+    'chronicle-models-annotation': { cards: [568, 568], tiles: [TALL_TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] }
   };
   for (const name of MOCK_PAGES) {
     await run(`the mockups' page ${name}: its texts, kinds and geometry, and the layout the mockups' audit measured`, async ({ page, open }) => {
@@ -217,7 +228,7 @@ try {
     assert.doesNotMatch(await fact(page, 'embedding', 'Vector').textContent(), / of /);
     assert.deepEqual(await parts(page), ['In use', 'Index', 'Performance']);
   });
-  await run('reported and verified: the service\'s name for the model, when it was checked; an annotation model beside it adds the control "Model", whose second choice is not available', async ({ page, open }) => {
+  await run('reported and verified: the service\'s name for the model, when it was checked; an annotation model beside it adds the control "Model"', async ({ page, open }) => {
     await open('state-verified', AS_DRAWN);
     const summary = examples['summary/verified'];
     assert.deepEqual(await texts(view(page).locator('[data-role="embedding"] .model-name')), [summary.embedding.manifest.details.name]);
@@ -227,7 +238,7 @@ try {
     assert.deepEqual(await texts(view(page).locator('[data-role="annotation"] .model-id')), [summary.annotation.model]);
     assert.equal(await hasFact(page, 'annotation', 'In use since'), false, 'version 1 has no such time');
     const choices = await group(page, 'Model').locator('button').evaluateAll(nodes => nodes.map(node => [node.textContent, node.getAttribute('aria-pressed'), node.disabled, node.title]));
-    assert.deepEqual(choices, [['Embedding', 'true', false, ''], ['Annotation', 'false', true, 'Not available yet']]);
+    assert.deepEqual(choices, [['Embedding', 'true', false, ''], ['Annotation', 'false', false, '']]);
     assert.deepEqual(await texts(group(page, 'Calls').locator('button')), ['All', 'Documents', 'Queries']);
   });
   await run('unverified: "Not reachable" and since when; the model stays, and there is no notice', async ({ page, open }) => {
@@ -608,7 +619,8 @@ try {
 
   // ---- The controls ---------------------------------------------------------------------------------------------------------
   await run('a range switch by the keyboard: one request for the new range, the former aborted, the pressed state, the announced line, the focus kept', async ({ page, open }) => {
-    await open('haystack-models', AS_OPENED);
+    // The page's clock stands from before the view opens: no refresh adds a request to the lists this case reads.
+    await openHeld(page, open, 'haystack-models');
     await view(page).locator(`${PERFORMANCE} [role="status"]`).waitFor();
     const span = view(page).locator('[data-models-span]');
     assert.deepEqual([await span.getAttribute('aria-live'), await span.textContent(), await pressed(page, 'Range')], ['polite', '', ['24 h']]);
@@ -650,6 +662,132 @@ try {
     // And back while the hour, now the selected range, waits: the rate's request starts after that one is ended.
     await button(group(page, 'Range'), '24 h').click();
     assert.deepEqual((await page.evaluate(() => window.__modelsFake.calls.filter(call => call.resource === 'history/1h').map(call => [call.beside, call.aborted]))).slice(-2), [[0, true], [0, false]]);
+  });
+  // ---- "Model": the calls to the annotation model (the mockups' page 7) -----------------------------------------------
+  const chartFacts = page => view(page).locator('.chart-card').evaluateAll(cards => Object.fromEntries(cards.map(card => [card.dataset.chart, {
+    unit: card.querySelector('.card-head > span').textContent, legend: [...card.querySelectorAll('.chart-legend li')].map(item => item.textContent), label: card.querySelector('svg.chart').getAttribute('aria-label'),
+    empty: card.querySelector('svg.chart .chart-empty')?.textContent ?? null, drawing: [...card.querySelectorAll('svg.chart path[class^="series-"], svg.chart rect[class^="fail-"]')].map(node => node.getAttribute('d') ?? `${node.getAttribute('x')} ${node.getAttribute('y')} ${node.getAttribute('height')}`).join('|')
+  }])));
+  const choicesOf = (page, name) => texts(group(page, name).locator('button'));
+  await run('"Model": "Annotation" changes the choices of "Calls", the tiles and three charts and asks nothing; "Embedding" returns; the choice survives a refresh and another range', async ({ page, open }) => {
+    await page.clock.install({ time: START });
+    await open('chronicle-models-annotation', AS_OPENED);
+    await drawn(page);
+    const embeddingTiles = await tiles(page), embeddingCharts = await chartFacts(page);
+    assert.deepEqual([await pressed(page, 'Model'), await choicesOf(page, 'Calls'), embeddingTiles[1].slice(0, 2), embeddingCharts.throughput.unit], [['Embedding'], ['All', 'Documents', 'Queries'], ['Texts', '408,786'], 'texts per second']);
+    // A choice asks nothing: the requests are counted before and after it in one turn of the page, in which no timer runs.
+    assert.deepEqual(await page.evaluate(() => {
+      const count = () => window.__modelsFake.calls.length, choice = label => [...document.querySelectorAll('[role="group"] button')].find(node => node.textContent === label);
+      const before = count();
+      choice('Annotation').click(); choice('MCP test').click(); choice('Embedding').click();
+      return count() - before;
+    }), 0);
+    // By the keyboard; the focus stays on the pressed choice.
+    await button(group(page, 'Model'), 'Annotation').focus();
+    await page.keyboard.press('Enter');
+    assert.deepEqual([await pressed(page, 'Model'), await choicesOf(page, 'Calls'), await pressed(page, 'Calls')], [['Annotation'], ['All', 'Annotation', 'MCP test'], ['All']]);
+    assert.deepEqual(await page.evaluate(() => [document.activeElement.textContent, document.activeElement.getAttribute('aria-pressed')]), ['Annotation', 'true']);
+    assert.deepEqual(await tiles(page), [['Calls', '15,368', 'annotation and MCP test'], ['Tokens', '136.1 M', 'input and output · 8,945 per completed call on average'], ['Median', '3,402 ms', 'per call, over the range'],
+      ['95th percentile', '8,940 ms', 'per call, over the range'], ['Failed', '1.03 %', '158 of 15,368 calls'], ['Busiest minute', '21 calls', 'Dec 4 14:22 UTC']]);
+    const annotationCharts = await chartFacts(page);
+    assert.deepEqual([annotationCharts.throughput.unit, annotationCharts.throughput.legend, annotationCharts.throughput.label], ['tokens per second', ['Input and output tokens'], 'Throughput in tokens per second, input and output together. The same figures are in the table Data below.']);
+    for (const chart of ['latency', 'throughput', 'failures']) assert.notEqual(annotationCharts[chart].drawing, embeddingCharts[chart].drawing, `${chart} is of the annotation calls`);
+    assert.deepEqual(annotationCharts.backlog, embeddingCharts.backlog, 'what waits to be embedded is the index\'s: not narrowed');
+    // The second purpose.
+    await button(group(page, 'Calls'), 'MCP test').click();
+    const mcpTiles = await tiles(page);
+    assert.deepEqual([await pressed(page, 'Calls'), mcpTiles[0], mcpTiles[1], mcpTiles[5]], [['MCP test'], ['Calls', '883', 'MCP test'], ['Tokens', '8.2 M', 'input and output · 9,245 per completed call on average'], ['Busiest minute', '1 call', 'Dec 4 14:22 UTC · at most 1 in flight']]);
+    // A refresh that brings another history keeps the choice and shows the new figures of the chosen entry.
+    const later = mock('chronicle-models-annotation').history['24h'], test = later.calls.find(entry => entry.role === 'annotation' && entry.purpose === 'mcp-test');
+    test.range.completed += 100; test.range.usageCalls += 100; test.range.inputTokens += 2_000_000; test.completed[287] += 100; test.usageCalls[287] += 100; test.inputTokens[287] += 2_000_000;
+    await answer(page, 'history/24h', { answer: later });
+    await page.clock.runFor(HISTORY_REFRESH_MS['24h']);
+    await page.waitForFunction(() => document.querySelector('.models-tiles .tile-value').textContent === '983');
+    assert.deepEqual([await pressed(page, 'Model'), await pressed(page, 'Calls'), (await tiles(page)).slice(0, 2)], [['Annotation'], ['MCP test'], [['Calls', '983', 'MCP test'], ['Tokens', '10.2 M', 'input and output · 10,339 per completed call on average']]]);
+    await answer(page, 'history/24h', { answer: mock('chronicle-models-annotation').history['24h'] });
+    // Another range keeps it too. That range's answer has no annotation call: the role's range is one without calls.
+    await answer(page, 'history/7d', { answer: examples['history/7d'] });
+    await button(group(page, 'Range'), '7 d').click();
+    await view(page).locator('.models-tiles > .tile').first().waitFor();
+    assert.deepEqual([await pressed(page, 'Range'), await pressed(page, 'Model'), await pressed(page, 'Calls'), (await tiles(page)).map(tile => tile[1])], [['7 d'], ['Annotation'], ['MCP test'], ['0', '0', '–', '–', '–', '–']]);
+    await button(group(page, 'Range'), '24 h').click();
+    await view(page).locator('.models-tiles > .tile').first().waitFor();
+    assert.deepEqual([await pressed(page, 'Model'), await pressed(page, 'Calls'), await tiles(page)], [['Annotation'], ['MCP test'], mcpTiles]);
+    // "Embedding" returns to what was shown, with all its purposes.
+    await button(group(page, 'Model'), 'Embedding').click();
+    await drawn(page);
+    assert.deepEqual([await pressed(page, 'Model'), await choicesOf(page, 'Calls'), await pressed(page, 'Calls'), await tiles(page), await chartFacts(page)], [['Embedding'], ['All', 'Documents', 'Queries'], ['All'], embeddingTiles, embeddingCharts]);
+  });
+  await run('"Model" on the plane\'s own answers: the annotation calls of its largest example; and an annotation model whose range has no annotation call', async ({ page, open }) => {
+    await open('state-largest', AS_DRAWN);
+    await drawn(page);
+    const all = examples['history/24h-largest'].calls.find(entry => entry.role === 'annotation' && entry.purpose === 'all').range;
+    assert.deepEqual([all.completed, all.cancelled, all.inputTokens, all.outputTokens, all.usageCalls], [2874, 32, 3_618_222, 401_022, 2874], 'the example');
+    await button(group(page, 'Model'), 'Annotation').click();
+    // 2,874 completed, 32 cancelled and 22 failed calls; 4,019,244 tokens of 2,874 reports.
+    assert.deepEqual(await tiles(page), [['Calls', '2,928', 'annotation and MCP test'], ['Tokens', '4.0 M', 'input and output · 1,398 per completed call on average'], ['Median', '1,297 ms', 'per call, over the range'],
+      ['95th percentile', '1,927 ms', 'per call, over the range'], ['Failed', '0.75 %', '22 of 2,928 calls'], ['Busiest minute', '4 calls', 'Dec 5 13:31 UTC']]);
+    const largest = await chartFacts(page);
+    assert.deepEqual([largest.throughput.unit, largest.latency.empty, largest.throughput.empty, largest.failures.empty, largest.failures.legend], ['tokens per second', null, null, null, ['Timeout', 'Transport', 'HTTP error', 'Invalid output', 'Busy', 'Other']]);
+    // The same summary with a day in which no annotation call was made: the choice is there, and shows a range without calls.
+    await open('state-verified', AS_DRAWN);
+    await drawn(page);
+    assert.equal(examples['history/24h'].calls.some(entry => entry.role === 'annotation'), false, 'the example has no annotation entry');
+    await button(group(page, 'Model'), 'Annotation').click();
+    assert.deepEqual(await tiles(page), [['Calls', '0', 'annotation and MCP test'], ['Tokens', '0', 'nothing was sent'], ['Median', '–', 'no calls'], ['95th percentile', '–', 'no calls'], ['Failed', '–', 'no calls'], ['Busiest minute', '–', 'no calls']]);
+    const none = await chartFacts(page);
+    assert.deepEqual([none.latency.empty, none.throughput.empty, none.failures.empty, none.backlog.empty, none.throughput.unit, await choicesOf(page, 'Calls')], ['No calls in this range.', 'No calls in this range.', 'No calls in this range.', null, 'tokens per second', ['All', 'Annotation', 'MCP test']]);
+  });
+  await run('the plane\'s own answer of calls that did not all report their tokens, under "Annotation": the average is per reporting call, the chart says whose tokens it draws and breaks where nothing is known, and "Data" has the calls that reported', async ({ page, open }) => {
+    const history = examples['history/24h-annotation-usage-partial'], all = history.calls.find(entry => entry.role === 'annotation' && entry.purpose === 'all'), range = all.range;
+    const whole = number => Math.round(number).toLocaleString('en-US'), points = all.completed.map((_, index) => index);
+    const ended = index => all.completed[index] + all.cancelled[index] + Object.values(all.failed).reduce((sum, values) => sum + values[index], 0);
+    const tokensOf = index => all.inputTokens[index] + all.outputTokens[index];
+    // A point's tokens are not known where calls completed, none of them reported and no token is there.
+    const unknown = index => all.completed[index] > 0 && all.usageCalls[index] === 0 && tokensOf(index) === 0;
+    // What the example is for: fewer calls reported than completed, over the range and in some points none of them.
+    assert.equal(range.usageCalls > 0 && range.usageCalls < range.completed && points.some(unknown) && points.some(index => all.usageCalls[index] > 0 && all.usageCalls[index] < all.completed[index]) && history.covered.every(minutes => minutes > 0), true, 'the example');
+    await open('state-annotation-usage-partial', AS_DRAWN);
+    await drawn(page);
+    assert.deepEqual([await pressed(page, 'Model'), await pressed(page, 'Calls')], [['Annotation'], ['All']]);
+    // The tiles: every call of the range; the tokens reported, and their average over the calls that reported them.
+    const tokens = range.inputTokens + range.outputTokens, calls = range.completed + range.cancelled + Object.values(range.failed).reduce((sum, count) => sum + count, 0);
+    assert.equal(tokens >= 1_000_000, true, 'the example\'s tokens are shown in millions');
+    assert.deepEqual((await tiles(page)).slice(0, 2), [['Calls', whole(calls), 'annotation and MCP test'], ['Tokens', `${(tokens / 1_000_000).toFixed(1)} M`, `input and output · ${whole(tokens / range.usageCalls)} per reporting call on average`]]);
+    // The chart says whose tokens it draws, and breaks where nothing is known: a piece of the area for each run of
+    // known points, and a marker for a run of one point.
+    const runs = points.filter(index => !unknown(index) && (index === 0 || unknown(index - 1))).map(first => { let end = first; while (end < points.length && !unknown(end)) end++; return end - first; });
+    assert.equal(runs.length > 1, true, 'the example breaks the chart');
+    const throughput = view(page).locator('[data-chart="throughput"]');
+    assert.deepEqual((await chartFacts(page)).throughput.legend, ['Input and output tokens of the calls that reported their tokens']);
+    assert.deepEqual(await throughput.locator('svg.chart').evaluate(chart => [(chart.querySelector('path.series-area').getAttribute('d').match(/M/g) ?? []).length, (chart.querySelector('path.series-line').getAttribute('d').match(/M/g) ?? []).length, chart.querySelectorAll('circle.marker-main').length]),
+      [runs.length, runs.length, runs.filter(length => length === 1).length]);
+    // "Data": beside the calls of a point, those that reported; the tokens, and a dash where nothing is known.
+    await throughput.locator('[data-chart-data="throughput"] > summary').click();
+    await throughput.locator('[data-chart-data="throughput"] table').waitFor();
+    assert.deepEqual(await throughput.locator('thead th').allTextContents(), ['5 minutes from', 'Calls', 'Reported', 'Tokens', 'Per second']);
+    const rows = await throughput.locator('tbody tr').evaluateAll(list => list.map(row => [...row.children].slice(1).map(cell => cell.textContent)));
+    assert.deepEqual(rows, points.toReversed().map(index => [whole(ended(index)), whole(all.usageCalls[index]), ...(unknown(index) ? ['–', '–'] : [whole(tokensOf(index)), formatRate(tokensOf(index) / (history.covered[index] * 60))])]));
+    assert.equal(rows.filter(cells => cells[2] === '–').length, points.filter(unknown).length);
+  });
+  await run('a service without an annotation model has no control "Model"; one that loses it while "Annotation" is chosen returns to the embedding model', async ({ page, open }) => {
+    await page.clock.install({ time: START });
+    await open('haystack-models', AS_DRAWN);
+    assert.deepEqual([await group(page, 'Model').count(), await view(page).locator('[role="group"]').count()], [0, 2]);
+    await openHeld(page, open, 'state-earlier-counts');
+    await view(page).locator('.models-tiles > .tile').first().waitFor();
+    assert.equal(await group(page, 'Model').count(), 0);
+    // The next summary has an annotation model: the control comes. The one after has none again.
+    await answer(page, 'summary', { answer: examples['summary/verified'] });
+    await answer(page, 'history/24h', { answer: examples['history/24h-largest'] });
+    await page.clock.runFor(SUMMARY_REFRESH_MS);
+    await group(page, 'Model').waitFor();
+    await button(group(page, 'Model'), 'Annotation').click();
+    assert.deepEqual([await pressed(page, 'Model'), await choicesOf(page, 'Calls')], [['Annotation'], ['All', 'Annotation', 'MCP test']]);
+    await answer(page, 'summary', { answer: examples['summary/earlier-counts'] });
+    await page.clock.runFor(SUMMARY_REFRESH_MS);
+    await page.waitForFunction(() => document.querySelector('[role="group"][aria-label="Model"]') === null);
+    assert.deepEqual([await choicesOf(page, 'Calls'), await pressed(page, 'Calls'), (await tiles(page))[1][0]], [['All', 'Documents', 'Queries'], ['All'], 'Texts']);
   });
   await run('"Data": as many rows as points, newest first; closed, the rows are gone; it stays open over a refresh', async ({ page, open }) => {
     await page.clock.install({ time: START });
@@ -723,7 +861,7 @@ try {
       if (stop === null) break;
       stops.push(stop);
     }
-    assert.deepEqual(stops, ['button Copy the checkpoint', 'button Copy the manifest id', 'button Copy the revision', 'button 1 h', 'button 24 h', 'button 7 d', 'button 30 d', 'button All', 'button Documents', 'button Queries', 'button Embedding',
+    assert.deepEqual(stops, ['button Copy the checkpoint', 'button Copy the manifest id', 'button Copy the revision', 'button 1 h', 'button 24 h', 'button 7 d', 'button 30 d', 'button All', 'button Documents', 'button Queries', 'button Embedding', 'button Annotation',
       'summary Data', 'summary Data', 'summary Data', 'summary Data']);
   });
 
@@ -769,7 +907,7 @@ try {
     return { hash: window.location.hash, main: getComputedStyle(main).display !== 'none', mainHidden: main.hidden, models: !outlet.hidden && outlet.childElementCount > 0, account: !account.hidden, scrollY: window.scrollY };
   }, OUTLET);
   const menuItem = async (page, name) => { await page.locator('.user-button').click(); await page.getByRole('menuitem', { name, exact: true }).click(); };
-  await run('host → Models → Back: the host\'s main is hidden without its `hidden` being written, and its place returns', async ({ page, open }) => {
+  await run('host → Models → Back: the host\'s main is hidden without its `hidden` being written; its place returns (here also by the browser\'s own restoration of a history entry: the two cases after this one hold the module\'s)', async ({ page, open }) => {
     await open(ROUTED, { steps: false, hash: '#/browse' });
     await page.evaluate(top => window.scrollTo(0, top), HOST_SCROLL);
     assert.deepEqual(await hostState(page), { hash: '#/browse', main: true, mainHidden: false, models: false, account: false, scrollY: HOST_SCROLL });
@@ -781,6 +919,27 @@ try {
     await page.waitForFunction(selector => document.querySelector(selector).hidden, OUTLET);
     assert.deepEqual(await hostState(page), { hash: '#/browse', main: true, mainHidden: false, models: false, account: false, scrollY: HOST_SCROLL });
     assert.deepEqual(await page.evaluate(() => window.__routes), [true, false]);
+  });
+  await run('the host\'s place returns by the module itself: after Back in a host that restores scroll positions itself (history.scrollRestoration manual)', async ({ page, open }) => {
+    await open(ROUTED, { steps: false, hash: '#/browse' });
+    await page.evaluate(top => { window.history.scrollRestoration = 'manual'; window.scrollTo(0, top); }, HOST_SCROLL);
+    assert.equal((await hostState(page)).scrollY, HOST_SCROLL);
+    await menuItem(page, 'Models');
+    await view(page).locator('article.model-card').first().waitFor();
+    assert.equal((await hostState(page)).scrollY, 0);
+    await page.goBack();
+    await page.waitForFunction(selector => document.querySelector(selector).hidden, OUTLET);
+    assert.deepEqual(await hostState(page), { hash: '#/browse', main: true, mainHidden: false, models: false, account: false, scrollY: HOST_SCROLL });
+  });
+  await run('the host\'s place returns by the module itself: after leaving by a link of the host\'s navigation, which no browser restores', async ({ page, open }) => {
+    await open(ROUTED, { steps: false, hash: '#/browse' });
+    await page.evaluate(top => window.scrollTo(0, top), HOST_SCROLL);
+    await menuItem(page, 'Models');
+    await view(page).locator('article.model-card').first().waitFor();
+    assert.equal((await hostState(page)).scrollY, 0);
+    await page.locator('.nav a').nth(1).click();
+    await page.waitForFunction(selector => document.querySelector(selector).hidden, OUTLET);
+    assert.deepEqual(await hostState(page), { hash: '#/search', main: true, mainHidden: false, models: false, account: false, scrollY: HOST_SCROLL });
   });
   await run('Models → an account page → Back → Back: the right page each time, and the host\'s place at the end', async ({ page, open }) => {
     await open(ROUTED, { steps: false, hash: '#/browse' });
@@ -854,14 +1013,13 @@ try {
     await open(ROUTED, AS_DRAWN);
     await drawn(page);
     await watchRenders(page);
-    const before = await asked(page);
+    // The requests are counted around the toggling in one turn of the page: its observers run in it, no timer does.
     const toggled = await page.evaluate(async () => {
-      const filler = [...document.querySelectorAll('.host-filler > div')], menu = document.querySelector('.menu');
+      const filler = [...document.querySelectorAll('.host-filler > div')], menu = document.querySelector('.menu'), before = window.__modelsFake.calls.length;
       for (let turn = 0; turn < 50; turn++) { for (const node of filler) node.hidden = !node.hidden; menu.hidden = !menu.hidden; await Promise.resolve(); }
-      return filler.length;
+      return [filler.length > 0, window.__modelsFake.calls.length - before, window.__renders];
     });
-    assert.ok(toggled > 0);
-    assert.deepEqual([await asked(page), await page.evaluate(() => window.__renders), (await hostState(page)).models], [before, 0, true]);
+    assert.deepEqual([toggled, (await hostState(page)).models], [[true, 0, 0], true]);
   });
   await run('signed out there is no outlet: nothing is asked or shown; when the host adds it, the view opens', async ({ page, open }) => {
     await page.clock.install({ time: START });
@@ -964,9 +1122,10 @@ try {
   const UNDER_PAGE_HEAD = { routed: drawnDistance('haystack-models', 'page head', 'head of In use'), embedded: drawnDistance('chronicle-models', 'page head', 'head of In use') };
   assert.ok(IN_A_PART > 0 && BETWEEN_PARTS > IN_A_PART, 'the mockups\' distances were read');
   for (const name of [...SCENARIOS.keys()].filter(key => SCENARIOS.get(key).outlet)) {
-    await run(`scenario ${name}: nothing below 12 px, cut off, overlapping or outside its box, and no sideways scrolling, at 1440, 1024 and 390 px, light and dark`, async ({ page, open }) => {
+    await run(`scenario ${name}: nothing below 12 px, cut off, overlapping or outside its box, and no sideways scrolling, at 1440, 1024 and 390 px, light and dark; and with every "Data" open, no header and no cell of a table is wider than its box`, async ({ page, open }) => {
       await open(name, AS_DRAWN);
       const charts = await view(page).locator('svg.chart').count();
+      const cutInData = [];
       for (const size of [WIDE, MIDDLE, PHONE]) {
         await page.setViewportSize(size);
         if (charts > 0) await drawn(page);
@@ -982,7 +1141,12 @@ try {
         assert.deepEqual(distances.map(entry => `${entry[0]} → ${entry[1]}: ${entry[2]}`),
           distances.map(entry => `${entry[0]} → ${entry[1]}: ${entry[0] === 'page head' ? UNDER_PAGE_HEAD[mode] : entry[1].startsWith('head of ') ? BETWEEN_PARTS : IN_A_PART}`), `${name} at ${size.width} px: the distances between the view's blocks`);
         await assertNoInlineStyle(page, `${name} at ${size.width} px`);
+        // The tables "Data" are there only while their disclosures are open: the audit above does not see them.
+        await setData(page, true);
+        cutInData.push(...(await page.evaluate(auditView, name === ALL_COLUMNS || name === FIVE_COLUMNS ? undefined : 'tables')).findings.map(finding => `${size.width} px: ${finding}`));
+        await setData(page, false);
       }
+      assert.deepEqual(cutInData, [], `${name}, with every "Data" open`);
     });
   }
   await run('narrow: charts in one column, tiles three and then two a row, tables stacked under their captions', async ({ page, open }) => {

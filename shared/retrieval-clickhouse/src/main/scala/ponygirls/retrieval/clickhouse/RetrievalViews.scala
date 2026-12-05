@@ -8,6 +8,7 @@ import java.time.temporal.ChronoUnit
 import java.util.UUID
 import ponygirls.clickhouse.{KeyRange, ReadView, StagedRow, StagedTable, StagedValue, WriteView}
 import ponygirls.retrieval.*
+import scala.concurrent.duration.FiniteDuration
 
 /** Single-precision vectors, as the index keeps them. */
 private[clickhouse] object Singles {
@@ -249,6 +250,16 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       head
     }
   }
+  /** The state of the index at `now` ([[ClickHouseRetrieval.indexState]]): one statement at this unit's state
+    * ([[RetrievalStatements.state]]), with `within` as its own bound where one is given. `config` for an index
+    * without a profile. Nothing is written. */
+  private[clickhouse] def indexState(now: Instant, within: Option[FiniteDuration]): IndexState = {
+    RetrievalChecks(index.profile.nonEmpty, "config", IndexState.NoProfile)
+    val (statement, decode) = statements.state(Moment.code(EpochSeconds.fromInstant(now)), within)
+    val (sources, embedded, failed) = statements.answer(view.select(statement)(decode))
+    IndexState(sources, embedded, sources - embedded - failed, failed)
+  }
+
   /** Whether `claim` with these arguments would find a job due at this unit's state: the look of the store's own
     * claim ([[ClickHouseRetrieval.units]]). It is `claim`'s own question, refusals and statement ([[queueHead]]), so
     * the two find a job by one predicate; they can still differ in what they find, since each asks at the state and

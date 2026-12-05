@@ -62,11 +62,13 @@ enum CallMeasure(val code: String,val kind: SeriesKind) {
   case Texts extends CallMeasure("texts",SeriesKind.Counter)
   /** The bytes of those inputs as UTF-8, with their prefix. */
   case Bytes extends CallMeasure("bytes",SeriesKind.Counter)
-  /** The input tokens the provider reported for completed calls. */
+  /** The input tokens of the completed calls that reported their tokens. */
   case InputTokens extends CallMeasure("input_tokens",SeriesKind.Counter)
-  /** The completion tokens the provider reported for completed annotation calls. */
+  /** The completion tokens of the completed annotation calls that reported their tokens. */
   case OutputTokens extends CallMeasure("output_tokens",SeriesKind.Counter)
-  /** The completed calls for which the provider reported input tokens. */
+  /** The completed calls that reported their tokens: an embedding call its input tokens, an annotation call those
+    * of the prompt and of the completion together. A call that reported one of the two is counted as one that
+    * reported none. */
   case UsageCalls extends CallMeasure("usage_calls",SeriesKind.Counter)
   /** The most calls that held a running slot at one moment of the minute. */
   case InFlightMax extends CallMeasure("in_flight_max",SeriesKind.ProcessGauge)
@@ -219,6 +221,10 @@ final case class IndexState(sources: Long,embedded: Long,pending: Long,failed: L
   /** The four readings of a minute. */
   def readings: List[Reading] = List(Reading.of(Series.IndexSources,sources),Reading.of(Series.IndexEmbedded,embedded),
     Reading.of(Series.IndexPending,pending),Reading.of(Series.IndexFailed,failed))
+}
+object IndexState {
+  /** What an index without a profile refuses a call for its state with (`config`): it has nothing to embed with. */
+  val NoProfile = "the state of an index is told of its profile, and this index has none"
 }
 
 /** One adoption of a manifest, as a manifest ledger gives it ([[AdoptedManifest]]): the manifest's id and the time of

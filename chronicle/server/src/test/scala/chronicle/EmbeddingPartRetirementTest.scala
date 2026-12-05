@@ -6,6 +6,7 @@ import io.circe.Json
 import java.nio.file.{Files,Path}
 import java.sql.{DriverManager,SQLException}
 import java.util.UUID
+import java.util.concurrent.{Callable,Executors,TimeUnit}
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -729,6 +730,74 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
       started(0L)
       assertEquals(index(db),Some(built))
     } finally if(!index(db).contains(built)) { operator(s"DROP INDEX CONCURRENTLY IF EXISTS ${Database.embeddingPartIndex}"); db.initialize() }
+  }}
+
+  /** A start of `db` with `bound` for the index of the embedding parts and the production's other bounds. */
+  private def started(db: Database,config: Config,bound: Long): Unit = new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => (),Database.startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads,bound).start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
+  /** The index of the embedding parts in the schema where the connections of `db` make their relations: whether it is
+    * valid, and none where that schema has none. */
+  private def own(db: Database): Option[Boolean] = db.transaction(c => Sql.one(c,"SELECT i.indisvalid FROM pg_index i JOIN pg_class r ON r.oid=i.indexrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()",Database.embeddingPartIndex)(_.getBoolean(1)))
+
+  test("the gate looks where the start builds: an own table above the bound without its index refuses the start, naming its size, although the search path has another archive's valid index of the name behind it") { database(Fixtures.config()) { (s,db) => import s.*
+    assertEquals((index(db),count(db,"SELECT pg_relation_size('public.ch_index_checkpoints')::int")),(Some(built),0),"the other archive: its index valid, its table empty")
+    Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (schema,scoped) =>
+      scoped.initialize()
+      // An embedding part of a job of the own archive, and the own index gone.
+      val job=new PostgresArchive(scoped,config).ingest("a",request(messages(0,1))).jobId
+      scoped.transaction { c =>
+        assertEquals(Sql.exec(c,"INSERT INTO ch_index_checkpoints(job_id,run_id,stage,window_ordinal,part,input_hash,output_hash,value) SELECT id,run_id,'Embedding',0,0,repeat('0',64),repeat('0',64),'[[1.0]]' FROM ch_jobs WHERE id=?",job),1)
+        Sql.exec(c,s"DROP INDEX $schema.${Database.embeddingPartIndex}"); ()
+      }
+      val bytes=count(scoped,s"SELECT pg_relation_size('$schema.ch_index_checkpoints')::int")
+      assert(bytes>0)
+      assertEquals((own(scoped),index(scoped)),(None,Some(built)),"the name resolves to the other archive's index along the path")
+      val error=intercept[DomainError](started(scoped,config,0L))
+      assertEquals(error.code,"migration-required")
+      assert(error.detail.contains(s"ch_index_checkpoints has $bytes bytes") && error.detail.contains(Database.embeddingPartIndexBuild),error.detail)
+      assertEquals(own(scoped),None,"the refused start built nothing")
+    }
+  }}
+
+  test("the gate looks where the start builds: a fresh schema of its own starts and gets its index, although the other archive behind it on the search path has a table above the bound without its index") { database(Fixtures.config()) { (s,db) => import s.*
+    ingested(messages(0,202)); crashed()
+    db.transaction { c => Sql.exec(c,s"DROP INDEX ${Database.embeddingPartIndex}"); () }
+    try {
+      assert(count(db,"SELECT pg_relation_size('public.ch_index_checkpoints')::int")>0)
+      Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (_,scoped) =>
+        assertEquals(count(scoped,"SELECT (to_regclass('ch_index_checkpoints')='public.ch_index_checkpoints'::regclass)::int"),1,"the name resolves to the other archive's table along the path")
+        started(scoped,config,0L)
+        assertEquals(own(scoped),Some(true))
+      }
+      assertEquals(index(db),None,"the other archive's table got no index")
+    } finally db.initialize()
+  }}
+
+  test("the gate is asked again before the build: an index dropped after the start's first ask refuses the start, which builds none") { database(Fixtures.config()) { (s,db) => import s.*
+    ingested(messages(0,202)); crashed()
+    assertEquals(index(db),Some(built))
+    /** The operator's psql session: autocommit, as DROP INDEX CONCURRENTLY requires. */
+    def operator(statement: String): Unit = Using.resource(DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Fixtures.databasePassword))(c => { Sql.exec(c,statement); () })
+    val pool=Executors.newSingleThreadExecutor()
+    try {
+      val starting=db.transaction { held =>
+        // Migration 001 asks for ch_jobs (the SHARE lock of its index) after the gate's first ask and before a
+        // migration takes ch_index_checkpoints (010): the start waits there, holding nothing of the table.
+        Sql.exec(held,"LOCK TABLE ch_jobs IN ACCESS EXCLUSIVE MODE")
+        val starting=pool.submit(new Callable[Either[DomainError,Unit]] { def call(): Either[DomainError,Unit] = try Right(started(db,config,0L)) catch { case refused: DomainError => Left(refused) } })
+        def waiting: Boolean = count(db,"SELECT count(*)::int FROM pg_locks WHERE relation='ch_jobs'::regclass AND NOT granted")>0
+        val guard=Deadline.now+2.minutes
+        var blocked=false
+        while(!starting.isDone && !blocked && guard.hasTimeLeft()) blocked=waiting
+        assert(blocked,"the start did not wait for ch_jobs")
+        operator(s"DROP INDEX CONCURRENTLY ${Database.embeddingPartIndex}")
+        assertEquals(index(db),None,"the drop completed while the start waited")
+        starting
+      }
+      val refused=starting.get().left.toOption.getOrElse(fail("the start built the index inside its transaction, above the bound"))
+      assertEquals(refused.code,"migration-required")
+      assert(refused.detail.contains(Database.embeddingPartIndexBuild),refused.detail)
+      assertEquals(index(db),None,"the refused start built nothing")
+    } finally { pool.shutdownNow(); assert(pool.awaitTermination(30,TimeUnit.SECONDS)); db.initialize() }
   }}
 
   test("a statement that removes nothing examines no more rows of ch_index_checkpoints than there are embedding parts and none of its out-of-line values, where the embedding parts are few among the checkpoints and the planner reads them by their index") { database(Fixtures.config()) { (s,db) => import s.*

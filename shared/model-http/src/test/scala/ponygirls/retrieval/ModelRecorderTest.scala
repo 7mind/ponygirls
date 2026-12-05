@@ -171,7 +171,7 @@ class ModelRecorderTest extends munit.FunSuite {
     val (one,two)=(recorder.annotation(AnnotationPurpose.Annotation).unsafeRunSync(),recorder.annotation(AnnotationPurpose.Annotation).unsafeRunSync())
     (one.queued *> one.started *> one.left *> two.queued *> two.started).unsafeRunSync()
     assertEquals(peak(),Some(1L))
-    (one.ended(AnnotationCallEnd.Completed(Some(3),Some(4))) *> two.left *> two.ended(AnnotationCallEnd.Cancelled)).unsafeRunSync()
+    (one.ended(AnnotationCallEnd.Completed(Some(TokenUsage(3,4)))) *> two.left *> two.ended(AnnotationCallEnd.Cancelled)).unsafeRunSync()
     assertEquals((peak(),peak(),recorder.faults),(Some(1L),None,0L))
   }
   test("Recorder: calls that end on many fibers while drains go on are each counted once: the drains add up to the calls that were made") {
@@ -225,16 +225,36 @@ class ModelRecorderTest extends munit.FunSuite {
     val clock=new Moved; val recorder=new ModelRecorder(clock)
     def call(purpose: AnnotationPurpose,end: AnnotationCallEnd): Unit =
       recorder.annotation(purpose).flatMap(call => call.queued *> call.started *> IO(clock.pass(2.seconds)) *> call.ended(end)).unsafeRunSync()
-    call(AnnotationPurpose.Annotation,AnnotationCallEnd.Completed(Some(1200),Some(300)))
-    call(AnnotationPurpose.Annotation,AnnotationCallEnd.Completed(None,None))
-    call(AnnotationPurpose.Annotation,AnnotationCallEnd.Completed(None,Some(40)))
+    call(AnnotationPurpose.Annotation,AnnotationCallEnd.Completed(Some(TokenUsage(1200,300))))
+    call(AnnotationPurpose.Annotation,AnnotationCallEnd.Completed(None))
+    call(AnnotationPurpose.Annotation,AnnotationCallEnd.Completed(None))
     call(AnnotationPurpose.McpTest,AnnotationCallEnd.Failed(Some("model-http")))
     call(AnnotationPurpose.McpTest,AnnotationCallEnd.Cancelled)
     assertEquals(numbers(recorder.drain()),Map(
       "annotation/annotation/completed" -> 3L,"annotation/annotation/input_tokens" -> 1200L,"annotation/annotation/usage_calls" -> 1L,
-      "annotation/annotation/output_tokens" -> 340L,"annotation/annotation/in_flight_max" -> 1L,"annotation/annotation/ended_max" -> 3L,"annotation/annotation/wait" -> 3L,
+      "annotation/annotation/output_tokens" -> 300L,"annotation/annotation/in_flight_max" -> 1L,"annotation/annotation/ended_max" -> 3L,"annotation/annotation/wait" -> 3L,
       "annotation/annotation/request" -> 3L,"annotation/annotation/total" -> 3L,"annotation/mcp-test/failed/model-http" -> 1L,"annotation/mcp-test/cancelled" -> 1L,
       "annotation/mcp-test/in_flight_max" -> 1L,"annotation/mcp-test/ended_max" -> 2L,"annotation/mcp-test/wait" -> 2L,"annotation/all/ended_max" -> 5L))
+  }
+  test("Recorder: the token sums of a minute are of exactly its calls with usage: a completed call that reported its tokens adds to the calls with usage and to both sums, zeros among them, and one that reported none adds to none of the three") {
+    val clock=new Moved; val recorder=new ModelRecorder(clock)
+    def call(end: AnnotationCallEnd): Unit = recorder.annotation(AnnotationPurpose.Annotation).flatMap(call => call.queued *> call.started *> call.ended(end)).unsafeRunSync()
+    /** Of the minute that ends here: the completed calls, those with usage, and the sums of their two counters. */
+    def minute(): (Long,Long,Long,Long) = {
+      val held=numbers(recorder.drain())
+      def of(measure: String): Long = held.getOrElse(s"annotation/annotation/$measure",0L)
+      (of("completed"),of("usage_calls"),of("input_tokens"),of("output_tokens"))
+    }
+    call(AnnotationCallEnd.Completed(Some(TokenUsage(120,60))))
+    assertEquals(minute(),(1L,1L,120L,60L))
+    // No usage: none was reported, or one of the two counters alone, which its caller passes as none. An end
+    // cannot say half a usage.
+    call(AnnotationCallEnd.Completed(None))
+    assertEquals(minute(),(1L,0L,0L,0L))
+    // A minute of both kinds: the sums are of the three calls with usage, one of which reported zeros.
+    List(AnnotationCallEnd.Completed(Some(TokenUsage(120,60))),AnnotationCallEnd.Completed(None),AnnotationCallEnd.Completed(Some(TokenUsage(0,0))),AnnotationCallEnd.Completed(None),
+      AnnotationCallEnd.Completed(Some(TokenUsage(1000,7))),AnnotationCallEnd.Cancelled,AnnotationCallEnd.Failed(None)).foreach(call)
+    assertEquals(minute(),(5L,3L,1120L,67L))
   }
   test("Recorder: a mark never fails: a clock that throws, a clock that runs backwards, a number below zero and a mark after the end are counted as faults, and the calls in flight stay right") {
     val clock=new Moved; val recorder=new ModelRecorder(clock)
