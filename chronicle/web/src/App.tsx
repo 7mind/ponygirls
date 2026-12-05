@@ -133,8 +133,21 @@ function useRetainedHref(view: NavView): string {
 function NavLink({ view, label, current, attention }: { view: NavView; label: string; current: boolean; attention: string | null }) {
   return <a href={useRetainedHref(view)} aria-current={current ? 'page' : undefined} title={attention ?? undefined}>{label}{attention !== null && <span className="nav-dot" title={attention} aria-hidden="true"/>}</a>;
 }
+/** Scrolls the navigation strip, and only the strip, as far as it takes for its current entry to stand inside the part that shows (`scrollIntoView` scrolls the document as well, wherever a wide table has let the reader scroll it sideways). */
+function showCurrentEntry(strip: HTMLElement): void {
+  const entry = strip.querySelector('[aria-current="page"]');
+  if (entry === null) return;
+  const shownFrom = strip.getBoundingClientRect().left + strip.clientLeft, box = entry.getBoundingClientRect();
+  // How far the entry starts before the shown part (negative) and ends beyond it (positive), in the whole pixels of a scroll offset.
+  const before = Math.floor(box.left - shownFrom), beyond = Math.ceil(box.right - shownFrom - strip.clientWidth);
+  // An entry wider than the strip shows its start.
+  strip.scrollLeft += Math.min(before, Math.max(beyond, 0));
+}
 function MainNavigation({ current, attention }: { current: NavView | null; attention: string | null }) {
-  return <nav className="nav" aria-label="Main navigation">{NAV_ITEMS.map(item => <NavLink key={item.view} view={item.view} label={item.label} current={current === item.view} attention={item.view === 'activity' ? attention : null}/>)}</nav>;
+  const strip = useRef<HTMLElement>(null), dot = attention !== null;
+  // The navigation is a strip that scrolls sideways where it does not fit (components.css). The dot beside Activity moves the entries behind it.
+  useLayoutEffect(() => showCurrentEntry(strip.current!), [current, dot]);
+  return <nav ref={strip} className="nav" aria-label="Main navigation">{NAV_ITEMS.map(item => <NavLink key={item.view} view={item.view} label={item.label} current={current === item.view} attention={item.view === 'activity' ? attention : null}/>)}</nav>;
 }
 function Brand() {
   return <a href={useRetainedHref(HOME_VIEW)} className="brand" aria-label="Chronicle home"><span className="brand-mark"><Icon name="book" small={false}/></span><span className="brand-name">chronicle</span></a>;
