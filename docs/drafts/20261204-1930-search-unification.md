@@ -400,6 +400,12 @@ Found and not changed (for the owner to decide; none was introduced by this work
    entry in view. Blabber: the member's room page overflows at 390 px for a room id of the greatest length.
    Chronicle: `activity/Overview.tsx` writes the expression parameter's name as a literal. Manure: a response
    released in the same browser task in which the address changed can render under the new address.
+10. Smaller ones. The dev shell the runners use (`.#chronicle`) has no `pdftotext`, which two Manure browser suites
+    call (`manure/tests/browser/editable.mjs`, `viewers.mjs`); the Nix check has it. Chronicle: no browser test
+    goes Forward, so Forward to an Archive entry that was left within the pause is not exercised; in Search the
+    Tab key reaches the List / Cards switch only after the shortcut row. Haystack dashboard, on the base commit
+    already: "Include archived" on an empty result is hidden whenever the applied query contains the text
+    `archived:`, also inside a quoted text or another term's value.
 
 Details of M1 beyond §5 (`manure/README.md`, `manure/docs/query.md`), decided while building, by the coordinator:
 - One section, one query bar, one parser and one request path serve Artifacts and Search; `#/search` changes what
