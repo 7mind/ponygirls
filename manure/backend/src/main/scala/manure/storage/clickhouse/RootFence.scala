@@ -22,7 +22,7 @@ private[clickhouse] final case class RootAccepted(receipt: Option[Row],binding: 
   * clients have the sample of them: what the process's start accepted of the store's two rows about its payload
   * root, kept for as long as the process serves.
   *
-  * The start-up port of the storage fills it when the start's unit of the binding has committed; every unit
+  * The start-up port fills it when the start's unit of the binding has committed ([[ClickHouseStartup]]); every unit
   * of work that may write reads the two rows at its own head and is judged by it ([[UnitRows]]). Where the rows are
   * not what the start accepted, the unit fails `root-binding-changed` ([[StoreRefusal]]) and wrote nothing. A unit's
   * block lands only in the slot after the head the unit read, so once a root-identity migration's first unit, which

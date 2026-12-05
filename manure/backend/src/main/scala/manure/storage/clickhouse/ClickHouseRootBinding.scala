@@ -3,7 +3,7 @@ package manure.storage.clickhouse
 import cats.effect.IO
 import manure.{RootBinding,RootBindingStore,RootBindingUnit,RootOwnershipState}
 import manure.storage.RootLease
-import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,Row,WriteView}
 
 /** [[RootBindingStore]] in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the
   * binding is the row `manure.root` / `binding` ([[ManureRows]]), one key, which `adopt` writes only in a unit that
@@ -88,13 +88,23 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,WriteView}
 final class ClickHouseRootBinding(engine: ClickHouseEngine,root: RootLease) extends RootBindingStore:
   def observe(): IO[RootOwnershipState] = ClickHouseRootBinding.observe(engine,Some(root))
   def migrate(): IO[Unit] = StoreLayout.readable(engine) *> engine.createTables(Nil) *> engine.write(StoreLayout.settle)
-  def initialize(work: RootBindingUnit => Unit): IO[Unit] = StoreLayout.readable(engine) *> engine.write { view =>
-    val unit = ClickHouseRootBindingUnit.open(view)
-    root.run(work(unit))
-    // The root as it is now that `work` has returned: before the unit's block is sent.
-    root.validate()
-    view.put(ManureRows.start(view.stamp))
-  }
+  def initialize(work: RootBindingUnit => Unit): IO[Unit] = unit(work)((_,_) => ())
+  /** The unit of [[initialize]], with what a storage does in it beside the binding: the one implementation of that
+    * unit, which the start-up port of a serving storage runs as well ([[ClickHouseStartup]]). `after` is called once,
+    * when `work` has returned and the root was validated again, and before the mark of the start is put: with the
+    * unit's view, through which it reads and writes in this unit, and with what the unit holds of the binding. What
+    * it returns is the unit's answer when the unit has committed; what it throws fails the unit, which then wrote
+    * nothing. It runs outside the root lease. */
+  private[clickhouse] def unit[A](work: RootBindingUnit => Unit)(after: (WriteView,ClickHouseRootBindingUnit) => A): IO[A] =
+    StoreLayout.readable(engine) *> engine.write { view =>
+      val unit = ClickHouseRootBindingUnit.open(view)
+      root.run(work(unit))
+      // The root as it is now that `work` has returned: before the unit's block is sent.
+      root.validate()
+      val result = after(view,unit)
+      view.put(ManureRows.start(view.stamp))
+      result
+    }
 
 object ClickHouseRootBinding:
   import ManureKinds.*
@@ -118,11 +128,21 @@ object ClickHouseRootBinding:
 /** The binding inside the unit of [[ClickHouseRootBinding.initialize]]: read once, when the unit opened, and from
   * then on the unit's own. */
 private final class ClickHouseRootBindingUnit(view: WriteView,private var binding: Option[Array[Byte]]) extends RootBindingUnit:
-  def adopt(adopted: RootBinding): Unit = if binding.isEmpty then
-    val bytes = adopted.bytes
-    view.put(ManureRows.binding(bytes))
-    binding = Some(bytes)
-  def stored: Option[Array[Byte]] = binding.map(_.clone)
+  /** Whether the unit's work asked for the binding, by either call. */
+  private var asked = false
+  def adopt(adopted: RootBinding): Unit =
+    asked = true
+    if binding.isEmpty then
+      val bytes = adopted.bytes
+      view.put(ManureRows.binding(bytes))
+      binding = Some(bytes)
+  def stored: Option[Array[Byte]] =
+    asked = true
+    binding.map(_.clone)
+  /** What the work of this unit accepted of the binding, for the fence ([[RootAccepted]]): the binding's row as
+    * the unit holds it now, read or adopted, or that the store has none; and none at all where the work asked for
+    * the binding by neither call. */
+  def accepted: Option[Option[Row]] = Option.when(asked)(binding.map(ManureRows.binding))
 private object ClickHouseRootBindingUnit:
   import ManureKinds.*
   /** The unit over a store that `migrate` laid out, with the binding as the unit's state holds it.
