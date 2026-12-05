@@ -85,8 +85,20 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
   }
   /** Migration 017 builds [[Database.candidateIndex]] inside the start's transaction only on a heap of at most `inlineBytes`;
     * above it a missing index, and an invalid one (an interrupted concurrent build) at any size, refuse the start with the
-    * operator's psql commands. The last ask and the migration are two consecutive statements of one transaction, which
-    * holds nothing of the table between them: a drop of the index that completes exactly there is not excluded. */
+    * operator's psql commands. Asked three times. The first phase's ask, before its first migration, and the last
+    * phase's first, after the start lock, keep nothing of the table: a start they refuse has neither waited for an
+    * operator's concurrent build of the index nor disturbed it. Either can answer `valid` for an index whose drop
+    * commits while its read of the size waits for the table, so the last phase asks once more under the table's
+    * `SHARE` lock, which it holds from there to its end: between that ask and the build no transaction drops the
+    * index, leaves it invalid or grows the table. The last phase sets READ COMMITTED itself, as the first does: each
+    * of its asks reads what is committed when it is made, not what was when the phase began to wait for the start
+    * lock. The lock is the one migration 017 takes at its first statement on the table (`CREATE INDEX IF NOT EXISTS`
+    * takes it whether or not the index exists), now before that migration's read of the schema ledger; on a first
+    * application of 017 it comes before the migration's own exclusive locks on `ch_users`, `ch_sources`,
+    * `ch_revisions` and the table, and is upgraded while held. Its wait is the one 017 had: for the table's writers,
+    * and for an operator's concurrent build, reindex or drop of any index of the table, within the statement timeout;
+    * PostgreSQL can end such a build as the victim of a deadlock with the waiting start (docs/operations.md,
+    * "Upgrading to the epoch layout"). */
   private def requireCandidateIndex(c: Connection,inlineBytes: Long): Unit = {
     val (index,bytes)=indexAndHeap(c,Database.candidateIndex,"ch_archive_fragments")
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
@@ -241,8 +253,13 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     }
     ArchiveProjection.backfill(db)
     db.transaction { c =>
+      // As the first phase: the level this phase needs, whatever the default of the database or the role is.
+      c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
       Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
       // Again: the backfill since the first check can have grown the table.
+      requireCandidateIndex(c,startupCandidateIndexBytes)
+      // And again under the lock migration 017 takes first on the table: what this ask finds, the build finds.
+      Sql.exec(c,"LOCK TABLE ch_archive_fragments IN SHARE MODE")
       requireCandidateIndex(c,startupCandidateIndexBytes)
       migrate(c,"017_head_literal_candidates.sql")
     }

@@ -622,7 +622,7 @@ of another process for that time and nothing of search. The start follows the ru
 (`PostgresLifecycle.scala:60-100`): above a named bound of 1 GiB of heap a missing index refuses the start with
 `migration-required` and the operator's `CREATE INDEX CONCURRENTLY IF NOT EXISTS …` command, and an invalid index
 refuses it at any size. The index and the heap are looked for in the schema where the start makes its relations,
-not along the search path, and the start asks twice, as it does for migration 017's index: when it begins, before
+not along the search path, and the start asks twice: when it begins, before
 its first migration, so that a refused start has taken no table; and again immediately before the migration. The
 bound is a threshold of cost, and the second ask applies the rule to what is there then: an index dropped or left
 invalid, and a heap grown across the bound, between the two refuse the start at the second, and its transaction

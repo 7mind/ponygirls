@@ -99,6 +99,19 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_archive_fragments_session_candidates 
 If the build is interrupted, run `DROP INDEX CONCURRENTLY ch_archive_fragments_session_candidates;` and build it again.
 The down-script of 024 (`chronicle/scripts/down-024-epoch-layout.sql`) drops the index.
 
+Do not begin a concurrent build, reindex or drop of an index of `ch_archive_fragments` while a release starts. A start
+looks for the index when it begins and again in its last transaction, each time without keeping a lock on the table: a
+start that finds the index invalid, because a concurrent build of it runs, refuses with the text of an interrupted
+build and does not disturb the build. A start that passes then takes the table's `SHARE` lock, asks once more under it
+(an index dropped meanwhile on a table above 1 GiB refuses the start there) and applies migration 017 under it. That
+lock waits for the table's writers and for a concurrent build, reindex or drop of any index of the table. Beside a
+concurrent drop the wait ends with the drop. Beside a concurrent build either the build ends first and the start goes
+on, or PostgreSQL finds a deadlock between the build and the waiting start and ends the build after
+`deadlock_timeout`, leaving its index invalid (both observed with the start's statements in psql on PostgreSQL 18.7).
+A wait longer than the statement timeout (`databaseLimits.statementTimeoutMs`; 30 s in the NixOS module unless set,
+below its lock timeout of 35 s) fails the start (from the configuration; not run). Migration 017's first statement
+took the same lock at the same place in the releases before, with the same waits.
+
 ## Upgrading to streamed indexing (migration 026)
 
 From this release on an indexing job holds one window of its revision at a time, whatever the revision's size
