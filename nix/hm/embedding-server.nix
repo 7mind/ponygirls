@@ -24,6 +24,12 @@ let
   tensorParallelSize = 1;
   runner = shared.runners.embedding;
   runtime = toString cfg.package;
+  # The packaged runtime declares its wrapper as its main program. A package that declares none is started as the
+  # NixOS module starts one.
+  executable = "${cfg.package}/bin/${cfg.package.meta.mainProgram or "vllm"}";
+  # A path in its one spelling (absolute, without an empty, `.` or `..` component, any of which lets a path into the
+  # store begin otherwise than the store does) and outside the store.
+  runtimePath = path: builtins.match "(/[^/]+)+" (toString path) != null && lib.all (part: part != "." && part != "..") (lib.splitString "/" (toString path)) && shared.outsideStore path;
   weights = shared.weights cfg;
   space = shared.space cfg.identity;
   revision = shared.generatedRevision (shared.profileIdentity {
@@ -47,10 +53,14 @@ let
     inherit root weights vllmConfig;
     inherit (cfg) port servedModelName readinessTimeoutSeconds;
     manifest = shared.launcherManifest "${manifestDocument}";
-    executable = lib.getExe cfg.package;
+    inherit executable;
     hfToken = cfg.hfTokenFile != null;
   }));
-  environmentLines = lib.mapAttrsToList (name: value: "${name}=${value}");
+  # One word of a unit file's line, whatever the text holds: quoted, and the sign of systemd's specifiers doubled.
+  word = text: lib.replaceStrings [ "%" ] [ "%%" ] (builtins.toJSON text);
+  # A word of a command line, where systemd also expands `$`.
+  argument = text: lib.replaceStrings [ "$" ] [ "$$" ] (word text);
+  environmentLines = lib.mapAttrsToList (name: value: word "${name}=${value}");
   restartDelaySeconds = 10;
   stopTimeoutSeconds = 60;
   hardening = { UMask = "0077"; NoNewPrivileges = true; };
@@ -62,12 +72,12 @@ in
       type = lib.types.package;
       default = pkgs.callPackage ../pkg/chronicle/embedding-runtime.nix { };
       defaultText = lib.literalExpression "pkgs.callPackage ../pkg/chronicle/embedding-runtime.nix { }";
-      description = "The CUDA-compatible vLLM runtime; its main program is started as vLLM. The default is this repository's packaged runtime, which is unfree, is built for x86_64-linux only and must be told where the NVIDIA driver is (nvidiaDriverLibraryDirectory). The package's store path is part of the generated revision and stated in the manifest.";
+      description = "The CUDA-compatible vLLM runtime. What is started as vLLM is the package's main program (meta.mainProgram) when it declares one, and bin/vllm otherwise, as the NixOS module starts a supplied package. The default is this repository's packaged runtime, which is unfree, is built for x86_64-linux only and must be told where the NVIDIA driver is (nvidiaDriverLibraryDirectory). The package's store path is part of the generated revision and stated in the manifest.";
     };
     nvidiaDriverLibraryDirectory = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; example = "/run/opengl-driver/lib"; description = "A directory that holds the host's NVIDIA driver libraries and no system libraries, given to the runtime as ${driverVariable}; the packaged runtime does not start without it. Null for a runtime package that finds the driver by itself. NVIDIA driver provisioning is the host's responsibility."; };
     servedModelName = lib.mkOption { type = lib.types.str; description = "The model name the server answers to; the model of the manifest it reports."; };
     port = lib.mkOption { type = lib.types.port; default = 47332; description = "The port on 127.0.0.1 the server listens on; it listens on no other address."; };
-    apiKeyFile = lib.mkOption { type = lib.types.path; description = "Runtime API key outside the store, loaded by the serving unit as a credential. Explicitly empty file permits unauthenticated loopback HTTP."; };
+    apiKeyFile = lib.mkOption { type = lib.types.path; description = "Runtime API key outside the store, as an absolute path without empty, . or .. components, loaded by the serving unit as a credential. Explicitly empty file permits unauthenticated loopback HTTP."; };
     cudaVisibleDevices = lib.mkOption { type = lib.types.listOf lib.types.str; description = "Explicit GPU indices or GPU UUIDs the server may use."; };
     identity = {
       dimensions = lib.mkOption { type = lib.types.ints.positive; description = "The dimensions of the vectors the server gives: the model's native dimensions or one of its Matryoshka widths."; };
@@ -87,7 +97,7 @@ in
       { assertion = shared.valid.repository cfg.repository; message = "Embedding server: repository must be an owner/repository identity, not a URL."; }
       { assertion = shared.valid.revision cfg.revision; message = "Embedding server: revision must be a full pinned model commit SHA."; }
       { assertion = shared.valid.files cfg.files; message = "Embedding server: files must be a complete relative-path SHA256 manifest including model/tokenizer config, tokenizer data and weights."; }
-      { assertion = shared.outsideStore cfg.apiKeyFile && (cfg.hfTokenFile == null || shared.outsideStore cfg.hfTokenFile); message = "Embedding server: apiKeyFile and hfTokenFile must be runtime paths outside the Nix store."; }
+      { assertion = runtimePath cfg.apiKeyFile && (cfg.hfTokenFile == null || runtimePath cfg.hfTokenFile); message = "Embedding server: apiKeyFile and hfTokenFile must be runtime paths outside the Nix store, absolute and without empty, . or .. components."; }
       { assertion = shared.valid.gpuMemoryUtilization cfg.gpuMemoryUtilization; message = "Embedding server: gpuMemoryUtilization must be strictly between zero and one."; }
       { assertion = shared.valid.devices { devices = cfg.cudaVisibleDevices; inherit tensorParallelSize; }; message = "Embedding server: cudaVisibleDevices must name CUDA devices, each a GPU index or a GPU UUID, at least one and none twice."; }
       { assertion = shared.valid.servedModelName cfg.servedModelName; message = "Embedding server: servedModelName must be nonempty and single-line."; }
@@ -110,7 +120,7 @@ in
         Service = hardening // {
           Environment = environmentLines (shared.servingEnvironment cache // shared.deviceEnvironment cfg.cudaVisibleDevices
             // lib.optionalAttrs (cfg.nvidiaDriverLibraryDirectory != null) { ${driverVariable} = cfg.nvidiaDriverLibraryDirectory; });
-          ExecStartPre = "${pkgs.coreutils}/bin/mkdir -p ${cache}";
+          ExecStartPre = "${pkgs.coreutils}/bin/mkdir -p ${argument cache}";
           ExecStart = "${shared.helper} serve ${launcherConfig}";
           ExecStartPost = "${shared.helper} ready ${launcherConfig}";
           LoadCredential = [ "${apiKeyCredential}:${toString cfg.apiKeyFile}" ];

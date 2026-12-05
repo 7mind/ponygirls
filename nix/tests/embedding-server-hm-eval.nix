@@ -14,7 +14,14 @@ let
       extra
     ];
   }).config;
-  runtime = pkgs.writeShellScriptBin "vllm-stub" "exit 1";
+  # A supplied package as the NixOS module takes one: bin/vllm, another name and no declared main program.
+  runtime = pkgs.runCommandLocal "custom-vllm" { } ''
+    mkdir -p "$out/bin"
+    printf '#!/bin/sh\nexit 1\n' > "$out/bin/vllm"
+    chmod +x "$out/bin/vllm"
+  '';
+  # A package that declares its main program, as the packaged runtime declares its wrapper.
+  declaring = pkgs.writeShellScriptBin "runtime-wrapper" "exit 1";
   sha = character: lib.concatStrings (lib.replicate 64 character);
   # Every value differs from the option's default, where it has one.
   sample = {
@@ -38,15 +45,41 @@ let
     readinessTimeoutSeconds = 45;
   };
   startMarginSeconds = 30;
+  # What the units must start, stated here and not read from them: the interpreter with the library the download
+  # imports, and the launcher.
+  interpreter = pkgs.python3.withPackages (p: [ p.huggingface-hub ]);
+  launcherScript = ../pkg/chronicle/model-runtime.py;
+  launcher = "${interpreter}/bin/python ${launcherScript}";
+  # The revision the module must generate for the sample, formed here from the sample's values: the pinned commit,
+  # the profile's version, and the digest of everything that decides what the server answers.
+  profileVersion = "chronicle-vllm-profile-v1";
+  generatedRevision = "${sample.revision}:${profileVersion}:${builtins.hashString "sha256" (builtins.toJSON {
+    version = profileVersion;
+    weights = { inherit (sample) repository revision files; };
+    runtime = toString runtime;
+    inherit (sample) dtype enforceEager maxModelLength;
+    trustRemoteCode = false;
+    tensorParallelSize = 1;
+    runner = "pooling";
+    defaultChatTemplateKwargs = { };
+    embeddingProfile = sample.identity;
+  })}";
   configured = override: evaluate { smind.hm.services.embeddingServer = lib.recursiveUpdate sample override; };
   enabled = configured { };
   disabled = evaluate { };
   services = enabled.systemd.user.services;
   serving = services.embedding-server;
   weights = services.embedding-server-weights;
-  words = command: lib.splitString " " command;
-  launcher = lib.concatStringsSep " " (lib.take 2 (words serving.Service.ExecStart));
-  launcherConfig = lib.last (words serving.Service.ExecStart);
+  launcherConfigOf = unit: lib.last (lib.splitString " " unit.Service.ExecStart);
+  launcherConfig = launcherConfigOf serving;
+  # Directories whose names hold what a unit file's line would split at or expand.
+  awkward = evaluate {
+    xdg.cacheHome = "${home}/Local Cache 100% $x";
+    xdg.stateHome = "${home}/Local State";
+    smind.hm.services.embeddingServer = sample // { nvidiaDriverLibraryDirectory = "/opt/NVIDIA Driver/lib"; };
+  };
+  awkwardServing = awkward.systemd.user.services.embedding-server;
+  awkwardWeights = awkward.systemd.user.services.embedding-server-weights;
   failed = override: map (a: a.message) (lib.filter (a: !a.assertion) (configured override).assertions);
   # Each assertion of the module with a value that it alone refuses.
   refusals = {
@@ -58,8 +91,12 @@ let
     "Embedding server: servedModelName must be nonempty and single-line." = { servedModelName = ""; };
     "Embedding server: identity.dimensions must be the model's native dimensions or one of its Matryoshka widths; the launcher refuses a manifest of any other." = { identity.dimensions = 300; };
   };
-  credentialRefusal = "Embedding server: apiKeyFile and hfTokenFile must be runtime paths outside the Nix store.";
+  credentialRefusal = "Embedding server: apiKeyFile and hfTokenFile must be runtime paths outside the Nix store, absolute and without empty, . or .. components.";
   inStore = "${pkgs.writeText "not-a-secret" ""}";
+  # Other spellings of that file's path, which do not begin as the store does.
+  storeParent = builtins.dirOf builtins.storeDir;
+  storeName = builtins.baseNameOf builtins.storeDir;
+  aliases = map (between: "${storeParent}${between}${storeName}/${builtins.baseNameOf inStore}") [ "/./" "//" "/${storeName}/../" ];
   withoutToken = (configured { hfTokenFile = null; }).systemd.user.services.embedding-server-weights;
   withoutDriver = (configured { nvidiaDriverLibraryDirectory = null; }).systemd.user.services.embedding-server;
   client = enabled.smind.hm.services.embeddingServer.client;
@@ -68,7 +105,9 @@ let
   # addresses must be.
   expected = pkgs.writeText "embedding-server-sample.json" (builtins.toJSON (builtins.removeAttrs sample [ "enable" "package" ] // {
     runtime = toString runtime;
-    executable = "${runtime}/bin/vllm-stub";
+    executable = "${runtime}/bin/vllm";
+    declaredExecutable = "${declaring}/bin/runtime-wrapper";
+    inherit generatedRevision;
     stateDirectory = "${home}/.local/state/embedding-server";
     inherit client;
   }));
@@ -83,12 +122,17 @@ assert serving.Install.WantedBy == [ "default.target" ];
 assert serving.Service.ExecStart == "${launcher} serve ${launcherConfig}";
 assert serving.Service.ExecStartPost == "${launcher} ready ${launcherConfig}";
 assert serving.Service.LoadCredential == [ "api-key:/run/secrets/embedding-api-key" ];
-assert builtins.elem "CUDA_VISIBLE_DEVICES=2,GPU-0f1e2d3c" serving.Service.Environment;
-assert builtins.elem "CHRONICLE_NVIDIA_DRIVER_LIB=/run/opengl-driver/lib" serving.Service.Environment;
-assert !(lib.any (lib.hasPrefix "CHRONICLE_NVIDIA_DRIVER_LIB=") withoutDriver.Service.Environment);
-assert builtins.elem "HF_HUB_OFFLINE=1" serving.Service.Environment;
-assert lib.all (name: builtins.elem "${name}=${home}/.cache/embedding-server" serving.Service.Environment) [ "HOME" "HF_HOME" "XDG_CACHE_HOME" ];
-assert serving.Service.ExecStartPre == "${pkgs.coreutils}/bin/mkdir -p ${home}/.cache/embedding-server";
+assert builtins.elem ''"CUDA_VISIBLE_DEVICES=2,GPU-0f1e2d3c"'' serving.Service.Environment;
+assert builtins.elem ''"CHRONICLE_NVIDIA_DRIVER_LIB=/run/opengl-driver/lib"'' serving.Service.Environment;
+assert !(lib.any (lib.hasInfix "CHRONICLE_NVIDIA_DRIVER_LIB=") withoutDriver.Service.Environment);
+assert builtins.elem ''"HF_HUB_OFFLINE=1"'' serving.Service.Environment;
+assert lib.all (name: builtins.elem ''"${name}=${home}/.cache/embedding-server"'' serving.Service.Environment) [ "HOME" "HF_HOME" "XDG_CACHE_HOME" ];
+assert serving.Service.ExecStartPre == ''${pkgs.coreutils}/bin/mkdir -p "${home}/.cache/embedding-server"'';
+# A directory with a space, a percent sign and a dollar sign in its name is one word of each line, taken literally.
+assert awkwardServing.Service.ExecStartPre == ''${pkgs.coreutils}/bin/mkdir -p "${home}/Local Cache 100%% $$x/embedding-server"'';
+assert lib.all (name: builtins.elem ''"${name}=${home}/Local Cache 100%% $x/embedding-server"'' awkwardServing.Service.Environment) [ "HOME" "HF_HOME" "XDG_CACHE_HOME" ];
+assert builtins.elem ''"CHRONICLE_NVIDIA_DRIVER_LIB=/opt/NVIDIA Driver/lib"'' awkwardServing.Service.Environment;
+assert builtins.elem ''"HF_HOME=${home}/Local State/embedding-server/download-cache"'' awkwardWeights.Service.Environment;
 assert serving.Service.TimeoutStartSec == sample.readinessTimeoutSeconds + startMarginSeconds;
 assert serving.Service.Restart == "on-failure";
 # The weights unit: once, with the token as a credential only when one is configured, into the user's state directory.
@@ -96,7 +140,7 @@ assert weights.Service.Type == "oneshot" && weights.Service.RemainAfterExit;
 assert weights.Service.ExecStart == "${launcher} fetch ${launcherConfig}";
 assert weights.Service.LoadCredential == [ "hf-token:/run/secrets/hf-token" ];
 assert withoutToken.Service.LoadCredential == [ ];
-assert builtins.elem "HF_HOME=${home}/.local/state/embedding-server/download-cache" weights.Service.Environment;
+assert builtins.elem ''"HF_HOME=${home}/.local/state/embedding-server/download-cache"'' weights.Service.Environment;
 assert lib.all (unit: unit.Service.UMask == "0077" && unit.Service.NoNewPrivileges && !(unit.Service ? User)) [ serving weights ];
 assert !(lib.any (lib.hasInfix "/var/") (serving.Service.Environment ++ weights.Service.Environment));
 # What a client in the same configuration reads, and may not set.
@@ -104,8 +148,8 @@ assert client.credentialFile == "/run/secrets/embedding-api-key";
 assert !(builtins.tryEval assigned.smind.hm.services.embeddingServer.client.operationUrl).success;
 # Each assertion fires for its value and for no other of these.
 assert lib.all (message: failed refusals.${message} == [ message ]) (builtins.attrNames refusals);
-assert failed { apiKeyFile = inStore; } == [ credentialRefusal ] && failed { hfTokenFile = inStore; } == [ credentialRefusal ];
-pkgs.runCommandLocal "embedding-server-hm-eval" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-  python ${./embedding-server-hm-eval.py} ${lib.last (words launcher)} ${launcherConfig} ${expected} ${../../shared/retrieval-core/src/test/resources/embedding-manifest-cases.json} -v
+assert lib.all (path: failed { apiKeyFile = path; } == [ credentialRefusal ] && failed { hfTokenFile = path; } == [ credentialRefusal ]) ([ inStore ] ++ aliases);
+pkgs.runCommandLocal "embedding-server-hm-eval" { } ''
+  ${interpreter}/bin/python ${./embedding-server-hm-eval.py} ${launcherScript} ${launcherConfig} ${expected} ${../../shared/retrieval-core/src/test/resources/embedding-manifest-cases.json} ${launcherConfigOf (configured { package = declaring; }).systemd.user.services.embedding-server} -v
   touch "$out"
 ''
