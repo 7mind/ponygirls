@@ -803,9 +803,9 @@ on the wire:
   approves fields a chunk can be as long as `maxChunkBytes`, and the text of 100 chunks of control characters alone
   fills the answer at 111 848 bytes a chunk (64 MiB over 100 hits of six bytes a byte). That is the ceiling of the
   text, not a safe setting: the ids, the provenance (the pointer of an approved field can be long whatever the chunk's
-  size), the scores and the framing come on top, and how much they take was not measured. A page beyond the bound is
-  the same page at the next attempt: every semantic and hybrid find that reaches it is answered `503 unavailable`. Not
-  bounded here: the page is the index adapter's, and `retrieve` meets the same bound at a page of its own size.
+  size), the scores and the framing come on top, and how much they take was not measured. While the page is unchanged,
+  every semantic and hybrid find that reaches a page beyond the bound is answered `503 unavailable`. Not bounded here:
+  the page is the index adapter's, and `retrieve` meets the same bound at a page of its own size.
 - **Heap.** A find holds what a search holds ("Heap" above: every current item, decoded) and, until it has answered,
   the hits of its nearest sets with their chunks' text, 100 for a search text, beside the page being decoded.
   It is a unit that only reads, one of the eight an engine with production's bounds runs at once.

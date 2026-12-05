@@ -1,6 +1,6 @@
 package haystack.storage
 
-import cats.effect.IO
+import cats.effect.{IO, Resource}
 import haystack.query.SearchInput
 import haystack.storage.ClickHouseStorageAdapter.Observed
 import ponygirls.auth.IndexingPolicy
@@ -33,14 +33,21 @@ class ClickHouseFindTest extends FindContract(ClickHouseStorageAdapter) {
         _ <- publish(storage, records)
         (_, _, searched) <- observed(storage.items.search(SearchInput("deploy", None, 100, None, ByKey)))
         // A commit is held at its block: its unit has the writers' queue, and a unit that may write waits behind it.
-        (arrived, release) <- IO(wire.hold(request => Observed.name(request) == Observed.Block))
-        ended <- IO.deferred[Either[Throwable, Unit]]
-        _ <- commit(storage, later, records.size + 1).attempt.flatMap(ended.complete).start
-        _ <- IO.blocking(Engines.await(arrived))
-        (found, counts, sent) <- observed(storage.items.find(input("deploy")))
-        held <- ended.tryGet
-        _ <- IO(release.countDown())
-        committed <- ended.get
+        (found, counts, sent, held, committed) <- (for {
+          latches <- Resource.eval(IO(wire.hold(request => Observed.name(request) == Observed.Block)))
+          ended <- Resource.eval(IO.deferred[Either[Throwable, Unit]])
+          _ <- commit(storage, later, records.size + 1).attempt.flatMap(ended.complete).background
+          // On every exit, and before the commit's fiber is ended: a find that fails leaves no unit waiting at the wire.
+          _ <- Resource.onFinalize(IO(latches._2.countDown()))
+        } yield (latches, ended)).use { case ((arrived, release), ended) =>
+          for {
+            _ <- IO.blocking(Engines.await(arrived))
+            (found, counts, sent) <- observed(storage.items.find(input("deploy")))
+            held <- ended.tryGet
+            _ <- IO(release.countDown())
+            committed <- ended.get
+          } yield (found, counts, sent, held, committed)
+        }
       } yield {
         assertEquals(held, None, "the commit is still held at its block when the find has answered")
         assertEquals(committed, Right(()))
