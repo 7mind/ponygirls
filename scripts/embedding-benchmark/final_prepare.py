@@ -1,8 +1,24 @@
 #!/usr/bin/env python3
-"""The gate of the final test of the student unit (amendment A4 of
-docs/drafts/20261205-0030-embedding-models/student-training-plan.md, section 12): the final test is one run, of the
-checkpoint that was chosen, as it was scored when it was chosen.
+"""The final test of the student unit: its queries, its synthetic slices and the gate of its one run (amendments A3,
+A4 and A6 of docs/drafts/20261205-0030-embedding-models/student-training-plan.md, section 12). The final test is one
+run, of the checkpoint that was chosen, as it was scored when it was chosen, over queries that nothing before the
+choice has read.
 
+    queries   refuses without the recorded choice, and unless the scan it reads was made for the window's end and
+              after it. From that scan's calls (scan_transcripts.py into a directory of its own, --until the
+              window's end): the campaign's calls are removed, then queries of equal text are made one (the
+              benchmark's rule); a query is of the cohort `held-out` (first asked before the benchmark's limit, and
+              held out by the benchmark's split) or `later` (first asked in the window); a query whose folded
+              text, whatever its service, equals a tuning query, a query of slice S or a written training query is
+              dropped. Lays out <student-dir>/runs/<run>: the benchmark's export of the corpora, with each
+              session's last timestamp and families from the new scan, and the tables R, T and H with their
+              candidates by the benchmark's rule. Counts by cohort and by reason; nothing of a query is printed.
+    draw      A6: the pieces of the two new synthetic slices. S2: SYNTHETIC_FINAL pieces by seed S2_SEED from the
+              corpus's pieces of 400 bytes or more that were not drawn for slice S; S2r: as many by S2R_SEED from
+              such pieces of the reserved corpus that were drawn neither for S nor for S2.
+    write     writes the queries of a drawn slice with slice S's prompt, sampling and filters (one GPU), drops a
+              query whose folded text equals a query of S, of the tuning split, a written training query or a
+              query of the other new slice, and lays the slice out as the run's table S.
     manifest  refuses without the recorded choice (<student-dir>/choice.json with a chosen run). Hashes the chosen
               run's delivered directory again and refuses unless every file is as student_deliver.py recorded it
               before the run was scored, and as the choice recorded it. Then names in one manifest the choice,
@@ -17,16 +33,301 @@ library. Standard output holds names, digests and counts.
 """
 
 import argparse
+import collections
 import json
 import os
+import random
 import sys
 import time
 
+import benchmark_data
+import benchmark_eval
 import store
 import student_data
 import student_deliver
 
 NO_CHOICE = "refused: no recorded choice; the final test is of a chosen checkpoint, and none was chosen"
+
+# The window of the later queries (the coordinator's ruling 5): from the benchmark's limit until 72 hours after it.
+LIMIT = "2026-12-05T01:00:00Z"
+WINDOW_END = "2026-12-08T01:00:00Z"
+LIMIT_MS, WINDOW_END_MS = benchmark_data.instant_ms(LIMIT), benchmark_data.instant_ms(WINDOW_END)
+HELD_OUT_COHORT, LATER_COHORT = "held-out", "later"
+SYNTHETIC_FINAL = 3000
+S2_SEED, S2R_SEED = 20261207, 20261208
+
+# Why a query of the scan that is no tuning query of the benchmark is not in the final test, in the order tested.
+NOT_IN_THE_DATASET = "first asked before the limit and not in the benchmark's dataset"
+EQUALS_TUNING = "its folded text equals a tuning query"
+EQUALS_S = "its folded text equals a query of slice S"
+EQUALS_TRAINING = "its folded text equals a written training query"
+
+
+def final_queries(calls, campaign_sessions, held_out_ids, tuning_ids, tuning_texts, synthetic_texts, training_texts):
+    """The queries of the final test, from the calls of the final scan (each with service, query, mode,
+    asked_at_ms, asked_in, other_arguments; all before the window's end).
+
+    The campaign's calls (those asked in a session of `campaign_sessions`) are removed first; then queries of
+    equal text and service are made one, the earliest call standing for each (benchmark_data.distinct_queries). A
+    query first asked before the limit is of the held-out cohort when the benchmark's split held it out; it is no
+    test query when it is a tuning query, or when the benchmark's dataset does not hold it. A query first asked at
+    or after the limit is of the later cohort. Last, a query whose folded text is in `tuning_texts`,
+    `synthetic_texts` or `training_texts` (sets of folded texts) is dropped, whatever its service.
+
+    Returns (the queries, each with its cohort; the counts: calls and queries removed with the campaign, queries
+    by cohort, queries left out by reason and cohort)."""
+    removed = [call for call in calls if call["asked_in"] in campaign_sessions]
+    counted = benchmark_data.distinct_queries([call for call in calls if call["asked_in"] not in campaign_sessions])
+    counted_ids = {query["id"] for query in counted}
+    only_campaign = [query for query in benchmark_data.distinct_queries(removed) if query["id"] not in counted_ids]
+    queries, left_out, kept_ids = [], collections.Counter(), set()
+    for query in counted:
+        before = query["asked_at_ms"] < LIMIT_MS
+        cohort = HELD_OUT_COHORT if before else LATER_COHORT
+        form = student_data.folded(query["query"])
+        if before and query["id"] in tuning_ids:
+            continue
+        if before and query["id"] not in held_out_ids:
+            reason = NOT_IN_THE_DATASET
+        elif form in tuning_texts:
+            reason = EQUALS_TUNING
+        elif form in synthetic_texts:
+            reason = EQUALS_S
+        elif form in training_texts:
+            reason = EQUALS_TRAINING
+        else:
+            queries.append(dict(query, cohort=cohort))
+            kept_ids.add(query["id"])
+            continue
+        left_out["%s: %s" % (cohort, reason)] += 1
+    counts = {"calls": len(calls), "calls_of_the_campaign_removed": len(removed),
+              "queries_asked_in_the_campaign_s_sessions_alone": {
+                  "held out by the benchmark": sum(1 for query in only_campaign if query["id"] in held_out_ids),
+                  "first asked in the window": sum(1 for query in only_campaign if query["asked_at_ms"] >= LIMIT_MS),
+                  "other": sum(1 for query in only_campaign if query["id"] not in held_out_ids and query["asked_at_ms"] < LIMIT_MS)},
+              "held_out_queries_of_the_benchmark": len(held_out_ids), "held_out_queries_of_the_benchmark_not_in_the_test": len(held_out_ids - kept_ids),
+              "queries": {cohort: {service: sum(1 for query in queries if query["cohort"] == cohort and query["service"] == service)
+                                   for service in (benchmark_data.CHRONICLE, benchmark_data.HAYSTACK)} for cohort in (HELD_OUT_COHORT, LATER_COHORT)},
+              "left_out": dict(sorted(left_out.items()))}
+    return queries, counts
+
+
+def draw_synthetic(eligible, excluded, count, seed):
+    """The pieces of a new synthetic slice: a seeded draw of `count` of the eligible pieces that are not excluded
+    (those drawn for slice S, and for the other new slice when it was drawn before). Sorted."""
+    pool = sorted(set(eligible) - set(excluded))
+    if len(pool) < count:
+        raise ValueError("fewer eligible pieces than the slice draws")
+    return sorted(random.Random(seed).sample(pool, count))
+
+
+def synthetic_drop(text, texts_of):
+    """Why a written query of a new synthetic slice is dropped, or None: its folded text equals a query of the first
+    set of `texts_of` that holds it. `texts_of`: [(reason, set of folded texts), ...] in the order of the reasons."""
+    form = student_data.folded(text)
+    for reason, texts in texts_of:
+        if form in texts:
+            return reason
+    return None
+
+
+def recorded_choice(student):
+    """The recorded choice; refused when there is none or when no checkpoint was chosen."""
+    path = os.path.join(student, "choice.json")
+    if not os.path.exists(path):
+        raise SystemExit(NO_CHOICE)
+    choice = store.read_json(path)
+    if not choice.get("chosen"):
+        raise SystemExit(NO_CHOICE)
+    return choice
+
+
+def folded_texts(path, member="text"):
+    return {student_data.folded(line[member]) for line in store.read_lines(path)}
+
+
+def known_texts(data, student, train):
+    """The folded texts a query of the final test may not equal: (of the tuning queries, of slice S, of the written
+    training queries)."""
+    tuning = set()
+    for name in ("R", "T", "H"):
+        tuning |= folded_texts(os.path.join(data, "runs", "tuning", "queries", name + ".jsonl"))
+    return tuning, folded_texts(os.path.join(data, "runs", "tuning", "queries", "S.jsonl")), folded_texts(os.path.join(student, train, "fq", "queries.jsonl"))
+
+
+def queries(arguments):
+    import prepare_run
+    import scan_transcripts
+    import student_runs
+    data, student = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir)
+    recorded_choice(student)
+    scan = os.path.join(store.require_data_dir(arguments.scan_dir), "transcripts")
+    record = store.read_json(os.path.join(scan, "record.json"))
+    if not record["complete"] or benchmark_data.instant_ms(record["until"]) != WINDOW_END_MS or benchmark_data.instant_ms(record["written_at"]) < WINDOW_END_MS:
+        raise SystemExit("refused: the scan must be complete, made after the window's end (%s) and with that instant as its limit" % WINDOW_END)
+    run = os.path.join(student, "runs", arguments.run)
+    if os.path.exists(os.path.join(run, "queries", "record.json")):
+        raise SystemExit("refused: the final run's queries are laid out; they are laid out once")
+    by_path = {}
+    for line in store.read_lines(os.path.join(scan, "files.jsonl")):
+        if line.get("format") == scan_transcripts.STATE_FORMAT and os.path.exists(line["path"]):
+            by_path[line["path"]] = line
+    family_of = student_data.family_components(student_data.scanned_sessions(list(by_path.values())))
+    if arguments.campaign_session not in family_of:
+        raise SystemExit("refused: the campaign's session is not in the scan")
+    campaign = {session for session, family in family_of.items() if family == family_of[arguments.campaign_session]}
+    calls = store.read_lines(os.path.join(scan, "calls.jsonl"))
+    asked_family = {call["asked_in"]: call["asked_in_family"] for call in calls}
+    dataset = store.read_lines(os.path.join(data, "transcripts", "queries.jsonl"))
+    held_out = {query["id"] for query in dataset if query["split"] == benchmark_data.HELD_OUT}
+    tuning = {query["id"] for query in dataset if query["split"] == benchmark_data.TUNING}
+    tuning_texts, synthetic_texts, training_texts = known_texts(data, student, arguments.train)
+    chosen, counts = final_queries(calls, campaign, held_out, tuning, tuning_texts, synthetic_texts, training_texts)
+    chosen = [dict(query, asked_in_family=asked_family[query["asked_in"]], cluster=family_of.get(query["asked_in"], asked_family[query["asked_in"]])) for query in chosen]
+    # The corpora: the benchmark's export, each session with its last timestamp and families from this scan.
+    frame = {session["id"]: session for session in store.read_lines(os.path.join(scan, "sessions.jsonl"))}
+    theirs = os.path.join(data, "runs", "tuning")
+    for part in ("chronicle", "queries", "vectors"):
+        os.makedirs(os.path.join(run, part), mode=0o700, exist_ok=True)
+    sessions = []
+    for session in store.read_lines(os.path.join(theirs, "chronicle", "sessions.jsonl")):
+        local = frame.get(session["group"])
+        sessions.append(dict(session, last_ms=local["last_ms"] if local else None, families=local["families"] if local else []))
+    store.write_lines(os.path.join(run, "chronicle", "sessions.jsonl"), sessions)
+    student_runs.link(os.path.join(theirs, "chronicle", "texts.jsonl"), os.path.join(run, "chronicle", "texts.jsonl"))
+    student_runs.link(os.path.join(theirs, "haystack"), os.path.join(run, "haystack"))
+    for model in sorted(os.listdir(os.path.join(theirs, "vectors"))):
+        os.makedirs(os.path.join(run, "vectors", model), mode=0o700, exist_ok=True)
+        for corpus in ("chronicle", "haystack"):
+            student_runs.link(os.path.join(theirs, "vectors", model, corpus), os.path.join(run, "vectors", model, corpus))
+    prepared = store.read_json(os.path.join(theirs, "prepare.json"))
+    records = store.read_lines(os.path.join(theirs, "haystack", "records.jsonl"))
+    out = {"written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "run": arguments.run, "window": [LIMIT, WINDOW_END], "scan_written_at": record["written_at"],
+           "sessions_of_the_campaign": len(campaign), "counts": counts, "slices": {},
+           "corpus_sessions_whose_last_timestamp_changed": sum(1 for old, new in zip(store.read_lines(os.path.join(theirs, "chronicle", "sessions.jsonl")), sessions) if old["last_ms"] != new["last_ms"])}
+    meta = {query["id"]: {"id": query["id"], "service": query["service"], "cohort": query["cohort"], "cluster": query["cluster"]} for query in chosen}
+    for name in prepare_run.SLICES:
+        table = prepare_run.slice_queries(name, chosen, sessions, records, 0)
+        store.write_lines(os.path.join(run, "queries", name + ".jsonl"), table)
+        out["slices"][name] = {cohort: {"queries": sum(1 for query in table if meta[query["id"]]["cohort"] == cohort),
+                                        "scored": sum(1 for query in table if query["scored"] and meta[query["id"]]["cohort"] == cohort)} for cohort in (HELD_OUT_COHORT, LATER_COHORT)}
+    store.write_lines(os.path.join(run, "queries", "meta.jsonl"), list(meta.values()))
+    store.write_json(os.path.join(run, "prepare.json"), {"run": arguments.run, "made_by": "final_prepare.py queries", "sessions": prepared["sessions"], "pieces": prepared["pieces"],
+                                                         "records": prepared["records"], "chunks": prepared["chunks"], "exports": prepared["exports"]})
+    store.write_json(os.path.join(run, "queries", "record.json"), out)
+    print(json.dumps(out, indent=1))
+
+
+def eligible_pieces(texts_path):
+    """The corpus's pieces a synthetic query may be written from, as write_queries.py takes them."""
+    eligible = []
+    with open(texts_path, "rb") as handle:
+        for piece, raw in enumerate(handle):
+            if len(raw) >= benchmark_eval.SYNTHETIC_MIN_BYTES and len(json.loads(raw)["t"].encode("utf-8", "surrogatepass")) >= benchmark_eval.SYNTHETIC_MIN_BYTES:
+                eligible.append(piece)
+    return eligible
+
+
+def draw(arguments):
+    import student_runs
+    data, student = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir)
+    recorded_choice(student)
+    path = os.path.join(student, "final", "synthetic-draw.json")
+    if os.path.exists(path):
+        raise SystemExit("refused: the new slices are drawn; they are drawn once")
+    theirs = os.path.join(data, "runs", "tuning")
+    eligible = eligible_pieces(os.path.join(theirs, "chronicle", "texts.jsonl"))
+    earlier = store.read_json(os.path.join(theirs, "queries", "S.record.json"))
+    drawn_for_s = set(random.Random(benchmark_eval.SYNTHETIC_SEED).sample(eligible, benchmark_eval.SYNTHETIC_QUERIES))
+    written_for_s = {query["piece"] for query in store.read_lines(os.path.join(theirs, "queries", "S.jsonl"))}
+    if (earlier["eligible_pieces"], earlier["drawn"], earlier["seed"]) != (len(eligible), len(drawn_for_s), benchmark_eval.SYNTHETIC_SEED) or not written_for_s <= drawn_for_s:
+        raise SystemExit("refused: slice S's draw is not found again from its seed")
+    sessions = store.read_lines(os.path.join(theirs, "chronicle", "sessions.jsonl"))
+    places, _ = student_runs.reserved_places(student, sessions)
+    reserved_pieces = set()
+    for session in sessions:
+        if session["place"] in places:
+            reserved_pieces.update(range(session["first_piece"], session["first_piece"] + session["pieces"]))
+    s2 = draw_synthetic(eligible, drawn_for_s, SYNTHETIC_FINAL, S2_SEED)
+    s2r = draw_synthetic([piece for piece in eligible if piece in reserved_pieces], drawn_for_s | set(s2), SYNTHETIC_FINAL, S2R_SEED)
+    os.makedirs(os.path.join(student, "final"), mode=0o700, exist_ok=True)
+    store.write_json(path, {"S2": s2, "S2r": s2r, "seeds": {"S2": S2_SEED, "S2r": S2R_SEED}})
+    print(json.dumps({"eligible_pieces": len(eligible), "eligible_pieces_of_the_reserved_corpus": sum(1 for piece in eligible if piece in reserved_pieces),
+                      "drawn_for_S": len(drawn_for_s), "S2": len(s2), "S2r": len(s2r), "S2_pieces_of_the_reserved_corpus": sum(1 for piece in s2 if piece in reserved_pieces)}))
+
+
+def write(arguments):
+    import local_llm
+    import student_runs
+    data, student = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir)
+    recorded_choice(student)
+    name, other = (("S2", "S2r") if arguments.slice == "S2" else ("S2r", "S2"))
+    run = os.path.join(student, "runs", arguments.run)
+    target = os.path.join(run, "queries", "S.jsonl")
+    if os.path.exists(target):
+        raise SystemExit("refused: this run has its synthetic slice")
+    theirs = os.path.join(data, "runs", "tuning")
+    drawn = store.read_json(os.path.join(student, "final", "synthetic-draw.json"))[name]
+    sessions = store.read_lines(os.path.join(run, "chronicle", "sessions.jsonl"))
+    wanted, passages = set(drawn), {}
+    with open(os.path.join(run, "chronicle", "texts.jsonl"), "rb") as handle:
+        for piece, raw in enumerate(handle):
+            if piece in wanted:
+                passages[piece] = json.loads(raw)["t"]
+    place_of = {}
+    for session in sessions:
+        for piece in drawn:
+            if session["first_piece"] <= piece < session["first_piece"] + session["pieces"]:
+                place_of[piece] = session["place"]
+    tuning_texts, synthetic_texts, training_texts = known_texts(data, student, arguments.train)
+    other_path = os.path.join(student, "final", "written-%s.jsonl" % other)
+    texts_of = [("equal to a query of slice S", synthetic_texts), ("equal to a query of the tuning split", tuning_texts), ("equal to a written training query", training_texts),
+                ("equal to a query of the other new slice", folded_texts(other_path) if os.path.exists(other_path) else set())]
+    started = time.monotonic()
+    model = local_llm.LocalModel(arguments.model_dir)
+    loaded = time.monotonic()
+    written, pending, counts = {}, drawn, {}
+    for attempt, sampling in (("first", benchmark_eval.WRITER_FIRST), ("second", benchmark_eval.WRITER_SECOND)):
+        answers = model.answers([benchmark_eval.WRITER_PROMPT.format(passage=passages[piece]) for piece in pending], sampling)
+        again = []
+        counts[attempt + "_attempts"] = len(pending)
+        counts[attempt + "_empty"] = counts[attempt + "_copied"] = 0
+        for piece, answer in zip(pending, answers):
+            query = benchmark_eval.written_query(answer)
+            if not query:
+                counts[attempt + "_empty"] += 1
+                again.append(piece)
+            elif benchmark_eval.copies_too_much(query, passages[piece]):
+                counts[attempt + "_copied"] += 1
+                again.append(piece)
+            else:
+                written[piece] = query
+        pending = again
+    dropped = collections.OrderedDict((reason, 0) for reason, _ in texts_of)
+    if arguments.slice == "S2":
+        candidates = [session["place"] for session in sessions]
+    else:
+        candidates = sorted(student_runs.reserved_places(student, sessions)[0])
+    lines = []
+    for piece in drawn:
+        if piece not in written:
+            continue
+        reason = synthetic_drop(written[piece], texts_of)
+        if reason is not None:
+            dropped[reason] += 1
+            continue
+        lines.append({"id": benchmark_data.query_id(name, "%d:%s" % (piece, written[piece])), "slice": "S", "drawn_as": name, "text": written[piece], "mode": "synthetic",
+                      "mode_named": False, "piece": piece, "target_place": place_of[piece], "target_group": sessions[place_of[piece]]["group"], "candidates": candidates, "scored": True})
+    if arguments.slice == "S2r" and any(line["target_place"] not in set(candidates) for line in lines):
+        raise SystemExit("refused: a target of S2r is not in the reserved corpus")
+    store.write_lines(target, lines)
+    store.write_lines(os.path.join(student, "final", "written-%s.jsonl" % name), [{"text": line["text"]} for line in lines])
+    out = {"slice": name, "run": arguments.run, "prompt": benchmark_eval.prompt_id(benchmark_eval.WRITER_PROMPT), "model": local_llm.identity(arguments.model_dir), "vllm": model.version,
+           "sampling_first": benchmark_eval.WRITER_FIRST, "sampling_second": benchmark_eval.WRITER_SECOND, "drawn": len(drawn), "written": len(written), "not_written": len(pending),
+           "counts": counts, "dropped": dropped, "queries": len(lines), "words": benchmark_data.distribution([len(benchmark_eval.words(line["text"])) for line in lines]),
+           "load_seconds": round(loaded - started, 1), "write_seconds": round(time.monotonic() - loaded, 1)}
+    store.write_json(os.path.join(run, "queries", "S.record.json"), out)
+    print(json.dumps(out))
 
 
 def manifest_of(choice, delivered, inputs):
@@ -53,12 +354,7 @@ def manifest_differences(earlier, now):
 
 def manifest(arguments):
     student = store.require_data_dir(arguments.student_dir)
-    choice_path = os.path.join(student, "choice.json")
-    if not os.path.exists(choice_path):
-        raise SystemExit(NO_CHOICE)
-    choice = store.read_json(choice_path)
-    if not choice.get("chosen"):
-        raise SystemExit(NO_CHOICE)
+    choice = recorded_choice(student)
     chosen = choice["chosen"]
     record, differences = student_deliver.delivered_record(os.path.join(student, chosen["run"]))
     if differences:
@@ -93,8 +389,25 @@ def main():
     one = commands.add_parser("manifest")
     one.add_argument("--student-dir", required=True)
     one.add_argument("--input", action="append", required=True, help="name=path of a file the final run reads; repeated")
+    two = commands.add_parser("queries")
+    two.add_argument("--data-dir", required=True, help="the benchmark's data directory")
+    two.add_argument("--student-dir", required=True)
+    two.add_argument("--scan-dir", required=True, help="the directory scan_transcripts.py wrote to with --until the window's end")
+    two.add_argument("--campaign-session", required=True, help="the id of a session of the campaign: its family's calls are removed")
+    two.add_argument("--train", required=True, help="the training directory below the student directory (its written queries)")
+    two.add_argument("--run", required=True)
+    three = commands.add_parser("draw")
+    three.add_argument("--data-dir", required=True)
+    three.add_argument("--student-dir", required=True)
+    four = commands.add_parser("write")
+    four.add_argument("--data-dir", required=True)
+    four.add_argument("--student-dir", required=True)
+    four.add_argument("--train", required=True)
+    four.add_argument("--run", required=True)
+    four.add_argument("--slice", required=True, choices=["S2", "S2r"])
+    four.add_argument("--model-dir", required=True)
     arguments = parser.parse_args()
-    {"manifest": manifest}[arguments.command](arguments)
+    {"manifest": manifest, "queries": queries, "draw": draw, "write": write}[arguments.command](arguments)
 
 
 if __name__ == "__main__":

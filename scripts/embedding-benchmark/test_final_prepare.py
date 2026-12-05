@@ -8,6 +8,7 @@ import os
 import tempfile
 import unittest
 
+import benchmark_data
 import final_prepare
 import store
 import student_data
@@ -56,6 +57,74 @@ class Manifest(unittest.TestCase):
                  (choice(), self.DELIVERED, {**self.INPUTS, "queries/S": "n"}, ["input: queries/S: not in the record"])]
         for chosen, delivered, inputs, expected in cases:
             self.assertEqual(final_prepare.manifest_differences(first, final_prepare.manifest_of(chosen, delivered, inputs)), expected)
+
+
+def call(service, text, at, asked_in):
+    return {"service": service, "query": text, "mode": "hybrid", "asked_at_ms": at, "asked_in": asked_in, "other_arguments": {}}
+
+
+class FinalQueries(unittest.TestCase):
+    BEFORE, IN = final_prepare.LIMIT_MS - 1000, final_prepare.LIMIT_MS + 1000
+
+    def run_rule(self, calls, held_out=(), tuning=(), tuning_texts=(), synthetic=(), training=(), campaign=("camp",)):
+        ids = lambda items: {benchmark_data.query_id(service, text) for service, text in items}
+        fold = lambda texts: {student_data.folded(text) for text in texts}
+        return final_prepare.final_queries(calls, set(campaign), ids(held_out), ids(tuning), fold(tuning_texts), fold(synthetic), fold(training))
+
+    def test_the_window_is_the_ruling_s(self):
+        self.assertEqual((final_prepare.LIMIT, final_prepare.WINDOW_END), ("2026-12-05T01:00:00Z", "2026-12-08T01:00:00Z"))
+        self.assertEqual(final_prepare.WINDOW_END_MS - final_prepare.LIMIT_MS, 72 * 3600 * 1000)
+        self.assertEqual((final_prepare.SYNTHETIC_FINAL, final_prepare.S2_SEED, final_prepare.S2R_SEED), (3000, 20261207, 20261208))
+
+    def test_a_query_is_held_out_or_later_by_the_time_of_its_first_counted_call(self):
+        calls = [call("haystack", "old held", self.BEFORE, "s1"), call("haystack", "old tuning", self.BEFORE - 5, "s1"), call("chronicle", "new one", self.IN, "s2"),
+                 call("chronicle", "new one", self.IN + 5, "s3"), call("haystack", "unknown old", self.BEFORE, "s1")]
+        queries, counts = self.run_rule(calls, held_out=[("haystack", "old held")], tuning=[("haystack", "old tuning")])
+        self.assertEqual([(query["query"], query["cohort"], query["calls"]) for query in queries], [("new one", "later", 2), ("old held", "held-out", 1)])
+        self.assertEqual(counts["queries"], {"held-out": {"chronicle": 0, "haystack": 1}, "later": {"chronicle": 1, "haystack": 0}})
+        self.assertEqual(counts["left_out"], {"held-out: " + final_prepare.NOT_IN_THE_DATASET: 1})
+
+    def test_the_campaign_s_calls_leave_before_equal_texts_are_made_one(self):
+        calls = [call("haystack", "both asked", self.BEFORE, "camp"), call("haystack", "both asked", self.IN, "s2"), call("haystack", "camp only", self.BEFORE, "camp"),
+                 call("chronicle", "camp later", self.IN, "camp"), call("chronicle", "others", self.IN, "s3")]
+        queries, counts = self.run_rule(calls, held_out=[("haystack", "both asked"), ("haystack", "camp only")])
+        # The text the campaign asked first and another session later counts by the other session's call: later.
+        self.assertEqual(sorted((query["query"], query["cohort"], query["asked_in"]) for query in queries), [("both asked", "later", "s2"), ("others", "later", "s3")])
+        self.assertEqual(counts["calls_of_the_campaign_removed"], 3)
+        self.assertEqual(counts["queries_asked_in_the_campaign_s_sessions_alone"], {"held out by the benchmark": 1, "first asked in the window": 1, "other": 0})
+        self.assertEqual((counts["held_out_queries_of_the_benchmark"], counts["held_out_queries_of_the_benchmark_not_in_the_test"]), (2, 1))
+
+    def test_a_text_equal_to_a_tuning_a_synthetic_or_a_training_query_is_dropped_whatever_the_service(self):
+        calls = [call("chronicle", "Copper  Bridge", self.IN, "s1"), call("haystack", "lease RENEWAL", self.IN, "s1"), call("haystack", "written one", self.BEFORE, "s1"),
+                 call("chronicle", "fresh", self.IN, "s1")]
+        queries, counts = self.run_rule(calls, held_out=[("haystack", "written one")], tuning_texts=["copper bridge"], synthetic=["Lease renewal"], training=["Written  one"])
+        self.assertEqual([query["query"] for query in queries], ["fresh"])
+        self.assertEqual(counts["left_out"], {"held-out: " + final_prepare.EQUALS_TRAINING: 1, "later: " + final_prepare.EQUALS_S: 1, "later: " + final_prepare.EQUALS_TUNING: 1})
+
+    def test_a_tuning_query_asked_again_is_no_test_query(self):
+        calls = [call("haystack", "tuned", self.BEFORE - 9, "s1"), call("haystack", "tuned", self.IN, "s2")]
+        queries, counts = self.run_rule(calls, tuning=[("haystack", "tuned")], tuning_texts=["tuned"])
+        self.assertEqual((queries, counts["left_out"]), ([], {}))
+
+
+class Synthetic(unittest.TestCase):
+    def test_a_new_slice_draws_none_of_the_excluded_pieces_and_the_same_on_every_run(self):
+        drawn = final_prepare.draw_synthetic(range(1000), range(0, 1000, 2), 100, 7)
+        self.assertEqual((len(drawn), len(set(drawn)), drawn), (100, 100, sorted(drawn)))
+        self.assertTrue(all(piece % 2 == 1 for piece in drawn))
+        self.assertEqual(drawn, final_prepare.draw_synthetic(reversed(range(1000)), set(range(0, 1000, 2)), 100, 7))
+        self.assertNotEqual(drawn, final_prepare.draw_synthetic(range(1000), range(0, 1000, 2), 100, 8))
+        second = final_prepare.draw_synthetic(range(1000), set(range(0, 1000, 2)) | set(drawn), 100, 7)
+        self.assertFalse(set(second) & set(drawn))
+        with self.assertRaises(ValueError):
+            final_prepare.draw_synthetic(range(10), range(5), 6, 7)
+
+    def test_a_written_query_is_dropped_for_the_first_set_that_holds_its_folded_text(self):
+        sets = [("S", {"copper bridge"}), ("tuning", {"copper bridge", "lease"}), ("training", {"written"})]
+        self.assertEqual(final_prepare.synthetic_drop("Copper  BRIDGE", sets), "S")
+        self.assertEqual(final_prepare.synthetic_drop(" lease ", sets), "tuning")
+        self.assertEqual(final_prepare.synthetic_drop("Written", sets), "training")
+        self.assertIsNone(final_prepare.synthetic_drop("fresh", sets))
 
 
 class OnDisk(unittest.TestCase):
@@ -148,6 +217,105 @@ class OnDisk(unittest.TestCase):
         with self.assertRaises(SystemExit) as refusal:
             self.gate()
         self.assertIn("not as it was recorded", str(refusal.exception))
+
+
+class QueriesOnDisk(unittest.TestCase):
+    """The lay-out of the final run's queries over fabricated tables: a benchmark of two tuning and two held-out
+    queries, a corpus of 25 sessions, and a scan after the window's end with calls of three families."""
+
+    BEFORE, IN = final_prepare.LIMIT_MS - 5000, final_prepare.LIMIT_MS + 5000
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        root = self.temporary.name
+        self.data, self.student, self.scan = (os.path.join(root, name) for name in ("data", "student", "scan"))
+        for directory in (self.data, self.student, self.scan):
+            os.makedirs(directory, mode=0o700)
+            os.chmod(directory, 0o700)
+        tuning = os.path.join(self.data, "runs", "tuning")
+        for part in ("chronicle", "haystack", "queries", "vectors/eg2/chronicle", "vectors/eg2/haystack"):
+            os.makedirs(os.path.join(tuning, part))
+        os.makedirs(os.path.join(self.data, "transcripts"))
+        os.makedirs(os.path.join(self.scan, "transcripts"))
+        os.makedirs(os.path.join(self.student, "train", "fq"))
+        sessions = [{"place": place, "id": "c%d" % place, "group": "p%d" % place, "project": "proj", "started_ms": 100, "last_ms": 1000, "families": ["old-root"],
+                     "first_piece": place, "pieces": 1} for place in range(25)]
+        store.write_lines(os.path.join(tuning, "chronicle", "sessions.jsonl"), sessions)
+        store.write_lines(os.path.join(tuning, "chronicle", "texts.jsonl"), [{"t": "piece %d" % place, "s": "", "id": "c%d/x" % place} for place in range(25)])
+        store.write_lines(os.path.join(tuning, "haystack", "records.jsonl"), [{"place": place, "key": "k%d" % place, "project": "proj", "status": "actual", "created_ms": 1000,
+                                                                              "first_piece": place, "pieces": 1} for place in range(25)])
+        store.write_lines(os.path.join(tuning, "haystack", "texts.jsonl"), [{"t": "chunk", "s": "", "id": "k"}])
+        store.write_json(os.path.join(tuning, "prepare.json"), {"run": "tuning", "sessions": 25, "pieces": 25, "records": 25, "chunks": 1, "exports": {"chronicle": "x", "haystack": "y"}})
+        for name, texts in (("R", ["tuned chronicle"]), ("T", ["tuned haystack"]), ("H", ["tuned haystack"]), ("S", ["a synthetic one"])):
+            store.write_lines(os.path.join(tuning, "queries", name + ".jsonl"), [{"id": "t", "text": text} for text in texts])
+        dataset = [("chronicle", "tuned chronicle", "tuning"), ("haystack", "tuned haystack", "tuning"), ("haystack", "held one", "held-out"), ("chronicle", "held by the campaign", "held-out")]
+        store.write_lines(os.path.join(self.data, "transcripts", "queries.jsonl"), [{"id": benchmark_data.query_id(service, text), "service": service, "query": text, "split": split}
+                                                                                    for service, text, split in dataset])
+        store.write_lines(os.path.join(self.student, "train", "fq", "queries.jsonl"), [{"id": "w", "text": "A written training query"}])
+        store.write_json(os.path.join(self.student, "choice.json"), choice())
+        # The scan: the campaign's root with a sub-agent, and two other roots. Sessions of the corpus end before every call.
+        files = []
+        for session_id, kind, family in (("camp-root", "main", None), ("camp-sub", "subagent", "camp-root"), ("root-a", "main", None), ("root-b", "main", None)):
+            path = os.path.join(root, session_id + ".jsonl")
+            with open(path, "w") as handle:
+                handle.write("{}\n")
+            files.append({"format": 2, "path": path, "size": 3, "mtime_ns": 1, "kind": kind, "family_directory": family, "session_id": session_id, "parent_session": None,
+                          "last_ms": self.IN, "changed_while_read": False})
+        store.write_lines(os.path.join(self.scan, "transcripts", "files.jsonl"), files)
+        store.write_lines(os.path.join(self.scan, "transcripts", "sessions.jsonl"), [{"id": "p%d" % place, "last_ms": 2000 + place, "families": ["old-root"]} for place in range(24)])
+        calls = [("haystack", "held one", self.BEFORE, "root-a", "root-a"), ("chronicle", "held by the campaign", self.BEFORE, "camp-sub", "camp-root"),
+                 ("chronicle", "a later one", self.IN, "root-b", "root-b"), ("haystack", "a later one", self.IN + 1, "root-a", "root-a"),
+                 ("haystack", "the campaign asks", self.IN, "camp-root", "camp-root"), ("haystack", "a WRITTEN  training query", self.IN, "root-a", "root-a"),
+                 ("chronicle", "tuned chronicle", self.BEFORE - 9, "root-a", "root-a")]
+        store.write_lines(os.path.join(self.scan, "transcripts", "calls.jsonl"), [
+            {"service": service, "query": text, "mode": "hybrid", "asked_at_ms": at, "asked_in": asked_in, "asked_in_family": family, "other_arguments": {}}
+            for service, text, at, asked_in, family in calls])
+        self.record = {"complete": True, "until": final_prepare.WINDOW_END, "written_at": "2026-12-08T01:10:00Z"}
+        store.write_json(os.path.join(self.scan, "transcripts", "record.json"), self.record)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def lay_out(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            final_prepare.queries(argparse.Namespace(data_dir=self.data, student_dir=self.student, scan_dir=self.scan, campaign_session="camp-sub", train="train", run="final"))
+        return json.loads(out.getvalue())
+
+    def test_the_queries_are_laid_out_by_cohort_without_the_campaign_s_and_without_known_texts(self):
+        out = self.lay_out()
+        run = os.path.join(self.student, "runs", "final")
+        self.assertEqual(out["sessions_of_the_campaign"], 2)
+        self.assertEqual(out["counts"]["calls_of_the_campaign_removed"], 2)
+        self.assertEqual(out["counts"]["queries_asked_in_the_campaign_s_sessions_alone"], {"held out by the benchmark": 1, "first asked in the window": 1, "other": 0})
+        self.assertEqual(out["counts"]["queries"], {"held-out": {"chronicle": 0, "haystack": 1}, "later": {"chronicle": 1, "haystack": 1}})
+        self.assertEqual(out["counts"]["left_out"], {"later: " + final_prepare.EQUALS_TRAINING: 1})
+        tables = {name: store.read_lines(os.path.join(run, "queries", name + ".jsonl")) for name in ("R", "T", "H")}
+        self.assertEqual([query["text"] for query in tables["R"]], ["a later one"])
+        self.assertEqual(sorted(query["text"] for query in tables["T"]), ["a later one", "held one"])
+        self.assertEqual(sorted(query["text"] for query in tables["H"]), ["a later one", "held one"])
+        # 24 sessions of the corpus are in the scan and end before every call; the 25th has no time and is no candidate.
+        self.assertTrue(all(len(query["candidates"]) == 24 and query["scored"] for query in tables["R"] + tables["T"]))
+        self.assertEqual(out["corpus_sessions_whose_last_timestamp_changed"], 25)
+        meta = {line["id"]: line for line in store.read_lines(os.path.join(run, "queries", "meta.jsonl"))}
+        self.assertEqual(sorted((line["service"], line["cohort"], line["cluster"]) for line in meta.values()),
+                         [("chronicle", "later", "root-b"), ("haystack", "held-out", "root-a"), ("haystack", "later", "root-a")])
+        self.assertEqual(out["slices"]["T"], {"held-out": {"queries": 1, "scored": 1}, "later": {"queries": 1, "scored": 1}})
+        self.assertTrue(os.path.islink(os.path.join(run, "chronicle", "texts.jsonl")) and os.path.islink(os.path.join(run, "vectors", "eg2", "chronicle")))
+        self.assertEqual(store.read_json(os.path.join(run, "prepare.json"))["exports"], {"chronicle": "x", "haystack": "y"})
+        with self.assertRaises(SystemExit):
+            self.lay_out()
+
+    def test_it_refuses_without_a_choice_and_a_scan_that_is_early_incomplete_or_of_another_limit(self):
+        for change in ({"written_at": "2026-12-08T00:59:59Z"}, {"complete": False}, {"until": "2026-12-09T01:00:00Z"}):
+            store.write_json(os.path.join(self.scan, "transcripts", "record.json"), dict(self.record, **change))
+            with self.assertRaises(SystemExit) as refusal:
+                self.lay_out()
+            self.assertIn("the scan must be complete", str(refusal.exception))
+        store.write_json(os.path.join(self.scan, "transcripts", "record.json"), self.record)
+        os.remove(os.path.join(self.student, "choice.json"))
+        with self.assertRaises(SystemExit) as refusal:
+            self.lay_out()
+        self.assertEqual(str(refusal.exception), final_prepare.NO_CHOICE)
 
 
 if __name__ == "__main__":
