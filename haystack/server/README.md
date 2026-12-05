@@ -534,9 +534,11 @@ What the figures show:
     and an element has 32 neighbours on the bottom layer, so from 321 rows on the neighbours of a group's elements
     can all be the group's own, and a scan that arrives there returns the group's rows and ends. Observed on scratch
     tables with the index's definition, a group of one vector among 1 000 other rows: 310 rows gave all 1 310, 320
-    gave 1 319 of the 1 320, 321 gave 321, the group alone, and 325 gave 1 324 of the 1 325; 330 rows among 100
-    others gave 330. So a group above 320 rows closed in some tables and not in others. Through `find`, in stores of
-    20 000 records published by one worker:
+    gave 1 319 of the 1 320, 321 gave 321, the group alone, and 325 gave 1 324 of the 1 325. A group of 330 rows
+    among 100 others gave 330 in 19 of 20 builds of the same rows in the same order and all 430 in the other:
+    pgvector draws each element's level at random, so a group above 320 rows closes in some builds and not in
+    others. In the nine builds where it had closed and the scan's other settings were tried, none returned more.
+    Through `find`, in stores of 20 000 records published by one worker:
     - one tag on 1 000 records, every other chunk distinct (41 000 published chunks, 39 000 of them in the default
       scope): the scan for the tag's text gave 991 rows of 4 000, and the find's page of 100 was full and right.
       After 950 of the 1 000 were archived (a second revision each, published by the worker), 36 150 of the 41 000
@@ -560,8 +562,9 @@ What the figures show:
 
     Whether the order in which the rows reach the graph takes part is not established: the first of these stores
     published by 32 workers at once gave 4 000 rows of 4 000 for the tag's text, where one worker's gave 991. That is
-    one store of each kind, and that the order is the cause is an inference. A server has one worker.
-    `../docs/query.md` §7.4 states the short set and the full one that is not the nearest as limits of a nearest set.
+    one store of each kind, and two builds of the same rows can differ, so the order is not shown to be the cause.
+    A server has one worker. `../docs/query.md` §7.4 states the short set and the full one that is not the nearest
+    as limits of a nearest set.
 
 **The query set of the ClickHouse measurement** ("The unified search" below) on PostgreSQL, the same day, commit and
 server: the same items, five chunks each (title, description, three tags), vectors of 768 dimensions made as above,
