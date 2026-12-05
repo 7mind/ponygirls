@@ -198,7 +198,8 @@ describe('current Scala HTTP/auth/domain',()=>{
  const RefusedBodyRepetitions=5;
  // A body the server refuses on a real connection. The suite's fetch reports the server's reset only when it loses a
  // race, so these cases use a socket and say what its client saw.
- const post=(framing,body)=>Buffer.concat([Buffer.from(`POST /api/v1/get HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nContent-Type: application/json\r\nX-Haystack-Version: 1.0.0\r\nAuthorization: Bearer ${f.tokens.bot}\r\n${framing}\r\n\r\n`),body]);
+ const request=(path,presented,framing,body)=>Buffer.concat([Buffer.from(`POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nContent-Type: application/json\r\nX-Haystack-Version: 1.0.0\r\n${presented}\r\n${framing}\r\n\r\n`),body]);
+ const post=(framing,body)=>request('/api/v1/get',`Authorization: Bearer ${f.tokens.bot}`,framing,body);
  const answerIn=bytes=>{
   const end=bytes.indexOf('\r\n\r\n');if(end<0)return undefined;
   const head=bytes.subarray(0,end).toString('latin1');const length=Number(/^content-length: (\d+)$/imu.exec(head)[1]);
@@ -223,8 +224,9 @@ describe('current Scala HTTP/auth/domain',()=>{
    assert.deepEqual([framing,repetition,seen],[framing,repetition,{written:'all',answer:TooLarge,error:undefined,endedByServer:true}]);
   }
  });
- it('a declared length beyond the bound, and one beyond the limit of a sender that expects 100 Continue, are refused at once: the answer does not wait for the body',async()=>{
-  for(const message of [post(`Content-Length: ${RefusedBodyBound+1}`,Buffer.alloc(1024,0x20)),post(`Content-Length: ${BodyLimit+1}\r\nExpect: 100-Continue`,Buffer.alloc(0))]){
+ it('a declared length beyond the bound, one beyond the limit of a sender that expects 100 Continue, and one beyond the limit of a login, which no identity precedes, are refused at once: the answer does not wait for the body',async()=>{
+  const login=request('/api/v1/login',`Origin: ${f.base}`,`Content-Length: ${BodyLimit+1}`,Buffer.alloc(0));
+  for(const message of [post(`Content-Length: ${RefusedBodyBound+1}`,Buffer.alloc(1024,0x20)),post(`Content-Length: ${BodyLimit+1}\r\nExpect: 100-Continue`,Buffer.alloc(0)),login]){
    const seen=await exchanged(message);
    assert.deepEqual(seen.answer,TooLarge);assert.ok(seen.answeredAfterMs<AtOnceMs,`answered after ${seen.answeredAfterMs} ms`);
   }
