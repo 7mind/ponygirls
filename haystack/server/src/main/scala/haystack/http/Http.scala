@@ -2,7 +2,7 @@ package haystack.http
 
 import cats.effect.{IO,Ref,Deferred,SyncIO}
 import cats.syntax.all.*
-import fs2.Stream
+import fs2.{Chunk,Stream}
 import haystack.{api,domain}
 import haystack.domain.Fault
 import haystack.auth.*
@@ -35,13 +35,33 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
   private def json(status:Status,value:Json):Response[IO]=Response[IO](status).withEntity(value.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cache-Control"),"no-store"),Header.Raw(CIString("Referrer-Policy"),"no-referrer"))
   private def ok[A](codec:baboon.runtime.shared.BaboonJsonCodec[A],value:A):Response[IO]=json(Status.Ok,Wire.encode(codec,value))
   private def body(r:Request[IO]):IO[Json]=boundedBody(r,Wire.envelopeLimits.maxBytes,Wire.parse)
+  /** Whether the request's sender waits for `100 Continue` before it sends the body (RFC 9110, 10.1.1). The HTTP
+    * server never sends that interim response: such a sender sends its body when it has waited long enough by its own
+    * measure, or not at all. */
+  private def expectsContinue(r:Request[IO]):Boolean=all(r,"Expect").flatMap(_.split(",")).exists(_.trim.equalsIgnoreCase(Http.ContinueExpectation))
+  /** The body of a request, at most `maxBytes`: a longer one is refused as `too-large`, and nothing of it is kept or
+    * parsed. Before that answer the rest of a refused body is read and dropped, because the HTTP server ends a
+    * connection whose request body was not read to its end, which resets a sender that is still sending and can cost
+    * it the answer. That reading ends with the body, or at `Http.refusedBodyBound` or at `Http.BodyTimeout`, and the
+    * answer is `too-large` however it ended. Two refusals are answered at once, the body unread: a declared length
+    * beyond the bound (the connection may end under its sender), and a declared length beyond `maxBytes` of a sender
+    * that waits for `100 Continue`, which is not sending. */
   private def boundedBody(r:Request[IO],maxBytes:Int,parse:Array[Byte]=>Json):IO[Json]=IO {
     if(r.uri.query.nonEmpty) throw Fault("bad-envelope","query parameters are not supported")
     if(!r.contentType.exists(_.mediaType==MediaType.application.json)) throw Fault("bad-envelope","application/json required")
-    if(r.contentLength.exists(_>maxBytes)) throw Fault("too-large","body too large")
-  } *> r.body.take(maxBytes.toLong+1).compile.to(Array).timeout(Http.BodyTimeout).map { bytes =>
-    if(bytes.length>maxBytes) throw Fault("too-large","body too large")
-    parse(bytes)
+    val bound=Http.refusedBodyBound(maxBytes)
+    if(r.contentLength.exists(declared=>declared>bound || declared>maxBytes && expectsContinue(r))) throw Fault("too-large","body too large")
+    bound
+  }.flatMap { bound=>
+    // The body so far; none once it is refused. One pass: the server's body cannot be read a second time for the rest.
+    IO.ref(Option.unless(r.contentLength.exists(_>maxBytes))(Chunk.empty[Byte])).flatMap { kept=>
+      // One byte beyond the bound says that the body goes on.
+      r.body.take(bound+1).chunks.foreach(chunk=>kept.update(_.map(_++chunk).filter(_.size<=maxBytes))).compile.drain.timeout(Http.BodyTimeout)
+        .handleErrorWith(error=>kept.get.flatMap(unrefused=>IO.raiseWhen(unrefused.nonEmpty)(error))) *> kept.get.map {
+          case None=>throw Fault("too-large","body too large")
+          case Some(bytes)=>parse(bytes.toArray)
+        }
+    }
   }
   /** The callers of Haystack's own routes: either credential, no actor header; `/mcp` takes a bearer token only and
     * refuses a session cookie before any lookup. Haystack's ambiguity rule (its `version` counts `Host` headers) and the
@@ -386,6 +406,13 @@ object Http {
   }
   /** How long a request body may take to arrive. */
   private val BodyTimeout=30.seconds
+  /** How much of a body that is refused as too large is read at the most before the refusal is answered, as a
+    * multiple of the limit the body was read with. The factor is a judgement, not a measurement: a sender somewhat
+    * beyond the limit reads its answer, and a refused request costs the server a bounded read. */
+  private val RefusedBodyFactor=4
+  private def refusedBodyBound(maxBytes:Int):Long=maxBytes.toLong*RefusedBodyFactor
+  /** The expectation of an `Expect` header that asks for `100 Continue`; it is compared without regard to case. */
+  private val ContinueExpectation="100-continue"
   /** Bucket of requests without a socket peer: they share one client address, which is stricter, never weaker. */
   private val UnknownPeer="unknown"
 }

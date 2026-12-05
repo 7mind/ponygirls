@@ -1,6 +1,7 @@
 import {describe,it,before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {writeFile} from 'node:fs/promises';
@@ -186,6 +187,47 @@ describe('current Scala HTTP/auth/domain',()=>{
  it('dynamic successes/faults are no-store/no-referrer and oversized envelopes fail closed',async()=>{
   for(const response of [await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.bot}),await f.call('/api/v1/does-not-exist',{}, {token:f.tokens.bot})]){assert.equal(response.headers.get('cache-control'),'no-store');assert.equal(response.headers.get('referrer-policy'),'no-referrer');}
   await fault(await f.call('/api/v1/get',' '.repeat(3*1024*1024+1),{token:f.tokens.bot}),413,'too-large');
+ });
+ // The server's limit of a request body, and how much of a refused body it reads at the most before it answers.
+ const BodyLimit=3*1024*1024;const RefusedBodyBound=4*BodyLimit;
+ // An answer to a request whose body the server does not read comes in milliseconds; one that waited for the body
+ // would come when the body's 30 seconds are over.
+ const AtOnceMs=10000;
+ // Repetitions observe a rate; they are not retries, and every one must pass. A server that answers before it has
+ // read the body fails a repetition with a declared length practically always, one without about every second time.
+ const RefusedBodyRepetitions=5;
+ // A body the server refuses on a real connection. The suite's fetch reports the server's reset only when it loses a
+ // race, so these cases use a socket and say what its client saw.
+ const post=(framing,body)=>Buffer.concat([Buffer.from(`POST /api/v1/get HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nContent-Type: application/json\r\nX-Haystack-Version: 1.0.0\r\nAuthorization: Bearer ${f.tokens.bot}\r\n${framing}\r\n\r\n`),body]);
+ const answerIn=bytes=>{
+  const end=bytes.indexOf('\r\n\r\n');if(end<0)return undefined;
+  const head=bytes.subarray(0,end).toString('latin1');const length=Number(/^content-length: (\d+)$/imu.exec(head)[1]);
+  return bytes.length<end+4+length?undefined:[Number(head.split(' ',2)[1]),decode(api.Failure,JSON.parse(bytes.subarray(end+4,end+4+length).toString())).code];
+ };
+ // One request on a connection of its own, `message` in one write. The client ends its side when the answer is
+ // complete. What it saw until the connection closed: whether the write was taken, the answer and after how long,
+ // an error of the socket, and whether the server ended its side (a reset does not).
+ const exchanged=message=>new Promise(resolve=>{
+  const seen={written:undefined,answer:undefined,answeredAfterMs:undefined,error:undefined,endedByServer:false};let received=Buffer.alloc(0);const started=performance.now();
+  const socket=net.connect(f.port,'127.0.0.1',()=>socket.write(message,error=>{seen.written=error?error.code:'all';}));
+  socket.on('data',chunk=>{received=Buffer.concat([received,chunk]);if(seen.answer)return;seen.answer=answerIn(received);if(seen.answer){seen.answeredAfterMs=performance.now()-started;socket.end();}});
+  socket.on('end',()=>{seen.endedByServer=true;});socket.on('error',error=>{seen.error=error.code;});socket.on('close',()=>resolve(seen));
+ });
+ const TooLarge=[413,'too-large'];
+ it('a refused body within the bound is read to its end: its sender writes all of it, reads too-large and is not reset, with a declared length and without',async()=>{
+  // The largest such body. Declared, it is far more than the socket buffers take from a sender whose peer does not read.
+  const spaces=Buffer.alloc(RefusedBodyBound,0x20);const piece=64*1024;
+  const chunked=Buffer.concat(Array.from({length:RefusedBodyBound/piece},(_,index)=>[Buffer.from(piece.toString(16)+'\r\n'),spaces.subarray(index*piece,(index+1)*piece),Buffer.from('\r\n')]).flat().concat(Buffer.from('0\r\n\r\n')));
+  for(const [framing,message] of [['declared',post(`Content-Length: ${RefusedBodyBound}`,spaces)],['chunked',post('Transfer-Encoding: chunked',chunked)]])for(let repetition=1;repetition<=RefusedBodyRepetitions;repetition++){
+   const {answeredAfterMs,...seen}=await exchanged(message);
+   assert.deepEqual([framing,repetition,seen],[framing,repetition,{written:'all',answer:TooLarge,error:undefined,endedByServer:true}]);
+  }
+ });
+ it('a declared length beyond the bound, and one beyond the limit of a sender that expects 100 Continue, are refused at once: the answer does not wait for the body',async()=>{
+  for(const message of [post(`Content-Length: ${RefusedBodyBound+1}`,Buffer.alloc(1024,0x20)),post(`Content-Length: ${BodyLimit+1}\r\nExpect: 100-Continue`,Buffer.alloc(0))]){
+   const seen=await exchanged(message);
+   assert.deepEqual(seen.answer,TooLarge);assert.ok(seen.answeredAfterMs<AtOnceMs,`answered after ${seen.answeredAfterMs} ms`);
+  }
  });
  it('configured principal rate admission rejects overflow without changing identities',async()=>{
   const limited=await fixture({rateLimit:{windowMs:60000,max:1}});try{
