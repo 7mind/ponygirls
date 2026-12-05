@@ -123,11 +123,12 @@ object ClickHouseBlabberStorage {
     * layouts of the storage with the profile ([[ClickHouseBlabberStorage.migrate]]): a unit of the engine that may
     * write, which commits only in the slot after the head it read, so of two starts that adopt at once one fails
     * `conflict-with-writer` and nothing of it exists. */
-  def opening(engine: ClickHouseEngine, policy: ProjectionPolicy, indexing: IndexingPolicy, standing: Standing, shape: StoreShape): StoreOpening = new StoreOpening {
-    def unprofiled: IO[BlabberStorage] = { val built = ClickHouseBlabberStorage(engine, policy, None, indexing, standing, shape); built.migrate.as(built) }
+  def opening(engine: ClickHouseEngine, policy: ProjectionPolicy, indexing: IndexingPolicy, standing: Standing, shape: StoreShape,
+    admissions: StoreAdmissions, hook: StepHook): StoreOpening = new StoreOpening {
+    def unprofiled: IO[BlabberStorage] = { val built = ClickHouseBlabberStorage(engine, policy, None, indexing, standing, shape, admissions, hook); built.migrate.as(built) }
     def saved: IO[Option[AdoptedManifest]] = engine.read(ledger.current)
     def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = {
-      val built = ClickHouseBlabberStorage(engine, policy, Some(space), indexing, standing, shape)
+      val built = ClickHouseBlabberStorage(engine, policy, Some(space), indexing, standing, shape, admissions, hook)
       built.migrate(record).as(built)
     }
   }
