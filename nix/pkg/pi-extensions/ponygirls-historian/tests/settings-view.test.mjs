@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import {
-  existsSync, mkdirSync, mkdtempSync,
-  readFileSync, rmSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync,
+  readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -114,7 +114,7 @@ function adapterFixture(t) {
   );
   const manager = SessionManager.inMemory();
   const dialogs = uiFixture();
-  const state = { current: true, trusted: true, beforeApply() {}, beforeAppend() {} };
+  const state = { current: true, trusted: true, beforeApply() {}, beforeAppend() {}, token: randomUUID };
   const ctx = {
     cwd, mode: 'tui', hasUI: true,
     isProjectTrusted: () => state.trusted,
@@ -131,7 +131,7 @@ function adapterFixture(t) {
     preferences,
     cwd,
     () => state.current,
-    { token: randomUUID },
+    { token: () => state.token() },
     chronicle,
   );
   const controllers = [];
@@ -461,6 +461,17 @@ function withDestination(f) {
 }
 const storedUpload = f => existsSync(f.chronicle.path) ? JSON.parse(readFileSync(f.chronicle.path, 'utf8')) : null;
 const customTypes = f => f.manager.getEntries().filter(entry => entry.type === 'custom').map(entry => entry.customType);
+/**
+ * Runs `action` once, at the first currency check of the settings owner at which `condition` holds. The owner checks
+ * between the writes of one Apply, so a condition on what the first write left runs the action before the second.
+ */
+function onceBetweenWrites(f, condition, action) {
+  let current = true, done = false;
+  Object.defineProperty(f.state, 'current', { configurable: true, set(value) { current = value; },
+    get() { if (!done && condition()) { done = true; action(); } return current; } });
+}
+/** A directory mode under which no file can be created or replaced in it; what it holds stays readable. */
+const NO_NEW_FILES = 0o500, PRIVATE_DIRECTORY = 0o700;
 const uploadCells = (controller, scope) => {
   controller.selectScope(scope);
   const { checked, localText, effectiveText, origin, inactive, staged } = row(controller, 'upload');
@@ -587,6 +598,16 @@ test('the dialog shows the four rows in each tab: here, effective and the scope 
   assert.deepEqual(['enabled', 'model', 'focus', 'upload'].map(id => storage('global', id)),
     [...['enabled', 'model', 'focus'].map(() => [`Saved to ${f.preferences.path}`]), [`Saved to ${f.chronicle.path}`]]);
   for (const id of ['enabled', 'upload']) assert.deepEqual([storage('session', id), storage('project', id)], [['Applies to this session only.'], [projectLine]]);
+});
+
+test('review 2: a project ON whose file cannot be written stores no fingerprint', async t => {
+  const f = adapterFixture(t); withDestination(f);
+  const controller = f.make();
+  f.state.token = () => { throw new Error('Synthetic project write failure'); };
+  controller.selectScope('project'); select(controller, 'upload'); controller.toggleSelected();
+  await run(controller.beginApply());
+  assert.match(controller.state().notice, /^Apply did not complete: Error: Synthetic project write failure\./);
+  assert.deepEqual([storedUpload(f).tokenHash, existsSync(f.projectTarget), controller.pending('project').length], [null, false, 1]);
 });
 
 async function extensionFixture(t) {

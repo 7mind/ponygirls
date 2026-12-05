@@ -343,3 +343,34 @@ test('review 1: a switch that a narrower one shadows leaves a delivery in flight
   assert.equal(delivery(), 'idle; pending: 1; stopped: 0; acknowledged: 1; paused/other destinations: 0', 'the session switch decides: OFF ends the request');
   assert.notEqual(root.controller.badge(), 'attention', 'and its late result is no error of the session');
 });
+
+test('review 2: an ON whose session record cannot be appended stores no fingerprint, so a session that is on stays unbound', async t => {
+  const f = await fixture(t); f.destination();
+  const a = f.session('a'), b = f.session('b');
+  await a.apply('session', [ON]);
+  await a.controller.configureChronicle(f.stored().endpoint, f.token, null);
+  const append = b.pi.appendEntry;
+  b.pi.appendEntry = (customType, data) => { if (customType === UPLOAD_TYPE) throw new Error('Synthetic journal failure'); append(customType, data); };
+  await assert.rejects(b.apply('session', [ON]), /^Error: Synthetic journal failure$/);
+  assert.deepEqual([f.stored().tokenHash, b.records(), b.controller.statusSnapshot().chronicle.enabled], [null, [], false], 'the session that failed is not on and has bound nothing');
+  a.say('local-only'); await a.pass(); await a.pass();
+  assert.match(a.controller.journal(), /Summary revision 1/);
+  assert.match(a.controller.chronicleStatus(), /Chronicle delivery: idle; pending: 0; stopped: 0; acknowledged: 0;.*\nChronicle error: upload-binding-required\n/);
+  assert.equal(f.received.length, 0);
+});
+
+test('review 2: the fingerprint is stored last: when that fails the session is on without a binding, and the Apply says what was saved', async t => {
+  const f = await fixture(t); f.destination();
+  const root = f.session('root');
+  // The agent directory accepts no new file: the upload settings in it cannot be replaced, and stay readable.
+  chmodSync(f.agentDir, 0o500);
+  try {
+    await assert.rejects(root.apply('session', [ON]),
+      /^Error: The settings of this Apply were saved; the fingerprint of the token was not stored, switch Chronicle upload on again to store it: EACCES/);
+  } finally { chmodSync(f.agentDir, 0o700); }
+  await root.pass();
+  assert.deepEqual([root.records(), f.stored().tokenHash, root.controller.statusSnapshot().chronicle.enabled, root.controller.statusSnapshot().chronicle.error],
+    [[UPLOAD_TYPE], null, true, 'upload-binding-required']);
+  await root.apply('session', [ON]);
+  assert.deepEqual([root.records(), f.stored().tokenHash, root.controller.statusSnapshot().chronicle.error], [[UPLOAD_TYPE], digest(TOKEN), null], 'switched on again, it is bound');
+});

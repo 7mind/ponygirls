@@ -62,9 +62,11 @@ the capture switch. Its description names the host of the destination, or says t
 none is configured and that `/historian chronicle configure URL TOKEN_FILE` sets
 one. Beside a switch that is effectively on without a complete destination the
 dialog notes `needs a destination`. With the row selected, the global tab names
-`historian-chronicle.json` as the file its value is saved to. An Apply that holds
-capture settings and the upload switch saves the capture settings first; if the
-switch then cannot be saved, the error says that the other settings were saved.
+`historian-chronicle.json` as the file its value is saved to. An Apply saves in a
+fixed order: the capture settings, then the upload switch of the tab, then, for ON
+in the session or project tab, the fingerprint of the token (in the global tab the
+switch and the fingerprint are one write). If a later step fails, the error says
+what was saved before it.
 
 Project preferences live at `<cwd>/.pi/historian.json`, independently of the shared
 journal identity, and are set in the `settings` dialog. Only the file of a trusted
@@ -167,11 +169,14 @@ path outside `/nix/store`; never put the bearer in a command, URL or Nix express
 `chronicle settings` edits only the global upload settings: the destination, the
 global switch and a retry. `on`, like `Enable uploads` there, switches the global
 scope on and asks nothing. Switching upload on in any scope, also in the `settings`
-dialog, first reads the private bearer file and stores its SHA-256 `tokenHash`
-fingerprint in the global upload file; the global switch itself changes only when
-the global scope is the one switched. Without a complete destination, or with a
-token file that cannot be read, nothing is saved in any scope and the error names
-which of the two it is. OFF and inherit read no token file. The fingerprint
+dialog, first reads the private bearer file and, once the switch itself is saved,
+stores its SHA-256 `tokenHash` fingerprint in the global upload file; the global
+switch itself changes only when the global scope is the one switched. Without a
+complete destination, or with a token file that cannot be read, nothing is saved in
+any scope and the error names which of the two it is. An ON that fails to save its
+switch stores no fingerprint; if only the fingerprint cannot be stored, the scope
+is on without a binding (`upload-binding-required`) until it is switched on again.
+OFF and inherit read no token file. The fingerprint
 identifies the credential of the destination and binds queued summaries to it. It is
 not the secret bearer; the bearer itself is never written to the preferences file.
 `chronicle status` and the status text name the scope that decides
