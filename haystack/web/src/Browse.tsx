@@ -336,16 +336,18 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
       if (load.kind !== "append") phase.current = "settled";
       refreshing.current = false;
     } catch (err) {
+      // The session's end is the session's end whichever request its 401 answers, also one superseded meanwhile: the
+      // client reports it once (api.ts).
+      if (err instanceof AuthError) {
+        onAuthLost();
+        return;
+      }
       if (request !== sequence.current) return;
       // A failed first search fails the route, and an announcement raised while it was pending goes with it; a failed
       // append or refresh keeps the settled rows and shows the error.
       if (load.kind === "first") { phase.current = "failed"; setChanged(false); }
       // A failed refresh of shown rows announces the change again; a failed route offers Retry instead.
       if (load.kind === "refresh") { refreshing.current = false; if (phase.current === "settled") setChanged(true); }
-      if (err instanceof AuthError) {
-        onAuthLost();
-        return;
-      }
       if (err instanceof ApiError && err.code === "invalid-query") {
         // Whatever page was asked for: the applied text is refused, so nothing is shown as its result and nothing continues it.
         phase.current = "failed";
@@ -506,8 +508,8 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
     let result: { valid: boolean; diagnostics: Diagnostic[] };
     try { result = await api.findAnalyze(query); }
     catch (err) {
-      if (!current()) return;
       if (err instanceof AuthError) { onAuthLost(); return; }
+      if (!current()) return;
       // The search reports what the analyzer could not.
       apply(state);
       return;
