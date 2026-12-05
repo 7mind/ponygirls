@@ -1,0 +1,23 @@
+# K2: a unit of a superseded range: a chunk held by a transaction that rolls back is passed over and the range row stays as it was; a later call takes it and ends the range
+# Fixture: fixture-k2.sql. Each session is one psql connection; the offset is when it starts.
+
+## session other, starts at 0 s
+    BEGIN; SELECT 'holds chunk c2 (for update), then rolls back' FROM ch_chunks WHERE id='eeeeeeee-0000-0000-0000-000000000002' FOR UPDATE; SELECT pg_sleep(2); ROLLBACK;
+
+## session range, starts at 0.5 s: a call of the range's retirement: range-unit.sql with n=2, lock_timeout=500ms,
+## from the range's first piece, again after each NEXT, until END or STOP
+
+## session range-later, starts at 3 s: a call of the range's retirement: range-unit.sql with n=2, lock_timeout=-,
+## from the range's first piece, again after each NEXT, until END or STOP
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    range: sqlstate 00000 ordinals 1 to 3 todo 2 processed 1 passed_over 1
+    range: a chunk was passed over, the range row stays as it was: STOP
+    range: of G: chunks=3 search rows=2 vectors=2; word lists=3; chunks with a search row and no vector=0; queued: generation=1 range=[1,4)
+    other: holds chunk c2 (for update), then rolls back
+    range-later: sqlstate 00000 ordinals 1 to 3 todo 1 processed 1 passed_over 0
+    range-later: NEXT 3
+    range-later: sqlstate 00000 ordinals 3 to 4 todo 1 processed 1 passed_over 0
+    range-later: the range is empty, its row is deleted: END
+    range-later: of G: chunks=3 search rows=0 vectors=0; word lists=1; chunks with a search row and no vector=0; queued: generation=1 range=none
+    end: of G: chunks=3 search rows=0 vectors=0; word lists=1; chunks with a search row and no vector=0; queued: generation=1 range=none

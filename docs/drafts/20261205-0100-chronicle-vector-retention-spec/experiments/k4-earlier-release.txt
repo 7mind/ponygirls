@@ -1,0 +1,21 @@
+# K4: a process of an earlier release reads a part, the removal takes it, and the earlier release's reference then fails on the foreign key
+# Fixture: fixture-k4.sql. Each session is one psql connection; the offset is when it starts.
+
+## session earlier, starts at 0 s
+    BEGIN; SELECT 'the earlier release reads the part: '||count(*) FROM ch_index_checkpoints WHERE stage='Embedding'; SELECT pg_sleep(1.5);
+    INSERT INTO ch_index_checkpoint_refs VALUES('bbbbbbbb-0000-0000-0000-000000000003','cccccccc-0000-0000-0000-000000000003','Embedding',0,0,'i',
+     'bbbbbbbb-0000-0000-0000-000000000001','cccccccc-0000-0000-0000-000000000001','Embedding',0,0,'o');
+    \echo sqlstate :SQLSTATE
+    ROLLBACK;
+
+## session removal, starts at 0.5 s
+    \set n 256
+    \i removal.sql
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    removal: 1|0|0
+    earlier: the earlier release reads the part: 1
+    earlier: ERROR:  insert or update on table "ch_index_checkpoint_refs" violates foreign key constraint "ch_index_checkpoint_refs_source_job_source_run_source_stag_fkey"
+    earlier: DETAIL:  Key (source_job, source_run, source_stage, source_window, source_part)=(bbbbbbbb-0000-0000-0000-000000000001, cccccccc-0000-0000-0000-000000000001, Embedding, 0, 0) is not present in table "ch_index_checkpoints".
+    earlier: sqlstate 23503
+    end: parts=0 references=0 jobs=2
