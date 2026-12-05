@@ -260,7 +260,7 @@ final class EpochIngestTest extends munit.FunSuite {
       sleep=(duration: FiniteDuration) => Deferred[IO,Unit].flatMap(gate => sleeps.offer(duration -> gate) *> gate.get)
       // The loop asks for its next interval once a pass ended; only a loop that stopped leaves this wait unanswered.
       next=sleeps.take.timeout(10.seconds)
-      _ <- EpochMaintenance.resource(new PostgresMaintenance(db),logstage.IzLogger(),interval,sleep).use { _ =>
+      _ <- EpochMaintenance.resource(new PostgresMaintenance(db,logstage.IzLogger()),logstage.IzLogger(),interval,sleep).use { _ =>
         for {
           (waited,elapsed) <- next
           _ <- IO { assertEquals(waited,interval); assertEquals(state(),initial,"nothing before the interval") }

@@ -5,14 +5,23 @@
 -- search rows earlier releases deleted: their text stays, and every view that read it reads it as before; their
 -- vectors go, and only the embedding model can make them again.
 --
--- A chunk is clearable when all four hold on the snapshot of the statement that clears it: it has a vector; no row of
--- ch_search_chunks has its id; its generation has no row in ch_staged_generations (the row of an abandoned staged
--- generation counts: it is there until that generation's chunks are deleted); it is no piece of the published
--- generation of its source (neither a chunk of that generation, nor inside a piece segment of that generation's
--- lineage that is valid at its version: the rule of GenerationRows.piece). In every state the server produces the
--- last follows from the second; it is stated so that a database in which a published piece has lost its search row
--- loses nothing more. A clearable chunk stays clearable: nothing gives such a chunk a search row again. The four
--- clauses are written once, below (`clearable`), for the counts and for the statement that clears.
+-- A chunk is clearable when all of this holds on the snapshot of the statement that clears it: it has a generation
+-- and a vector; no row of ch_search_chunks has its id; its generation has no row in ch_staged_generations (the row of
+-- an abandoned staged generation counts: it is there until that generation's chunks are deleted); and no source's
+-- published generation holds it, neither as that generation's own chunk nor through a piece segment of that
+-- generation's lineage that is valid at its version (the rule of every erasure, vector-retention spec E2.R18). The
+-- last is evaluated as a reader reaches a piece: from the `published` pointers of the sources to their generations,
+-- then to each one's own chunks and to its lineage's segments (`holding`, below). Nothing is assumed of the source
+-- that a generation, the origin of a segment or a published generation belongs to. In every state the server
+-- produces the last follows from the absence of a search row; it is stated so that a database in which a published
+-- piece has lost its search row, or a segment or a pointer names what no writer of the server makes it name, loses
+-- nothing. A clearable chunk stays clearable: nothing gives such a chunk a search row again. The clauses are written
+-- once, below (`clearable`), for the count and for the statements of an apply.
+--
+-- A chunk without a generation (the column admits NULL; no writer of the server leaves one) is never cleared: the
+-- loop of an apply goes by generations. The preflight counts those of them that have a vector and no search row in a
+-- line of their own, `chunks.without_generation`, expected to be 0; another number is reported to the owner of the
+-- archive, and the script leaves the chunks as they are.
 --
 -- Run it with psql in autocommit (no -1, no surrounding BEGIN) as the service's database role, after the release with
 -- migration 039 has started on the database and serves; it creates no object:
@@ -25,11 +34,12 @@
 -- the most statements of a run (default: no limit); from_generation, the generation a run begins at (default: the
 -- first).
 --
--- Preflight. One statement that reads every row of ch_chunks once (minutes on a large archive) and counts: `chunks`;
--- `chunks.with_search_row`; `chunks.staged` (chunks of staged generations); `chunks.cleared` (no vector);
--- `chunks.to_clear` (clearable); `chunks.published_without_search_row`, the pieces of published generations that have
--- no search row. That last number is expected to be 0: such a piece is never cleared, and another number is a broken
--- state to be looked at before an apply. Outcome `preflight-complete`.
+-- Preflight. One statement of one snapshot, which reads ch_chunks three times (minutes on a large archive) and
+-- counts: `chunks`; `chunks.with_search_row`; `chunks.staged` (chunks of staged generations); `chunks.cleared` (no
+-- vector); `chunks.to_clear` (clearable); `chunks.published_without_search_row`, the chunks that a published
+-- generation holds and that have no search row; `chunks.without_generation` (above). The last two are expected to be
+-- 0: such chunks are never cleared, and another number is a broken state to be looked at before an apply. Outcome
+-- `preflight-complete`.
 --
 -- Apply. The generations in the order of their ids from from_generation; of each, its clearable chunks in the order of
 -- (ordinal, id), which is the order in which their publication wrote them, batch_rows a statement, each statement a
@@ -107,8 +117,17 @@
 -- The clauses of "clearable", over a row `ch` of ch_chunks.
 \set served 'EXISTS(SELECT 1 FROM ch_search_chunks sc WHERE sc.id = ch.id)'
 \set staged 'EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation = ch.generation)'
-\set published 'EXISTS(SELECT 1 FROM ch_generations g JOIN ch_sources s ON s.id = g.session_id JOIN ch_generations p ON p.id = s.published WHERE g.id = ch.generation AND (p.id = ch.generation OR (p.lineage_version IS NOT NULL AND EXISTS(SELECT 1 FROM ch_lineage_segments m WHERE m.lineage = p.lineage AND m.origin = ch.generation AND m.kind = ''piece'' AND m.since <= p.lineage_version AND (m.until IS NULL OR m.until > p.lineage_version) AND ch.ordinal >= m.lo AND ch.ordinal < m.hi))))'
-\set clearable 'ch.embedding IS NOT NULL AND NOT ' :served ' AND NOT ' :staged ' AND NOT ' :published
+-- `holding`, the CTE that every statement below begins with: the ordinals of each generation's chunks that the
+-- sources' published generations hold, (origin, lo, hi) for the ordinals [lo, hi) of the chunks of `origin`. Its two
+-- parts: the piece segments, valid at its version, of the lineage of each generation that a source's `published`
+-- names; and every ordinal that an integer can be of each such generation itself. A statement of one generation
+-- appends that generation to each part (` WHERE m.origin = $1`, ` WHERE s.published = $1`), so that it reads the
+-- segments of its own origin alone, through ch_lineage_segments (origin, ...); ch_sources, a row a source, is read
+-- once a statement.
+\set holding_segments 'SELECT m.origin, m.lo, m.hi FROM ch_sources s JOIN ch_generations p ON p.id = s.published JOIN ch_lineage_segments m ON m.lineage = p.lineage AND m.kind = ''piece'' AND m.since <= p.lineage_version AND (m.until IS NULL OR m.until > p.lineage_version)'
+\set holding_own 'SELECT s.published, -2147483648, 2147483648 FROM ch_sources s'
+\set held 'EXISTS(SELECT 1 FROM holding h WHERE h.origin = ch.generation AND ch.ordinal >= h.lo AND ch.ordinal < h.hi)'
+\set clearable 'ch.generation IS NOT NULL AND ch.embedding IS NOT NULL AND NOT ' :served ' AND NOT ' :staged ' AND NOT ' :held
 -- The loop of an apply is one statement of the session, and the preflight's count reads the whole table.
 SET statement_timeout = 0;
 SET lock_timeout = '5s';
@@ -158,20 +177,25 @@ DO $$ BEGIN RAISE EXCEPTION 'clear-unserved-vectors refused before any change: a
 
 \if :u_apply
 \else
--- The preflight: one statement, one snapshot, every row of ch_chunks read once.
-SELECT count(*) AS chunks,
-  count(*) FILTER (WHERE :served) AS with_search_row,
-  count(*) FILTER (WHERE :staged) AS staged,
-  count(*) FILTER (WHERE ch.embedding IS NULL) AS cleared,
-  count(*) FILTER (WHERE :clearable) AS to_clear,
-  count(*) FILTER (WHERE :published AND NOT :served) AS published_without_search_row
-FROM ch_chunks ch \gset u_
+-- The preflight: one statement, one snapshot. The counts that the rule decides are each a read of ch_chunks with the
+-- rule in its WHERE clause, where PostgreSQL joins `holding` to the chunks once, by their generation.
+WITH holding AS MATERIALIZED (:holding_segments UNION ALL :holding_own),
+  counted AS (SELECT count(*) AS chunks,
+      count(*) FILTER (WHERE :served) AS with_search_row,
+      count(*) FILTER (WHERE :staged) AS staged,
+      count(*) FILTER (WHERE ch.embedding IS NULL) AS cleared,
+      count(*) FILTER (WHERE ch.generation IS NULL AND ch.embedding IS NOT NULL AND NOT :served) AS without_generation
+    FROM ch_chunks ch),
+  clearable AS (SELECT count(*) AS to_clear FROM ch_chunks ch WHERE :clearable),
+  unserved AS (SELECT count(*) AS published_without_search_row FROM ch_chunks ch WHERE :held AND NOT :served)
+SELECT * FROM counted, clearable, unserved \gset u_
 \echo UNSERVED.chunks|:u_chunks
 \echo UNSERVED.chunks.with_search_row|:u_with_search_row
 \echo UNSERVED.chunks.staged|:u_staged
 \echo UNSERVED.chunks.cleared|:u_cleared
 \echo UNSERVED.chunks.to_clear|:u_to_clear
 \echo UNSERVED.chunks.published_without_search_row|:u_published_without_search_row
+\echo UNSERVED.chunks.without_generation|:u_without_generation
 \echo UNSERVED.result|preflight-complete
 \quit
 \endif
@@ -183,12 +207,16 @@ SELECT coalesce(nullif(:'max_batches', ''), 'none') AS u_max_batches \gset
 \echo UNSERVED.max_batches|:u_max_batches
 \echo UNSERVED.from_generation|:from_generation
 SET default_transaction_read_only = off;
-SELECT set_config('unserved.clearable', :'clearable', false) IS NOT NULL AND set_config('unserved.batch_rows', :'batch_rows', false) IS NOT NULL
+SELECT set_config('unserved.clearable', :'clearable', false) IS NOT NULL AND set_config('unserved.holding_segments', :'holding_segments', false) IS NOT NULL
+  AND set_config('unserved.holding_own', :'holding_own', false) IS NOT NULL AND set_config('unserved.batch_rows', :'batch_rows', false) IS NOT NULL
   AND set_config('unserved.pause_seconds', :'pause_seconds', false) IS NOT NULL AND set_config('unserved.max_batches', :'max_batches', false) IS NOT NULL
   AND set_config('unserved.from_generation', :'from_generation', false) IS NOT NULL AS u_configured \gset
 DO $$
 DECLARE
   clearable constant text := current_setting('unserved.clearable');
+  -- `holding` for the chunks of one generation ($1).
+  holding constant text := 'WITH holding AS MATERIALIZED (' || current_setting('unserved.holding_segments') || ' WHERE m.origin = $1 UNION ALL '
+    || current_setting('unserved.holding_own') || ' WHERE s.published = $1)';
   batch_rows constant integer := current_setting('unserved.batch_rows')::integer;
   pause_seconds constant double precision := current_setting('unserved.pause_seconds')::double precision;
   -- NULL: no limit.
@@ -196,13 +224,13 @@ DECLARE
   -- One statement of a generation ($1), after the chunk ($2, $3) of the statement before it (NULL: from the
   -- generation's first chunk), of at most $4 chunks: the chunks it found, the chunks it cleared, and the last chunk
   -- it found; no row when it found none.
-  clear constant text := 'WITH batch AS MATERIALIZED (SELECT ch.ctid, ch.ordinal, ch.id FROM ch_chunks ch'
+  clear constant text := holding || ', batch AS MATERIALIZED (SELECT ch.ctid, ch.ordinal, ch.id FROM ch_chunks ch'
     || ' WHERE ch.generation = $1 AND ($2::integer IS NULL OR (ch.ordinal, ch.id) > ($2, $3)) AND ' || clearable
     || ' ORDER BY ch.ordinal, ch.id LIMIT $4 FOR NO KEY UPDATE OF ch SKIP LOCKED),'
     || ' cleared AS (UPDATE ch_chunks ch SET embedding = NULL FROM batch b WHERE ch.ctid = b.ctid RETURNING 1)'
     || ' SELECT (SELECT count(*) FROM batch), (SELECT count(*) FROM cleared), b.ordinal, b.id FROM batch b ORDER BY b.ordinal DESC, b.id DESC LIMIT 1';
   -- The clearable chunks that a generation ($1) still has.
-  remaining constant text := 'SELECT count(*) FROM ch_chunks ch WHERE ch.generation = $1 AND ' || clearable;
+  remaining constant text := holding || ' SELECT count(*) FROM ch_chunks ch WHERE ch.generation = $1 AND ' || clearable;
   at_generation uuid;
   last_ordinal integer;
   last_id uuid;

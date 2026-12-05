@@ -5,9 +5,9 @@ import java.nio.file.Path
 import java.util.UUID
 import scala.concurrent.duration.*
 
-/** The operator's script `scripts/clear-unserved-vectors.sql` (vector-retention spec E2.R10 to E2.R13): the vectors of
-  * the pieces that search no longer serves, cleared on an archive that earlier releases wrote. The script runs as the
-  * operator runs it, through psql.
+/** The operator's script `scripts/clear-unserved-vectors.sql` (vector-retention spec E2.R10 to E2.R13, E2.R18): the
+  * vectors of the pieces that search no longer serves, cleared on an archive that earlier releases wrote. The script
+  * runs as the operator runs it, through psql.
   *
   * No earlier release can be run here, so what one leaves is made from this release's: publications by workers that
   * stop after their switch, and then the retirements of the release before migration 039, which deleted search rows
@@ -15,13 +15,14 @@ import scala.concurrent.duration.*
   * from the tables (VectorRetentionFixtures.clearable), and stated once more by the rows the case arranged. Each case
   * ends with the count of the chunks that break invariant I1: none.
   *
-  * Of every part of the script's "clearable" a case holds a chunk whose answer that part decides, but for three parts
-  * that decide no row of an archive: `p.lineage_version IS NOT NULL`, which `m.since <= p.lineage_version` implies;
-  * and the two joins that find the chunk's source (`g.id = ch.generation`, `s.id = g.session_id`), because a published
-  * generation holds a chunk as its own or through a segment of its lineage, and a lineage's segments name generations
-  * of the lineage's own source. Nor does a row show the cursor of a statement (`(ch.ordinal, ch.id) > …`): what a
-  * statement cleared is no longer clearable, so a statement that began at its generation's first chunk again would
-  * take the same chunks; the cursor spares it reading them. */
+  * Of every part of the script's "clearable" a case holds a chunk whose answer that part decides: for the rule that no
+  * source's published generation holds the chunk (E2.R18), the classes of VectorRetentionFixtures.ruled, in which
+  * segments and published pointers cross sources. One part of the script's text decides no chunk: the restriction of
+  * `holding` to the statement's generation in the statements of an apply (`WHERE m.origin = $1`,
+  * `WHERE s.published = $1`), whose answer `h.origin = ch.generation` gives again; it spares a statement the segments
+  * of the other generations. The cursor of a statement (`(ch.ordinal, ch.id) > …`) does decide a chunk: one that a
+  * statement passed over while it was locked is not taken again by the later statements of the run, though its lock
+  * is released meanwhile; the case of that name holds it. */
 final class ClearUnservedVectorsTest extends munit.FunSuite {
   import VectorRetentionFixtures.*
   override val munitTimeout=5.minutes
@@ -51,24 +52,10 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     val ran=psql(config,(confirmed(config)++variables)*)
     assertEquals(ran.exit,0,ran.all); ran
   }
-  private val counts=List("UNSERVED.chunks","UNSERVED.chunks.with_search_row","UNSERVED.chunks.staged","UNSERVED.chunks.cleared","UNSERVED.chunks.to_clear","UNSERVED.chunks.published_without_search_row")
+  private val counts=List("UNSERVED.chunks","UNSERVED.chunks.with_search_row","UNSERVED.chunks.staged","UNSERVED.chunks.cleared","UNSERVED.chunks.to_clear","UNSERVED.chunks.published_without_search_row",
+    "UNSERVED.chunks.without_generation")
   /** Every row version of the chunks and of the search rows: equal before and after a run that wrote nothing. */
-  private def versions(f: Archive): List[String] = f.db.transaction { c =>
-    Sql.rows(c,"SELECT concat_ws('|','chunk',id,ctid,xmin,xmax,coalesce(embedding::text,'no vector')) FROM ch_chunks ORDER BY id")(_.getString(1))++
-      Sql.rows(c,"SELECT concat_ws('|','search row',id,ctid,xmin,xmax) FROM ch_search_chunks ORDER BY id")(_.getString(1))
-  }
-  /** A publication of `owner`'s new source stopped between its chunks and its search rows: (its claim, its rows, its staged generation). */
-  private def stopped(f: Archive,owner: String): (Claim,ProblemRows,UUID) = {
-    f.archive.ingest(owner,request(steady(4),None,0))
-    val claim=ArchiveStateFixtures.claim(f.store,owner)
-    val rows=ProblemsPublication.rows(ProblemPublicationFixtures.oneProblem(claim))
-    f.store.failing(StoreFault(StoreOperation.SearchEntries(0),StorageFailureClass.DeadlineExceeded,FaultEffect.Refused,1))
-    intercept[StorageFailure](f.store.archive.publishProblems(claim,rows))
-    val staged=f.store.staged(claim.jobId).getOrElse(fail("the stopped publication staged nothing"))
-    val chunks=f.chunks(staged)
-    assert(chunks.nonEmpty && chunks.forall(row => row.vector.nonEmpty && row.searchVector.isEmpty),chunks.toString)
-    (claim,rows,staged)
-  }
+  private def versions(f: Archive): List[String] = f.versions
   /** A source whose published root replaced `replaced` (20 pieces), retired as the release before migration 039 retired
     * it: its search rows are gone and its vectors are there. */
   private def replacedBefore(f: Archive): UUID = {
@@ -103,7 +90,7 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     val fourth=f.first("a",steady(10)); drain(f.worker)
     val queued=f.published("a",fourth)
     f.republish("a",fourth,f.rootSwitching)
-    val (_,_,staged)=stopped(f,"b")
+    val (_,_,staged)=f.stopped("b")
     val fifth=f.first("a",steady(10)); drain(f.worker)
     val classic=f.published("a",fifth)
     f.db.transaction { c =>
@@ -123,15 +110,6 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     assertEquals(expected.size,120)
     expected
   }
-  /** A generation of the session, neither published nor staged and without a lineage, whose chunks at the ordinals
-    * [from, until) have vectors and no search rows, written by SQL. */
-  private def unserved(f: Archive,session: UUID,from: Int,until: Int): UUID = f.db.transaction { c =>
-    val generation=UUID.randomUUID()
-    Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id) SELECT ?,s.id,s.revision,?,'ContextAwareProblems',0,? FROM ch_sources s WHERE s.id=?",generation,f.config.profile,UUID.randomUUID(),session)
-    Sql.exec(c,"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT gen_random_uuid(),?,jsonb_build_object('text','planted '||i),to_tsvector('english','planted'),'[1,0,0]'::vector,i FROM generate_series(?,?) i",generation,from,until-1)
-    generation
-  }
-
   test("E2.R11: the preflight changes nothing and its counts are the oracle's") { archive { f =>
     val k=kept(f)
     val before=versions(f)
@@ -139,9 +117,10 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     assertEquals((ran.exit,ran.last),(0,"UNSERVED.result|preflight-complete"),ran.all)
     assertEquals((ran.value("UNSERVED.database"),ran.value("UNSERVED.role")),(OwnedDatabase.name(f.config),f.config.databaseUser))
     val rows=f.chunks; val pieces=f.db.transaction(publishedPieces)
-    val oracle=List(rows.size,rows.count(_.searchVector.nonEmpty),f.chunks(k.staged).size,rows.count(_.vector.isEmpty),toClear(f,k).size,rows.count(row => pieces(row.id) && row.searchVector.isEmpty))
+    val oracle=List(rows.size,rows.count(_.searchVector.nonEmpty),f.chunks(k.staged).size,rows.count(_.vector.isEmpty),toClear(f,k).size,rows.count(row => pieces(row.id) && row.searchVector.isEmpty),
+      rows.count(row => row.generation.isEmpty && row.vector.nonEmpty && row.searchVector.isEmpty))
     assertEquals(counts.map(ran.value),oracle.map(_.toString))
-    assertEquals(oracle.drop(3),List(10,120,3),"what the case arranged")
+    assertEquals(oracle.drop(3),List(10,120,3,0),"what the case arranged")
     assertEquals(versions(f),before)
     assertEquals(f.broken,Nil)
   }}
@@ -209,55 +188,79 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     assert(!ran.all.contains("finding"),ran.all)
     assertEquals(relations(),objects)
     val after=psql(f.config)
-    assertEquals((after.exit,counts.drop(3).map(after.value)),(0,List("130","0","3")),after.all)
+    assertEquals((after.exit,counts.drop(3).map(after.value)),(0,List("130","0","3","0")),after.all)
     assertEquals(f.broken,Nil)
   }}
-  test("E2.R10: the fourth clause is the rule by which search and a view take the pieces of a generation (GenerationRows.piece): of each of its parts a chunk whose answer that part decides, in a lineage whose published generation is not its latest version") { archive { f =>
-    val first=f.first("a",steady(3)); val second=f.first("a",steady(3)); drain(f.worker)
-    // Chunks that have vectors and no search rows, in generations that are not staged: clause 4 alone decides each.
-    val (a,b,c)=(unserved(f,first,0,60),unserved(f,first,60,70),unserved(f,first,70,80))
-    val earlier=unserved(f,first,10,20); val plain=unserved(f,second,0,5)
-    f.db.transaction { conn =>
-      // A lineage of three versions a, b and c whose second is its source's published generation: a state no release
-      // produces (a published generation is its lineage's latest version), and the one in which every part of the rule
-      // has a segment that it alone decides. `earlier` is the one version of a lineage the source had before, `plain`
-      // the published generation of the other source, which has no lineage.
-      List(a -> 0,b -> 1,c -> 2).foreach((generation,version) => assertEquals(Sql.exec(conn,"UPDATE ch_generations SET lineage=?,lineage_version=? WHERE id=?",a,version,generation),1))
-      assertEquals(Sql.exec(conn,"UPDATE ch_generations SET lineage=id,lineage_version=0 WHERE id=?",earlier),1)
-      def segment(lineage: UUID,origin: UUID,kind: String,since: Int,until: Int,lo: Int,hi: Int): Unit =
-        Sql.exec(conn,"INSERT INTO ch_lineage_segments(lineage,origin,kind,since,until,lo_major,lo,hi_major,hi) VALUES(?,?,?,?,NULLIF(?,-1),0,?,0,?)",lineage,origin,kind,since,until,lo.toLong,hi.toLong)
-      val open= -1
-      segment(a,a,"piece",0,1,0,10); segment(a,a,"piece",0,open,10,20); segment(a,a,"piece",0,2,20,30); segment(a,a,"piece",2,open,30,40)
-      segment(a,a,"span",0,open,40,50); segment(a,a,"piece",1,open,50,55); segment(a,b,"piece",1,open,60,70); segment(a,c,"piece",2,open,70,80)
-      segment(earlier,earlier,"piece",0,open,10,20)
-      assertEquals(Sql.exec(conn,"UPDATE ch_sources SET published=? WHERE id=?",b,first),1)
-      assertEquals(Sql.exec(conn,"UPDATE ch_sources SET published=? WHERE id=?",plain,second),1)
-    }
-    // The planted chunks by what the rule says of them at version 1 of the lineage: (the chunks, whether they are pieces).
-    val classes=List(
-      ("in a segment that the published version closed",a,0 until 10,false),("in an open segment",a,10 until 20,true),
-      ("in a segment that a later version closed",a,20 until 30,true),("in a segment of a later version",a,30 until 40,false),
-      ("in a segment that is not of pieces",a,40 until 50,false),("in a segment that begins with the published version",a,50 until 55,true),
-      ("in no segment, above every one of its origin",a,55 until 60,false),("the published version's own",b,60 until 70,true),
-      ("a later version's own",c,70 until 80,false),("of another lineage of the source, at ordinals that the published lineage holds of another origin",earlier,10 until 20,false),
-      ("of a published generation without a lineage",plain,0 until 5,true))
-    def rows(generation: UUID,ordinals: Range): List[Stored] = f.chunks(generation).filter(row => ordinals.contains(row.ordinal))
-    classes.foreach((what,generation,ordinals,_) => assertEquals(rows(generation,ordinals).size,ordinals.size,what))
-    val pieces=classes.filter(_._4).flatMap((_,generation,ordinals,_) => rows(generation,ordinals)).map(_.id).toSet
-    val expected=classes.filterNot(_._4).flatMap((_,generation,ordinals,_) => rows(generation,ordinals)).map(_.id).toSet
-    assertEquals((pieces.size,expected.size),(40,55))
-    // What a view of each published generation reads says the same.
-    assertEquals(f.db.transaction(publishedPieces),pieces)
+  test("E2.R10, E2.R18: clearable is the rule of an erasure: of each part of it a class of chunks whose answer that part decides, with segments and published pointers that cross sources and a staged generation; the preflight's counts and the chunks that an apply clears are those that the invariant's helper computes from what the published generations hold") { archive { f =>
+    val classes=ruled(f,served=false)
+    val (_,_,staged)=f.stopped("b")
+    def of(found: Ruled): List[Stored] = f.chunks(found.generation).filter(row => found.ordinals.contains(row.ordinal))
+    val held=classes.filter(_.held).flatMap(of).map(_.id).toSet
+    val expected=classes.filterNot(_.held).flatMap(of).map(_.id).toSet
+    assertEquals((held.size,expected.size),(58,67))
+    // What a view of each published generation reads, and each one's own chunks, say the same.
+    assertEquals(f.db.transaction(publishedPieces),held)
     assertEquals(f.db.transaction(clearable).map(_.id).toSet,expected)
     val before=f.chunks
+    // The three sources' first generations, which nothing publishes now, have their search rows: nine chunks.
     val preflight=psql(f.config)
-    assertEquals((preflight.exit,counts.map(preflight.value)),(0,List(before.size,6,0,0,55,40).map(_.toString)),preflight.all)
+    assertEquals((preflight.exit,counts.map(preflight.value)),(0,List(before.size,9,f.chunks(staged).size,0,67,58,0).map(_.toString)),preflight.all)
     val ran=applied(f.config)
-    assertEquals((ran.last,ran.value("UNSERVED.cleared"),ran.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","55","0"),ran.all)
+    assertEquals((ran.last,ran.value("UNSERVED.cleared"),ran.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","67","0"),ran.all)
     assertEquals(f.chunks,before.map(row => if(expected(row.id)) row.unserved else row))
-    classes.foreach((what,generation,ordinals,piece) => assert(rows(generation,ordinals).forall(_.vector.nonEmpty==piece),what))
+    classes.foreach(found => assert(of(found).forall(_.vector.nonEmpty==found.held),found.what))
     val after=psql(f.config)
-    assertEquals((after.exit,counts.drop(3).map(after.value)),(0,List("55","0","40")),after.all)
+    assertEquals((after.exit,counts.drop(3).map(after.value)),(0,List("67","0","58","0")),after.all)
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R18: the first state of the review: chunks of a replaced generation, their search rows gone, that another source's published generation holds through an open piece segment are not counted as to clear, and are counted as held without a search row; an apply clears the generation's other chunks and none of them") { archive { f =>
+    val replaced=replacedBefore(f)
+    val other=f.first("a",steady(3)); drain(f.worker)
+    val holder=f.published("a",other)
+    assertEquals(f.db.transaction(c => Sql.one(c,"SELECT concat_ws('|',lineage,lineage_version) FROM ch_generations WHERE id=?",holder)(_.getString(1))),Some(s"$holder|0"))
+    f.segment(holder,replaced,"piece",0,None,1,4)
+    val before=f.chunks
+    val held=f.chunks(replaced).filter(row => row.ordinal>=1 && row.ordinal<4).map(_.id).toSet
+    assertEquals(held.size,3)
+    assertEquals(f.db.transaction(clearable).map(_.id).toSet,f.chunks(replaced).map(_.id).toSet--held)
+    val preflight=psql(f.config)
+    assertEquals((preflight.exit,counts.drop(4).map(preflight.value)),(0,List("17","3","0")),preflight.all)
+    val ran=applied(f.config)
+    assertEquals((ran.last,ran.value("UNSERVED.cleared"),ran.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","17","0"),ran.all)
+    assertEquals(f.chunks,before.map(row => if(row.generation.contains(replaced) && !held(row.id)) row.unserved else row))
+    val after=psql(f.config)
+    assertEquals((after.exit,counts.drop(4).map(after.value)),(0,List("0","3","0")),after.all)
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R11, E2.R18: a chunk without a generation is never cleared and never counted as to clear: the preflight counts those that have a vector and no search row in a line of their own, and an apply changes neither them nor that line") { archive { f =>
+    val replaced=replacedBefore(f)
+    // Chunks that no generation labels, by SQL (the column admits NULL, and no writer of the server leaves one): two
+    // with a vector and no search row, one with a vector and a search row, one without a vector.
+    val planted=f.db.transaction { c =>
+      def chunk(vector: String): UUID = {
+        val id=UUID.randomUUID()
+        assertEquals(Sql.exec(c,s"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) VALUES(?,NULL,jsonb_build_object('text','planted','summary','planted summary','tags',jsonb_build_array('planted')),to_tsvector('english','planted'),$vector,0)",id),1)
+        id
+      }
+      val ids=List(chunk("'[1,0,0]'::vector"),chunk("'[1,0.5,0]'::vector"),chunk("'[1,0,0.5]'::vector"),chunk("NULL"))
+      assertEquals(Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,g.id,g.session_id,g.revision,g.profile,ch.document,ch.embedding,0 FROM ch_chunks ch,ch_generations g WHERE ch.id=? AND g.id=?",ids(2),replaced),1)
+      ids
+    }
+    val before=f.chunks
+    assertEquals(before.filter(row => planted.contains(row.id)).map(row => (row.generation,row.vector.nonEmpty,row.searchVector.nonEmpty)).sortBy(found => (found._2,found._3)),
+      List((None,false,false),(None,true,false),(None,true,false),(None,true,true)))
+    assertEquals(f.db.transaction(clearable).map(_.id).toSet,f.chunks(replaced).map(_.id).toSet)
+    val rows=versions(f).filter(line => planted.exists(id => line.contains(id.toString)))
+    assertEquals(rows.size,5)
+    val preflight=psql(f.config)
+    // The published root's 20 search rows and the planted one; the planted chunk without a vector.
+    assertEquals((preflight.exit,counts.map(preflight.value)),(0,List(before.size,21,0,1,20,0,2).map(_.toString)),preflight.all)
+    val ran=applied(f.config)
+    assertEquals((ran.last,ran.value("UNSERVED.cleared"),ran.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","20","0"),ran.all)
+    assertEquals(f.chunks,before.map(row => if(row.generation.contains(replaced)) row.unserved else row))
+    assertEquals(versions(f).filter(line => planted.exists(id => line.contains(id.toString))),rows)
+    val after=psql(f.config)
+    assertEquals((after.exit,counts.drop(3).map(after.value)),(0,List("21","0","0","2")),after.all)
     assertEquals(f.broken,Nil)
   }}
   test("E2.R11, E2.R12: a chunk whose row another transaction holds locked is passed over without a wait, the outcome is incomplete, and the next run clears it") { archive { f =>
@@ -276,6 +279,31 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     val again=applied(f.config)
     assertEquals((again.last,again.value("UNSERVED.cleared"),again.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","1","0"),again.all)
     assertEquals(f.chunks,before.map(row => if(expected(row.id)) row.unserved else row))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R11: a chunk that a statement passed over while it was locked is not taken again by the later statements of the run, though its lock is released meanwhile: the run ends incomplete, and the next run clears the chunk") { archive { f =>
+    val replaced=replacedBefore(f)
+    val before=f.chunks(replaced)
+    val first=before.head
+    OwnedDatabase.connected(f.config) { holder =>
+      holder.setAutoCommit(false)
+      assertEquals(Sql.one(holder,"SELECT 1 FROM ch_chunks WHERE id=? FOR UPDATE",first.id)(_.getInt(1)),Some(1))
+      // Statements of eight chunks with a wait after each: the first passes over the generation's first chunk, which
+      // is held, and takes the eight after it; the chunk is let go during the wait that follows.
+      val (_,run)=UploadHooks.started("clear-unserved-vectors")(applied(f.config,"batch_rows"->"8","pause_seconds"->"2"))
+      // Until the generation's first statement has committed; the bound is the child's own, which only stops a hung one.
+      val deadline=System.nanoTime()+childLimit.toNanos
+      while(f.chunks(replaced).count(_.vector.isEmpty)<8 && !run.isDone && System.nanoTime()<deadline) Thread.sleep(5)
+      assertEquals((f.chunks(replaced).count(_.vector.isEmpty),f.chunks(replaced).head),(8,first),"the generation's first statement took the eight chunks after the held one")
+      holder.rollback()
+      val ran=try run.get(childLimit.toSeconds,java.util.concurrent.TimeUnit.SECONDS) catch { case failed: java.util.concurrent.ExecutionException => throw failed.getCause }
+      assertEquals((ran.last,ran.value("UNSERVED.cleared"),ran.value("UNSERVED.passed_over")),("UNSERVED.result|incomplete","19","1"),ran.all)
+      assertEquals(ran.batches.filter(_._2==replaced).map(_._3),List(8,8,3))
+    }
+    assertEquals(f.chunks(replaced),before.map(row => if(row.id==first.id) row else row.unserved))
+    val again=applied(f.config)
+    assertEquals((again.last,again.value("UNSERVED.cleared"),again.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","1","0"),again.all)
+    assertEquals(f.chunks(replaced),before.map(_.unserved))
     assertEquals(f.broken,Nil)
   }}
   test("E2.R11: runs of max_batches 1 with from_generation clear together what one run clears") { archive { f =>
@@ -333,7 +361,7 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     assertEquals(f.broken,Nil)
   }}
   test("E2.R12: a publication stopped between its chunks and its search rows is left whole by a run of the script, and resumed it publishes; a later run clears nothing of it") { archive { f =>
-    val (claim,rows,staged)=stopped(f,"b")
+    val (claim,rows,staged)=f.stopped("b")
     val before=f.chunks(staged)
     val ran=applied(f.config)
     assertEquals((ran.last,ran.value("UNSERVED.cleared")),("UNSERVED.result|cleared","0"),ran.all)

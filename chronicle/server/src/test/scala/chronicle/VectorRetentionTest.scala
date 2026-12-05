@@ -15,9 +15,11 @@ import ProblemPassages.{Decision,Part,Point}
 /** What the suites of the vector retention (docs/drafts/20261205-0100-chronicle-vector-retention-spec.md, section 4)
   * arrange and read alike: sources whose every message is a piece, the worker's scripted models, the chunks as the tables
   * hold them, and the two readings of the tables that the suites hold the server and the operator's script against: the
-  * chunks that break invariant I1, and the chunks that are clearable. Both are computed here from what a view of each
-  * published generation reads (GenerationRows.members), not by the statements under test. */
+  * chunks that break invariant I1, and the chunks that are clearable. Both are computed here from what the sources'
+  * published generations hold (`publishedPieces`: what a view of each reads, GenerationRows.members, and each one's own
+  * chunks), reached from the sources' `published` pointers alone, not by the statements under test. */
 private[chronicle] object VectorRetentionFixtures {
+  import munit.Assertions.{assert,assertEquals,fail,intercept}
   def message(id: String,position: Int,text: String): Message = Message(id,None,"user",text,None,position)
   def request(values: List[Message],source: Option[SourceIdentity],revision: Int): IngestRequest = {
     val raw=values.map(m => Json.obj("id"->Json.fromString(m.id),"text"->Json.fromString(m.text)).noSpaces+"\n").mkString
@@ -59,34 +61,39 @@ private[chronicle] object VectorRetentionFixtures {
 
   /** A chunk as the tables hold it: its vector as text (None: no vector), and the vector of its search row (None: no
     * search row). */
-  final case class Stored(id: UUID,generation: UUID,ordinal: Int,value: String,document: String,vector: Option[String],searchVector: Option[String]) {
+  final case class Stored(id: UUID,generation: Option[UUID],ordinal: Int,value: String,document: String,vector: Option[String],searchVector: Option[String]) {
     /** The chunk once search no longer serves it: its text as it was, no search row, no vector. */
     def unserved: Stored = copy(vector=None,searchVector=None)
     def served: Boolean = vector.nonEmpty && searchVector==vector
   }
   private val stored="SELECT ch.id,ch.generation,ch.ordinal,ch.value::text,ch.document::text,ch.embedding::text,s.embedding::text FROM ch_chunks ch LEFT JOIN ch_search_chunks s ON s.id=ch.id"
-  private def read(r: java.sql.ResultSet): Stored = Stored(uuid(r,1),uuid(r,2),r.getInt(3),r.getString(4),r.getString(5),Option(r.getString(6)),Option(r.getString(7)))
+  private def read(r: java.sql.ResultSet): Stored = Stored(uuid(r,1),Option(uuid(r,2)),r.getInt(3),r.getString(4),r.getString(5),Option(r.getString(6)),Option(r.getString(7)))
   /** Every chunk, by generation, ordinal and id. */
   def chunks(c: Connection): List[Stored] = Sql.rows(c,s"$stored ORDER BY ch.generation,ch.ordinal,ch.id")(read)
   /** The chunks labelled with the generation, by ordinal and id. */
   def chunks(c: Connection,generation: UUID): List[Stored] = Sql.rows(c,s"$stored WHERE ch.generation=? ORDER BY ch.ordinal,ch.id",generation)(read)
-  /** The ids of the chunks that the sources' published generations hold as their pieces: what a view of each reads. */
+  /** The ids of the chunks that the sources' published generations hold (vector-retention spec E2.R18): for every
+    * `published` pointer of a source, whichever source's generation it names, what a view of that generation reads as
+    * its pieces (the chunks of the origins of its valid piece segments, whichever source they are of), and the
+    * generation's own chunks. */
   def publishedPieces(c: Connection): Set[UUID] = Sql.rows(c,"SELECT published FROM ch_sources WHERE published IS NOT NULL ORDER BY id")(uuid(_,1)).flatMap { generation =>
-    Sql.rows(c,s"SELECT ch.id FROM (${GenerationRows.members(GenerationRows.Kind.Piece)}) m JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=m.lo AND ch.ordinal<m.hi",generation)(uuid(_,1))
+    Sql.rows(c,s"SELECT ch.id FROM (${GenerationRows.members(GenerationRows.Kind.Piece)}) m JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=m.lo AND ch.ordinal<m.hi",generation)(uuid(_,1))++
+      Sql.rows(c,"SELECT id FROM ch_chunks WHERE generation=?",generation)(uuid(_,1))
   }.toSet
   def stagedGenerations(c: Connection): Set[UUID] = Sql.rows(c,"SELECT generation FROM ch_staged_generations")(uuid(_,1)).toSet
   /** Invariant I1 (vector-retention spec E2.R3): a chunk has a vector when it has a search row, or its generation is
-    * staged, or it is a piece of its source's published generation. The chunks that break it. */
+    * staged, or a source's published generation holds it. The chunks that break it. */
   def broken(c: Connection): List[UUID] = {
     val pieces=publishedPieces(c); val staged=stagedGenerations(c)
-    Sql.rows(c,"SELECT ch.id,ch.generation,EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id) FROM ch_chunks ch WHERE ch.embedding IS NULL ORDER BY ch.id")(r => (uuid(r,1),uuid(r,2),r.getBoolean(3)))
-      .collect { case (id,generation,served) if served || staged(generation) || pieces(id) => id }
+    Sql.rows(c,"SELECT ch.id,ch.generation,EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id) FROM ch_chunks ch WHERE ch.embedding IS NULL ORDER BY ch.id")(r => (uuid(r,1),Option(uuid(r,2)),r.getBoolean(3)))
+      .collect { case (id,generation,served) if served || generation.exists(staged) || pieces(id) => id }
   }
-  /** The clearable chunks (vector-retention spec E2.R10): those that have a vector and no search row, whose generation is
-    * not staged, and that are no piece of a published generation. */
+  /** The clearable chunks (vector-retention spec E2.R10): those of a generation that have a vector and no search row,
+    * whose generation is not staged, and that no source's published generation holds. A chunk without a generation is
+    * never clearable. */
   def clearable(c: Connection): List[Stored] = {
     val pieces=publishedPieces(c); val staged=stagedGenerations(c)
-    chunks(c).filter(row => row.vector.nonEmpty && row.searchVector.isEmpty && !staged(row.generation) && !pieces(row.id))
+    chunks(c).filter(row => row.vector.nonEmpty && row.searchVector.isEmpty && row.generation.exists(generation => !staged(generation)) && !pieces(row.id))
   }
   /** The statement with which the release before migration 039 wrote the search rows of a staged generation's chunks
     * (PassageStorage.writeSearchRows at ba396b417; this release has it unchanged). */
@@ -128,6 +135,11 @@ private[chronicle] object VectorRetentionFixtures {
     /** The same two for publications that are roots. */
     val rootWorker: Worker = ModelFixtures.worker(new PostgresArchive(db,full),annotator,vectors,full,logstage.IzLogger())
     val rootSwitching: Worker = ModelFixtures.worker(stopped(new PostgresArchive(db,full)),annotator,vectors,full,logstage.IzLogger())
+    /** What the passes of the case say of the retirements that they leave queued: the maintenance's retirement and the
+      * retirement of `rootLogging`'s archive write here. */
+    val log=new WorkerLog
+    /** A worker of roots, as the server wires its archive: the archive's retirement has the process's log. */
+    val rootLogging: Worker = ModelFixtures.worker(new PostgresArchive(db,full,RevisionLayoutPolicy.production,log.logger),annotator,vectors,full,logstage.IzLogger())
     /** A worker over `archive` with this case's models. */
     def workerOver(archive: SessionArchive): Worker = ModelFixtures.worker(archive,annotator,vectors,config,logstage.IzLogger())
     def first(owner: String,values: List[Message]): UUID = archive.ingest(owner,request(values,None,0)).sessionId
@@ -141,8 +153,12 @@ private[chronicle] object VectorRetentionFixtures {
     def republish(owner: String,session: UUID,worker: Worker): UUID = { archive.retry(owner,job(session)); drain(worker); published(owner,session) }
     def chunks(generation: UUID): List[Stored] = db.transaction(VectorRetentionFixtures.chunks(_,generation))
     def chunks: List[Stored] = db.transaction(VectorRetentionFixtures.chunks(_))
-    /** The maintenance's retirement, as a pass runs it. */
-    def retire(): Unit = store.maintenance.retire.unsafeRunSync()
+    /** The maintenance's retirement, as a pass runs it; as the server wires it, on the view of long background work. */
+    def retire(): Unit = maintenance.retire.unsafeRunSync()
+    private val maintenance=new PostgresMaintenance(db.maintenance,log.logger)
+    /** The lines with which the passes named the retirements that they left queued for chunks that a staged or a
+      * published generation holds (PassageStorage.Kept.warning), in the order in which they were written. */
+    def warnings: List[String] = log.lines.filter(_.startsWith("search row retirement left queued"))
     /** The queued retirements: generations (with whether a rebuild asked for their rows), lineages, ranges. */
     def queued: (List[(UUID,Boolean)],List[UUID],List[(UUID,Int,Int)]) = db.transaction { c =>
       (Sql.rows(c,"SELECT generation,payload FROM ch_generation_retirements ORDER BY generation")(r => (uuid(r,1),r.getBoolean(2))),
@@ -151,6 +167,39 @@ private[chronicle] object VectorRetentionFixtures {
     }
     val nothingQueued: (List[(UUID,Boolean)],List[UUID],List[(UUID,Int,Int)]) = (Nil,Nil,Nil)
     def broken: List[UUID] = db.transaction(VectorRetentionFixtures.broken)
+    /** Every row version of the chunks and of the search rows: equal before and after what locked and wrote none. */
+    def versions: List[String] = db.transaction { c =>
+      Sql.rows(c,"SELECT concat_ws('|','chunk',id,ctid,xmin,xmax,coalesce(embedding::text,'no vector')) FROM ch_chunks ORDER BY id")(_.getString(1))++
+        Sql.rows(c,"SELECT concat_ws('|','search row',id,ctid,xmin,xmax) FROM ch_search_chunks ORDER BY id")(_.getString(1))
+    }
+    /** A generation of the session that is neither published nor staged and has no lineage, written by SQL: chunks at
+      * `ordinals` with vectors, with their search rows if `served` (what a switch leaves of the generation it
+      * replaced), without them otherwise (what the retirement of the release before migration 039 left of one). */
+    def origin(session: UUID,ordinals: Range,served: Boolean): UUID = db.transaction { c =>
+      val generation=UUID.randomUUID()
+      Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id) SELECT ?,s.id,s.revision,?,'ContextAwareProblems',0,? FROM ch_sources s WHERE s.id=?",generation,config.profile,UUID.randomUUID(),session)
+      Sql.exec(c,"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT gen_random_uuid(),?,jsonb_build_object('text','planted '||i,'summary','planted summary','tags',jsonb_build_array('planted')),to_tsvector('english','planted'),('[1,'||(i%97)/100.0||',0]')::vector,i FROM generate_series(?,?) i",generation,ordinals.start,ordinals.end-1)
+      if(served) PassageStorage.writeSearchRows(c,generation,ordinals.start,ordinals.end)
+      generation
+    }
+    /** A segment row of `lineage` that holds the rows of `kind` of `origin` at [lo, hi) from version `since` until
+      * version `until` (None: open). */
+    def segment(lineage: UUID,origin: UUID,kind: String,since: Int,until: Option[Int],lo: Int,hi: Int): Unit = db.transaction { c =>
+      assertEquals(Sql.exec(c,"INSERT INTO ch_lineage_segments(lineage,origin,kind,since,until,lo_major,lo,hi_major,hi) VALUES(?,?,?,?,NULLIF(?,-1),0,?,0,?)",lineage,origin,kind,since,until.getOrElse(-1),lo.toLong,hi.toLong),1)
+    }
+    /** A publication of `owner`'s new source stopped between its chunks and its search rows: (its claim, its rows, its
+      * staged generation, whose chunks have vectors and no search rows). */
+    def stopped(owner: String): (Claim,ProblemRows,UUID) = {
+      archive.ingest(owner,request(steady(4),None,0))
+      val claim=ArchiveStateFixtures.claim(store,owner)
+      val rows=ProblemsPublication.rows(ProblemPublicationFixtures.oneProblem(claim))
+      store.failing(StoreFault(StoreOperation.SearchEntries(0),StorageFailureClass.DeadlineExceeded,FaultEffect.Refused,1))
+      intercept[StorageFailure](store.archive.publishProblems(claim,rows))
+      val staged=store.staged(claim.jobId).getOrElse(fail("the stopped publication staged nothing"))
+      val written=chunks(staged)
+      assert(written.nonEmpty && written.forall(row => row.vector.nonEmpty && row.searchVector.isEmpty),written.toString)
+      (claim,rows,staged)
+    }
     /** A generation of the session that is neither published nor staged, with chunks numbered [from, until) (their ids
       * `planted`, their ordinals their numbers) and their search rows, written by this release's own statement: what a
       * switch leaves of the generation it replaced. */
@@ -165,6 +214,65 @@ private[chronicle] object VectorRetentionFixtures {
     }
   }
   def archive(run: Archive => Unit): Unit = PostgresAdapter.database(Fixtures.config())(store => run(new Archive(store)))
+
+  /** The line with which a pass names a retirement that it left queued (PassageStorage.Kept.warning): of a
+    * generation, or of a range of an origin's pieces. */
+  def leftQueued(generation: UUID,chunks: Int): String =
+    s"search row retirement left queued: it names chunks that a staged or a published generation holds generation=$generation chunks=$chunks"
+  def leftQueued(origin: UUID,lo: Int,hi: Int,chunks: Int): String =
+    s"search row retirement left queued: it names chunks that a staged or a published generation holds origin=$origin pieceLo=$lo pieceHi=$hi chunks=$chunks"
+
+  /** The chunks of `generation` at `ordinals`, and whether a source's published generation holds them (vector-retention
+    * spec E2.R18). */
+  final case class Ruled(what: String,generation: UUID,ordinals: Range,held: Boolean)
+  /** Three sources of owner `a` and, planted by SQL, generations whose chunks have vectors (and their search rows, if
+    * `served`): of each part of the second clause of the rule of an erasure (vector-retention spec E2.R18) a class of
+    * chunks whose answer that part decides. None of the generations is staged.
+    *  - A lineage of three versions `a`, `b` and `c` of the first source, whose second is that source's published
+    *    generation: a state no release produces (a published generation is its lineage's latest version), and the one
+    *    in which each condition on a segment has a segment that it alone decides.
+    *  - `earlier`: the one version of another lineage of the first source, which no source publishes.
+    *  - `plain`: the published generation of the second source, which has no lineage and holds its own chunks.
+    *  - `foreign`: a generation of the second source, of which the first source's published lineage holds a range. The
+    *    origin of a segment and the generation that holds it are of two sources (the first state of the review).
+    *  - `borrowed`: a generation of the first source that the third source's `published` names, so the source that
+    *    publishes a generation is not the generation's own; no segment names it as origin, and it holds its own chunks.
+    *    `lent`: a generation of the second source of which `borrowed`'s lineage holds a range.
+    * No writer of the server produces the last two; the schema admits them (a segment names any two generations, and
+    * `ch_sources.published` has no foreign key), and a reader follows them. The classes cover every planted chunk. */
+  def ruled(f: Archive,served: Boolean): List[Ruled] = {
+    val first=f.first("a",steady(3)); val second=f.first("a",steady(3)); val third=f.first("a",steady(3)); drain(f.worker)
+    val (a,b,c)=(f.origin(first,0 until 60,served),f.origin(first,60 until 70,served),f.origin(first,70 until 80,served))
+    val earlier=f.origin(first,10 until 20,served); val plain=f.origin(second,0 until 5,served)
+    val foreign=f.origin(second,0 until 10,served); val borrowed=f.origin(first,0 until 10,served); val lent=f.origin(second,0 until 10,served)
+    f.db.transaction { conn =>
+      List(a -> 0,b -> 1,c -> 2).foreach((generation,version) => assertEquals(Sql.exec(conn,"UPDATE ch_generations SET lineage=?,lineage_version=? WHERE id=?",a,version,generation),1))
+      List(earlier,borrowed).foreach(root => assertEquals(Sql.exec(conn,"UPDATE ch_generations SET lineage=id,lineage_version=0 WHERE id=?",root),1))
+      List(first -> b,second -> plain,third -> borrowed).foreach((source,generation) => assertEquals(Sql.exec(conn,"UPDATE ch_sources SET published=? WHERE id=?",generation,source),1))
+    }
+    val open=Option.empty[Int]
+    f.segment(a,a,"piece",0,Some(1),0,10); f.segment(a,a,"piece",0,open,10,20); f.segment(a,a,"piece",0,Some(2),20,30); f.segment(a,a,"piece",2,open,30,40)
+    f.segment(a,a,"span",0,open,40,50); f.segment(a,a,"piece",1,open,50,55); f.segment(a,b,"piece",1,open,60,70); f.segment(a,c,"piece",2,open,70,80)
+    f.segment(earlier,earlier,"piece",0,open,10,20); f.segment(a,foreign,"piece",0,open,0,4); f.segment(borrowed,lent,"piece",0,open,2,6)
+    // What the rule says of each class at version 1 of the lineage of `a`, which the first source publishes.
+    val classes=List(
+      Ruled("in a segment that the published version closed",a,0 until 10,false),Ruled("in an open segment",a,10 until 20,true),
+      Ruled("in a segment that a later version closed",a,20 until 30,true),Ruled("in a segment of a later version",a,30 until 40,false),
+      Ruled("in a segment that is not of pieces",a,40 until 50,false),Ruled("in a segment that begins with the published version",a,50 until 55,true),
+      Ruled("in no segment, above every one of its origin",a,55 until 60,false),Ruled("the published version's own",b,60 until 70,true),
+      Ruled("a later version's own",c,70 until 80,false),
+      Ruled("of another lineage of the source, at ordinals that the published lineage holds of another origin",earlier,10 until 20,false),
+      Ruled("of a published generation without a lineage",plain,0 until 5,true),
+      Ruled("of another source's generation, in a segment of the published lineage",foreign,0 until 4,true),
+      Ruled("of another source's generation, above that segment",foreign,4 until 10,false),
+      Ruled("of a generation that another source publishes, in no segment",borrowed,0 until 10,true),
+      Ruled("below the segment of the lineage of a generation that another source publishes",lent,0 until 2,false),
+      Ruled("in the segment of the lineage of a generation that another source publishes",lent,2 until 6,true),
+      Ruled("above that segment",lent,6 until 10,false))
+    classes.foreach(found => assertEquals(f.chunks(found.generation).count(row => found.ordinals.contains(row.ordinal)),found.ordinals.size,found.what))
+    assertEquals(classes.map(_.ordinals.size).sum,List(a,b,c,earlier,plain,foreign,borrowed,lent).map(f.chunks(_).size).sum,"every planted chunk is in a class")
+    classes
+  }
 }
 
 /** A piece that search no longer serves keeps its text and loses its vector (vector-retention spec, section 4; migration
@@ -302,14 +410,14 @@ final class VectorRetentionTest extends munit.FunSuite {
     val before=f.chunks(old)
     assert(before.size==bound+1 && before.forall(_.served))
     val first=f.db.transaction(PassageStorage.retireStep(_,old,PassageStorage.Retirement.start))
-    assertEquals(first,Some(PassageStorage.Retirement(planted(bound),false)))
+    assertEquals(first,PassageStorage.Step(Some(PassageStorage.Retirement(planted(bound),false)),None))
     assertEquals(f.chunks(old),before.map(row => if(row.id==planted(bound+1)) row else row.unserved))
     assertEquals(f.broken,Nil)
-    val second=f.db.transaction(PassageStorage.retireStep(_,old,first.get))
-    assertEquals(second,Some(PassageStorage.Retirement(planted(bound+1),false)))
+    val second=f.db.transaction(PassageStorage.retireStep(_,old,first.next.get))
+    assertEquals(second,PassageStorage.Step(Some(PassageStorage.Retirement(planted(bound+1),false)),None))
     assertEquals(f.chunks(old),before.map(_.unserved))
     assertEquals(f.queued._1,List((old,false)))
-    assertEquals(f.db.transaction(PassageStorage.retireStep(_,old,second.get)),None)
+    assertEquals(f.db.transaction(PassageStorage.retireStep(_,old,second.next.get)),PassageStorage.Step(Option.empty[PassageStorage.Retirement],None))
     assertEquals(f.queued,f.nothingQueued)
     assertEquals(f.broken,Nil)
   }}
@@ -320,11 +428,11 @@ final class VectorRetentionTest extends munit.FunSuite {
     f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_search_retirements(session_id,origin,piece_lo,piece_hi) VALUES(?,?,0,?)",session,origin,bound+1))
     val before=f.chunks(origin)
     val first=f.db.transaction(PassageStorage.retireRangeStep(_,origin,0))
-    assertEquals(first,Some(bound))
+    assertEquals(first,PassageStorage.Step(Some(bound),None))
     assertEquals(f.chunks(origin),before.map(row => if(row.ordinal>=bound) row else row.unserved))
     assertEquals(f.queued._3,List((origin,bound,bound+1)))
     assertEquals(f.broken,Nil)
-    assertEquals(f.db.transaction(PassageStorage.retireRangeStep(_,origin,bound)),None)
+    assertEquals(f.db.transaction(PassageStorage.retireRangeStep(_,origin,bound)),PassageStorage.Step(Option.empty[Int],None))
     assertEquals(f.chunks(origin),before.map(row => if(row.ordinal>bound) row else row.unserved))
     assertEquals(f.queued,f.nothingQueued)
     assertEquals(f.broken,Nil)
@@ -337,7 +445,7 @@ final class VectorRetentionTest extends munit.FunSuite {
     val old=f.plant(session,1,bound+8)
     f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_generation_retirements(generation,payload) VALUES(?,false)",old))
     val before=f.chunks(old)
-    assert(f.db.transaction(PassageStorage.retireStep(_,old,PassageStorage.Retirement.start)).nonEmpty)
+    assert(f.db.transaction(PassageStorage.retireStep(_,old,PassageStorage.Retirement.start)).next.nonEmpty)
     assertEquals(f.chunks(old),before.map(row => if(row.ordinal>bound) row else row.unserved))
     assertEquals((f.queued._1,f.broken),(List((old,false)),Nil))
     f.retire()
@@ -468,7 +576,7 @@ final class VectorRetentionTest extends munit.FunSuite {
     val (session,generation,before)=replaced(f,12)
     val purge=f.db.transaction { unit =>
       // A unit's statements in a transaction that the case keeps open: the lock of the retirement's row, then the statement of E2.R6.
-      assert(PassageStorage.retireStep(unit,generation,PassageStorage.Retirement.start).nonEmpty,"the unit took the generation's chunks")
+      assert(PassageStorage.retireStep(unit,generation,PassageStorage.Retirement.start).next.nonEmpty,"the unit took the generation's chunks")
       assertEquals(VectorRetentionFixtures.chunks(unit,generation),before.map(_.unserved))
       val (_,purging)=UploadHooks.started("vector-retention-purge")(f.store.purge(session))
       assert(UploadHooks.await(waiting(f,"DELETE FROM ch_chunks%") || purging.isDone) && !purging.isDone,"the purge does not wait for the unit")
@@ -494,6 +602,7 @@ final class VectorRetentionTest extends munit.FunSuite {
     f.retire()
     assertEquals(f.chunks(generation),before.map(_.unserved))
     assertEquals(f.queued,f.nothingQueued)
+    assertEquals(f.warnings,Nil,"a chunk passed over for a lock is no fault of its retirement")
     assertEquals(f.broken,Nil)
   }}
   test("E2.R17: a chunk whose search row another transaction holds is passed over and taken by the next call: it keeps its search row and its vector meanwhile") { archive { f =>
@@ -535,6 +644,157 @@ final class VectorRetentionTest extends munit.FunSuite {
     f.retire()
     assertEquals(f.chunks(root),parent.map(row => if(row.ordinal<100) row else row.unserved))
     assertEquals(f.queued,f.nothingQueued)
+    assertEquals(f.warnings,Nil,"a chunk passed over for a lock is no fault of its range")
+    assertEquals(f.broken,Nil)
+  }}
+
+  /** A source of 12 pieces whose published root another source's published root holds three pieces of, [1, 4), through
+    * an open piece segment that names it as origin: the first state of the review. The origin of a segment and the
+    * generation that holds it are of two sources, which no writer of the server produces and a reader follows. (The
+    * source, its published root, the root's chunks, those of them that the other source's generation holds.) */
+  private def heldElsewhere(f: Archive): (UUID,UUID,List[Stored],Set[UUID]) = {
+    val session=f.first("a",steady(12)); drain(f.worker)
+    val origin=f.published("a",session)
+    val other=f.first("a",steady(3)); drain(f.worker)
+    val holder=f.published("a",other)
+    assertEquals(f.db.transaction(c => Sql.one(c,"SELECT concat_ws('|',lineage,lineage_version) FROM ch_generations WHERE id=?",holder)(_.getString(1))),Some(s"$holder|0"))
+    f.segment(holder,origin,"piece",0,None,1,4)
+    val rows=f.chunks(origin)
+    assert(rows.size==12 && rows.forall(_.served),rows.toString)
+    (session,origin,rows,rows.filter(row => row.ordinal>=1 && row.ordinal<4).map(_.id).toSet)
+  }
+  private def queue(f: Archive,origin: UUID,lo: Int,hi: Int): Unit =
+    f.db.transaction(c => assertEquals(Sql.exec(c,"INSERT INTO ch_search_retirements(session_id,origin,piece_lo,piece_hi) SELECT session_id,id,?,? FROM ch_generations WHERE id=?",lo,hi,origin),1))
+  private def queue(f: Archive,generation: UUID): Unit =
+    f.db.transaction(c => assertEquals(Sql.exec(c,"INSERT INTO ch_generation_retirements(generation,payload) VALUES(?,false)",generation),1))
+
+  test("E2.R18: the first state of the review: of a replaced generation's chunks that another source's published generation holds through an open piece segment, the unit of the generation's retirement changes nothing; it retires the other chunks of its batch, the retirement stays queued, and each pass that runs the unit says so in one line, the worker's retirement with its job; once no generation holds them, the next pass retires them") { archive { f =>
+    val (session,origin,before,held)=heldElsewhere(f)
+    // The source's next root replaces `origin`, and the worker's own retirement runs the unit.
+    assertNotEquals(f.republish("a",session,f.rootLogging),origin)
+    assertEquals(f.chunks(origin),before.map(row => if(held(row.id)) row else row.unserved))
+    assertEquals(f.queued,(List((origin,false)),Nil,Nil))
+    assertEquals(f.warnings,List(s"${leftQueued(origin,3)} jobId=${f.job(session)}"))
+    assertEquals(f.broken,Nil)
+    // The maintenance's passes: the same unit, the same line each time, and no row locked or written.
+    val versions=f.versions
+    f.retire(); f.retire()
+    assertEquals(f.versions,versions)
+    assertEquals(f.queued,(List((origin,false)),Nil,Nil))
+    assertEquals(f.warnings.drop(1),List.fill(2)(leftQueued(origin,3)))
+    assertEquals(f.broken,Nil)
+    // The segment gone, no generation holds the three chunks: the pass that follows retires them and ends the retirement.
+    assertEquals(f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_lineage_segments WHERE origin=? AND lineage<>?",origin,origin)),1)
+    f.retire()
+    assertEquals(f.chunks(origin),before.map(_.unserved))
+    assertEquals(f.queued,f.nothingQueued)
+    assertEquals(f.warnings.size,3)
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R18: a unit locks neither a chunk that it keeps nor that chunk's search row: beside a unit that has not committed, another transaction locks them without a wait, and is refused a chunk that the unit retired") { archive { f =>
+    val (session,origin,before,held)=heldElsewhere(f)
+    assertNotEquals(f.republish("a",session,f.rootSwitching),origin)
+    f.db.transaction(PassageStorage.retiringLineages(_,None)).foreach(PassageStorage.retireLineage(f.db,_))
+    assertEquals(f.queued,(List((origin,false)),Nil,Nil))
+    def refused(c: Connection,sql: String): String = {
+      val point=c.setSavepoint()
+      try intercept[java.sql.SQLException](Using.resource(c.createStatement())(_.execute(sql))).getSQLState finally c.rollback(point)
+    }
+    f.db.transaction { unit =>
+      assertEquals(PassageStorage.retireStep(unit,origin,PassageStorage.Retirement.start),PassageStorage.Step(Option.empty[PassageStorage.Retirement],Some(PassageStorage.Kept(s"generation=$origin",3L))))
+      assertEquals(VectorRetentionFixtures.chunks(unit,origin),before.map(row => if(held(row.id)) row else row.unserved))
+      OwnedDatabase.connected(f.config) { other =>
+        other.setAutoCommit(false)
+        held.foreach { id =>
+          assertEquals(Sql.one(other,"SELECT 1 FROM ch_chunks WHERE id=? FOR UPDATE NOWAIT",id)(_.getInt(1)),Some(1))
+          assertEquals(Sql.one(other,"SELECT 1 FROM ch_search_chunks WHERE id=? FOR UPDATE NOWAIT",id)(_.getInt(1)),Some(1))
+        }
+        // The arrangement does refuse a row that the unit holds.
+        assertEquals(refused(other,s"SELECT 1 FROM ch_chunks WHERE id='${before.find(row => !held(row.id)).get.id}' FOR UPDATE NOWAIT"),"55P03")
+        other.rollback()
+      }
+    }
+    assertEquals(f.chunks(origin),before.map(row => if(held(row.id)) row else row.unserved))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R18: the second state of the review: a range queued for pieces of a published generation changes no row of them, stays queued, and the pass names it") { archive { f =>
+    val session=f.first("a",steady(12)); drain(f.worker)
+    val published=f.published("a",session)
+    queue(f,published,1,4)
+    val before=f.chunks; val versions=f.versions
+    assert(before.size==12 && before.forall(_.served),before.toString)
+    f.retire()
+    assertEquals((f.chunks,f.versions),(before,versions))
+    assertEquals(f.queued,(Nil,Nil,List((published,1,4))))
+    assertEquals(f.warnings,List(leftQueued(published,1,4,3)))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R18: the second state of the review: a retirement queued for a generation whose pieces a published descendant holds changes nothing of those pieces and retires the generation's other chunks; it stays queued, and the pass names it; a view of the descendant reads as before") { archive { f =>
+    val (session,root,parent,version)=grown(f)
+    val read=reads(f,"a",session,f.archive.session("a",session).view)
+    // The generation's own guard lets it through: it is neither published nor staged. Its pieces [0, 100) are pieces of
+    // the published version, by the lineage's segments.
+    queue(f,root)
+    f.retire()
+    assertEquals(f.chunks(root),parent.map(row => if(row.ordinal<100) row else row.unserved))
+    assert(f.chunks(version).forall(_.served))
+    // The range that the version's switch queued found its chunks done, and ended.
+    assertEquals(f.queued,(List((root,false)),Nil,Nil))
+    assertEquals(f.warnings,List(leftQueued(root,100)))
+    assertEquals(reads(f,"a",session,f.archive.session("a",session).view),read)
+    assertEquals(f.published("a",session),version)
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R18: a range queued for chunks of a staged generation changes nothing of them, stays queued, and the pass names it; the stopped publication, resumed, writes its search rows from the chunks' vectors and switches, and the range is kept then for the published generation") { archive { f =>
+    val (claim,rows,staged)=f.stopped("b")
+    val before=f.chunks(staged)
+    queue(f,staged,0,before.size)
+    val versions=f.versions
+    f.retire()
+    assertEquals((f.chunks(staged),f.versions),(before,versions))
+    assertEquals(f.queued,(Nil,Nil,List((staged,0,before.size))))
+    assertEquals(f.warnings,List(leftQueued(staged,0,before.size,before.size)))
+    assert(f.store.archive.publishProblems(claim,rows),"the resumed publication switches")
+    assertEquals(f.published("b",claim.sessionId),staged)
+    val published=f.chunks(staged)
+    assertEquals(published,before.map(row => row.copy(searchVector=row.vector)))
+    f.retire()
+    assertEquals(f.chunks(staged),published)
+    assertEquals(f.queued,(Nil,Nil,List((staged,0,before.size))))
+    assertEquals(f.warnings,List.fill(2)(leftQueued(staged,0,before.size,before.size)))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R18: of each part of the rule a class of chunks whose answer that part decides, each named by a queued retirement: the units change nothing of the chunks that a source's published generation holds, whichever source the generation, the origin of a segment or the publishing source is of, and retire every other chunk; each pass names the retirements that it leaves queued, with the number of their chunks that are held") { archive { f =>
+    val classes=ruled(f,served=true)
+    def of(found: Ruled): List[Stored] = f.chunks(found.generation).filter(row => found.ordinals.contains(row.ordinal))
+    val List(a,b,c,earlier,plain,foreign,borrowed,lent)=classes.map(_.generation).distinct: @unchecked
+    val held=classes.filter(_.held).flatMap(of).map(_.id).toSet
+    assertEquals(held.size,58)
+    // What a view of each published generation reads, and each one's own chunks, say the same.
+    assertEquals(f.db.transaction(publishedPieces),held)
+    val before=f.chunks
+    assert(before.forall(_.served),"every chunk has its search row and its vector")
+    // Generations that no source publishes by their retirements (a published one is not retired, by the guard of the
+    // generation's unit), the others by ranges over all their pieces, which have no guard but the rule.
+    List(a,c,earlier,foreign).foreach(queue(f,_))
+    List((b,60,70),(plain,0,5),(borrowed,0,10),(lent,0,10)).foreach((origin,lo,hi) => queue(f,origin,lo,hi))
+    val named=classes.map(_.generation).toSet
+    val expected=before.map(row => if(row.generation.exists(named) && !held(row.id)) row.unserved else row)
+    def queued: (Set[(UUID,Boolean)],List[UUID],Set[(UUID,Int,Int)]) = { val (generations,lineages,ranges)=f.queued; (generations.toSet,lineages,ranges.toSet) }
+    val left=(Set(a -> false,foreign -> false),List.empty[UUID],Set((b,60,70),(plain,0,5),(borrowed,0,10),(lent,0,10)))
+    val lines=List(leftQueued(a,25),leftQueued(foreign,4),leftQueued(b,60,70,10),leftQueued(plain,0,5,5),leftQueued(borrowed,0,10,10),leftQueued(lent,0,10,4)).sorted
+    f.retire()
+    assertEquals(f.chunks,expected)
+    classes.foreach(found => assert(of(found).forall(row => if(found.held) row.served else row==row.unserved),found.what))
+    assertEquals(queued,left)
+    assertEquals(f.warnings.sorted,lines)
+    assertEquals(f.broken,Nil)
+    // The next pass: the same lines, and no row locked or written.
+    val versions=f.versions
+    f.retire()
+    assertEquals((f.chunks,f.versions),(expected,versions))
+    assertEquals(queued,left)
+    assertEquals(f.warnings.sorted,(lines++lines).sorted)
     assertEquals(f.broken,Nil)
   }}
 
