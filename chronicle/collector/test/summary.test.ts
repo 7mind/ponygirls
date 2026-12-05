@@ -224,6 +224,10 @@ test('Summary reports the daemon as running while a daemon holds its lock, and a
     new SqliteSpool(fresh).close();
     assert.equal((await summaryOf(freshConfig, dir, dir)).daemon, 'stopped');
     assert.deepEqual(readdirSync(fresh), ['spool.sqlite']);
+    // A lock database that cannot be read is a failure, not a stopped daemon.
+    writeFileSync(join(fresh, 'daemon-lock.sqlite'), 'not a database '.repeat(100));
+    const unreadable = await command(freshConfig, dir, ['--summary', dir, '--json']);
+    assert.deepEqual({ status: unreadable.status, stdout: unreadable.stdout, stderr: unreadable.stderr }, { status: 1, stdout: '', stderr: '{"code":"collector-failed"}\n' });
   } finally { await reap(child); rmSync(dir, { recursive: true }); }
 });
 
