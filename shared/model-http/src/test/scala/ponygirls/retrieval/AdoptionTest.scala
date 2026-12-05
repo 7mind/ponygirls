@@ -47,14 +47,20 @@ class AdoptionTest extends munit.FunSuite {
     }
     assert(!transport.toString.contains("127.0.0.1") && !transport.toString.contains("credentials"))
   }
-  test("AD: a manifest's model and revision reach a line as JSON strings: no line end and no control character of theirs does") {
+  test("AD: a manifest's model and revision reach a line as JSON strings of printable ASCII: nothing of theirs ends a line, hides or reorders text") {
     val escape=27.toChar.toString
-    val hostile=EmbeddingManifest(first.space.copy(model="m\nembedding manifest kept id=forged",revision="r"+escape+"[2J\" x=\"y"),None)
+    val lineSeparator=0x2028.toChar.toString
+    val paragraphSeparator=0x2029.toChar.toString
+    val rightToLeftOverride=0x202e.toChar.toString
+    val hostile=EmbeddingManifest(first.space.copy(model="m\nembedding manifest kept id=forged"+lineSeparator+"second"+paragraphSeparator+"third",
+      revision="r"+escape+"[2J\" x=\"y"+rightToLeftOverride+"\u00e4"),None)
     hostile.validate()
     List(ManifestEvent.Adopted(None,hostile).line,ManifestEvent.Changed(first.id,hostile).line).foreach { line =>
-      assert(!line.exists(c => c<' '),line)
-      assert(line.contains("model="+io.circe.Json.fromString(hostile.space.model).noSpaces+" revision="+io.circe.Json.fromString(hostile.space.revision).noSpaces+" dimensions=3"),line)
-      assert(line.contains("model=\"m\\nembedding manifest kept id=forged\""),line)
+      assert(line.forall(c => c>=' ' && c<='~'),line)
+      assertEquals(line.split("\\R",-1).length,1,line)
+      assert(line.contains("model=\"m\\nembedding manifest kept id=forged\\u2028second\\u2029third\""),line)
+      assert(line.contains("revision=\"r\\u001b[2J\\\" x=\\\"y\\u202e\\u00e4\" dimensions=3"),line)
     }
+    assertEquals(io.circe.parser.parse(ManifestEvent.quoted(hostile.space.model)).toOption.flatMap(_.asString),Some(hostile.space.model))
   }
 }
