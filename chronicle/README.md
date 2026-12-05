@@ -1096,7 +1096,10 @@ the contracts of the first table
 have a leg here, which runs their cases of those parts with the assertions of the other two legs. A registration
 that waits needs the account plane (A5: sharing, an owner's indexing choice, a purge, a retry, a rebuild), uploads
 (A6) or the archive index (A4b-2, `StorePart.Archive`: one, `SearchIndexContract`'s case of a scope's bound, which waits
-for accounts as well; `ClickHouseSearchTest` holds the bound on this store until then). A
+for accounts as well; `ClickHouseSearchTest` holds the bound on this store until then). Or its expectation rests on the
+removal of the embedding parts of ended runs by the archive's and the maintenance's retirement
+(`StorePart.PartRetirement`: two registrations of `StorageMaintenanceContract` and six of `StoreFailureContract`): this
+store retires the lineage alone until a slice of its own builds the removal. A
 row's numbers need not add up: a registration that is written over several values is several cases, and a PostgreSQL
 leg may have cases of its own. A number written as a sum is of a contract that has two legs on that store.
 
@@ -1119,7 +1122,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClaimRuleContract` | 6 | 6 | 4 | 2: Accounts 2 |
 | `CollectorProgressContract` | 2 | 3 | 2 | none |
 | `ExpressionHintsContract` | 11 | 12 | 8 | 3: Accounts 3 |
-| `IndexCheckpointsContract` | 6 | 6 | 5 | 1: Accounts 1 |
+| `IndexCheckpointsContract` | 7 | 8 | 6 | 1: Accounts 1 |
 | `JobHoldsContract` | 34 | 34 | 31 | 3: Accounts 3 |
 | `MessageContextContract` | 15 | 16 | 13 | 2: Accounts 2 |
 | `ProviderBackoffContract` | 8 | 8 | 8 | none |
@@ -1130,8 +1133,8 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `SessionMessageSearchContract` | 15 | 20 | 12 | 3: Accounts 3 |
 | `SessionReadsBoundaryContract` | 2 | 2 | 2 | none |
 | `SessionReadsContract` | 33 | 34 | 22 | 11: Accounts 11 |
-| `StorageMaintenanceContract` | 13 | 13 | 4 | 9: Accounts 5, Uploads 4 |
-| `StoreFailureContract` | 33 | 33 | 28 | 5: Accounts 5 |
+| `StorageMaintenanceContract` | 14 | 14 | 3 | 11: Accounts 5, PartRetirement 2, Uploads 4 |
+| `StoreFailureContract` | 33 | 33 | 21 | 11: Accounts 5, PartRetirement 6 |
 | `TransientRecordContract` | 25 | 25 | 24 | 1: Accounts 1 |
 | `WindowReuseContract` | 6 | 12 | 2 | 3: Accounts 3 |
 
@@ -1153,9 +1156,9 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The ClickHouse lane: 49 suites, 498 cases: 34 legs of 32 contracts with 356 cases, and 15 suites of the storage alone with 142.
-The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 102, Archive 1, Uploads 4.
-Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
+The ClickHouse lane: 49 suites, 491 cases: 34 legs of 32 contracts with 349 cases, and 15 suites of the storage alone with 142.
+The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 102, Archive 1, PartRetirement 8, Uploads 4.
+Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
 over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
