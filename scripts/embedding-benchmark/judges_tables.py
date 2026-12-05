@@ -13,10 +13,13 @@ judge's own grades is then the judge's agreement with itself.
     - for each pair of judges, over the pairs of the pool both graded: the share with the same grade, the share on
       the same side of the relevance threshold (grade RELEVANT_GRADE or higher), and Cohen's kappa with linear and
       with quadratic weights;
-    - for the pairs that the top list of exactly one arm holds (and of the arms of exactly one model), by that arm
-      (model): how many they are and each judge's mean grade of them, over the pairs every judge graded; a judge
-      that grades what only one arm found lower than the other judges do shows here. Given for the whole pool and
-      for each group of slices.
+    - for the pairs that the top list of exactly one arm holds (and of the arms of exactly one group of models:
+      --groups, each group a name and the models whose arms it holds), by that arm (group): how many they are and
+      each judge's mean grade of them, over the pairs every judge graded; a judge that grades what only one arm
+      found lower than the other judges do shows here. Given for the whole pool and for each group of slices.
+
+--tables names what is printed, of "headline" (which reads the views' metrics files), "grades", "agreement",
+"arms" and "groups".
 
 A view is given as <label>=<directory of the view> (student_judge.py: <student-dir>/judges/<key>); its grades and
 its metrics are read from it, the pool and the rankings from the run the views are of. Refused when the views' runs
@@ -34,6 +37,7 @@ import results_tables
 import store
 
 GRADES = tuple(range(len(benchmark_eval.GAINS)))
+TABLES = ("headline", "grades", "agreement", "arms", "groups")
 LINEAR, QUADRATIC = 1, 2
 
 
@@ -76,17 +80,29 @@ def model_of(arm):
     return arm.split("-")[0]
 
 
-def sole_holders(holders):
-    """({arm: [pairs only that arm's top list holds]}, {model: [pairs only the arms of that model hold]}).
-    `holders`: {pair: set of the arms whose top list holds it}."""
-    by_arm, by_model = {}, {}
+def groups_of(text):
+    """{model: group} of "<group>=<model>+<model>,...": the group of models each model's arms count with."""
+    out = {}
+    for entry in text.split(","):
+        group, _, models = entry.partition("=")
+        for model in models.split("+"):
+            if not group or not model or model in out:
+                raise SystemExit("refused: --groups is <group>=<model>+<model>,... with every model once")
+            out[model] = group
+    return out
+
+
+def sole_holders(holders, group_of):
+    """({arm: [pairs only that arm's top list holds]}, {group: [pairs only the arms of that group's models hold]}).
+    `holders`: {pair: set of the arms whose top list holds it}; `group_of`: {model: group}, every arm's model in it."""
+    by_arm, by_group = {}, {}
     for pair, arms in holders.items():
         if len(arms) == 1:
             by_arm.setdefault(next(iter(arms)), []).append(pair)
-        models = {model_of(arm) for arm in arms}
-        if len(models) == 1:
-            by_model.setdefault(next(iter(models)), []).append(pair)
-    return by_arm, by_model
+        groups = {group_of[model_of(arm)] for arm in arms}
+        if len(groups) == 1:
+            by_group.setdefault(next(iter(groups)), []).append(pair)
+    return by_arm, by_group
 
 
 def mean_grades(pairs, grades_by_judge):
@@ -155,7 +171,12 @@ def main():
     parser.add_argument("--run", required=True)
     parser.add_argument("--slices", required=True, help="the graded slices, comma-separated, of R,T,H")
     parser.add_argument("--views", required=True, help="<label>=<view directory>, comma-separated; the first is the judge the rule is read by")
+    parser.add_argument("--groups", required=True, help="<group>=<model>+<model>,...: the groups of models for the pairs that only one group's arms hold")
+    parser.add_argument("--tables", required=True, help="comma-separated, of headline,grades,agreement,arms,groups")
     arguments = parser.parse_args()
+    wanted, group_of = arguments.tables.split(","), groups_of(arguments.groups)
+    if any(name not in TABLES for name in wanted):
+        raise SystemExit("refused: --tables names one of %s" % ", ".join(TABLES))
     labels, views = zip(*(entry.split("=", 1) for entry in arguments.views.split(",")))
     if len(set(labels)) != len(labels):
         raise SystemExit("refused: two views have one label")
@@ -164,12 +185,13 @@ def main():
     runs = [os.path.join(view, "runs", arguments.run) for view in views]
     if len({os.path.realpath(os.path.join(run, name)) for run in runs for name in ("pool", "rankings")}) != 2:
         raise SystemExit("refused: the judges' views of %s are not of one run directory" % arguments.run)
-    metrics = [store.read_json(os.path.join(run, "results", "metrics.json")) for run in runs]
-    checked_metrics(metrics)
     prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
     run = runs[0]
     pool = pool_of(run, slices)
     holders = holders_of(run, slices, pool)
+    unknown = sorted({model_of(arm) for arms in holders.values() for arm in arms} - set(group_of))
+    if unknown:
+        raise SystemExit("refused: no group holds the arms of %s" % ", ".join(unknown))
     grades = [{(line["query_id"], line["piece_id"]): line["grade"] for line in store.read_lines(os.path.join(view, "judge", "grades.jsonl")) if line["prompt"] == prompt}
               for view in views]
     groups = [("all", slices)] + ([("R+T", ["R", "T"])] if "R" in slices and "T" in slices else []) + [(name, [name]) for name in slices]
@@ -178,13 +200,24 @@ def main():
     print("Run %s, slices %s. Views, the first being the judge the rule is read by:\n" % (arguments.run, ", ".join(slices)))
     for label, view in zip(labels, views):
         print("- %s: `%s`" % (label, os.path.join(os.path.basename(os.path.dirname(os.path.dirname(view))), os.path.basename(os.path.dirname(view)), os.path.basename(view))))
-    for label, result in zip(labels, metrics):
-        headline(label, result)
-    results_tables.differences("Primary measure, R+T nDCG@10, by judge: difference to %s (95 %% interval); number of queries in the heading" % metrics[0]["baseline"],
-                               [(label, result["slices"]["R+T"]["all"]["ndcg"]) for label, result in zip(labels, metrics)])
-    results_tables.differences("Guard measure, H nDCG@10, by judge: difference to %s (95 %% interval); number of queries in the heading" % metrics[0]["baseline"],
-                               [(label, result["slices"]["H"]["all"]["ndcg"]) for label, result in zip(labels, metrics)])
+    if "headline" in wanted:
+        metrics = [store.read_json(os.path.join(run, "results", "metrics.json")) for run in runs]
+        checked_metrics(metrics)
+        for label, result in zip(labels, metrics):
+            headline(label, result)
+        results_tables.differences("Primary measure, R+T nDCG@10, by judge: difference to %s (95 %% interval); number of queries in the heading" % metrics[0]["baseline"],
+                                   [(label, result["slices"]["R+T"]["all"]["ndcg"]) for label, result in zip(labels, metrics)])
+        results_tables.differences("Guard measure, H nDCG@10, by judge: difference to %s (95 %% interval); number of queries in the heading" % metrics[0]["baseline"],
+                                   [(label, result["slices"]["H"]["all"]["ndcg"]) for label, result in zip(labels, metrics)])
+    if "grades" in wanted:
+        grades_table(labels, grades, pairs_of)
+    if "agreement" in wanted:
+        agreement_table(labels, grades, groups, pairs_of)
+    if "arms" in wanted or "groups" in wanted:
+        holders_tables(labels, grades, groups, pairs_of, holders, group_of, wanted)
 
+
+def grades_table(labels, grades, pairs_of):
     print("\n**Each judge's grades of the pool**\n")
     print("| Judge | Pairs | Without a grade | Grade 0 | Grade 1 | Grade 2 | Grade 3 | Mean grade | Grade %d or higher |" % benchmark_eval.RELEVANT_GRADE)
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
@@ -194,6 +227,9 @@ def main():
         print("| %s | %d | %d | %s | %s | %s |" % (label, summary["pairs"], summary["without_a_grade"], " | ".join("%d" % count for count in summary["by_grade"]), number(summary["mean"], "%.3f"),
                                                 number(sum(summary["by_grade"][benchmark_eval.RELEVANT_GRADE:]) / graded if graded else None, "%.3f")))
 
+
+
+def agreement_table(labels, grades, groups, pairs_of):
     print("\n**Agreement of each pair of judges, over the pairs both graded**\n")
     print("| Judges | Pairs of | Pairs | Same grade | Same side of grade %d | Kappa, linear weights | Kappa, quadratic weights |" % benchmark_eval.RELEVANT_GRADE)
     print("|---|---|---:|---:|---:|---:|---:|")
@@ -205,12 +241,18 @@ def main():
                 print("| %s, %s | %s | %d | %s | %s | %s | %s |" % (labels[one], labels[other], label, figures["pairs"], number(figures["same_grade"], "%.3f"), number(figures["same_side"], "%.3f"),
                                                                  number(figures["kappa_linear"], "%.3f"), number(figures["kappa_quadratic"], "%.3f")))
 
+
+
+def holders_tables(labels, grades, groups, pairs_of, holders, group_of, wanted):
     heading = " | ".join("%s mean grade" % label for label in labels)
     for label, _ in groups:
         of_group = set(pairs_of[label])
-        by_arm, by_model = sole_holders({pair: arms for pair, arms in holders.items() if pair in of_group})
-        for title, table, order in (("Pairs that the top list of exactly one arm holds, by that arm", by_arm, [arm for arm in results_tables.ARM_ORDER if arm in by_arm]),
-                                    ("Pairs that only the arms of one model hold, by that model", by_model, sorted(by_model))):
+        by_arm, by_group = sole_holders({pair: arms for pair, arms in holders.items() if pair in of_group}, group_of)
+        for name, title, table, order in (("arms", "Pairs that the top list of exactly one arm holds, by that arm", by_arm,
+                                           [arm for arm in results_tables.ARM_ORDER if arm in by_arm] + sorted(arm for arm in by_arm if arm not in results_tables.ARM_ORDER)),
+                                          ("groups", "Pairs that only the arms of one group of models hold, by that group", by_group, sorted(by_group))):
+            if name not in wanted:
+                continue
             print("\n**%s; pairs of %s: each judge's mean grade**\n" % (title, label))
             print("| Holder | Pairs | Graded by every judge | %s |" % heading)
             print("|---|---:|---:|" + "---:|" * len(labels))

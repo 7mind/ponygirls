@@ -54,14 +54,23 @@ class Grades(unittest.TestCase):
 
 
 class SoleHolders(unittest.TestCase):
-    def test_the_pairs_of_exactly_one_arm_and_of_the_arms_of_exactly_one_model(self):
-        holders = {"a": {"eg2-768"}, "b": {"eg2-768", "eg2-128>768"}, "c": {"student-256"}, "d": {"eg2-256", "student-256"}, "e": {"random"}, "f": {"reference-full"}}
-        by_arm, by_model = judges_tables.sole_holders(holders)
+    def test_the_pairs_of_exactly_one_arm_and_of_the_arms_of_exactly_one_group_of_models(self):
+        holders = {"a": {"eg2-768"}, "b": {"eg2-768", "eg2-128>768"}, "c": {"student-256"}, "d": {"eg2-256", "student-256"}, "e": {"random"}, "f": {"reference-full"},
+                   "g": {"LK-s1-256", "K-s2-128"}, "h": {"LK-s1-256", "student-256"}}
+        groups = judges_tables.groups_of("stock=eg2,start=student,reference=reference,random=random,trained=K+LK+LK128")
+        by_arm, by_group = judges_tables.sole_holders(holders, groups)
         self.assertEqual(by_arm, {"eg2-768": ["a"], "student-256": ["c"], "random": ["e"], "reference-full": ["f"]})
-        self.assertEqual(by_model, {"eg2": ["a", "b"], "student": ["c"], "random": ["e"], "reference": ["f"]})
+        self.assertEqual(by_group, {"stock": ["a", "b"], "start": ["c"], "random": ["e"], "reference": ["f"], "trained": ["g"]})
+
+    def test_groups_name_every_model_once(self):
+        self.assertEqual(judges_tables.groups_of("trained=K+LK,stock=eg2"), {"K": "trained", "LK": "trained", "eg2": "stock"})
+        for wrong in ("trained=K+K", "trained=K,other=K", "=K", "trained="):
+            with self.assertRaises(SystemExit, msg=wrong):
+                judges_tables.groups_of(wrong)
 
     def test_the_model_of_an_arm(self):
-        self.assertEqual([judges_tables.model_of(arm) for arm in ("eg2-768", "eg2-128>256", "student-128", "reference-full", "random")], ["eg2", "eg2", "student", "reference", "random"])
+        self.assertEqual([judges_tables.model_of(arm) for arm in ("eg2-768", "eg2-128>256", "student-128", "reference-full", "random", "LK128-s2-256")],
+                         ["eg2", "eg2", "student", "reference", "random", "LK128"])
 
     def test_mean_grades_are_over_the_pairs_every_judge_graded(self):
         first, second = {"a": 3, "b": 1, "c": 2}, {"a": 1, "b": None, "c": 0}
