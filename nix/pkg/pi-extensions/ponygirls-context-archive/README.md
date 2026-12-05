@@ -186,14 +186,18 @@ part of the branch that Pi builds the context from (from the entry the latest
 compaction keeps first),
 
 - a context edit after the answer changed a message entry that stands before
-  the answer (an edit of the answer's own entry does not count),
-- a compaction came after the answer, or
-- the answer or a later one carries the API's report of a dropped thinking
-  block (`anthropic_input_transformations` with a `thinking_dropped` item).
+  the answer (an edit of the answer's own entry does not count), or
+- a compaction came after the answer.
 
-This is a rule, not the API's own check: by its third clause the blocks
-written up to the latest report are left out even if the API would still
-accept some of them; the model then no longer sees that older reasoning.
+The rule takes only blocks that the API would drop anyway: leaving such a
+block out costs nothing in the provider's prompt cache, whereas leaving out a
+block that the API still accepts makes the provider rewrite its cache from
+that block on (live test of 5 December 2026). The API's reports
+(`anthropic_input_transformations`) are not read. A block that is stale for
+another cause (a changed system message, another extension that rewrites an
+earlier message) is therefore left in the request, and the API goes on
+dropping and reporting it until an archive pass changes a message before it
+or a compaction comes after it.
 
 No message of the request or of the session is changed: the request gets
 copies of the stripped answers, with their text and tool calls as they are.
@@ -213,14 +217,11 @@ symbol) keeps its blocks: a copy might not hold all of it.
   unless an unsigned thinking item with text remains, Pi sends nothing of an
   answer without either, and then holds a system update that stands before it
   back until the next answer it sends. The API goes on reporting the blocks
-  of such an answer, and by the third clause every earlier block then counts
-  as stale.
+  of such an answer.
 - Only a redacted thinking item, or one with a signature, is left out. An
   unsigned thinking item is left alone whatever Pi does with it: Pi sends it
   as visible text, or for a model that accepts an empty signature as a
   thinking block with an empty signature, or not at all when it is blank.
-- For any other cause (a changed system message, for one) it acts one request
-  late: after the API's first report.
 - Only answers of the `anthropic-messages` API are concerned.
 
 ## Disable, compaction and failures
