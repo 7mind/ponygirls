@@ -88,8 +88,7 @@ object Database {
     * stored vectors are, without the indexes), on which a start builds the vector index of the configured dimensions
     * ([[StoredVector.index]]) inside its transaction, by the rule of [[startupCandidateIndexBytes]]. The build
     * evaluates the index's predicate for every search row, which reads the row's vector, and holds the table against
-    * every writer of search rows until the start's transaction ends. A threshold of cost, read before the start's
-    * locks. */
+    * every writer of search rows until the start's transaction ends. A threshold of cost. */
   val startupSearchIndexBytes: Long = 1024L*1024*1024
   /** The GIN index over the word lists of the search rows (migration 036), built by the operator's script or by a start
     * on a small archive. */
