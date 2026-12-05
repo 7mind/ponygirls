@@ -1,0 +1,319 @@
+import { closeSync, openSync } from 'node:fs';
+import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite';
+import { chunksOf } from './chunks.ts';
+import { IndexVersionChanged, SearchRefusal } from './errors.ts';
+import { literalForm, trigramExpression } from './literal.ts';
+import { indexBody, wordExpression } from './word-tokens.ts';
+
+export interface SearchDocument { readonly key: string; readonly digest: string; readonly text: string }
+export type Scope = { readonly kind: 'all' } | { readonly kind: 'keys'; readonly keys: ReadonlySet<string> };
+/** `unnarrowed`: the index can exclude no document for this literal. */
+export type Candidates = { readonly kind: 'narrowed'; readonly keys: ReadonlySet<string> } | { readonly kind: 'unnarrowed' };
+export interface Page { readonly limit: number; readonly offset: number }
+export interface WordHit { readonly key: string; readonly start: number; readonly length: number; readonly score: number }
+export interface WordPage { readonly hits: readonly WordHit[]; readonly total: number }
+export interface IndexCounts { readonly documents: number; readonly chunks: number }
+
+export interface SearchIndex {
+  /** Indexes `text` under `key`. Same key and digest as held: nothing happens. Another digest: the document's
+   *  entries are replaced. The text itself is not stored. */
+  put(document: SearchDocument): void;
+  digestOf(key: string): string | null;
+  remove(key: string): boolean;
+  counts(): IndexCounts;
+  /** Every indexed document in scope whose text contains `literal` is among the keys, or the answer is `unnarrowed`. */
+  literalCandidates(literal: string, scope: Scope): Candidates;
+  /** The chunks in scope that hold every run of word characters of `query`, best first. */
+  words(query: string, scope: Scope, page: Page): WordPage;
+  /** Runs `body` in one transaction: all of its calls take effect, or none. */
+  transaction<T>(body: () => T): T;
+  close(): void;
+}
+
+/** What a file must record to be read by this code; a file of other versions is emptied. */
+export interface IndexVersions { readonly format: number; readonly wordRule: number; readonly chunkRule: number }
+export const INDEX_VERSIONS: IndexVersions = { format: 1, wordRule: 1, chunkRule: 1 };
+
+/** The longest key and the longest digest, in UTF-16 units. */
+export const MAX_NAME_UNITS = 1024;
+export const MIN_PAGE_LIMIT = 1;
+export const MAX_PAGE_LIMIT = 100;
+
+const INDEX_FILE_MODE = 0o600;
+const IN_MEMORY = ':memory:';
+/** How long a statement waits for another connection's write transaction before it fails. */
+const BUSY_TIMEOUT_MILLISECONDS = 5_000;
+const NULL_CHARACTER = '\u0000';
+
+const FILE_SETTINGS = 'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;';
+// Row ids are never used again (AUTOINCREMENT): an entry of a contentless FTS5 table is deleted by its row id alone.
+const SCHEMA = `
+  CREATE TABLE version(format INTEGER NOT NULL, word_rule INTEGER NOT NULL, chunk_rule INTEGER NOT NULL) STRICT;
+  CREATE TABLE document(id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, digest TEXT NOT NULL) STRICT;
+  CREATE TABLE chunk(id INTEGER PRIMARY KEY AUTOINCREMENT, document INTEGER NOT NULL REFERENCES document(id), start INTEGER NOT NULL, length INTEGER NOT NULL) STRICT;
+  CREATE INDEX chunk_document ON chunk(document);
+  CREATE VIRTUAL TABLE lit USING fts5(body, tokenize='trigram case_sensitive 1', detail='none', content='', contentless_delete=1);
+  CREATE VIRTUAL TABLE words USING fts5(body, tokenize='ascii', content='', contentless_delete=1);
+`;
+const IN_SCOPE = 'AND d.key IN (SELECT value FROM json_each(?))';
+const LITERAL_MATCHES = 'SELECT d.key AS key FROM lit CROSS JOIN document d ON d.id = lit.rowid WHERE lit MATCH ?';
+const WORD_MATCHES = 'FROM words CROSS JOIN chunk c ON c.id = words.rowid JOIN document d ON d.id = c.document WHERE words MATCH ?';
+// bm25() is smaller for a better match.
+const WORD_PAGE = 'ORDER BY bm25, d.key, c.start LIMIT ? OFFSET ?';
+
+type Row = Record<string, SQLOutputValue>;
+
+function integer(row: Row, column: string): number {
+  const value = row[column];
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) throw new TypeError(`column ${column} is not an integer`);
+  return value;
+}
+function real(row: Row, column: string): number {
+  const value = row[column];
+  if (typeof value !== 'number') throw new TypeError(`column ${column} is not a number`);
+  return value;
+}
+function text(row: Row, column: string): string {
+  const value = row[column];
+  if (typeof value !== 'string') throw new TypeError(`column ${column} is not a text`);
+  return value;
+}
+
+/** Why a key or a digest cannot be stored as it is, or null. SQLite would store an unpaired surrogate as U+FFFD,
+ *  and two different keys as one. */
+function unstorable(name: string): 'unpaired-surrogate' | 'null-character' | 'too-long' | null {
+  if (name.length > MAX_NAME_UNITS) return 'too-long';
+  if (!name.isWellFormed()) return 'unpaired-surrogate';
+  if (name.includes(NULL_CHARACTER)) return 'null-character';
+  return null;
+}
+function requireStorable(field: 'key' | 'digest', name: string): void {
+  const cause = unstorable(name);
+  if (cause !== null) throw new SearchRefusal({ kind: 'name-not-storable', field, cause });
+}
+
+function sameVersions(left: IndexVersions, right: IndexVersions): boolean {
+  return left.format === right.format && left.wordRule === right.wordRule && left.chunkRule === right.chunkRule;
+}
+
+/** The versions a file records; null for a file without tables. */
+function recordedVersions(database: DatabaseSync): IndexVersions | null {
+  const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => text(row, 'name'));
+  if (tables.length === 0) return null;
+  if (!tables.includes('version')) throw new Error('the file is a database without a search index version: not a search index');
+  const row = database.prepare('SELECT format, word_rule, chunk_rule FROM version').get();
+  if (row === undefined) throw new Error('the search index records no version');
+  return { format: integer(row, 'format'), wordRule: integer(row, 'word_rule'), chunkRule: integer(row, 'chunk_rule') };
+}
+
+function quotedName(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** Removes every table, inside a transaction. A virtual table goes first and takes its shadow tables with it. The
+ *  tables of another format are dropped in no known order, so their references are checked at the commit only. */
+function dropEverything(database: DatabaseSync): void {
+  database.exec('PRAGMA defer_foreign_keys = ON');
+  const tables = (where: string): string[] =>
+    database.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND ${where}`).all().map((row) => text(row, 'name'));
+  for (const name of tables("sql LIKE 'CREATE VIRTUAL TABLE%'")) database.exec(`DROP TABLE ${quotedName(name)}`);
+  for (const name of tables('TRUE')) database.exec(`DROP TABLE ${quotedName(name)}`);
+}
+
+function inTransaction<T>(database: DatabaseSync, mode: 'DEFERRED' | 'IMMEDIATE', body: () => T): T {
+  database.exec(`BEGIN ${mode}`);
+  try {
+    const result = body();
+    database.exec('COMMIT');
+    return result;
+  } catch (error) {
+    if (database.isTransaction) database.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+/** Opens the index at `path` (null: in memory) for code of `versions`; `openSearchIndex` gives the current ones. */
+export function openSearchIndexOfVersions(path: string | null, versions: IndexVersions): SearchIndex {
+  // The index is as private as the text it was made from. SQLite gives its journal files the mode of this file.
+  if (path !== null) closeSync(openSync(path, 'a', INDEX_FILE_MODE));
+  const database = new DatabaseSync(path === null ? IN_MEMORY : path, { timeout: BUSY_TIMEOUT_MILLISECONDS });
+  try {
+    if (path !== null) database.exec(FILE_SETTINGS);
+    const current = (): boolean => { const recorded = recordedVersions(database); return recorded !== null && sameVersions(recorded, versions); };
+    // Read first: opening an index that is current must not wait for another connection's write transaction.
+    if (!current()) {
+      inTransaction(database, 'IMMEDIATE', () => {
+        if (current()) return;
+        dropEverything(database);
+        database.exec(SCHEMA);
+        database.prepare('INSERT INTO version(format, word_rule, chunk_rule) VALUES(?, ?, ?)').run(versions.format, versions.wordRule, versions.chunkRule);
+      });
+    }
+    return new SqliteSearchIndex(database, versions);
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
+
+class SqliteSearchIndex implements SearchIndex {
+  private readonly database: DatabaseSync;
+  private readonly versions: IndexVersions;
+  private readonly selectVersions: StatementSync;
+  private readonly selectDocument: StatementSync;
+  private readonly insertDocument: StatementSync;
+  private readonly deleteDocument: StatementSync;
+  private readonly insertLiteral: StatementSync;
+  private readonly deleteLiteral: StatementSync;
+  private readonly insertChunk: StatementSync;
+  private readonly deleteChunks: StatementSync;
+  private readonly insertWords: StatementSync;
+  private readonly deleteWords: StatementSync;
+  private readonly countDocuments: StatementSync;
+  private readonly countChunks: StatementSync;
+  private readonly literalAll: StatementSync;
+  private readonly literalScoped: StatementSync;
+  private readonly wordCountAll: StatementSync;
+  private readonly wordCountScoped: StatementSync;
+  private readonly wordPageAll: StatementSync;
+  private readonly wordPageScoped: StatementSync;
+
+  constructor(database: DatabaseSync, versions: IndexVersions) {
+    this.database = database;
+    this.versions = versions;
+    this.selectVersions = database.prepare('SELECT format, word_rule, chunk_rule FROM version');
+    this.selectDocument = database.prepare('SELECT id, digest FROM document WHERE key = ?');
+    this.insertDocument = database.prepare('INSERT INTO document(key, digest) VALUES(?, ?)');
+    this.deleteDocument = database.prepare('DELETE FROM document WHERE id = ?');
+    this.insertLiteral = database.prepare('INSERT INTO lit(rowid, body) VALUES(?, ?)');
+    this.deleteLiteral = database.prepare('DELETE FROM lit WHERE rowid = ?');
+    this.insertChunk = database.prepare('INSERT INTO chunk(document, start, length) VALUES(?, ?, ?)');
+    this.deleteChunks = database.prepare('DELETE FROM chunk WHERE document = ?');
+    this.insertWords = database.prepare('INSERT INTO words(rowid, body) VALUES(?, ?)');
+    this.deleteWords = database.prepare('DELETE FROM words WHERE rowid IN (SELECT id FROM chunk WHERE document = ?)');
+    this.countDocuments = database.prepare('SELECT count(*) AS n FROM document');
+    this.countChunks = database.prepare('SELECT count(*) AS n FROM chunk');
+    this.literalAll = database.prepare(LITERAL_MATCHES);
+    this.literalScoped = database.prepare(`${LITERAL_MATCHES} ${IN_SCOPE}`);
+    this.wordCountAll = database.prepare(`SELECT count(*) AS n ${WORD_MATCHES}`);
+    this.wordCountScoped = database.prepare(`SELECT count(*) AS n ${WORD_MATCHES} ${IN_SCOPE}`);
+    const hit = 'SELECT d.key AS key, c.start AS start, c.length AS length, bm25(words) AS bm25';
+    this.wordPageAll = database.prepare(`${hit} ${WORD_MATCHES} ${WORD_PAGE}`);
+    this.wordPageScoped = database.prepare(`${hit} ${WORD_MATCHES} ${IN_SCOPE} ${WORD_PAGE}`);
+  }
+
+  put(document: SearchDocument): void {
+    requireStorable('key', document.key);
+    requireStorable('digest', document.digest);
+    this.writing(() => {
+      const held = this.selectDocument.get(document.key);
+      if (held !== undefined) {
+        if (text(held, 'digest') === document.digest) return;
+        this.deleteEntries(integer(held, 'id'));
+      }
+      const id = Number(this.insertDocument.run(document.key, document.digest).lastInsertRowid);
+      this.insertLiteral.run(id, literalForm(document.text));
+      for (const chunk of chunksOf(document.text)) {
+        const chunkId = Number(this.insertChunk.run(id, chunk.start, chunk.length).lastInsertRowid);
+        this.insertWords.run(chunkId, indexBody(document.text.slice(chunk.start, chunk.start + chunk.length)));
+      }
+    });
+  }
+
+  digestOf(key: string): string | null {
+    if (unstorable(key) !== null) return null;
+    return this.reading(() => {
+      const held = this.selectDocument.get(key);
+      return held === undefined ? null : text(held, 'digest');
+    });
+  }
+
+  remove(key: string): boolean {
+    if (unstorable(key) !== null) return false;
+    return this.writing(() => {
+      const held = this.selectDocument.get(key);
+      if (held === undefined) return false;
+      this.deleteEntries(integer(held, 'id'));
+      return true;
+    });
+  }
+
+  counts(): IndexCounts {
+    return this.reading(() => ({ documents: this.count(this.countDocuments), chunks: this.count(this.countChunks) }));
+  }
+
+  literalCandidates(literal: string, scope: Scope): Candidates {
+    const expression = trigramExpression(literal);
+    if (expression === null) return { kind: 'unnarrowed' };
+    const rows = this.reading(() => scope.kind === 'all' ? this.literalAll.all(expression) : this.literalScoped.all(expression, scopeJson(scope.keys)));
+    return { kind: 'narrowed', keys: new Set(rows.map((row) => text(row, 'key'))) };
+  }
+
+  words(query: string, scope: Scope, page: Page): WordPage {
+    if (!Number.isSafeInteger(page.limit) || page.limit < MIN_PAGE_LIMIT || page.limit > MAX_PAGE_LIMIT) {
+      throw new SearchRefusal({ kind: 'limit-out-of-range', limit: page.limit, minimum: MIN_PAGE_LIMIT, maximum: MAX_PAGE_LIMIT });
+    }
+    if (!Number.isSafeInteger(page.offset) || page.offset < 0) throw new SearchRefusal({ kind: 'offset-out-of-range', offset: page.offset });
+    const expression = wordExpression(query);
+    return this.reading(() => {
+      const keys = scope.kind === 'all' ? null : scopeJson(scope.keys);
+      const total = keys === null ? this.count(this.wordCountAll, expression) : this.count(this.wordCountScoped, expression, keys);
+      // An empty page has one meaning: no chunk in scope matches.
+      if (page.offset > 0 && page.offset >= total) throw new SearchRefusal({ kind: 'offset-beyond-total', offset: page.offset, total });
+      const rows = keys === null ? this.wordPageAll.all(expression, page.limit, page.offset) : this.wordPageScoped.all(expression, keys, page.limit, page.offset);
+      const hits = rows.map((row) => ({ key: text(row, 'key'), start: integer(row, 'start'), length: integer(row, 'length'), score: -real(row, 'bm25') }));
+      return { hits, total };
+    });
+  }
+
+  transaction<T>(body: () => T): T {
+    return this.writing(body);
+  }
+
+  close(): void {
+    this.database.close();
+  }
+
+  private deleteEntries(document: number): void {
+    this.deleteLiteral.run(document);
+    this.deleteWords.run(document);
+    this.deleteChunks.run(document);
+    this.deleteDocument.run(document);
+  }
+
+  private count(statement: StatementSync, ...parameters: string[]): number {
+    const row = statement.get(...parameters);
+    if (row === undefined) throw new Error('a count returned no row');
+    return integer(row, 'n');
+  }
+
+  private writing<T>(body: () => T): T {
+    return this.within('IMMEDIATE', body);
+  }
+
+  /** Several statements of one answer read one state of the file. */
+  private reading<T>(body: () => T): T {
+    return this.within('DEFERRED', body);
+  }
+
+  private within<T>(mode: 'DEFERRED' | 'IMMEDIATE', body: () => T): T {
+    if (this.database.isTransaction) return body();
+    return inTransaction(this.database, mode, () => {
+      this.requireVersions();
+      return body();
+    });
+  }
+
+  /** Another process may have emptied the file for other versions since this connection was opened. */
+  private requireVersions(): void {
+    const row = this.selectVersions.get();
+    if (row === undefined) throw new IndexVersionChanged();
+    const recorded = { format: integer(row, 'format'), wordRule: integer(row, 'word_rule'), chunkRule: integer(row, 'chunk_rule') };
+    if (!sameVersions(recorded, this.versions)) throw new IndexVersionChanged();
+  }
+}
+
+/** The keys of a scope that can name a document, as the JSON array that the scope filter reads. */
+function scopeJson(keys: ReadonlySet<string>): string {
+  return JSON.stringify([...keys].filter((key) => unstorable(key) === null));
+}
