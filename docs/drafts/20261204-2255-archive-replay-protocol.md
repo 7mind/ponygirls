@@ -219,3 +219,24 @@ Reported instead of the wait: requests per compaction, by window.
 Batches. Grids 1 and 2 are kept and labelled as hit by defect 2; their batch counts under the shipped cap and
 their verdicts are reported beside the third's. Grid 3 is the amended instrument on the same corpus and the
 same twelve cells, with the same sensitivity settings on the same four cells; the rule is applied to grid 3.
+
+## Amendment 3, 5 December 2026 01:07 UTC, after the third grid run
+
+Correction to amendment 2. The overflow diagnosis was read while it was still running. Complete, for the cells
+4,096 / 256, 2,048 / 256 and 1,024 / 256 of grid 2: 24 overflow compactions in 13 sessions, not 14 in 12. At 22
+of them the session had compacted just before (its own figure 72,000 to 218,000) and the branch had not; Pi's
+estimate was 76 to 100% of the level and the new count 101 to 130% of the window. The other two lie in
+stretches of one session in which the session itself ran above its level.
+
+Grid 3 (instrument `a79f28cab`, run from a frozen copy of that file; 852 runs, none failed) with the three
+registered sensitivity settings on the four cells and on the shipped cell. Outcome by the rule: no cell is a
+candidate. The results document gives the figures.
+
+Added after grid 3 was read, and reported as such: a fourth sensitivity setting, the share of reasoning that
+leaves at a batch at 1.3 of its calibrated value (capped at 1), because the calibrated share is an average and
+the direction of its error is not known.
+
+Instrument after the run: the report gained requests per compaction, the way each count was arrived at and
+this sensitivity table; in the replay itself a compaction that Pi's preparation refuses now leaves the branch
+going on across the session's compaction. No compaction was refused in any run, and on 30 sessions by 3 cells
+the instrument as merged gives grid 3's outputs byte for byte.
