@@ -1,31 +1,53 @@
 /**
- * The search page (U18; design 9.8; views 9a to 9g, 9i to 9m of the confirmed mockup, choice 10, notes N16, N17). One
- * field and its filters: the scope ("This room" / "All my rooms", or an administrator's one room of others as a chip,
- * 9i), the mode (Automatic or one the server lists), the kind (Q207: All / Room messages / Direct messages), the sender
- * account (N17, a free-text field) and archived rooms. A search runs when the person presses Enter (or presses Search, or
- * changes a filter control of a search already made, which submits the form as it stands, exactly as Enter does), never
- * while they type. What the results say (summary, scope, query, the not-found room, the administrator's notice) is the
- * page's own search, never the form's draft, whose scope has its own indicator (the chip of 9i). Handles, room ids, the server's messages and
- * excerpts are plain text; an excerpt is a chunk of a Markdown body, cut anywhere, so it is shown as text with the words of
- * the query marked, never formatted (`excerptOf`).
+ * The search page (U18; design 9.8; choice 10, notes N16, N17; the mockup of the search unification, page 11, in place
+ * of the form of views 9a to 9g, 9i to 9m). One field holds the whole query: the search text and the terms `room:`,
+ * `sender:`, `kind:` (Q207), `archived:` and `mode:` (`query.ts`). The shortcut row under it only edits that string:
+ * "This room" and "All my rooms" set or remove its `room:` term and are shown pressed by what the draft holds (an
+ * administrator's one room of others has its chip beside them, 9i); an inserter per term puts the field into the draft
+ * and the caret after it, or selects the value of a term the draft already holds; "Query syntax" opens the dialect in
+ * short. A search runs when the person presses Enter (or presses Search, or a scope button once a search was made or
+ * refused, which submits the draft as it then stands, exactly as Enter does), never while they type and never by an
+ * inserter. What the results say (summary, scope, query, the not-found room, the administrator's notice) is the page's
+ * own search, never the draft, whose scope has its own indicators (the pressed button, the chip of 9i). Handles, room
+ * ids, the server's messages and excerpts are plain text; an excerpt is a chunk of a Markdown body, cut anywhere, so it
+ * is shown as text with the words of the search text marked, never formatted (`excerptOf`).
  */
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import type { SearchHit } from "@ponygirls/blabber-api/blabber/api/SearchHit.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import { UiIcon } from "./Masthead.tsx";
+import { useOverlay } from "./overlay.ts";
+import { draftScope, parseQuery, TERM_NAMES, withArchived, withField, withoutRoom, withRoom, type TermName } from "./query.ts";
 import { RetryButton } from "./Retry.tsx";
 import { roomHash } from "./router.ts";
-import {
-  COUNT_SCOPE, excerptOf, nextOffset, offeredModes, SEARCH_BOUNDS, SEARCH_PAGE_LIMIT, type ModeChoice, type SearchCheck, type SearchKind, type SearchPage as Page,
-  type SearchSnapshot, type SearchSpec,
-} from "./search.ts";
+import { COUNT_SCOPE, excerptOf, nextOffset, offeredModes, SEARCH_BOUNDS, SEARCH_PAGE_LIMIT, type SearchCheck, type SearchPage as Page, type SearchSnapshot } from "./search.ts";
 import { formatInt, localDay, localTime, personHandle, secondsUntil, utcTitle } from "./words.ts";
 
 const SECOND_MS = 1000;
 export const MODE_WORDS: Readonly<Record<SearchMode, string>> = { [SearchMode.Lexical]: "Lexical", [SearchMode.Semantic]: "Semantic", [SearchMode.Hybrid]: "Hybrid" };
-const MODES: readonly ModeChoice[] = ["automatic", SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid];
-const KINDS: ReadonlyArray<{ kind: SearchKind; label: string }> = [{ kind: "all", label: "All" }, { kind: "room", label: "Room messages" }, { kind: "direct", label: "Direct messages" }];
+/** The terms as a refusal names them: "room:, sender:, kind:, archived: and mode:". */
+const TERM_LIST = `${TERM_NAMES.slice(0, -1).map((name) => `${name}:`).join(", ")} and ${TERM_NAMES[TERM_NAMES.length - 1]}:`;
+/** What each term takes, said for a value that is none of it (the ids' syntax: R28, R46). */
+const VALUE_WORDS: Readonly<Record<TermName, string>> = {
+  room: 'room: takes a room id: 1 to 63 characters, lower-case letters, digits, ".", "_" and "-", starting with a letter or digit.',
+  sender: 'sender: takes an account id: 1 to 32 characters, lower-case letters, digits, ".", "_" and "-", starting with a letter or digit.',
+  kind: "kind: takes room or direct, in lower case.",
+  archived: "archived: takes true or false, in lower case.",
+  mode: "mode: takes lexical, semantic or hybrid, in lower case.",
+};
+/** The dialect in short, for "Query syntax" (`query.ts` holds its rules). */
+const SYNTAX_WORDS = Object.freeze({
+  text: 'Words and "quoted text" are searched. Terms narrow the search; each may be given once, anywhere in the query.',
+  terms: [
+    { term: "room:<room id>", says: "one room; without it, all your rooms" },
+    { term: "sender:<account id>", says: "messages of one account" },
+    { term: "kind:room|direct", says: "room messages only, or direct messages only" },
+    { term: "archived:true", says: "archived rooms too" },
+    { term: "mode:lexical|semantic|hybrid", says: "the mode as chosen; without it hybrid when the server offers it, otherwise lexical" },
+  ],
+  colon: 'A word with a colon is read as a term: text that holds a colon goes into quotes, "error: timeout". Attributes alone are not searched.',
+});
 
 /** The confirmed words of the search page (build brief, section 7) and those this unit added where the mockup has none. */
 export const SEARCH_WORDS = Object.freeze({
@@ -65,9 +87,16 @@ export function countWords(page: { result: { total: bigint; countScope: string; 
 export function checkWords(check: SearchCheck): string {
   switch (check.kind) {
     case "blank": return "Type what to search for: the search text may not be empty or only white space.";
+    case "terms-only": return `Attributes alone are not searched. Add the words to search for: ${TERM_LIST} only narrow a search.`;
+    case "unknown-name": return `A word with a colon is read as a term, and its name is not one of ${TERM_LIST}. Text that holds a colon goes into quotes: "error: timeout".`;
+    case "repeated-name": return `${check.name}: is given twice; a query takes each term at most once.`;
+    case "invalid-value": return VALUE_WORDS[check.name];
+    case "unclosed-string": return "A quoted text has no closing double quote.";
+    case "invalid-string": return 'A quoted text is a JSON string: a backslash is written \\\\, a double quote \\", and a tab or a line break as an escape.';
+    case "unpaired-surrogate": return "A quoted text holds half of a surrogate pair, which is no character.";
+    case "stray-quote": return 'A double quote stands inside a word. A quoted text starts and ends with a double quote, with white space around it; a term may quote its whole value: sender:"alice".';
     case "too-long": return `The search text has ${formatInt(check.units)} characters; at most ${formatInt(SEARCH_BOUNDS.queryUnits)} are allowed.`;
     case "nul": return "The search text may not contain a NUL character.";
-    case "sender": return "Sender account: not an account id. An account id is 1 to 32 characters: lower-case letters, digits, \".\", \"_\" and \"-\", starting with a letter or digit.";
     case "offset": return "This page lies beyond the ranking window of the search.";
     case "mode-not-offered": return `${MODE_WORDS[check.mode]} search is not offered by this server.`;
     case "kind-not-indexed": return "Direct messages are not indexed for search on this server.";
@@ -75,7 +104,8 @@ export function checkWords(check: SearchCheck): string {
 }
 
 export interface SearchActions {
-  submit(spec: SearchSpec): void;
+  /** The first page of a query string. */
+  submit(query: string): void;
   page(offset: number): void;
   retry(): void;
   open(room: string, seq: number): void;
@@ -124,49 +154,76 @@ function Hit({ hit, query, mode, account, now, open }: { hit: SearchHit; query: 
     </a></li>;
 }
 
-/** The form's settings; the scope is the room searched, or `null` for every room of which the account is a member. */
-interface Form { query: string; mode: ModeChoice; kind: SearchKind; sender: string; includeArchived: boolean; room: string | null }
+/** The draft a search page starts with: the query string of the page's search, the term of the room whose menu opened
+ * it and a space (choice 10), or nothing. */
+function initialDraft(search: SearchSnapshot): string {
+  if (search.page !== null) return search.page.spec.source;
+  return search.scoped && search.origin !== null ? withRoom("", search.origin) : "";
+}
 
-function initialForm(search: SearchSnapshot): Form {
-  if (search.page !== null) return { ...search.page.spec };
-  return { query: "", mode: "automatic", kind: "all", sender: "", includeArchived: false, room: search.scoped ? search.origin : null };
+/** A selection of the field in UTF-16 units; a caret when `start` equals `end`. */
+interface Selection { readonly start: number; readonly end: number }
+
+/** "Query syntax": the dialect in short, in a popover (closed by Escape and by a press or focus outside it). */
+function QuerySyntax() {
+  const overlay = useOverlay();
+  return <div className="anchor" ref={overlay.anchor}>
+    <button type="button" ref={overlay.trigger} className="link-button" aria-haspopup="dialog" aria-expanded={overlay.open} onClick={overlay.toggle}>Query syntax</button>
+    {overlay.open && <section className="popover search-syntax" aria-label="Query syntax">
+      <p>{SYNTAX_WORDS.text}</p>
+      <dl className="dl dl-stack">{SYNTAX_WORDS.terms.map((entry) => <Fragment key={entry.term}><dt>{entry.term}</dt><dd>{entry.says}</dd></Fragment>)}</dl>
+      <p>{SYNTAX_WORDS.colon}</p>
+    </section>}
+  </div>;
 }
 
 export function SearchPage({ search, account, privileged, pacedUntil, offline, updateRequired, notice, now, actions }: SearchPageProps) {
-  const [form, setForm] = useState<Form>(() => initialForm(search));
-  // The modes offered come from the capabilities, read once the page is shown (and by a search when stale).
+  const [draft, setDraft] = useState(() => initialDraft(search));
+  // A search afresh starts with the caret at the end of its draft; a page shown again keeps the focus where it is.
+  const [selection, select] = useState<Selection | null>(() => search.page === null ? { start: draft.length, end: draft.length } : null);
+  const field = useRef<HTMLInputElement>(null);
+  // With the render that put an edit's draft into the field, before anything else sees the document: the field has the
+  // focus and the edit's selection.
+  useLayoutEffect(() => {
+    if (selection === null) return;
+    const input = field.current;
+    if (input === null) throw new Error("search invariant: a selection for a field that is not in the document");
+    input.focus();
+    input.setSelectionRange(selection.start, selection.end);
+  }, [selection]);
+  // The capabilities are read once the page is shown (and by a search when stale).
   useEffect(() => { actions.wantModes(); }, []);
   const page = search.page;
   const waitUntil = pacedUntil !== null && pacedUntil > now() ? pacedUntil : null;
   useSeconds(page !== null && page.status === "loading" ? waitUntil : null, now);
   const disabled = offline || updateRequired;
-  const spec: SearchSpec = { query: form.query, mode: form.mode, kind: form.kind, sender: form.sender, includeArchived: form.includeArchived, room: form.room };
-  const submit = (event: FormEvent) => { event.preventDefault(); if (!disabled) actions.submit(spec); };
-  /** A filter control changed: a search already made (or refused) runs again with the form as it stands, as Enter does. */
-  const change = (next: Partial<Form>) => {
-    const changed = { ...form, ...next };
-    setForm(changed);
-    if ((search.page !== null || search.check !== null) && !disabled) actions.submit({ query: changed.query, mode: changed.mode, kind: changed.kind, sender: changed.sender, includeArchived: changed.includeArchived, room: changed.room });
+  /** Submits `query`; when the dialect refuses it, the range of what is wrong is selected in the field (the same
+   * reading of the string as the search's own check before sending, whose refusal the page shows). */
+  const submit = (query: string) => {
+    actions.submit(query);
+    const refusal = parseQuery(query).refusal;
+    if (refusal !== null) select({ start: refusal.start, end: refusal.end });
   };
-  const offered = search.capabilities === null ? [SearchMode.Lexical] : offeredModes(search.capabilities, form.kind);
+  const submitForm = (event: FormEvent) => { event.preventDefault(); if (!disabled) submit(draft); };
+  /** A scope button edited the draft: a search already made (or refused) runs again with the draft as it then stands,
+   * as Enter does. */
+  const rescope = (edited: string) => {
+    setDraft(edited);
+    if ((search.page !== null || search.check !== null) && !disabled) submit(edited);
+  };
+  /** An inserter: an edit of the draft alone, at the field's caret. */
+  const insert = (name: TermName) => {
+    const caret = field.current === null ? null : field.current.selectionEnd;
+    if (caret === null) throw new Error("search invariant: an inserter without the field's caret");
+    const edit = withField(draft, caret, name);
+    setDraft(edit.text);
+    select({ start: edit.start, end: edit.end });
+  };
   const origin = search.origin;
-  const administrator = form.room !== null && privileged(form.room);
+  const scope = draftScope(draft);
+  // An administrator's room of which the account is no member, as the draft's one room: term names it (9i).
+  const theirs = scope.kind === "room" && privileged(scope.room) ? scope.room : null;
   const shownSpec = page === null ? null : page.spec;
-
-  const scope = administrator
-    ? <span className="chip chip-warn"><UiIcon name="shield" small />Room {form.room} (as administrator)</span>
-    : <div className="segmented" role="group" aria-label="Scope">
-      {origin !== null && <button type="button" aria-pressed={form.room === origin} onClick={() => change({ room: origin })}>This room: {origin}</button>}
-      <button type="button" aria-pressed={form.room === null} onClick={() => change({ room: null })}>{SEARCH_WORDS.allRooms}</button></div>;
-  const modes = <div className="segmented" role="group" aria-label="Search mode">
-    {MODES.map((mode) => {
-      const available = mode === "automatic" || offered.includes(mode);
-      return <button key={mode} type="button" aria-pressed={form.mode === mode} aria-disabled={available ? undefined : "true"}
-        title={mode === "automatic" ? "Hybrid when the server offers it, otherwise lexical" : available ? undefined : "Not offered by this server"}
-        onClick={() => { if (available) change({ mode }); }}>{mode === "automatic" ? "Automatic" : MODE_WORDS[mode]}</button>;
-    })}</div>;
-  const kinds = <div className="segmented" role="group" aria-label="Kind of message">
-    {KINDS.map((entry) => <button key={entry.kind} type="button" aria-pressed={form.kind === entry.kind} onClick={() => change({ kind: entry.kind })}>{entry.label}</button>)}</div>;
 
   // Which rooms the page's search covers (the summary's "in <n> rooms"): the count of the room list when it was made.
   const scopeWords = (shown: Page) => shown.spec.room !== null ? `in ${shown.spec.room}` : shown.scopeRooms === null ? "in your rooms" : roomCount(shown.scopeRooms);
@@ -182,32 +239,34 @@ export function SearchPage({ search, account, privileged, pacedUntil, offline, u
 
   return <main className="search-page" id="main" tabIndex={-1}>
     {notice}
-    <form className="viewbar" role="search" aria-label="Search messages" id="search-form" onSubmit={submit}>
-      <div className="querybar"><UiIcon name="search" /><input type="search" aria-label="Search text" placeholder="Search messages by words or meaning" value={form.query}
-        autoFocus={page === null} disabled={offline} aria-describedby={offline ? "search-off" : undefined} onChange={(event) => setForm({ ...form, query: event.target.value })} />
+    <form className="viewbar" role="search" aria-label="Search messages" id="search-form" onSubmit={submitForm}>
+      <div className="querybar"><UiIcon name="search" /><input ref={field} type="search" aria-label="Search text" placeholder="Search messages by words or meaning" value={draft}
+        disabled={offline} aria-describedby={offline ? "search-off" : undefined} onChange={(event) => setDraft(event.target.value)} />
         <button className="btn btn-primary" type="submit" disabled={disabled}>Search</button></div>
     </form>
     {offline && <p className="search-offline" id="search-off"><UiIcon name="alert" small />{SEARCH_WORDS.offline}</p>}
-    <div className="filterbar search-filters">
-      <span className="eyebrow">Scope</span>{scope}
+    {/* The row edits the field: its scope buttons and inserters are disabled while the field is. */}
+    <div className="filterbar search-filters" role="group" aria-label="Filter shortcuts">
+      {origin !== null && <button type="button" className="filter" aria-pressed={scope.kind === "room" && scope.room === origin} title={`room:${origin}`} disabled={offline}
+        onClick={() => rescope(withRoom(draft, origin))}>{`This room: ${origin}`}</button>}
+      <button type="button" className="filter" aria-pressed={scope.kind === "all"} disabled={offline} onClick={() => rescope(withoutRoom(draft))}>{SEARCH_WORDS.allRooms}</button>
+      {theirs !== null && <span className="chip chip-warn"><UiIcon name="shield" small />Room {theirs} (as administrator)</span>}
       <span className="filter-divider hide-sm" aria-hidden="true" />
-      <span className="eyebrow">Mode</span>{modes}
-      <span className="filter-divider hide-sm" aria-hidden="true" />{kinds}
-      <input className="input search-sender" aria-label="Sender account" placeholder="Sender account" form="search-form" value={form.sender} disabled={offline}
-        onChange={(event) => setForm({ ...form, sender: event.target.value })} />
-      <label className="check"><input type="checkbox" checked={form.includeArchived} disabled={offline} onChange={(event) => change({ includeArchived: event.target.checked })} />Include archived rooms</label>
+      {TERM_NAMES.map((name) => <button key={name} type="button" className="filter filter-field" aria-label={`Add ${name} filter`} disabled={offline} onClick={() => insert(name)}>{`${name}:`}</button>)}
+      <div className="sortline"><QuerySyntax /></div>
     </div>
     {search.check !== null && <p className="search-check" role="alert" data-search-check={search.check.kind}>{checkWords(search.check)}</p>}
     {done !== null && <p className="search-summary" data-search-summary="">Mode <strong>{MODE_WORDS[done.page.mode!]}</strong>{` ${done.page.automatic ? "(automatic)" : "(chosen)"} · ${countWords(done)} · ${scopeWords(done.page)}`}</p>}
     {notices.length > 0 && <div className="search-notices">{notices}</div>}
     <section className={`search-results${offline ? " is-stale" : ""}`} aria-label="Search results">
-      <Results page={page} account={account} now={now} waitUntil={waitUntil} actions={actions} change={change} />
+      <Results page={page} account={account} now={now} waitUntil={waitUntil} actions={actions} allRooms={() => rescope(withoutRoom(draft))} archivedToo={() => rescope(withArchived(draft))} />
     </section>
   </main>;
 }
 
-function Results({ page, account, now, waitUntil, actions, change }: {
-  page: Page | null; account: string; now: () => number; waitUntil: number | null; actions: SearchActions; change(next: Partial<Form>): void;
+/** `allRooms`, `archivedToo`: the result's own buttons, which edit the draft's `room:` or `archived:` term and submit it. */
+function Results({ page, account, now, waitUntil, actions, allRooms, archivedToo }: {
+  page: Page | null; account: string; now: () => number; waitUntil: number | null; actions: SearchActions; allRooms(): void; archivedToo(): void;
 }) {
   if (page === null) return <div className="empty"><UiIcon name="search" /><h2>{SEARCH_WORDS.idleTitle}</h2><p>{SEARCH_WORDS.idle}</p></div>;
   const spec = page.spec;
@@ -226,7 +285,7 @@ function Results({ page, account, now, waitUntil, actions, change }: {
     if (page.check !== null) return <p className="search-check" role="alert" data-search-check={page.check.kind}>{checkWords(page.check)}</p>;
     if (page.notFound) return <div className="notice notice-warn" role="alert" data-search-failed="not-found"><UiIcon name="alert" /><div className="grow">
       <div className="notice-title">{SEARCH_WORDS.notFoundTitle}</div>The room {spec.room} does not exist, or you may not read it.
-      <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={() => change({ room: null })}>Search all my rooms</button></div></div></div>;
+      <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={allRooms}>Search all my rooms</button></div></div></div>;
     const error = page.error!;
     return <div className="notice notice-danger" role="alert" data-search-failed=""><UiIcon name="alert" /><div className="grow">
       <div className="notice-title">{SEARCH_WORDS.failed}</div>{error.network ? SEARCH_WORDS.noAnswer : SEARCH_WORDS.answered}
@@ -237,8 +296,8 @@ function Results({ page, account, now, waitUntil, actions, change }: {
   const mode = page.mode!;
   if (result.hits.length === 0 && page.offset === 0) return <div className="empty" data-search-empty=""><UiIcon name="search" /><h2>{SEARCH_WORDS.noMatch}</h2>
     <p>Nothing matches <code>{spec.query}</code> {spec.room === null ? "in your rooms" : `in ${spec.room}`}.{spec.includeArchived ? "" : " Messages of archived rooms are not searched."}</p>
-    <div className="row">{!spec.includeArchived && <button type="button" className="btn" onClick={() => change({ includeArchived: true })}>Include archived rooms</button>}
-      {spec.room !== null && <button type="button" className="btn" onClick={() => change({ room: null })}>Search all my rooms</button>}</div></div>;
+    <div className="row">{!spec.includeArchived && <button type="button" className="btn" onClick={archivedToo}>Include archived rooms</button>}
+      {spec.room !== null && <button type="button" className="btn" onClick={allRooms}>Search all my rooms</button>}</div></div>;
   const next = nextOffset({ offset: page.offset, result });
   const previous = page.offset > 0 ? Math.max(0, page.offset - SEARCH_PAGE_LIMIT) : null;
   const first = page.offset + 1, last = page.offset + result.hits.length;
