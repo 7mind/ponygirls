@@ -40,6 +40,26 @@ let
   storeRoot = evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.stateDirectory = "/nix/store"; });
   invalidSettings = evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.settings.jdbcUrl = "ignored"; });
   badListener = evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.settings.listenHost = "0.0.0.0"; });
+  # `settings.embedding` is the server's own block, of either kind (declared: the identity's keys; reported:
+  # manifestUrl in their place). The module has no option of it: it writes the block as given, and the server reads it.
+  embeddingAccess = { endpoint = "http://127.0.0.1:8001/v1/embeddings"; credentialFile = "/fixture/embedding-key"; timeoutSeconds = 60; maxResponseBytes = 4194304; };
+  embeddingBlocks = {
+    declared = embeddingAccess // { model = "embedding-model"; revision = "test-v1"; dimensions = 768; sendDimensions = false; queryPrefix = "query: "; documentPrefix = "document: "; };
+    reported = embeddingAccess // { manifestUrl = "http://127.0.0.1:8001/v1/embeddings/manifest"; };
+  };
+  withEmbedding = embedding: evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.settings = { inherit embedding; }; });
+  # A deployment may give the value of the NixOS module's embedding option here. For a declared block that value holds
+  # `manifestUrl = null`, which the server would take for a stated key: the file is the one of before that option
+  # existed. (The NixOS module alone, for its option's value: what it defines of other modules' options is not read.)
+  systemEmbedding = (lib.evalModules {
+    specialArgs = { inherit pkgs; };
+    modules = [ (import ../nixos/chronicle.nix { mkChroniclePackage = { pkgs }: server; }) {
+      _module.check = false;
+      smind.services.chronicle.embedding = { endpoint = "http://127.0.0.1:8001/v1/embeddings"; model = "embedding-model"; revision = "test-v1"; credentialFile = "/fixture/embedding-key"; dimensions = 768; queryPrefix = "query: "; documentPrefix = "document: "; };
+    } ];
+  }).config.smind.services.chronicle.embedding;
+  forwarded = withEmbedding systemEmbedding;
+  forwardedBlock = ''{"credentialFile":"/fixture/embedding-key","dimensions":768,"documentPrefix":"document: ","endpoint":"http://127.0.0.1:8001/v1/embeddings","maxResponseBytes":4194304,"model":"embedding-model","queryPrefix":"query: ","revision":"test-v1","sendDimensions":false,"timeoutSeconds":60}'';
   badName = evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.passwords."../escape" = { passwordFile = "/fixture/password"; revisionFile = "/fixture/revision"; }; });
   scripts = {
     setup = services.custom-archive-setup.Service.ExecStart;
@@ -59,6 +79,14 @@ assert rendered.value.jdbcUrl == "jdbc:postgresql://127.0.0.1:25433/chronicle";
 assert rendered.value.databaseUser == "chronicle";
 assert rendered.value.databasePasswordFile == "/fixture/database-password";
 assert rendered.value.users == fixture.smind.hm.services.chronicle.settings.users;
+assert !(rendered.value ? embedding);
+assert lib.all (block: let config = withEmbedding block; in lib.all (a: a.assertion) config.assertions
+  && config.lib.ponygirls.chronicleServer.serverConfig.value == rendered.value // { embedding = block; }) (builtins.attrValues embeddingBlocks);
+assert systemEmbedding.manifestUrl == null && lib.all (a: a.assertion) forwarded.assertions;
+assert builtins.toJSON forwarded.lib.ponygirls.chronicleServer.serverConfig.value.embedding == forwardedBlock;
+assert builtins.removeAttrs forwarded.lib.ponygirls.chronicleServer.serverConfig.value [ "embedding" ] == rendered.value;
+# Only that key and only when it is null: a null of another key is written as given.
+assert (withEmbedding (embeddingBlocks.declared // { manifestUrl = null; sendDimensions = null; })).lib.ponygirls.chronicleServer.serverConfig.value.embedding == embeddingBlocks.declared // { sendDimensions = null; };
 assert services.custom-archive-setup.Unit.Wants == [ "external-secrets.service" ];
 assert !(services.custom-archive-setup.Unit ? Requires);
 assert services.custom-archive.Unit.Requires == [ "custom-archive-migrate.service" "embedding.service" ];
