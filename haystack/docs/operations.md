@@ -217,7 +217,13 @@ current search/shared retrieval projections in bounded128-key batches, locking
 and rereading each source before transactional projection, never rewriting item
 text/history/replays. Metadata/value/completion queries are bounded SQL, not a
 whole-document download. Shared IndexingWorker renews leases during model IO;
-ordinary reads/writes do not depend on provider success. Corpus/profile changes
-require reviewed rebuild/cutover; approvals never infer secrets from arbitrary
+ordinary reads/writes do not depend on provider success. A change of the corpus
+policy or of the embedding model is rebuilt by the next start itself: every item is
+projected under the new profile and embedded again by the worker, and semantic and
+hybrid results count the rest as `pending` meanwhile. The embedding identity is
+declared in the configuration or reported by the embedding service (`manifestUrl`);
+the start records the manifest it adopts, and a running server holds when its
+service reports another one until a restart adopts it (server/README, "The
+embedding identity"). Approvals never infer secrets from arbitrary
 fields. Dynamic logs carry fixed allowlisted labels/counters only. Per-role PG
 logging controls must come from the per-host provider, not cluster-wide changes.
