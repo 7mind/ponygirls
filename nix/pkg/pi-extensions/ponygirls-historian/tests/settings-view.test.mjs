@@ -627,6 +627,53 @@ test('review 4: the upload switch is written to the project location confirmed a
   assert.deepEqual([existsSync(join(retargeted, '.pi', 'historian.json')), existsSync(f.projectTarget), storedUpload(f).tokenHash], [false, false, null]);
 });
 
+test('review 6, global tab: the capture file is written first; when the upload file then cannot be written, the capture setting stays saved and the dialog says so', async t => {
+  const f = adapterFixture(t); withDestination(f);
+  const controller = f.make(), before = readFileSync(f.chronicle.path, 'utf8');
+  controller.selectScope('global'); select(controller, 'upload'); controller.toggleSelected();
+  await edit(controller, f.dialogs, 'focus', 'Saved before the upload file');
+  onceBetweenWrites(f, () => existsSync(f.preferences.path), () => chmodSync(f.agentDir, NO_NEW_FILES));
+  try { await run(controller.beginApply()); } finally { chmodSync(f.agentDir, PRIVATE_DIRECTORY); }
+  assert.match(controller.state().notice, /^Apply did not complete: Error: The other settings of this Apply were saved; Chronicle upload was not: EACCES/);
+  assert.deepEqual([f.preferences.readOverrides(), readFileSync(f.chronicle.path, 'utf8'), controller.pending('global').length, f.applied.length],
+    [{ focus: 'Saved before the upload file' }, before, 2, 0]);
+  assert.deepEqual(uploadCells(controller, 'global'), { checked: true, localText: 'on', effectiveText: 'on', origin: 'global', inactive: '', staged: true }, 'the switch is still only staged');
+});
+
+test('review 6, global tab: a capture setting that is refused leaves the upload file as it was', async t => {
+  const f = adapterFixture(t); withDestination(f); withoutModel(f);
+  const controller = f.make(), before = readFileSync(f.chronicle.path, 'utf8');
+  controller.selectScope('global'); select(controller, 'upload'); controller.toggleSelected();
+  select(controller, 'enabled'); controller.toggleSelected();
+  await run(controller.beginApply());
+  assert.match(controller.state().notice, /^Apply did not complete: Error: Configure a Historian model before enabling\./);
+  assert.deepEqual([readFileSync(f.chronicle.path, 'utf8'), existsSync(f.preferences.path)], [before, false]);
+});
+
+test('review 6, project tab: the project file is written first, with the capture setting and the switch; when the fingerprint then cannot be stored, both stay saved and the dialog says so', async t => {
+  const f = adapterFixture(t); withDestination(f);
+  const controller = f.make(), before = readFileSync(f.chronicle.path, 'utf8');
+  controller.selectScope('project'); select(controller, 'upload'); controller.toggleSelected();
+  await edit(controller, f.dialogs, 'focus', 'Saved before the fingerprint');
+  onceBetweenWrites(f, () => existsSync(f.projectTarget), () => chmodSync(f.agentDir, NO_NEW_FILES));
+  try { await run(controller.beginApply()); } finally { chmodSync(f.agentDir, PRIVATE_DIRECTORY); }
+  assert.match(controller.state().notice,
+    /^Apply did not complete: Error: The settings of this Apply were saved; the fingerprint of the token was not stored, switch Chronicle upload on again to store it: EACCES/);
+  const project = JSON.parse(readFileSync(f.projectTarget, 'utf8'));
+  assert.deepEqual([project.focus, project.upload, readFileSync(f.chronicle.path, 'utf8'), f.applied.length], ['Saved before the fingerprint', true, before, 0]);
+  assert.deepEqual(uploadCells(controller, 'project'), { checked: true, localText: 'on', effectiveText: 'on', origin: 'project', inactive: '', staged: true });
+});
+
+test('review 6, project tab: a capture setting that is refused leaves the project file unwritten and the upload file as it was', async t => {
+  const f = adapterFixture(t); withDestination(f); withoutModel(f);
+  const controller = f.make(), before = readFileSync(f.chronicle.path, 'utf8');
+  controller.selectScope('project'); select(controller, 'upload'); controller.toggleSelected();
+  select(controller, 'enabled'); controller.toggleSelected();
+  await run(controller.beginApply());
+  assert.match(controller.state().notice, /^Apply did not complete: Error: Configure a Historian model before requesting project ON\./);
+  assert.deepEqual([readFileSync(f.chronicle.path, 'utf8'), existsSync(f.projectTarget)], [before, false]);
+});
+
 async function extensionFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'historian-command-ui-'));
   const agentDir = join(directory, 'agent');
