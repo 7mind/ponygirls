@@ -173,8 +173,14 @@ Models view".
 - **A server whose `storage` is `clickhouse` has no Models view**: the store for the readings is not built for that
   engine, the menu has no entry, and the server says `haystack: models view: not on this store` at its start.
   After `migrate-store` the readings stay in the retired PostgreSQL store and are not carried.
-- A server that is stopped in order writes its last minute within 5 s; one that is killed loses at most the minute
-  in progress, which the page shows as not recorded.
+- What is not written is a gap on the page ("not recorded"), never a zero. While the database does not take a
+  minute's readings they wait in the server's memory, the ten latest minutes at the most; an older one is dropped,
+  and the server says so (`haystack: model readings: minute dropped …`). They are written when the database takes
+  them again. A server that is killed loses what its memory held: the minute in progress, and the minutes that
+  waited if the database was away, up to those ten.
+- A server that is told to stop finishes the unit of work it has in hand, then attempts once to write the minutes
+  that wait and the minute in progress, and waits 5 s for that; what is not written by then is lost. The 5 s are
+  the wait for that last write, not a bound of the stop.
 
 ## Known bounds (disclosed, never silent)
 
