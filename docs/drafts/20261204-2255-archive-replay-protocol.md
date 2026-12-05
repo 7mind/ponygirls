@@ -240,3 +240,32 @@ Instrument after the run: the report gained requests per compaction, the way eac
 this sensitivity table; in the replay itself a compaction that Pi's preparation refuses now leaves the branch
 going on across the session's compaction. No compaction was refused in any run, and on 30 sessions by 3 cells
 the instrument as merged gives grid 3's outputs byte for byte.
+
+## Amendment 4, 5 December 2026 01:56 UTC, after an independent reading of the results
+
+One reader, with the results, this protocol, the machine reports and the instrument, one pass. No figure
+differed from its source. One statement went beyond its evidence and is corrected (that nothing in the replay
+spoke against a cap of 64: by the fourth criterion that cell has 35 requests above 95% of the window against
+23). Eleven further findings did not block; those that concern this protocol:
+
+- Correction to amendment 3. The shipped cell was rerun under the two reasoning settings and with every factor
+  at 1.25, not under the two settings for the density of results below 4,096 characters. Those cannot change a
+  cell at the shipped minimum, which never archives such results; the rows of 4,096 / 256 are identical under
+  them.
+- The rule as applied. The protocol words all four criteria "over the sessions with a window of 500,000 or
+  more". Compactions and overflow compactions are counted so; batches, re-read and requests above 95% are over
+  all windows. With a 272,000 window no batch is made in any cell (the trigger, 190,400, lies above the highest
+  level reached there, 182,389) and every cell has the same 213 compactions, so batches and requests above 95%
+  are the same either way and the re-read of every cell holds the same addend. No verdict can depend on it; the
+  re-read percentages are slightly smaller than over the larger windows alone.
+- The registered setting "no thinking leaving at a batch". Since amendment 2 a cell's count is carried by the
+  session's real changes, which hold what the session's own batches took of reasoning. With the term off that
+  stays in every cell's count on the session's schedule; only a cell's own batches free content alone. The
+  setting is reported as "reasoning term off" with that meaning. Under it 2,048 / 256 qualifies; the results
+  report its verdict as depending on the model, as this protocol requires.
+- Amendment 2 promised the batch counts under the shipped cap and the verdicts of grids 1 and 2 beside the
+  third's, and requests per compaction by window. They were missing from the first version of the results and
+  are in it now.
+
+Added after the reading: 4,096 / 64 under the two reasoning settings (142 runs with the frozen instrument
+`a79f28cab`, none failed), because the recommendation names that cell and only 4,096 / 256 had been run.
