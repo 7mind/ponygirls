@@ -34,7 +34,11 @@ stays visible while scrolling. There are no page numbers or Next/Back controls.
 In relevance order the counter names all the records the query selects and how
 many are loaded ("41 records · 20 loaded"); in column order it says what is
 loaded and whether more follow ("20 loaded · more available"); at the end, "All
-N records loaded".
+N records loaded". At the end of a relevance-ordered list whose last batch
+names another number of records than are loaded, the counter keeps both counts
+("42 records · 41 loaded", "40 records · 41 loaded"): a record entered the
+result behind the consumed cursor, or a loaded one left the result, and the
+list shows that only when it is searched again.
 
 Changing the query or the order restarts the list. The query, the column and
 its direction live in the URL fragment (`#/<list>?q=&sort=&direction=`; without
@@ -59,9 +63,12 @@ A failed next-batch request preserves the loaded rows, and automatic loading
 stops: no failure triggers a request by itself. What goes on from it depends on
 the failure. After an outage, and after the refusal of a mode the query names,
 **Retry loading records** asks for the same batch again with the kept
-continuation cursor. After the refusal of a batch of a query that names no mode
-the same batch is not offered again: **Search again** asks for the query from
-its first result (see "Search text, modes and the cards"). Responses from
+continuation cursor. After the refusal of a batch of a query that names no mode,
+and after the refusal of a continuation cursor itself (`invalid-cursor`, also
+in a reload of the loaded rows), the same batch is not offered again: **Search
+again** asks for the query from its first result (see "Search text, modes and
+the cards"). While such a failure of a reload stands, **Records changed ·
+Show**, which would repeat the reload, is not offered either. Responses from
 superseded searches or sort orders cannot replace or append to the active
 result set.
 
@@ -135,7 +142,9 @@ query itself, on a first batch, a later one or a reload, its diagnostics are
 shown on the query and the results are cleared. A link of the earlier Search view
 (`#/search?q=&mode=&project=&archived=`) is rewritten once into one visible
 query: the old text in parentheses, then `project:`, `archived:all` and `mode:`
-as terms. The old text was web-search syntax, and the query language can read
+as terms. An old text in which the query language reads a `mode:` term is not
+put into parentheses, where the server would refuse that term: the terms follow
+it. The old text was web-search syntax, and the query language can read
 it otherwise (`type:todo` is an attribute term, not two words): a link that
 carried a text shows a notice that it was made for the earlier Search and that
 its text is now read as a query; what the language refuses gets the server's
@@ -154,10 +163,10 @@ npm run test:browser -w web
 
 `web/tests-browser/browse.mjs` checks real scrolling, global sort order,
 keyboard activation, URL reload, mobile overflow, stale in-flight requests,
-append retries, and tag-filter navigation. Set `HAYSTACK_BROWSER_CHECK='browse '`
-to run those checks alone through `web/tests-browser/run.mjs`. `HAYSTACK_FIREFOX`
-selects a Firefox executable explicitly instead of `HAYSTACK_CHROMIUM`; there
-is no automatic browser fallback. Use a runtime compatible with Playwright.
+append retries, and tag-filter navigation. For `web/tests-browser/run.mjs`,
+`HAYSTACK_FIREFOX` selects a Firefox executable explicitly instead of
+`HAYSTACK_CHROMIUM`; there is no automatic browser fallback. Use a runtime
+compatible with Playwright.
 The local HTTP fixture injects delayed and failed search responses; production
 server code has no fault-injection hooks.
 
@@ -165,8 +174,10 @@ server code has no fault-injection hooks.
 controlled answers of the unified search (the React UI in Chromium; `find`,
 `find-analyze`, completion and the live socket answered by the script): the
 requests of every interaction, the order controls, the List and Cards switch,
-the mode line and notices, a refused mode and a refused later batch, what a
-live change does, and an old Search link. It needs no server.
+the mode line and notices, a refused mode, a refused later batch and a refused
+cursor, the counter at the end of a list, the offer to include archived records
+on an empty result, what a live change does, and an old Search link. It needs
+no server.
 
 `web/tests-browser/find.mjs` checks the unified search against two real
 servers: one configured with a loopback stub embedding endpoint started by the

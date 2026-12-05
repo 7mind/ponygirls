@@ -4,17 +4,19 @@ const MAX_QUERY = 4096;
 /** Values written without quotes, as the server spells them in completions. */
 const BARE_VALUE = /^[A-Za-z0-9._~-]+$/;
 /**
- * What separates the terms of an expression: the white space of the server's lexer, and nothing else. ECMAScript's `\s`
+ * The white space of the server's lexer, which separates the tokens of an expression, and no other. ECMAScript's `\s`
  * has more (U+00A0 among them), which the server reads as part of a token: `tag:x<U+00A0>mode:lexical` is one tag value
  * there. Every edit and the completion's token use this one predicate.
  */
 const lexerSpace = (char: string) => char === " " || char === "\t" || char === "\n" || char === "\r";
 /**
  * Whether the server reads `query` as no query at all (`Parser.blank`: every character is white space by Java's
- * `Character.isWhitespace` or `Character.isSpaceChar`, or U+FEFF). ECMAScript's `trim()` removes that same set but for
- * U+001C to U+001F. A blank query has no terms and an empty body for every edit.
+ * `Character.isWhitespace` or `Character.isSpaceChar`, or U+FEFF). That is ECMAScript's `\s` and U+001C to U+001F, which
+ * Java's `isWhitespace` has and `\s` has not. A blank query has no terms and an empty body for every edit; in a query
+ * that is not blank these characters separate nothing (`lexerSpace`).
  */
-const blank = (query: string) => query.trim() === "";
+const BLANK = /^[\s\u001c-\u001f]*$/;
+const blank = (query: string) => BLANK.test(query);
 /** `query` without the separators at its end, and at both ends: any other character there belongs to a term. */
 function withoutTrailingSpace(query: string): string {
   if (blank(query)) return "";
@@ -31,27 +33,28 @@ function withoutOuterSpace(query: string): string {
 
 function completeBody(query: string): boolean {
   let quoted = false, escaped = false, depth = 0, brackets = 0;
+  // The expression outside its strings, each separator as one space: the patterns below know no other white space.
   let structure = "";
   for (const char of query) {
     if (escaped) { escaped = false; structure += "x"; continue; }
     if (quoted && char === "\\") { escaped = true; structure += "x"; continue; }
     if (char === '"') { quoted = !quoted; structure += "x"; continue; }
     if (quoted) { structure += "x"; continue; }
-    structure += char;
+    structure += lexerSpace(char) ? " " : char;
     if (char === "(") depth++;
     if (char === ")" && --depth < 0) return false;
     if (char === "[") brackets++;
     if (char === "]" && --brackets < 0) return false;
   }
-  if (quoted || escaped || depth !== 0 || brackets !== 0 || /\(\s*\)|\[\s*\]|(?:[:<>=!,])\s*\]|(?:[:<>=!,]|\b(?:AND|OR|NOT)|(?:^|[\s(])-)\s*\)|\(\s*(?:AND|OR)\b/i.test(structure)) return false;
-  for (const link of structure.matchAll(/\blink:\s*\[([^\]]*)\]/gi)) {
-    if (!/^\s*[^,\s][^,]*,\s*[^,\s][^,]*$/.test(link[1]!)) return false;
+  if (quoted || escaped || depth !== 0 || brackets !== 0 || /\( *\)|\[ *\]|(?:[:<>=!,]) *\]|(?:[:<>=!,]|\b(?:AND|OR|NOT)|(?:^|[ (])-) *\)|\( *(?:AND|OR)\b/i.test(structure)) return false;
+  for (const link of structure.matchAll(/\blink: *\[([^\]]*)\]/gi)) {
+    if (!/^ *[^, ][^,]*, *[^, ][^,]*$/.test(link[1]!)) return false;
   }
-  for (const field of structure.matchAll(/\bfield\s*\[[^\]]*\]/gi)) {
-    if (!/^\s*(?:!=|<=|>=|=|<|>)/.test(structure.slice(field.index + field[0].length))) return false;
+  for (const field of structure.matchAll(/\bfield *\[[^\]]*\]/gi)) {
+    if (!/^ *(?:!=|<=|>=|=|<|>)/.test(structure.slice(field.index + field[0].length))) return false;
   }
-  const tail = query.trimEnd();
-  return tail === "" || !/(?:\b(?:AND|OR|NOT)\b|[-:(<>=!,])\s*$/i.test(tail);
+  const tail = withoutTrailingSpace(query);
+  return tail === "" || !/(?:\b(?:AND|OR|NOT)\b|[-:(<>=!,])$/i.test(tail);
 }
 
 export function appendFilter(query: string, field: string, value: string): string | null {
@@ -65,13 +68,14 @@ export function appendFilter(query: string, field: string, value: string): strin
 }
 
 /**
- * `terms` conjoined with the whole `body` in parentheses, the body as it is: a directive in it is not moved. null when
- * the body is no complete expression or the result passes the query limit.
+ * `terms` conjoined with `body`, the body as it is: after a body that holds a directive, nothing in parentheses
+ * (`afterDirectiveQuery`); otherwise with the whole body in parentheses. null when the body is no complete expression
+ * or the result passes the query limit.
  */
 export function conjoinTerms(body: string, terms: readonly string[]): string | null {
   if (!completeBody(body)) return null;
   const whole = withoutOuterSpace(body);
-  const next = [...(whole === "" ? [] : [`(${whole})`]), ...terms].join(" ");
+  const next = directiveOf(body) !== null ? terms.reduce(afterDirectiveQuery, body) : [...(whole === "" ? [] : [`(${whole})`]), ...terms].join(" ");
   return next.length <= MAX_QUERY ? next : null;
 }
 
@@ -83,23 +87,110 @@ export function filterTerm(field: string, value: string): string {
 /** A top-level term and its place in the expression (UTF-16 offsets, the end exclusive). */
 interface Term { readonly text: string; readonly start: number; readonly end: number }
 
-/** Top-level terms of an expression: the lexer's white space outside JSON strings, parentheses and brackets separates them. */
+/** A token as the server's lexer cuts it (UTF-16 offsets, the end exclusive). */
+type TokenKind = "lparen" | "rparen" | "lbracket" | "rbracket" | "comma" | "colon" | "minus" | "op" | "quoted" | "word";
+interface Token { readonly kind: TokenKind; readonly start: number; readonly end: number }
+const PUNCTUATION: ReadonlyMap<string, TokenKind> = new Map([["(", "lparen"], [")", "rparen"], ["[", "lbracket"], ["]", "rbracket"], [",", "comma"], [":", "colon"], ["-", "minus"]]);
+const COMPARISON_START = "=<>!";
+/** Where the lexer ends a word: at its white space and at ten characters more. */
+const WORD_END = ' \t\n\r()"[],=<>!';
+
+/**
+ * The tokens of an expression: a port of the server's `Lexer.lex`, line by line
+ * (haystack/server/src/main/scala/haystack/query/Parser.scala, lines 20 to 51 at cff132175; the numbers below are its).
+ * It differs in one thing: where the lexer refuses the expression (a lone `!`, a string that is not closed or is no JSON
+ * string) the port yields the token it was reading, because an edit keeps every character of a draft.
+ */
+function tokensOf(query: string): Token[] {
+  const tokens: Token[] = [];
+  let i = 0;
+  while (i < query.length) {
+    const start = i, c = query[i]!;
+    const punctuation = PUNCTUATION.get(c);
+    if (lexerSpace(c)) i++;                                                                   // 25
+    else if (punctuation !== undefined) { i++; tokens.push({ kind: punctuation, start, end: i }); }   // 20, 26
+    else if (COMPARISON_START.includes(c)) {                                                  // 27
+      i++;
+      if (i < query.length && query[i] === "=" && c !== "=") i++;                             // 29
+      tokens.push({ kind: "op", start, end: i });                                             // 31; 30 refuses a lone `!`
+    } else if (c === '"') {                                                                   // 32
+      i++;
+      let escaped = false, closed = false;
+      while (i < query.length && !closed) {                                                   // 36
+        const d = query[i]!;
+        if (!escaped && d === '"') closed = true;                                             // 38
+        escaped = !escaped && d === "\\";                                                     // 39
+        i++;
+      }
+      tokens.push({ kind: "quoted", start, end: i });                                         // 44; 42 and 45 refuse the string
+    } else {
+      while (i < query.length && !WORD_END.includes(query[i]!)) i++;                          // 21, 49
+      tokens.push({ kind: "word", start, end: i });                                           // 50
+    }
+  }
+  return tokens;
+}
+
+/** A word token that is AND, OR or NOT, without case, is that operator to the server's parser wherever it stands (`keyword`, line 109). */
+const OPERATOR = /^(?:AND|OR|NOT)$/i;
+/** A word token `mode:…`, whatever its value (the parser's `modeToken`, line 122). */
+const MODE_TOKEN = /^mode:/i;
+/**
+ * Whether `next` is the value of `name`: the parser gives a name without a value (a word token whose first colon is its
+ * last character) the word or string after it, whatever white space lies between (`value`, lines 192 to 198), and in the
+ * language of `find` never a `mode:` token (line 196).
+ */
+function takesValue(query: string, name: Token, next: Token): boolean {
+  return name.kind === "word" && query.slice(name.start, name.end).indexOf(":") === name.end - name.start - 1 &&
+    (next.kind === "quoted" || (next.kind === "word" && !MODE_TOKEN.test(query.slice(next.start, next.end))));
+}
+
+/**
+ * Top-level terms of an expression, from its tokens. Tokens with none of the lexer's white space between them are one
+ * term, as typed (`tag:"a b"`, `field["/n"]>=3`, `-draft`), and brackets belong to their term with all they hold. Where
+ * the server's parser reads otherwise, its reading is taken:
+ * - an operator and a parenthesised group are terms of their own although nothing separates them from their
+ *   neighbours (`a OR(b)`, `"a"OR b`; lines 140 to 141, 164 to 165, 173 to 178);
+ * - a minus begins a term, since it negates what follows it (`"a"- b`; line 173), unless it follows a comparison, where
+ *   it is the sign of a number (line 221);
+ * - a name without a value takes the word or string after it as its value, and that value takes none itself
+ *   (`tag: OR`; `takesValue`).
+ */
 function termsOf(query: string): Term[] {
   const terms: Term[] = [];
   if (blank(query)) return terms;
-  let start = -1, quoted = false, escaped = false, depth = 0;
-  const close = (end: number) => { if (start !== -1) terms.push({ text: query.slice(start, end), start, end }); start = -1; };
-  for (let index = 0; index < query.length; index++) {
-    const char = query[index]!;
-    if (escaped) escaped = false;
-    else if (quoted && char === "\\") escaped = true;
-    else if (char === '"') quoted = !quoted;
-    else if (!quoted && (char === "(" || char === "[")) depth++;
-    else if (!quoted && (char === ")" || char === "]")) depth--;
-    if (!quoted && depth === 0 && lexerSpace(char)) { close(index); continue; }
-    if (start === -1) start = index;
+  const tokens = tokensOf(query);
+  const text = (token: Token) => query.slice(token.start, token.end);
+  const operator = (token: Token) => token.kind === "word" && OPERATOR.test(text(token));
+  /** The token that closes what the token at `open` opens; the last token when none does. */
+  const closing = (open: number, opens: TokenKind, closes: TokenKind) => {
+    let depth = 0;
+    for (let index = open; index < tokens.length; index++) {
+      if (tokens[index]!.kind === opens) depth++;
+      else if (tokens[index]!.kind === closes && --depth === 0) return index;
+    }
+    return tokens.length - 1;
+  };
+  let first = 0;
+  while (first < tokens.length) {
+    let last = first;
+    if (tokens[first]!.kind === "lparen") last = closing(first, "lparen", "rparen");
+    else if (!operator(tokens[first]!)) {
+      let isValue = false;
+      for (;;) {
+        if (tokens[last]!.kind === "lbracket") last = closing(last, "lbracket", "rbracket");
+        const next = tokens[last + 1];
+        if (next === undefined) break;
+        const value: boolean = !isValue && takesValue(query, tokens[last]!, next);
+        if (!value && (next.start !== tokens[last]!.end || next.kind === "lparen" || operator(next) || (next.kind === "minus" && tokens[last]!.kind !== "op"))) break;
+        last++;
+        isValue = value;
+      }
+    }
+    const start = tokens[first]!.start, end = tokens[last]!.end;
+    terms.push({ text: query.slice(start, end), start, end });
+    first = last + 1;
   }
-  close(query.length);
   return terms;
 }
 
@@ -135,14 +226,61 @@ function directiveMode(term: string): DirectiveMode | null {
 
 /**
  * The directive of `query`, null when it has none. In every expression the server accepts, the directive is exactly
- * the one top-level term that matches `mode:(lexical|semantic|hybrid)` without case.
+ * the one top-level word token that matches `mode:(lexical|semantic|hybrid)` without case and has the lexer's white
+ * space or an end of the expression on both sides: the server refuses one that touches another token (`readDirective`,
+ * line 132). The top level is where as many parentheses and brackets were closed as opened, of either kind: that is
+ * also what is read in a draft in which they do not match, where the terms of the edits are not looked for.
  */
 export function directiveOf(query: string): Directive | null {
-  for (const term of termsOf(query)) {
-    const mode = directiveMode(term.text);
-    if (mode !== null) return { mode, start: term.start, end: term.end };
+  const separated = (token: Token) => (token.start === 0 || lexerSpace(query[token.start - 1]!)) && (token.end === query.length || lexerSpace(query[token.end]!));
+  let depth = 0;
+  for (const token of tokensOf(query)) {
+    if (token.kind === "lparen" || token.kind === "lbracket") depth++;
+    else if (token.kind === "rparen" || token.kind === "rbracket") depth--;
+    else if (depth === 0 && token.kind === "word" && separated(token)) {
+      const mode = directiveMode(query.slice(token.start, token.end));
+      if (mode !== null) return { mode, start: token.start, end: token.end };
+    }
   }
   return null;
+}
+
+const ARCHIVED_FIELD = "archived";
+const STATUS_FIELD = "status";
+const ARCHIVED_STATUS = "archived";
+
+/**
+ * Whether the server reads an archive selector in `query`, an expression it accepted: then its default, which leaves
+ * archived records out, does not apply (`Query.hasArchiveSelector`,
+ * haystack/server/src/main/scala/haystack/query/Model.scala, lines 44 to 51 at cff132175). A selector is an `archived:`
+ * predicate or `status:archived`, at any depth and under any operator. As the parser reads them (Parser.scala): the name
+ * without case (line 235), the status exactly (line 272), the value after the name's colon or, for a name without one,
+ * the word or string after it (`takesValue`), which is then no term of its own.
+ */
+export function hasArchiveSelector(query: string): boolean {
+  const tokens = tokensOf(query);
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (token.kind !== "word") continue;
+    const text = query.slice(token.start, token.end), colon = text.indexOf(":");
+    if (colon === -1) continue;
+    const name = text.slice(0, colon).toLowerCase();
+    const next = tokens[index + 1];
+    const apart = next !== undefined && takesValue(query, token, next) ? next : null;
+    if (apart !== null) index++;
+    if (name === ARCHIVED_FIELD) return true;
+    if (name === STATUS_FIELD && (apart === null ? text.slice(colon + 1) : valueOf(query, apart)) === ARCHIVED_STATUS) return true;
+  }
+  return false;
+}
+
+/** The value a word or string token stands for; null for a string that is no JSON string, which the server refuses. */
+function valueOf(query: string, token: Token): string | null {
+  const text = query.slice(token.start, token.end);
+  if (token.kind !== "quoted") return text;
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return null; }
+  return typeof value === "string" ? value : null;
 }
 
 /** `query` with the value of its `directive` replaced by `mode`; null past the query limit. */
@@ -180,12 +318,28 @@ export function hasConjunct(query: string, term: string): boolean {
 }
 
 /**
+ * `query` without its terms `from` to `to` (exclusive) and one separator beside them: every other term keeps the
+ * separator it had, and none appears where there was none. The separator after the removed terms goes with them when
+ * they had one on both sides or began the expression, the one before them when they ended it; where they touched one
+ * of their two neighbours, the only separator stays between the two. White space outside the first and the last term
+ * separates nothing and stays.
+ */
+function withoutTerms(query: string, terms: readonly Term[], from: number, to: number): string {
+  const start = terms[from]!.start, end = terms[to - 1]!.end;
+  const before = terms[from - 1], after = terms[to];
+  if (after === undefined) return query.slice(0, before === undefined ? start : before.end) + query.slice(end);
+  if (before === undefined || (before.end < start && end < after.start)) return query.slice(0, start) + query.slice(after.start);
+  return query.slice(0, start) + query.slice(end);
+}
+
+/**
  * Turns a filter shortcut on (conjoins its term with the whole expression) or off (removes that conjunct and its
- * adjacent AND). null when the expression is incomplete or the result would exceed the query limit.
+ * adjacent AND, `withoutTerms`). null when the expression is incomplete or the result would exceed the query limit.
  */
 export function toggleConjunct(query: string, term: string): string | null {
   if (!completeBody(query)) return null;
-  const terms = topLevelTerms(query);
+  const placed = termsOf(query);
+  const terms = placed.map((candidate) => candidate.text);
   const index = conjunctIndex(terms, term);
   let next: string;
   if (index === -1) {
@@ -196,7 +350,7 @@ export function toggleConjunct(query: string, term: string): string | null {
     const and = (at: number) => at >= 0 && at < terms.length && /^AND$/i.test(terms[at]!);
     const from = and(index - 1) ? index - 1 : index;
     const to = from === index && and(index + 1) ? index + 2 : index + 1;
-    next = [...terms.slice(0, from), ...terms.slice(to)].join(" ");
+    next = withoutTerms(query, placed, from, to);
   }
   return next.length <= MAX_QUERY ? next : null;
 }

@@ -358,7 +358,11 @@ await check("a suggestion is preselected only when it completes the typed term: 
   assert.equal(await query.inputValue(),'mode:catalogue ux-record-');
   assert.equal(await popup.isVisible(),false,'applying the query closes the suggestions');
   // The arrows choose among suggestions that are not preselected: up from the bottom, down from the top.
+  // Playwright's fill selects the text the field holds before it types over it, and the browser tells the field so with a
+  // `select` event at a later frame: the field then builds its suggestions again, none chosen. The arrows wait for it.
+  await query.evaluate(node=>{window.__ux.selectEvents=0;node.addEventListener('select',()=>{window.__ux.selectEvents++;},{once:true});});
   await query.fill('mode:catalogue ux-record- ');
+  await page.waitForFunction(()=>window.__ux.selectEvents===1);
   await options.first().waitFor();
   await query.press('ArrowUp');
   assert.equal(await query.getAttribute('aria-activedescendant'),await options.last().getAttribute('id'));

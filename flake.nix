@@ -49,7 +49,9 @@
             MANURE_POSIX_STATIC = "${(pkgs.callPackage ./nix/pkg/manure/posix.nix { }).static}/lib";
           });
         devShells.chronicle = pkgs.mkShell ({
-          packages = [ chronicleTools.graal chronicleTools.baboon chronicleTools.sbt chronicleTools.postgres pkgs.nodejs_24 pkgs.python3 pkgs.git pkgs.pkg-config pkgs.zlib pkgs.openssl pkgs.stdenv.cc ]
+          packages = [ chronicleTools.graal chronicleTools.baboon chronicleTools.sbt chronicleTools.postgres pkgs.nodejs_24 pkgs.python3 pkgs.git pkgs.pkg-config pkgs.zlib pkgs.openssl pkgs.stdenv.cc
+            # `pdftotext` for manure/tests/browser/editable.mjs and viewers.mjs when they run in this shell; the manure-native check has it.
+            pkgs.poppler-utils ]
             # `unshare` and `ip` for the network namespaces of chronicle/web/tests-browser/run-all.mjs (CHRONICLE_BROWSER_NETNS).
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.util-linux pkgs.iproute2 ];
           JAVA_HOME = chronicleTools.graal.home;
@@ -406,6 +408,7 @@
           ponygirls-pi-search = pkgs.runCommand "ponygirls-pi-search-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            EMBEDDING_MANIFEST_CASES = "${./shared/retrieval-core/src/test/resources/embedding-manifest-cases.json}";
           } ''
             export HOME=$TMPDIR
             cp -r ${./nix/pkg/pi-extensions/ponygirls-pi-search} ponygirls-pi-search
@@ -943,6 +946,7 @@
           shared-clickhouse-modules = import ./nix/tests/shared-clickhouse-modules.nix { inherit pkgs nixpkgs inputs; };
           chronicle-modules = import ./nix/tests/chronicle-modules.nix { inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle; };
           chronicle-hm-server = import ./nix/tests/chronicle-hm-server.nix { inherit pkgs; chronicleModule = self.homeManagerModules.chronicleServer; };
+          embedding-server-hm-eval = import ./nix/tests/embedding-server-hm-eval.nix { inherit pkgs; embeddingServerModule = self.homeManagerModules.embeddingServer; };
           agentic-services-hm-eval = import ./nix/tests/agentic-services-hm-eval.nix { inherit pkgs inputs; agenticServicesModule = self.homeManagerModules.agenticServicesServer; };
           chronicle-models = import ./nix/tests/chronicle-models.nix { inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle; };
           manure-direct-jni = pkgs.callPackage ./nix/pkg/manure/direct-jni.nix { };
@@ -1070,6 +1074,7 @@
         homeManagerModules.chronicle = import ./nix/hm/chronicle.nix;
         homeManagerModules.chronicleServer = import ./nix/hm/chronicle-server.nix { mkChroniclePackage = self.lib.mkChroniclePackage; };
         homeManagerModules.agenticServicesServer = import ./nix/hm/agentic-services-server.nix { inherit inputs; };
+        homeManagerModules.embeddingServer = import ./nix/hm/embedding-server.nix;
         homeManagerModules.haystack = import ./nix/hm/haystack.nix;
         homeManagerModules.manure = import ./nix/hm/manure.nix;
         homeManagerModules.service-postgres = import ./nix/hm/service-postgres.nix;

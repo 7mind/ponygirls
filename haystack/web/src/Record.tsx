@@ -336,7 +336,7 @@ export function RecordPage({ itemKey, edit, origin, onBack, onEdit, onEditDone, 
         {refreshFailure !== null && <div className="notice notice-danger notice-row" role="alert"><UiIcon name="alert" /><div className="grow">{refreshFailure}</div>
           <button type="button" className="btn btn-sm" onClick={() => dispatch({ kind: "requested" })}>Retry</button></div>}
         {snapshot !== null ? <SnapshotMain snapshot={snapshot} only={snapshotOnly} raw={rawFields} onTyped={() => setRawFields(false)} onCopy={copy}
-          onOnly={(only) => { setSnapshotOnly(only); if (!only) setRawFields(false); }} /> : <>
+          onOnly={(only) => { setSnapshotOnly(only); if (!only) setRawFields(false); }} onAuthLost={onAuthLost} /> : <>
           {latest.document.status === "archived" && <div className="notice notice-neutral notice-row" role="note"><UiIcon name="archive" /><div className="grow">
             <span className="notice-title">Archived record.</span> Hidden from lists and search unless the query includes <code>archived:true</code>. To bring it back, edit it and set Status to <code>actual</code>.</div></div>}
           {attention && <div className="notice notice-warn notice-row" role="note"><UiIcon name="alert" /><div className="grow">
@@ -345,7 +345,7 @@ export function RecordPage({ itemKey, edit, origin, onBack, onEdit, onEditDone, 
           {latest.document.type === "skill-draft" && <div className="notice notice-row" role="note"><UiIcon name="sparkle" /><div className="grow">
             <span className="notice-title">Skill draft awaiting human review.</span> Not installed, not active.</div></div>}
           <RecordBody item={latest} raw={rawFields} onTyped={() => setRawFields(false)} onCopy={copy} />
-          <LinksSection ref={links} item={latest} incoming={incoming} />
+          <LinksSection ref={links} item={latest} incoming={incoming} onAuthLost={onAuthLost} />
         </>}
       </div>
       <aside className="rail rail-sticky" aria-label="Record metadata and history">
@@ -398,29 +398,29 @@ function RecordBody({ item, raw, onTyped, onCopy }: { item: Item; raw: boolean; 
   </>;
 }
 
-function OutgoingLink({ relation, target }: { relation: string; target: string }) {
+function OutgoingLink({ relation, target, onAuthLost }: { relation: string; target: string; onAuthLost: () => void }) {
   const [resolved, setResolved] = useState<{ title: string; archived: boolean } | "missing" | null>(null);
   useEffect(() => {
     let current = true;
     api.get(target).then(
       (item) => { if (current) setResolved({ title: item.document.title, archived: item.document.status === "archived" }); },
-      () => { if (current) setResolved("missing"); },
+      (error: unknown) => { if (!current) return; if (error instanceof AuthError) onAuthLost(); else setResolved("missing"); },
     );
     return () => { current = false; };
-  }, [target]);
+  }, [target, onAuthLost]);
   return <li><span className="chip chip-outline link-rel">{relation}</span><a className="link-key" href={itemHash(target, false)}>{target}</a>
     <span className="link-title">{resolved === null ? "" : resolved === "missing" ? "No record has this key" : resolved.title}</span>
     {resolved === "missing" ? <span className="chip chip-danger">dangling</span> : resolved !== null && resolved.archived ? <span className="chip">archived</span> : <span />}</li>;
 }
 
-function LinksSection({ ref, item, incoming }: { ref: Ref<HTMLElement>; item: Item; incoming: Incoming }) {
+function LinksSection({ ref, item, incoming, onAuthLost }: { ref: Ref<HTMLElement>; item: Item; incoming: Incoming; onAuthLost: () => void }) {
   const title = useId();
   const outgoing = item.document.links;
   return <section className="section record-links" ref={ref} aria-labelledby={title}>
     <div className="section-head"><h2 className="section-title" id={title}>Links</h2></div>
     <div className="card" aria-label="Outgoing links"><div className="card-head"><h3>Outgoing <span className="muted">· {outgoing.length}</span></h3></div>
       {outgoing.length === 0 ? <div className="card-body small muted">This record links to nothing.</div> :
-        <ul className="link-list">{outgoing.map(([relation, target], index) => <OutgoingLink key={index} relation={relation} target={target} />)}</ul>}
+        <ul className="link-list">{outgoing.map(([relation, target], index) => <OutgoingLink key={index} relation={relation} target={target} onAuthLost={onAuthLost} />)}</ul>}
     </div>
     <div className="card" aria-label="Incoming links"><div className="card-head"><h3>Incoming {incoming.kind === "loaded" && <span className="muted">· {incoming.items.length}{incoming.more && "+"}</span>}</h3></div>
       {incoming.kind === "loading" ? <div className="card-body small muted">Loading incoming links…</div> :
@@ -510,10 +510,10 @@ function SnapshotBanner({ snapshot, latest, revisions, now, onCompare, onLatest,
   </div>;
 }
 
-function SnapshotMain({ snapshot, only, raw, onOnly, onTyped, onCopy }: {
+function SnapshotMain({ snapshot, only, raw, onOnly, onTyped, onCopy, onAuthLost }: {
   snapshot: Snapshot; only: boolean;
   /** The revision's fields are shown as raw JSON (in the revision-only view). */
-  raw: boolean; onOnly: (only: boolean) => void; onTyped: () => void; onCopy: CopyText;
+  raw: boolean; onOnly: (only: boolean) => void; onTyped: () => void; onCopy: CopyText; onAuthLost: () => void;
 }) {
   const title = useId();
   const { item, compare } = snapshot;
@@ -528,7 +528,7 @@ function SnapshotMain({ snapshot, only, raw, onOnly, onTyped, onCopy }: {
     <RecordBody item={item} raw={raw} onTyped={onTyped} onCopy={onCopy} />
     <section className="card" aria-label="Outgoing links"><div className="card-head"><h3>Outgoing links <span className="muted">· {item.document.links.length}</span></h3></div>
       {item.document.links.length === 0 ? <div className="card-body small muted">This revision links to nothing.</div> :
-        <ul className="link-list">{item.document.links.map(([relation, target], index) => <OutgoingLink key={index} relation={relation} target={target} />)}</ul>}
+        <ul className="link-list">{item.document.links.map(([relation, target], index) => <OutgoingLink key={index} relation={relation} target={target} onAuthLost={onAuthLost} />)}</ul>}
     </section>
   </>;
   return <section className="section" aria-labelledby={title}>

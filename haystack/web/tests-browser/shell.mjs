@@ -21,6 +21,9 @@ const PRESET_PATHS = { Browse: "browse", Inbox: "inbox", Upstream: "upstream", "
 const WIDTHS = [1440, 1024, 390];
 const INVALID_QUERY_PREFIX = "bad:";
 const INVALID_SPAN = { message: "unexpected end of expression", start: 4, end: 5 };
+const FIND_PATH = "/api/v1/find";
+/** The one record of the fixture that links to another. */
+const LINK = { from: "notes:record-04", to: "notes:record-05" };
 const HEIGHT = 900;
 
 const summary = (key, title, extra) => ({ key, project: key.split(":")[0], item: key.split(":")[1], revision: 1, title, docType: "fact", status: "actual", importance: "low",
@@ -52,9 +55,10 @@ const base = `http://127.0.0.1:${server.address().port}`;
 async function open(browser, { width, colorScheme }) {
   const context = await browser.newContext({ viewport: { width, height: HEIGHT }, colorScheme });
   const state = { signedIn: true, data: corpus(), searches: [], logouts: 0, dialogs: [], sockets: [], holds: [] };
-  // Defers the response to the next search of a list matching `match` until `release()`; `seen` resolves when it arrives.
-  state.hold = (match) => {
-    const hold = { match };
+  // Defers the response to the next request to `path` whose body matches `match` until `release()`; `seen` resolves when it
+  // arrives. A request released after the session ended is answered as any request of an ended session: 401.
+  state.hold = (path, match) => {
+    const hold = { path, match };
     hold.seen = new Promise((resolve) => { hold.arrived = resolve; });
     hold.released = new Promise((resolve) => { hold.release = resolve; });
     state.holds.push(hold);
@@ -66,12 +70,24 @@ async function open(browser, { width, colorScheme }) {
   });
   const json = (route, status, value) => route.fulfill({ status, contentType: "application/json", headers: { "Cache-Control": "no-store" }, body: JSON.stringify(value) });
   const notFound = (route) => json(route, 404, { error: { code: "not-found", message: "not-found" } });
+  const unauthorized = (route) => json(route, 401, { code: "unauthorized", message: "unauthorized", spans: [], currentRevision: null });
   await context.route(/\/api\//, async (route) => {
     const url = new URL(route.request().url());
     const body = route.request().method() === "POST" ? route.request().postDataJSON() : null;
     if (url.pathname === "/api/account/v1/logout") { state.logouts++; state.signedIn = false; await json(route, 200, { ok: true }); return; }
-    if (!state.signedIn) { await json(route, 401, { code: "unauthorized", message: "unauthorized", spans: [], currentRevision: null }); return; }
+    if (!state.signedIn) { await unauthorized(route); return; }
     const user = { id: USER, login: USER, displayName: "Operator", actor: "actor-op" };
+    /** Waits while a hold matches this request; resolves to whether the session ended meanwhile, which is then the answer. */
+    const heldToSessionEnd = async () => {
+      const hold = state.holds.find((candidate) => candidate.path === url.pathname && candidate.match(body));
+      if (hold === undefined) return false;
+      state.holds.splice(state.holds.indexOf(hold), 1);
+      hold.arrived();
+      await hold.released;
+      if (state.signedIn) return false;
+      await unauthorized(route);
+      return true;
+    };
     /** The page of the fixture's rows that `body` asks for, and the cursor of the next one. */
     const pageOf = () => {
       const rows = body.query.startsWith("linked-to:") ? [] : state.data[body.query] ?? [];
@@ -84,28 +100,24 @@ async function open(browser, { width, colorScheme }) {
       // The masthead's Inbox count and the links of a record.
       case "/api/v1/search": { const { rows, cursor } = pageOf(); await json(route, 200, { items: rows, cursor }); return; }
       // The lists. Every query of this fixture is one of attribute terms: the answer names no mode and is in column order.
-      case "/api/v1/find": {
+      case FIND_PATH: {
         state.searches.push(body);
         if (body.query.startsWith(INVALID_QUERY_PREFIX)) {
           await json(route, 400, { code: "invalid-query", message: "invalid query", spans: [INVALID_SPAN], currentRevision: null });
           return;
         }
-        const hold = state.holds.find((candidate) => candidate.match(body));
-        if (hold !== undefined) {
-          state.holds.splice(state.holds.indexOf(hold), 1);
-          hold.arrived();
-          await hold.released;
-        }
+        if (await heldToSessionEnd()) return;
         const { rows, cursor } = pageOf();
         await json(route, 200, { records: rows.map((row) => ({ summary: row, score: null, description: { text: "d", cut: false }, evidence: [] })), cursor,
           mode: null, defaulted: false, fallbackReason: null, relevanceOrdered: false, total: null, nearestPerText: null, pending: "0" });
         return;
       }
-      case "/api/v1/get": await json(route, 200, { key: body.key, revision: 1, document: { json: JSON.stringify({ title: `Title of ${body.key}`, description: "d", fields: {}, type: "fact", status: "actual", importance: "low", "human-attention": "cleared", links: [], tags: [] }) },
+      case "/api/v1/get": if (await heldToSessionEnd()) return; await json(route, 200, { key: body.key, revision: 1, document: { json: JSON.stringify({ title: `Title of ${body.key}`, description: "d", fields: {}, type: "fact", status: "actual", importance: "low", "human-attention": "cleared",
+          links: body.key === LINK.from ? [["relates-to", LINK.to]] : [], tags: [] }) },
         metadata: { createdAt: "2026-11-17T21:00:00.000Z", createdBy: "agent", modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent" } }); return;
       case "/api/v1/history": await json(route, 200, { revisions: [{ revision: 1, modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent", tokenId: "default" }] }); return;
       case "/api/v1/complete": await json(route, 200, { suggestions: [] }); return;
-      case "/api/v1/find-analyze": await json(route, 200, { valid: true, spans: [] }); return;
+      case "/api/v1/find-analyze": if (await heldToSessionEnd()) return; await json(route, 200, { valid: true, spans: [] }); return;
       case "/api/account/v1": await json(route, 200, { user, tokens: [], scopes: ["api"] }); return;
       default: await notFound(route);
     }
@@ -445,7 +457,7 @@ try {
       assert.equal(searchesOf((body) => body.query === invalid), invalidSearches, "the failed route is restored, not searched again");
       // An initial search left in flight is not kept: returning searches once more and renders its rows.
       const skills = (body) => body.query === "type:skill-draft" && body.cursor === null;
-      const held = state.hold(skills);
+      const held = state.hold(FIND_PATH, skills);
       await submit("type:skill-draft");
       await held.seen;
       await page.goBack();
@@ -463,7 +475,7 @@ try {
       await waitRows(page, PAGE);
       const settled = await records(page).locator("tbody tr").evaluateAll((rows) => rows.map((row) => row.dataset.rowId));
       const append = (body) => body.query === "" && body.cursor === String(PAGE);
-      const heldAppend = state.hold(append);
+      const heldAppend = state.hold(FIND_PATH, append);
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
       await heldAppend.seen;
       await submit("type:skill-draft");
@@ -482,8 +494,61 @@ try {
       await state.noNativeDialogs();
     } finally { await context.close(); }
   });
+  await check("shell: a 401 that answers the read of a link's target while its record is shown ends the session; it is not shown as \"No record has this key\"", async () => {
+    const { context, page, state } = await open(browser, { width: 1440, colorScheme: "light" });
+    // Chromium reports a change of its network estimate shortly after a load, at which the dashboard replaces its live
+    // connection and reloads the list: no request but the held one may meet the ended session.
+    await context.addInitScript(() => { Object.defineProperty(Navigator.prototype, "connection", { get: () => undefined }); });
+    try {
+      await signIn(page, "#/browse");
+      await waitRows(page, PAGE);
+      const held = state.hold("/api/v1/get", (body) => body.key === LINK.to);
+      await page.getByRole("button", { name: LINK.from, exact: true }).click();
+      await page.getByRole("heading", { name: `Title of ${LINK.from}`, exact: true }).waitFor();
+      await held.seen;
+      // The record's other reads have answered: the read of the link's target is the only request in flight.
+      await page.locator('section[aria-label="History"] li').first().waitFor();
+      await page.getByText("Loading incoming links…", { exact: true }).waitFor({ state: "detached" });
+      state.signedIn = false;
+      const answered = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/get" && response.status() === 401);
+      held.release();
+      await answered;
+      const signedOut = page.getByLabel("Username", { exact: true });
+      const missing = page.getByText("No record has this key", { exact: true });
+      await signedOut.or(missing).first().waitFor();
+      assert.equal(await missing.count(), 0, "the 401 is no statement about the store");
+      await signedOut.waitFor();
+      assert.equal(await page.getByRole("banner").getByRole("link", { name: "Browse" }).count(), 0, "the signed-out masthead has no navigation");
+      await state.noNativeDialogs();
+    } finally { await context.close(); }
+  });
+  await check("shell: a list that is gone accepts nothing: the answer to the analysis of a submitted draft, arriving after the reader signed out, does not write the draft to the address", async () => {
+    const { context, page, state } = await open(browser, { width: 1440, colorScheme: "light" });
+    try {
+      await signIn(page, "#/browse");
+      await waitRows(page, PAGE);
+      const draft = "ty";
+      const analysis = state.hold("/api/v1/find-analyze", (body) => body.query === draft);
+      await page.getByRole("combobox", { name: "Query", exact: true }).fill(draft);
+      await page.getByRole("button", { name: "Search", exact: true }).click();
+      await analysis.seen;
+      const address = new URL(page.url()).hash;
+      // The reader signs out while the analysis is awaited: the list goes with the workspace.
+      await page.getByRole("button", { name: USER, exact: true }).click();
+      await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
+      await page.getByLabel("Username", { exact: true }).waitFor();
+      assert.equal(new URL(page.url()).hash, address, "signing out leaves the address as it was: the list would still take the answer for its own");
+      const answered = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/find-analyze");
+      analysis.release();
+      await answered;
+      await frames(page);
+      assert.equal(new URL(page.url()).hash, address, "the list that is gone did not apply the draft whose analysis it had asked for");
+      assert.equal(state.searches.filter((body) => body.query === draft).length, 0, "and searched nothing");
+      await state.noNativeDialogs();
+    } finally { await context.close(); }
+  });
 } finally {
   if (browser !== undefined) await browser.close();
   await new Promise((resolve) => server.close(resolve));
 }
-assert.equal(results.length, 5);
+assert.equal(results.length, 7);
