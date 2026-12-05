@@ -267,7 +267,8 @@ INSERT INTO ch_problem_passages(generation,id,ordinal,initial_summary,value,span
   FROM ann_map m, ch_problem_passages p WHERE p.generation=:'tgen';
 INSERT INTO ch_generation_tags(generation,tag) SELECT m.generation,t.tag FROM ann_map m, ch_generation_tags t WHERE t.generation=:'tgen';
 INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
-  SELECT md5(m.n||':'||c.id)::uuid,m.generation,jsonb_set(jsonb_set(c.value,'{{id}}',to_jsonb(md5(m.n||':'||c.id)::uuid::text)),'{{sessionId}}',to_jsonb(m.session::text)),
+  SELECT md5(m.n||':'||c.id)::uuid,m.generation,jsonb_set(jsonb_set(jsonb_set(c.value,'{{id}}',to_jsonb(md5(m.n||':'||c.id)::uuid::text)),'{{sessionId}}',to_jsonb(m.session::text)),
+      '{{text}}',to_jsonb((c.value->>'text')||' '||coalesce('topic'||m.topic,'notopic'))),
     c.document||to_tsvector('english',coalesce('topic'||m.topic,'notopic')),
     CASE WHEN m.topic IS NULL THEN v.r ELSE t.c + v.r*array_fill(0.03::real,ARRAY[{DIMENSIONS}])::vector END,c.ordinal
   FROM ann_map m CROSS JOIN ch_chunks c LEFT JOIN ann_topics t ON t.name=m.topic

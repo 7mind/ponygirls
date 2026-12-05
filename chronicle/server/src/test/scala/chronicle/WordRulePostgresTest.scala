@@ -278,4 +278,43 @@ final class WordRulePostgresTest extends munit.FunSuite {
     val raisingHeads=List("""{"title":"t","tags":"x"}""" -> scalar,"""{"title":"t","tags":{"a":1}}""" -> objectTags)
     assertEquals(raisingHeads.map((value,_) => value -> raised("SELECT ch_metadata_words(?::jsonb,'{}'::jsonb)::text",value)),raisingHeads)
   }}
+
+  /** The pieces a query of R63's kind is made of: words of small ASCII letters and digits (a stop word, a word that
+    * begins with `or`), `or` in several cases, dashes, quotes and spaces. */
+  private val queryPieces=Vector("alpha","beta","gamma9","k8s","or","OR","Or","the","a","-","--","\"","\""," "," "," ","  ","x1","orb","for","-alpha","-\"","or "," or ")
+  private val generatedQueries=20000
+  private val mostPieces=9
+  /** A dash directly after a letter or a digit: a hyphen inside a term, where the rewrite cuts on purpose (R63). */
+  private val hyphen="[A-Za-z0-9]-".r
+  /** Texts of one to nine pieces, of which those with a hyphen inside a term are left out. */
+  private def queries(): List[String] = {
+    val random=new scala.util.Random(20261205L)
+    List.fill(generatedQueries)(List.fill(1+random.nextInt(mostPieces))(queryPieces(random.nextInt(queryPieces.size))).mkString).filter(hyphen.findFirstIn(_).isEmpty)
+  }
+  /** What PostgreSQL makes of each text as it is typed and as [[WordRule.websearch]] rewrites it. */
+  private def asked(c: Connection,texts: List[String]): List[(String,String,String)] = texts.grouped(batch).flatMap { group =>
+    val bound=Json.fromValues(group.map(input => Json.obj("t"->Json.fromString(input),"r"->Json.fromString(WordRule.websearch(input))))).noSpaces
+    Sql.rows(c,"SELECT value->>'t',websearch_to_tsquery('english',value->>'t')::text,websearch_to_tsquery('english',value->>'r')::text FROM jsonb_array_elements(?::jsonb) WITH ORDINALITY entry(value,place) ORDER BY place",bound)(r =>
+      (r.getString(1),r.getString(2),r.getString(3)))
+  }.toList
+  test("specified: the rewritten query keeps the query's operators") { database { c =>
+    val texts=queries()
+    val differing=new Differences
+    val rows=asked(c,texts)
+    assertEquals(rows.map(_._1),texts)
+    rows.foreach((input,typed,rewritten) => if(typed!=rewritten) differing.add(s"$input: typed $typed, rewritten (${WordRule.websearch(input)}) $rewritten"))
+    assertEquals(differing.result,none)
+    val queried=rows.map(_._2)
+    assert(queried.count(_.contains("|"))>texts.size/100 && queried.count(_.contains("!"))>texts.size/100 && queried.count(_.contains("<->"))>texts.size/100 && queried.count(_.isEmpty)>0,
+      s"${queried.count(_.contains("|"))} with OR, ${queried.count(_.contains("!"))} with NOT, ${queried.count(_.contains("<->"))} with a phrase, ${queried.count(_.isEmpty)} without a lexeme of ${texts.size}")
+    assert(texts.size>generatedQueries/2,texts.size)
+    // Precedence, as fixed values, typed and rewritten alike: AND binds tighter than `or`; a leading dash negates the
+    // next term or phrase, also across a space; there is no grouping; `or` inside quotes is a stop word of the phrase.
+    val fixed=List("a1 b1 or c1 d1" -> "'a1' & 'b1' | 'c1' & 'd1'","a1 b1 OR c1 d1" -> "'a1' & 'b1' | 'c1' & 'd1'","-a1 b1" -> "!'a1' & 'b1'","a1 - b1" -> "'a1' & !'b1'",
+      "a1 -\"b1 c1\"" -> "'a1' & !( 'b1' <-> 'c1' )","a1 (b1 or c1)" -> "'a1' & 'b1' | 'c1'","\"a1 or b1\"" -> "'a1' <2> 'b1'","a1 or -b1" -> "'a1' | !'b1'")
+    assertEquals(asked(c,fixed.map(_._1)),fixed.map((input,query) => (input,query,query)))
+    // A hyphen inside a term is a separator, as on the stored side: there the rewrite changes the query on purpose.
+    assertEquals(WordRule.websearch("a-x1"),"\"a x1\"")
+    assertEquals(asked(c,List("a-x1")),List(("a-x1","'a-x1' <2> 'x1'","'x1'")))
+  }}
 }
