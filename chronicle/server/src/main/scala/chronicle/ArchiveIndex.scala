@@ -60,16 +60,22 @@ object ArchiveRanking {
   *    piece in the operand's ''candidate window'', which is at most [[SearchPolicy.candidatesPerLeg]] pieces nearest to
   *    the operand's vector among the pieces of the published generations of the universe's sessions whose owner's
   *    indexing is on and whose rows pass the expression's required field conjuncts
-  *    (ParsedArchiveExpression.candidateFilter); in `Hybrid` both. A window is complete or the read fails: when no more
-  *    pieces than its bound qualify, all of them are in it; a backend that cannot give an operand its nearest pieces
-  *    fails `unavailable` and returns no partial page. `NOT` excludes what an operand retrieved. An expression with a
+  *    (ParsedArchiveExpression.candidateFilter); in `Hybrid` the sessions of that window and the sessions that the
+  *    operand's words select: those with a piece of the published generation, or with a metadata value of the head,
+  *    that matches the operand in the backend's language of words (which words a text has and how they are compared
+  *    is the backend's, owner decisions Q254 and Q70; the cut `WordRule` is there for every backend), among the
+  *    universe's sessions whose owner's indexing is on. This part has no window: it is complete. A window is complete
+  *    or the read fails: when no more pieces than its bound qualify, all of them are in it; a backend that cannot give
+  *    an operand its nearest pieces fails `unavailable` and returns no partial page. `NOT` excludes what an operand
+  *    retrieved. An expression with a
   *    text operand in a semantic mode needs each operand's vector (`unavailable` without one) and fails as
   *    `SearchIndex.search` does for a reader that is no enabled user and for a profile of another embedding space.
   *  - '''The count and its scope.''' `total` counts every row the expression selects, not the page. `textScope` says
   *    what that is a count of: `ExactLexical` when no candidate window was consulted (the mode is `Lexical`, or there is
   *    no text operand), `BoundedCandidateSets` with `annChunkLimitPerOperand` when one was.
-  *  - '''`matchedView`''' of a row: the head's view when a text operand that is not negated selected it literally; else
-  *    the published view when one selected it through its window; none when none did.
+  *  - '''`matchedView`''' of a row: the published view when a text operand that is not negated selected it through a
+  *    piece (its words in `Hybrid`, its window); else the head's view when one selected it literally (`Lexical`) or by a
+  *    metadata value (`Hybrid`); none when none did.
   *  - '''Order.''' A page is `relevanceOrdered` exactly when the query prefers relevance and the expression has a text
   *    operand that is not negated. Otherwise it is in the order of the query's column and direction,
   *    [[ArchiveRows.ordering]]. A relevance-ordered page is ordered by the backend's score ([[ranking]]) descending,
@@ -94,16 +100,19 @@ trait ArchiveIndex {
     * [[ArchiveSearchPolicy.maximumMatches]] places in the session's sources where a text operand that is not negated
     * was found. A row of an owner whose indexing is off, and a row that no such operand selected, has none.
     *
-    *  - ''Literal'' evidence (not in `Semantic` mode): of the head's messages that contain an operand under Find's rule
+    *  - ''Literal'' evidence (`Lexical` mode): of the head's messages that contain an operand under Find's rule
     *    ([[TextFold.position]] of the operand in the message's text), the first by the operands' order in the
     *    expression and then by the messages' positions; each is the head's view and the span of the operand's first
     *    occurrence in that message, [[TextFold.occurrence]], in UTF-8 bytes of the stored text. A head that holds an
     *    operand only in its metadata has no literal evidence.
+    *  - ''Word'' evidence (`Hybrid` mode): for each text operand that is not negated, in their order, the piece of the
+    *    lowest ordinal that matches it: the published view and the bytes where the operand stands in the piece's text
+    *    ([[WordRule.place]]), else the piece's span; its kind is `Literal`.
     *  - ''Semantic'' evidence (not in `Lexical` mode): of the session's pieces in the operands' candidate windows, the
     *    nearest to their operand's vector first (then by the operands' order, the piece's ordinal and its id): each is
     *    the published view, the piece's summary and its spans in their order. A piece is read through its view as the
     *    session reads read one, so a retired or leftover generation fails the read as it fails them.
-    *  - When both kinds exist, one literal place and then the semantic ones; else up to the bound of one kind.
+    *  - Word or literal places first, then semantic pieces not already shown, up to the bound.
     *
     * Budget: every charge is made to a budget of the read's own of at most [[ArchiveSearchPolicy.maximumSourceBytes]],
     * whatever the caller's, and passed on to `readBudget`; a refusal of either fails the read `read-budget` with
