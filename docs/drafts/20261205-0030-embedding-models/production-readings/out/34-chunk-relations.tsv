@@ -1,0 +1,5 @@
+relname	relkind	relpages	relallvisible	reltuples	bytes	is_unique	definition
+ch_chunks	r	2685534	2675732	18868192	22087598080		
+ch_chunks_generation_identity	i	148924	0	18231340	1285758976	t	CREATE UNIQUE INDEX ch_chunks_generation_identity ON public.ch_chunks USING btree (generation, id)
+ch_chunks_order	i	151437	0	18231340	1306902528	f	CREATE INDEX ch_chunks_order ON public.ch_chunks USING btree (generation, ordinal)
+(3 rows)
