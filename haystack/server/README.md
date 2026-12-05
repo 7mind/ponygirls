@@ -134,34 +134,42 @@ ClickHouse: rows of the kind `retrieval.manifest`), and its start compares the l
 No line holds a value of the object. One kind never stands in for the other: a reported identity whose service
 cannot be asked is not replaced by anything the file says.
 
-**At a start**, `serve` learns the identity before it opens its index (stage `embedding`, after `migrate` and before
-`accounts` and `projection`); `migrate`, `check-config`, `migrate-store` and `revert-store` ask nothing of the
+**At a start**, `serve` decides on the identity before it opens its index (stage `embedding`, after `migrate` and
+before `accounts` and `projection`); `migrate`, `check-config`, `migrate-store` and `revert-store` ask nothing of the
 embedding service and adopt nothing.
 
 1. The index's own tables are brought up to date and the last adopted manifest is read, in one unit of work.
 2. The embedding service is asked for its manifest, with no unit of work open: a GET of `manifestUrl` with the
    operation's credential, bounded by 10 s and 16 KiB. A declared identity answers by itself.
-3. The two are compared, and the start prints one line on standard output:
+3. The two are compared:
 
-   | Saved | The service | The start | Line |
+   | Saved | The service | The start | Line, once the index is open |
    |---|---|---|---|
    | the same id | reports it | keeps it, records nothing | `haystack: embedding manifest kept id=<id>` |
    | another id, or nothing | reports a manifest | adopts it and records the adoption with its source (`reported` or `declared`) and the time | `haystack: embedding manifest adopted id=<id> model="…" revision="…" dimensions=<n> replaced=<id or none>` |
    | a manifest | cannot be asked: no answer, an HTTP error, an answer that is no valid manifest | goes on with the saved manifest, unverified | `haystack: embedding manifest unverified id=<id> code=<code>: the saved manifest stays bound` |
-   | nothing | cannot be asked | fails: the server does not come up, with or without semantic search | `haystack failure stage=embedding code=model-identity-unknown error=RetrievalError message="model-identity-unknown"`, exit 1 |
+   | nothing | cannot be asked | fails at once: the server does not come up, with or without semantic search | `haystack failure stage=embedding code=model-identity-unknown error=RetrievalError message="model-identity-unknown"`, exit 1 |
 
-   A credential file that cannot be read fails the start whatever is saved (`stage=embedding code=config`). After an
-   adoption that replaced another manifest the start adds
+   A credential file that cannot be read fails the start whatever is saved (`stage=embedding code=config`).
+4. The index is opened under the profile of that manifest and the corpus policy (stage `projection`), and **the
+   decision is recorded in the unit of work that opens it**: on PostgreSQL the transaction that initializes the
+   index, on ClickHouse the unit of the projection's first page, which is also the one that refuses a store in the
+   middle of a migration. A start that fails or is refused there leaves the record as it was. The record must still
+   hold the adoption the decision was made on: where another process adopted while the service was asked, the unit
+   writes nothing and the start ends
+   `haystack failure stage=embedding code=conflict error=RetrievalError message="conflict"`, exit 1; the next start
+   decides on what it finds. When that unit has ended the start prints its line of the table, on standard output,
+   and after an adoption that replaced another manifest
    `haystack: embedding manifest replaced: what the index holds under the earlier embedding space is embedded again`.
    Model and revision are printed as JSON strings of printable ASCII; no line holds a URL, a credential or a prefix.
-4. The index is opened under the profile of that manifest and the corpus policy, and the projection at start runs as
-   at every start: an item whose source targets another profile gets a new job, and nothing else decides what is
-   embedded again. So a start that kept its manifest, or went on with it unverified, queues nothing; a start that
-   adopted another one queues every item, at the cost "A start that the index refuses" gives for a corpus policy of
-   another name: lexical queries find every item as soon as the server is ready, semantic and hybrid queries find an
-   item once the worker has embedded it again and count the others as `pending`. No vector of the earlier manifest
-   is ranked under the new one. What the earlier profile left in the store is not collected.
-5. The service is bound to the manifest for the life of the process; the worker and the queries embed through that
+5. The rest of the projection at start runs as at every start: an item whose source targets another profile gets a
+   new job, and nothing else decides what is embedded again. So a start that kept its manifest, or went on with it
+   unverified, queues nothing; a start that adopted another one queues every item, at the cost "A start that the
+   index refuses" gives for a corpus policy of another name: lexical queries find every item as soon as the server
+   is ready, semantic and hybrid queries find an item once the worker has embedded it again and count the others as
+   `pending`. No vector of the earlier manifest is ranked under the new one. What the earlier profile left in the
+   store is not collected.
+6. The service is bound to the manifest for the life of the process; the worker and the queries embed through that
    binding, under `maxConcurrent` and `maxQueued` as before.
 
 A declared identity goes through the same steps: its adoption is recorded too, and a file that declares other values
@@ -253,13 +261,14 @@ database, a connection or SQL. `haystack.storage.HaystackStorage` is the storage
 | `index`, `background` | `ponygirls.retrieval.RetrievalStore` (`shared/model-http`) | the account-controlled index of namespace `haystack`, for queries and for the indexing worker (capacity of its own where the backend has one) |
 | `migrate`, `initializeProjection` | | start-up: the store's layout and its activity project; then every current item projected under the corpus policy and profile, and publications without owners attributed |
 
-Beside it, for a serving start, `haystack.storage.IndexManifests` (PostgreSQL and ClickHouse:
-`PostgresStorage.manifests`, `ClickHouseStorage.manifests`): the embedding manifests the store's index was built with,
-the shared ledger of the namespace `haystack` (`ponygirls.retrieval.ManifestLedger`). A start reads the last adoption
-and records a new one through it before it opens the storage it serves from, whose index has the adopted manifest's
-profile ("The embedding identity"; `haystack.EmbeddingStart`). Its suites are `EmbeddingStartContract`, the start and
-the server over it against a controlled embedding service on both stores, and `EmbeddingMain`, the same through
-`Main` in a child JVM.
+Beside it, for a serving start, `haystack.storage.IndexManifests`, which the PostgreSQL and the ClickHouse storage
+give: the embedding manifests the store's index was built with, the shared ledger of the namespace `haystack`
+(`ponygirls.retrieval.ManifestLedger`). `saved` reads the last adoption; `openIndex(record)` is
+`initializeProjection` in two parts, the first of which ends with the unit of work that opens the index and gives
+`record` the ledger inside that unit, so that what a start records is durable with the opening of its index or not at
+all ("The embedding identity"; `haystack.EmbeddingStart`). Its suites are `EmbeddingStartContract`, the start and the
+server over it against a controlled embedding service on both stores, and `EmbeddingMain`, the same through `Main` in
+a child JVM.
 
 Beside it, for a migration, two ports that a storage gives where it can (`haystack.storage.StoreTransfer.scala`):
 
@@ -464,7 +473,7 @@ robustness spec §3 and R-c); the codes are this store's.
 | `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `haystack database-wait code=<code>` once and `haystack database-wait ready seconds=<n>` after a wait | at the bound `code=<what the last attempt met> … message="database-wait-timeout"`: `clickhouse-unreachable` (no answer), `clickhouse-unreadable` (an answer that is not the server's), `clickhouse-http-502`…`504`. At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-<exception code>` (516 a user the server does not know, 194 a wrong password, 81 no such database), `clickhouse-http-<status>`. At once too, with a line of its own, `haystack failure stage=database-wait code=credential-file error=RuntimeFailure message="credential-file"`: the password file cannot be read, or its password cannot be an HTTP header value |
 | `database` | the process's one engine is made (`ClickHouseEngine.resource(EngineConfig.production(endpoint))`); it sends nothing before its first statement, where PostgreSQL's pool opens its connections here | |
 | `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout, the activity project, the account layout | `code=config` for a store of another layout or project; `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
-| `embedding` | as for PostgreSQL, through the ports ("The embedding identity"): the last adoption is read in a unit that only reads, and an adoption is one unit that writes | `code=model-identity-unknown` and `code=config` as on PostgreSQL; the engine's codes; `conflict-with-writer` (another process adopted at the same moment: start again, and the start reads what it adopted) |
+| `embedding` | as for PostgreSQL, through the ports ("The embedding identity"): the last adoption is read in a unit that only reads, and the decision is recorded by the stage `projection`, in the unit of its first page | `code=model-identity-unknown` and `code=config` as on PostgreSQL; `code=conflict` when another process adopted while the embedding service was asked (start again); the engine's codes |
 | `accounts`, `projection`, `wiring`, `bind` | as for PostgreSQL, through the ports | the engine's codes (`store-unavailable`, `store-fault`), the four classes, the queue's (`admission-timeout`); in `projection` also a refusal of the index by its code, as on PostgreSQL (`code=conflict`: "A start that the index refuses") |
 | `serve` | as for PostgreSQL, and the process ends by itself when the engine raises its fault (`ClickHouseEngine.faulted`), after which every unit fails and nothing is to be continued from this engine, whichever unit met it, a request's or the reload's. The fault has two causes: the log contradicts itself (a broken chain of headers, a head that moved back, two headers in a slot); or something was thrown inside the engine after a unit's block was sent, so that the engine cannot say what became of that unit (its caller was told `outcome-unknown`) and lets no unit follow it | `haystack failure stage=serve code=store-fault error=ClickHouseFailure message="store-fault"`, exit 1, for both causes. The supervisor starts the service again. After the second cause the new process serves: the unit is whole in the log or absent, as after a crash of the process, and a new engine reads the head and goes on. After the first the next start fails with the same code until the store is repaired |
 

@@ -5,11 +5,11 @@ import haystack.domain.{Fault, QualifiedId}
 import haystack.retrieval.ProjectionPolicy
 import haystack.storage.{ExportView, HaystackStorage, ImportProgress, ImportSource, ImportState, IndexManifests, PieceBounds, RecordedWrite, RevisionSnapshot, StoreExport, StoreImport,
   TransferRefusal, TransferRefused}
-import java.time.{Clock, Instant}
+import java.time.Clock
 import ponygirls.auth.{AccountRecord, AccountStorage, IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.clickhouse.{AccountKinds, ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, KeyRange, ReadView, Row, WriteView}
-import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.{AdoptedManifest, ManifestLedger, RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval, PreferenceRows}
 
 /** Retained identities: the names the accounts' own rows hold and every identity the items name, read in the unit of
@@ -55,7 +55,7 @@ private final class HaystackIdentityHistory(view: ReadView, fingerprints: Identi
   * the free-text atoms of the item search to the accounts' preferences; none leaves them unbound. `clock` stamps the
   * creation time of an issued token. */
 final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy, retrieval: ClickHouseRetrieval, indexing: Option[IndexingPolicy], clock: Clock)
-    extends HaystackStorage with StoreExport with StoreImport {
+    extends HaystackStorage with StoreExport with StoreImport with IndexManifests {
   val items: ClickHouseItemRepository = new ClickHouseItemRepository(engine, Some(new ClickHouseProjection(policy, retrieval)), indexing, ClickHouseItemRepository.PageBytes)
   val accounts: AccountStorage = new ClickHouseAccountStorage(engine, clock, (view, fingerprints) => new HaystackIdentityHistory(view, fingerprints))
   val index: RetrievalStore = retrieval.units(engine)
@@ -89,6 +89,18 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     * and left, the others projected, at most [[ClickHouseItemRepository.ProjectionItems]] in a unit. A store in the
     * middle of an import is refused by the first page's unit, before it reads an item, as `migrate` refuses it. */
   def initializeProjection: IO[Unit] = engine.createTables(retrieval.tables) *> items.initializeProjection()
+  /** The manifests adopted for the index's namespace are rows of the kind `ClickHouseManifestLedger.Kind` in the
+    * store's `control` table, beside the index's. One unit that only reads, which waits for no unit that writes;
+    * the layout of the index is `migrate`'s. */
+  def saved: IO[Option[AdoptedManifest]] = engine.read(ClickHouseStorage.manifests.current)
+  /** The staged tables of the index, then the unit of the projection's first page: the first unit of a start that
+    * writes rows of the index under the storage's profile, and the one that refuses a store in the middle of an
+    * import or left for another. `record` is given the ledger over that unit's view after those refusals, so an
+    * adoption is in the unit's block with the page's projections, or nowhere. Nothing makes the starts of two
+    * processes run one after another on this store: of two such units that read the same head, the one that loses
+    * its slot fails `conflict-with-writer` and is decided again, on a ledger that then holds what the other wrote. */
+  def openIndex(record: ManifestLedger => Unit): IO[IO[Unit]] =
+    engine.createTables(retrieval.tables) *> items.openProjection(view => record(ClickHouseStorage.manifests.on(view)))
 
   /** One read of the store's own rows gives the head the export is of; every piece is then a unit that only reads
     * and fails unless it opened at that head ([[ClickHouseExport]]). A store in the middle of an import is exported
@@ -177,16 +189,8 @@ object ClickHouseStorage {
       PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Haystack), IndexingPreferenceLayout.key, IndexingPreferenceLayout.Enabled,
         IndexingPreferenceLayout.Epoch, indexing.defaultEnabled)))
 
-  /** The manifests adopted for the index of Haystack's namespace: rows of the kind `ClickHouseManifestLedger.Kind` in
-    * the store's `control` table, beside the index's. `saved` is one unit that only reads, which waits for no unit
-    * that writes; the layout of the index is `migrate`'s. `adopt` is one unit that may write: of two processes that
-    * adopt at once, the one that loses its slot fails `conflict-with-writer` and writes nothing, and its start fails
-    * with that code; the next start reads what the other adopted. */
-  def manifests(engine: ClickHouseEngine): IndexManifests = new IndexManifests {
-    private val ledger = new ClickHouseManifestLedger(HaystackStorage.IndexNamespace)
-    def saved: IO[Option[AdoptedManifest]] = engine.read(ledger.current)
-    def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): IO[AdoptedManifest] = ledger.units(engine).unit(_.adopt(manifest, source, at))
-  }
+  /** The ledger of the manifests adopted for Haystack's index: the index's namespace. */
+  private val manifests = new ClickHouseManifestLedger(HaystackStorage.IndexNamespace)
 
   /** A row of the store's own that is written once: absent, it is written; equal, it is found; another value is a
     * configuration fault, and nothing is written. */

@@ -21,7 +21,7 @@ import scala.util.Using
   * the reported kind, against [[ControlledEmbedding]]: that `Main` composes the start `EmbeddingStartContract` holds
   * case by case. The lines of a start and of a binding are the server's standard output, a failed start is its one
   * line on standard error, queries and writes go through HTTP, and the adoptions are read from the store by the
-  * shared ledger once the servers have ended. The watch has production's interval here: nothing in the case waits
+  * shared ledger while no server serves. The watch has production's interval here: nothing in the case waits
   * for it. On PostgreSQL and on ClickHouse. */
 abstract class EmbeddingMain(label: String) extends munit.FunSuite {
   import AuthFixtures.*
@@ -36,6 +36,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
   private val Serving = KnownJvmNotices ++ BoundListenerNotices
   private val First = ControlledEmbedding.manifest("revision-1", 3)
   private val Revised = ControlledEmbedding.manifest("revision-2", 3)
+  private val Third = ControlledEmbedding.manifest("revision-3", 3)
 
   /** A store of the case's own, which `Main` reaches by a configuration. */
   protected trait Held {
@@ -44,6 +45,9 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
     /** The adoptions the store holds for Haystack's index, the last one first, each by its manifest and its source;
       * asked while no server runs on the store. */
     def adoptions: IO[List[(EmbeddingManifest, ManifestSource)]]
+    /** An adoption of `manifest` as reported, made by the shared ledger in a unit of work of its own: what the start
+      * of another process leaves. */
+    def adopt(manifest: EmbeddingManifest): IO[Unit]
   }
   protected def held: Resource[IO, Held]
 
@@ -87,7 +91,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
     } finally server.close()
   }
 
-  test(s"with a reported identity migrate lays the store out and asks nothing of the embedding service; serve: with nothing saved and the embedding service away the start ends in the stage embedding with model-identity-unknown and exit 1; with the service there it adopts the manifest and says so, embeds what is written and answers semantic queries under the manifest's space; the next start keeps the manifest and embeds nothing; when the service reports another manifest the running server says that it holds, refuses semantic queries and answers lexical ones; the start after that adopts the other manifest, says that the index is embedded again, and embeds it [$label]") {
+  test(s"with a reported identity migrate lays the store out and asks nothing of the embedding service; serve: with nothing saved and the embedding service away the start ends in the stage embedding with model-identity-unknown and exit 1; with the service there it adopts the manifest and says so, embeds what is written and answers semantic queries under the manifest's space; the next start keeps the manifest and embeds nothing; when the service reports another manifest the running server says that it holds, refuses semantic queries and answers lexical ones; the start after that adopts the other manifest, says that the index is embedded again, and embeds it; a start during which another process adopts ends in the stage embedding with conflict and exit 1, having written and said nothing [$label]") {
     directory { dir => held.use { store => IO.blocking { Using.resource(new ControlledEmbedding) { service =>
       val files = new java.util.concurrent.atomic.AtomicInteger
       /** A complete configuration of this store with the reported block of the case's service, in a file of its own,
@@ -149,6 +153,15 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
       }, List("haystack: " + ManifestEvent.Adopted(Some(First.id), Revised).line, "haystack: " + EmbeddingStart.EmbeddedAgain, "haystack: ready"))
       assertEquals(service.documents.sorted, List("d", "d", "d", "d", "harbour notes", "harbour notes", "meadow notes", "meadow notes"))
       assertEquals(store.adoptions.unsafeRunSync(), List(Revised -> ManifestSource.Reported, First -> ManifestSource.Reported))
+
+      // While the next start asks its service, another process adopts: the decision was made on what is no longer
+      // the last adoption, and the unit that opens the index refuses to record it.
+      service.beforeNextManifest(() => store.adopt(Third).unsafeRunSync())
+      val overtaken = start(dir, Vector.empty, "serve", configuration()._1.toString)
+      try assertEquals((overtaken.exited(ExitBound), overtaken.errors(Serving), overtaken.output),
+        (Some(1), List("haystack failure stage=embedding code=conflict error=RetrievalError message=\"conflict\""), ""))
+      finally overtaken.close()
+      assertEquals(store.adoptions.unsafeRunSync(), List(Third -> ManifestSource.Reported, Revised -> ManifestSource.Reported, First -> ManifestSource.Reported))
     } } }.unsafeRunSync() }
   }
 }
@@ -167,6 +180,8 @@ final class PostgresEmbeddingMainTest extends EmbeddingMain("postgres") {
         if (!exists) Nil
         else new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, HaystackStorage.IndexNamespace).on(c).history(ManifestLedger.MaxHistory).map(adoption => adoption.manifest -> adoption.source)
       }
+      def adopt(manifest: EmbeddingManifest): IO[Unit] =
+        database.transaction(c => new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, HaystackStorage.IndexNamespace).on(c).adopt(manifest, ManifestSource.Reported, java.time.Instant.now())).void
     }
   }
 }
@@ -182,6 +197,11 @@ final class ClickHouseEmbeddingMainTest extends EmbeddingMain("clickhouse") {
         clickhouse(db.server.uri.toString, db.name, db.server.user, db.server.passwordFile.map(file => "passwordFile" -> Json.fromString(file.toString)).toVector*))
       def adoptions: IO[List[(EmbeddingManifest, ManifestSource)]] = ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).use { engine =>
         engine.createTables(Nil) *> engine.read(new ClickHouseManifestLedger(HaystackStorage.IndexNamespace).history(_, ManifestLedger.MaxHistory)).map(_.map(adoption => adoption.manifest -> adoption.source))
+      }
+      // A second engine over the database, as another process has one: the server it overtakes has no unit open
+      // while it waits for its embedding service.
+      def adopt(manifest: EmbeddingManifest): IO[Unit] = ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).use { engine =>
+        new ClickHouseManifestLedger(HaystackStorage.IndexNamespace).units(engine).unit(_.adopt(manifest, ManifestSource.Reported, java.time.Instant.now())).void
       }
     }
   }

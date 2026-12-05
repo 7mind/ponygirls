@@ -5,8 +5,8 @@ import cats.syntax.all.*
 import distage.*
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,ClickHouseWaitFailure,EngineConfig}
 import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcPoolSizing,CatsIOInjector,RuntimeFailure,StartFailure}
-import ponygirls.runtime.StartFailure.{stage,staged,unstage}
-import ponygirls.retrieval.{BoundEmbedding,RetrievalError,RetrievalProfile}
+import ponygirls.runtime.StartFailure.{stage,staged,unstage,StageFailure}
+import ponygirls.retrieval.{BoundEmbedding,ManifestLedger,RetrievalError,RetrievalProfile}
 import haystack.auth.{Auth,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
 import haystack.storage.{HaystackStorage,IndexManifests,ItemRepository,PieceBounds,Retirement,StoreImport,StoreMigration,StoreMigrationRefusal,StoreMigrationRefused,StoreReturn,TransferRefused}
@@ -111,23 +111,24 @@ object Main extends IOApp {
     * pool, ClickHouse as the process's one engine with production's bounds, which opens no connection of its own
     * before its first statement. The report lines of the wait and the stages are the same for both; the codes are
     * each store's. */
-  /** The selected store: its storage under an embedding profile (none: a lexical-only index), the manifests its index
-    * was built with, which a serving start reads to learn that profile, and what ends a serving process from below
-    * the ports: `fault` fails when the store can no longer be continued from. The ClickHouse engine says so when its
-    * log contradicts itself (`store-fault`: every unit fails from then on, and the service must stop, design 5.2
-    * step 1); PostgreSQL has no such state, and its `fault` never ends. */
-  private final class Opened(val storage:Option[RetrievalProfile]=>HaystackStorage,val manifests:IndexManifests,val fault:IO[Nothing])
+  /** The selected store: its storage under an embedding profile (none: a lexical-only index), which also answers for
+    * the manifests the store's index was built with ([[IndexManifests]]: a serving start reads them to learn the
+    * profile it serves under), and what ends a serving process from below the ports: `fault` fails when the store can
+    * no longer be continued from. The ClickHouse engine says so when its log contradicts itself (`store-fault`: every
+    * unit fails from then on, and the service must stop, design 5.2 step 1); PostgreSQL has no such state, and its
+    * `fault` never ends. */
+  private final class Opened(val storage:Option[RetrievalProfile]=>HaystackStorage & IndexManifests,val fault:IO[Nothing])
   private def opened(config:Config,serving:Boolean):Resource[IO,Opened]={
     def waitLine(line:String):Unit=System.err.println("haystack "+line)
     config.store match {
       case StoreConfig.Postgresql(section)=>
         Resource.eval(stage("database-wait",IO.interruptibleMany(DatabaseWait.await(section.database,section.startWait,waitLine)))) *>
           JdbcDatabase.service(section.database,poolSizing(section,serving)).adaptError(staged("database"))
-            .map(database=>new Opened(PostgresStorage(database,config.retrieval.policy,_,config.indexingPolicy),PostgresStorage.manifests(database),IO.never))
+            .map(database=>new Opened(PostgresStorage(database,config.retrieval.policy,_,config.indexingPolicy),IO.never))
       case StoreConfig.ClickHouse(section)=>
         Resource.eval(stage("database-wait",IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,waitLine)))) *>
           ClickHouseEngine.resource(EngineConfig.production(section.endpoint)).adaptError(staged("database"))
-            .map(engine=>new Opened(ClickHouseStorage(engine,config.retrieval.policy,_,config.indexingPolicy),ClickHouseStorage.manifests(engine),
+            .map(engine=>new Opened(ClickHouseStorage(engine,config.retrieval.policy,_,config.indexingPolicy),
               engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault))))
     }
   }
@@ -178,9 +179,16 @@ object Main extends IOApp {
     * opens its own storage under the adopted manifest's profile afterwards. */
   private[haystack] def stated(retrieval:RetrievalConfig):Option[RetrievalProfile]=retrieval.embedding.collect { case EmbeddingConfig.Declared(endpoint)=>RetrievalProfile(endpoint.space,retrieval.policy.id) }
   private def serve(config:Config,file:Path,store:Opened,address:(Host,Port)):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,store,address).race(stop).void)
+  /** What the storage that serves records in the unit of work that opens its index: the start's decision on its
+    * embedding manifest, nothing for a lexical-only server. That unit is the stage `projection`'s; what the record
+    * itself refuses (`conflict`: another start adopted while the embedding service was asked) is the stage
+    * `embedding`'s, so that a start's line tells it from a conflict of the index. */
+  private def recording(start:Option[EmbeddingStart]):ManifestLedger=>Unit=start.fold[ManifestLedger=>Unit](_=>()) { decided=>ledger=>
+    try decided.record(ledger) catch { case refused:RetrievalError=>throw StageFailure("embedding",None,refused) }
+  }
   private def serveOwned(config:Config,file:Path,store:Opened,address:(Host,Port)):IO[Unit]={
-    // Before the index is opened: the manifest the index is built with, kept, adopted or bound unverified (stage `embedding`).
-    val start=EmbeddingStart(config.retrieval,store.manifests,EmbeddingStart.Timing.production,IO.realTimeInstant,line=>IO.println("haystack: "+line)).adaptError(staged("embedding"))
+    // Before the index is opened: the manifest it is built with is kept, adopted or bound unverified (stage `embedding`).
+    val start=EmbeddingStart(config.retrieval,store.storage(stated(config.retrieval)).saved,EmbeddingStart.Timing.production,IO.realTimeInstant,line=>IO.println("haystack: "+line)).adaptError(staged("embedding"))
     (start,ImperativeRuntime.resource(Clock.systemUTC(),PasswordHasher.Pbkdf2)).tupled.use { (embedding,imperative)=>
       val profile=embedding.map(_.profile)
       val storage=store.storage(profile)
@@ -192,20 +200,23 @@ object Main extends IOApp {
       suspended<-stage("accounts",accounts.install(initial) *> accounts.suspended(initial))
       _<-IO.whenA(suspended>0)(IO.println(s"haystack: $suspended imperative accounts suspended (auth.accounts.enabled is off)"))
       hub<-LiveHub.create
-      _<-stage("projection",storage.initializeProjection)
+      // The index is opened and the start's decision recorded in one unit of work; then the decision is told.
+      projection<-stage("projection",storage.openIndex(recording(embedding)))
+      _<-embedding.traverse_(_.opened)
+      _<-stage("projection",projection)
       // Every reload is fail-closed; invalid/unreadable replacement config
       // revokes access until repaired, rather than retaining stale authority.
       reload=(IO.sleep(config.authReloadMs.millis) *> accounts.reloaded(IO.blocking { val next=Config.load(file);if(next.auth.activityProjectId!=config.auth.activityProjectId)throw haystack.domain.Fault("config","activity namespace mismatch");Auth.load(next.auth) }).flatMap(value=>IO(reference.set(value)))).foreverM
       // The service is bound to the manifest once the projection has queued what the profile leaves to embed.
       _<-embedding.traverse(_.bound).adaptError(staged("embedding")).use { bound=>
-        val projection=new HaystackRetrieval(config.retrieval.policy,profile,storage.index,storage.background,bound.map(_.client),config.retrieval.batchSize)
+        val retrieval=new HaystackRetrieval(config.retrieval.policy,profile,storage.index,storage.background,bound.map(_.client),config.retrieval.batchSize)
         val graph=new ModuleDef{
           make[ItemRepository].fromValue(storage.items)
           make[LiveHub].fromValue(hub)
           make[ItemService].from((repo:ItemRepository,live:LiveHub)=>new ItemService(repo,(key,revision)=>live.changed(key,revision,accounts)))
-          make[HaystackRetrieval].fromValue(projection)
+          make[HaystackRetrieval].fromValue(retrieval)
           make[Option[BoundEmbedding]].fromValue(bound.map(_.binding))
-          make[Http].from((service:ItemService,live:LiveHub)=>new Http(getAuth,service,live,config.webRoot,projection,accounts))
+          make[Http].from((service:ItemService,live:LiveHub)=>new Http(getAuth,service,live,config.webRoot,retrieval,accounts))
           make[Services]
         }
         stage("wiring",CatsIOInjector().produceGet[Services](graph).use { services=>
