@@ -385,14 +385,15 @@ def check(arguments):
 # --- printing -------------------------------------------------------------------------------------------------------
 
 def points(value):
-    """A figure in points; one that differs with a missing grade as its least and most value."""
+    """A figure in points; one that a missing grade moves as [its least, its most] where the two differ as printed."""
     if isinstance(value, dict):
-        return "%+.2f to %+.2f" % (value["least"] * POINTS, value["most"] * POINTS)
+        least, most = "%+.2f" % (value["least"] * POINTS), "%+.2f" % (value["most"] * POINTS)
+        return least if least == most else "[%s, %s]" % (least, most)
     return "%+.2f" % (value * POINTS)
 
 
 def count(value):
-    return "%d to %d" % (value["least"], value["most"]) if isinstance(value, dict) else "%d" % value
+    return "[%d, %d]" % (value["least"], value["most"]) if isinstance(value, dict) else "%d" % value
 
 
 def difference(row, clustered):
@@ -411,7 +412,7 @@ def tables(arguments):
     print("Runs %s and %s. Views, the first being the judge whose grades the unit's choice was made by:\n" % (arguments.run, figures[0]["reserved_run"]))
     for label, view, of_judge in zip(labels, views, figures):
         print("- %s: `%s`; pooled pairs %d, without a grade %d%s" % (label, os.path.basename(view), of_judge["pooled_pairs"], of_judge["pooled_pairs_without_a_grade"],
-              "" if not of_judge["pooled_pairs_without_a_grade"] else " (%s by run): a figure that such a pair's grade moves is given as its least and most value, and a condition holds only if it holds under every grade" % ", ".join(
+              "" if not of_judge["pooled_pairs_without_a_grade"] else " (%s by run): a figure that such a pair's grade moves is given as [its least, its most] where the two differ as printed, and a condition holds only if it holds under every grade" % ", ".join(
                   "%d" % number for number in of_judge["pairs_without_a_grade_by_run"].values())))
     for width in WIDTHS:
         for run, title in RUNS:
