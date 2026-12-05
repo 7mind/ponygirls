@@ -29,7 +29,11 @@ first three a `mode:` token is an unknown attribute.
 
 ### Browser editor
 
-The browser uses this same language in one query field. Project, tag, and
+The browser's one query field takes the unified language of §7, this language
+with the directive `mode:`: a changed query is checked by `find-analyze` before
+it is applied, and `find` runs it. `complete` completes the names and values of
+attributes; the directive, which `complete` does not know, is completed by the
+dashboard itself. Project, tag, and
 archive constraints are expression predicates, not separate filter controls.
 Completion, clear, and typing edit the draft; only **Search** applies it. The
 submitted expression is the exact visible applied text, without hidden scopes.
