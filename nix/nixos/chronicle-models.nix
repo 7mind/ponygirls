@@ -45,17 +45,23 @@ let
       unit = "chronicle-model-${role}";
       root = "/var/lib/${unit}";
       weights = { inherit (model) repository revision files; };
+      # What the generated revision is a hash of, under a label that names its content. The annotation role's holds
+      # its runtime: the image's reference, or the native package's store path. The embedding role's holds none and
+      # has a label of its own: its revision names an embedding space, by the weights and what changes the vectors
+      # by design, and a changed image or package of the embedding runtime leaves that name as it is. The unchanged
+      # name does not show that the changed runtime's vectors fit an index the earlier one built: the comparison of
+      # the two runtimes (chronicle/scripts/compare-embedding-runtimes.py) is run for that.
+      profileLabel = if role == "embedding" then "chronicle-embedding-profile-v2" else "chronicle-vllm-profile-v1";
       profileIdentity = {
-        version = "chronicle-vllm-profile-v1";
+        version = profileLabel;
         inherit weights;
-        runtime = if model.backend == "container" then model.image else toString model.package;
         inherit (model) dtype enforceEager maxModelLength trustRemoteCode tensorParallelSize;
         runner = if role == "annotation" then "generate" else "pooling";
         defaultChatTemplateKwargs = lib.optionalAttrs (role == "annotation") { enable_thinking = false; };
         embeddingProfile = if role == "embedding" then { inherit (cfg.embedding) dimensions sendDimensions queryPrefix documentPrefix; } else null;
-      };
+      } // lib.optionalAttrs (role == "annotation") { runtime = if model.backend == "container" then model.image else toString model.package; };
       managedEndpoint = "http://127.0.0.1:${toString model.port}/v1/${if role == "annotation" then "chat/completions" else "embeddings"}";
-      managedRevision = "${model.revision}:chronicle-vllm-profile-v1:${builtins.hashString "sha256" (builtins.toJSON profileIdentity)}";
+      managedRevision = "${model.revision}:${profileLabel}:${builtins.hashString "sha256" (builtins.toJSON profileIdentity)}";
       # embedding-manifest-v1, what the server reports of itself. `weights` is the launcher's identity of the list.
       manifestDocument = pkgs.writeText "${unit}-manifest.json" (builtins.toJSON {
         format = "embedding-manifest-v1";
