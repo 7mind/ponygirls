@@ -49,7 +49,9 @@
             MANURE_POSIX_STATIC = "${(pkgs.callPackage ./nix/pkg/manure/posix.nix { }).static}/lib";
           });
         devShells.chronicle = pkgs.mkShell ({
-          packages = [ chronicleTools.graal chronicleTools.baboon chronicleTools.sbt chronicleTools.postgres pkgs.nodejs_24 pkgs.python3 pkgs.git pkgs.pkg-config pkgs.zlib pkgs.openssl pkgs.stdenv.cc ]
+          packages = [ chronicleTools.graal chronicleTools.baboon chronicleTools.sbt chronicleTools.postgres pkgs.nodejs_24 pkgs.python3 pkgs.git pkgs.pkg-config pkgs.zlib pkgs.openssl pkgs.stdenv.cc
+            # `pdftotext` for manure/tests/browser/editable.mjs and viewers.mjs when they run in this shell; the manure-native check has it.
+            pkgs.poppler-utils ]
             # `unshare` and `ip` for the network namespaces of chronicle/web/tests-browser/run-all.mjs (CHRONICLE_BROWSER_NETNS).
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.util-linux pkgs.iproute2 ];
           JAVA_HOME = chronicleTools.graal.home;
@@ -715,6 +717,33 @@
             cp -r ${./nix/pkg/pi-extensions/ponygirls-pony} ponygirls-pony
             chmod -R u+w ponygirls-pony
             cd ponygirls-pony
+            mkdir -p node_modules/@earendil-works node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts
+            touch $out
+          '';
+          ponygirls-chronicle = pkgs.runCommand "ponygirls-chronicle-test" {
+            # git: the extension takes the session's project from the repository's common directory.
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            # The packaged overview: the extension's entry is read inside it.
+            PI_CHRONICLE_PONY = "${self.packages.${system}.ponygirls-pi-extensions}/ponygirls-pony";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-chronicle} ponygirls-chronicle
+            # The project identity, shared with ponygirls-inbox and ponygirls-historian.
+            mkdir -p ponygirls-inbox/src
+            cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
+            chmod -R u+w ponygirls-chronicle
+            cd ponygirls-chronicle
             mkdir -p node_modules/@earendil-works node_modules/@ponygirls
             ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
             ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent

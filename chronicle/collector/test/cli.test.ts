@@ -34,6 +34,8 @@ Commands:
   (none)              run as a daemon, scanning every poll interval
   --once              scan and upload once, then exit (1 on failure or leftovers)
   --status            show the last scan, the queue and diagnostics
+  --summary PATH      show whether the daemon runs, the controls, the queue and
+                      whether PATH is excluded; changes nothing
   --pause             stop collecting; queued uploads are kept
   --resume            continue collecting
   --exclude PATH      stop collecting from a directory
@@ -95,6 +97,15 @@ test('GoodCommunication CLI usage errors exit 2 with a sentence naming the argum
       [[...selected, '--retry', 'nonsense'], "--retry needs a request id as --status prints it, got 'nonsense'"],
       [[...selected, '--drop', REQUEST_ID.slice(1)], `--drop needs a request id as --status prints it, got '${REQUEST_ID.slice(1)}'`],
       [[...selected, '--exclude'], '--exclude needs a path'],
+      [[...selected, '--summary'], '--summary needs a path'],
+      [[...selected, '--json', '--summary', ''], '--summary needs a path'],
+      [[...selected, '--summary', '.', '--status'], '--summary and --status cannot be combined; give one command'],
+      [[...selected, '--summary', '--json'], "--summary needs a path, got '--json'; ./--json names a directory of that name"],
+      [[...selected, '--summary', '--status'], "--summary needs a path, got '--status'; ./--status names a directory of that name"],
+      [[...selected, '--json', '--summary', '--'], "--summary needs a path, got '--'; ./-- names a directory of that name"],
+      [[...selected, '--pause', '--summary', '.'], '--pause and --summary cannot be combined; give one command'],
+      [[...selected, '--summary', '.', '--summary', '.'], '--summary given twice'],
+      [[...selected, '--summary', '.', '--apply'], '--apply needs --clear-policy-tombstones'],
       [[...selected, '--unexclude', ''], '--unexclude needs a path'],
       [[...selected, '--json'], '--json needs a command; the daemon always prints JSON'],
       [[...selected, '--once', '--json'], '--json cannot be combined with --once, which always prints JSON'],
@@ -234,7 +245,7 @@ test('GoodCommunication disabled configuration answers in text by default wherev
   try {
     const config = join(dir, 'config.json'), state = join(dir, 'state');
     writeFileSync(config, JSON.stringify({ enabled: false, stateDir: state }));
-    for (const command of [['--exclusions'], ['--retry', REQUEST_ID], ['--drop', REQUEST_ID], ['--clear-policy-tombstones']]) {
+    for (const command of [['--exclusions'], ['--summary', '.'], ['--retry', REQUEST_ID], ['--drop', REQUEST_ID], ['--clear-policy-tombstones']]) {
       const human = invoke(dir, undefined, ['--config', config, ...command], dir);
       assert.equal(human.status, 0, human.stderr); assert.equal(human.stdout, 'Chronicle collector: disabled\n');
       const json = invoke(dir, undefined, ['--config', config, ...command, '--json'], dir);
@@ -306,6 +317,31 @@ test('GoodCommunication CLI missing or malformed selected config fails without s
     writeFileSync(join(directory, 'collector.json'), disabled);
     const explicitMissing = invoke(home, configHome, ['--config', join(dir, 'missing.json'), '--status'], dir);
     assert.equal(explicitMissing.status, 1); assert.match(explicitMissing.stderr, /"code":"config-read-failed"/);
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
+test('GoodCommunication --summary answers that no collector is configured when the configuration file is absent; every other failure of the read, and every other command, keeps config-read-failed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chronicle-summary-unconfigured-'));
+  try {
+    const home = join(dir, 'home'), configHome = join(dir, 'config'), directory = join(configHome, 'chronicle'), defaultPath = join(directory, 'collector.json');
+    const failed = { status: 1, stdout: '', stderr: '{"code":"config-read-failed"}\n' };
+    const ended = (argv: string[]): unknown => { const { status, stdout, stderr } = invoke(home, configHome, argv, dir); return { status, stdout, stderr }; };
+    // The default path and an explicit one; the text names the path it looked at, control characters written out.
+    const forged = join(dir, 'missing\nforged.json');
+    for (const [selected, path, shown] of [[[], defaultPath, defaultPath], [['--config', forged], forged, join(dir, 'missing\\u000aforged.json')]] as const) {
+      assert.deepEqual(ended([...selected, '--summary', '.', '--json']), { status: 0, stdout: '{"configured":false}\n', stderr: '' }, path);
+      assert.deepEqual(ended([...selected, '--summary', '.']), { status: 0, stdout: `Chronicle collector: not configured (no configuration file at ${shown})\n`, stderr: '' }, path);
+      for (const command of [['--status'], ['--status', '--json'], ['--exclusions'], ['--pause'], ['--once'], []]) assert.deepEqual(ended([...selected, ...command]), failed, `${path} ${command.join(' ')}`);
+      // A usage error is decided before the configuration is looked for.
+      assert.equal(invoke(home, configHome, [...selected, '--summary'], dir).status, 2);
+    }
+    assert.deepEqual(readdirSync(dir), []);
+    // A configuration that exists and cannot be read or parsed is a failure for --summary too.
+    mkdirSync(directory, { recursive: true });
+    for (const place of [() => writeFileSync(defaultPath, 'SYNTHETIC_INVALID_CONFIG'), () => { rmSync(defaultPath); mkdirSync(defaultPath); }]) {
+      place();
+      for (const form of [['--summary', '.'], ['--summary', '.', '--json']]) assert.deepEqual(ended(form), failed, form.join(' '));
+    }
   } finally { rmSync(dir, { recursive: true }); }
 });
 

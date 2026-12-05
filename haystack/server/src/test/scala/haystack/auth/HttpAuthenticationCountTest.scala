@@ -92,8 +92,10 @@ abstract class HttpAuthenticationCountContract(adapter:StorageAdapter) extends C
     val toolsList=Some(Json.obj("jsonrpc"->Json.fromString("2.0"),"id"->Json.fromInt(1),"method"->Json.fromString("tools/list")).noSpaces)
     for {
       (get,_,_)<-s.observe("get",alice,Method.POST,"/api/v1/get",encoded(api.GetRequest.codecJson,api.GetRequest(Key,None)),HostHeader,OriginHeader,JsonBody,alice.cookie)
-      (missing,_,missingText)<-s.observe("get of a missing item",alice,Method.POST,"/api/v1/get",encoded(api.GetRequest.codecJson,api.GetRequest("p:none",None)),HostHeader,OriginHeader,JsonBody,alice.cookie)
+      (missing,missingResponse,missingText)<-s.observe("get of a missing item",alice,Method.POST,"/api/v1/get",encoded(api.GetRequest.codecJson,api.GetRequest("p:none",None)),HostHeader,OriginHeader,JsonBody,alice.cookie)
       _=assertEquals(Wire.decode(api.Failure.codecJson,parsed(missingText)).code,"not-found")
+      // A failure is answered after the same check as a result, and renews no session.
+      _=assertEquals(missingResponse.headers.get(CIString("Set-Cookie")),None)
       (stranger,_,_)<-s.observe("get with an unknown session",alice,Method.POST,"/api/v1/get",encoded(api.GetRequest.codecJson,api.GetRequest(Key,None)),HostHeader,OriginHeader,JsonBody,"Cookie"->("__Host-haystack="+AliceSession))
       (retrieved,_,retrievedText)<-s.observe("retrieve",alice,Method.POST,"/api/v1/retrieve",retrieve,HostHeader,OriginHeader,JsonBody,alice.cookie)
       _=assertEquals(Wire.decode(api.RetrieveResult.codecJson,parsed(retrievedText)).sources.map(_.key),List(Key))
@@ -120,7 +122,7 @@ abstract class HttpAuthenticationCountContract(adapter:StorageAdapter) extends C
     } yield assertEquals(Vector(get,missing,stranger,retrieved,whoami,capabilities,analyze,health,unknown,mcp,live,plain,account,issue,revoke,logout,login,legacy).map(_.line),Vector(
       // before the body, after the body, before delivery
       Observed("get",200,"get",session,3),
-      // before the body, after the body, then the log's own lookup: no result was delivered
+      // before the body, after the body, before the failure is answered: that check labels the row
       Observed("get of a missing item",404,"get",session,3),
       Observed("get with an unknown session",401,"get",None,2),
       Observed("retrieve",200,"retrieve",session,3),

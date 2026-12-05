@@ -36,8 +36,8 @@ function sparseFixture(t, managedModel) {
   };
 }
 
-test('legacy global reads remain byte unchanged and expose semantic presence', t => {
-  for (const model of [null, b]) {
+test('legacy global reads remain byte unchanged and expose semantic presence; the approval field of earlier builds is not read', t => {
+  for (const model of [null, b]) for (const approvedModel of [null, a]) {
     const f = sparseFixture(t, a);
     const document = {
       version: 1,
@@ -45,7 +45,7 @@ test('legacy global reads remain byte unchanged and expose semantic presence', t
       enabledGeneration: 7,
       model,
       focus: 'Legacy focus',
-      approvedModel: a,
+      approvedModel,
     };
     const bytes = `${JSON.stringify(document, null, 2)}\n`;
     writeFileSync(f.preferences.path, bytes);
@@ -57,7 +57,6 @@ test('legacy global reads remain byte unchanged and expose semantic presence', t
       enabledGeneration: 7,
       model: model === null ? a : b,
       focus: 'Legacy focus',
-      approvedModel: a,
     });
 
     const expectedOverrides = {
@@ -76,7 +75,6 @@ test('legacy global reads remain byte unchanged and expose semantic presence', t
       {
         ...expectedOverrides,
         enabledGeneration: 7,
-        approvedModel: a,
       },
     );
 
@@ -112,7 +110,6 @@ test('sparse settings remain independent across generic and legacy domain update
     approvedModel: null,
   });
 
-  f.preferences.update(() => ({ approvedModel: a }));
   f.preferences.updateOverrides(() => ({
     set: { model: b },
   }));
@@ -122,7 +119,6 @@ test('sparse settings remain independent across generic and legacy domain update
     model: b,
     focus: 'Only this focus',
   });
-  assert.deepEqual(f.preferences.read().approvedModel, a);
   assert.equal(f.preferences.read().enabledGeneration, 1);
 
   f.preferences.updateOverrides(() => ({
@@ -134,7 +130,6 @@ test('sparse settings remain independent across generic and legacy domain update
     model: b,
   });
   assert.equal(f.preferences.read().focus, DEFAULT_FOCUS);
-  assert.deepEqual(f.preferences.read().approvedModel, a);
 });
 
 test('model reset follows managed defaults without materializing them', t => {
@@ -178,63 +173,51 @@ test('model reset follows managed defaults without materializing them', t => {
   );
 });
 
-test('generations track enablement while approval changes remain domain-owned', t => {
+test('generations track enablement and nothing else', t => {
   const f = sparseFixture(t, a);
 
   f.preferences.updateOverrides(() => ({
     set: { enabled: true },
   }));
   assert.equal(f.preferences.read().enabledGeneration, 1);
-  assert.equal(f.preferences.read().approvedModel, null);
 
   f.preferences.withDomainTransaction((_current, _overrides, commit) => {
     commit({
       set: {
         enabled: true,
         model: b,
-        focus: 'Approved domain transaction',
+        focus: 'Domain transaction',
       },
-      approvedModel: b,
     });
   });
 
   assert.equal(f.preferences.read().enabledGeneration, 1);
-  assert.deepEqual(f.preferences.read().approvedModel, b);
+  assert.deepEqual(f.preferences.read().model, b);
 
   f.preferences.updateOverrides(current => {
-    // Mutating a detached callback snapshot cannot change stored approval.
-    current.approvedModel = a;
+    // Mutating a detached callback snapshot cannot change what is stored.
+    current.model = a;
     return { set: { focus: 'Generic focus edit' } };
   });
 
-  assert.deepEqual(f.preferences.read().approvedModel, b);
+  assert.deepEqual(f.preferences.read().model, b);
   assert.equal(f.preferences.read().enabledGeneration, 1);
 
   f.preferences.updateOverrides(() => ({
     set: { enabled: false },
   }));
   assert.equal(f.preferences.read().enabledGeneration, 2);
-  assert.deepEqual(f.preferences.read().approvedModel, b);
 
   f.preferences.updateOverrides(() => ({
     unset: ['enabled'],
   }));
   assert.equal(f.preferences.read().enabledGeneration, 2);
-  assert.deepEqual(f.preferences.read().approvedModel, b);
 
-  f.preferences.update(() => ({ approvedModel: null }));
-  assert.equal(f.preferences.read().approvedModel, null);
-  assert.equal(f.preferences.read().enabledGeneration, 2);
-
-  f.preferences.updateScoped(() => ({
-    settings: {
-      set: { enabled: true, focus: 'Domain enabled again' },
-    },
-    approvedModel: b,
+  f.preferences.updateOverrides(() => ({
+    set: { enabled: true, focus: 'Enabled again' },
   }));
 
   assert.equal(f.preferences.read().enabledGeneration, 3);
-  assert.deepEqual(f.preferences.read().approvedModel, b);
 });
 
 test('complete write/read and partial update preserve inherited model semantics', t => {
@@ -244,7 +227,6 @@ test('complete write/read and partial update preserve inherited model semantics'
     enabled: true,
     model: null,
     focus: 'Complete write',
-    approvedModel: a,
   });
 
   assert.deepEqual(f.preferences.read(), {
@@ -252,7 +234,6 @@ test('complete write/read and partial update preserve inherited model semantics'
     enabledGeneration: 1,
     model: a,
     focus: 'Complete write',
-    approvedModel: a,
   });
   assert.equal(Object.hasOwn(f.document(), 'model'), false);
 
@@ -264,13 +245,10 @@ test('complete write/read and partial update preserve inherited model semantics'
 
   assert.equal(Object.hasOwn(f.document(), 'model'), false);
   assert.equal(f.preferences.read().focus, 'Partial update');
-  assert.deepEqual(f.preferences.read().approvedModel, a);
 
-  // Full sparse replacement changes only settings, not approval metadata.
   f.preferences.writeOverrides({ model: b });
 
   assert.deepEqual(f.preferences.readOverrides(), { model: b });
-  assert.deepEqual(f.preferences.read().approvedModel, a);
   assert.equal(f.preferences.read().enabled, false);
   assert.equal(f.preferences.read().enabledGeneration, 2);
 });
@@ -336,7 +314,6 @@ test('domain commit writes while global and nested project locks remain held', t
             model: b,
             focus: 'One mixed domain commit',
           },
-          approvedModel: b,
         });
 
         // The authoritative write already happened inside both lock scopes.
@@ -346,7 +323,7 @@ test('domain commit writes while global and nested project locks remain held', t
           model: b,
           focus: 'One mixed domain commit',
           enabledGeneration: 1,
-          approvedModel: b,
+          approvedModel: null,
         });
 
         assert.throws(
@@ -467,10 +444,6 @@ test('generation overflow and invalid reads never silently fall back', t => {
     {
       version: 2,
       enabledGeneration: 0,
-    },
-    {
-      version: 2,
-      enabledGeneration: 0,
       approvedModel: null,
       enabled: 'false',
     },
@@ -490,4 +463,40 @@ test('generation overflow and invalid reads never silently fall back', t => {
       'code' in error &&
       error.code === 'EISDIR',
   );
+});
+
+test('a version 2 file is read whatever its approval field holds; every write sets the field to null', t => {
+  for (const approval of [{ approvedModel: null }, { approvedModel: a }, { approvedModel: b }, { approvedModel: 'no model' }, {}]) {
+    const f = sparseFixture(t, a);
+    writeFileSync(f.preferences.path, JSON.stringify({
+      version: 2,
+      enabled: true,
+      model: b,
+      enabledGeneration: 4,
+      ...approval,
+    }));
+
+    assert.deepEqual(f.preferences.read(), {
+      enabled: true,
+      enabledGeneration: 4,
+      model: b,
+      focus: DEFAULT_FOCUS,
+    });
+    assert.deepEqual(f.preferences.unmergedSnapshot().local, {
+      enabled: true,
+      model: b,
+      enabledGeneration: 4,
+    });
+
+    f.preferences.updateOverrides(() => ({ set: { focus: 'Written by this build' } }));
+
+    assert.deepEqual(f.document(), {
+      version: 2,
+      enabled: true,
+      model: b,
+      focus: 'Written by this build',
+      enabledGeneration: 4,
+      approvedModel: null,
+    });
+  }
 });
