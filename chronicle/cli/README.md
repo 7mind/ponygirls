@@ -209,7 +209,7 @@ the CLI's own words stand in its place. A search with `--mode semantic` or
 `--mode hybrid` is not asked again: it ends with status 6 and `chronicle:
 unavailable: Service temporarily unavailable; no automatic mutation retry was
 attempted.`, followed by ` Server embedding-held: MESSAGE` where the server sent
-a message, as for every failure.
+a message, as for every failure whose text the CLI shows.
 
 A fallback costs two search operations in the place of one, each with what the
 CLI sends before a search (with a bearer token `GET /api/versions`; with a
