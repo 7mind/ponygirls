@@ -1,7 +1,7 @@
 import './styles.css';
 import { Anchored, dismissPopoverOnExternalFocus } from './Popover.tsx';
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { ReactNode } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
 import { ThemeControl } from './ThemeControl.tsx';
 import type { ThemeController } from './theme.ts';
 import { ActivityCollectorSort, ActivityQuery, ArchiveSort_values, ContentView, Operation_Activity, Operation_Whoami, Result_Activity, Result_Whoami, Scope, SortDirection, type ActivityResult, type UserInfo } from './api.ts';
@@ -138,6 +138,12 @@ function MainNavigation({ current, attention }: { current: NavView | null; atten
 }
 function Brand() {
   return <a href={useRetainedHref(HOME_VIEW)} className="brand" aria-label="Chronicle home"><span className="brand-mark"><Icon name="book" small={false}/></span><span className="brand-name">chronicle</span></a>;
+}
+// The session page's link to its parent list follows that list's retained route, as the masthead's links do (the list's
+// state can change while the page covers it); `back` reads the same route when it is used.
+function ListSessionPage({ parentView, ...page }: Omit<ComponentProps<typeof SessionPage>, 'parent'> & { parentView: NavView }) {
+  const parent: ParentList = { href: useRetainedHref(parentView), label: NAV_ITEMS.find(item => item.view === parentView)!.label };
+  return <SessionPage {...page} parent={parent}/>;
 }
 interface ViewRouting { readonly active: boolean; readonly route: Route; readonly router: HashRouter }
 function ArchiveView({ routing, ...props }: { connection: ChronicleConnection; requests: ArchiveReadLane; stats: ManagerStats; user: UserInfo; routing: ViewRouting; withdrawn: (sessionId: string) => void }) {
@@ -307,9 +313,8 @@ export function App({ connection, theme }: { connection: ChronicleConnection; th
   }
   function sessionPage(user: UserInfo) {
     if (openSession === null) return null;
-    const list = retainedRoute(sessionParent, scope.cache), parent: ParentList = { href: formatRoute(list), label: NAV_ITEMS.find(item => item.view === sessionParent)!.label };
     const shownRevocations = revocations !== null && revocations.owner === scope.owner && revocations.sessionId === openSession ? revocations.items : NO_REVOCATIONS;
-    return <SessionPage key={`${scope.owner ?? ""}:${openSession}`} connection={connection} stats={stats} user={user} findReads={findReads} route={route} router={router} parent={parent} back={() => router.back(list)} onSourceUnavailable={reportSession} revocations={shownRevocations} settledRevocations={settledRevocations.current}/>;
+    return <ListSessionPage key={`${scope.owner ?? ""}:${openSession}`} connection={connection} stats={stats} user={user} findReads={findReads} route={route} router={router} parentView={sessionParent} back={() => router.back(retainedRoute(sessionParent, scope.cache))} onSourceUnavailable={reportSession} revocations={shownRevocations} settledRevocations={settledRevocations.current}/>;
   }
   return <RouteStateContext.Provider value={scope.cache}><div className="app-shell" onFocusCapture={dismissPopoverOnExternalFocus}><a className="skip-link" href={`#${MAIN_CONTENT_ID}`} onClick={skipToContent}>Skip to content</a>
     <header className="masthead"><Brand/>

@@ -311,6 +311,18 @@ try {
     await advanceClock(page, ARCHIVE_DEBOUNCE_MS); await quiesce(page);
     assert.equal(await hash(page), descendingAt(D), 'Back keeps the entry\'s address'); assert.equal(await queryInput(archive).inputValue(), D, 'Archive\'s field agrees with it');
     assert.deepEqual(lastArchive(), [D, ...DESCENDING_ORDER], 'and so do its rows'); assert.equal(archiveReadsOf(D), readsBeforeBack + 1); assert.equal(archiveReadsOf(G), 1, 'the text typed before leaving is not applied again');
+
+    // A conversation opened within the pause: the session page's link to its list follows what the hidden Archive applied,
+    // as the masthead's link does.
+    const H = 'tag:"tag-1"', session = page.getByRole('main', { name: 'Session', exact: true }), crumb = session.getByRole('link', { name: 'Archive', exact: true });
+    await queryInput(archive).fill(H); await archiveStatus.filter({ hasText: 'Waiting for typing to pause…' }).waitFor();
+    await archiveRows(page).first().locator('a.cell-title').click(); await crumb.waitFor();
+    assert.equal(await crumb.getAttribute('href'), descendingAt(D), 'before the pause ends the list is the one that was left');
+    await advanceClock(page, ARCHIVE_DEBOUNCE_MS); await fixture.waitUntil(() => archiveReadsOf(H) === 1, 'the hidden Archive did not apply its text when its pause ended'); await quiesce(page);
+    assert.deepEqual([await crumb.getAttribute('href'), await navLink(page, 'Archive').getAttribute('href')], [descendingAt(H), descendingAt(H)], 'the session page\'s link and the masthead\'s link name the list Archive now holds');
+    await crumb.click(); await archive.waitFor(); await archiveSettled(); await advanceClock(page, ARCHIVE_DEBOUNCE_MS); await quiesce(page);
+    assert.equal(await hash(page), descendingAt(H)); assert.equal(await queryInput(archive).inputValue(), H, 'Archive\'s field agrees with the address');
+    assert.deepEqual(lastArchive(), [H, ...DESCENDING_ORDER], 'and so do its rows'); assert.equal(archiveReadsOf(H), 1, 'with one read');
   });
 
   await run('presentation switch without an applied expression: List from a Search without a submission clears Archive\'s expression and keeps its order; Cards from an unfiltered Archive shows Search\'s intro and drops a search with an expression retained there, and keeps a blank submission', { width: 1440, height: 900 }, fixture => { fixture.archiveRowCount = 30; }, async ({ page, fixture }) => {
