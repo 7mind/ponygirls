@@ -16,12 +16,14 @@ names: no instruction file of the repository, no conversation.
 | S6b `unit-s6b-embedding-user-service.md` | A Home Manager module that runs the packaged embedding runtime as user units | The options of the module; a host without root | A service that publishes another identity than configured, or that does not start; tried live when a host enables it | Deterministic checks and one reviewing model, two rounds at most |
 | S2c `unit-s2c-semantic-search.md` | Semantic and hybrid search over an index, with embedding in the background and the rules of which model an index is bound to | Any query and scope; a service that is absent, failing, slow or changed; documents whose text the consumer no longer has | A ranking by vectors of another model than the query's; a partial answer taken for a whole one; text sent to a service the index was not bound to; a session stalled or flooded | Deterministic check and one reviewing model, two rounds at most |
 | S3 `unit-s3-historian-recall.md` | The tool `historian_recall`: list, read and search the project journal's latest claims by words or a literal | Any journal of the session's project; an index that is empty, behind or failing; several sessions of one project | A model taking a journal's claim for a present fact; another project's journal reaching a session; the Historian's capture broken by the tool | Deterministic check and two reviewing models with separate questions (the answers; what the change can do to the Historian and a session), two rounds at most |
+| S6a `unit-s6a-search-settings.md` | The engine's embedding service as a Home Manager option of Pi, and the engine's reader of it | The option's members; a file that is absent, well formed or faulty | A host that believes it configured a service and did not; a wrong configuration taken for none; a credential in the store | Deterministic checks and one reviewing model, two rounds at most |
 | S4 `unit-s4-archive-find.md` | `context_recall`: `find` through the index, and a word mode | Every branch and request the tool accepts today; sessions with and without a file; an index that is empty, partial, lost or failing | An extension that is on by default in every session: a model silently missing archived evidence, or a broken session; nobody reads the code line by line | Deterministic check and two reviewing models with separate questions (the equality with the scan; what happens to a session when the index fails), two rounds at most |
 
 S0 landed as merge `5f4b86a08`; what it established about the addon is `usearch-addon-facts.md`. Landed since: S1
-(`ac10c5280`), S2b1 (`cfb0b212a`), S2a (`c69ef43e6`), S6b (`e398f46fe`), S4 (`bce3ccfc6`), S2b2 (`207c358bb`). Still
-to be briefed, in this order of dependence: S5 the experiment that decides whether archived
-output is embedded; S6 the Home Manager options of the engine and the status pane.
+(`ac10c5280`), S2b1 (`cfb0b212a`), S2a (`c69ef43e6`), S6b (`e398f46fe`), S4 (`bce3ccfc6`), S2b2 (`207c358bb`), S2c
+(with the merge before this note's commit). Still to be briefed, in this order of dependence: S3b the Historian's
+search by meaning (after S3 and S6a); S5 the experiment that decides whether archived output is embedded; a
+status pane, after a mockup the owner confirms.
 
 Known limits of what has landed, each to be removed before the unit named with it:
 
@@ -32,10 +34,10 @@ Known limits of what has landed, each to be removed before the unit named with i
   searches, which the graph can count itself.
 - **The embedding server's unit takes about two and a half minutes to become active**, and Home Manager's
   sd-switch waits two unless `systemd.user.servicesStartTimeoutMs` says more: an activation that starts the unit
-  then fails (seen on the first deployment; the host's configuration now sets the option). S6 gives the module
+  then fails (seen on the first deployment; the host's configuration now sets the option). S6a gives the module
   `embeddingServer` a default of its own for that option.
 - **The context archive's index has no switch of its own** (S4): it is on wherever the extension is loaded, and
-  turns itself off for a session after a second failure. S6 adds the setting.
+  turns itself off for a session after a second failure. No setting is planned: nobody has asked for one.
 
 ## 2. Route to landing
 
