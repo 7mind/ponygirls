@@ -106,7 +106,9 @@ class SearchCardsTests(unittest.TestCase):
                            tags=['cardfix'], hostname=None, project_path=None, publish=True)
         cls.fix.upload(SHOWCASE_NAME, 'dir', 'external', {'catalogue/hayneedle.bin': b'synthetic', 'docs/readme.md': b'# synthetic\n'},
                        tags=SHOWCASE['tags'], hostname=SHOWCASE['hostname'], project_path=SHOWCASE['projectPath'], publish=True)
-        cls.fix.upload('cardfix-unfinished', 'file', 'internal', {'note.txt': b'x'}, tags=['cardfix-unfinished'], hostname=None, project_path=None, publish=False)
+        # Unfinished, with a tag, a hostname and a project path far wider than a narrow window.
+        cls.fix.upload('cardfix-unfinished', 'file', 'internal', {'note.txt': b'x'}, tags=['cardfix-unfinished', 't' * 120],
+                       hostname='h' * 200, project_path='/' + 'p' * 300, publish=False)
         cls.await_indexed(RECORDS + 1)
 
     @classmethod
