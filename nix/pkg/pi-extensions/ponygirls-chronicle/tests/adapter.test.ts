@@ -101,13 +101,16 @@ test("an answer that does not fit the contract is a failed reading that names wh
 });
 
 // The timeout is the adapter's own mechanism, exercised with a short value given through the constructor; the
-// production value is pinned above.
+// production value is pinned above. Only runs that must time out get the short value: a run that has to answer
+// keeps the bound of production, whatever the host's load.
 test("a program that does not answer within the timeout is ended, and the reading failed", async (t) => {
-  const { fake } = world(t, { mode: "hang" });
-  const collector = new ProgramCollector({ program: fake.program, timeoutMs: 300, limitBytes: ANSWER_LIMIT_BYTES });
-  assert.deepEqual(await collector.summary(fake.directory), { kind: "failed", reason: "no answer within 0.3s" });
+  const { fake, collector } = world(t, { mode: "hang" });
+  const impatient = new ProgramCollector({ program: fake.program, timeoutMs: 300, limitBytes: ANSWER_LIMIT_BYTES });
+  const timedOut = { kind: "failed", reason: "no answer within 0.3s" };
+  assert.deepEqual(await impatient.summary(fake.directory), timedOut);
+  assert.deepEqual(await impatient.statusText(), timedOut, "the reading after a timed-out one runs, and has the timeout to itself");
   fake.set({ mode: "summary" });
-  assert.equal((await collector.summary(fake.directory)).kind, "summary", "the next reading runs");
+  assert.equal((await collector.summary(fake.directory)).kind, "summary", "a program that answers is read");
 });
 
 /** Whether a process, or with a negative number a process group, exists. */
