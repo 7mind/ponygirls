@@ -15,6 +15,8 @@ assert.ok(typeof executablePath === "string" && executablePath.startsWith("/"), 
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain" };
 const USER = "op";
+/** The account whose session replaces the first one's in the same document. */
+const OTHER_USER = "alice";
 const PAGE = 20;
 const PRESET_QUERIES = { Browse: "", Inbox: "human-attention:required", Upstream: "type:github-issue OR type:github-pr", "Skill drafts": "type:skill-draft", Archive: "archived:true" };
 const PRESET_PATHS = { Browse: "browse", Inbox: "inbox", Upstream: "upstream", "Skill drafts": "skills", Archive: "archive" };
@@ -51,12 +53,15 @@ const server = http.createServer(async (request, response) => {
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 
-/** One signed-in browser context with the controlled API; `searches` records every request body of the lists' search (`find`). */
+/**
+ * One signed-in browser context with the controlled API; `searches` records every request body of the lists' search (`find`).
+ * `session` is the session of the browser's cookie, null when signed out: a request belongs to the one it arrived under.
+ */
 async function open(browser, { width, colorScheme }) {
   const context = await browser.newContext({ viewport: { width, height: HEIGHT }, colorScheme });
-  const state = { signedIn: true, data: corpus(), searches: [], logouts: 0, dialogs: [], sockets: [], holds: [] };
+  const state = { session: { user: USER }, data: corpus(), searches: [], logouts: 0, dialogs: [], sockets: [], holds: [] };
   // Defers the response to the next request to `path` whose body matches `match` until `release()`; `seen` resolves when it
-  // arrives. A request released after the session ended is answered as any request of an ended session: 401.
+  // arrives. A request released after its session ended is answered as any request of an ended session: 401.
   state.hold = (path, match) => {
     const hold = { path, match };
     hold.seen = new Promise((resolve) => { hold.arrived = resolve; });
@@ -74,17 +79,18 @@ async function open(browser, { width, colorScheme }) {
   await context.route(/\/api\//, async (route) => {
     const url = new URL(route.request().url());
     const body = route.request().method() === "POST" ? route.request().postDataJSON() : null;
-    if (url.pathname === "/api/account/v1/logout") { state.logouts++; state.signedIn = false; await json(route, 200, { ok: true }); return; }
-    if (!state.signedIn) { await unauthorized(route); return; }
-    const user = { id: USER, login: USER, displayName: "Operator", actor: "actor-op" };
-    /** Waits while a hold matches this request; resolves to whether the session ended meanwhile, which is then the answer. */
+    if (url.pathname === "/api/account/v1/logout") { state.logouts++; state.session = null; await json(route, 200, { ok: true }); return; }
+    const session = state.session;
+    if (session === null) { await unauthorized(route); return; }
+    const user = { id: session.user, login: session.user, displayName: "Operator", actor: `actor-${session.user}` };
+    /** Waits while a hold matches this request; resolves to whether its session ended meanwhile, which is then the answer. */
     const heldToSessionEnd = async () => {
       const hold = state.holds.find((candidate) => candidate.path === url.pathname && candidate.match(body));
       if (hold === undefined) return false;
       state.holds.splice(state.holds.indexOf(hold), 1);
       hold.arrived();
       await hold.released;
-      if (state.signedIn) return false;
+      if (state.session === session) return false;
       await unauthorized(route);
       return true;
     };
@@ -96,7 +102,7 @@ async function open(browser, { width, colorScheme }) {
       return { rows: rows.slice(start, end), cursor: end < rows.length ? String(end) : null };
     };
     switch (url.pathname) {
-      case "/api/v1/whoami": await json(route, 200, { userId: USER, userType: "human", tokenId: "browser", activityProjectId: "corporate-activity" }); return;
+      case "/api/v1/whoami": if (await heldToSessionEnd()) return; await json(route, 200, { userId: session.user, userType: "human", tokenId: "browser", activityProjectId: "corporate-activity" }); return;
       // The masthead's Inbox count and the links of a record.
       case "/api/v1/search": { if (await heldToSessionEnd()) return; const { rows, cursor } = pageOf(); await json(route, 200, { items: rows, cursor }); return; }
       // The lists. Every query of this fixture is one of attribute terms: the answer names no mode and is in column order.
@@ -509,7 +515,7 @@ try {
         await waitRows(page, PAGE);
         const held = state.hold(path, match);
         await act(page, held);
-        state.signedIn = false;
+        state.session = null;
         const answered = page.waitForResponse((response) => new URL(response.url()).pathname === path && response.status() === 401);
         held.release();
         await answered;
@@ -565,8 +571,46 @@ try {
       await waitRows(page, PAGE);
     });
   });
+  await check("shell: a 401 ends the session its request was made under and no other: after another account's session replaced it in the document, the late 401 of the first account's completion (left with the query field, or still awaited) leaves the other account signed in", async () => {
+    /** A completion of the first account is in flight (`leave` may supersede it) when the other account's session replaces its session. */
+    const replaced = async (what, leave) => {
+      const { context, page, state } = await open(browser, { width: 1440, colorScheme: "light" });
+      // As above: no request but the held ones is in flight when the session is replaced.
+      await context.addInitScript(() => { Object.defineProperty(Navigator.prototype, "connection", { get: () => undefined }); });
+      try {
+        await signIn(page, "#/browse");
+        await waitRows(page, PAGE);
+        const query = page.getByRole("combobox", { name: "Query", exact: true });
+        const completion = state.hold("/api/v1/complete", (body) => body.query === "ty");
+        await query.click();
+        await query.pressSequentially("ty");
+        await completion.seen;
+        await leave(page, query);
+        // The other account signed in elsewhere in this browser; the account module announces the change, and the dashboard asks who it is.
+        state.session = { user: OTHER_USER };
+        const identity = state.hold("/api/v1/whoami", () => true);
+        await page.evaluate(() => { document.dispatchEvent(new Event("account:changed")); });
+        await identity.seen;
+        const refused = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/complete" && response.status() === 401);
+        completion.release();
+        await refused;
+        await frames(page);
+        identity.release();
+        const signedOut = page.getByLabel("Username", { exact: true });
+        const account = page.getByRole("button", { name: OTHER_USER, exact: true });
+        await signedOut.or(account).first().waitFor();
+        assert.equal(await signedOut.count(), 0, `${what}: the 401 of the replaced session's request ended the other account's session`);
+        await page.locator('[role="status"]', { hasText: "Signed-in identity changed" }).waitFor();
+        await waitRows(page, PAGE);
+        assert.equal(await signedOut.count(), 0, `${what}: the other account stays signed in`);
+        await state.noNativeDialogs();
+      } finally { await context.close(); }
+    };
+    await replaced("a completion left with the query field", async (page, query) => { await query.blur(); await frames(page); });
+    await replaced("a completion still awaited", async () => {});
+  });
 } finally {
   if (browser !== undefined) await browser.close();
   await new Promise((resolve) => server.close(resolve));
 }
-assert.equal(results.length, 6);
+assert.equal(results.length, 7);
