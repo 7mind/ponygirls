@@ -35,7 +35,18 @@ export function appendFilter(query: string, field: string, value: string): strin
     (field === "archived" && !["true", "false", "all"].includes(value.toLowerCase())) ||
     /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value)) return null;
   const body = query.trim();
-  const next = `${body ? `(${body}) ` : ""}${field}:${JSON.stringify(value)}`;
+  const next = directiveOf(query) !== null ? afterDirectiveQuery(query, `${field}:${JSON.stringify(value)}`) : `${body ? `(${body}) ` : ""}${field}:${JSON.stringify(value)}`;
+  return next.length <= MAX_QUERY ? next : null;
+}
+
+/**
+ * `terms` conjoined with the whole `body` in parentheses, the body as it is: a directive in it is not moved. null when
+ * the body is no complete expression or the result passes the query limit.
+ */
+export function conjoinTerms(body: string, terms: readonly string[]): string | null {
+  if (!completeBody(body)) return null;
+  const whole = body.trim();
+  const next = [...(whole === "" ? [] : [`(${whole})`]), ...terms].join(" ");
   return next.length <= MAX_QUERY ? next : null;
 }
 
@@ -44,26 +55,97 @@ export function filterTerm(field: string, value: string): string {
   return `${field}:${BARE_VALUE.test(value) ? value : JSON.stringify(value)}`;
 }
 
-/** Top-level terms of an expression: whitespace outside JSON strings, parentheses and brackets separates them. */
-function topLevelTerms(query: string): string[] {
-  const terms: string[] = [];
-  let term = "", quoted = false, escaped = false, depth = 0;
-  for (const char of query) {
+/** A top-level term and its place in the expression (UTF-16 offsets, the end exclusive). */
+interface Term { readonly text: string; readonly start: number; readonly end: number }
+
+/** Top-level terms of an expression: characters of `space` outside JSON strings, parentheses and brackets separate them. */
+function termsBetween(query: string, space: (char: string) => boolean): Term[] {
+  const terms: Term[] = [];
+  let start = -1, quoted = false, escaped = false, depth = 0;
+  const close = (end: number) => { if (start !== -1) terms.push({ text: query.slice(start, end), start, end }); start = -1; };
+  for (let index = 0; index < query.length; index++) {
+    const char = query[index]!;
     if (escaped) escaped = false;
     else if (quoted && char === "\\") escaped = true;
     else if (char === '"') quoted = !quoted;
     else if (!quoted && (char === "(" || char === "[")) depth++;
     else if (!quoted && (char === ")" || char === "]")) depth--;
-    if (!quoted && depth === 0 && /\s/.test(char)) { if (term !== "") terms.push(term); term = ""; continue; }
-    term += char;
+    if (!quoted && depth === 0 && space(char)) { close(index); continue; }
+    if (start === -1) start = index;
   }
-  if (term !== "") terms.push(term);
+  close(query.length);
   return terms;
+}
+
+/** Top-level terms of an expression: whitespace outside JSON strings, parentheses and brackets separates them. */
+function topLevelTerms(query: string): string[] {
+  return termsBetween(query, (char) => /\s/.test(char)).map((term) => term.text);
 }
 
 /** Negation of the following term: `NOT` or a standalone unary minus. */
 const NEGATION = /^(?:NOT|-)$/i;
 const COMPARISON = /^(?:!=|<=|>=|=|<|>)$/;
+
+/** The search modes the directive `mode:<value>` names. */
+export type DirectiveMode = "lexical" | "semantic" | "hybrid";
+/** The directive of an expression: its mode and its term's place (UTF-16 offsets, the end exclusive). */
+export interface Directive { readonly mode: DirectiveMode; readonly start: number; readonly end: number }
+export const DIRECTIVE_FIELD = "mode";
+const DIRECTIVE_PREFIX = `${DIRECTIVE_FIELD}:`;
+const DIRECTIVE = /^mode:(lexical|semantic|hybrid)$/i;
+/** The directive's values in the order the completion offers them, each with what the list says of it. */
+const DIRECTIVE_MODES: ReadonlyArray<{ readonly mode: DirectiveMode; readonly detail: string }> = [
+  { mode: "hybrid", detail: "words and meaning (default)" },
+  { mode: "lexical", detail: "every word must occur" },
+  { mode: "semantic", detail: "nearest in meaning" },
+];
+/**
+ * The white space of the server's lexer. ECMAScript's `\s` has more (U+00A0 among them), which the server reads as part
+ * of a token: `tag:x<U+00A0>mode:lexical` is one tag value there.
+ */
+const lexerSpace = (char: string) => char === " " || char === "\t" || char === "\n" || char === "\r";
+
+function directiveMode(term: string): DirectiveMode | null {
+  const match = DIRECTIVE.exec(term);
+  if (match === null) return null;
+  const value = match[1]!.toLowerCase();
+  const known = DIRECTIVE_MODES.find((candidate) => candidate.mode === value);
+  if (known === undefined) throw new Error(`directive pattern accepted an unknown mode: ${term}`);
+  return known.mode;
+}
+
+/**
+ * The directive of `query`, null when it has none. In every expression the server accepts, the directive is exactly
+ * the one top-level term that matches `mode:(lexical|semantic|hybrid)` without case.
+ */
+export function directiveOf(query: string): Directive | null {
+  for (const term of termsBetween(query, lexerSpace)) {
+    const mode = directiveMode(term.text);
+    if (mode !== null) return { mode, start: term.start, end: term.end };
+  }
+  return null;
+}
+
+/** `query` with the value of its `directive` replaced by `mode`; null past the query limit. */
+export function replaceDirective(query: string, directive: Directive, mode: DirectiveMode): string | null {
+  const next = query.slice(0, directive.start + DIRECTIVE_PREFIX.length) + mode + query.slice(directive.end);
+  return next.length <= MAX_QUERY ? next : null;
+}
+
+/** Where the value of the directive of `query` stands, for the `mode:` inserter to select it; null when the query has none. */
+export function directiveValueRange(query: string): { start: number; end: number } | null {
+  const directive = directiveOf(query);
+  return directive === null ? null : { start: directive.start + DIRECTIVE_PREFIX.length, end: directive.end };
+}
+
+/**
+ * `term` conjoined with a query that holds a directive: after the query, one space between. An edit never moves or
+ * removes the directive and changes no other text for its sake. A query the server accepts that holds a directive has
+ * no top-level OR, so nothing needs parentheses; a draft that has one is refused before and after the edit.
+ */
+function afterDirectiveQuery(query: string, term: string): string {
+  return `${query} ${term}`;
+}
 
 /** Index of `term` as an unnegated conjunct of a complete expression without a top-level OR, else -1. */
 function conjunctIndex(terms: readonly string[], term: string): number {
@@ -89,7 +171,8 @@ export function toggleConjunct(query: string, term: string): string | null {
   let next: string;
   if (index === -1) {
     const body = query.trim();
-    next = body === "" ? term : terms.some((candidate) => /^OR$/i.test(candidate)) ? `(${body}) ${term}` : `${body} ${term}`;
+    next = body === "" ? term : directiveOf(query) !== null ? afterDirectiveQuery(query, term)
+      : terms.some((candidate) => /^OR$/i.test(candidate)) ? `(${body}) ${term}` : `${body} ${term}`;
   } else {
     const and = (at: number) => at >= 0 && at < terms.length && /^AND$/i.test(terms[at]!);
     const from = and(index - 1) ? index - 1 : index;
@@ -99,9 +182,9 @@ export function toggleConjunct(query: string, term: string): string | null {
   return next.length <= MAX_QUERY ? next : null;
 }
 
-/** Appends a field prefix (`type:`) as the next term of the draft; null past the query limit. */
+/** Appends a field prefix (`type:`, or the directive's `mode:`) as the next term of the draft; null past the query limit. */
 export function appendField(query: string, field: string): string | null {
-  if (!FIELDS.has(field)) throw new Error(`unknown query field: ${field}`);
+  if (!FIELDS.has(field) && field !== DIRECTIVE_FIELD) throw new Error(`unknown query field: ${field}`);
   const body = query.trimEnd();
   const next = `${body}${body === "" || body.endsWith("(") ? "" : " "}${field}:`;
   return next.length <= MAX_QUERY ? next : null;
@@ -170,4 +253,29 @@ export function suggestionList(query: string, range: { start: number; end: numbe
   if (typed === "" || typed !== token || insertable.some((suggestion) => isToken(suggestion) && !suggestion.endsWith(":"))) return { values, preselected: NO_SUGGESTION };
   const continuing = values.findIndex((suggestion) => !isToken(suggestion) && unquoted(suggestion).toLowerCase().startsWith(typed));
   return { values, preselected: continuing === -1 ? NO_SUGGESTION : continuing };
+}
+
+/**
+ * The dashboard's own completion of the directive, which the server's `complete` does not know. For a token that
+ * begins with `mode:`, the three values in the spelling of the name as typed: the server is not asked. Otherwise null.
+ */
+export function directiveValues(fragment: string): string[] | null {
+  if (!fragment.toLowerCase().startsWith(DIRECTIVE_PREFIX)) return null;
+  const typed = fragment.slice(0, DIRECTIVE_PREFIX.length);
+  return DIRECTIVE_MODES.map(({ mode }) => `${typed}${mode}`);
+}
+
+/** The server's `suggestions` for `fragment`, with `mode:` among them when the fragment is a non-empty beginning of it. */
+export function withDirectivePrefix(fragment: string, suggestions: readonly string[]): string[] {
+  if (fragment === "" || !DIRECTIVE_PREFIX.startsWith(fragment.toLowerCase())) return [...suggestions];
+  // After the server's field names and keywords, before its record keys (terms with a value).
+  const values = suggestions.findIndex((suggestion) => suggestion.includes(":") && !suggestion.endsWith(":"));
+  const at = values === -1 ? suggestions.length : values;
+  return [...suggestions.slice(0, at), DIRECTIVE_PREFIX, ...suggestions.slice(at)];
+}
+
+/** What the completion list says beside a suggestion: the meaning of a directive's value, null for every other one. */
+export function suggestionDetail(suggestion: string): string | null {
+  const mode = directiveMode(suggestion);
+  return mode === null ? null : DIRECTIVE_MODES.find((candidate) => candidate.mode === mode)!.detail;
 }
