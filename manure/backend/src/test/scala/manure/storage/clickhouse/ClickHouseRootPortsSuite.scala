@@ -393,7 +393,9 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
         last <- store.observe
       yield
         assertEquals(after,(before._1 + 1,before._2 + 1),"the start's unit took a slot for its mark alone")
-        assertEquals(answer.takeWhile(_ != '\r'),"HTTP/1.1 200 OK","the server took the earlier block when it was whole")
+        // The server judges the earlier block when it is whole, by its check of the head, which the mark's unit has moved.
+        assertEquals(answer.takeWhile(_ != '\r'),"HTTP/1.1 500 Internal Server Error","the server judged the earlier block when it was whole")
+        assert(answer.contains("follows_head"),"the server refused the earlier block by its check of the head: " + answer.take(600))
         assertEquals((observed,landed),(empty.copy(binding=Some(own)),after._1),"the earlier engine's receipt is in the store")
         assertEquals((told,last,proxy.unused),(Left(conflict),observed,0))
     }}
