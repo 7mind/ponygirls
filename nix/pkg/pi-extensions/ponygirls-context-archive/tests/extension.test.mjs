@@ -550,8 +550,47 @@ test("the handler of context_with_system returns a request without its stale thi
   await f.command("off"); assert.deepEqual(request(), { restored: true, stripped: "nothing returned" }, "OFF");
   await f.command("on"); assert.deepEqual(request(), { restored: false, stripped: 0 });
   // What the handler throws is pi's to report: it aborts nothing and leaves the mode as it is.
+  f.handlers.get("context")({ messages: [] }, f.ctx);
   assert.throws(() => f.handlers.get("context_with_system")({ messages: null }, f.ctx), TypeError);
   assert.deepEqual([f.aborts(), request()], [0, { restored: false, stripped: 0 }]);
   f.preferences.failure = "defaults unreadable"; assert.deepEqual(request(), { restored: true, stripped: "nothing returned" }, "a settings fault");
   assert.equal(f.aborts(), 0);
+});
+
+test("the handler of context_with_system acts once, and only on the branch the context handler of the same request handed over", async (t) => {
+  const f = fixture(t, "memory");
+  const answer = (timestamp, ...content) => f.manager.appendMessage(assistant(content, { api: "anthropic-messages", timestamp }));
+  f.manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+  answer(2, { type: "toolCall", id: "one", name: "bash", arguments: { command: "ls" } });
+  const result = f.manager.appendMessage({ role: "toolResult", toolCallId: "one", toolName: "bash", content: [{ type: "text", text: "a file" }], isError: false, timestamp: 3 });
+  answer(4, { type: "thinking", thinking: "stale", thinkingSignature: "signature" }, { type: "text", text: "done" });
+  f.manager.appendMessage({ role: "user", content: "second", timestamp: 5 });
+  answer(6, { type: "text", text: "last" });
+  f.manager.appendContextEdit(result, { content: [{ type: "text", text: "[replaced]" }] });
+  f.start();
+  const transcript = () => frozen(structuredClone(f.manager.buildSessionProjection().messages));
+  const first = () => f.handlers.get("context")({ messages: transcript() }, f.ctx);
+  /** Whether the second handler, given a transcript with a stale block and no context to ask, returned a list. */
+  const strips = () => f.handlers.get("context_with_system")({ messages: transcript() }) !== undefined;
+  assert.equal(strips(), false, "no context handler ran before it");
+  first();
+  assert.deepEqual([strips(), strips()], [true, false], "ON, and then a request whose context handler pi skipped");
+  // A context handler that fails before it has the branch empties what a request without a second event left.
+  first();
+  const sessionManager = f.ctx.sessionManager;
+  f.ctx.sessionManager = { getBranch() { throw new Error("no branch"); } };
+  assert.throws(first, /no branch/);
+  f.ctx.sessionManager = sessionManager;
+  assert.deepEqual([f.aborts(), strips()], [1, false]);
+  first();
+  f.handlers.get("session_shutdown")({}, f.ctx);
+  assert.equal(strips(), false, "a shutdown leaves nothing behind");
+  // The mode is not asked again: a command between the two events of a request leaves the request as it began.
+  first(); await f.command("off");
+  assert.equal(strips(), true);
+  await f.command("on");
+  // A context handler that fails at its verification hands nothing over.
+  f.manager.appendCustomEntry(ARCHIVE_TYPE, { version: 999 });
+  assert.throws(first, /manifest/);
+  assert.deepEqual([f.aborts(), strips()], [2, false]);
 });

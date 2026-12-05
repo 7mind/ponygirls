@@ -7,6 +7,7 @@ import * as sdk from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { collectPonyEntries } from "@ponygirls/pi-ui";
 import { ARCHIVE_TYPE, RECALL_TOOL, recallArchive } from "../src/archive.ts";
+import { FilePreferenceStore } from "../src/preferences.ts";
 import { SESSION_SETTING_TYPE, sessionOverrides } from "../src/session-settings.ts";
 import { assistant, productionHistory, usage } from "./fixtures.mjs";
 
@@ -368,5 +369,35 @@ for (const [what, handler] of Object.entries(EARLIER_HANDLERS)) {
     const [, second, third] = await passWithinATurn(f);
     assert.deepEqual(thoughts(sessionMessages(f.manager)), EVERY, "the session keeps every block");
     assert.deepEqual([thoughts(second), thoughts(third)], [[...KEPT, "before the pass"], [...KEPT, "after the pass"]]);
+  });
+}
+
+/**
+ * An earlier `context` handler after which pi skips the next one, as it does when an extension leaves a faulty
+ * message behind: when the prompt says so, the prompt's role throws at its next reading, which is pi's own.
+ */
+const skipsTheNextHandler = (event) => {
+  const prompt = event.messages.findLast((message) => message.role === "user");
+  if (!JSON.stringify(prompt.content).includes("while pi skips the next context handler")) return;
+  let read = false;
+  Object.defineProperty(prompt, "role", { enumerable: true, get() { if (read) return "user"; read = true; throw new Error("a role that throws once"); } });
+};
+/** What may become of the global defaults between two requests of a session, without a word to its extension instance. */
+const DEFAULTS_BECOME = {
+  "switched OFF by another session": (path) => new FilePreferenceStore(path).writeOverrides({ enabled: false }),
+  "unreadable": (path) => writeFileSync(path, "{ no JSON"),
+};
+for (const [what, change] of Object.entries(DEFAULTS_BECOME)) {
+  test(`real Pi: a request whose context handler pi skipped is not stripped by the ON of the request before it, the defaults ${what} in between`, { timeout: 15000 }, async (t) => {
+    const f = await fixtureOf(t, 80000, [], "anthropic-messages", thinkingHistory, [skipsTheNextHandler]);
+    const [, , third] = await passWithinATurn(f);
+    assert.deepEqual(thoughts(third), [...KEPT, "after the pass"], "ON");
+    change(join(f.dir, "context-archive.json"));
+    f.replies.push("Unstripped"); await f.session.prompt("Continue while pi skips the next context handler");
+    assert.deepEqual(f.errors.map((error) => [error.extensionPath, error.event, error.error]), [[extensionPath, "context", "a role that throws once"]], "pi skipped the archive's context handler");
+    assert.deepEqual(thoughts(f.contexts[3].messages), EVERY);
+    // The premise: by these defaults the archive is not ON.
+    f.replies.push("As the defaults say"); await f.session.prompt("Continue");
+    assert.deepEqual([thoughts(f.contexts[4].messages), f.errors.length], [EVERY, 1]);
   });
 }
