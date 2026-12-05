@@ -418,8 +418,9 @@ final class GenerationLineageTest extends munit.FunSuite {
         FROM (SELECT sc.id,(sc.generation=? OR sc.generation=? OR s.owner='c' OR $superseded) AS hidden FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id) x) y) h ON h.id=sc.id""",
         staged,replaced,s1,g2,staged,g2)
       Sql.exec(c,"DELETE FROM ch_search_chunks")
-      // The hidden rows' chunks hold the word in their text before their search rows are inserted again: the lists are made from the chunks.
-      Sql.exec(c,s"UPDATE ch_chunks ch SET value=jsonb_set(ch.value,'{text}',to_jsonb((ch.value->>'text')||' $hiddenWord')) FROM marked WHERE marked.id=ch.id AND marked.hidden")
+      // The hidden rows' chunks hold the word in their summary before their search rows are inserted again: the lists are made from the
+      // chunks. Not in their text, which stays the bytes of its one span, as a publication stores a piece.
+      Sql.exec(c,s"UPDATE ch_chunks ch SET value=jsonb_set(ch.value,'{summary}',to_jsonb((ch.value->>'summary')||' $hiddenWord')) FROM marked WHERE marked.id=ch.id AND marked.hidden")
       Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,document,embedding,ordinal FROM marked ORDER BY hidden DESC,k")
       assertEquals(Sql.rows(c,s"SELECT id FROM ch_search_words WHERE words @@ to_tsquery('english','$hiddenWord')")(uuid(_,1)).toSet,invisible)
       (invisible,Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation<>s.published")(_.getLong(1)).get,
