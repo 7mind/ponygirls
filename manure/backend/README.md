@@ -225,14 +225,14 @@ it.
 Every other member is required in both kinds. A member without a value (`null`) is not stated. A block that states
 `manifestUrl` and any of the seven, or neither, is refused where the configuration is read (`check-config` too):
 `code=embedding-identity`, with a message that names the keys and no value. A declared block that states some of the
-seven is `bad-envelope`, as before. A manifest URL of another origin than the operation's is refused when `serve`
-builds its embedding service (`stage=embedding code=config`), before the store is used.
+seven is `bad-envelope`, as before. A reported block whose manifest URL is of another origin than the operation's, or
+whose transport is outside its bounds, is refused there as well (`code=config`).
 
-**A start adopts the manifest of its embedding service** (`serve`; stage `embedding`, after the schema and before the
-index is brought up). The service keeps a ledger of the manifests its index was built with (the shared index's table
-`pony_retrieval_manifests`, namespace `manure`). A start reads the adoption made last, then asks the embedding service
-what it serves, with no transaction open and bounded by 10 seconds (a declared service answers without a call), and
-decides:
+**A start adopts the manifest of its embedding service** (`serve`; the decision is stage `embedding`, after the schema
+and before the index is brought up). The service keeps a ledger of the manifests its index was built with (the shared
+index's table `pony_retrieval_manifests`, namespace `manure`). A start reads the adoption made last, then asks the
+embedding service what it serves, with no transaction open and bounded by 10 seconds (a declared service answers
+without a call), and decides:
 
 - the service reports the manifest adopted last: it is kept (`manure embedding manifest kept id=…`); nothing is
   written and nothing is embedded again;
@@ -251,17 +251,30 @@ decides:
   code=model-identity-unknown`): the service does not come up without semantic search instead. A configuration that
   cannot be used (a credential file that cannot be read) fails the start itself (`code=config`).
 
+The decision is made durable by the one transaction in which the start makes sure that the store is its payload
+root's and brings the index up, in this order: the root's check and the adoption of the root's binding
+(`migration-required`); the index's own lock, which makes starts run one after another from there to the end of the
+transaction; the record (an adoption is written; a kept or an unverified manifest writes nothing); the index under the
+decided manifest's profile, with its profile's row and its vector index. A start that is refused there or before
+leaves the ledger and the profiles as they were, and one that fails later in that transaction as well. The record
+refuses `conflict` when the ledger's last adoption is no longer the one the start read before it asked its service
+(another start adopted meanwhile): the start fails (`stage=start code=conflict`), has written nothing, and decides on
+what it finds when it is made again. The start's line of its decision is written when that transaction is committed.
+
 The rules a declared space is held to where the configuration is read hold for a reported one when the start has
 learned it: a reported manifest outside them is no valid manifest.
 
 **While the server runs** its embedding service stays bound to the adopted manifest. A reported service is asked again
 every 30 seconds, and at once after an answer that carried another stamp; an answer without the stamp of the bound
 manifest gives no vector. While the service reports another manifest (`manure embedding service reports another
-manifest bound=… reported=… …: embedding is held; restart to adopt`) the server holds: indexing attempts fail
-`model-identity` and are returned with their back-off, semantic and hybrid requests answer `search-unavailable` with
-`query embedding failed`, lexical search answers, and nothing published is changed. When the service reports the
-bound manifest again (`manure embedding manifest verified again id=…`), indexing and queries go on without a restart;
-a restart adopts the other manifest instead. These lines go to standard error, where the indexing events go.
+manifest bound=… reported=… …: embedding is held; restart to adopt`) the server holds, which stops its requests to
+the embedding service: an indexing attempt that has a batch to send fails `model-identity` and is returned with its
+back-off, semantic and hybrid requests answer `search-unavailable` with `query embedding failed`, and lexical search
+answers. A hold does not stop the publication of vectors that were accepted before it: an attempt all of whose
+batches an earlier attempt had accepted, under the bound manifest, publishes them without asking the service. Nothing
+that is published is changed by a hold. When the service reports the bound manifest again (`manure embedding manifest
+verified again id=…`), indexing and queries go on without a restart; a restart adopts the other manifest instead.
+These lines go to standard error, where the indexing events go.
 
 Process readiness: stdout `MANURE_READY {"apiOrigin":"...","port":12345,"pid":123}`
 after migration/reconciliation/bind. No credential or request data in diagnostics.
@@ -358,14 +371,15 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   versions, and takes no part in that exclusion; `read[A](SearchReads => A)` is one that only reads, which both
   units of a query are (again as a `transaction` when the declared directory changed). `indexing: RetrievalStore` is the index as the indexing worker uses
   it. `reproject()` is start-up's pass over every artifact (the `projection` stage). Start-up also has `adopted()`
-  (the manifest adopted last, in a unit that first brings the index's own tables up to date), `adopt(manifest,
-  source, at)` (one unit that records an adoption) and `open(profile)`: the index of a store has the profile a start
-  opens it under, once, and is not used before.
+  (the manifest adopted last, in a unit that first brings the index's own tables up to date) and
+  `opening(opening)`, which says what the unit of `RootBindingStore.initialize` opens the index under and writes
+  nothing itself: that unit, after its `work`, records the start's decision (`Adoption.record` of
+  `shared/model-http`) and opens the index, once; the index is not used before.
 - `SearchEmbedding(service, settings)` (`Search.scala`) is the embedding service of the server and what its start
-  makes of it: `adopt(store, lines)` reads the ledger, asks the service, decides (`Adoption.decide` of
-  `shared/model-http`), records an adoption and opens the index; `bind(decision)` binds the service to the manifest
-  for the life of the server. `client` is the one client of queries and of the worker, the binding's; `binding` is
-  where a status view reads the manifest in use, its source and its state.
+  makes of it: `decide(store)` reads the ledger, asks the service, decides (`Adoption.decide`) and tells the store
+  the opening; `bind(decision)` binds the service to the manifest for the life of the server. `client` is the one
+  client of queries and of the worker, the binding's; `binding` is where a status view reads the manifest in use, its
+  source and its state.
 - `SearchProjection(config)` holds the rules, the same on every store: the chunks, attributes, audience, owners and
   version an artifact has in the index (`put`, `remove`), start-up's step for one artifact (`backfill`) and the
   snapshot a hit is delivered with (`pinned`), each over a `SearchTxn`. `Search(store: SearchStore, …)` and
@@ -374,13 +388,14 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   work that nothing makes one. `observe()` returns what the store says about its root (the record of an offline
   import, the binding, whether an artifact exists, the receipt of a root-identity migration); it changes nothing and
   is valid on a store without a schema. `migrate()` is schema-only. `initialize(work)` runs `work` over a
-  `RootBindingUnit` (`adopt`, `stored`) and then prepares what the search index and the accounts need, together or
-  not at all. A store holds at most one binding: `adopt` writes one only into a store that has none, and nothing in
+  `RootBindingUnit` (`adopt`, `stored`) and then prepares what the search index and the accounts need (for the index:
+  the record of the start's embedding manifest and the opening under it), together or not at all. A store holds at most one binding: `adopt` writes one only into a store that has none, and nothing in
   the port replaces one. `Main.startup` is every start's path over the port, whichever store the wiring picked: the
   observation, the verification of the payload root against it (`RootOwnership.verify`, the imported payload's
-  inventory), the schema, the manifest of the embedding service and the opening of the index under it (stage
-  `embedding`), then inside the unit of the binding the root identities once more, the adoption and the
-  comparison of the stored binding with the accepted one, byte for byte (`migration-required`), then recovery. A
+  inventory), the schema, the decision about the manifest of the embedding service (stage `embedding`), then inside
+  the unit of the binding the root identities once more, the adoption and the comparison of the stored binding with
+  the accepted one, byte for byte (`migration-required`), and after it the record of that decision and the index
+  under it, then recovery. A
   `migrate` run takes the same path and adopts nothing: no payload root and no manifest.
 - `RootMigrationStore` (same file): the store as `plan-root-identity` and `migrate-root-identity` use it
   (`RootIdentityMigration`, which acquires it after the claims on the root directories). Every unit of work begins
