@@ -6,7 +6,7 @@ import fs2.Stream
 import haystack.{api,domain}
 import haystack.domain.Fault
 import haystack.auth.*
-import haystack.application.ItemService
+import haystack.application.{FindService,ItemService}
 import haystack.query.{SearchInput,SearchSort,Search,Query,InvalidQuery,QueryDiagnostic,Span}
 import org.http4s.*
 import org.http4s.dsl.io.*
@@ -26,6 +26,7 @@ import java.nio.file.{Files,Path}
   * search semantics live in the application/repository shared with MCP. */
 final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option[Path],retrieval:haystack.retrieval.HaystackRetrieval,accounts:AccountService) {
   private val limiter=new RateLimiter
+  private val finder=new FindService(service.find,retrieval.modes,retrieval.embedding,haystack.query.FindBounds.Production,IO.realTimeInstant)
   /** The principal a route authenticated for the response it returns. The access log labels its row with it and looks
     * the caller up itself only for a response without one. */
   private val authenticatedPrincipal:Key[domain.Principal]=Key.newKey[SyncIO,domain.Principal].unsafeRunSync()
@@ -168,6 +169,14 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
       val input=Wire.decode(api.SearchRequest.codecJson,raw)
       service.search(SearchInput(input.query,input.project,input.limit,input.cursor,SearchSort(input.sort.field,input.sort.direction))).map(result=>ok(api.SearchResult.codecJson,api.SearchResult(result.items.map(Wire.summary).toList,result.cursor)))
     }}}
+    case r @ POST -> Root / "api" / "v1" / "find" =>handled {authed(r) { a=>authorizedBody(r,a).flatMap { raw=>
+      val input=Wire.decode(api.FindRequest.codecJson,raw)
+      finder.answer(input.query,input.limit,input.cursor,SearchSort(input.sort.field,input.sort.direction),input.preferRelevance,input.evidence).map(answer=>ok(api.FindResult.codecJson,Wire.found(answer)))
+    }}}
+    case r @ POST -> Root / "api" / "v1" / "find-analyze" =>handled {authedBodyPure(r) { raw=>
+      val input=Wire.decode(api.QueryRequest.codecJson,raw); val diagnostics=FindService.analyze(input.query)
+      ok(api.AnalyzeResult.codecJson,api.AnalyzeResult(diagnostics.isEmpty,diagnostics.map(d=>api.Span(d.message,d.span.start,d.span.end)).toList))
+    }}
     // `Wire.retrieved` refuses a page with an invalid or incompatible published identity: it renders after the check.
     case r @ POST -> Root / "api" / "v1" / "retrieve" =>handled {authedResult(r,mutate=false) { a=>authorizedBody(r,a).flatMap { raw=>
       val input=Wire.decode(api.RetrieveRequest.codecJson,raw)
@@ -215,7 +224,7 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
       val start=System.nanoTime()
       core(request).semiflatMap { response=>
         val path=request.uri.path.renderString
-        val label=if(path=="/mcp") "mcp" else if(path.startsWith("/api/")) AccountPlane.label(request.method,path).orElse(path.split("/").lastOption.filter(Set("login","logout","whoami","get","put","search","history","analyze","complete","values","live","retrieve","capabilities","health","versions"))).getOrElse("unknown") else "static"
+        val label=if(path=="/mcp") "mcp" else if(path.startsWith("/api/")) AccountPlane.label(request.method,path).orElse(path.split("/").lastOption.filter(Set("login","logout","whoami","get","put","search","find","find-analyze","history","analyze","complete","values","live","retrieve","capabilities","health","versions"))).getOrElse("unknown") else "static"
         // A refused sign-in costs no lookup: a client the sign-in window refused may send any number of them.
         val unlabelled=if(response.attributes.lookup(AccountPlane.WindowRefusal).nonEmpty) IO.pure(None) else accounts.resolve(headers(request),mcp=label=="mcp").attempt.map(_.toOption.map(_.principal))
         response.attributes.lookup(authenticatedPrincipal).fold(unlabelled)(principal=>IO.pure(Some(principal))).flatMap { principal=>
