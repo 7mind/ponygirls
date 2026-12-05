@@ -341,6 +341,98 @@ final class TablesSuite extends ServerSuite {
     })
   }
 
+  store.test("laidOut answers which of the engine's two tables are there by one statement that makes none, and by one more where incarnation stands alone: neither on a database without them, incarnation alone where a start made the first of the two, both once a start has made them, control alone where incarnation was dropped, and both of a `control` that is not the engine's, which a start then refuses as before; of a database that is not there it fails store-unavailable with the server's code") { db =>
+    val wire = new RecordingWire(db.wire())
+    def tables: Vector[String] = db.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name"))
+    val Asked = "SELECT countIf(name = 'control') AS control, countIf(name = 'incarnation') AS incarnation FROM system.tables WHERE database = currentDatabase()"
+    // The read of one table's definition, which the question sends where `incarnation` stands alone (the next case).
+    val Judged = "SELECT groupArray(name) AS names, groupArray(create_table_query) AS definitions FROM system.tables WHERE database = currentDatabase() AND name IN ({t0:String})"
+    def sent: List[String] = wire.requests.map { request =>
+      val text = new String(request.body, java.nio.charset.StandardCharsets.UTF_8)
+      List(Asked, Judged).find(text.startsWith).getOrElse(text.take(48))
+    }
+    run(ClickHouseEngine.over(wire, Engines.config(db, Engines.Units), Pace.system).use { engine =>
+      for {
+        none <- engine.laidOut
+        untouched <- IO.blocking(tables)
+        _ <- IO.blocking(db.command(ControlTable.incarnation))
+        first <- engine.laidOut
+        _ <- IO.blocking(assertEquals(start(db), Right("started")))
+        both <- engine.laidOut
+        // The log without the writers' table, which no statement of the engine leaves, and which the server refuses to
+        // leave (its code 630: the constraint of `control` names the table) unless the statement says that a table
+        // another depends on may go. The question makes nothing of it.
+        _ <- IO.blocking(ServerSuite.done(db.direct.execute(Statement("DROP TABLE incarnation SYNC", Nil, List("check_table_dependencies" -> "0"), Payload.Alone))))
+        log <- engine.laidOut
+        alone <- IO.blocking(tables)
+        _ <- IO.blocking(db.command(ControlTable.incarnation))
+        // A table of the name that is not the engine's is there all the same: what it is, a start says.
+        _ <- IO.blocking(remade(db, "control", otherwise(control(db), "non_replicated_deduplication_window = 100000", "non_replicated_deduplication_window = 0")))
+        another <- engine.laidOut
+        after <- IO.blocking(tables)
+      } yield {
+        assertEquals((none, untouched), (EngineTables(control = false, incarnation = false), Vector.empty[String]), "a database without the tables")
+        assertEquals(first, EngineTables(control = false, incarnation = true), "the first of the two that a start makes")
+        assertEquals((log, alone), (EngineTables(control = true, incarnation = false), Vector("control")), "the log without the writers' table")
+        assertEquals((both, another, after), (EngineTables(control = true, incarnation = true), both, Vector("control", "incarnation")))
+        // The engine sent the five questions, after the second of them the read of `incarnation`'s definition, and nothing
+        // else: no table's statement, no read of `control`'s definition, no unit.
+        assertEquals(sent, List(Asked, Asked, Judged, Asked, Asked, Asked))
+      }
+    })
+    assertEquals(start(db), Refused)
+    // A database that is not there is no store to ask about: the server's refusal is told, with its code.
+    val here = Engines.config(db, Engines.Units)
+    val nowhere = run(ClickHouseEngine.resource(here.copy(endpoint = here.endpoint.copy(database = db.name + "_absent"))).use(_.laidOut).attempt)
+    assertEquals(nowhere.left.map { case failure: ClickHouseFailure => failure.code -> failure.exception; case other => throw other }, Left("store-unavailable" -> Some(81)))
+  }
+
+  // Manure's second review (S2-M1): a start makes `control` beside an `incarnation` before it refuses one that is not the
+  // engine's, so a caller that `laidOut` had told of a database without the log was told store-layout after that start.
+  store.test("laidOut judges an incarnation that stands alone as a start judges it, by the read of that one definition: the engine's own is answered as there; one that is not the engine's fails store-layout, whatever makes it another's, and nothing is made beside it; one that goes between the two statements fails store-unavailable with the server's code for a table it does not know; nothing counts as verified by the question, and with `control` there it judges nothing") { db =>
+    def tables: Vector[String] = db.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name"))
+    val Read = "SELECT groupArray(name) AS names"
+    def reads(wire: RecordingWire): List[List[(String, String)]] =
+      wire.requests.filter(request => new String(request.body, java.nio.charset.StandardCharsets.UTF_8).startsWith(Read)).map(_.query.filter(_._1.startsWith("param_")))
+    val foreign = List(
+      "persistent" -> otherwise(ControlTable.incarnation, "persistent = 0", "persistent = 1"),
+      "persistent by default" -> otherwise(ControlTable.incarnation, " SETTINGS persistent = 0", ""),
+      "a table that is no join" -> otherwise(ControlTable.incarnation, "ENGINE = Join(ANY, LEFT, session) SETTINGS persistent = 0", "ENGINE = Memory"),
+      "a join of another strictness" -> otherwise(ControlTable.incarnation, "Join(ANY, LEFT, session)", "Join(ALL, LEFT, session)"),
+      "another type" -> otherwise(ControlTable.incarnation, "ok UInt8", "ok UInt16"))
+    val wire = new RecordingWire(db.wire())
+    run(ClickHouseEngine.over(wire, Engines.config(db, Engines.Units), Pace.system).use { engine =>
+      for {
+        refused <- foreign.traverse { (what, statement) =>
+          IO.blocking(remade(db, "incarnation", statement)) *> (engine.laidOut.attempt, IO.blocking(tables)).mapN((answer, left) => (what, code(answer), left))
+        }
+        _ <- IO.blocking(remade(db, "incarnation", ControlTable.incarnation))
+        own <- engine.laidOut
+        judged <- IO(reads(wire))
+        // A start after the question reads both definitions, as a start that no question came before.
+        _ <- engine.createTables(Nil)
+        started <- IO(reads(wire).drop(judged.size))
+        both <- engine.laidOut
+        after <- IO(reads(wire).size)
+      } yield {
+        assertEquals(refused, foreign.map((what, _) => (what, Refused, Vector("incarnation"))))
+        assertEquals(own, EngineTables(control = false, incarnation = true))
+        assertEquals(judged, List.fill(foreign.size + 1)(List("param_t0" -> "incarnation")), "one read of that one definition for each question")
+        assertEquals(started.map(_.map(_._2).sorted), List(List("control", "incarnation")), "the start read the two definitions")
+        assertEquals((both, after), (EngineTables(control = true, incarnation = true), judged.size + 1), "with both tables there the question reads no definition")
+      }
+    })
+    // The table goes after the first statement found it: the second statement removes it before it is sent on.
+    db.command("DROP TABLE control SYNC")
+    val inner = db.wire()
+    val leaving: Wire = request => {
+      if (new String(request.body, java.nio.charset.StandardCharsets.UTF_8).startsWith(Read)) db.command("DROP TABLE incarnation SYNC")
+      inner.send(request)
+    }
+    val gone = run(ClickHouseEngine.over(leaving, Engines.config(db, Engines.Units), Pace.system).use(_.laidOut).attempt)
+    assertEquals((gone.left.map { case failure: ClickHouseFailure => failure.code -> failure.exception; case other => throw other }, tables), (Left("store-unavailable" -> Some(60)), Vector.empty[String]))
+  }
+
   // The second reviewer's finding on X6: a table that the definitions' read did not show was left to the unit, which
   // then ran on whatever was made in between, unverified. Here `control` is made without deduplication right after the
   // read that did not find it.

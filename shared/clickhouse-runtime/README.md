@@ -14,6 +14,7 @@ EngineConfig(endpoint, statements: StatementLimits, units: UnitLimits, writers: 
 EngineConfig.production(endpoint)                                  // the production bounds
 ClickHouseEngine.resource(config): Resource[IO, ClickHouseEngine]
 engine.createTables(staged: List[StagedTable]): IO[Unit]           // incarnation, control, the staged tables: made, and verified
+engine.laidOut: IO[EngineTables]                                   // which of incarnation and control are there; it makes none
 engine.write[A](work: WriteView => A): IO[A]                       // a unit of work that may write
 engine.read[A](work: ReadView => A): IO[A]                         // a unit that only reads
 engine.staging[A](work: Staging => A): IO[A]                       // staging outside a unit
@@ -2153,6 +2154,25 @@ database without the tables its units fail `store-unavailable` with the server's
 (60), as before the tables were verified, since no layout is wrong where none was made and another process's start
 may yet make it. The engine tells this from its read of the definitions, which does not find the table, and sends
 nothing of the unit: a table that is made in between is verified before anything is written to it (`TablesSuite`).
+
+**Which of the tables are there.** `engine.laidOut` answers which of `control` and `incarnation` are in the database
+(`EngineTables`: neither, both, or one and which), by one statement over `system.tables` that makes nothing and writes
+nothing (`SELECT countIf(name = 'control') …, countIf(name = 'incarnation') … WHERE database = currentDatabase() AND
+name IN ('control', 'incarnation')`): for an adapter whose port says what a store answers that was never laid out,
+where a unit fails `store-unavailable` and `createTables` would lay the store out (Manure's observation of its payload
+root). It goes by the two names: a table of one of the names that is not the engine's is told as there, and the start
+or the first unit refuses it as before. With one of the two missing the answer says which. `createTables` makes
+`incarnation` first and the engine removes neither, so `incarnation` alone is what a start leaves that failed between
+the two, and nothing was ever stored over it. That is the one state in which the question judges a table: a start
+would make `control` beside an `incarnation` before it refused one that is not the engine's, and a caller that was
+told of a database without the log would be told `store-layout` after that refused start. So where `incarnation`
+stands alone `laidOut` reads its definition, one statement more, compares it as a start does, and fails `store-layout`
+where it is not the engine's own; nothing counts as verified by it, and a start sends what it sent. `control` without
+`incarnation` is left by no statement of the engine, and the server refuses to drop `incarnation` from under a
+`control` whose constraint names it (code 630) unless the statement switches that check off (`check_table_dependencies
+= 0`): the table was dropped so, or `control` was restored apart from it, and the log may hold a store, which
+`createTables` would complete without a question. What a service answers there is its adapter's to say (Manure refuses
+every operation of its root ports and makes nothing) (`TablesSuite`).
 
 **The window in the suites.** The window of `control` is production's, 100 000 blocks, for every engine a service
 can open: it is no field of `EngineConfig` and no argument of `ClickHouseEngine.resource`. The cases that need a
