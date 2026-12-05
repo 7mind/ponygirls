@@ -9,6 +9,7 @@ import java.util.concurrent.{CopyOnWriteArrayList,CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicReference}
 import manure.*
 import manure.storage.{ConfinedFile,ExistingFileAccess,RelativeName,RootLeaseKind,RootReplaced}
+import ponygirls.auth.AccountFailure
 import ponygirls.clickhouse.{ClickHouseEngine,Columns,Engines,Holding,KeyRange,ManualPace,RecordingWire,Row,SnapshotQuery,SnapshotTable}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
@@ -216,6 +217,26 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
         assertEquals((nothing,looked),(("nothing used",2),(true,2)),"the opening read, and the fence's two rows when the work has returned")
         assertEquals((only,unread),(((Option("2"),Option("2")),2),("nothing read",1)),"the opening read and one read of the row; the opening read alone")
         assertEquals(anew,Option("3"),"a row was kept beyond its unit")
+    }.unsafeRunSync()
+  }
+
+  test("the bring-up of the accounts in a unit records the layout of the account kinds in a store that has none, in the unit's block, and finds it recorded afterwards, writing nothing; a store whose account kinds another layout wrote is refused by the account library's own refusal") {
+    // The store of this case was bound through the port over the root's rows, which prepares no accounts.
+    serving(RootLeaseKind.Shared).use { s =>
+      def layout: IO[Option[String]] = s.store.own.read(_.get("account.layout","version").map(_.body))
+      for
+        process <- started(s,true)
+        units = process._1
+        before <- (layout,IO.blocking(this.units(s))).tupled
+        _ <- units.transaction(_.accounts.initialize())
+        recorded <- (layout,IO.blocking(this.units(s))).tupled
+        _ <- units.transaction(_.accounts.initialize())
+        again <- IO.blocking(this.units(s))
+        _ <- s.store.own.write(_.put(Row("account.layout","version","1",Columns.empty)))
+        other <- failed(units.transaction(_.accounts.initialize()))
+      yield
+        assertEquals((before._1,recorded._1,recorded._2 - before._2,again - recorded._2),(None,Option("2"),1L,0L))
+        assertEquals(other,AccountFailure("config"))
     }.unsafeRunSync()
   }
 
