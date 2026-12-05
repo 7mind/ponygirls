@@ -1,13 +1,13 @@
 package blabber
 
-import blabber.application.{SearchService, StoreFailures}
+import blabber.application.SearchService
 import blabber.domain.ConfigFault
 import blabber.retrieval.{EmbeddingClients, SearchIndex}
-import blabber.storage.{BlabberStorage, ManifestRecord}
+import blabber.storage.{BlabberStorage, StoreOpening}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import java.time.Instant
-import ponygirls.retrieval.{Adoption, BoundEmbedding, EmbeddingClient, EmbeddingManifest, EmbeddingService, EmbeddingSpace, HttpEmbeddingService, IndexingWorker,
+import ponygirls.retrieval.{AdoptedManifest, Adoption, BoundEmbedding, EmbeddingClient, EmbeddingManifest, EmbeddingService, HttpEmbeddingService, IndexingWorker,
   ManifestEvent, RetrievalError, RetrievalStore}
 import scala.concurrent.duration.FiniteDuration
 
@@ -57,7 +57,7 @@ final class Indexed(val storage: BlabberStorage, val embedding: Option[IndexEmbe
   * endpoint (`retrieval.embedding` null) the storage that was laid out is the server's: its index has no profile, and
   * nothing is asked, adopted or embedded. With an endpoint, of either kind ([[EmbeddingConfig]]), in this order:
   *
-  *  1. The adoption made last is read from the store's record of manifests (`manifests.current`, one unit of work).
+  *  1. The adoption made last is read from the store's record of manifests (`opening.saved`, one unit of work).
   *  1. The embedding service is asked what it serves (`EmbeddingService.current`), with no unit of work of the store
   *     open; the service's own deadline bounds the wait, and a declared identity answers without a call.
   *  1. `Adoption.decide` of the two: the manifest is kept, adopted, or, where the service could not be asked and a
@@ -66,34 +66,34 @@ final class Indexed(val storage: BlabberStorage, val embedding: Option[IndexEmbe
   *     credential) fails the start itself. With nothing saved and no answer the start fails
   *     `model-identity-unknown`: the server does not come up, and it does not come up without semantic search instead.
   *  1. For a reported identity the manifest the start goes on with is held against the settings as a declared one is
-  *     where the configuration is read ([[Config.fits]]): the same rule and the same failure, before anything is
-  *     written, so a refused start leaves the record as it was.
-  *  1. An adoption is recorded (`manifests.adopt`, with the service's source and the time of `clock`), made again
-  *     where the store refused it for another writer; a kept and an unverified manifest write nothing. Then the
-  *     decision is one line of the log (`ManifestEvent`).
+  *     where the configuration is read ([[Config.fits]]): the same rule and the same failure.
   *  1. The storage whose index has the profile of the manifest's space and the projection's policy is built and laid
-  *     out, which registers the profile (and makes what the store keeps for its dimension).
+  *     out, and the decision is made durable in the unit of work in which that storage initialises its index under
+  *     the profile (`opening.profiled` with `Adoption.record`, the service's source and the time of `clock`): an
+  *     adoption is written there, a kept and an unverified manifest write nothing. A start that is refused or fails
+  *     in that unit leaves the record as it was. Where the record no longer holds the adoption the decision was made
+  *     on (another start adopted while the service was asked) the start fails `conflict` and writes nothing; made
+  *     again, it decides on what it finds. Then the decision is one line of the log (`ManifestEvent`).
   *  1. The service is bound to the manifest for the life of the resource, verified unless the start goes on
   *     unverified, and the two clients are the binding's. The binding's transitions are lines of the log.
   *
   * The projection at start follows once the services stand ([[Indexed.project]]).
   *
-  * `storage`: the selected store's storage for an embedding space (none: no profile), built and not laid out.
-  * `migrate`: the storage's layout step as a start runs it. `manifests`: the store's record of adopted manifests.
-  * `timing`: how a reported service is asked ([[ManifestTiming.Production]] in a serving process). `clock`: the
-  * service's clock. `notice`: a line of the service's log. `staged`: names the step of the start a failure arose in
-  * (`Main`'s stages): [[IndexStart.MigrateStage]] for the layout, [[IndexStart.ManifestStage]] for the identity. */
-final class IndexStart(storage: Option[EmbeddingSpace] => BlabberStorage, migrate: BlabberStorage => IO[Unit], manifests: ManifestRecord, retrieval: RetrievalConfig,
-  timing: ManifestTiming, clock: IO[Instant], notice: String => IO[Unit], staged: String => PartialFunction[Throwable, Throwable]) {
+  * `opening`: the selected store as a start opens its index: its storages, laid out, and its record of adopted
+  * manifests. `timing`: how a reported service is asked ([[ManifestTiming.Production]] in a serving process).
+  * `clock`: the service's clock. `notice`: a line of the service's log. `staged`: names the step of the start a
+  * failure arose in (`Main`'s stages): [[IndexStart.MigrateStage]] for a layout, [[IndexStart.ManifestStage]] for
+  * the identity, the refusal of a record that changed among it. */
+final class IndexStart(opening: StoreOpening, retrieval: RetrievalConfig, timing: ManifestTiming, clock: IO[Instant], notice: String => IO[Unit],
+  staged: String => PartialFunction[Throwable, Throwable]) {
   import IndexStart.*
 
-  private def laidOut(built: BlabberStorage): IO[BlabberStorage] = migrate(built).adaptError(staged(MigrateStage)).as(built)
   private val identity: PartialFunction[Throwable, Throwable] = staged(ManifestStage)
 
   /** The layout of the store without an index profile: the chat data, the accounts and the index's own tables, or
     * their verification; a layout this binary does not know is refused. The whole of the command `migrate`, and the
     * first step of a serving start. It needs no identity: no embedding service is asked and nothing is adopted. */
-  def layout: IO[LaidOut] = laidOut(storage(None)).map(new LaidOut(_))
+  def layout: IO[LaidOut] = opening.unprofiled.adaptError(staged(MigrateStage)).map(new LaidOut(_))
 
   /** The store after [[layout]]; `unprofiled`: the storage without a profile that was laid out. */
   final class LaidOut private[IndexStart] (unprofiled: BlabberStorage) {
@@ -102,8 +102,8 @@ final class IndexStart(storage: Option[EmbeddingSpace] => BlabberStorage, migrat
       case None => Resource.pure(new Indexed(unprofiled, None, retrieval, notice))
       case Some(configured) => for {
         service <- IndexStart.service(configured, timing, event => notice(event.line), clock).adaptError(unusable).adaptError(identity)
-        adoption <- Resource.eval(decided(configured, service).adaptError(identity))
-        built <- Resource.eval(laidOut(storage(Some(adoption.manifest.space))))
+        (saved, adoption) <- Resource.eval(decided(configured, service).adaptError(identity))
+        built <- Resource.eval(profiled(saved, adoption, service))
         index <- Resource.eval(IO.fromOption(built.index)(new IllegalStateException("start invariant: a storage with an embedding profile has no index for the worker")))
         binding <- service.bind(adoption.manifest, adoption.verified).adaptError(unusable).adaptError(identity)
         clients <- Resource.eval(SearchIndex.clients(binding, retrieval.maxConcurrent, retrieval.maxQueued).adaptError(unusable).adaptError(identity))
@@ -111,9 +111,9 @@ final class IndexStart(storage: Option[EmbeddingSpace] => BlabberStorage, migrat
     }
   }
 
-  /** Steps 1 to 5: what the start goes on with, recorded where it is an adoption, and said in one line. */
-  private def decided(configured: EmbeddingConfig, service: EmbeddingService): IO[Adoption] = for {
-    saved <- manifests.current
+  /** Steps 1 to 4: the adoption the record holds, and what the start makes of it and of the service's answer. */
+  private def decided(configured: EmbeddingConfig, service: EmbeddingService): IO[(Option[AdoptedManifest], Adoption)] = for {
+    saved <- opening.saved
     reported <- service.current.attempt.flatMap[Either[String, EmbeddingManifest]] {
       case Right(manifest) => IO.pure(Right(manifest))
       case Left(RetrievalError(code, _, _)) if code != Unusable => IO.pure(Left(code))
@@ -125,12 +125,15 @@ final class IndexStart(storage: Option[EmbeddingSpace] => BlabberStorage, migrat
       // Asked where the configuration was read: the manifest of a declared identity is the configuration's.
       case _: EmbeddingConfig.Declared => IO.unit
     }
-    _ <- adoption match {
-      case Adoption.Adopted(manifest, _) => clock.flatMap(at => StoreFailures.repeated(manifests.adopt(manifest, service.source, at))).void
-      case _: Adoption.Kept | _: Adoption.Unverified => IO.unit
-    }
-    _ <- notice(event(adoption).line)
-  } yield adoption
+  } yield (saved, adoption)
+
+  /** Step 5: the storage under the decided manifest's profile, laid out, with the decision made durable in the unit
+    * that initialises its index; then the decision's line. The refusal of a record that changed is the identity's;
+    * every other failure is the layout's. */
+  private def profiled(saved: Option[AdoptedManifest], adoption: Adoption, service: EmbeddingService): IO[BlabberStorage] = clock.flatMap { at =>
+    opening.profiled(adoption.manifest.space, ledger => Adoption.record(ledger, saved, adoption, service.source, at))
+  }.adaptError { case changed @ RetrievalError(RecordChanged, _, _) => identity.applyOrElse(changed, (other: Throwable) => other) }
+    .adaptError(staged(MigrateStage)) <* notice(event(adoption).line)
 }
 
 object IndexStart {
@@ -138,10 +141,13 @@ object IndexStart {
     * (the record's read, the question, the decision, the adoption and the binding). */
   val MigrateStage = "migrate"
   val ManifestStage = "manifest"
-  /** The shared layer's code of a configuration that cannot be used, and the start's own code where no manifest is
-    * saved and none was reported. */
+  /** The shared layer's code of a configuration that cannot be used; and its codes of the two refusals of a start by
+    * the identity: no manifest is saved and none was reported, and the record of manifests changed while the
+    * service was asked (the start is made again). */
   private val Unusable = "config"
   val IdentityUnknown = "model-identity-unknown"
+  val RecordChanged = "conflict"
+  val Refusals: Set[String] = Set(IdentityUnknown, RecordChanged)
   /** A configuration of the embedding endpoint that cannot be used, named as a fault of the configuration with the
     * shared layer's fixed text, which holds no value. */
   private val unusable: PartialFunction[Throwable, Throwable] = { case RetrievalError(Unusable, detail, _) => ConfigFault("retrieval.embedding: " + detail) }

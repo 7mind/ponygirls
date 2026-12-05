@@ -3,7 +3,7 @@ package blabber
 import blabber.application.PostLimiter
 import blabber.domain.{Caller, ConfigFault, FaultCode}
 import blabber.retrieval.{Labels, SearchIndex}
-import blabber.storage.{BlabberStorage, ManifestRecord, SearchSource}
+import blabber.storage.{BlabberStorage, SearchSource, StoreOpening}
 import blabber.support.*
 import blabber.support.Fixtures.{Alice, MainRoom, Projection, limits}
 import blabber.support.ManifestServer.{CutDimensions, DocumentPrefix, NativeDimensions, QueryPrefix}
@@ -63,7 +63,7 @@ abstract class IndexStartContract extends ChatSuite {
   /** The start of a process on `process` under `embedding`, as `Main` builds it, but for its timing and its log;
     * its clock stands at `at`. */
   private def start(process: Process, embedding: Option[EmbeddingConfig], lines: Ref[IO, Vector[String]], at: Instant): IndexStart =
-    new IndexStart(process.storage, process.migrate, process.manifests, retrieval(embedding), Timing, IO.pure(at), line => lines.update(_ :+ line), Staged.named)
+    new IndexStart(process.opening, retrieval(embedding), Timing, IO.pure(at), line => lines.update(_ :+ line), Staged.named)
   /** A process on the store, started by the start code and serving until `body` ends: the layout, the open index,
     * the services, the projection at start, then `body`. The service's clock starts at the time of the run (the
     * library judges a lease by the real clock). */
@@ -349,34 +349,76 @@ abstract class IndexStartContract extends ChatSuite {
     } yield ()
   }
 
-  check("the order of a start: a store whose layout fails ends the start before the embedding service is asked and before anything is adopted; the service is asked while no unit of work of the store is open; the adoption is recorded before the storage with its profile is laid out, so a start that fails there has adopted, and the next start keeps") { (held, server) =>
-    val failure = new IllegalStateException("synthetic failure of a layout step")
-    /** The process with a layout step that fails, once the store is laid out, for the storage with a profile or
-      * for the one without. */
-    def failing(profiled: Boolean)(process: Process): Process =
-      process.copy(migrate = storage => process.migrate(storage) *> IO.raiseError(failure).whenA(storage.index.nonEmpty == profiled))
-    /** A start on such a process, to its end; what it raised, and whether the store was idle inside each question
-      * for the manifest. */
-    def started(profiled: Boolean): IO[(Either[Throwable, Unit], Vector[Boolean])] = held.process.use { process =>
-      for {
-        lines <- Ref.of[IO, Vector[String]](Vector.empty)
-        idle <- Ref.of[IO, Vector[Boolean]](Vector.empty)
-        _ <- server.whenAsked(process.idle.flatMap(now => idle.update(_ :+ now)))
-        outcome <- Resource.eval(start(failing(profiled)(process), reported(server), lines, Instant.EPOCH).layout).flatMap(_.opened).use(_ => IO.unit).attempt
-        _ <- server.whenAsked(IO.unit)
-        seen <- idle.get
-      } yield (outcome, seen)
+  /** A start on a process whose store is as `change` presents it, from its layout to its end, with `inQuestion`
+    * running inside each question for the manifest: what the start raised, and what its log was told. */
+  private def attempted(held: Store, server: ManifestServer, embedding: Option[EmbeddingConfig], change: StoreOpening => StoreOpening,
+    inQuestion: Process => IO[Unit]): IO[(Either[Throwable, Unit], Vector[String])] = held.process.use { process =>
+    for {
+      lines <- Ref.of[IO, Vector[String]](Vector.empty)
+      _ <- server.whenAsked(inQuestion(process))
+      outcome <- Resource.eval(start(process.copy(opening = change(process.opening)), embedding, lines, Instant.EPOCH).layout).flatMap(_.opened).use(_ => IO.unit).attempt
+      _ <- server.whenAsked(IO.unit)
+      said <- lines.get
+    } yield (outcome, said)
+  }
+
+  check("the order of a start: a layout that fails ends the start before the embedding service is asked and before anything is adopted; the service is asked while no unit of work of the store is open; the adoption is written in the unit of work that initialises the index under the manifest's profile, so a start that fails in that unit after the record leaves neither an adoption nor a registered profile and says nothing of a decision, and the next start adopts") { (held, server) =>
+    val failure = new IllegalStateException("synthetic failure of a start")
+    /** The store with a layout without a profile that fails once the store is laid out. */
+    def unlaid(opening: StoreOpening): StoreOpening = new StoreOpening {
+      def unprofiled: IO[BlabberStorage] = opening.unprofiled *> IO.raiseError(failure)
+      def saved: IO[Option[AdoptedManifest]] = opening.saved
+      def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = opening.profiled(space, record)
+    }
+    /** The store whose unit of the index's initialisation fails after the start's record in it. */
+    def failingAfterRecord(opening: StoreOpening): StoreOpening = new StoreOpening {
+      def unprofiled: IO[BlabberStorage] = opening.unprofiled
+      def saved: IO[Option[AdoptedManifest]] = opening.saved
+      def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = opening.profiled(space, ledger => { record(ledger); throw failure })
     }
     for {
       _ <- server.serve(First)
-      first <- started(profiled = false)
-      afterFirst <- (server.questions, held.history).tupled
-      _ = assertEquals((first, afterFirst), ((Left(Staged(IndexStart.MigrateStage, failure)), Vector.empty), (0, Nil)))
-      second <- started(profiled = true)
-      afterSecond <- (server.questions, held.history).tupled
-      _ = assertEquals(second, (Left(Staged(IndexStart.MigrateStage, failure)), Vector(true)))
-      _ = assertEquals(afterSecond, (1, List(AdoptedManifest(First, ManifestSource.Reported, Instant.EPOCH))))
-      _ <- serving(held, reported(server))(s => s.said.map(assertEquals(_, Vector(ManifestEvent.Kept(First.id).line))))
+      idle <- Ref.of[IO, Vector[Boolean]](Vector.empty)
+      watching = (process: Process) => process.idle.flatMap(now => idle.update(_ :+ now))
+      first <- attempted(held, server, reported(server), unlaid, watching)
+      afterFirst <- (server.questions, idle.get, held.history).tupled
+      _ = assertEquals((first, afterFirst), ((Left(Staged(IndexStart.MigrateStage, failure)), Vector.empty), (0, Vector.empty, Nil)))
+      second <- attempted(held, server, reported(server), failingAfterRecord, watching)
+      afterSecond <- (server.questions, idle.get, held.history, held.profiles).tupled
+      _ = assertEquals(second, (Left(Staged(IndexStart.MigrateStage, failure)), Vector.empty))
+      _ = assertEquals(afterSecond, (1, Vector(true), Nil, 0))
+      _ <- serving(held, reported(server)) { s =>
+        (s.said, held.history).tupled.map(assertEquals(_, (Vector(ManifestEvent.Adopted(None, First).line), List(AdoptedManifest(First, ManifestSource.Reported, s.at)))))
+      }
+    } yield ()
+  }
+
+  check("a start that its store refuses in the unit that initialises the index under the adopted manifest's profile, for what the store came to hold while the embedding service was asked, fails in its second migrate stage and leaves no adoption, and its log names no decision") { (held, server) =>
+    for {
+      _ <- server.serve(First)
+      // After the layout without a profile, and before the storage with the profile is laid out.
+      outcome <- attempted(held, server, reported(server), identity, _ => held.spoil(RetrievalProfile(First.space, Projection.id)))
+      after <- (server.questions, held.history).tupled
+      _ = outcome match {
+        case (Left(Staged(IndexStart.MigrateStage, RetrievalError("config", _, _))), said) => assertEquals(said, Vector.empty)
+        case other => fail(s"the start was not refused by its store in the stage migrate: $other")
+      }
+      _ = assertEquals(after, (1, Nil))
+    } yield ()
+  }
+
+  check("a start whose saved adoption was replaced while its embedding service was asked, by another start that adopted, fails conflict in its manifest stage and writes nothing; the next start decides on what it finds") { (held, server) =>
+    val elsewhere = Instant.parse("2026-12-05T04:00:00Z")
+    for {
+      _ <- server.serve(First)
+      // The other start's adoption commits inside this start's question: this start read no adoption before it.
+      outcome <- attempted(held, server, reported(server), identity, _ => held.adopt(Second, elsewhere))
+      after <- held.history
+      _ = assertEquals(outcome, (Left(Staged(IndexStart.ManifestStage, RetrievalError(IndexStart.RecordChanged, "the manifest ledger changed while the embedding service was asked"))), Vector.empty))
+      _ = assertEquals(after, List(AdoptedManifest(Second, ManifestSource.Reported, elsewhere)))
+      _ <- serving(held, reported(server)) { s =>
+        (s.said, held.history.map(_.map(_.manifest))).tupled.map(assertEquals(_, (Vector(ManifestEvent.Adopted(Some(Second.id), First).line, IndexStart.embeddedAgain(0)), List(First, Second))))
+      }
     } yield ()
   }
 
@@ -387,8 +429,7 @@ abstract class IndexStartContract extends ChatSuite {
       // As that release started: the storage with the profile of the configured space, laid out, and the endpoint's
       // client; no adoption is recorded.
       _ <- held.process.use { process =>
-        val storage = process.storage(Some(First.space))
-        process.migrate(storage) *> EmbeddingClient.resource(endpoint, 2, 8, EmbeddingTelemetry.noop).use { client =>
+        (Resource.eval(process.opening.profiled(First.space, _ => ())), EmbeddingClient.resource(endpoint, 2, 8, EmbeddingTelemetry.noop)).tupled.use { (storage, client) =>
           for {
             at <- IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS))
             world <- World.create(storage.chat, storage.background, limits, PostLimiter.Capacity, othersDirectAllowed = true,
@@ -419,7 +460,7 @@ abstract class IndexStartContract extends ChatSuite {
 object IndexStartContract {
   /** A process's hold of a store: what `Main` gives its start of the store it opened; and `idle`, for a case that
     * looks at the store while its start runs: whether no unit of work of the process is open on the store now. */
-  final case class Process(storage: Option[EmbeddingSpace] => BlabberStorage, migrate: BlabberStorage => IO[Unit], manifests: ManifestRecord, idle: IO[Boolean])
+  final case class Process(opening: StoreOpening, idle: IO[Boolean])
   /** The store of a case: a process on it at a time, and what the store holds, read beside the processes. */
   trait Store {
     /** A process on the store, with a pool or an engine of its own, as a server that was started has. */
@@ -431,6 +472,14 @@ object IndexStartContract {
     def jobs: IO[Vector[String]]
     /** Every row of what the index has published, as text. */
     def published: IO[Vector[String]]
+    /** How many index profiles the store holds a row for; a store that keeps no row for a profile answers 0. */
+    def profiles: IO[Int]
+    /** An adoption of `manifest` at `at` as another start makes it, by the shared ledger itself, in a unit of work
+      * of its own. */
+    def adopt(manifest: EmbeddingManifest, at: Instant): IO[Unit]
+    /** From now on the store refuses the initialisation of an index under `profile`, by what it holds; the layout
+      * of a storage without a profile is not refused where the store can tell the two apart. */
+    def spoil(profile: RetrievalProfile): IO[Unit]
   }
   /** A failure of a start with the stage it arose in, the innermost, as `Main` names its stages. */
   final case class Staged(stage: String, error: Throwable) extends RuntimeException(stage, error)

@@ -6,10 +6,13 @@ import blabber.storage.PostgresBlabberStorage
 import blabber.support.{NoAccounts, PostgresAdapter}
 import blabber.support.Fixtures.Projection
 import cats.effect.{IO, Resource}
+import java.nio.charset.StandardCharsets
 import java.sql.Connection
+import java.util.Base64
 import ponygirls.auth.IndexingPolicy
-import ponygirls.retrieval.{AdoptedManifest, ManifestLedger}
-import ponygirls.retrieval.postgres.PostgresManifestLedger
+import java.time.Instant
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestLedger, ManifestSource, RetrievalProfile}
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresRetrieval}
 import ponygirls.runtime.{JdbcDatabase, JdbcPoolSizing}
 import scala.util.Using
 
@@ -26,7 +29,7 @@ final class PostgresIndexStartSuite extends IndexStartContract {
   protected def store: Resource[IO, Store] = PostgresAdapter.database(PostgresAdapter.config).map { database =>
     new Store {
       def process: Resource[IO, Process] = JdbcDatabase.resource(PostgresAdapter.config, JdbcPoolSizing.compatible(PostgresAdapter.config.limits)).map { own =>
-        Process(PostgresBlabberStorage(own, Projection, _, IndexingPolicy.defaults, NoAccounts), _.migrate, PostgresBlabberStorage.manifests(own), idle)
+        Process(PostgresBlabberStorage.opening(own, Projection, IndexingPolicy.defaults, NoAccounts), idle)
       }
       /** No session of the database but the one that asks is in a transaction: the lane runs one suite at a time on
         * its database, so every other session is the process's. */
@@ -39,6 +42,25 @@ final class PostgresIndexStartSuite extends IndexStartContract {
       def history: IO[List[AdoptedManifest]] = database.transaction(c => ledger.on(c).history(ManifestLedger.MaxHistory))
       def jobs: IO[Vector[String]] = database.transaction(texts(_, "pony_retrieval_jobs"))
       def published: IO[Vector[String]] = database.transaction(c => texts(c, "pony_retrieval_generations") ++ texts(c, "pony_retrieval_chunks"))
+      def profiles: IO[Int] = database.transaction(texts(_, "pony_retrieval_profiles").size)
+      def adopt(manifest: EmbeddingManifest, at: Instant): IO[Unit] = database.transaction { c =>
+        PostgresRetrieval.migrate(c)
+        ledger.on(c).adopt(manifest, ManifestSource.Reported, at)
+        ()
+      }
+      /** A row of the profile's id that states another space: a profile is immutable, and the library refuses to
+        * register it otherwise. An index without a profile registers none. */
+      def spoil(profile: RetrievalProfile): IO[Unit] = database.transaction { c =>
+        Using.resource(c.prepareStatement("INSERT INTO pony_retrieval_profiles(namespace,id,space,descriptor,policy) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING")) { statement =>
+          statement.setString(1, Base64.getUrlEncoder.withoutPadding.encodeToString(SearchIndex.Namespace.getBytes(StandardCharsets.UTF_8)))
+          statement.setString(2, profile.id)
+          statement.setString(3, "another-space")
+          statement.setString(4, "[]")
+          statement.setBytes(5, profile.policy.getBytes(StandardCharsets.UTF_8))
+          statement.executeUpdate()
+          ()
+        }
+      }
     }
   }
 }
