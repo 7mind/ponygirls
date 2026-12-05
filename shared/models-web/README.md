@@ -49,7 +49,10 @@ The design, with the reasons and the readings it rests on, is
   cleared, the observers disconnected, the outlet's children removed. **Pausing** (the page is hidden; an embedded
   outlet has no box because the host hid an ancestor): the same with nothing removed; on return a resource older
   than its interval is asked at once. Whether the page is visible and the view has a box is also looked at each time
-  a request is about to be made: a host that hides the view just before a read is due gets no request.
+  a request is about to be made: a host that hides the view just before a read is due gets no request. A refresh that is due while the view has no box is skipped; the next is at
+  the browser's report of the box's return, or else one interval later. "At once on return" is of a return that the
+  browser reports: a hide and a show inside one rendering frame are reported as nothing, and a refresh skipped across
+  them is made an interval later (for the two long ranges up to an hour).
 
 ### The two modules on one page
 
@@ -186,7 +189,9 @@ switch (which aborts the request of the range left), then after 1 minute (1 h), 
 30 d). One request a resource is in flight; the next is timed from the settling of the last, so a failing or slow
 server is asked at most once an interval. After 401, 403 or an answer of another version the automatic refresh of
 that resource ends; a reader's own act (Retry, another range, opening the view again) asks once more, and ends the
-same way if it meets the same refusal. An age ("checked 12 s ago") is counted against the answer's `at` and
+same way if it meets the same refusal. The 1-hour history that is read beside another range for the rate of a model
+change is a reading of its own: refused, it ends until the view is opened again, whatever the reader reads
+meanwhile, and the notice then gives the counts alone while another range than 1 h is selected. An age ("checked 12 s ago") is counted against the answer's `at` and
 changes when an answer arrives; an answer that only aged changes those texts and nothing else, so focus and an open
 "Data" survive it.
 
