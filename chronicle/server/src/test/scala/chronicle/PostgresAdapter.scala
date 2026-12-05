@@ -125,7 +125,7 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   val epochs: AccessEpochs = new PostgresEpochs(db)
   /** As the server wires it: on the view of long background work. */
-  val maintenance: StorageMaintenance = new PostgresMaintenance(db.maintenance)
+  val maintenance: StorageMaintenance = new PostgresMaintenance(db.maintenance,logstage.IzLogger())
   /** Each call is a process's: its lifecycle is under the embedding identity the configuration declares, decided on
     * the adoption the ledger holds then, as a start reads it before it is built. */
   val lifecycle: ArchiveLifecycle = new ArchiveLifecycle {

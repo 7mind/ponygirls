@@ -253,9 +253,8 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   private def unit[A](claim: Claim,name: String)(work: => A): IO[A] = again(claim,name)(IO.blocking(work))
   private final class Windows(claim: Claim,total: Int,answers: Worker.Answers) {
     private val dimensions=config.embedding.dimensions
-    /** Decisions and embedding parts this attempt took from another run's accepted work (ingest-limits spec §5.4). */
+    /** Decisions this attempt took from another run's accepted work (ingest-limits spec §5.4). */
     val reusedDecisions=new java.util.concurrent.atomic.AtomicInteger(0)
-    val reusedParts=new java.util.concurrent.atomic.AtomicInteger(0)
     /** Windows this attempt accepted after kept answers, and windows it resumed from a stored partial (ANNOT2). */
     val continuedWindows=new java.util.concurrent.atomic.AtomicInteger(0)
     val resumedWindows=new java.util.concurrent.atomic.AtomicInteger(0)
@@ -265,7 +264,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
       def decoded(value: Json): IO[A] = IO(decode(value)).handleErrorWith(_ => IO.raiseError(DomainError("internal","invalid accepted checkpoint payload")))
       unit(claim,"windowWork")(archive.windowWork(claim,key)).flatMap {
         case Some(WindowWork.Accepted(value)) => decoded(value)
-        case Some(WindowWork.Reused(value)) => IO((if(key.stage==IndexingStage.Annotation) reusedDecisions else reusedParts).incrementAndGet()) *> decoded(value)
+        case Some(WindowWork.Reused(value)) => IO(if(key.stage==IndexingStage.Annotation) { reusedDecisions.incrementAndGet(); () }) *> decoded(value)
         case None => IO.defer(run)
       }
     }
@@ -590,19 +589,20 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     unit(claim,"defer")(Check(archive.defer(claim,total),"stale-claim","indexing claim is no longer current"))
   /** Phase W (ingest-limits spec §5.2.3): each window's decision and embedding parts accepted (checkpointed) in order;
     * between windows only the passage state with its bounded carry is kept. A window whose input (source and carry) an
-    * earlier run of the source accepted reuses that output by reference (§5.4): after an append, the windows below the
-    * previous revision's last one. */
+    * earlier run of the source accepted takes that run's decision by reference (§5.4): after an append, the windows
+    * below the previous revision's last one. Its pieces the run embeds itself: an embedding part is its own run's alone,
+    * kept across the run's attempts and removed once the run has ended (IndexCheckpoints, ''What is kept''). */
   private def indexWindows(claim: Claim,source: ProblemPassages.Source,total: Int,parent: Option[PublicationParent],answers: Worker.Answers): IO[Unit] = {
     val windows=new Windows(claim,total,answers)
     // A window reads its messages from the database.
     def loop(state: ProblemPassages.State,index: Int): IO[Unit] = IO.blocking(source.next(state.nextSource)).flatMap {
       case None =>
         IO(Check(index==total,"internal","source window count changed")) *> IO {
-          val decisions=windows.reusedDecisions.get; val parts=windows.reusedParts.get
+          val decisions=windows.reusedDecisions.get
           if(annotationContinuations) {
             val continued=windows.continuedWindows.get; val resumed=windows.resumedWindows.get
-            logger.info(s"windows accepted jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total reusedDecisions=$decisions reusedEmbeddingParts=$parts continuedWindows=$continued resumedWindows=$resumed")
-          } else logger.info(s"windows accepted jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total reusedDecisions=$decisions reusedEmbeddingParts=$parts")
+            logger.info(s"windows accepted jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total reusedDecisions=$decisions continuedWindows=$continued resumedWindows=$resumed")
+          } else logger.info(s"windows accepted jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total reusedDecisions=$decisions")
         }
       case Some(window) =>
         val input=Json.arr(window.sourceJson,state.carry.map(ProblemPassages.carryJson).getOrElse(Json.Null))
@@ -616,8 +616,9 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     val first=parent.fold(0)(_.cut.window)
     windows.report(first) *> loop(parent.fold(ProblemPassages.State.start(claim.sessionId,claim.runId))(_.cut.state),first)
   }
-  /** Phase P and the switch (ingest-limits spec §5.2.4), then the retirement of the replaced generation's search rows: the
-    * job is Complete once switched, so a failed retirement is left to the maintenance pass. */
+  /** Phase P and the switch (ingest-limits spec §5.2.4), then the retirement: of the replaced generation's search rows,
+    * and of the run's own embedding parts, which nothing reads once the switch committed. The job is Complete once
+    * switched, so a failed retirement is left to the maintenance pass. */
   private def publish(claim: Claim,total: Int,fetch: MessageFetch,parent: Option[PublicationParent]): IO[Unit] = {
     val kind=parent.fold("root")(value => s"incremental parent=${value.generation} parentVersion=${value.version} cutWindow=${value.cut.window}")
     IO(logger.info(s"publication started jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total publication=$kind")) *>
@@ -627,7 +628,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     } *>
       unit(claim,"retire")(archive.retire(claim)).handleErrorWith { error =>
         val exceptionClass=Worker.exceptionClass(error); val sqlState=Worker.sqlState(error)
-        IO(logger.warn(s"search row retirement left to maintenance jobId=${claim.jobId} exceptionClass=$exceptionClass sqlState=$sqlState"))
+        IO(logger.warn(s"retirement left to maintenance jobId=${claim.jobId} exceptionClass=$exceptionClass sqlState=$sqlState"))
       }
   }
   /** The end of an attempt's lease as the worker knows it (restart-robustness spec §4): on this process's monotonic clock,

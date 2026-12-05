@@ -88,7 +88,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
       assert(lane.once(),s"$refused: a job was claimed")
       assertEquals((f.job(job),lane.failures.pending,lane.calls),(complete,0,(1,1)),s"$refused refused $times times")
       assertRepeats(lane,job,madeAgain,times)
-      assertEquals(lane.log.lines.filter(line => line.startsWith("job held") || line.startsWith("job failed") || line.startsWith("job claim failed") || line.startsWith("job failure not recorded") || line.startsWith("search row retirement left")),Nil,refused.toString)
+      assertEquals(lane.log.lines.filter(line => line.startsWith("job held") || line.startsWith("job failed") || line.startsWith("job claim failed") || line.startsWith("job failure not recorded") || line.startsWith("retirement left")),Nil,refused.toString)
     }}
   }}}
 
@@ -268,7 +268,8 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
   // it, what its attempts wrote, how often each model was called, and the lines of the attempt but a repeat's own.
   /** What a run left of its job: the job's record, its first window's ledger (a rejection's reason, `continued` for a
     * kept answer, `accepted(n)` after n kept answers, `none` for a call without an outcome), how many partial answers
-    * the store keeps, its accepted parts (annotation, embedding), and its claims, reservations and rejections. */
+    * the store keeps, its accepted parts (annotation, embedding; of a Complete job its decisions alone: its run's
+    * embedding parts go after its switch), and its claims, reservations and rejections. */
   private final case class Kept(job: JobRecord,ledger: List[String],partials: Int,accepted: (Int,Int),evidence: WorkerEvidence)
   private def kept(f: ContractStore,job: UUID): Kept = Kept(f.job(job),
     f.ledger(job,0).map(row => row.reason.map(reason => if(reason!=AnnotationAttempts.continuedReason) reason else if(row.kept) "continued" else "continued-unkept").orElse(row.accepted.map(n => s"accepted($n)")).getOrElse("none")),
@@ -291,7 +292,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
   }
   private val unavailable: () => Throwable = () => StorageFailure(StorageFailureClass.Unavailable,None,new StoreRefusal(StorageFailureClass.Unavailable))
   private def rejection: IO[Unit] = IO.raiseError(DomainError("model-output","synthetic: an answer that does not validate"))
-  private val accepted="windows accepted jobId=J fence=F totalWindows=1 reusedDecisions=0 reusedEmbeddingParts=0"
+  private val accepted="windows accepted jobId=J fence=F totalWindows=1 reusedDecisions=0"
   private val published=List("publication started jobId=J fence=F totalWindows=1 publication=root","publication switched jobId=J fence=F totalWindows=1 seconds=N")
   private def rejected(attempt: Int,rejections: Int): String =
     s"annotation attempt failed jobId=J fence=F windowOrdinal=0 totalWindows=1 attempt=$attempt rejected=$rejections rejectionLimit=5 reservationLimit=10 code=model-output reason=model-output-invalid structure={}"
@@ -303,7 +304,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
   RaisedAs.values.foreach { as => on(StorePart.Content,StorePart.Jobs,StorePart.Publications)(s"a lane's claim of the waiting order that the store refuses for another writer is made again as today's claim is: the job is claimed once and completes, the models called once (raised $as)") {
     adapter.store(ClaimOrderFixtures.waiting(Fixtures.config())) { f =>
       val claimed="job claimed jobId=J lane=2 laneKind=fresh class=fresh step=Preferred reclaimed=false invalidated=false leaseEndedSeconds=N waitingSeconds=N"
-      madeAgain(Claim,as,(Kept(complete,List("none"),0,(1,1),WorkerEvidence(1,1,0)),(1,1),claimed::accepted::published)) { arm =>
+      madeAgain(Claim,as,(Kept(complete,List("none"),0,(1,0),WorkerEvidence(1,1,0)),(1,1),claimed::accepted::published)) { arm =>
         val lane=new Lane(f,f.config)
         val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
         arm(lane.failures)
@@ -334,7 +335,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
 
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("with annotation continuations a kept answer's write that the store refuses for another writer is made again: the answer is kept once and only the rest of the window is asked, as without the refusal") { withStore { f =>
     val config=ModelFixtures.continuations(f.config)
-    val expected=(Kept(complete,List("continued","accepted(1)"),0,(1,1),WorkerEvidence(1,2,1)),(2,1),continued::s"$accepted continuedWindows=1 resumedWindows=0"::published)
+    val expected=(Kept(complete,List("continued","accepted(1)"),0,(1,0),WorkerEvidence(1,2,1)),(2,1),continued::s"$accepted continuedWindows=1 resumedWindows=0"::published)
     madeAgain(ContinueAnnotation,RaisedAs.Common,expected) { arm =>
       // The first answer stops at the boundary of fragment 10: it is kept, and the second call asks the rest.
       val lane=new Lane(f,config,stop=call => Option.when(call==1)(10))
@@ -347,7 +348,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
 
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("with annotation continuations a rejection's record after a kept prefix that the store refuses for another writer is made again: the rejection is recorded once, the prefix stays, and the rest is asked again in the same attempt") { withStore { f =>
     val config=ModelFixtures.continuations(f.config)
-    val expected=(Kept(complete,List("continued","model-output-invalid","accepted(1)"),0,(1,1),WorkerEvidence(1,3,2)),(3,1),List(continued,rejected(2,2),s"$accepted continuedWindows=1 resumedWindows=0"):::published)
+    val expected=(Kept(complete,List("continued","model-output-invalid","accepted(1)"),0,(1,0),WorkerEvidence(1,3,2)),(3,1),List(continued,rejected(2,2),s"$accepted continuedWindows=1 resumedWindows=0"):::published)
     madeAgain(RejectAnnotation,RaisedAs.Classified,expected) { arm =>
       // A prefix kept at fragment 10; the answer to the rest does not validate; the rest is asked again and accepted.
       val lane=new Lane(f,config,stop=call => Option.when(call==1)(10),answer=call => if(call==2) rejection else IO.unit)
@@ -373,18 +374,18 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
         Ran(asking,job,((kept(f,job),asking.calls,course(asking)),asking.failures.asked(Renew)-before-repeated(asking,job,Renew).size))
       }
     }
-    between("after a rejection",(Kept(complete,List("model-output-invalid","none"),0,(1,1),WorkerEvidence(1,2,1)),(2,1),rejected(1,1)::accepted::published))(
+    between("after a rejection",(Kept(complete,List("model-output-invalid","none"),0,(1,0),WorkerEvidence(1,2,1)),(2,1),rejected(1,1)::accepted::published))(
       new Lane(f,f.config,answer=call => if(call==1) rejection else IO.unit))
-    between("after a kept answer",(Kept(complete,List("continued","accepted(1)"),0,(1,1),WorkerEvidence(1,2,1)),(2,1),continued::s"$accepted continuedWindows=1 resumedWindows=0"::published))(
+    between("after a kept answer",(Kept(complete,List("continued","accepted(1)"),0,(1,0),WorkerEvidence(1,2,1)),(2,1),continued::s"$accepted continuedWindows=1 resumedWindows=0"::published))(
       new Lane(f,chain,stop=call => Option.when(call==1)(10)))
-    between("after a rejection in a chain",(Kept(complete,List("model-output-invalid","accepted(0)"),0,(1,1),WorkerEvidence(1,2,1)),(2,1),rejected(1,1)::s"$accepted continuedWindows=0 resumedWindows=0"::published))(
+    between("after a rejection in a chain",(Kept(complete,List("model-output-invalid","accepted(0)"),0,(1,0),WorkerEvidence(1,2,1)),(2,1),rejected(1,1)::s"$accepted continuedWindows=0 resumedWindows=0"::published))(
       new Lane(f,chain,answer=call => if(call==1) rejection else IO.unit))
   }}
 
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("with annotation continuations the discard of a stored partial answer that the store refuses for another writer is made again: the partial is discarded once and the whole window asked once, as without the refusal") { withStore { f =>
     val config=ModelFixtures.continuations(f.config)
     val discarded="annotation partial discarded jobId=J fence=F windowOrdinal=0 totalWindows=1 reason=carry"
-    val expected=(Kept(complete,List("continued","none","accepted(0)"),0,(1,1),WorkerEvidence(1,3,1)),(1,1),discarded::s"$accepted continuedWindows=0 resumedWindows=0"::published)
+    val expected=(Kept(complete,List("continued","none","accepted(0)"),0,(1,0),WorkerEvidence(1,3,1)),(1,1),discarded::s"$accepted continuedWindows=0 resumedWindows=0"::published)
     madeAgain(DiscardPartial,RaisedAs.Common,expected) { arm =>
       val job=f.archive.ingest("a",window).jobId
       // An attempt keeps a prefix and ends while the store cannot be reached: the job is held with its partial answer.
@@ -403,7 +404,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("the discard of embedding parts accepted under another batch size that the store refuses for another writer is made again: the parts are discarded once and the window embedded once under the current size, the annotation not asked again") { withStore { f =>
     def configured(batch: Int): Config = f.config.copy(indexing=f.config.indexing.copy(embeddingBatchSize=batch))
     val discarded="accepted work discarded jobId=J fence=F windowOrdinal=0 totalWindows=1 stage=embedding discardedParts=2 currentParts=2 embeddingBatchSize=4"
-    val expected=(Kept(complete.copy(attempts=2),List("none"),0,(1,2),WorkerEvidence(2,1,0)),(0,2),discarded::"windows accepted jobId=J fence=F totalWindows=1 reusedDecisions=0 reusedEmbeddingParts=0"::published)
+    val expected=(Kept(complete.copy(attempts=2),List("none"),0,(1,0),WorkerEvidence(2,1,0)),(0,2),discarded::accepted::published)
     madeAgain(DiscardCheckpoints,RaisedAs.Common,expected) { arm =>
       val job=f.archive.ingest("a",ClaimOrderFixtures.messages(5)).jobId
       // Five pieces in parts of two: two parts are accepted, and the third call of the embedding model fails the attempt.
