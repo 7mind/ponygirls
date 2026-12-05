@@ -1,0 +1,15 @@
+read_at_utc	error_code	failure_stage	session_published	published_at_head	jobs
+2026-12-05 12:44:53.675813	obsolete-owner-target		t	t	645
+2026-12-05 12:44:53.675813	explicit-rebuild-superseded		t	t	443
+2026-12-05 12:44:53.675813	model-output	Annotation	t	t	119
+2026-12-05 12:44:53.675813	annotation-attempts-exhausted	Annotation	f	f	33
+2026-12-05 12:44:53.675813	invalid		t	t	19
+2026-12-05 12:44:53.675813	model-output		t	t	8
+2026-12-05 12:44:53.675813	annotation-attempts-exhausted	Annotation	t	f	8
+2026-12-05 12:44:53.675813	model-http		t	t	5
+2026-12-05 12:44:53.675813	lease-exhausted		t	t	2
+2026-12-05 12:44:53.675813	explicit-rebuild-superseded		f	f	1
+2026-12-05 12:44:53.675813	model-timeout		t	t	1
+2026-12-05 12:44:53.675813	model-timeout		f	f	1
+2026-12-05 12:44:53.675813	model-output	Annotation	f	f	1
+(13 rows)
