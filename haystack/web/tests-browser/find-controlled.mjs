@@ -783,12 +783,12 @@ try {
     }
   });
 
-  await check("the end of a relevance-ordered chain: the counter says that all records are loaded when the last page's total is the number loaded, and names the total beside the loaded count when a record was inserted behind the cursor", async () => {
+  await check("the end of a relevance-ordered chain: the counter says that all records are loaded when the last page's total is the number loaded, and names the total beside the loaded count when it is another number: a record was inserted behind the cursor, or a loaded one left the result", async () => {
     /** A chain of 41 records in three pages; `last` is the total its last page reports. */
     const chain = (last) => (request) => request.cursor === null ? { ...HYBRID, total: 41, cursor: "20", records: several(0, PAGE, (n) => found(n, [MEANING], true)) }
       : request.cursor === "20" ? { ...HYBRID, total: 41, cursor: "40", records: several(PAGE, PAGE, (n) => found(n, [MEANING], true)) }
       : { ...HYBRID, total: last, cursor: undefined, records: [found(2 * PAGE, [MEANING], true)] };
-    for (const [last, said] of [[41, "All 41 records loaded"], [42, "42 records · 41 loaded"]]) {
+    for (const [last, said] of [[41, "All 41 records loaded"], [42, "42 records · 41 loaded"], [40, "40 records · 41 loaded"]]) {
       const { page, requests, done } = await open(listHash({ q: "harbour" }), { quietNetwork: true, find: chain(last) });
       await settled(page, PAGE);
       assert.equal(await counter(page).innerText(), "41 records · 20 loaded");
