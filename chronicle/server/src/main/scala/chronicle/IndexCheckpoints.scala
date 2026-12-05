@@ -7,10 +7,28 @@ import java.util.UUID
 
 /** Durable accepted work inside one run; a claim/cursor is never authority on its own. */
 enum IndexingStage { case Annotation,Embedding,Publication }
-/** `contentHash` keys the input without the run or revision (ingest-limits spec §5.4): work accepted under it is reusable by
-  * another run of the same source and profile; None is never reused. */
-final case class CheckpointKey(stage: IndexingStage,window: Int,part: Int,inputHash: String,contentHash: Option[String]=None) {
+/** The key of accepted work at coordinates of a run: the stage, the window and the part, with the hash of the input
+  * the work is accepted for. `contentHash` keys the input without the run or revision (ingest-limits spec §5.4): work
+  * accepted under it is reusable by another run of the same source and profile; None is never reused.
+  *
+  * `input` is the input the key was made from, kept for the one read that needs it beside its hash: the read of a
+  * reference to a decision, which may have to show that the named decision was accepted for this input by computing
+  * again the hash of the run that holds it (`IndexCheckpoints.checkpoint`;
+  * docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R12). It is no part of what a key is: two
+  * keys of equal coordinates and hashes are equal and hash alike whatever input each carries, a copy carries the
+  * input of the key it was made from, and a key's text form holds nothing of it, so that no line of a log, no failure
+  * and no assertion that names a key holds a window's text. */
+final class CheckpointKey(val stage: IndexingStage,val window: Int,val part: Int,val inputHash: String,val contentHash: Option[String],val input: Json) {
   Check(stage!=IndexingStage.Publication && window>=0 && part>=0 && inputHash.matches("[0-9a-f]{64}") && contentHash.forall(_.matches("[0-9a-f]{64}")),"internal","invalid checkpoint key")
+  def copy(stage: IndexingStage=stage,window: Int=window,part: Int=part,inputHash: String=inputHash,contentHash: Option[String]=contentHash): CheckpointKey =
+    new CheckpointKey(stage,window,part,inputHash,contentHash,input)
+  private def identity: (IndexingStage,Int,Int,String,Option[String]) = (stage,window,part,inputHash,contentHash)
+  override def equals(other: Any): Boolean = other match {
+    case key: CheckpointKey => key.identity==identity
+    case _ => false
+  }
+  override def hashCode: Int = identity.hashCode
+  override def toString: String = s"CheckpointKey($stage,$window,$part,$inputHash,$contentHash)"
 }
 /** What phase W finds for a key (ingest-limits spec §5.4): work the run accepted (its own checkpoint or its reference), or
   * work another run of the source and profile accepted for the key's content hash, which the read recorded as the run's
@@ -63,7 +81,18 @@ trait IndexCheckpoints {
   /** Stores the window's complete decision with the accepting reservation's continuations and deletes the window's
     * partials. Committed, it is progress of the attempt. */
   def acceptAnnotation(claim: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit
-  /** The run's accepted work at the key's coordinates: its own checkpoint, or the checkpoint its reference names. */
+  /** The run's accepted work at the key's coordinates: its own checkpoint, or the checkpoint its reference names. A
+    * reference is read when it was recorded for the key's input, the checkpoint it names holds the output it
+    * recorded, and that checkpoint is accepted work for the key's input. The last is shown by the key's content hash,
+    * when the key carries one and the named checkpoint's is equal. Else, for a decision in a store where a second
+    * embedding space of the claim's annotation identity (its profile's policy and descriptor) is registered, it is
+    * shown when the named decision is verified for the key's input, which the key carries: its job is of the claim's
+    * session and of a registered profile of the claim's annotation identity, and its stored input hash is the one
+    * computed again for the run that holds it ([[PublishedDecisions]]). A reference recorded for another input is a
+    * [[CheckpointInputMismatch]]; one that fails either of the other two checks is an `internal` fault. Where no
+    * second embedding space is registered the content hash's check is the only one, and a key without a content hash
+    * reads whatever its reference names. So it is throughout in the store on ClickHouse, which has no publications
+    * and records a reference by a content hash alone. */
   def checkpoint(claim: Claim,key: CheckpointKey): Option[Json]
   /** Stores accepted work; an annotation window's (continuations off) also deletes the job's partials and chain markers of
     * that window, which a run with continuations on may have left. Committed, it is progress of the attempt. */
@@ -94,9 +123,17 @@ object IndexCheckpoints {
   /** The identity of a decision's content hash: by its profile and input. */
   val windowReuse="window-reuse-v1"
   def hash(value: Json): String = Wire.hash(value.noSpacesSortKeys)
+  /** The key of accepted work for `input` at coordinates of the run `run` of a job of `profile` whose revision has the
+    * binding id `binding` and the snapshot digest `digest`: its input hash binds the run, the profile, the revision,
+    * the algorithm's identity and the input. By values, so that one function computes the key of a claim's own work
+    * and the input hash that a stored run of any job computed for an input, if that run ever met it
+    * ([[PublishedDecisions.verified]]). */
+  def key(run: UUID,profile: String,binding: UUID,digest: String,stage: IndexingStage,window: Int,part: Int,algorithm: String,input: Json): CheckpointKey =
+    new CheckpointKey(stage,window,part,hash(Json.arr(Json.fromString(identity),Json.fromString(run.toString),Json.fromString(profile),
+      Json.fromString(binding.toString),Json.fromString(digest),Json.fromString(algorithm),input)),None,input)
+  /** The key of the claim's own work: of its run, its profile and its revision. */
   def key(claim: Claim,stage: IndexingStage,window: Int,part: Int,algorithm: String,input: Json): CheckpointKey =
-    CheckpointKey(stage,window,part,hash(Json.arr(Json.fromString(identity),Json.fromString(claim.runId.toString),Json.fromString(claim.profile),
-      Json.fromString(claim.revisionBinding.id.toString),Json.fromString(claim.snapshot.digest),Json.fromString(algorithm),input)))
+    key(claim.runId,claim.profile,claim.revisionBinding.id,claim.snapshot.digest,stage,window,part,algorithm,input)
   /** A window's decision for `input` (its source and carry): equal inputs carry equal positions and texts. */
   def annotation(claim: Claim,window: Int,input: Json): CheckpointKey =
     key(claim,IndexingStage.Annotation,window,0,ProblemPassages.identity,input).copy(contentHash=Some(hash(Json.arr(Json.fromString(windowReuse),Json.fromString(claim.profile),input))))
@@ -112,13 +149,21 @@ object IndexCheckpoints {
   private def stored(c: Connection,claim: Claim,key: CheckpointKey): Option[(String,Json)] =
     Sql.one(c,"SELECT input_hash,output_hash,value FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND stage=? AND window_ordinal=? AND part=?",coordinates(claim,key)*)(row => (row.getString("input_hash"),verified(row)))
   private def coordinates(claim: Claim,key: CheckpointKey): List[Sql.Param] = List(claim.jobId,claim.runId,key.stage.toString,key.window,key.part)
-  /** The checkpoint the run's reference at the key's coordinates names by its full key, with the output it accepted. */
+  /** The checkpoint the run's reference at the key's coordinates names by its full key, with the output it accepted.
+    * Three checks: the reference was recorded for the key's input (otherwise the window's input has changed); the
+    * named checkpoint holds the output that the reference recorded; and the named checkpoint is accepted work for the
+    * key's input ([[PublishedDecisions.names]]): by the key's content hash, or, for a decision where a second
+    * embedding space of the claim's annotation identity is registered, because it is verified for the key's input
+    * ([[PublishedDecisions.verified]]). A reference that passes neither of the last two is an `internal` fault. */
   private def referenced(c: Connection,claim: Claim,key: CheckpointKey): Option[Json] =
-    Sql.one(c,"""SELECT r.input_hash,r.output_hash AS accepted,k.output_hash,k.content_hash,k.value FROM ch_index_checkpoint_refs r
+    Sql.one(c,"""SELECT r.input_hash,r.output_hash AS accepted,r.source_job,r.source_run,r.source_window,k.input_hash AS named_input,k.output_hash,k.content_hash,k.value FROM ch_index_checkpoint_refs r
       LEFT JOIN ch_index_checkpoints k ON k.job_id=r.source_job AND k.run_id=r.source_run AND k.stage=r.source_stage AND k.window_ordinal=r.source_window AND k.part=r.source_part
       WHERE r.job_id=? AND r.run_id=? AND r.stage=? AND r.window_ordinal=? AND r.part=?""",coordinates(claim,key)*) { row =>
       if(row.getString("input_hash")!=key.inputHash) throw new CheckpointInputMismatch
-      Check(Option(row.getString("output_hash")).contains(row.getString("accepted")) && key.contentHash.forall(expected => Option(row.getString("content_hash")).contains(expected)),"internal","checkpoint reference does not name its accepted output")
+      def named: PublishedDecisions.Stored = PublishedDecisions.Stored(row.getObject("source_job",classOf[UUID]),row.getObject("source_run",classOf[UUID]),row.getInt("source_window"),row.getString("named_input"))
+      Check(Option(row.getString("output_hash")).contains(row.getString("accepted")) &&
+        PublishedDecisions.names(key,Option(row.getString("content_hash")),PublishedDecisions.secondSpace(c,claim.profile),PublishedDecisions.verified(c,claim,named,key.input)),
+        "internal","checkpoint reference does not name its accepted output")
       verified(row)
     }
   private[chronicle] def read(c: Connection,claim: Claim,key: CheckpointKey): Option[Json] = stored(c,claim,key) match {
@@ -192,7 +237,8 @@ object IndexCheckpoints {
     * of ch_sources joined to it, `run` the run of the row in question. Once true it is never false again: no statement
     * writes an earlier run into a job, a Complete job leaves that state only with a new run, and a source's head only
     * grows while nothing changes a Failed job below it. So a statement that finds a run ended on its snapshot acts on
-    * that without a lock on the job or the source, and no claim reads the run's rows meanwhile or afterwards. */
+    * that without a lock on the job or the source, and no claim reads the run's embedding parts meanwhile or
+    * afterwards. Its decisions a claim of another run does read, by reference, and they are kept as long as the job. */
   private def ended(job: String,source: String,run: String): String =
     s"($job.run_id<>$run OR $job.state='Complete' OR ($job.state='Failed' AND $job.revision<$source.revision))"
   /** The statement of a removal unit; `scope` narrows the parts it selects. `parts`: at most the bound (the parameter)

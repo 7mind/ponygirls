@@ -40,12 +40,24 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     if(archive.accepted(slot(claim,key)).isEmpty) key.contentHash.foreach(content => contents(slot(claim,key))=content)
   }
   /** The checkpoint the run's reference at the key's coordinates names, with the output it accepted
-    * (IndexCheckpoints.referenced). */
+    * (IndexCheckpoints.referenced), under its three checks: the third is PublishedDecisions.names, asked with this
+    * archive's own answers. */
   def referenced(claim: Claim,key: CheckpointKey): Option[Json] = references.get(slot(claim,key)).map { reference =>
     if(reference.inputHash!=key.inputHash) throw new CheckpointInputMismatch
     val stored=archive.accepted(reference.source)
-    Check(stored.exists(value => IndexCheckpoints.hash(value)==reference.outputHash) && key.contentHash.forall(expected => contents.get(reference.source).contains(expected)),"internal","checkpoint reference does not name its accepted output")
+    Check(stored.exists(value => IndexCheckpoints.hash(value)==reference.outputHash) &&
+      PublishedDecisions.names(key,contents.get(reference.source),archive.secondSpace(claim.profile),verified(reference.source,key.input)),"internal","checkpoint reference does not name its accepted output")
     stored.get
+  }
+  /** PublishedDecisions.verified of the decision at `named` for `input`: its stored input hash is the one computed
+    * again for the run that holds it, from its job's profile and its job's revision. Of that rule's three conditions
+    * this archive decides the third alone: every reference here names a decision of a job of the claim's session and
+    * annotation identity, since only the lookup records one (`reuse`). A named decision without its job, of another
+    * session or of another annotation identity is a state that this archive does not have, and nothing is decided of
+    * it here. */
+  private def verified(named: Slot,input: Json): Boolean = {
+    val job=archive.job(named._1).getOrElse(throw new IllegalStateException("the in-memory archive holds no reference to a decision without its job"))
+    archive.acceptedInput(named).contains(PublishedDecisions.inputHash(named._2,job.profile,job.binding,job.digest,named._4,input))
   }
   /** The run of the lineage's root for a published generation, and whether `run` published a version of that lineage up
     * to the published one (IndexCheckpoints.reusableQuery's `published`). */
@@ -396,8 +408,9 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
 object MemoryPublications {
   /** The coordinates of accepted work: job, run, stage, window, part. */
   type Slot=(UUID,UUID,IndexingStage,Int,Int)
-  /** A job as the queue keeps it: its source, profile, revision and current run. */
-  final case class Queued(session: UUID,profile: String,revision: Int,run: UUID)
+  /** A job as the queue keeps it: its source, profile, revision and current run, and of its revision what the key of
+    * its accepted work holds (IndexCheckpoints.key): the revision's binding id and its snapshot's digest. */
+  final case class Queued(session: UUID,profile: String,revision: Int,run: UUID,binding: UUID,digest: String)
   /** A source's published generation: `current`, in a current passage format. */
   final case class Published(generation: UUID,revision: Int,profile: String,retired: Boolean,current: Boolean)
   /** What the publications read and change of the archive that holds them. */
@@ -414,6 +427,11 @@ object MemoryPublications {
     def content(generation: UUID): Option[ProblemsPublication]
     /** The own checkpoint at the coordinates. */
     def accepted(slot: Slot): Option[Json]
+    /** The input hash with which the own checkpoint at the coordinates was accepted. */
+    def acceptedInput(slot: Slot): Option[String]
+    /** A profile of `profile`'s policy and descriptor is registered on another embedding space than `profile`'s
+      * (PublishedDecisions.secondSpace). */
+    def secondSpace(profile: String): Boolean
     /** The claim's run is a confirmed owner rebuild's (a member of its cohort). */
     def rebuilding(claim: Claim): Boolean
     /** An explicit rebuild would retire the source's earlier generations at the claim's publication. */

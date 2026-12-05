@@ -455,8 +455,9 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   private def target(owner: String): OwnerTarget = targets.getOrElseUpdate(owner,OwnerTarget(catalog.preferred.profile,0))
   users.keys.foreach(target)
   /** The registered embedding spaces and profiles (`ch_embedding_spaces`, `ch_index_profiles`): immutable once written.
-    * Nothing reads the registry but a registration, and no declaration that a suite can build describes a registered
-    * profile otherwise (a profile's name is the hash of its description): the refusal below has no case. */
+    * Read by a registration, and by the question whether a second embedding space of a profile's annotation identity
+    * is registered (MemoryPublications.Archive.secondSpace). No declaration that a suite can build describes a
+    * registered profile otherwise (a profile's name is the hash of its description): the refusal below has no case. */
   private type Registry=(Map[String,io.circe.Json],Map[String,(String,IndexPolicy,io.circe.Json)])
   /** IndexProfiles.register over a registry: the profile written when absent; one that is there must be the same. */
   private def registered(known: Registry,profile: IndexProfile): Registry = {
@@ -658,11 +659,15 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     def current(claim: Claim): Boolean = valid(claim)
     def leased(claim: Claim): Boolean = jobs.get(claim.jobId).exists(j => j.claim==claim && DummyArchive.this.leased(j))
     def requirePolicy(claim: Claim): Unit = Check(catalog.resolve(claim.profile).policy==IndexPolicy.ContextAwareProblemsV1,"invalid","publication payload does not match profile policy")
-    def job(id: UUID): Option[MemoryPublications.Queued] = jobs.get(id).map(j => MemoryPublications.Queued(j.claim.sessionId,j.claim.profile,j.claim.revision,j.claim.runId))
+    def job(id: UUID): Option[MemoryPublications.Queued] = jobs.get(id).map(j => MemoryPublications.Queued(j.claim.sessionId,j.claim.profile,j.claim.revision,j.claim.runId,j.claim.revisionBinding.id,j.claim.snapshot.digest))
     def published(session: UUID): Option[MemoryPublications.Published] = for { (view,_,profile) <- DummyArchive.this.published.get(session); id <- view.generationId; stored <- generations.get(id) }
       yield MemoryPublications.Published(id,view.revision,profile,retired(id),stored.format.contains(PassageFormat.ContextAwareProblems))
     def content(generation: UUID): Option[ProblemsPublication] = generations.get(generation).flatMap(_.problems)
     def accepted(slot: MemoryPublications.Slot): Option[io.circe.Json] = acceptedWork.get(slot).map(_._2)
+    def acceptedInput(slot: MemoryPublications.Slot): Option[String] = acceptedWork.get(slot).map(_._1)
+    def secondSpace(profile: String): Boolean = registry._2.get(profile).exists { (space,policy,descriptor) =>
+      registry._2.values.exists((other,held,described) => held==policy && described==descriptor && other!=space)
+    }
     def rebuilding(claim: Claim): Boolean = rebuilds.values.exists(_.members.exists(member => member.jobId==claim.jobId && member.runId==claim.runId))
     def retiring(claim: Claim): Boolean = rebuilds.exists { case ((owner,_),value) => owner==claim.owner && value.epoch==claim.targetEpoch && value.result.targetProfile==claim.profile && !value.retirement(claim.sessionId) && value.members.exists(member => member.sessionId==claim.sessionId && member.revision<=claim.revision) }
     def supersede(claim: Claim): Unit = DummyArchive.this.supersede(jobs(claim.jobId))
