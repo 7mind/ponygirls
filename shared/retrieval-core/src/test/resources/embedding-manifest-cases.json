@@ -115,6 +115,20 @@
     "normalization": "cosine"
    },
    "id": "3d6cec48fadbdf57d9b93685ac5572a56f23e0defcb03a3378e883962f85a19d"
+  },
+  {
+   "name": "control characters below U+0020 (escaped as \\b \\f \\n \\r or \\u00xx in lower case), a solidus (never escaped), a character beyond the basic plane and a no-break space (both written as they are)",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/controls",
+    "revision": "r1",
+    "dimensions": 4,
+    "sendDimensions": false,
+    "queryPrefix": "q\u001f\u001b\n\r\b\f/",
+    "documentPrefix": "d😀  ",
+    "normalization": "cosine"
+   },
+   "id": "7795440afaa91b281896c437204c2949f4dfc89822c10cd49c8bf98facac4c9c"
   }
  ],
  "refused": [
