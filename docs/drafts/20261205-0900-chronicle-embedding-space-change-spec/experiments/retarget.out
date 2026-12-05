@@ -1,3 +1,4 @@
+NOTICE:  database "rt" does not exist, skipping
 == before
  owner | profile | epoch 
 -------+---------+-------
@@ -6,28 +7,30 @@
  x     | PX      |     0
 (3 rows)
 
-                                source                                | rev | profile |  state   |           error            | attempts | fence | run  | bulk  |  waits_for   
-----------------------------------------------------------------------+-----+---------+----------+----------------------------+----------+-------+------+-------+--------------
- head ahead, its job failed                                           |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
- head ahead, its job failed                                           |   2 | P1      | Failed   | annotation-exhausted       |        5 |     7 | kept | false | 3 d 00:00:00
- head ahead, its job queued as fresh work                             |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
- head ahead, its job queued as fresh work                             |   2 | P1      | Queued   |                            |        0 |     7 | kept | false | 0 d 00:01:30
- head ahead, its job running under a lease                            |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
- head ahead, its job running under a lease                            |   2 | P1      | Running  |                            |        1 |     7 | kept | false | 0 d 02:00:00
- member of a rebuild that has not reached it                          |   1 | P1      | Queued   |                            |        0 |     7 | kept | true  | 0 d 04:00:00
- never published, its job held                                        |   1 | P1      | Queued   | database-transient         |        0 |     7 | kept | false | 0 d 01:00:00
- never published, its job queued                                      |   1 | P1      | Queued   |                            |        0 |     7 | kept | false | 0 d 00:00:10
- of an owner on another annotation identity                           |   1 | PX      | Complete |                            |        1 |     7 | kept |       | 
- of an owner on the new profile                                       |   1 | P2      | Complete |                            |        1 |     7 | kept |       | 
- published at its head                                                |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
- published at its head, a retry of its job failed                     |   1 | P1      | Failed   | model-http                 |        5 |     7 | kept | true  | 6 d 00:00:00
- published under another annotation identity, no job under the target |   1 | P0      | Complete |                            |        1 |     7 | kept |       | 
- published under the earlier profile, a superseded job of the new one |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
- published under the earlier profile, a superseded job of the new one |   1 | P2      | Failed   | embedding-space-superseded |        5 |     7 | kept | true  | 5 d 00:00:00
- published under the new profile at its head                          |   1 | P1      | Failed   | embedding-space-superseded |        5 |     7 | kept | true  | 
- published under the new profile at its head                          |   1 | P2      | Complete |                            |        1 |     7 | kept |       | 
- purged                                                               |   1 | P1      | Queued   |                            |        0 |     7 | kept | false | 0 d 00:01:00
-(19 rows)
+                                              source                                              | rev | profile |  state   |           error            | attempts | fence | run  | bulk  |  waits_for   
+--------------------------------------------------------------------------------------------------+-----+---------+----------+----------------------------+----------+-------+------+-------+--------------
+ head ahead, its job failed                                                                       |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
+ head ahead, its job failed                                                                       |   2 | P1      | Failed   | annotation-exhausted       |        5 |     7 | kept | false | 3 d 00:00:00
+ head ahead, its job queued as fresh work                                                         |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
+ head ahead, its job queued as fresh work                                                         |   2 | P1      | Queued   |                            |        0 |     7 | kept | false | 0 d 00:01:30
+ head ahead, its job running under a lease                                                        |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
+ head ahead, its job running under a lease                                                        |   2 | P1      | Running  |                            |        1 |     7 | kept | false | 0 d 02:00:00
+ member of a rebuild that has not reached it                                                      |   1 | P1      | Queued   |                            |        0 |     7 | kept | true  | 0 d 04:00:00
+ never published, its job held                                                                    |   1 | P1      | Queued   | database-transient         |        0 |     7 | kept | false | 0 d 01:00:00
+ never published, its job queued                                                                  |   1 | P1      | Queued   |                            |        0 |     7 | kept | false | 0 d 00:00:10
+ of an owner on another annotation identity                                                       |   1 | PX      | Complete |                            |        1 |     7 | kept |       | 
+ of an owner on the new profile                                                                   |   1 | P2      | Complete |                            |        1 |     7 | kept |       | 
+ published at its head                                                                            |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
+ published at its head, a retry of its job failed                                                 |   1 | P1      | Failed   | model-http                 |        5 |     7 | kept | true  | 6 d 00:00:00
+ published under another annotation identity, no job under the target                             |   1 | P0      | Complete |                            |        1 |     7 | kept |       | 
+ published under the earlier profile, a superseded job of the new one                             |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
+ published under the earlier profile, a superseded job of the new one                             |   1 | P2      | Failed   | embedding-space-superseded |        5 |     7 | kept | true  | 5 d 00:00:00
+ published under the new profile at its head                                                      |   1 | P1      | Failed   | embedding-space-superseded |        5 |     7 | kept | true  | 
+ published under the new profile at its head                                                      |   1 | P2      | Complete |                            |        1 |     7 | kept |       | 
+ purged                                                                                           |   1 | P1      | Queued   |                            |        0 |     7 | kept | false | 0 d 00:01:00
+ rebuilt under another annotation identity, then switched back: the job under the target complete |   1 | P0      | Complete |                            |        1 |     7 | kept |       | 
+ rebuilt under another annotation identity, then switched back: the job under the target complete |   1 | P1      | Complete |                            |        1 |     7 | kept |       | 
+(21 rows)
 
 == the embedding parts before (retarget-parts.sql)
                                 source                                | rev | profile |  state  |           error            | run_has_ended 
@@ -43,7 +46,7 @@
 == the retargeting to P2 (retarget.sql)
  sources_locked 
 ----------------
-             11
+             12
 (1 row)
 
  owners_retargeted | jobs_ended | failed_runs_closed | jobs_queued | failures_carried | runs_continued | chains_dropped | markers_dropped | changes_recorded 
@@ -59,36 +62,38 @@
  x     | PX      |     0
 (3 rows)
 
-                                source                                | rev | profile |  state   |           error            | attempts | fence |   run   | bulk  |  waits_for   
-----------------------------------------------------------------------+-----+---------+----------+----------------------------+----------+-------+---------+-------+--------------
- head ahead, its job failed                                           |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
- head ahead, its job failed                                           |   2 | P1      | Failed   | annotation-exhausted       |        5 |     7 | another | false | 3 d 00:00:00
- head ahead, its job failed                                           |   2 | P2      | Failed   | annotation-exhausted       |        5 |     0 | new job | true  | this start
- head ahead, its job queued as fresh work                             |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
- head ahead, its job queued as fresh work                             |   2 | P1      | Failed   | embedding-space-superseded |        0 |     8 | another | false | 0 d 00:01:30
- head ahead, its job queued as fresh work                             |   2 | P2      | Queued   |                            |        0 |     0 | new job | false | 0 d 00:01:30
- head ahead, its job running under a lease                            |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
- head ahead, its job running under a lease                            |   2 | P1      | Failed   | embedding-space-superseded |        1 |     8 | another | false | 0 d 02:00:00
- head ahead, its job running under a lease                            |   2 | P2      | Queued   |                            |        0 |     0 | new job | false | 0 d 02:00:00
- member of a rebuild that has not reached it                          |   1 | P1      | Failed   | embedding-space-superseded |        0 |     8 | another | true  | 0 d 04:00:00
- member of a rebuild that has not reached it                          |   1 | P2      | Queued   |                            |        0 |     0 | new job | true  | 0 d 04:00:00
- never published, its job held                                        |   1 | P1      | Failed   | embedding-space-superseded |        0 |     8 | another | false | 0 d 01:00:00
- never published, its job held                                        |   1 | P2      | Queued   |                            |        0 |     0 | new job | false | 0 d 01:00:00
- never published, its job queued                                      |   1 | P1      | Failed   | embedding-space-superseded |        0 |     8 | another | false | 0 d 00:00:10
- never published, its job queued                                      |   1 | P2      | Queued   |                            |        0 |     0 | new job | false | 0 d 00:00:10
- of an owner on another annotation identity                           |   1 | PX      | Complete |                            |        1 |     7 | kept    |       | 
- of an owner on the new profile                                       |   1 | P2      | Complete |                            |        1 |     7 | kept    |       | 
- published at its head                                                |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
- published at its head                                                |   1 | P2      | Queued   |                            |        0 |     0 | new job | true  | this start
- published at its head, a retry of its job failed                     |   1 | P1      | Failed   | model-http                 |        5 |     7 | another | true  | 6 d 00:00:00
- published at its head, a retry of its job failed                     |   1 | P2      | Queued   |                            |        0 |     0 | new job | true  | this start
- published under another annotation identity, no job under the target |   1 | P0      | Complete |                            |        1 |     7 | kept    |       | 
- published under the earlier profile, a superseded job of the new one |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
- published under the earlier profile, a superseded job of the new one |   1 | P2      | Queued   |                            |        0 |     8 | another | true  | this start
- published under the new profile at its head                          |   1 | P1      | Failed   | embedding-space-superseded |        5 |     7 | another | true  | 
- published under the new profile at its head                          |   1 | P2      | Complete |                            |        1 |     7 | kept    |       | 
- purged                                                               |   1 | P1      | Queued   |                            |        0 |     7 | kept    | false | 0 d 00:01:00
-(27 rows)
+                                              source                                              | rev | profile |  state   |           error            | attempts | fence |   run   | bulk  |  waits_for   
+--------------------------------------------------------------------------------------------------+-----+---------+----------+----------------------------+----------+-------+---------+-------+--------------
+ head ahead, its job failed                                                                       |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+ head ahead, its job failed                                                                       |   2 | P1      | Failed   | annotation-exhausted       |        5 |     7 | another | false | 3 d 00:00:00
+ head ahead, its job failed                                                                       |   2 | P2      | Failed   | annotation-exhausted       |        5 |     0 | new job | true  | this start
+ head ahead, its job queued as fresh work                                                         |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+ head ahead, its job queued as fresh work                                                         |   2 | P1      | Failed   | embedding-space-superseded |        0 |     8 | another | false | 0 d 00:01:30
+ head ahead, its job queued as fresh work                                                         |   2 | P2      | Queued   |                            |        0 |     0 | new job | false | 0 d 00:01:30
+ head ahead, its job running under a lease                                                        |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+ head ahead, its job running under a lease                                                        |   2 | P1      | Failed   | embedding-space-superseded |        1 |     8 | another | false | 0 d 02:00:00
+ head ahead, its job running under a lease                                                        |   2 | P2      | Queued   |                            |        0 |     0 | new job | false | 0 d 02:00:00
+ member of a rebuild that has not reached it                                                      |   1 | P1      | Failed   | embedding-space-superseded |        0 |     8 | another | true  | 0 d 04:00:00
+ member of a rebuild that has not reached it                                                      |   1 | P2      | Queued   |                            |        0 |     0 | new job | true  | 0 d 04:00:00
+ never published, its job held                                                                    |   1 | P1      | Failed   | embedding-space-superseded |        0 |     8 | another | false | 0 d 01:00:00
+ never published, its job held                                                                    |   1 | P2      | Queued   |                            |        0 |     0 | new job | false | 0 d 01:00:00
+ never published, its job queued                                                                  |   1 | P1      | Failed   | embedding-space-superseded |        0 |     8 | another | false | 0 d 00:00:10
+ never published, its job queued                                                                  |   1 | P2      | Queued   |                            |        0 |     0 | new job | false | 0 d 00:00:10
+ of an owner on another annotation identity                                                       |   1 | PX      | Complete |                            |        1 |     7 | kept    |       | 
+ of an owner on the new profile                                                                   |   1 | P2      | Complete |                            |        1 |     7 | kept    |       | 
+ published at its head                                                                            |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+ published at its head                                                                            |   1 | P2      | Queued   |                            |        0 |     0 | new job | true  | this start
+ published at its head, a retry of its job failed                                                 |   1 | P1      | Failed   | model-http                 |        5 |     7 | another | true  | 6 d 00:00:00
+ published at its head, a retry of its job failed                                                 |   1 | P2      | Queued   |                            |        0 |     0 | new job | true  | this start
+ published under another annotation identity, no job under the target                             |   1 | P0      | Complete |                            |        1 |     7 | kept    |       | 
+ published under the earlier profile, a superseded job of the new one                             |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+ published under the earlier profile, a superseded job of the new one                             |   1 | P2      | Queued   |                            |        0 |     8 | another | true  | this start
+ published under the new profile at its head                                                      |   1 | P1      | Failed   | embedding-space-superseded |        5 |     7 | another | true  | 
+ published under the new profile at its head                                                      |   1 | P2      | Complete |                            |        1 |     7 | kept    |       | 
+ purged                                                                                           |   1 | P1      | Queued   |                            |        0 |     7 | kept    | false | 0 d 00:01:00
+ rebuilt under another annotation identity, then switched back: the job under the target complete |   1 | P0      | Complete |                            |        1 |     7 | kept    |       | 
+ rebuilt under another annotation identity, then switched back: the job under the target complete |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+(29 rows)
 
 == the embedding parts after
                                 source                                | rev | profile | state  |           error            | run_has_ended 
@@ -132,7 +137,7 @@
 == the return to P1 (retarget.sql with the profile P1): what still exists is not embedded again
  sources_locked 
 ----------------
-             12
+             13
 (1 row)
 
  owners_retargeted | jobs_ended | failed_runs_closed | jobs_queued | failures_carried | runs_continued | chains_dropped | markers_dropped | changes_recorded 
@@ -147,37 +152,39 @@
  x     | PX      |     0
 (3 rows)
 
-                                source                                | rev | profile |  state   |           error            | attempts | fence |   run   | bulk  |  waits_for   
-----------------------------------------------------------------------+-----+---------+----------+----------------------------+----------+-------+---------+-------+--------------
- head ahead, its job failed                                           |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
- head ahead, its job failed                                           |   2 | P1      | Failed   | annotation-exhausted       |        5 |     8 | another | true  | this start
- head ahead, its job failed                                           |   2 | P2      | Failed   | annotation-exhausted       |        5 |     0 | new job | true  | this start
- head ahead, its job queued as fresh work                             |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
- head ahead, its job queued as fresh work                             |   2 | P1      | Queued   |                            |        0 |     9 | another | false | 0 d 00:01:30
- head ahead, its job queued as fresh work                             |   2 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | false | 0 d 00:01:30
- head ahead, its job running under a lease                            |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
- head ahead, its job running under a lease                            |   2 | P1      | Queued   |                            |        0 |     9 | another | false | 0 d 02:00:00
- head ahead, its job running under a lease                            |   2 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | false | 0 d 02:00:00
- member of a rebuild that has not reached it                          |   1 | P1      | Failed   | embedding-space-superseded |        0 |     8 | another | true  | 0 d 04:00:00
- member of a rebuild that has not reached it                          |   1 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | true  | 0 d 04:00:00
- never published, its job held                                        |   1 | P1      | Queued   |                            |        0 |     9 | another | false | 0 d 01:00:00
- never published, its job held                                        |   1 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | false | 0 d 01:00:00
- never published, its job queued                                      |   1 | P1      | Queued   |                            |        0 |     9 | another | false | 0 d 00:00:10
- never published, its job queued                                      |   1 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | false | 0 d 00:00:10
- of an owner on another annotation identity                           |   1 | PX      | Complete |                            |        1 |     7 | kept    |       | 
- of an owner on the new profile                                       |   1 | P1      | Queued   |                            |        0 |     0 | new job | true  | this start
- of an owner on the new profile                                       |   1 | P2      | Complete |                            |        1 |     7 | kept    |       | 
- published at its head                                                |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
- published at its head                                                |   1 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | true  | this start
- published at its head, a retry of its job failed                     |   1 | P1      | Failed   | model-http                 |        5 |     7 | another | true  | 6 d 00:00:00
- published at its head, a retry of its job failed                     |   1 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | true  | this start
- published under another annotation identity, no job under the target |   1 | P0      | Complete |                            |        1 |     7 | kept    |       | 
- published under the earlier profile, a superseded job of the new one |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
- published under the earlier profile, a superseded job of the new one |   1 | P2      | Failed   | embedding-space-superseded |        0 |     9 | another | true  | this start
- published under the new profile at its head                          |   1 | P1      | Queued   |                            |        0 |     8 | another | true  | this start
- published under the new profile at its head                          |   1 | P2      | Complete |                            |        1 |     7 | kept    |       | 
- purged                                                               |   1 | P1      | Queued   |                            |        0 |     7 | kept    | false | 0 d 00:01:00
-(28 rows)
+                                              source                                              | rev | profile |  state   |           error            | attempts | fence |   run   | bulk  |  waits_for   
+--------------------------------------------------------------------------------------------------+-----+---------+----------+----------------------------+----------+-------+---------+-------+--------------
+ head ahead, its job failed                                                                       |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+ head ahead, its job failed                                                                       |   2 | P1      | Failed   | annotation-exhausted       |        5 |     8 | another | true  | this start
+ head ahead, its job failed                                                                       |   2 | P2      | Failed   | annotation-exhausted       |        5 |     0 | new job | true  | this start
+ head ahead, its job queued as fresh work                                                         |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+ head ahead, its job queued as fresh work                                                         |   2 | P1      | Queued   |                            |        0 |     9 | another | false | 0 d 00:01:30
+ head ahead, its job queued as fresh work                                                         |   2 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | false | 0 d 00:01:30
+ head ahead, its job running under a lease                                                        |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+ head ahead, its job running under a lease                                                        |   2 | P1      | Queued   |                            |        0 |     9 | another | false | 0 d 02:00:00
+ head ahead, its job running under a lease                                                        |   2 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | false | 0 d 02:00:00
+ member of a rebuild that has not reached it                                                      |   1 | P1      | Failed   | embedding-space-superseded |        0 |     8 | another | true  | 0 d 04:00:00
+ member of a rebuild that has not reached it                                                      |   1 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | true  | 0 d 04:00:00
+ never published, its job held                                                                    |   1 | P1      | Queued   |                            |        0 |     9 | another | false | 0 d 01:00:00
+ never published, its job held                                                                    |   1 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | false | 0 d 01:00:00
+ never published, its job queued                                                                  |   1 | P1      | Queued   |                            |        0 |     9 | another | false | 0 d 00:00:10
+ never published, its job queued                                                                  |   1 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | false | 0 d 00:00:10
+ of an owner on another annotation identity                                                       |   1 | PX      | Complete |                            |        1 |     7 | kept    |       | 
+ of an owner on the new profile                                                                   |   1 | P1      | Queued   |                            |        0 |     0 | new job | true  | this start
+ of an owner on the new profile                                                                   |   1 | P2      | Complete |                            |        1 |     7 | kept    |       | 
+ published at its head                                                                            |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+ published at its head                                                                            |   1 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | true  | this start
+ published at its head, a retry of its job failed                                                 |   1 | P1      | Failed   | model-http                 |        5 |     7 | another | true  | 6 d 00:00:00
+ published at its head, a retry of its job failed                                                 |   1 | P2      | Failed   | embedding-space-superseded |        0 |     1 | new job | true  | this start
+ published under another annotation identity, no job under the target                             |   1 | P0      | Complete |                            |        1 |     7 | kept    |       | 
+ published under the earlier profile, a superseded job of the new one                             |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+ published under the earlier profile, a superseded job of the new one                             |   1 | P2      | Failed   | embedding-space-superseded |        0 |     9 | another | true  | this start
+ published under the new profile at its head                                                      |   1 | P1      | Queued   |                            |        0 |     8 | another | true  | this start
+ published under the new profile at its head                                                      |   1 | P2      | Complete |                            |        1 |     7 | kept    |       | 
+ purged                                                                                           |   1 | P1      | Queued   |                            |        0 |     7 | kept    | false | 0 d 00:01:00
+ rebuilt under another annotation identity, then switched back: the job under the target complete |   1 | P0      | Complete |                            |        1 |     7 | kept    |       | 
+ rebuilt under another annotation identity, then switched back: the job under the target complete |   1 | P1      | Complete |                            |        1 |     7 | kept    |       | 
+(30 rows)
 
  id | profile | earlier_profiles | owners | jobs_ended | jobs_queued | failures_carried | runs_continued | chains_dropped 
 ----+---------+------------------+--------+------------+-------------+------------------+----------------+----------------

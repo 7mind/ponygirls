@@ -20,10 +20,12 @@ SELECT count(*) AS sources_locked FROM (SELECT s.id FROM ch_sources s JOIN x_mov
 --    `ended`: every unfinished job of another profile ends and is given another run; its unfinished annotation
 --      chains (`chains`) and their markers go, as Jobs.supersede deletes them (Database.scala:198-199).
 --    `closed`: every job of another profile that had failed at its source's head is given another run.
---    `made`: each head of `heads` gets its job under the new profile. Queued in the place of an unfinished one (its
---      waiting time and class), of a Complete one (bulk, from now) and of a Failed one whose head revision is
---      published (bulk, from now: every window of that job takes a published decision or fails, U7.R13);
---      Failed, with the same code, in the place of any other Failed one.
+--    `made`: a head of `heads` gets its job under the new profile by U7.R5's table. Queued in the place of an
+--      unfinished one (its waiting time and class). Where the head revision is published under a profile of the
+--      same annotation identity: Queued in the place of a Complete one and of a Failed one (bulk, from now: every
+--      window of that job takes a published decision or fails, U7.R13). Where it is not: Failed, with the same
+--      code, in the place of a Failed one, and NO job in the place of a Complete one (nothing of this annotation
+--      identity is published there to embed again, and nothing is pending).
 --    `continued`: the run of each such job that stands in the place of an unfinished or failed one continues the
 --      run that job had (U7.R30).
 --    The last part records the retargeting (U7.R8).
@@ -57,7 +59,7 @@ made AS (
     CASE WHEN h.state='Failed' AND NOT h.head_published THEN h.failure_stage END,
     CASE WHEN h.state IN('Queued','Running') THEN coalesce(h.waiting_since,now()) ELSE now() END,
     CASE WHEN h.state IN('Queued','Running') THEN coalesce(h.bulk,false) ELSE true END
-  FROM heads h
+  FROM heads h WHERE NOT (h.state='Complete' AND NOT h.head_published)
   ON CONFLICT(session_id,revision,profile) DO UPDATE SET state=excluded.state,attempts=excluded.attempts,fence=ch_jobs.fence+1,run_id=gen_random_uuid(),
     lease_until=NULL,transient_failures=0,transient_range=NULL,error=excluded.error,failure_stage=excluded.failure_stage,completed_windows=0,total_windows=NULL,
     waiting_since=excluded.waiting_since,bulk=excluded.bulk

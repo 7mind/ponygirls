@@ -19,7 +19,8 @@ CREATE TEMP TABLE x_s(name text,owner text,head integer,tombstone boolean) ON CO
 INSERT INTO x_s VALUES
   ('published at its head','a',1,false),('published at its head, a retry of its job failed','a',1,false),('head ahead, its job queued as fresh work','a',2,false),('head ahead, its job running under a lease','a',2,false),
   ('head ahead, its job failed','a',2,false),('never published, its job queued','a',1,false),('never published, its job held','a',1,false),
-  ('published under another annotation identity, no job under the target','a',1,false),('purged','a',1,true),
+  ('published under another annotation identity, no job under the target','a',1,false),
+  ('rebuilt under another annotation identity, then switched back: the job under the target complete','a',1,false),('purged','a',1,true),
   ('published under the new profile at its head','a',1,false),('published under the earlier profile, a superseded job of the new one','a',1,false),
   ('member of a rebuild that has not reached it','a',1,false),('of an owner on another annotation identity','x',1,false),
   ('of an owner on the new profile','d',1,false);
@@ -28,6 +29,7 @@ INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT x_id(name),r,'{}':
 CREATE TEMP TABLE x_g(name text,revision integer,profile text) ON COMMIT DROP;
 INSERT INTO x_g VALUES ('published at its head',1,'P1'),('published at its head, a retry of its job failed',1,'P1'),('head ahead, its job queued as fresh work',1,'P1'),('head ahead, its job running under a lease',1,'P1'),
   ('head ahead, its job failed',1,'P1'),('published under another annotation identity, no job under the target',1,'P0'),
+  ('rebuilt under another annotation identity, then switched back: the job under the target complete',1,'P0'),
   ('published under the new profile at its head',1,'P2'),('published under the earlier profile, a superseded job of the new one',1,'P1'),
   ('member of a rebuild that has not reached it',1,'P1'),('of an owner on another annotation identity',1,'PX'),('of an owner on the new profile',1,'P2');
 INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,run_id,lineage,lineage_version)
@@ -44,6 +46,8 @@ INSERT INTO x_j VALUES
   ('never published, its job queued',1,'P1','Queued',NULL,NULL,'10 seconds',false),
   ('never published, its job held',1,'P1','Queued','database-transient','10 minutes','1 hour',false),
   ('published under another annotation identity, no job under the target',1,'P0','Complete',NULL,NULL,NULL,NULL),
+  ('rebuilt under another annotation identity, then switched back: the job under the target complete',1,'P1','Complete',NULL,NULL,NULL,NULL),
+  ('rebuilt under another annotation identity, then switched back: the job under the target complete',1,'P0','Complete',NULL,NULL,NULL,NULL),
   ('purged',1,'P1','Queued',NULL,NULL,'1 minute',false),
   ('published under the new profile at its head',1,'P2','Complete',NULL,NULL,NULL,NULL),('published under the new profile at its head',1,'P1','Failed','embedding-space-superseded',NULL,NULL,true),
   ('published under the earlier profile, a superseded job of the new one',1,'P1','Complete',NULL,NULL,NULL,NULL),

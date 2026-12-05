@@ -19,7 +19,12 @@
 --            head's job is running and holds windows 2 and 3.
 --  `cut`     published at revision 1 (windows 0..1) by decisions without a content key; at revision 2 the last
 --            published window kept its input. The head's job failed after it had decided that window again (as
---            every release before U7 does for a decision without a content key) and window 2 after it.
+--            every release before U7 does for a decision without a content key) and window 2 after it. Its
+--            decision of window 2 was made for the passage that its own decision of window 1 carries: another
+--            input than the one a job has that takes the published decision of window 1.
+--  `retry`   published at its head (revision 1, windows 0..1). The owner retried the Complete job, which gave it
+--            another run (Database.scala:217); that run decided both windows again, with other results, and
+--            failed. (An interrupted rebuild's member is the same state.)
 --  `v1`      published at revision 1 by decisions whose input hashes hold another profile id than the job has
 --            (4.9). The head's job failed after it had decided every window under today's profile id.
 --  `v1 only` the same publication at its head, and nothing else.
@@ -56,8 +61,8 @@ INSERT INTO ch_index_profiles(profile,embedding_space,policy,descriptor) VALUES
   ('PX',x_hex('space-1'),'ContextAwareProblemsV1','["index-profile-descriptor-v2",["other","ar","p","65536"],"k"]');
 INSERT INTO ch_owner_targets(owner,profile,epoch) VALUES('a','P1',1);
 CREATE TABLE x_names(id uuid PRIMARY KEY,name text);
-INSERT INTO x_names SELECT x_id(n),n FROM unnest(ARRAY['ref','other','mid','app','cut','v1','v1 only','moved']) n;
-INSERT INTO ch_sources(id,owner,source_key,revision) SELECT id,'a',name,CASE WHEN name IN('other','v1 only') THEN 1 WHEN name='moved' THEN 3 ELSE 2 END FROM x_names;
+INSERT INTO x_names SELECT x_id(n),n FROM unnest(ARRAY['ref','other','mid','app','cut','v1','v1 only','moved','retry']) n;
+INSERT INTO ch_sources(id,owner,source_key,revision) SELECT id,'a',name,CASE WHEN name IN('other','v1 only','retry') THEN 1 WHEN name='moved' THEN 3 ELSE 2 END FROM x_names;
 INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT s.id,r,jsonb_build_object('digest',s.source_key||' '||r) FROM ch_sources s CROSS JOIN LATERAL generate_series(1,s.revision) r;
 -- The jobs: 'j <source> <revision> <profile>', each with the run 'r <source> <revision> <profile>'.
 CREATE TEMP TABLE x_j(name text,revision integer,profile text,state text,error text,stage text,attempts integer) ON COMMIT DROP;
@@ -69,13 +74,14 @@ INSERT INTO x_j VALUES
   ('cut',1,'P1','Complete',NULL,NULL,1),('cut',2,'P1','Failed','model-http','Embedding',5),
   ('v1',1,'P1','Complete',NULL,NULL,1),('v1',2,'P1','Failed','model-http','Embedding',5),
   ('v1 only',1,'P1','Complete',NULL,NULL,1),
-  ('moved',1,'P1','Complete',NULL,NULL,1),('moved',2,'P1','Failed','superseded-revision',NULL,1),('moved',3,'P1','Queued',NULL,NULL,0);
+  ('moved',1,'P1','Complete',NULL,NULL,1),('moved',2,'P1','Failed','superseded-revision',NULL,1),('moved',3,'P1','Queued',NULL,NULL,0),
+  ('retry',1,'P1','Failed','model-http','Embedding',5);
 INSERT INTO ch_jobs(id,session_id,revision,profile,state,error,failure_stage,attempts,run_id,waiting_since,bulk,fence)
   SELECT x_id('j '||name||' '||revision||' '||profile),x_id(name),revision,profile,state,error,stage,attempts,x_id('r '||name||' '||revision||' '||profile),
     timestamptz '2026-12-05 08:00:00+00',false,3 FROM x_j;
 -- The published generations: roots, each with its cut (the index of its last window).
 CREATE TEMP TABLE x_g(name text,revision integer,last_window integer) ON COMMIT DROP;
-INSERT INTO x_g VALUES ('ref',2,4),('other',1,4),('app',1,2),('cut',1,1),('v1',1,1),('v1 only',1,1),('moved',1,1);
+INSERT INTO x_g VALUES ('ref',2,4),('other',1,4),('app',1,2),('cut',1,1),('v1',1,1),('v1 only',1,1),('moved',1,1),('retry',1,1);
 INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,run_id,lineage,lineage_version)
   SELECT x_id('g '||name),x_id(name),revision,'P1','ContextAwareProblems',x_id('r '||name||' '||revision||' P1'),x_id('g '||name),0 FROM x_g;
 INSERT INTO ch_generation_lineage(generation,parent,last_window,cut,pieces) SELECT x_id('g '||name),NULL,last_window,'{}',10 FROM x_g;
@@ -100,11 +106,15 @@ SELECT x_decide('j app 1 P1','r app 1 P1',0,'a0',true),x_decide('j app 1 P1','r 
 SELECT x_decide('j app 2 P1','r app 2 P1',2,'a2',true),x_decide('j app 2 P1','r app 2 P1',3,'a3',true);
 -- cut
 SELECT x_decide('j cut 1 P1','r cut 1 P1',0,'c0',false),x_decide('j cut 1 P1','r cut 1 P1',1,'c1',false);
-SELECT x_decide('j cut 2 P1','r cut 2 P1',1,'c1',true),x_decide('j cut 2 P1','r cut 2 P1',2,'c2',true);
+SELECT x_decide('j cut 2 P1','r cut 2 P1',1,'c1',true),x_decide('j cut 2 P1','r cut 2 P1',2,'c2 after the ended run''s decision of window 1',true);
 -- v1, v1 only
 SELECT x_decide('j v1 1 P1','r v1 1 P1',0,'v0',false,'P1 as model identity v1 named it'),x_decide('j v1 1 P1','r v1 1 P1',1,'v1',false,'P1 as model identity v1 named it');
 SELECT x_decide('j v1 2 P1','r v1 2 P1',0,'v0',true),x_decide('j v1 2 P1','r v1 2 P1',1,'v1',true),x_decide('j v1 2 P1','r v1 2 P1',2,'v2',true);
 SELECT x_decide('j v1 only 1 P1','r v1 only 1 P1',0,'w0',false,'P1 as model identity v1 named it'),x_decide('j v1 only 1 P1','r v1 only 1 P1',1,'w1',false,'P1 as model identity v1 named it');
+-- retry: the generation's run is 'r retry 1 P1'; the job's run since the retry is 'r retry 1 P1 retried'.
+UPDATE ch_jobs SET run_id=x_id('r retry 1 P1 retried') WHERE id=x_id('j retry 1 P1');
+SELECT x_decide('j retry 1 P1','r retry 1 P1',0,'t0',true),x_decide('j retry 1 P1','r retry 1 P1',1,'t1',true);
+SELECT x_decide('j retry 1 P1','r retry 1 P1 retried',0,'t0',true),x_decide('j retry 1 P1','r retry 1 P1 retried',1,'t1',true);
 -- moved
 SELECT x_decide('j moved 1 P1','r moved 1 P1',0,'h0',true),x_decide('j moved 1 P1','r moved 1 P1',1,'h1 as it was at revision 1',true);
 SELECT x_decide('j moved 2 P1','r moved 2 P1',1,'h1',true),x_decide('j moved 2 P1','r moved 2 P1',2,'h2',true);
@@ -112,13 +122,16 @@ SELECT x_decide('j moved 2 P1','r moved 2 P1',1,'h1',true),x_decide('j moved 2 P
 -- An unfinished chain of annotation answers of the running job of `mid`, at the window it was deciding.
 INSERT INTO ch_annotation_partials(job_id,run_id,retry_epoch,window_ordinal,profile,content_hash,input_hash,attempt,window_fragments,covered_fragments,continuations,stops,chain_id,format,kept,kept_hash)
   VALUES(x_id('j mid 2 P1'),x_id('r mid 2 P1'),0,4,'P1',x_hex('c'),x_hex('i'),1,8,3,1,ARRAY[3],x_id('chain'),'f','[]',x_hex('k'));
--- The inputs that a job of the head revision has, window by window, and whether the window is expected (U7.R13:
--- every fragment is of a message of the published revision).
+-- The inputs that a job of the head revision has, window by window, and whether the window is of published content
+-- (U7.R13: the revision continues the published one and every fragment is of a message of the published revision;
+-- for a job of another space such a window is expected). A job takes the published decisions for published content
+-- (U7.R11), so the input of a window beyond it is the one that those decisions carry.
 CREATE TABLE x_inputs(name text,w integer,input text,expected boolean,PRIMARY KEY(name,w));
 INSERT INTO x_inputs VALUES ('ref',0,'x0',true),('ref',1,'x1',true),('ref',2,'x2',true),('ref',3,'x3',true),('ref',4,'x4',true),
   ('mid',0,'m0',false),('mid',1,'m1',false),('mid',2,'m2',false),('mid',3,'m3',false),('mid',4,'m4',false),
   ('app',0,'a0',true),('app',1,'a1',true),('app',2,'a2',false),('app',3,'a3',false),('app',4,'a4',false),
-  ('cut',0,'c0',true),('cut',1,'c1',true),('cut',2,'c2',false),
+  ('cut',0,'c0',true),('cut',1,'c1',true),('cut',2,'c2 after the published decision of window 1',false),
+  ('retry',0,'t0',true),('retry',1,'t1',true),
   ('v1',0,'v0',true),('v1',1,'v1',true),('v1',2,'v2',false),
   ('v1 only',0,'w0',true),('v1 only',1,'w1',true),
   ('moved',0,'h0',true),('moved',1,'h1',false),('moved',2,'h2',false),('moved',3,'h3',false);

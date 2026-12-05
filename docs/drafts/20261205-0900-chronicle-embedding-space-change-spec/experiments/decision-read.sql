@@ -1,5 +1,7 @@
 -- The read of a window's decision (U7.R10, U7.R11, U7.R30) in reference form over the stand-in hashes of
--- fixture-unpublished.sql. Three functions and one statement.
+-- fixture-unpublished.sql. Three functions and one statement. Every job that the fixture walks is a job of
+-- another space or of a source that is not published, so the statement asks the published decision at every
+-- window; the narrower rule of U7.R11 for a job of the published generation's own profile is not exercised.
 -- x_verified: a stored decision is verified for an input and a claim when its job is of the claim's session and of a
 --   registered profile of the claim's policy and descriptor, and its stored input hash is the one recomputed for the
 --   run that holds it: that run, its job's profile, its job's revision's binding and digest, and the input.
@@ -38,40 +40,45 @@ RETURNS TABLE(how text,named_job uuid,named_run uuid,named_window integer,value 
     AND (k.job_id,k.run_id)<>($4,$5) AND (j.profile=$3 OR x_verified(k,$1,$2,$3))
   ORDER BY j.revision DESC,k.job_id,k.run_id,k.window_ordinal,k.part LIMIT 1 $$;
 -- The statement: for the job of the head of source :source under profile :profile, window by window (x_inputs):
---   the runs that its run continues, nearest first (ch_run_continuations); the version of the published lineage
---   that governs the window; and the first source that holds a decision for the window's input, in the order of
---   U7.R11: below the published generation's last window the published decision, then a continued run's; from
---   that window on a continued run's, then the published one; for a window that is not expected then the content
---   key, and the annotation model; an expected window without a decision fails the job.
+--   the first source that holds a decision for the window's input, in the order of U7.R11:
+--   1. the published decision: the decision that the run of the governing version of the published lineage holds;
+--   2. only for a window that is not of published content: the decision that a run this run continues holds, the
+--      nearest first. The runs are those of ch_run_continuations from the job's own run on, each followed once
+--      (U7.R30: nothing else stops the walk; every decision is checked by x_verified, whoever names it);
+--   3. only for such a window: the lookup by content key.
+--   A window of published content without a published decision fails the job; any other window without a decision
+--   goes to the annotation model. (The run's own accepted work, which comes before all of these, is empty here:
+--   the job has not run.)
 -- psql variables: source (a name of x_names), profile.
 WITH RECURSIVE claim AS (
-  SELECT j.id AS job,j.run_id AS run,j.session_id,j.profile,g.id AS published,g.lineage,g.lineage_version,l.last_window
+  SELECT j.id AS job,j.run_id AS run,j.session_id,j.profile,g.id AS published,g.lineage,g.lineage_version
   FROM ch_sources s JOIN ch_jobs j ON j.session_id=s.id AND j.revision=s.revision AND j.profile=:'profile'
-    LEFT JOIN ch_generations g ON g.id=s.published LEFT JOIN ch_generation_lineage l ON l.generation=g.id
+    LEFT JOIN ch_generations g ON g.id=s.published
   WHERE s.id=x_id(:'source')),
 continued(depth,job,run) AS (
   SELECT 1,c.ended_job,c.ended_run FROM claim JOIN ch_run_continuations c ON c.job_id=claim.job AND c.run_id=claim.run
-  UNION
-  SELECT p.depth+1,c.ended_job,c.ended_run FROM continued p JOIN ch_run_continuations c ON c.job_id=p.job AND c.run_id=p.run WHERE p.depth<16),
+  UNION ALL
+  SELECT p.depth+1,c.ended_job,c.ended_run FROM continued p JOIN ch_run_continuations c ON c.job_id=p.job AND c.run_id=p.run)
+  CYCLE job,run SET followed_before USING followed,
 chain AS (
   SELECT coalesce(g.lineage_version,0) AS version,CASE WHEN l.parent IS NULL THEN 0 ELSE pl.last_window END AS first_window,j.id AS job,g.run_id AS run
   FROM claim p JOIN ch_generations g ON g.id=p.published OR (p.lineage_version IS NOT NULL AND g.lineage=p.lineage AND g.lineage_version<=p.lineage_version)
     LEFT JOIN ch_generation_lineage l ON l.generation=g.id LEFT JOIN ch_generation_lineage pl ON pl.generation=l.parent
     LEFT JOIN ch_jobs j ON j.session_id=g.session_id AND j.revision=g.revision AND j.profile=g.profile)
-SELECT i.w AS window,i.input,i.expected,
-  coalesce(taken.source||', '||taken.how||' of '||n.name||' revision '||tj.revision||' '||tj.profile||CASE WHEN tr.job IS NULL OR tr.run_id<>taken.named_run THEN ' (not the run its job began the fixture with)' ELSE '' END,
+SELECT i.w AS window,i.input,i.expected AS published_content,
+  coalesce(taken.source||', '||taken.how||' of '||n.name||' revision '||tj.revision||' '||tj.profile,
     CASE WHEN i.expected THEN 'UNMATCHED: the job fails annotation-decision-unmatched' ELSE 'nothing: the annotation model decides' END) AS taken,
   coalesce(taken.value,'') AS decision
 FROM claim CROSS JOIN LATERAL (SELECT * FROM x_inputs WHERE name=:'source') i
   LEFT JOIN LATERAL (
     SELECT x.* FROM (
-      SELECT CASE WHEN claim.last_window IS NULL OR i.w<claim.last_window THEN 2 ELSE 1 END AS place,c.depth,'the run it continues'||CASE WHEN c.depth>1 THEN ', '||c.depth||' back' ELSE '' END AS source,h.*
-      FROM continued c JOIN ch_jobs cj ON cj.id=c.job AND cj.session_id=claim.session_id CROSS JOIN LATERAL x_held(c.job,c.run,i.w,i.input,claim.session_id,claim.profile) h
-      UNION ALL
-      SELECT CASE WHEN claim.last_window IS NULL OR i.w<claim.last_window THEN 1 ELSE 2 END,0,'published, version '||g.version,h.*
+      SELECT 1 AS place,0 AS depth,'published, version '||g.version AS source,h.*
       FROM (SELECT * FROM chain c WHERE c.first_window<=i.w ORDER BY c.version DESC LIMIT 1) g CROSS JOIN LATERAL x_held(g.job,g.run,i.w,i.input,claim.session_id,claim.profile) h
+      UNION ALL
+      SELECT 2,c.depth,'the run it continues'||CASE WHEN c.depth>1 THEN ', '||c.depth||' back' ELSE '' END,h.*
+      FROM continued c CROSS JOIN LATERAL x_held(c.job,c.run,i.w,i.input,claim.session_id,claim.profile) h WHERE NOT c.followed_before AND NOT i.expected
       UNION ALL
       SELECT 3,0,'another run',h.* FROM x_by_content(i.input,claim.session_id,claim.profile,claim.job,claim.run) h WHERE NOT i.expected) x
     ORDER BY x.place,x.depth LIMIT 1) taken ON true
-  LEFT JOIN ch_jobs tj ON tj.id=taken.named_job LEFT JOIN x_names n ON n.id=tj.session_id LEFT JOIN x_runs tr ON tr.job=taken.named_job
+  LEFT JOIN ch_jobs tj ON tj.id=taken.named_job LEFT JOIN x_names n ON n.id=tj.session_id
 ORDER BY i.w;
