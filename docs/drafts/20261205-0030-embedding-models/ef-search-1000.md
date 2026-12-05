@@ -81,7 +81,7 @@ tightest; a browser's search has the pool's (30 s, `chronicle/config.example.jso
 
 ## 3. What was run
 
-2026-12-05, 15:23 to 19:10 UTC, on the benchmark's host (128 cores, shared; load average 20 to 150 meanwhile).
+2026-12-05, 15:23 to 19:10 UTC, on the benchmark's host (128 cores, shared; load average 20 to 230 meanwhile).
 Aggregates only: no query, no piece, no id, no project's name. The answers, the plans' figures and the logs are
 private, in the benchmark's data directory under `index/ao5/` and `logs/ao5*`; the scripts are
 `scripts/embedding-benchmark/ef_search_rules.py`, `ef_search_bench.py`, `ef_search_measure.py` beside B2's, which
