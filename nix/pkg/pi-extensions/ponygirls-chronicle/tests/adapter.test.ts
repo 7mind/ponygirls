@@ -177,14 +177,34 @@ test("the end of the session ends every run under way and starts none that waite
   assert.equal((await collector.summary(fake.directory)).kind, "summary");
 });
 
-test("an answer longer than the bound is refused", async (t) => {
+/** The first `count` lines the fake program floods with: 64 bytes each. */
+const flooded = (count: number): string => Array.from({ length: count }, (_, index) => `${String(index).padStart(8, "0")} ${"x".repeat(54)}\n`).join("");
+
+test("a summary or a control's answer longer than the bound is refused", async (t) => {
   const limitBytes = 4096;
   const { fake } = world(t, { mode: "flood", floodBytes: 3 * limitBytes });
   const collector = new ProgramCollector({ program: fake.program, timeoutMs: ANSWER_TIMEOUT_MS, limitBytes });
   assert.deepEqual(await collector.summary(fake.directory), { kind: "failed", reason: "the answer is longer than 4 KiB" });
-  assert.deepEqual(await collector.statusText(), { kind: "failed", reason: "the answer is longer than 4 KiB" });
-  fake.set({ floodBytes: limitBytes });
-  assert.deepEqual(await collector.statusText(), { kind: "text", text: "x".repeat(limitBytes) }, "an answer of exactly the bound is taken");
+  assert.deepEqual(await collector.pause(), { kind: "failed", reason: "the answer is longer than 4 KiB" });
+});
+
+// The complete status grows with the collector's history: over the bound it is still worth showing.
+test("a complete status longer than the bound is cut at the last whole line within it and says so; the program is ended there", async (t) => {
+  // Sixty-four whole lines and half of the next fit the bound.
+  const limitBytes = 4096 + 32;
+  const { fake } = world(t, { mode: "pour", floodBytes: 3 * 4096 });
+  fake.set({ pidFile: fake.pidPath });
+  const collector = new ProgramCollector({ program: fake.program, timeoutMs: ANSWER_TIMEOUT_MS, limitBytes });
+  assert.deepEqual(await collector.statusText(), { kind: "text", text: `${flooded(64)}(cut at 4 KiB; chronicle-collector --status prints all of it)\n` });
+  const pid = fake.pid();
+  assert.ok(pid !== null);
+  await until(() => !exists(pid), "the end of the program that printed on");
+
+  fake.set({ mode: "flood", floodBytes: 4096 });
+  const whole = new ProgramCollector({ program: fake.program, timeoutMs: ANSWER_TIMEOUT_MS, limitBytes: 4096 });
+  assert.deepEqual(await whole.statusText(), { kind: "text", text: flooded(64) }, "an answer of exactly the bound is whole");
+  const narrow = new ProgramCollector({ program: fake.program, timeoutMs: ANSWER_TIMEOUT_MS, limitBytes: 32 });
+  assert.deepEqual(await narrow.statusText(), { kind: "text", text: "(cut at 32 B; chronicle-collector --status prints all of it)\n" }, "no whole line fits the bound");
 });
 
 test("a program that is not there is absent, for every command, and nothing is thrown", async (t) => {

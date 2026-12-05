@@ -104,7 +104,10 @@ reads none of the collector's files.
 | exclude, include | `--exclude PROJECT --json`, `--unexclude PROJECT --json` |
 
 - Every run is asynchronous and bounded: it is ended after 15 s or when it
-  prints more than 1 MiB, and that reading fails with the reason.
+  prints more than 1 MiB, and that reading fails with the reason. The complete
+  status is the exception: over 1 MiB it is shown up to its last whole line
+  within the bound, and its last line says that it was cut and that
+  `chronicle-collector --status` prints all of it.
 - Readings run one process at a time. While one is under way at most one more
   waits behind it, for the summary and for the complete status each: whatever
   asks meanwhile shares that one, so a slow collector is not sent a queue of
