@@ -5,7 +5,6 @@ import chronicle.api.*
 import io.circe.Json
 import java.util.UUID
 import scala.concurrent.duration.*
-import ProblemPassages.{Decision,Part,Point}
 import UnmatchedDecision.{Held,Matched}
 
 /** What the cases of a window's decision share (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md,
@@ -45,15 +44,21 @@ object PublishedDecisionCases extends munit.Assertions {
   /** The inputs of the windows of a revision of `values`, in their order, as phase W builds them: each window's source
     * and the passage that the decisions of the windows before carry into it. The decisions are the ones that
     * WindowReuseFixtures.Annotator gives under `label`. */
-  def inputs(values: List[Message],label: String): Vector[(ProblemPassages.Window,Json)] = {
-    val (source,annotator)=(ProblemPassages.Source(values),new Annotator(label))
-    Iterator.unfold(ProblemPassages.State.start(UUID.randomUUID(),UUID.randomUUID())) { state =>
+  def inputs(values: List[Message],label: String): Vector[(ProblemPassages.Window,Json)] = inputs(values,_ => label)
+  /** The same, where the decision of the window at each index is the one given under the label that `labels` names
+    * for it. */
+  def inputs(values: List[Message],labels: Int => String): Vector[(ProblemPassages.Window,Json)] = {
+    val (source,annotator)=(ProblemPassages.Source(values),new Annotator(""))
+    Iterator.unfold((ProblemPassages.State.start(UUID.randomUUID(),UUID.randomUUID()),0)) { (state,index) =>
       source.next(state.nextSource).map { window =>
+        annotator.label=labels(index)
         val decision=annotator.annotate("a",window,state.carry).unsafeRunSync()
-        ((window,Json.arr(window.sourceJson,state.carry.map(ProblemPassages.carryJson).getOrElse(Json.Null))),ProblemPassages.accept(state,window,decision).state)
+        ((window,Json.arr(window.sourceJson,state.carry.map(ProblemPassages.carryJson).getOrElse(Json.Null))),(ProblemPassages.accept(state,window,decision).state,index+1))
       }
     }.toVector
   }
+  /** The decision that WindowReuseFixtures.Annotator gives a window under `label`, as a run stores it. */
+  def decisionOf(window: ProblemPassages.Window,label: String): Json = CheckpointJson.decision(new Annotator(label).annotate("a",window,None).unsafeRunSync())
   /** The summary of the one passage that a decision of WindowReuseFixtures.Annotator opens. */
   def summary(window: ProblemPassages.Window,carried: Boolean,decision: Json): String = ProblemPassages.decode(window,carried,decision).parts.head.summary
   /** A session of owner `a` that a worker published as a lineage of three versions, each an append: `jobs` are the
@@ -75,7 +80,7 @@ object PublishedDecisionCases extends munit.Assertions {
     val second=appended(138,1)
     val early=ArchiveStateFixtures.claim(s,"a",lease)
     val (window,unchanged)=inputs(messages(0,138),"goal").head
-    s.archive.checkpoint(early,IndexCheckpoints.annotation(early,0,unchanged),CheckpointJson.decision(Decision(Vector(Part(Point(0,0),window.terminal,false,"another s0",List("another"))))))
+    s.archive.checkpoint(early,IndexCheckpoints.annotation(early,0,unchanged),decisionOf(window,"another"))
     s.advance((lease+1).seconds)
     assertEquals(decided,1)
     val third=appended(202,2)
@@ -133,18 +138,20 @@ abstract class PublishedDecisionContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(x.indices.map(window => changed.archive.checkpoint(taken,annotation(taken,window,x(window)))).toList,x.indices.map(window => Some(value(s"published $window"))).toList)
   }}
 
-  test("N1, N2, N4 to N6, N9, N26, N27: an expected window takes nothing but the published decision that is verified for its input, and answers what stood in its place; a window that is not expected takes by content hash a decision of the session's jobs under the profiles of its annotation identity, of another profile only when it is verified") { store { s =>
+  test("N1, N2, N4 to N6, N9, N26: an expected window takes nothing but the published decision that is verified for its input, and answers what stood in its place, also where a run of a generation that the published one replaced holds a decision for the input; a window that is not expected takes by content hash a decision of the session's jobs under the profiles of its annotation identity, of another profile only when it is verified") { store { s =>
     val session=new Session; val x=Vector.tabulate(10)(window => input(s"source $window","carry")); val another=input("another source","carry")
     def content(label: String): Option[String] = Some(IndexCheckpoints.hash(Json.fromString(label)))
     val next=space(s.config,"space-2")
-    // The first revision's job, which the second supersedes: decisions that a reference names, or that a content hash
-    // finds.
+    // The first revision's job, whose generation the second revision's publication replaces: a run of the source
+    // that is not of the published lineage. Its decisions are what a reference names, or what a content hash finds.
     val a=session.next(s)
     s.archive.checkpoint(a,plain(a,2,x(2)).copy(contentHash=content("window 2")),value("A2"))
     s.archive.checkpoint(a,plain(a,3,another).copy(contentHash=content("window 3")),value("A3"))
     s.archive.checkpoint(a,annotation(a,4,x(4)),value("A4"))
     s.archive.checkpoint(a,plain(a,8,x(8)).copy(contentHash=Some(IndexCheckpoints.content(next.profile,x(8)))),value("A8"))
     s.archive.checkpoint(a,annotation(a,9,x(9)),value("A9"))
+    s.storePublication(a,Nil)
+    val replaced=published(s,session.id)
     // Another source with the same text at the same position.
     s.archive.ingest("b",Fixtures.snapshot()); val b=claim(s,"b",lease)
     s.archive.checkpoint(b,annotation(b,7,x(7)),value("B7"))
@@ -165,6 +172,7 @@ abstract class PublishedDecisionContract(adapter: StoreAdapter) extends munit.Fu
     val changed=s.under(next); val taken=claim(changed,"a",lease)
     assertEquals((taken.sessionId,taken.revision,changed.continuations.get((taken.jobId,taken.runId))),(session.id,q.revision,None))
     val generation=published(changed,session.id)
+    assert(generation!=replaced)
     assertEquals(changed.archive.publishedContent(taken),Some(PublishedContent(generation,q.revision,q.messages.count)))
     def ask(window: Int,published: Boolean): WindowDecision = changed.archive.windowDecision(taken,annotation(taken,window,x(window)),published)
     val expected=Map(0->unmatched(generation,Held.Own,Matched.Nothing,true),1->unmatched(generation,Held.Own,Matched.Nothing,true),2->unmatched(generation,Held.Reference,Matched.Nothing,true),
@@ -177,8 +185,8 @@ abstract class PublishedDecisionContract(adapter: StoreAdapter) extends munit.Fu
     // hash that the input has under another profile than its job's (8).
     assertEquals(List(0,1,2,3,6,7,8).map(window => window->ask(window,false)),List(0,1,2,3,6,7,8).map(_->WindowDecision.Undecided),"windows that are not expected")
     assertEquals(changed.references(taken.jobId),Map.empty[(IndexingStage,Int,Int),(UUID,Int,Int)])
-    // By content hash: a decision of the superseded job of the earlier profile (4); and (9) the published run's
-    // candidate, which is not verified, is passed over for the next one.
+    // By content hash: a decision of the earlier revision's job under the earlier profile (4); and (9) the published
+    // run's candidate, which is not verified, is passed over for the next one.
     assertEquals(ask(4,false),WindowDecision.Reused(value("A4")))
     assertEquals(ask(9,false),WindowDecision.Reused(value("A9")))
     assertEquals(ask(5,true),WindowDecision.Reused(value("Q5")))
@@ -186,10 +194,10 @@ abstract class PublishedDecisionContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(List(4,5,9).map(window => ask(window,true)),List("A4","Q5","A9").map(label => WindowDecision.Accepted(value(label))))
   }}
 
-  test("N23, N25, N29, U7.R11's order: published content keeps its published decisions where a run that the job continues, or a superseded job under a content hash, holds another for the same input, and fails where the published one is not verified; a window that is not of published content takes the continued run's decision before the content hash's, the decision itself where that run held a reference, and the content hash's where the continued run's is of another input; a rebuild's run takes none of them") { store { s =>
-    val session=new Session; val x=Vector.tabulate(7)(window => input(s"source $window","carry")); val another=input("another source","carry")
+  test("N23, N25, N27, N29, U7.R11's order: published content keeps its published decisions where a run that the job continues, or a superseded job under a content hash, holds another for the same input, and fails where the published one is not verified or is not there; a window that is not of published content takes the continued run's decision before the content hash's, the decision itself where that run held a reference, and the content hash's where the continued run's is of another input; a rebuild's run takes none of them") { store { s =>
+    val session=new Session; val x=Vector.tabulate(8)(window => input(s"source $window","carry")); val another=input("another source","carry")
     // Revision 1 is published: window 0 under a content hash, window 1 for another input, window 2 without a content
-    // hash.
+    // hash, and nothing at window 7.
     val first=session.next(s)
     s.archive.checkpoint(first,annotation(first,0,x(0)),value("published 0"))
     s.archive.checkpoint(first,annotation(first,1,another),value("published 1"))
@@ -197,7 +205,7 @@ abstract class PublishedDecisionContract(adapter: StoreAdapter) extends munit.Fu
     s.storePublication(first,Nil)
     // Revision 2's job, superseded: decisions under a content hash.
     val superseded=session.next(s)
-    List(2,3,4,5).foreach(window => s.archive.checkpoint(superseded,annotation(superseded,window,x(window)),value(s"superseded $window")))
+    List(2,3,4,5,7).foreach(window => s.archive.checkpoint(superseded,annotation(superseded,window,x(window)),value(s"superseded $window")))
     // Revision 3's job is unfinished when the embedding space changes: decisions without a content hash, one for
     // another input, and a reference.
     val unfinished=session.next(s)
@@ -208,9 +216,10 @@ abstract class PublishedDecisionContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(changed.continuations.get((taken.jobId,taken.runId)),Some((unfinished.jobId,unfinished.runId)))
     val generation=published(changed,session.id)
     def ask(of: Claim,window: Int,published: Boolean): WindowDecision = changed.archive.windowDecision(of,annotation(of,window,x(window)),published)
-    // Windows 0 to 2 are of published content, the others are not.
-    assertEquals((0 to 6).map(window => window->ask(taken,window,window<3)).toList,List(0->WindowDecision.Reused(value("published 0")),1->unmatched(generation,Held.Own,Matched.Nothing,true),
-      2->WindowDecision.Reused(value("published 2")),3->WindowDecision.Reused(value("superseded 3")),4->WindowDecision.Reused(value("continued 4")),5->WindowDecision.Reused(value("superseded 5")),6->WindowDecision.Undecided))
+    // Windows 0 to 2 and 7 are of published content, the others are not.
+    assertEquals(x.indices.map(window => window->ask(taken,window,window<3 || window==7)).toList,List(0->WindowDecision.Reused(value("published 0")),1->unmatched(generation,Held.Own,Matched.Nothing,true),
+      2->WindowDecision.Reused(value("published 2")),3->WindowDecision.Reused(value("superseded 3")),4->WindowDecision.Reused(value("continued 4")),5->WindowDecision.Reused(value("superseded 5")),6->WindowDecision.Undecided,
+      7->unmatched(generation,Held.Nothing,Matched.Nothing,false)))
     assertEquals(changed.references(taken.jobId),Map((decision,0,0)->(first.jobId,0,0),(decision,2,0)->(first.jobId,2,0),(decision,3,0)->(superseded.jobId,3,0),
       (decision,4,0)->(unfinished.jobId,4,0),(decision,5,0)->(superseded.jobId,5,0)))
     // The owner's rebuild gives the job another run, a member of its cohort: it takes no other run's work.
@@ -221,6 +230,32 @@ abstract class PublishedDecisionContract(adapter: StoreAdapter) extends munit.Fu
     val asked=for(window <- x.indices.toList; published <- List(true,false)) yield (window,published)
     assertEquals(asked.map((window,published) => (window,published)->ask(rebuilt,window,published)),asked.map(_->WindowDecision.Undecided))
     assertEquals(changed.references(rebuilt.jobId),Map.empty[(IndexingStage,Int,Int),(UUID,Int,Int)])
+  }}
+
+  test("N29, the published last window of a head ahead of its publication: the head left the window's input as it was and its unfinished job had decided it again; the published decision is taken, and the window beyond, whose input carries the passage of the published decision, takes nothing of the run that the job continues, which decided it after a decision of its own") { store { s =>
+    import WindowReuseFixtures.{Annotator,Vectors,messages,request}
+    val lane=ModelFixtures.worker(s.archive,new Annotator("goal"),new Vectors,s.config,new WorkerLog().logger)
+    // Two full windows are published, as version 0 of a lineage whose last window is window 1.
+    val first=s.archive.ingest("a",request(messages(0,128)))
+    assert(lane.once.unsafeRunSync())
+    assertEquals(s.job(first.jobId).state,JobState.Complete)
+    // The head moves on by ten messages, a third window. Its job decides window 1 again, with another output, and
+    // then window 2, and is unfinished when the embedding space changes.
+    s.archive.ingest("a",request(messages(0,138),Some(s.headSnapshot("a",first.sessionId).source),1))
+    val unfinished=claim(s,"a",lease)
+    val (windows,again)=(inputs(messages(0,138),"goal"),inputs(messages(0,138),index => if(index==0) "goal" else "another"))
+    assertEquals((again(1)._2,again(2)._2==windows(2)._2),(windows(1)._2,false),"window 1 has the published input for both; window 2's input follows the decision of window 1")
+    List(1,2).foreach(index => s.archive.checkpoint(unfinished,annotation(unfinished,index,again(index)._2),decisionOf(again(index)._1,"another")))
+    val changed=s.under(space(s.config,"space-2")); val taken=claim(changed,"a",lease)
+    assertEquals(changed.continuations.get((taken.jobId,taken.runId)),Some((unfinished.jobId,unfinished.runId)))
+    val content=changed.archive.publishedContent(taken).getOrElse(fail("the job reads its source's publication"))
+    assertEquals(content,PublishedContent(published(changed,first.sessionId),1,128))
+    // Of published content: the windows whose fragments are all of the published revision's messages.
+    val ofPublished=windows.map((window,_) => window.fragments.forall(_.messagePosition<content.messages))
+    assertEquals(ofPublished,Vector(true,true,false))
+    val answers=windows.indices.map(index => changed.archive.windowDecision(taken,annotation(taken,index,windows(index)._2),ofPublished(index))).toList
+    assertEquals(answers.zipWithIndex.map { case (WindowDecision.Reused(value),index) => summary(windows(index)._1,index>0,value); case (other,_) => other.toString },List("goal s0","goal s64",WindowDecision.Undecided.toString))
+    assertEquals(changed.references(taken.jobId),Map((decision,0,0)->(first.jobId,0,0),(decision,1,0)->(first.jobId,1,0)))
   }}
 
   test("N7: a published generation of another annotation identity is no earlier publication: the job reads nothing of it, has no expected window, and takes no decision of a job of that identity, by position or by content hash") { store { s =>

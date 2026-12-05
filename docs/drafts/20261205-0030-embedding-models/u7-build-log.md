@@ -198,8 +198,10 @@ Test tree:
 
 ## Group 2, slice S4: the read of a window's decision, at the port (U7.R9, U7.R10, U7.R11, U7.R12's first case, the rollback of U7.R31 at the port)
 
-Author's task run `e086bc34`, 2026-12-05. Two commits: `d0042fd78` (finding 1 of group 1's review, before the slice)
-and the slice. The worker does not call the new reads yet: that is S5. Runs: at the end of this section.
+Author's task run `e086bc34`, 2026-12-05. Three commits: `d0042fd78` (finding 1 of group 1's review, before the
+slice), `2c5839bfd` (the slice) and one more of cases (N4 against another generation of the source, N27 for a
+superseded job, N29 at the published last window). The worker does not call the new reads yet: that is S5. Runs: at
+the end of this section.
 
 ### Before the slice: finding 1 of group 1's review (`d0042fd78`)
 
@@ -252,7 +254,7 @@ Test tree:
   identity, each with its space) and `continued(job,run)`. `DummyArchive.windowDecision` and `publishedContent`.
 - **The forwarding doubles** have the two members: `FailingArchive` (with `PortOperation.WindowDecision` and
   `PublishedContent`), `ForwardingArchive`, and the two of `PassageWorkerTest`.
-- **`test/.../PublishedDecisionContract.scala`**: the fixtures `PublishedDecisionCases` and the contract (7 cases,
+- **`test/.../PublishedDecisionContract.scala`**: the fixtures `PublishedDecisionCases` and the contract (8 cases,
   memory and PostgreSQL), with `PublishedDecisionDummyTest` (in `scripts/fast-suites.txt`).
   **`PublishedDecisionPostgresTest.scala`**: the contract on PostgreSQL and 6 cases by SQL.
 - `WindowReuseTest`: U7.R31's case at the port, twice (one profile; two profiles on one space). It keeps the
@@ -296,7 +298,11 @@ Test tree:
    everything "verified", a reference followed unchecked, the latest version that holds anything, no wholeness, no
    comparison of the published profile, the content hash and a continued run before the published decision and
    for every window, no stop for a rebuild, candidates of any session and profile, an expected window without a
-   decision `Undecided`). 15 of 20 cases failed, every N case among them; then the conditions, and all pass.
+   decision `Undecided`). 15 of 20 cases failed, every N case among them; then the conditions, and all pass. Three
+   states were added after the slice's first commit, when its cases were set against the mutations of 10.3: N4
+   with a run of a generation that the published one replaced (M11 reads another generation's chain, and the first
+   form of the case had no other generation), N27 with a superseded job, and N29 at the published last window of a
+   head ahead of a lineage (the experiments' source `cut`). Each was seen to fail against its mutation by hand.
 
 ### What the next slice must know
 
@@ -321,8 +327,8 @@ Test tree:
 - **Fixtures** (`PublishedDecisionCases`): `Session` (a session of owner `a` whose revisions each continue the one
   before; `next(store)` ingests the next under the process of `store` and claims its job), `lineage(store)` (a
   session that a worker published as three versions, with the inputs of its four windows and what governs each),
-  `inputs(messages,label)` (the inputs of a revision's windows as phase W builds them), `value`, `input`, `plain`,
-  `unmatched`. A job of another space at a published head is `lineage(s)`, then `s.under(space(s.config,…))`, then
+  `inputs(messages,label)` (the inputs of a revision's windows as phase W builds them; with a function in the
+  label's place, a label for each window), `decisionOf(window,label)`, `value`, `input`, `plain`, `unmatched`. A job of another space at a published head is `lineage(s)`, then `s.under(space(s.config,…))`, then
   `ArchiveStateFixtures.claim`.
 - **The N cases at the job** (N1, N2, N6 in `EmbeddingSpaceJobTest`): at the port they ask the read with another
   input than the stored row's. A worker computes the input from the session's text, so there the stored row must
@@ -358,10 +364,16 @@ Each by `sbt testOnly` on one PostgreSQL cluster that the run made and removed, 
   guard as "another registered profile of the policy and descriptor" (M34, its second form). 14 of 50 cases failed
   in the four suites that were run: every case that takes a published decision, on both stores, U7.R31's case in
   its state of two profiles on one space, and S2's case of that state.
-- The slice's end, on its final tree: the six suites that the plan names (`PublishedDecisionDummyTest` 7,
-  `PublishedDecisionPostgresTest` 13, `WindowReuseDummyTest` 6, `WindowReuseTest` 14, `DummyIndexCheckpointsTest` 11,
-  `PostgresIndexCheckpointsTest` 16: 67 cases) and fourteen more that run the code which the slice shares with
-  them (the memory and PostgreSQL legs of `EmbeddingPartRetirementContract`, `PublicationContract`,
-  `StoreFailureContract`, `ContextWorkerRecoveryContract`, `EmbeddingSpaceStartContract`,
+- On `2c5839bfd`: the six suites that the plan names (67 cases) and fourteen more that run the code which the
+  slice shares with them (the memory and PostgreSQL legs of `EmbeddingPartRetirementContract`,
+  `PublicationContract`, `StoreFailureContract`, `ContextWorkerRecoveryContract`, `EmbeddingSpaceStartContract`,
   `StorageMaintenanceContract` and of the passage worker's suite). 20 suites, 362 cases, none failed or ignored,
   232 s.
+- Two more mutations by hand in one run, then reverted: the chain of the source's earliest generation in the
+  published one's place (M11, PostgreSQL only: the memory model is given the published generation by its archive),
+  and a continued run asked before the published decision (M24, its first form). 9 of 22 cases failed: on both
+  stores the two cases of N29; on PostgreSQL also N4's case, the lineage and N10's three.
+- The slice's end, on its last commit, which changes one test file after `2c5839bfd`: the six suites that the plan
+  names (`PublishedDecisionDummyTest` 8, `PublishedDecisionPostgresTest` 14, `WindowReuseDummyTest` 6,
+  `WindowReuseTest` 14, `DummyIndexCheckpointsTest` 11, `PostgresIndexCheckpointsTest` 16). 6 suites, 69 cases, none
+  failed or ignored.
