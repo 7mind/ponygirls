@@ -202,6 +202,10 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
   const blockedSearchPointer = useRef(false);
   const pending = useRef<number | null>(null);
   const following = useRef<Continuation | undefined>(undefined);
+  // A refused later page of a query that names no mode restarts its chain with the first page, once: `restarting`
+  // marks that first page while it is asked for, `restarted` the chain it begins.
+  const restarting = useRef(false);
+  const restarted = useRef(false);
   const applied = useRef(initial);
   const table = useRef<HTMLTableElement>(null);
   const sentinel = useRef<HTMLDivElement>(null);
@@ -294,6 +298,8 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
     if (load.kind !== "append") setChanged(false);
     refreshing.current = load.kind === "refresh";
     if (load.kind === "first") {
+      restarted.current = restarting.current;
+      restarting.current = false;
       phase.current = "loading";
       setFound([]);
       setAnswer(null);
@@ -333,9 +339,9 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
       refreshing.current = false;
     } catch (err) {
       if (request !== sequence.current) return;
-      const refusal = err instanceof RetrievalUnavailable ? afterRefusal(state.query, next !== undefined) : null;
+      const refusal = err instanceof RetrievalUnavailable ? afterRefusal(state.query, next !== undefined, restarted.current) : null;
       // A later page of a query that names no mode was refused: the first page again, so that rankings are not mixed.
-      if (refusal !== null && refusal.kind === "restart") { void run(state, { kind: "first", recheck: null }); return; }
+      if (refusal !== null && refusal.kind === "restart") { restarting.current = true; void run(state, { kind: "first", recheck: null }); return; }
       // A failed first search fails the route, and an announcement raised while it was pending goes with it; a failed
       // append or refresh keeps the settled rows and shows the error.
       if (load.kind === "first") { phase.current = "failed"; setChanged(false); }
@@ -359,6 +365,11 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
       }
       if (err instanceof RetrievalUnavailable && refusal !== null && refusal.kind === "refused") {
         setFailure({ load: load.kind, message: `The server answered: ${err.reason}.`, refusal: { mode: refusal.mode, reason: err.reason } });
+        return;
+      }
+      // A later page of a restarted chain was refused again: the server's reason is shown, and the reader decides.
+      if (err instanceof RetrievalUnavailable && refusal !== null && refusal.kind === "stopped") {
+        setFailure({ load: load.kind, message: `The server answered: ${err.reason}.`, refusal: null });
         return;
       }
       setFailure({ load: load.kind, refusal: null,
@@ -430,11 +441,14 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
   // rule 6, H-03); a list mounted later starts from the live version it was mounted at.
   const mountedVersion = useRef(live.version);
   useEffect(() => {
-    if (live.version === mountedVersion.current || (live.version === 1 && live.key === null)) return;
+    if (live.version === mountedVersion.current) return;
     // Cards before a query is applied show nothing that could have changed.
     if (cards && applied.current.query.trim() === "") return;
+    const failed = phase.current === "failed";
+    // Only a view whose search failed asks again at the first resynchronisation.
+    if (live.version === 1 && live.key === null && !failed) return;
     const top = visible(section.current) ? window.scrollY : pageTop.current;
-    const change = liveChange(answer, phase.current === "failed", applied.current.order, top === 0, found.length, live.key !== null || live.interrupted);
+    const change = liveChange(answer, failed, applied.current.order, top === 0, found.length, live.key !== null || live.interrupted);
     if (change === "reload") void refresh();
     else if (change === "announce") setChanged(true);
   }, [live.version, run]);

@@ -28,7 +28,9 @@ const INBOX_COUNT_LIMIT = 100;
 const ACCOUNT_PROFILE_PATH = "/api/account/v1/profile";
 
 function routeKey(route: Route): string {
-  return route.name === "item" ? `item:${route.key}:${route.edit}:${route.origin}` : `${route.name}:${route.hash}`;
+  if (route.name === "item") return `item:${route.key}:${route.edit}:${route.origin}`;
+  // A link of the earlier Search is another arrival than the route of its query, to which its address is rewritten.
+  return route.name === "search" ? `search:${route.hash}:${route.earlierText}` : `list:${route.hash}`;
 }
 
 /** Reads the current non-account route; legacy URL filters are rewritten to their canonical expression. */

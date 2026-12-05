@@ -38,28 +38,32 @@ export function refreshLimit(rows: number): number {
  * What a refusal with one of the server's fixed reasons leads to. `refused`: the query names the mode; it is never
  * replaced, and loaded rows stay. `restart`: a later page of a query that names none; the first page is asked again,
  * which the server answers lexically with the reason or in hybrid mode again, so that rankings are not mixed.
- * `outage`: a first page of a query that names none, which the server never refuses.
+ * `stopped`: a later page of a chain that was `restarted` so already; the refusal is shown and nothing more is sent
+ * until the reader acts. `outage`: a first page of a query that names none, which the server never refuses.
  */
-export type Refusal = { readonly kind: "refused"; readonly mode: DirectiveMode } | { readonly kind: "restart" } | { readonly kind: "outage" };
+export type Refusal = { readonly kind: "refused"; readonly mode: DirectiveMode } | { readonly kind: "restart" } | { readonly kind: "stopped" } | { readonly kind: "outage" };
 
-export function afterRefusal(query: string, later: boolean): Refusal {
+export function afterRefusal(query: string, later: boolean, restarted: boolean): Refusal {
   const directive = directiveOf(query);
   if (directive !== null) return { kind: "refused", mode: directive.mode };
-  return later ? { kind: "restart" } : { kind: "outage" };
+  if (!later) return { kind: "outage" };
+  return restarted ? { kind: "stopped" } : { kind: "restart" };
 }
 
 /**
- * What an event of the live connection does to a view. A column-ordered first page at the top reloads in place, and a
- * list the reader has scrolled or extended announces, whatever the event; a view that holds no answer because its
- * search `failed` asks again in the same way, whatever its query. A relevance-ordered answer that is shown is never
- * reloaded by itself: that would call the embedding endpoint at every change of any record and reorder the rows under
- * the reader. It announces what `mayHaveChanged` records: a changed record, or a resynchronisation after the
- * connection was not live for a time; the replacement of a connection that stayed live missed nothing. While no column
- * is in force and a first page is in flight, the answer may be a relevance-ordered one, and the same holds.
+ * What an event of the live connection does to a view. A view that holds no answer because its search `failed` asks
+ * again, whatever its query and wherever the reader has scrolled, and announces nothing. A column-ordered first page
+ * at the top reloads in place, and a list the reader has scrolled or extended announces, whatever the event. A
+ * relevance-ordered answer that is shown is never reloaded by itself: that would call the embedding endpoint at every
+ * change of any record and reorder the rows under the reader. It announces what `mayHaveChanged` records: a changed
+ * record, or a resynchronisation after the connection was not live for a time; the replacement of a connection that
+ * stayed live missed nothing. While no column is in force and a first page is in flight, the answer may be a
+ * relevance-ordered one, and the same holds.
  */
 export function liveChange(answer: FindAnswer | null, failed: boolean, order: ListOrder, atTop: boolean, loaded: number, mayHaveChanged: boolean): "reload" | "announce" | "ignore" {
-  const asList = failed || (answer === null ? order.kind === "column" : !answer.relevanceOrdered);
-  if (asList) return atTop && loaded <= PAGE_SIZE ? "reload" : "announce";
+  if (failed) return "reload";
+  const columnOrdered = answer === null ? order.kind === "column" : !answer.relevanceOrdered;
+  if (columnOrdered) return atTop && loaded <= PAGE_SIZE ? "reload" : "announce";
   return mayHaveChanged ? "announce" : "ignore";
 }
 

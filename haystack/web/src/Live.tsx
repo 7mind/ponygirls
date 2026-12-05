@@ -26,8 +26,9 @@ export function LiveProvider({ children, onAuthLost }: { children: ReactNode; on
   const manager = useRef<ConnectionManager | null>(null);
   const [stats, setStats] = useState<ConnectionStats | null>(null);
   const [invalidation, setInvalidation] = useState<Invalidation>(NOTHING_YET);
-  // Not live until the first connection is verified.
-  const interrupted = useRef(true);
+  // The first resynchronisation follows the page's load: nothing was shown before it that could have missed a change.
+  const verified = useRef(false);
+  const interrupted = useRef(false);
   // Owned here, not by the indicator: a list's failure notice opens the same details.
   const details = useOverlay();
   useEffect(() => {
@@ -36,7 +37,8 @@ export function LiveProvider({ children, onAuthLost }: { children: ReactNode; on
     const connection = new ConnectionManager(url.href, {
       status: (next) => { if (next.state !== "ALIVE") interrupted.current = true; setStats(next); },
       resync: () => {
-        const since = interrupted.current;
+        const since = verified.current && interrupted.current;
+        verified.current = true;
         interrupted.current = false;
         setInvalidation((v) => ({ version: v.version + 1, changes: since ? v.changes + 1 : v.changes, key: null, revision: null, interrupted: since }));
       },
