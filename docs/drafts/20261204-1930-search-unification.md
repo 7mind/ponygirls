@@ -345,8 +345,29 @@ commit that landed. Nothing is pushed or deployed.
 |---|---|---|---|
 | B1 Blabber: mode, kind, sender, archived rooms and the room as query terms | landed 2026-12-05 | merge `7e7525d7e` | `scripts/verify blabber` at `7e7525d7e`, exit 0: 5 member checks built (`blabber`, `blabber-browser` 137 cases, `blabber-contract-native` 140 cases, `blabber-hm-server`, `blabber-native` 8 cases; no failure, error or skip), 11 reused |
 | C1 Chronicle: List / Cards switch | landed 2026-12-05 | merge `30e163a00` | `scripts/verify chronicle` at `30e163a00`, exit 0: 4 member checks built (`chronicle`, `chronicle-web`, `chronicle-browser` 15 cases, `chronicle-account-e2e` 1 case; no failure, error or skip), 11 reused |
-| M1 Manure: Search tab with cards | in work | | |
+| M1 Manure: Search view with cards | landed 2026-12-05 | merge `441cafb9d` | `scripts/verify manure` at `441cafb9d`, exit 0: 4 member checks built (`manure`, `manure-client`, `manure-backend` 53 suites with 928 cases, `manure-native` 96 suites with 452 cases; no failure, error or skip), 7 reused |
 | H1 Haystack server, H2 Haystack dashboard | in work; specification `docs/drafts/20261204-2350-haystack-find-spec.md` on branch `agent/su-haystack` | | |
+
+Details of M1 beyond §5 (`manure/README.md`, `manure/docs/query.md`), decided while building, by the coordinator:
+- One section, one query bar, one parser and one request path serve Artifacts and Search; `#/search` changes what
+  is rendered and the limit of a ranked query (the server's maximum in place of the list's 25).
+- A ranked query that arrives by an address waits for Search, as before. The switch carries a submission: an
+  expression that was run in the view left is run in the view entered. A submission is known by the compiled
+  query and the presentation, as the list knew it by the compiled query; not by history entry.
+- In Search an expression that is not blank and only repeats the defaults (`sort:created_at`) lists the catalogue
+  as cards and is held as `mode:catalogue`; the empty expression shows the idle state. Artifacts is unchanged.
+- The switch carries the expression in its serialised spelling, which is what the query bar of the view left
+  shows after applying (`tag:x access:public` becomes `access:public tag:x`, as on the base commit).
+- The origin of an artifact page (Search or Artifacts) is recorded with its history entry, for that artifact: it
+  decides the current navigation entry, the back control and to which view the expression in the artifact's
+  address belongs. A reload keeps it; an address opened afresh has none (Artifacts).
+- Different from the mockup: a card shows one "Matched" line, because the server reports one matched field a hit.
+- A defect of the base commit was corrected in code both views share: an expression with `sort:kind` or
+  `sort:state` threw in the query bar and could not be applied.
+- Found and not changed: a response released in the same browser task in which the address changed can render
+  under the new address until `hashchange` is handled (on the base commit already); at 390 px the shared masthead's
+  navigation scrolls sideways without keeping the current entry in view, and with path-mode hosting it can have no
+  width (on the base commit already; Search stays reachable there through the switch).
 
 Details of C1 beyond §7 (`chronicle/web/README.md`, "Interface"), decided while building, by the coordinator:
 - "Cards" in Archive carries the text of Archive's query field when Archive itself would apply it after its pause
