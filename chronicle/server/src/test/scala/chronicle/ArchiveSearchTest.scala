@@ -96,6 +96,27 @@ class ArchiveSearchTest extends munit.FunSuite {
     // mode:lexical keeps the head's literal evidence.
     assertEquals(evidence("mode:lexical turbine",stemmed),List(ArchiveSourceMatch(ContentView(1,None),Span("m0",8,15),ArchiveMatchKind.Literal,"turbine",None)))
   }}
+  /** `text` with every UUID replaced by a fixed one, the same for the same UUID, in the order of their first appearance. */
+  private def withFixedIds(text: String): String = {
+    val seen=scala.collection.mutable.LinkedHashMap.empty[String,String]
+    "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r.replaceAllIn(text,found => seen.getOrElseUpdate(found.matched,f"00000000-0000-4000-8000-${seen.size+1}%012d"))
+  }
+  // PostgreSQL-only: the wire of a real search of the production store. The file is what the web client's test decodes
+  // and passes through its validation of a search page (web/tests/archive-search-source.test.ts): when this case fails,
+  // the server sends something else than the client was shown to accept, and the file is regenerated only together
+  // with the client's rule and that test. The ids of a search are random, so each is replaced by a fixed one in the
+  // order of first appearance before the comparison; nothing else of the result differs between two runs.
+  test("specified: the wire of a hybrid search result with a word's place is the fixture that the web client validates") { database { f =>
+    val request=snapshot(List("a prelude","then a copper bridge"))
+    val id=publishPieces(f,"a",request,_ => "a passage",ordinal => if(ordinal==0) List(1.0,0.0,0.0) else List(1.0,0.5,0.0))
+    val result=f.search(query("copper"),"a")
+    val view=f.archive.session("a",id).view
+    // The row is matched in its published view; the word's place, then the nearest semantic piece.
+    assertEquals(result.page.rows.map(row => (row.head.id,row.matchedView,row.publishedView)),List((id,Some(view),Some(view))))
+    assertEquals(result.evidence.head.matches,List(ArchiveSourceMatch(view,Span("m1",7,13),ArchiveMatchKind.Literal,"copper",None),ArchiveSourceMatch(view,Span("m0",0,9),ArchiveMatchKind.Semantic,"copper",Some("a passage"))))
+    val wire=withFixedIds(Wire.encode(ArchiveSearchResult.codecJson,result).spaces2)+"\n"
+    assertEquals(wire,java.nio.file.Files.readString(java.nio.file.Path.of("tests","archive-search-word-place.json")))
+  }}
   // PostgreSQL-only: the number of charges of the adapter's own selections.
   test("specified: hybrid evidence shows the places of the operands' words first, one an operand in their order, then semantic pieces not shown already, two in all; a word's piece is charged as a semantic witness is") { database { f =>
     val request=snapshot(List("alpha only","beta here","gamma"))
