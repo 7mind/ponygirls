@@ -305,8 +305,12 @@ Chronicle implements it on its own tables.
   per reader); the refusal and the dashboard say that a model change is in progress and how far it is. The
   alternative, partial results with a count as in the other three services, contradicts "never a partial answer"
   and is wrong by inclusion for a negated semantic term of an archive expression: owner decision D2.
-- **The replaced generation's rows are removed** as an owner's rebuild removes them. Without this the 130 GiB
-  table grows at every change by everything search serves, about a third of it.
+- **What a model change leaves of the generations it replaces follows the owner's decision D8** (taken after this
+  section was first written, and correcting it): their text stays, so that every earlier view of a session stays
+  readable, and their vectors go with their search rows (unit E2). The text of what search served is then kept
+  twice, once in the replaced generation and once in its successor: about 26 GiB a model change **[I]** (5.94 million
+  pieces of about 4.7 KB without their vectors). The specification of this unit (C0) states that cost beside the
+  alternative (a model change that removes earlier views as an owner's rebuild does).
 - Costs read from the code, none measured: four passes over a session's source per job; one checkpoint write per 16
   vectors; 5.8 million insertions into the HNSW index; large sessions one at a time in one lane; the order is the
   claim order's (by source id by default), not "newest first". The search index for a new dimension is created
@@ -328,6 +332,10 @@ Chronicle implements it on its own tables.
 ### 4.5 Removing what nothing reads
 
 The measurement of 2.4 makes this the first unit for space, before any model change, and a condition of every switch.
+The two Chronicle changes are specified in `docs/drafts/20261205-0100-chronicle-vector-retention-spec.md` (units E1
+and E2: which rows nothing can read any more, in terms of the stored state; the statements; what each removal does to
+the tables' files). Its reading of the code replaces this section's where they differ: in particular E1 also ends
+the taking of embedding parts by one run from another, so that a removal needs no lock on a job.
 
 - **Chronicle, embedding checkpoints (103 GiB).** A run's embedding parts are deleted when its generation is
   published, and when the run ends for good without one; annotation decisions stay (0.17 GiB, and they are what
@@ -484,7 +492,14 @@ Open:
   counts, and the row counts of `ch_chunks` and `ch_search_chunks` are the planner's estimates. "5.8 million
   passages" elsewhere in this document is quoted from the word-search specification.
 - That vector length matters for Chronicle's search latency is not shown by any measurement; the timeouts
-  investigated in the word-search campaign were in text matching.
+  investigated in the word-search campaign were in text matching. Single timings on the team's service on
+  2026-12-05, taken by the benchmark unit through the command-line client (not a series): an unfiltered semantic
+  search 0.9 s, an unfiltered lexical search 10.8 s, and three of three searches narrowed to a window of two seconds
+  ran past the client's deadline of 30 s. They point at word matching and filtering, not at the vectors.
+- How agents use the two services' search, counted in this host's session transcripts of one month (benchmark
+  dataset): Chronicle 82 calls, 68 of them lexical, 12 hybrid, 2 semantic; Haystack 244 calls, 36 lexical, 26
+  semantic or hybrid, 182 without a mode (hybrid by the tool's default). For Chronicle the gain of fewer dimensions
+  is therefore space, not something many queries meet today.
 - Of the live deployment's configuration only Chronicle's claim order was read. The embedding space of Haystack and
   of Manure was read from one search hit each; Chronicle's from its database.
 - The reading of Chronicle's indexing code (4.4) is one agent's; the coordinator read `IndexProfiles.scala`,
