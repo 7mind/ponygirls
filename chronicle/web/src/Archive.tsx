@@ -13,7 +13,7 @@ import { FilterBar } from './FilterShortcuts.tsx';
 import { useStoredTableColumns, browserColumnChoices, ColumnMenu, TableColumnGroup, ColumnResize } from './TableColumns.tsx';
 import type { TableColumnSpec } from './table-widths.ts';
 import { Icon } from './Icon.tsx';
-import { RouteStateContext, formatRoute, routeSlot, sessionPlaceRoute, type PresentationLinks, type Route } from './router.ts';
+import { NO_PARAMS, RouteStateContext, formatRoute, presentationLinks, routeSlot, sessionPlaceRoute, type PresentationLinks, type Route } from './router.ts';
 import { PresentationSwitch } from './PresentationSwitch.tsx';
 import type { ManagerStats } from './transport/types.ts';
 import './archive.css';
@@ -184,6 +184,9 @@ export function Archive({ connection, requests, stats, user, draft, setDraft, ar
   const [textQuery, setTextQuery] = useState<string | null>(null);
   useEffect(() => { if (results.meta !== null && (results.meta.relevanceOrdered || archive.preferRelevance)) setTextQuery(results.meta.relevanceOrdered ? archive.submitted : null); }, [results.meta]);
   const orderShown = archive.submitted !== '' && (!archive.preferRelevance || relevanceOrdered || textQuery === archive.submitted);
+  // Cards carries what the list shows or is about to show: the field's text when the pause will apply it, the applied
+  // expression for a text that is held back (incomplete) or being composed.
+  const cards = composing || incomplete ? presentation.cards : presentationLinks(NO_PARAMS, draft).cards;
   const pending = draft === archive.submitted ? null : composing ? 'Finish composing to update the search.' : incomplete ? 'Complete the expression to update the search.' : 'Waiting for typing to pause…';
   const total = results.meta === null ? null : results.meta.total;
   const counter = pending !== null ? <span data-state="pending">{pending}</span>
@@ -196,7 +199,7 @@ export function Archive({ connection, requests, stats, user, draft, setDraft, ar
     <div className="viewbar archive-viewbar">
       <QueryBar inputRef={input} label="Archive search" placeholder={PLACEHOLDER} value={draft} applied={archive.submitted} change={change} submit={submit} disabled={stats.activeId === null} completion={{ connection, stats, owner: user.id, target: new ExpressionHintTarget_Archive() }} compositionChange={compositionChange} composing={composing} submission="live"/>
       <div className="viewbar-meta" role="status" aria-label="Archive status">{counter}</div>
-      <PresentationSwitch current="list" links={presentation}/>
+      <PresentationSwitch current="list" links={{ list: presentation.list, cards }}/>
       <button type="button" className="btn btn-ghost btn-icon" aria-label="Refresh archive" title="Refresh" onClick={refreshArchive}><Icon name="refresh" small={false}/></button>
       <ColumnMenu name="Conversations" layout={table}/>
     </div>
