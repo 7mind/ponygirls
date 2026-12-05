@@ -8,6 +8,13 @@ import { AnalyzeResult, AnalyzeResult_JsonCodec } from './AnalyzeResult.js';
 import { CompletionResult, CompletionResult_JsonCodec } from './CompletionResult.js';
 import { DocumentPayload, DocumentPayload_JsonCodec } from './DocumentPayload.js';
 import { Failure, Failure_JsonCodec } from './Failure.js';
+import { FindDescription, FindDescription_JsonCodec } from './FindDescription.js';
+import { FindEvidence, FindEvidence_JsonCodec } from './FindEvidence.js';
+import { FindEvidenceKind, FindEvidenceKind_JsonCodec } from './FindEvidenceKind.js';
+import { FindMark, FindMark_JsonCodec } from './FindMark.js';
+import { FindRecord, FindRecord_JsonCodec } from './FindRecord.js';
+import { FindRequest, FindRequest_JsonCodec } from './FindRequest.js';
+import { FindResult, FindResult_JsonCodec } from './FindResult.js';
 import { GetRequest, GetRequest_JsonCodec } from './GetRequest.js';
 import { HistoryRequest, HistoryRequest_JsonCodec } from './HistoryRequest.js';
 import { HistoryResult, HistoryResult_JsonCodec } from './HistoryResult.js';
@@ -43,6 +50,13 @@ class DomainHaystackApiV1_0_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(CompletionResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => CompletionResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(DocumentPayload_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => DocumentPayload_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Failure_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Failure_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(FindDescription_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => FindDescription_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(FindEvidence_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => FindEvidence_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(FindEvidenceKind_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => FindEvidenceKind_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(FindMark_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => FindMark_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(FindRecord_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => FindRecord_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(FindRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => FindRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(FindResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => FindResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(GetRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => GetRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(HistoryRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => HistoryRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(HistoryResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => HistoryResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -91,6 +105,13 @@ class DomainHaystackApiV1_0_0Meta implements BaboonMeta {
         "haystack.api/:#CompletionResult": ['1.0.0'],
         "haystack.api/:#DocumentPayload": ['1.0.0'],
         "haystack.api/:#Failure": ['1.0.0'],
+        "haystack.api/:#FindDescription": ['1.0.0'],
+        "haystack.api/:#FindEvidence": ['1.0.0'],
+        "haystack.api/:#FindEvidenceKind": ['1.0.0'],
+        "haystack.api/:#FindMark": ['1.0.0'],
+        "haystack.api/:#FindRecord": ['1.0.0'],
+        "haystack.api/:#FindRequest": ['1.0.0'],
+        "haystack.api/:#FindResult": ['1.0.0'],
         "haystack.api/:#GetRequest": ['1.0.0'],
         "haystack.api/:#HistoryRequest": ['1.0.0'],
         "haystack.api/:#HistoryResult": ['1.0.0'],
@@ -124,6 +145,13 @@ class DomainHaystackApiV1_0_0Meta implements BaboonMeta {
         "haystack.api/:#CompletionResult": { '1.0.0': 'identical' },
         "haystack.api/:#DocumentPayload": { '1.0.0': 'identical' },
         "haystack.api/:#Failure": { '1.0.0': 'identical' },
+        "haystack.api/:#FindDescription": { '1.0.0': 'identical' },
+        "haystack.api/:#FindEvidence": { '1.0.0': 'identical' },
+        "haystack.api/:#FindEvidenceKind": { '1.0.0': 'identical' },
+        "haystack.api/:#FindMark": { '1.0.0': 'identical' },
+        "haystack.api/:#FindRecord": { '1.0.0': 'identical' },
+        "haystack.api/:#FindRequest": { '1.0.0': 'identical' },
+        "haystack.api/:#FindResult": { '1.0.0': 'identical' },
         "haystack.api/:#GetRequest": { '1.0.0': 'identical' },
         "haystack.api/:#HistoryRequest": { '1.0.0': 'identical' },
         "haystack.api/:#HistoryResult": { '1.0.0': 'identical' },
