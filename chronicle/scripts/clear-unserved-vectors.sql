@@ -16,7 +16,7 @@
 -- produces the last follows from the absence of a search row; it is stated so that a database in which a published
 -- piece has lost its search row, or a segment or a pointer names what no writer of the server makes it name, loses
 -- nothing. A clearable chunk stays clearable: nothing gives such a chunk a search row again. The clauses are written
--- once, below, for the preflight's counts (`clearable`) and for the statements of an apply (`clearable_of`).
+-- once, below (`clearable`), for the preflight's counts and for the statements of an apply.
 --
 -- A chunk without a generation (the column admits NULL; no writer of the server leaves one) is never cleared: the
 -- loop of an apply goes by generations. The preflight counts those of them that have a vector and no search row in a
@@ -42,20 +42,31 @@
 -- `preflight-complete`.
 --
 -- Apply. The generations in the order of their ids from from_generation; of each, its clearable chunks in the order of
--- (ordinal, id), which is the order in which their publication wrote them, batch_rows a statement, each statement a
--- transaction of its own. A statement locks the chunks it clears (FOR NO KEY UPDATE) and passes over a chunk that
+-- (ordinal, id), which is the order in which their publication wrote them, batch_rows a statement, each statement in
+-- a transaction of its own. A statement locks the chunks it clears (FOR NO KEY UPDATE) and passes over a chunk that
 -- another transaction holds locked (SKIP LOCKED: a retirement of the serving release, a purge); it sets their
 -- `embedding` to NULL and writes nothing else. It never waits for a row lock while it holds one, so it is in no cycle
 -- of row locks with a statement of the serving release; lock_timeout is 5 s, so that it does not wait long behind a
--- statement that locks a whole table. Each statement that reads or clears chunks asks for ch_chunks before any other
--- table, as the start of a server process does: beside a start it waits holding no table. A statement continues after
--- the last chunk of the statement before it, and a generation is finished by a statement that finds fewer chunks than
--- batch_rows; every generation takes at least that one statement. After each generation the clearable chunks left in
--- it are counted: the chunks that were passed over.
+-- statement that locks a whole table. Each of its transactions asks for ch_chunks before any other table, as the start
+-- of a server process does, so that beside a start it waits holding no table: the transaction of a statement begins
+-- with LOCK TABLE ch_chunks in the mode of its update (ROW EXCLUSIVE), the transaction of a count in ACCESS SHARE, and
+-- the preflight's statement names ch_chunks first. A statement continues after the last chunk of the statement before
+-- it, and a generation is finished by a statement that finds fewer chunks than batch_rows; every generation takes at
+-- least that one statement. After each generation the clearable chunks left in it are counted: the chunks that were
+-- passed over.
 -- Each time the script has cleared batch_rows chunks since its last wait, counted across generations, it waits
 -- pause_seconds, after a commit and holding no lock. For each statement it raises a notice, which psql shows as it
 -- comes: `UNSERVED.batch|<n>|generation=<id>|rows=<chunks cleared>|wal_bytes=<w>|ms=<t>`, the write-ahead log written
--- by the whole cluster and the time taken from before the statement to after its commit.
+-- by the whole cluster and the time taken from before the transaction's request for ch_chunks to after its commit.
+--
+-- A transaction of the loop that locks ch_chunks, a statement's or a count's, may take 60 s and no more
+-- (transaction_timeout, set for that transaction alone, so that the waits between statements are not counted). While
+-- such a transaction runs no process of the service can start, because a start asks for ch_chunks exclusively, and
+-- the loop has no statement timeout. PostgreSQL ends a transaction that takes longer by ending the script's session:
+-- `FATAL: terminating connection due to transaction timeout`, and psql exits 2. That transaction is rolled back and
+-- none of its chunks is changed; every earlier statement stays committed; no total and no `UNSERVED.result` line is
+-- printed. The script is then run again, with from_generation the generation of the last `UNSERVED.batch` line. A run
+-- that ends so twice at one generation is reported to the owner of the archive with those lines.
 --
 -- It ends with the totals `UNSERVED.cleared`, `UNSERVED.batches` (statements), `UNSERVED.passed_over`,
 -- `UNSERVED.wal_bytes` and `UNSERVED.seconds` (of its statements; its waits are not counted), and one outcome:
@@ -127,18 +138,21 @@
 \set holding_segments 'SELECT m.origin, m.lo, m.hi FROM ch_sources s JOIN ch_generations p ON p.id = s.published JOIN ch_lineage_segments m ON m.lineage = p.lineage AND m.kind = ''piece'' AND m.since <= p.lineage_version AND (m.until IS NULL OR m.until > p.lineage_version)'
 \set holding_own 'SELECT s.published, -2147483648, 2147483648 FROM ch_sources s'
 \set holds 'h.origin = ch.generation AND ch.ordinal >= h.lo AND ch.ordinal < h.hi'
--- For the preflight, whose statement has `holding` of every generation as a CTE and joins it to the chunks by their
--- generation.
+-- `holding` is a CTE of every statement that uses `clearable`, read once a statement. The preflight's has every
+-- generation, and PostgreSQL joins it to the chunks by their generation. A statement of an apply, of one generation
+-- ($1), appends that generation to each part (` WHERE m.origin = $1`, ` WHERE s.published = $1`), so that it reads the
+-- segments of its own origin alone, through ch_lineage_segments (origin, ...), and ch_sources, a row a source. There
+-- the CTE stands at the head of the statement and not inside the clause: inside it PostgreSQL estimates the CTE's
+-- cost once for every chunk of the generation, and for a generation of some tens of thousands of chunks it then
+-- chose to read ch_search_chunks from its first row for each chunk (vector-retention spec E2.R11).
 \set held 'EXISTS(SELECT 1 FROM holding h WHERE ' :holds ')'
 \set clearable :unheld ' AND NOT ' :held
--- For a statement of an apply, of one generation ($1): `holding` of that generation alone, which reads the segments
--- of its own origin through ch_lineage_segments (origin, ...) and ch_sources, a row a source, once a statement. It
--- stands inside the clause, after the statement's own FROM, so that the statement asks for ch_chunks first.
-\set held_of 'EXISTS(WITH holding AS MATERIALIZED (' :holding_segments ' WHERE m.origin = $1 UNION ALL ' :holding_own ' WHERE s.published = $1) SELECT 1 FROM holding h WHERE ' :holds ')'
-\set clearable_of :unheld ' AND NOT ' :held_of
 -- The loop of an apply is one statement of the session, and the preflight's count reads the whole table.
 SET statement_timeout = 0;
 SET lock_timeout = '5s';
+-- No bound of a transaction comes from the session or its role: the preflight is one long statement, and the loop of
+-- an apply sets its own for each transaction that locks ch_chunks.
+SET transaction_timeout = 0;
 -- Nothing is changed before the refusals are passed.
 SET default_transaction_read_only = on;
 
@@ -216,13 +230,19 @@ SELECT coalesce(nullif(:'max_batches', ''), 'none') AS u_max_batches \gset
 \echo UNSERVED.max_batches|:u_max_batches
 \echo UNSERVED.from_generation|:from_generation
 SET default_transaction_read_only = off;
-SELECT set_config('unserved.clearable', :'clearable_of', false) IS NOT NULL AND set_config('unserved.batch_rows', :'batch_rows', false) IS NOT NULL
+SELECT set_config('unserved.clearable', :'clearable', false) IS NOT NULL AND set_config('unserved.holding_segments', :'holding_segments', false) IS NOT NULL
+  AND set_config('unserved.holding_own', :'holding_own', false) IS NOT NULL AND set_config('unserved.batch_rows', :'batch_rows', false) IS NOT NULL
   AND set_config('unserved.pause_seconds', :'pause_seconds', false) IS NOT NULL AND set_config('unserved.max_batches', :'max_batches', false) IS NOT NULL
   AND set_config('unserved.from_generation', :'from_generation', false) IS NOT NULL AS u_configured \gset
 DO $$
 DECLARE
-  -- "clearable" for a chunk `ch` of the generation $1.
   clearable constant text := current_setting('unserved.clearable');
+  -- `holding` for the chunks of one generation ($1).
+  holding constant text := 'WITH holding AS MATERIALIZED (' || current_setting('unserved.holding_segments') || ' WHERE m.origin = $1 UNION ALL '
+    || current_setting('unserved.holding_own') || ' WHERE s.published = $1)';
+  -- The most that a transaction of the loop which locks ch_chunks may take: transaction_timeout, which the loop sets
+  -- for that transaction alone (set_config(..., true), as SET LOCAL does), when the transaction asks for the table.
+  bound constant text := '60s';
   batch_rows constant integer := current_setting('unserved.batch_rows')::integer;
   pause_seconds constant double precision := current_setting('unserved.pause_seconds')::double precision;
   -- NULL: no limit.
@@ -230,13 +250,13 @@ DECLARE
   -- One statement of a generation ($1), after the chunk ($2, $3) of the statement before it (NULL: from the
   -- generation's first chunk), of at most $4 chunks: the chunks it found, the chunks it cleared, and the last chunk
   -- it found; no row when it found none.
-  clear constant text := 'WITH batch AS MATERIALIZED (SELECT ch.ctid, ch.ordinal, ch.id FROM ch_chunks ch'
+  clear constant text := holding || ', batch AS MATERIALIZED (SELECT ch.ctid, ch.ordinal, ch.id FROM ch_chunks ch'
     || ' WHERE ch.generation = $1 AND ($2::integer IS NULL OR (ch.ordinal, ch.id) > ($2, $3)) AND ' || clearable
     || ' ORDER BY ch.ordinal, ch.id LIMIT $4 FOR NO KEY UPDATE OF ch SKIP LOCKED),'
     || ' cleared AS (UPDATE ch_chunks ch SET embedding = NULL FROM batch b WHERE ch.ctid = b.ctid RETURNING 1)'
     || ' SELECT (SELECT count(*) FROM batch), (SELECT count(*) FROM cleared), b.ordinal, b.id FROM batch b ORDER BY b.ordinal DESC, b.id DESC LIMIT 1';
   -- The clearable chunks that a generation ($1) still has.
-  remaining constant text := 'SELECT count(*) FROM ch_chunks ch WHERE ch.generation = $1 AND ' || clearable;
+  remaining constant text := holding || ' SELECT count(*) FROM ch_chunks ch WHERE ch.generation = $1 AND ' || clearable;
   at_generation uuid;
   last_ordinal integer;
   last_id uuid;
@@ -270,6 +290,9 @@ BEGIN
       END IF;
       before := pg_current_wal_lsn();
       started := clock_timestamp();
+      PERFORM set_config('transaction_timeout', bound, true);
+      -- ch_chunks before the tables that `holding` reads: beside a start the transaction waits here, holding no table.
+      LOCK TABLE ch_chunks IN ROW EXCLUSIVE MODE;
       EXECUTE clear INTO found, done, last_ordinal, last_id USING at_generation, last_ordinal, last_id, batch_rows;
       COMMIT;
       found := coalesce(found, 0);
@@ -290,6 +313,8 @@ BEGIN
       END IF;
       EXIT WHEN found < batch_rows;
     END LOOP;
+    PERFORM set_config('transaction_timeout', bound, true);
+    LOCK TABLE ch_chunks IN ACCESS SHARE MODE;
     EXECUTE remaining INTO rest USING at_generation;
     COMMIT;
     passed_over := passed_over + rest;

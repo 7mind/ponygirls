@@ -22,7 +22,13 @@ import scala.concurrent.duration.*
   * `WHERE s.published = $1`), whose answer `h.origin = ch.generation` gives again; it spares a statement the segments
   * of the other generations. The cursor of a statement (`(ch.ordinal, ch.id) > …`) does decide a chunk: one that a
   * statement passed over while it was locked is not taken again by the later statements of the run, though its lock
-  * is released meanwhile; the case of that name holds it. */
+  * is released meanwhile; the case of that name holds it.
+  *
+  * The order in which a transaction of an apply asks for its tables (ch_chunks first, by LOCK TABLE, E2.R12) is read
+  * from pg_locks while the transaction waits behind another session. The bound of such a transaction
+  * (transaction_timeout, 60 s) is read by a trigger where a statement's update runs; that PostgreSQL ends a transaction
+  * at its bound, and that the waits between statements are outside it, is an experiment of the unit's evidence
+  * (60 s is no time for a case), as is the bound of a count's transaction, which fires no trigger. */
 final class ClearUnservedVectorsTest extends munit.FunSuite {
   import VectorRetentionFixtures.*
   override val munitTimeout=5.minutes
@@ -56,6 +62,22 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     "UNSERVED.chunks.without_generation")
   /** Every row version of the chunks and of the search rows: equal before and after a run that wrote nothing. */
   private def versions(f: Archive): List[String] = f.versions
+  private val thisDatabase="l.locktype='relation' AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())"
+  /** The table locks of a backend in this database as pg_locks has them, indexes aside: (table, mode, granted). */
+  private def tableLocks(observer: java.sql.Connection,pid: Int): List[(String,String,Boolean)] = Sql.rows(observer,
+    s"SELECT c.relname,l.mode,l.granted FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE l.pid=? AND c.relkind<>'i' AND $thisDatabase ORDER BY 1,2",pid)(r => (r.getString(1),r.getString(2),r.getBoolean(3)))
+  /** The backends that wait for a lock on `table`, with the mode each asks for. */
+  private def waiters(observer: java.sql.Connection,table: String): List[(Int,String)] = Sql.rows(observer,
+    s"SELECT l.pid,l.mode FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname=? AND NOT l.granted AND $thisDatabase ORDER BY 1",table)(r => (r.getInt(1),r.getString(2)))
+  /** `found`, asked again until it is there or the run has ended; the bound is the child's own, which only stops a hung one. */
+  private def eventually[A](run: java.util.concurrent.Future[?])(found: => Option[A]): Option[A] = {
+    val deadline=System.nanoTime()+childLimit.toNanos
+    var result=found
+    while(result.isEmpty && !run.isDone && System.nanoTime()<deadline) { Thread.sleep(5); result=found }
+    result
+  }
+  private def ended(run: java.util.concurrent.Future[Ran]): Ran =
+    try run.get(childLimit.toSeconds,java.util.concurrent.TimeUnit.SECONDS) catch { case failed: java.util.concurrent.ExecutionException => throw failed.getCause }
   /** A source whose published root replaced `replaced` (20 pieces), retired as the release before migration 039 retired
     * it: its search rows are gone and its vectors are there. */
   private def replacedBefore(f: Archive): UUID = {
@@ -304,6 +326,92 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     val again=applied(f.config)
     assertEquals((again.last,again.value("UNSERVED.cleared"),again.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","1","0"),again.all)
     assertEquals(f.chunks(replaced),before.map(_.unserved))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R12: a statement's transaction asks for ch_chunks before any other table: while another session holds that table exclusively it waits and holds no table of the service, and when the other session commits it goes on and clears") { archive { f =>
+    val replaced=replacedBefore(f)
+    val before=f.chunks(replaced)
+    OwnedDatabase.connected(f.config) { holder => OwnedDatabase.connected(f.config) { observer =>
+      holder.setAutoCommit(false)
+      Sql.exec(holder,"LOCK TABLE ch_chunks IN ACCESS EXCLUSIVE MODE")
+      val (_,run)=UploadHooks.started("clear-unserved-vectors")(applied(f.config,"pause_seconds"->"0"))
+      try {
+        val (pid,mode)=eventually(run)(waiters(observer,"ch_chunks").headOption).getOrElse(fail("no transaction of the apply came to wait for ch_chunks"))
+        // The transaction's own request (LOCK TABLE, in the mode of its update) and nothing else: not ch_sources,
+        // ch_generations or ch_lineage_segments, which its statement reads first.
+        assertEquals((mode,tableLocks(observer,pid)),("RowExclusiveLock",List(("ch_chunks","RowExclusiveLock",false))))
+      } finally holder.commit()
+      val ran=ended(run)
+      assertEquals((ran.last,ran.value("UNSERVED.cleared"),ran.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","20","0"),ran.all)
+    }}
+    assertEquals(f.chunks(replaced),before.map(_.unserved))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R12: while another session holds ch_chunks exclusively for longer than the script's lock_timeout, an apply ends with that error at its first transaction's request for the table and has changed nothing") { archive { f =>
+    val replaced=replacedBefore(f)
+    val before=versions(f)
+    OwnedDatabase.connected(f.config) { holder =>
+      holder.setAutoCommit(false)
+      Sql.exec(holder,"LOCK TABLE ch_chunks IN ACCESS EXCLUSIVE MODE")
+      // The table is held until the script has ended: its own lock_timeout (5 s) ends it.
+      val ran=psql(f.config,(confirmed(f.config):+("pause_seconds"->"0"))*)
+      holder.rollback()
+      assertEquals(ran.exit,3,ran.all)
+      assert(ran.err.contains("canceling statement due to lock timeout") && ran.err.contains("""SQL statement "LOCK TABLE ch_chunks IN ROW EXCLUSIVE MODE""""),ran.all)
+      assertEquals((ran.lines.filter(_.startsWith("UNSERVED.result")),ran.batches),(Nil,Nil),ran.all)
+    }
+    assertEquals(versions(f),before)
+    assertEquals(f.chunks(replaced).count(_.vector.isEmpty),0)
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R12: a statement that has ch_chunks goes on beside a session that waits for the table exclusively, as a start does, and the count of what a generation has left asks for ch_chunks first as well: behind that session it waits and holds no table of the service") { archive { f =>
+    val replaced=replacedBefore(f)
+    val before=f.chunks(replaced)
+    OwnedDatabase.connected(f.config) { sources => OwnedDatabase.connected(f.config) { exclusive => OwnedDatabase.connected(f.config) { observer =>
+      sources.setAutoCommit(false); exclusive.setAutoCommit(false)
+      Sql.exec(sources,"LOCK TABLE ch_sources IN ACCESS EXCLUSIVE MODE")
+      val (_,run)=UploadHooks.started("clear-unserved-vectors")(applied(f.config,"pause_seconds"->"0"))
+      try {
+        // The first statement's transaction has ch_chunks and waits for ch_sources, the first table that `holding` reads.
+        val (script,_)=eventually(run)(waiters(observer,"ch_sources").headOption).getOrElse(fail("no statement of the apply came to wait for ch_sources"))
+        assertEquals(tableLocks(observer,script),List(("ch_chunks","RowExclusiveLock",true),("ch_sources","AccessShareLock",false)))
+        // Another session asks for ch_chunks exclusively and waits behind that transaction.
+        val (_,asked)=UploadHooks.started("exclusive")(Sql.exec(exclusive,"LOCK TABLE ch_chunks IN ACCESS EXCLUSIVE MODE"))
+        assertEquals(eventually(run)(waiters(observer,"ch_chunks").headOption).map(_._2),Some("AccessExclusiveLock"))
+        sources.commit()
+        // The statement now asks for the lock of its rows' table (ROW SHARE on ch_chunks) while the other session
+        // waits for that table; it is not held up, and commits. Then the other session has the table, and the count's
+        // transaction waits behind it with its own request and nothing else.
+        UploadHooks.outcome(asked)
+        val mode=eventually(run)(waiters(observer,"ch_chunks").find(_._1==script).map(_._2)).getOrElse(fail("the count did not come to wait for ch_chunks"))
+        assertEquals((mode,tableLocks(observer,script)),("AccessShareLock",List(("ch_chunks","AccessShareLock",false))))
+      } finally { sources.rollback(); exclusive.commit() }
+      val ran=ended(run)
+      assertEquals((ran.last,ran.value("UNSERVED.cleared"),ran.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","20","0"),ran.all)
+    }}}
+    assertEquals(f.chunks(replaced),before.map(_.unserved))
+    assertEquals(f.broken,Nil)
+  }}
+  test("E2.R11: every statement of an apply runs in a transaction that has a bound of its own, a transaction_timeout of 60 s") { archive { f =>
+    val k=kept(f)
+    val before=f.chunks; val expected=toClear(f,k)
+    // What a statement of the script cannot say of itself is read where its update runs: a statement trigger writes
+    // down the bound of the transaction that fires it. The group's database outlives the case, so the case removes
+    // the three objects it makes, and before it makes them what a case that died may have left.
+    def remove(): Unit = f.db.transaction(c => List("DROP TRIGGER IF EXISTS unserved_bound_seen ON ch_chunks","DROP FUNCTION IF EXISTS unserved_bound_seen()","DROP TABLE IF EXISTS unserved_bound_seen").foreach(Sql.exec(c,_)))
+    remove()
+    try {
+      f.db.transaction { c =>
+        Sql.exec(c,"CREATE TABLE unserved_bound_seen(bound text NOT NULL)")
+        Sql.exec(c,"CREATE FUNCTION unserved_bound_seen() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO unserved_bound_seen VALUES (current_setting('transaction_timeout')); RETURN NULL; END $$")
+        Sql.exec(c,"CREATE TRIGGER unserved_bound_seen BEFORE UPDATE ON ch_chunks FOR EACH STATEMENT EXECUTE FUNCTION unserved_bound_seen()")
+      }
+      val ran=applied(f.config,"batch_rows"->"32","pause_seconds"->"0")
+      assertEquals((ran.last,ran.value("UNSERVED.cleared")),("UNSERVED.result|cleared","120"),ran.all)
+      assert(ran.batches.size>4,ran.all)
+      assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT bound FROM unserved_bound_seen")(_.getString(1))),List.fill(ran.batches.size)("1min"))
+    } finally remove()
+    assertEquals(f.chunks,before.map(row => if(expected(row.id)) row.unserved else row))
     assertEquals(f.broken,Nil)
   }}
   test("E2.R11: runs of max_batches 1 with from_generation clear together what one run clears") { archive { f =>
