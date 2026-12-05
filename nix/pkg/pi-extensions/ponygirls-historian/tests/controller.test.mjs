@@ -10,7 +10,7 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { HistorianWorker } from '../src/worker.ts';
 import { WorkerFailure } from '../src/attempt.ts';
 import { HistorianController, STEADY_RETRY_MS } from '../src/controller.ts';
-import { DEFAULT_FOCUS, ENABLED_TYPE, FOCUS_TYPE, PreferenceStore } from '../src/preferences.ts';
+import { DEFAULT_FOCUS, ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, PreferenceStore } from '../src/preferences.ts';
 import { JournalStore } from '../src/store.ts';
 import { evidenceFromEntry } from '../src/evidence.ts';
 import { MAX_BATCH_EVENTS, MAX_PENDING_EVENTS } from '../src/model.ts';
@@ -29,7 +29,7 @@ function fixture(t) {
   const events = { emit() {} };
   const pi = { events, appendEntry(customType, data) { entries.push({ type: 'custom', id: `entry-${entries.length}`, parentId: null, timestamp: new Date().toISOString(), customType, data }); } };
   const make = () => new HistorianController(pi, preferences, ctx, () => {});
-  return { make, preferences, entries, defaults, events, dir, ctx };
+  return { make, preferences, entries, defaults, events, dir, ctx, pi };
 }
 
 test('recovered failures remain visible after a successful retry and controller restart', async t => {
@@ -827,4 +827,15 @@ test('ON without a configured model is refused at Apply in every scope; found on
   preferences.update(() => ({ model: defaults.model })); await controller.reconcile();
   entries.push(userEntry('said-with-a-model')); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual([controller.statusSnapshot().capturing, controller.statusSnapshot().error, controller.badge(), calls], [true, null, 'idle', 1]);
+});
+
+test('a controller disposed from the callback of the model record ends a session Apply as stale, before it appends enablement', async t => {
+  const { make, entries, preferences, defaults, pi } = fixture(t); preferences.write({ ...defaults, enabled: false });
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  const target = controller.settingsSnapshot().targets.session, append = pi.appendEntry; let disposing;
+  pi.appendEntry = (customType, data) => { append(customType, data); if (customType === MODEL_TYPE) disposing = controller.dispose(); };
+  await assert.rejects(controller.applyScopedSettings('session', [{ key: 'model', op: 'set', value: defaults.model }, { key: 'enabled', op: 'set', value: true }], new AbortController().signal, target),
+    error => error instanceof AggregateError && error.errors.every(cause => cause.message === 'Historian settings context is stale'));
+  await disposing;
+  assert.deepEqual(entries.map(entry => entry.customType), [MODEL_TYPE]);
 });
