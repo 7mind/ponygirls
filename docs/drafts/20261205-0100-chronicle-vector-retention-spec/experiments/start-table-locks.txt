@@ -1,0 +1,23 @@
+# The table locks that a later start takes on the tables of these experiments, file by file
+# start-locks.sql on a database that the same files made. Each lock is printed where it first appears.
+
+    001.sql: ch_chunks AccessExclusive
+    001.sql: ch_chunks Share
+    001.sql: ch_jobs RowExclusive
+    001.sql: ch_jobs Share
+    001.sql: ch_sources AccessShare
+    002.sql: ch_chunks AccessShare
+    002.sql: ch_generations AccessShare
+    002.sql: ch_search_chunks RowExclusive
+    002.sql: ch_search_chunks Share
+    002.sql: ch_search_words RowExclusive
+    003_index_progress.sql: ch_jobs AccessExclusive
+    008_problem_passages.sql: ch_generations AccessExclusive
+    009_transient_security_epoch.sql: ch_generations ShareRowExclusive
+    009_transient_security_epoch.sql: ch_sources AccessExclusive
+    009_transient_security_epoch.sql: ch_sources ShareRowExclusive
+    010_index_checkpoints.sql: ch_index_checkpoints AccessExclusive
+    027_window_reuse.sql: ch_index_checkpoint_refs Share
+    027_window_reuse.sql: ch_index_checkpoints Share
+    028_generation_lineage.sql: ch_generations Share
+    028_generation_lineage.sql: ch_search_chunks AccessExclusive

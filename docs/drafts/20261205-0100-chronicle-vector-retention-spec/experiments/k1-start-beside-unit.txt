@@ -1,0 +1,65 @@
+# K1 (L1): a unit of E1.R8 beside the start of another process
+# Rows: fixture-real-k1.sql. deadlock_timeout is 2 s here (PostgreSQL's default is 1 s), to leave time to read pg_locks.
+
+## The unit alone: its table locks before its commit
+## one session: BEGIN; removal.sql (n=256); own-locks.sql; END
+
+    unit: 2|1|0
+    unit:   holds ch_index_checkpoint_refs AccessShare, RowExclusive, RowShare
+    unit:   holds ch_index_checkpoints RowExclusive, RowShare
+    unit:   holds ch_jobs AccessShare
+    unit:   holds ch_sources AccessShare
+
+## Run 1: the start is ended
+## session start, at 0 s: start.sql, held for 4 s after 009_transient_security_epoch.sql
+## session unit, at 0.7 s: removal.sql (n=256)
+## an observer reads locks.sql at 3 s and at 5 s
+
+    locks at 3 s:
+      start holds ch_jobs AccessExclusive, RowExclusive, Share
+      unit holds ch_index_checkpoints RowShare
+      unit WAITS FOR ch_jobs AccessShare
+    locks at 5 s:
+      start holds ch_jobs AccessExclusive, RowExclusive, Share
+      start WAITS FOR ch_index_checkpoints AccessExclusive
+      unit holds ch_index_checkpoints RowShare
+      unit WAITS FOR ch_jobs AccessShare
+    start: [010_index_checkpoints.sql:18] ERROR:  deadlock detected
+    start: DETAIL:  Process N waits for AccessExclusiveLock on relation R of database D; blocked by process N.
+    start: Process N waits for AccessShareLock on relation R of database D; blocked by process N.
+    start: psql ended with status 3: the start failed, and its transaction is rolled back
+    unit: 2|1|0
+    end: parts=0 references=0
+
+## Run 2: the unit is ended
+## session start, at 0 s: start.sql, held for 1.7 s after 009_transient_security_epoch.sql
+## session unit, at 0.7 s: removal.sql (n=256); session unit-later, at 6 s: the same
+## an observer reads locks.sql at 2.3 s
+
+    locks at 2.3 s:
+      start holds ch_jobs AccessExclusive, RowExclusive, Share
+      start WAITS FOR ch_index_checkpoints AccessExclusive
+      unit holds ch_index_checkpoints RowShare
+      unit WAITS FOR ch_jobs AccessShare
+    unit: [removal.sql:32] ERROR:  deadlock detected
+    unit: LINE 3:   FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_i...
+    unit:                                            ^
+    unit: DETAIL:  Process N waits for AccessShareLock on relation R of database D; blocked by process N.
+    unit: Process N waits for AccessExclusiveLock on relation R of database D; blocked by process N.
+    unit: sqlstate 40P01
+    start: the start committed
+    state at 5 s: parts=2 references=1
+    unit-later: 2|1|0
+    end: parts=0 references=0
+
+## Run 3: not the statement of E1.R8: its relations in the start's order (removal-jobs-first.sql)
+## session start, at 0 s: start.sql, held for 4 s after 009_transient_security_epoch.sql
+## session unit, at 0.7 s: removal-jobs-first.sql (n=256)
+## an observer reads locks.sql at 3 s
+
+    locks at 3 s:
+      start holds ch_jobs AccessExclusive, RowExclusive, Share
+      unit WAITS FOR ch_jobs AccessShare
+    start: the start committed
+    unit: 2|1|0
+    end: parts=0 references=0

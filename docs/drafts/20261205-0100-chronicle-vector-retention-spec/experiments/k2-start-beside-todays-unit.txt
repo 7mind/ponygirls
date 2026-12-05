@@ -1,0 +1,96 @@
+# K2 (L1): a retirement unit of the release before E2 beside the start of another process
+# Rows: fixture-real-k2.sql. deadlock_timeout is 2 s here (PostgreSQL's default is 1 s), to leave time to read pg_locks.
+
+## The unit alone: its table locks before its commit
+## one session: todays-unit.sql
+
+    unit: retirement row: payload false, retired true
+    unit: first statement: sqlstate 00000
+    unit: last chunk of the batch: eeeeeeee-0000-0000-0000-000000000003
+    unit: second statement: sqlstate 00000
+    unit:   holds ch_chunks AccessShare
+    unit:   holds ch_generation_retirements RowShare
+    unit:   holds ch_search_chunks RowExclusive
+    unit:   holds ch_search_words RowExclusive
+    unit:   holds ch_sources AccessShare
+    unit:   holds ch_staged_generations AccessShare
+
+## The order inside its second statement
+## session holder, at 0 s: BEGIN; LOCK TABLE ch_search_chunks IN ACCESS EXCLUSIVE MODE; 2 s; END
+## session unit, at 0.5 s: todays-unit.sql
+## an observer reads locks.sql at 1.2 s
+
+    locks at 1.2 s:
+      holder holds ch_search_chunks AccessExclusive
+      unit holds ch_chunks AccessShare
+      unit holds ch_generation_retirements RowShare
+      unit holds ch_sources AccessShare
+      unit holds ch_staged_generations AccessShare
+      unit WAITS FOR ch_search_chunks RowExclusive
+    unit: retirement row: payload false, retired true
+    unit: first statement: sqlstate 00000
+    unit: last chunk of the batch: eeeeeeee-0000-0000-0000-000000000003
+    unit: second statement: sqlstate 00000
+    unit:   holds ch_chunks AccessShare
+    unit:   holds ch_generation_retirements RowShare
+    unit:   holds ch_search_chunks RowExclusive
+    unit:   holds ch_search_words RowExclusive
+    unit:   holds ch_sources AccessShare
+    unit:   holds ch_staged_generations AccessShare
+    end: of G: search rows=0 vectors=3 word lists=0; retirement rows: generation 1, range 1
+
+## Run: the unit is ended
+## session start, at 0 s: start.sql, held for 1.7 s after 001.sql
+## session unit, at 0.7 s: todays-unit.sql
+## an observer reads locks.sql at 2.3 s
+
+    locks at 2.3 s:
+      start holds ch_chunks AccessExclusive, AccessShare, Share
+      start holds ch_sources AccessShare
+      start WAITS FOR ch_sources AccessExclusive
+      unit holds ch_generation_retirements RowShare
+      unit holds ch_sources AccessShare
+      unit holds ch_staged_generations AccessShare
+      unit WAITS FOR ch_chunks AccessShare
+    unit: retirement row: payload false, retired true
+    unit: first statement: sqlstate 00000
+    unit: [todays-unit.sql:9] ERROR:  deadlock detected
+    unit: LINE 1: WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE ge...
+    unit:                                                   ^
+    unit: DETAIL:  Process N waits for AccessShareLock on relation R of database D; blocked by process N.
+    unit: Process N waits for AccessExclusiveLock on relation R of database D; blocked by process N.
+    unit: second statement: sqlstate 40P01
+    unit: [own-locks.sql:4] ERROR:  current transaction is aborted, commands ignored until end of transaction block
+    start: the start committed
+    end: of G: search rows=3 vectors=3 word lists=3; retirement rows: generation 1, range 1
+
+## A unit of a superseded range (todays-range-unit.sql): its table locks alone, then beside a start: the unit is ended
+## one session: todays-range-unit.sql; then:
+## session start, at 0 s: start.sql, held for 1.7 s after 001.sql
+## session unit, at 0.7 s: todays-range-unit.sql
+## an observer reads locks.sql at 2.3 s
+
+    unit alone: range row: piece_hi 4
+    unit alone: first statement: sqlstate 00000
+    unit alone: second statement: sqlstate 00000
+    unit alone:   holds ch_chunks AccessShare
+    unit alone:   holds ch_search_chunks RowExclusive
+    unit alone:   holds ch_search_retirements RowShare
+    unit alone:   holds ch_search_words RowExclusive
+    locks at 2.3 s:
+      start holds ch_chunks AccessExclusive, Share
+      start WAITS FOR ch_search_chunks Share
+      unit holds ch_search_chunks RowExclusive
+      unit holds ch_search_retirements RowShare
+      unit WAITS FOR ch_chunks AccessShare
+    unit: range row: piece_hi 4
+    unit: first statement: sqlstate 00000
+    unit: [todays-range-unit.sql:6] ERROR:  deadlock detected
+    unit: LINE 1: ... FROM ch_search_chunks WHERE id IN(SELECT id FROM ch_chunks ...
+    unit:                                                              ^
+    unit: DETAIL:  Process N waits for AccessShareLock on relation R of database D; blocked by process N.
+    unit: Process N waits for ShareLock on relation R of database D; blocked by process N.
+    unit: second statement: sqlstate 40P01
+    unit: [own-locks.sql:4] ERROR:  current transaction is aborted, commands ignored until end of transaction block
+    start: the start committed
+    end: of G: search rows=3 vectors=3 word lists=3; retirement rows: generation 1, range 1
