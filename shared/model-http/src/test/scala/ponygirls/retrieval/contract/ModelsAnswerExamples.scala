@@ -80,7 +80,7 @@ private[retrieval] object ModelsAnswerExamples {
         if(k%97==0) process.embedded(purpose,Duration.Zero,1.millis,EmbeddingCallEnd.Cancelled)
       }
       List(AnnotationPurpose.Annotation,AnnotationPurpose.McpTest).foreach { purpose =>
-        process.annotated(purpose,(k%2).millis,(900+k).millis,AnnotationCallEnd.Completed(Some(800L+k),Some(120L+k%40)))
+        process.annotated(purpose,(k%2).millis,(900+k).millis,AnnotationCallEnd.Completed(Some(TokenUsage(800L+k,120L+k%40))))
         failed.foreach(code => process.annotated(purpose,Duration.Zero,1.millis,AnnotationCallEnd.Failed(Some(code))))
         if(k%97==0) process.annotated(purpose,Duration.Zero,1.millis,AnnotationCallEnd.Cancelled)
       }
@@ -98,7 +98,7 @@ private[retrieval] object ModelsAnswerExamples {
       val k=Math.floorMod(at,1000L).toInt
       val silent=Math.floorMod(Math.floorDiv(at,5L),7L)==3L
       def completed(n: Int): AnnotationCallEnd =
-        if(silent || (k+n)%4==0) AnnotationCallEnd.Completed(None,None) else AnnotationCallEnd.Completed(Some(700L+(k*13+n*29)%900),Some(90L+(k*7+n*11)%60))
+        if(silent || (k+n)%4==0) AnnotationCallEnd.Completed(None) else AnnotationCallEnd.Completed(Some(TokenUsage(700L+(k*13+n*29)%900,90L+(k*7+n*11)%60)))
       (0 until 1+k%3).foreach(n => process.annotated(AnnotationPurpose.Annotation,(k%2).millis,(800+(k*17+n*31)%1500).millis,completed(n)))
       if(k%6==0) process.annotated(AnnotationPurpose.McpTest,Duration.Zero,(300+k%200).millis,completed(2))
       if(k%53==0) process.annotated(AnnotationPurpose.Annotation,Duration.Zero,2.seconds,AnnotationCallEnd.Failed(Some("model-timeout")))
