@@ -127,9 +127,17 @@ class SemanticLegBudgetTest extends munit.FunSuite {
       Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'c')",group,group)
     }
     try {
-      // Through the group reader `a` sees the hidden sessions, nearest of all. The window's total is not asserted: it
-      // is those two sessions alone when their chunks fill the window, as they do at production's values.
-      assertEquals(s.search(SemanticLegBudget.production).search("a",semantic(SearchMode.Semantic,None),Some(query)).hits.take(s.hidden.size).map(_.session.id).toSet,s.hidden.toSet)
+      val enabled=s.search(SemanticLegBudget.production)
+      // While the grant is active reader `a` sees the two hidden sessions beside its own 13. The adapter's exact search
+      // ranks every piece of the visible sessions, without a window and without the vector index, so the 15 do not
+      // depend on which rows an approximate index returns.
+      val visible=enabled.searchLegacy("a",semantic(SearchMode.Semantic,None),Some(query))
+      assertEquals((visible.total,visible.hits.map(_.session.id).toSet),(15,s.hidden.toSet++expected))
+      // The hidden rows are the nearest of the production search: its first hit is the session of the nearest piece.
+      // Nothing more is asserted of it. How many sessions its window holds depends on whether the hidden chunks fill
+      // the window (at production's values the first hidden session's alone do, and ranked exactly the window is that
+      // one session) and, where they fill it, on which of them an approximate index returns.
+      assertEquals(enabled.search("a",semantic(SearchMode.Semantic,None),Some(query)).hits.headOption.map(_.session.id),Some(s.hidden.head))
       preference(IndexingChoice.Disable)
       val result=s.search(exhausted).search("a",semantic(SearchMode.Semantic,None),Some(query))
       assertEquals((result.total,result.hits.map(_.session.id).toSet),(13,expected))
