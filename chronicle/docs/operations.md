@@ -130,8 +130,9 @@ connection pool), each statement of 500 rows committed.
   budget, while `vacuum_index_cleanup = on` would make every vacuum of the table (also those its inserts trigger) walk
   the whole index.
 - **Disk.** A re-published session's staged rows exist beside its published ones until the switch (twice its index rows
-  during its publication). Earlier generations' chunk and passage rows stay, as before; those an explicit rebuild
-  retires are deleted after its switch in bounded statements (`ch_generation_retirements`), no longer inside it.
+  during its publication). Earlier generations' chunk and passage rows stay, as before, without their vectors (from
+  migration 039 on: "Vectors of pieces that search no longer serves" below); those an explicit rebuild retires are
+  deleted after its switch in bounded statements (`ch_generation_retirements`), no longer inside it.
 - **Rollback.** Stop the server and run `chronicle/scripts/down-026-staged-generations.sql` (read-only preflight, then
   `mode=apply` with the confirmation it names) **before** starting the previous release: it deletes every staged
   generation, completes the retirements still running (search rows; a rebuild's retired rows), resets the two autovacuum
@@ -143,15 +144,19 @@ connection pool), each statement of 500 rows committed.
 
 ## Window reuse (migration 027)
 
-A job annotates and embeds only the windows no earlier run of the same source and index profile accepted for the same
-input: after an append, the windows from the previous revision's last one on (a window's input is its source fragments
-with their message positions and the passage carried into it). Each reused decision or embedding part is recorded as a
-reference to the exact checkpoint it took (`ch_index_checkpoint_refs`); the publication and a resumed job read those
-references, never a new lookup. A `RetryJob` of a Complete job is a cached republication: its new run reuses every
-window of its revision (no model call). A confirmed owner rebuild ("Rebuild archive index") reuses no earlier run's
-work, also into an unchanged profile: it annotates and embeds every window again — use it to replace accepted
-annotations. A replacement reuses a decision only where the source and its positions are unchanged. Purge removes jobs,
-checkpoints and references together.
+A job annotates only the windows no earlier run of the same source and index profile accepted for the same input:
+after an append, the windows from the previous revision's last one on (a window's input is its source fragments with
+their message positions and the passage carried into it). Each reused decision is recorded as a reference to the exact
+checkpoint it took (`ch_index_checkpoint_refs`); the publication and a resumed job read those references, never a new
+lookup. Embedding parts are not reused across runs: a run embeds the pieces of every window it indexes, keeps its own
+parts across its attempts, and loses them once it has ended
+([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038); the releases before that one also took
+an embedding part of equal texts by reference, and their references stay readable). A `RetryJob` of a Complete job
+republishes its revision from its decisions: its new run takes every window's decision (no annotation call) and embeds
+every piece again. A confirmed owner rebuild ("Rebuild archive index") reuses no earlier run's work, also into an
+unchanged profile: it annotates and embeds every window again — use it to replace accepted annotations. A replacement
+reuses a decision only where the source and its positions are unchanged. Purge removes jobs, checkpoints and references
+together.
 
 - **Nothing is indexed again.** Profiles, checkpoint keys and published rows are unchanged; checkpoints written before
   027 have no content hash and are never reused.
@@ -787,10 +792,13 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
 
   It prints `BUILD036.<key>|<value>` lines (names, counts and ids, never stored text) and ends with
   `BUILD036.result|built` once the ledger row is written.
-- **How long.** Measured on production on 2026-12-05 (read-only, the functions' bodies written out): the work of
-  2,000 search rows took 10.3 to 11.3 s in one session and 7.3 to 8.0 s in each of six concurrent sessions, 85 % of it
-  waiting for reads of the chunk's row and its out-of-line JSON. So one session needs about 9 hours for 5.9 million
-  search rows, and six sessions over disjoint ranges about 1.1 hours each; more sessions were not measured. The ids are version-3 UUIDs, so ranges by
+- **How long.** On production on 2026-12-05, 6.08 million search rows beside the serving release: 68 minutes for the
+  batches in six sessions over disjoint ranges, then under 8 minutes for the run without a range (steps 4 to 6), about
+  7 of them the index. That run used the script as it then was, whose batches read every list below them again; a
+  batch now reads only the lists of its own range, and the corrected script has not run at that size: expect less.
+  Most of a batch's time is reading the chunk's row and its out-of-line JSON, and that depends on what is cached: a
+  block read cost 0.43 ms that day and 2.6 ms the night before, when one session was estimated at 9 hours. More than
+  six sessions were not measured. The ids are version-3 UUIDs, so ranges by
   the first hexadecimal digit are equal shares: `-v from=00000000-0000-0000-0000-000000000000 -v
   until=30000000-0000-0000-0000-000000000000` is three sixteenths. `from` and `until` are both exclusive: a search row
   whose id is a bound itself is left to the last run. Sessions over ranges may be started together: step 2 of each
@@ -863,12 +871,17 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   until its first transaction commits. As for migrations 033 and 034, that first application is an offline step: the
   previous release must not serve beside it.
 - **Cost.** From step 2 on, the release that serves pays for the list of every search row it inserts: about 0.8 to
-  0.95 ms a row on the test host, so about 0.4 to 0.6 s for a statement of 500 search rows. Estimates for an archive
-  of 5.9 million search rows, from measurements on a loaded test host and not on production: 3 to 4 minutes for the
-  index, about 18 GB of disk and write-ahead log of the same order while it runs (step 3's duration: "How long"
-  above). A batch's row locks write each listed search row's page once more: besides the lists' own write-ahead log
-  expect up to the search table's heap again (3.9 GB) in page images per checkpoint interval; an estimate, not
-  measured.
+  0.95 ms a row on the test host, so about 0.4 to 0.6 s for a statement of 500 search rows. On production on
+  2026-12-05, for 6.08 million search rows: 19.6 GB of disk (the table 3.1 GB and 13.8 GB out of line, its primary
+  key 0.3 GB, the word index 1.9 GB) and 55 GB of write-ahead log in 103 minutes, the service's own included:
+  besides the lists, a batch's row locks write each listed search row's page once more after every checkpoint. Its
+  volume started three checkpoints (`max_wal_size` 16 GB there); with archiving or a replication slot that log has
+  to fit somewhere. No session of the service waited behind a batch at any poll, 24 s apart.
+- **Cache.** A search for a word reads the list row of every passage that holds it: 473,830 rows in 273,011 blocks of
+  the table for one frequent word on production, 1.9 s with everything in memory. A phrase and the MCP search's
+  ranking also read the lists themselves, which are stored out of line. Before the release that reads the lists
+  serves, the table, its out-of-line storage and the word index should be in memory (on production 3.1, 13.8 and 1.9
+  GB); a deployment that warms relations at its start has to be told about them.
 - **Roles.** From the release whose searches read the lists, a database role of its own that runs the read tools
   (the MCP search under a SELECT-only role, for example) needs `SELECT` on `ch_search_words` as on the service's
   other tables. The table belongs to the owner of the service's tables, so the service's own role needs nothing.
@@ -878,6 +891,523 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   `mode=apply` with the confirmation it names): it drops the triggers, the table, the column, the functions and ledger
   row 36. For an older rollback run it first: `down-028` refuses while `ch_search_words` exists, because it relabels
   search rows whose generation and revision the lists repeat.
+
+## Embedding parts of ended runs (migration 038)
+
+An *embedding part* is a row of `ch_index_checkpoints` with the stage `Embedding`: one batch of a window's accepted
+vectors as JSON text, stored out of line (a part of 16 vectors of 768 components is about 245 KB of text; on production
+a part takes 174 KB as stored, on average). Before this release only a purge removed them: on production 639,068
+parts held 103.4 GiB of the table's 108 GiB (read on 2026-12-05). From this release on a part is kept only while its
+run can still present a claim.
+
+- **What is kept.** A run has *ended* when its job has its source row and was given another run (a `RetryJob` of a
+  Complete job, a confirmed owner rebuild), or is Complete, or is Failed at a revision below its source's head
+  (superseded, or failed before its source moved on: no claim and no retry takes such a job). The embedding parts of an
+  ended run are removed, except a part that a reference of a run that has not ended names; a reference to an embedding
+  part goes only together with the part it names, and so only once its own run has ended. Such references were written
+  by the releases before this one; this release writes none. Kept: every part of the current run of a job that is
+  Queued or Running, or Failed at its source's head (`RetryJob` and the retry of failed jobs keep the run and read
+  them), and every part of a job without a source row. Annotation decisions and the references to them are never
+  removed: a later run still takes them, and calls the annotation model only for the windows no earlier run accepted.
+- **What changes for indexing.** No run takes an embedding part of another run: a run embeds what it publishes. Where
+  an earlier release took the parts of equal texts, this one embeds again: a `RetryJob` of a Complete job, a revision
+  that is published whole (`indexing.incrementalPublication` off, or a published generation that cannot be continued),
+  and a run that follows one that ended without a publication. Each part costs one request of at most
+  `indexing.embeddingBatchSize` texts to the embedding server. A run's own parts still serve all its attempts (a
+  reclaim, a hold, a retry of a Failed job), and annotation calls are as before. The worker's `windows accepted` line
+  no longer carries `reusedEmbeddingParts`.
+- **Who removes.** The worker removes the parts of its own run right after its switch; if that fails, the job stays
+  Complete, the worker logs `retirement left to maintenance jobId=… exceptionClass=… sqlState=…` and the rest is the
+  maintenance's. The maintenance pass (every 60 s) removes the parts of every ended run, whichever way it ended, as the
+  last work of its last step. Both remove in statements of at most 256 parts, each a transaction of its own, and a
+  pass makes at most 8 of them. A statement locks the parts it removes and the references that name them, and passes
+  over a row that another transaction holds (a later statement takes it), so it waits for no row lock; it locks no job
+  and no source. Nothing is removed inside a publication, a claim, an ingest or a retry.
+- **Migration 038** (applied by the start) creates the partial index `ch_index_checkpoints_embedding` over the keys of
+  the embedding parts, in whose order a removal selects them. A statement that removes nothing reads no accepted
+  value, whatever its plan: no step of it names the value, and a row's out-of-line value is touched only where the
+  row is deleted. Which rows of the table's main heap a statement reads is the planner's choice for each of its scans
+  (the selection of the parts, the joins of the references, the deletion's own scan of the table), and the heap's
+  size, 0.37 GiB on production, bounds each of them. The index is there for the selection of the parts: where the
+  planner uses it for that scan, the scan visits entries of embedding parts only. Nothing is promised of the other
+  scans, nor of a table on which the planner prefers the heap. On test tables the selection read the heap in sequence
+  (a table of two rows), and the deletion's scan read the heap in sequence and met a decision, though nothing was
+  removed, while the selection used the index (a table of 9,000 rows). The index does not bound what a statement
+  reads while kept parts precede the removable ones in its order ("Before the deployment on an existing archive"
+  below).
+- **The build of the index at a start.** The build reads the table's main heap (0.37 GiB on production; the values are
+  out of line, and migration 027 built an index over the same heap at a start), about 4 s at 100 MB/s. It holds the
+  table's SHARE lock, for which checkpoint writes of another process wait. It also lengthens the start's first
+  transaction by that time, and that transaction holds until it commits the exclusive locks of its earlier
+  migrations, on `ch_chunks` (001), `ch_jobs` (003) and `ch_search_chunks` (028) among others. So requests of another
+  serving process, searches too, wait for such a start as they do for any start, for about 4 s longer (the paragraph
+  "A start beside a serving stand-by, after the first application" under
+  [Browser sessions on the shared account tables](#browser-sessions-on-the-shared-account-tables-migration-034)). A
+  later start finds the index and builds nothing. A start builds the index itself only on a heap of at most 1 GiB. It
+  measures the heap when it begins, before its locks: the bound is a threshold of cost, and a heap that grows across
+  it while the start waits for its locks is built inline at about the bound's size. Above the bound a start refuses
+  with `migration-required` and names the command, which is run before the upgrade while the running release keeps
+  serving, in psql (autocommit) as the table's owner:
+
+  ```
+  SET statement_timeout=0; SET lock_timeout=0;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_index_checkpoints_embedding ON ch_index_checkpoints(job_id,run_id,window_ordinal,part) WHERE stage='Embedding';
+  ```
+
+  An invalid index of that name (an interrupted concurrent build) refuses the start at any size, until
+  `DROP INDEX CONCURRENTLY ch_index_checkpoints_embedding;` and the build above have run. The command may be run on
+  any archive before the upgrade, whatever its size: the start then builds nothing, and the timing below needs the
+  index.
+- **Count before the deployment, and after.** `chronicle/scripts/embedding-part-counts.sql` is read-only (one
+  transaction of one snapshot, with a statement timeout and a lock timeout) and runs on the release before this one
+  too:
+
+  ```
+  psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/embedding-part-counts.sql
+  ```
+
+  It prints `EMBPARTS.<key>|<value>` lines and ends with `EMBPARTS.result|complete`; where its tables do not resolve it
+  prints `EMBPARTS.result|refused-missing-objects` and exits 3. Counts only: no id, no owner and no stored value, and
+  it reads no value (the stored size of a value is in its row). Each class is its number of parts and, under
+  `<class>.bytes`, the bytes its values take as stored:
+
+  | Key | The embedding parts |
+  |---|---|
+  | `parts` | all |
+  | `removable` | that the removal takes: of an ended run, named by no reference of a run that has not ended |
+  | `removable.earlier_run`, `removable.published`, `removable.superseded` | of `removable`, by the way the run ended: its job holds another run; is Complete; is Failed below its source's head |
+  | `pinned` | of an ended run, kept because a reference of a run that has not ended names them |
+  | `open` | of a job that is Queued or Running |
+  | `failed_at_head` | of a job that is Failed at its source's head; kept |
+  | `no_source` | of a job without a source row; kept; expected 0 |
+
+  `references.ended` and `references.other` are the references to embedding parts that ended runs hold and that other
+  runs hold. Run it before the deployment, so that `removable` and what stays are known; and afterwards as often as
+  wanted: `removable` falls to 0 over the passes, and the other classes change only as their jobs do. Beside the start
+  of another process it can be ended as a request can (below); it is then run again.
+- **Before the deployment on an existing archive: estimate a statement's time.** A removal statement keeps no
+  cursor. It selects its 256 parts in the index's order (job, run, window, part), so while kept parts precede the
+  removable ones in that order, every statement of every pass reads them again before it reaches a part it may remove.
+  A statement that exceeds the statement timeout (`databaseLimits.statementTimeoutMs`, 30 s) is rolled back and ends
+  its pass. Only that statement is undone: it removed nothing and harmed nothing. What the statements of the same pass
+  removed before it is committed and stays removed, and the pass logs their totals in its `embedding parts removed`
+  line before it is logged as failed (`epoch maintenance pass failed, next pass in 60 seconds: …`). A pass whose first
+  statement fails logs no such line, and while every pass ends so, `removable` does not fall. The time was measured on
+  the test host only, under load and with the table in memory: a statement that passed over 640,000 kept parts before
+  it found its 256 took 1.6 to 2.0 s. So, on the archive itself, before the release that removes is deployed there:
+  1. Build the index with the command above, if the archive does not have it (the serving release runs with it).
+  2. Run `embedding-part-counts.sql`. `pinned`, `open`, `failed_at_head` and `no_source` are the kept parts, which a
+     statement may have to pass over; `removable` is what the passes will take.
+  3. Run a probe of a statement's selection: the `SELECT` of its first step with its bound, without its row locks, in
+     a read-only transaction. Run it twice.
+
+     ```
+     BEGIN TRANSACTION READ ONLY;
+     SET LOCAL statement_timeout = '120s';
+     SET LOCAL enable_indexonlyscan = off;
+     EXPLAIN (ANALYZE, BUFFERS)
+     SELECT k.job_id,k.run_id,k.window_ordinal,k.part
+     FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id JOIN ch_sources s ON s.id=j.session_id
+     WHERE k.stage='Embedding'
+       AND (j.run_id<>k.run_id OR j.state='Complete' OR (j.state='Failed' AND j.revision<s.revision))
+       AND NOT EXISTS(SELECT 1 FROM ch_index_checkpoint_refs r LEFT JOIN ch_jobs rj ON rj.id=r.job_id
+           LEFT JOIN ch_sources rs ON rs.id=rj.session_id
+         WHERE r.source_job=k.job_id AND r.source_run=k.run_id AND r.source_stage=k.stage
+           AND r.source_window=k.window_ordinal AND r.source_part=k.part
+           AND (rs.id IS NOT NULL AND (rj.run_id<>r.run_id OR rj.state='Complete'
+             OR (rj.state='Failed' AND rj.revision<rs.revision))) IS NOT TRUE)
+     ORDER BY k.job_id,k.run_id,k.window_ordinal,k.part LIMIT 256;
+     ROLLBACK;
+     ```
+
+  4. Read `Execution Time` and, at the scan of `ch_index_checkpoints`, which scan it is and the rows it read.
+
+  What the probe is: a screening estimate of a statement's time from below, and not a measurement of the statement.
+  It is planned on its own, and it does a part of a statement's work: it locks and removes nothing. A statement locks
+  the parts it selects, so its selection fetches the row of every index entry it visits. Without
+  `enable_indexonlyscan = off` the probe may be answered from an index alone and read none of those rows: on the test
+  host, on a vacuumed table, it was then an `Index Only Scan using ch_index_checkpoints_pkey` with `Heap Fetches: 0`
+  and took 0.3 to 0.5 s against the statement's 1.6 to 2.0 s. With the setting its plan was that of the statement's
+  selection, an `Index Scan using ch_index_checkpoints_embedding` over the same entries with the same number of
+  buffers, and it took 1.6 to 1.9 s. Where the probe's scan of the table is another one, the statement's may differ
+  from it too, and the probe says less. Of the two runs, the first reads from the disk those of its pages that are not
+  in memory, and the second shows the time without that. What a statement will read from the disk depends on what is
+  in memory when it runs, so neither run measures that; and neither includes the pages a statement reads and writes
+  to remove its parts (0.1 to 0.7 s for 256 parts with the table in memory; up to 5 s is assumed for production's disk
+  in the estimate below). The probe's time is an estimate for the removal's first statements. The last statements
+  pass over every kept part: where the plan shows that the first ones pass over few, estimate the last ones from the
+  kept parts of step 2 (on the test host a kept part whose row is fetched cost about 3 µs, with the table in memory).
+
+  What the numbers must show: the time read and the time estimated are each a small part of the 30 s, a few seconds
+  at most, because both are estimates from below. Where one of them is near the timeout, the release that removes is
+  not deployed on that archive as it is. What is done instead is the owner's decision, taken with these numbers: the
+  timeout, the bounds and what is kept (the jobs Failed at their source's head are the class `failed_at_head`) are
+  not changed quietly to make a statement fit. Small numbers do not prove that the statements fit. That shows in the
+  passes after the deployment: they log `embedding parts removed`, and none is logged as failed. The same decision is
+  due if passes fail by the timeout after a deployment.
+- **The first hours after the deployment.** The maintenance passes remove the existing parts, and a run that is in
+  flight at the deployment removes its own after its switch, those it stored before the deployment among them. Nothing
+  else removes them: no script deletes, and no start does. At 256 parts a statement and 8 statements a pass,
+  production's 639,068 parts are 2,497 statements and about 312 passes. The passes are 60 s apart, which alone is
+  5.2 hours; with half a second to five seconds a statement the whole takes five to nine hours from the first pass of
+  the first start of this release, less if the script shows that some parts are kept. (On the test host, with the
+  table in memory, a statement of 256 parts of production's shape took 0.1 to 0.7 s.) A restart or a failed pass loses
+  nothing: the next pass goes on. Each pass that removed at least one part logs one line at INFO, and a pass that
+  removed none logs nothing:
+
+  ```
+  embedding parts removed parts=<n> references=<n>
+  ```
+
+  While the existing parts go, that is up to `parts=2048` a pass; afterwards a pass finds only the parts of runs that
+  ended without their worker's removal.
+- **What the removal does to the table's files.** From PostgreSQL's behaviour and the sizes above; none of it was
+  measured on production.
+  - *Space is made reusable, not returned.* A removed part leaves its heap row and its out-of-line rows dead until the
+    table is vacuumed; after that later parts reuse the space. A vacuum, the automatic one too, returns to the file
+    system only the pages at the end of the table, and of its out-of-line relation, that it finds empty. To cut them
+    off it takes that relation's ACCESS EXCLUSIVE lock for a moment: it does not queue for the lock, and it gives the
+    lock up when a statement waits for it. What lies before the last kept row stays in the files: after the removal the
+    relation can still take close to 108 GiB on disk and be nearly empty.
+  - *WAL.* The removal changes every out-of-line page that the removed parts fill, once. The first change of a page
+    after a checkpoint writes the page's image (`full_page_writes = on`), so the removal of the existing parts writes
+    about one image for each of those pages: about 103 GiB before compression, over the hours of the removal, at most
+    about 6 MB a second at the bounds above (on the test host a statement of 256 parts wrote 46 MB right after a
+    checkpoint, 55 MB where the values were stored with lz4). The vacuum that follows changes the same pages again, and
+    writes their images again where a checkpoint lies between.
+  - *What the deployment's settings change* (the chart as read on 2026-12-05, not the running server). Page images are
+    compressed before they are written (`wal_compression = lz4`), so what reaches the disk is less than these figures.
+    The factor was not measured on production and is small: these pages hold values that are compressed already
+    (145.9 GiB of text in 103.4 GiB), and on the test host it took 1 to 5 % off a removal statement's WAL. A page that
+    is changed again and again has its image written at most once in 15 minutes (`checkpoint_timeout`); a removal
+    changes a page once. At 6 MB a second an interval of 15 minutes collects at most about 5.4 GB, below `max_wal_size`
+    (16 GB), so the removal starts no checkpoint of its own. WAL is recycled after a checkpoint and not kept (no
+    archiving), so the removal's WAL does not collect on the disk.
+  - *Autovacuum.* No migration sets a vacuum parameter for this table. With PostgreSQL's default scale factor of 0.2
+    the out-of-line relation, about 58 million rows, is vacuumed whenever about 11.6 million of them are dead: about
+    every 133,000 removed parts, four or five times during the removal.
+  - *To make the space reusable at once*, after the removal: `VACUUM (VERBOSE) ch_index_checkpoints;`. It works under
+    the table's SHARE UPDATE EXCLUSIVE lock, which blocks no read and no write, and cuts off an empty end as every
+    vacuum does (above).
+  - *To return the space to the file system*: optional, an operator's command, at a time the owner chooses:
+
+    ```
+    SET lock_timeout = '5s';
+    VACUUM FULL ch_index_checkpoints;
+    ```
+
+    It writes a new copy of what is left (the decisions, 0.17 GiB, and the parts that are kept, whose bytes the script
+    prints) and needs that much free disk. It holds the table's ACCESS EXCLUSIVE lock for the whole copy: seconds to a
+    few minutes at the disk's rate. While it holds the lock every checkpoint statement waits: the running jobs' reads
+    and writes of accepted work, a purge, and the removals. A statement of the server that waits longer than its
+    statement timeout (30 s, below the lock timeout of 35 s) is cancelled; the worker records that as a transient
+    failure, holds the job with back-off and does not charge the attempt. Search never names the table. The
+    `lock_timeout` keeps the command from waiting behind a long transaction while every checkpoint statement queues
+    behind it; if it times out, it is run again.
+- **One release on the database.** A precondition of the deployment, which no gate in the code enforces: no process of
+  an earlier release works on the database beside this one. A deployment that stops the earlier server before it
+  starts this one meets it. A worker of an earlier release still takes embedding parts across runs: it reads a
+  candidate part without a lock and then records its reference. Where an earlier release does work beside this one,
+  two failures are possible, and neither loses a row that a run needs:
+  - A removal takes the part between that worker's read and its reference. The reference fails on the foreign key
+    (SQLSTATE 23503) and that worker's transaction changes nothing. The earlier release takes this for a fault of the
+    store and records the attempt as failed; such a failure counts against the job's attempts like any other, so a job
+    can end `Failed` by them. While the job has attempts left, its next attempt finds no part to take and embeds.
+  - That worker commits its reference after a removal's snapshot and before the removal locks the part. The removal's
+    statement fails on the foreign key and changes nothing; its pass fails (`epoch maintenance pass failed, next pass
+    in 60 seconds: …`) or, in a worker's lane, its retirement is left to the maintenance. The next pass finds the part
+    named by a reference of a run that has not ended, and keeps it.
+
+  A reference that an earlier release committed before a removal's snapshot keeps its part.
+- **A removal beside the start of another process.** A removal statement joins the list of what can still meet a start
+  (the paragraph "A start beside a serving stand-by, after the first application" under
+  [Browser sessions on the shared account tables](#browser-sessions-on-the-shared-account-tables-migration-034)). The
+  start's first transaction takes tables in the order of its migrations and holds each to its end: `ch_jobs`
+  exclusively in migration 003, `ch_index_checkpoints` in 010. A removal statement asks for `ch_index_checkpoints`
+  first, then for `ch_jobs`, `ch_sources` and `ch_index_checkpoint_refs`. One that begins while the start is between
+  003 and 010 holds `ch_index_checkpoints` and waits for `ch_jobs`; the start then waits for `ch_index_checkpoints`,
+  and PostgreSQL ends one of the two (`deadlock detected`, after its deadlock timeout). Which one is a matter of
+  timing. A start that is ended fails, leaves nothing (its transaction is rolled back) and is started again. A removal
+  that is ended has changed nothing: its pass is logged as failed, or its worker logs the retirement as left to the
+  maintenance, and the next pass removes the parts. It takes a second process whose start runs beside a serving one: a
+  stand-by, a server started beside a serving stand-by, or the `migrate` command beside a server. A process alone
+  meets its own start only if that start still runs 60 s after the process began: its maintenance makes its first
+  pass then, and its workers begin after the start. Migration 038 adds nothing to the start's order: it asks for SHARE
+  on `ch_index_checkpoints`, which the start holds exclusively from 010 on. The kind of failure is not new: requests
+  meet a start in the same way (that paragraph), and so do the retirements of the releases before this one.
+- **Rollback.** No script. The previous release starts and serves on a database that this release has served, once
+  this release is stopped (one after the other; both at once is what the precondition above excludes). A part that
+  this release removed is a miss of that release's lookup, after which it embeds. The parts and the references of the
+  runs that have not ended are all there. A part that this release stored has no content hash and is never taken by
+  that release's lookup. `down-027-window-reuse.sql` finds the part of every reference that is left. The index stays,
+  and that release runs with it. Nothing brings the removed parts back, and nothing needs them.
+
+## Vectors of pieces that search no longer serves (migration 039)
+
+- **What changes.** `ch_chunks` kept the text and the vector of every piece ever published. From this release on a
+  piece that search no longer serves keeps its text and loses its vector: the transaction that deletes a piece's
+  search row (the retirement of a replaced generation, of the generations of a replaced lineage, of the ranges that an
+  incremental version superseded) sets the piece's `ch_chunks.embedding` to NULL. NULL means that the chunk has no
+  search row and no vector. A chunk has a vector while it has a search row, while its generation is staged, and while
+  a source's published generation holds it: as that generation's own chunk, or through a piece segment of its lineage
+  that is valid at its version. Every earlier view of a session reads its chunks, passages and spans as before; search
+  reads vectors from `ch_search_chunks` only, which this release does not change. An earlier generation cannot be made
+  searchable again without embedding its texts again. A rebuild's retirement deletes the chunks themselves, as before.
+- **Migration 039** (applied by the start) drops `NOT NULL` from `ch_chunks.embedding`: a change of the catalog alone,
+  no scan and no rewrite. The statement needs the table's ACCESS EXCLUSIVE lock, which is no new lock: every start
+  takes it already, in migration 001 (`ALTER TABLE ch_chunks ADD COLUMN IF NOT EXISTS ordinal`, which asks for it
+  although the column exists), and holds it to the end of its first transaction, so the requests of another serving
+  process that read or write `ch_chunks` wait for that end, as before. The migration lengthens that transaction, and
+  their wait, by about a millisecond. It executes its `ALTER` only while the catalog shows the column `NOT NULL`: a
+  later start reads the catalog and asks for no lock there. Measured on a `ch_chunks` of 17.6 million rows: the
+  migration's text, the column nullable already, 0.2 to 2 ms; `ALTER … DROP NOT NULL`, the statement of a first
+  start, 1 ms (on another column of that table). While another session holds the table (a read of another process,
+  the script's preflight, a `VACUUM`: both below), a start waits as before, new readers of `ch_chunks` queue behind
+  it, and after the statement timeout the start fails and is made again.
+- **A retirement's units.** A unit of a generation's retirement works on at most 1,250 chunks, and a unit of a range's
+  retirement on at most 1,250 consecutive ordinals of the range's generation, which is as many chunks while that
+  generation's ordinals are unique (the next item; a unit of the release before deleted 10,000 search rows). A unit
+  deletes its chunks' search rows and clears their vectors in one statement, in a transaction of its own. Measured
+  on rows of production's average sizes among 17.6 million chunks and 6 million search rows (PostgreSQL 18.7,
+  `full_page_writes` and data checksums on, no `wal_compression`, the cache warm; each unit right after a checkpoint,
+  when every page it changes is written to the log whole): a unit took 0.13 to 0.3 s and wrote 28 to 60 MB of
+  write-ahead log. It wrote the most where its generation is much larger than the unit: a generation's unit takes the
+  chunks in the order of their ids, which is not the order in which they lie, so each of them is on pages of its own
+  (a unit of 2,500 such chunks wrote 97 to 106 MB, which is why the bound is 1,250). A unit locks the chunks and the
+  search rows it works on, and passes over a row that another transaction holds: a purge, the script below, a unit of
+  another retirement that covers the same chunk, the build of the word lists. A chunk that was passed over keeps its
+  search row and its vector, the retirement stays queued, and the next call (the worker's next retirement of the
+  source, or the next maintenance pass a minute later) starts from the retirement's row again: it reads the chunks
+  that are done, locks none of them, and takes the chunk. So a unit waits for no row lock while it holds one, and is
+  in no cycle of row locks with a purge, with the script or with another unit.
+- **The bound of a range's unit is of ordinals.** The server gives every chunk of a generation an ordinal of its own,
+  so 1,250 consecutive ordinals are at most 1,250 chunks. The database does not enforce that: the index over a
+  generation's ordinals is not unique, and migration 001 gave the ordinal 0 to every chunk of a table that had no such
+  column (on the team's database on 2026-12-05 no generation had two chunks at ordinal 0; the other ordinals were not
+  read). In a generation with equal ordinals a range's unit is larger than the units measured above. It runs under the
+  statement timeout (30 s). A unit that exceeds it is rolled back and leaves its range queued as it was, and the pass
+  that ran it ends there, logged as failed (`epoch maintenance pass failed, next pass in 60 seconds: …`; from the
+  worker, `retirement left to maintenance jobId=…`): what a pass does after that retirement, the removal of ended
+  runs' embedding parts included, waits until the range is looked at. Such a unit erases nothing that is held: the
+  rule of the next item decides every chunk of a unit, whatever their number.
+- **What a unit never erases, and its warning line.** A unit changes nothing of a chunk whose generation is staged,
+  or that a source's published generation holds, on the snapshot of its statement: it does not lock the chunk, and
+  the chunk keeps its search row and its vector. The statement reads this as a reader reaches a piece, from the
+  `published` pointers of the sources to their generations, their own chunks and their lineages' segments,
+  whichever source a generation, a segment's origin or a pointer is of. That costs a unit 2.5 ms and no write-ahead
+  log (measured with 12,350 sources). No writer of this release queues a retirement that names such a chunk; one
+  that does is a fault of whatever queued it (a row written by hand, by a repair, by a later writer). The unit
+  retires the other chunks of its batch, the retirement stays queued, and the pass that ran the unit logs one
+  warning line for it:
+
+  ```
+  search row retirement left queued: it names chunks that a staged or a published generation holds generation=<id> chunks=<n>
+  search row retirement left queued: it names chunks that a staged or a published generation holds origin=<id> pieceLo=<lo> pieceHi=<hi> chunks=<n>
+  ```
+
+  The first is of a row of `ch_generation_retirements` (`generation`), the second of a row of `ch_search_retirements`
+  (`origin`, `piece_lo`, `piece_hi`); the worker's retirement after a switch adds ` jobId=<id>`. (The server's log
+  prints each value after its field's name, as in its other lines: `generation=generation=<id> chunks=chunks=<n>`.)
+  `<n>` is the number of such chunks in the unit that met them, not in the whole generation or range:
+  every call ends at that unit, so what lies behind it is not retired while the row is as it is. The maintenance pass
+  logs the line again every 60 s for as long as the row is there. The pass does not fail for it: its other retirements
+  and its other steps run, and each pass reads the retirement's chunks up to that unit and writes nothing (15 to 50 ms
+  for each 1,250 chunks it walks). What to do when the line appears: nothing is lost and nothing is urgent, since the
+  unit erased nothing of what is held, and search and reads are as before. Report the line to the owner of the
+  archive, with what holds the chunks (read-only; `<id>` is the line's `generation` or `origin`):
+
+  ```
+  SELECT s.id AS source, s.published, m.lineage, m.since, m.until, m.lo, m.hi
+    FROM ch_sources s JOIN ch_generations p ON p.id = s.published
+    JOIN ch_lineage_segments m ON m.lineage = p.lineage AND m.kind = 'piece' AND m.since <= p.lineage_version
+      AND (m.until IS NULL OR m.until > p.lineage_version)
+    WHERE m.origin = '<id>'
+  UNION ALL SELECT s.id, s.published, NULL, NULL, NULL, NULL, NULL FROM ch_sources s WHERE s.published = '<id>';
+  SELECT generation, job_id, phase FROM ch_staged_generations WHERE generation = '<id>';
+  ```
+
+  A row of the first statement is a source whose published generation holds pieces of the generation (through the
+  segment shown, or as its own when the segment's columns are NULL); a row of the second is the staged generation
+  itself. One of the two is wrong, the queued row or what holds the chunks, and which is the owner's to decide: no
+  row of either queue and no segment is changed by hand without that decision. Once the queued row is gone, or
+  nothing holds the chunks any more, the line stops; in the second case the next pass completes the retirement.
+- **A unit beside the start of another process.** What "A start beside a serving stand-by, after the first
+  application" (under migration 034) says of requests holds of the maintenance's retirement units too, as it did before
+  this release: they join that paragraph's list of what can still meet a start. A unit of a generation's retirement
+  reads `ch_sources` in its first statement and asks for `ch_chunks` in its second; a start takes `ch_chunks`
+  exclusively in migration 001 and asks for `ch_sources` in 009. A unit that begins while the start is between the two
+  holds `ch_sources` and waits for `ch_chunks`, the start then waits for `ch_sources`, and PostgreSQL ends one of the
+  two (`deadlock detected`, after its deadlock timeout). A start that is ended leaves nothing; the process ends with
+  the one line of a failed start and is started again. A unit that is ended changes nothing: no search row and no
+  vector, and its retirement stays queued for the next call (the worker logs that the retirement is left to the
+  maintenance; a pass that fails so is followed by the next pass). The unit of a superseded range asks for `ch_chunks`
+  first, as the start does: where the unit of the release before, which asked for `ch_search_chunks` first, was ended
+  beside a start, this one waits for the start holding nothing that the start asks for, and goes on. All of this needs
+  a second process whose start runs beside a serving one (a stand-by, a server started beside a serving stand-by,
+  `migrate` beside a server); a deployment of one process does not have it.
+- **The rows that exist.** About 11.5 million of the 17.45 million rows of the team's `ch_chunks` had no search row on
+  2026-12-05 (estimated from the planner's row counts), 33 GiB of vectors. The retirements of this release clear what
+  they retire; the rows that earlier releases left are cleared once by the operator's script
+  `chronicle/scripts/clear-unserved-vectors.sql`, run with psql in autocommit as the service's database role, beside
+  the serving release. It creates no object.
+
+  ```
+  psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/clear-unserved-vectors.sql        # preflight: reads only
+  psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> \
+       [-v max_batches=<n>] [-v pause_seconds=<s>] [-v batch_rows=<n>] [-v from_generation=<uuid>] \
+       -f chronicle/scripts/clear-unserved-vectors.sql
+  ```
+
+  It prints `UNSERVED.<key>|<value>` lines (names, counts and ids, never stored text); the last line of a run that
+  reaches its end or a refusal is `UNSERVED.result|<outcome>`. A chunk is clearable when it has a generation and a
+  vector, has no search row, is of no staged generation, and no source's published generation holds it: the rule
+  of a unit, read the same way, from every source's `published` pointer. Such a chunk stays clearable, so the script
+  may be interrupted at any point and run again, and what is cleared is passed over. A chunk without a generation
+  (the column admits NULL; no writer of the server leaves one) is never cleared: the script leaves it as it is and
+  counts it in a line of the preflight.
+- **When to run it.** After this release has started on the database (migration 039) and serves, so that no unit of an
+  earlier release leaves a row behind the script. And after the removal of the embedding parts of ended runs has
+  ended on that database: `chronicle/scripts/embedding-part-counts.sql` prints `EMBPARTS.removable|0`
+  ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)). The passes of that removal write
+  write-ahead log for hours on an archive that earlier releases filled, and so does an apply of this script; the
+  apply begins when `removable` is 0, and not before. It may be run again at any time. After a rollback to the release
+  before and a new upgrade it is run once more. Before the embedding model is changed: a model change keeps the earlier
+  views, so it writes the served pieces again beside the old rows, and the space that the script and a vacuum free
+  inside `ch_chunks` is where those rows go. A run writes write-ahead log for hours (below): it is not run beside
+  another removal of that size.
+- **The preflight** is one statement of one snapshot, which reads `ch_chunks` three times and `ch_search_chunks` twice
+  (minutes): `UNSERVED.chunks`, `chunks.with_search_row`, `chunks.staged` (chunks of staged generations),
+  `chunks.cleared` (no vector), `chunks.to_clear` (clearable), `chunks.published_without_search_row`, the chunks that
+  a source's published generation holds and that have no search row, and `chunks.without_generation`, the chunks
+  without a generation that have a vector and no search row. The last two numbers are expected to be 0. Such chunks
+  are never cleared, and another number is a broken state to be looked at before an apply: of the first, a published
+  piece that search does not serve; of the second, chunks that no generation labels, which the script leaves as they
+  are and whose count is reported to the owner of the archive. Outcome `preflight-complete`. The statement changes
+  nothing and holds ACCESS SHARE on the six tables it reads for as long as it runs: 86 s on the measurement's
+  17.5 million chunks, most of them narrow rows, where production's are 19 GiB of heap. No read and no write of a row
+  waits for that lock. A start of another process does (migration 001 asks for ACCESS EXCLUSIVE on `ch_chunks`), and
+  the requests of a serving process queue behind the waiting start until it fails at its statement timeout: no process
+  is started while the preflight runs.
+- **The apply** needs `-v apply_irreversible=yes -v confirm_database=<the database's name>`: it destroys vectors that
+  only the embedding model can make again. It takes the generations in the order of their ids from `from_generation`
+  (default: the first), and of each its clearable chunks in the order in which their publication wrote them,
+  `batch_rows` a statement (default 2,500, at most 10,000), each statement in a transaction of its own that sets
+  `embedding` to NULL and writes nothing else. Every generation takes at least one statement, also one that has
+  nothing to clear, and after its statements a count of what it has left. A statement's transaction asks for ROW
+  EXCLUSIVE on `ch_chunks` first (`LOCK TABLE`), then takes ACCESS SHARE on the five tables its statement reads and
+  the row locks of the chunks it clears, and holds all of them to its commit; a count's transaction holds ACCESS SHARE
+  on `ch_chunks` and on those tables. On the measurement's rows a statement of 2,500 chunks took 0.2 to 0.5 s in a
+  generation of up to 50,000 chunks and up to 1.7 s in one of 100,000, a statement that found nothing 0.03 to 0.6 s,
+  and the count of a generation of 100,000 chunks 0.5 to 1.1 s: a statement may read all that its generation has left,
+  and the count reads the generation once. No read of a row waits for these locks, and no write but one of a chunk
+  that the statement holds. The start of a process does: it asks for `ch_chunks` exclusively and waits for as long as
+  such a transaction runs. So a transaction of the apply that locks `ch_chunks` has a bound: the script sets a
+  `transaction_timeout` of 60 s for each of them, and for it alone (the waits between statements are not counted), and
+  PostgreSQL ends one that takes longer (below). The script asks for its locks under a `lock_timeout` of 5 s and holds
+  none while it waits `pause_seconds`. For each statement psql shows a notice as it comes,
+  `UNSERVED.batch|<n>|generation=<id>|rows=<chunks cleared>|wal_bytes=<w>|ms=<t>`: the write-ahead log that the whole
+  cluster wrote and the time taken, from before the transaction's request for `ch_chunks` to after its commit. Each
+  time the script has cleared `batch_rows` chunks since its last wait, counted across generations, it waits
+  `pause_seconds` (default 5), after a commit and holding no lock. `max_batches` ends a run after that many
+  statements. It ends with the totals `UNSERVED.cleared`, `UNSERVED.batches`, `UNSERVED.waits`,
+  `UNSERVED.passed_over`, `UNSERVED.wal_bytes` and `UNSERVED.seconds` (of its statements; its waits are not counted),
+  and one outcome:
+  - `cleared`: it reached the last generation and passed over nothing;
+  - `incomplete`: it reached the last generation and passed over chunks that another transaction held (a retirement,
+    a purge): run it again;
+  - `slice-complete`, with `UNSERVED.next_generation|<id>`: it stopped after `max_batches` statements; run it again
+    with `-v from_generation=<that id>`.
+
+  An outcome speaks of the generations that its run went through: of a run that began at `from_generation`, of those
+  from there on. `cleared` at the end of such a run says nothing of the generations before it, in which an earlier
+  run may have passed chunks over (the `UNSERVED.passed_over` of that run). What certifies the whole table is the
+  preflight: its `chunks.to_clear` is 0.
+- **When it stops, and what to do then.** A refusal happens before any change and exits 3: `refused-unknown-mode`;
+  `refused-missing-tables` (the service's tables do not resolve in the session: wrong database, schema or role);
+  `refused-not-nullable` (the column is still `NOT NULL`: start this release first); `refused-invalid-variable`
+  (`batch_rows` is 1 to 10000, `pause_seconds` a number from 0 on, `max_batches` an integer from 1 on,
+  `from_generation` a UUID); `refused-unconfirmed` (an apply without its two confirmations).
+  `canceling statement due to lock timeout` (no result line, exit 3): a statement waited more than 5 s for a table's
+  lock, behind a start or another statement that locks a whole table; every earlier statement stays committed, and the
+  script is run again. `FATAL: terminating connection due to transaction timeout`, after which psql reports that the
+  connection to the server was lost and exits 2 (no totals, no result line): a transaction of the apply took more than
+  60 s, and PostgreSQL ended it by ending the script's session. That transaction is rolled back and none of its chunks
+  is changed; every earlier statement stays committed. Run the script again with
+  `-v from_generation=<the generation of the last UNSERVED.batch line>`; without it the run begins at the first
+  generation again, which is as correct and takes longer. On the measurement's rows the longest transaction took
+  1.7 s, in a generation of 100,000 chunks, more than any generation of the archive held when it was read on
+  2026-12-05. That is a margin and not a guarantee: the times are of the sizes and the statistics measured, PostgreSQL
+  may read and sort all that a generation has left, and what bounds a transaction is this timeout. Its 60 s count from
+  the statement that sets them, right before the transaction's request for `ch_chunks`: the wait for the table is
+  inside them (the lock timeout of 5 s ends that wait earlier), and they end with the transaction's commit, so the
+  waits between statements are not counted. If a run ends so twice at one generation, do not go on: report that
+  generation and the `UNSERVED.batch` lines to the owner of the archive.
+- **Beside the serving release.** A statement locks the chunks it clears and passes over a chunk that another
+  transaction holds, so it never waits for a row lock while it holds one and is in no cycle of row locks with a
+  statement of the server. A publication's chunks are of a staged generation until its switch, and are published
+  pieces with their search rows from it on: the script takes none of them. A chunk that a retirement's unit holds is
+  passed over; a chunk that the script holds is passed over by the unit, whose retirement stays queued and whose next
+  call finds the chunk cleared. Each transaction of the apply asks for `ch_chunks` first, by a `LOCK TABLE` before its
+  statement: beside the start of another process it waits holding no table, and goes on when the start has committed
+  (or ends at its `lock_timeout` when the start takes longer than 5 s). It holds no lock while it waits
+  `pause_seconds`.
+- **What the one-time removal does to the table.** None of this is measured; it is computed from the sizes read on
+  2026-12-05 (`ch_chunks`: 19.2 GiB of heap, 107.9 GiB out of line, three indexes of 2.86 GiB together).
+  - Rows cleared: about 11.5 million of 17.45 million. PostgreSQL does not change a row in place: each cleared row
+    gets a new version, the row without its 18-byte pointer to the vector (the out-of-line value and document are not
+    copied): about 13.4 GB of new versions, the old ones dead until a vacuum.
+  - Heap: grows until autovacuum frees the old versions; at PostgreSQL's default scale of 0.2 that is after 3.5
+    million dead rows, so the growth is of the order of 4 to 6 GiB, kept afterwards as free space.
+  - Indexes: `embedding` is in none of them, but the heap's pages are full, so a new version does not fit beside the
+    old one and each cleared row gets a new entry in all three: 34.6 million entries, about 1.9 GiB, reusable after
+    the vacuum.
+  - Out-of-line storage: two rows of each vector are dead, 23 million rows, about 33 GiB, reusable once the TOAST
+    relation is vacuumed (at the default scale twice during the run).
+  - Write-ahead log, before compression: the records, about 1.6 KB a row, 18 GB; page images of the heap pages left,
+    13.6 GB; of the TOAST pages that hold the vectors, 35 to 76 GB; of the leaf pages of `ch_chunks_pkey`, nearly all
+    79,800 of which a run changes in every checkpoint interval, 0.65 GB an interval, about 21 GB over eight hours at
+    an interval of 15 minutes (three times that at PostgreSQL's default of five); of the two other indexes, 2 to 4 GB.
+    Together of the order of 90 to 130 GB, 3 to 5 MB a second. Where `wal_compression` is set the images are
+    compressed before they are written, by a factor that was not measured. The vacuums change the heap and TOAST
+    pages once more.
+  - Time: 4,607 statements that clear 2,500 chunks, more where a generation ends inside a statement, and one
+    statement at least for each of about 37,000 generations. The script waits once for every 2,500 chunks it cleared:
+    4,607 waits of 5 s are 6.4 hours, and with the statements' own time about seven to eight hours.
+  - Returned to the operating system: nothing.
+
+  The first slice of a production run (`-v max_batches=<n>`) is the measurement that this lacks: the script prints
+  the seconds and the write-ahead log of its statements, and the operator sets `pause_seconds` from them. On the
+  measurement's rows (those of a retirement's units, above) a statement of 2,500 chunks took 0.2 to 1.7 s, by the
+  size of its generation (above), and wrote 34 to 50 MB where the chunks are of production's sizes, and 35 to 62 MB
+  where they are narrow rows spread over the table (the page of each row and the page that takes its new version).
+- **Afterwards.** To make the space reusable at once: `VACUUM (VERBOSE, TRUNCATE FALSE) ch_chunks;`.
+  - What it does: it reads the changed heap pages, the three indexes whole and the changed pages of the table's TOAST
+    relation, and writes the pages it cleans and their write-ahead log. On the measurement cluster (2.9 GiB of heap
+    and TOAST, 2.9 GiB of indexes) it took 19 s and wrote 0.94 GB of log. On production's 130 GiB it was not measured:
+    of the order of the time the disk takes to read them, tens of minutes at the least.
+  - Its lock: SHARE UPDATE EXCLUSIVE on `ch_chunks` from its first moment to its last, the time it works on the
+    table's TOAST relation included (seen in `pg_locks` beside a run). No read and no write of a row waits for it:
+    beside the running `VACUUM` a read and a write of a chunk and a statement of the script ended without a wait.
+  - What waits for it: another `VACUUM` or `ANALYZE` of the table, an index build, and the start of a server
+    process, whose migration 001 asks for ACCESS EXCLUSIVE on `ch_chunks` (beside the running `VACUUM` that statement
+    ended at its lock timeout). A `VACUUM` that an operator runs does not give way to a waiting session, as
+    autovacuum does. So while it runs no server process can start: a process that is restarted waits, the requests
+    of another serving process queue behind it, and after its statement timeout the start fails and is made again,
+    until the `VACUUM` has ended or is cancelled (`SELECT pg_cancel_backend(<its pid>);`, which holds no lock; what
+    the `VACUUM` has cleaned by then stays clean, and it is run again later).
+  - `TRUNCATE FALSE`: without it a `VACUUM` that finds the last pages of the table or of its TOAST relation empty
+    cuts them off under ACCESS EXCLUSIVE, which it holds briefly and gives up when another session waits; a read of
+    `ch_chunks` can wait for it meanwhile. The option keeps the command from that lock. The script leaves no empty
+    tail worth it: the newest rows are the served ones.
+
+  To return the space to the operating system, `VACUUM FULL ch_chunks` would rewrite the about 97 GiB that stay
+  under the table's ACCESS EXCLUSIVE lock, for tens of minutes at the least, while every search hit, every read of a
+  session's chunks and every publication waits: it is not a step beside a serving database, and this release does not
+  ask for it. Without it the freed space is what later publications fill.
+- **Rollback.** None of this needs a script. The previous release starts and serves on a database that this release
+  and the script have changed: it reads the vector of a staged chunk and of a published piece only, and those are
+  there; it never writes NULL; its start does not restore `NOT NULL`. Its retirements leave vectors behind again, so
+  after the next upgrade the script is run once more. `NOT NULL` cannot be restored once a vector is cleared.
 
 ## Provider back-off (`indexing.providerBackoff`)
 
@@ -918,11 +1448,48 @@ An annotation model must honor the structured JSON contract in the server README
 
 Use a compatible embedding endpoint with explicit model/revision/dimensions and query/document prefixes. `dimensions` is the expected response/storage shape and is always validated. `sendDimensions=false` is the default: the optional OpenAI `dimensions` request parameter is sent only when explicitly enabled for a model supporting output truncation. A native-dimensional Nemotron endpoint can reject even `dimensions=2048`; do not invent Matryoshka metadata or silently retry a failed request without the parameter. External endpoints remain supported; optional managed vLLM is described below and is not part of the archive executable's runtime closure. The [Nemotron model card](https://huggingface.co/nvidia/llama-nemotron-embed-1b-v2) documents 2048-dimensional output and `query: `/`passage: ` prefixes; its vLLM example requires a compatible vLLM version and reviewed, pinned remote model code. For [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2), full output is 768 dimensions, with `task: search result | query: ` and `title: none | text: ` prefixes for general retrieval. Do not apply both server-side and Chronicle-side prefixes. Truncated output requires a matching dimension/profile and appropriate normalization at the embedding service.
 
-For external endpoints, a revision string is an operator assertion about the served weights/tokenizer/pooling. Chronicle cannot detect a server silently replacing weights behind the same model name. Pin that deployment. Managed roles derive their revision from the checked file manifest, pinned runtime and result-affecting settings; credentials, GPU placement and ports are excluded. Deterministic HTTP fixtures do not establish GPU behavior or real-model quality; the separate opt-in CUDA evidence uses synthetic inputs, not production histories.
+For an endpoint whose identity the configuration declares, a revision string is an operator assertion about the served weights/tokenizer/pooling. Chronicle cannot detect such a server silently replacing weights behind the same model name. Pin that deployment, or let the server report its identity ("The embedding identity" below). Managed roles derive their revision from the checked file manifest, pinned runtime and result-affecting settings; credentials, GPU placement and ports are excluded. Deterministic HTTP fixtures do not establish GPU behavior or real-model quality; the separate opt-in CUDA evidence uses synthetic inputs, not production histories.
 
-The managed embedding role reports what it serves. Its launcher starts vLLM with a middleware (`nix/pkg/chronicle/embedding_manifest.py`) that answers `GET /v1/embeddings/manifest` with an `embedding-manifest-v1` document and adds the header `X-Embedding-Space` to every `200` answer of `POST /v1/embeddings`. The document states the embedding space (model, revision, dimensions, whether they are sent with a request, both prefixes, normalization) and, as details, the model's name, the SHA-256 identity of the verified weight list, the runtime, dtype, pooling, input tokens, native dimensions and Matryoshka widths; the header carries the id of that space. With an API key the embedding manifest is refused without it exactly as an embedding request is; with an explicitly empty key both are open. For a client that reads the document and checks the header, this holds: the launcher has verified the weight files against the list whose identity the document names, and refuses to start when the document names another list or another model than vLLM serves, so the document is tied to the files loaded at that start and not to a name; the server gives vectors of the stated dimensions and refuses a request for any other (for fewer than the native ones it keeps the leading components of every vector and normalises it, whether or not the request names the dimensions); and a change of weights, runtime or a result-affecting setting changes the derived revision and with it the id. This does not hold: the prefixes are applied by the client and the server cannot check them; a request that itself asks for another output (`use_activation: false`) is answered and stamped; only `/v1/embeddings` is stamped, while vLLM's `/pooling` and `/invocations` give the same vectors unstamped and, as observed with vLLM 0.32.0, without the API key, which vLLM asks for only under `/v1` and a few other prefixes, so the loopback binding and not the key keeps the server private; and the document is read once, at start, where the middleware refuses a file whose SHA-256 is not the one the launcher states of the bytes it checked. The launcher checks the weights' identity and the served model's name, not the model's native width: a manifest that misstates the native width or the width served gives answers of another width than it states, and every service refuses such an answer by its width. A managed server is ready only when it serves the validated manifest and stamps a probe's answer: after health and the served name, the unit's readiness check asks the manifest path and requires the very bytes the launcher validated, then embeds one text as a service does and requires the answer's one stamp to be the manifest's id and its one vector to have the manifest's dimensions, finite numbers and norm 1; a server that came up without the middleware, with another width or with unnormalised vectors fails the unit's start with a line that says which. Chronicle does not read the document yet: its configured revision is what it works with, for a managed endpoint too.
+The managed embedding role reports what it serves. Its launcher starts vLLM with a middleware (`nix/pkg/chronicle/embedding_manifest.py`) that answers `GET /v1/embeddings/manifest` with an `embedding-manifest-v1` document and adds the header `X-Embedding-Space` to every `200` answer of `POST /v1/embeddings`. The document states the embedding space (model, revision, dimensions, whether they are sent with a request, both prefixes, normalization) and, as details, the model's name, the SHA-256 identity of the verified weight list, the runtime, dtype, pooling, input tokens, native dimensions and Matryoshka widths; the header carries the id of that space. With an API key the embedding manifest is refused without it exactly as an embedding request is; with an explicitly empty key both are open. For a client that reads the document and checks the header, this holds: the launcher has verified the weight files against the list whose identity the document names, and refuses to start when the document names another list or another model than vLLM serves, so the document is tied to the files loaded at that start and not to a name; the server gives vectors of the stated dimensions and refuses a request for any other, because the launcher declares the manifest's one width to vLLM for every manifest (that declaration is what makes the server refuse the others; the readiness check below only samples the started server) and does not rest on what a version of vLLM does when none is declared (for EmbeddingGemma 2, vLLM 0.32 then refused every `dimensions` request and vLLM 0.34 answers four widths); for fewer dimensions than the native ones the server keeps the leading components of every vector and normalises it, whether or not the request names the dimensions; and a change of weights, runtime or a result-affecting setting changes the derived revision and with it the id. This does not hold: the prefixes are applied by the client and the server cannot check them; a request that itself asks for another output (`use_activation: false`) is answered and stamped; only `/v1/embeddings` is stamped, while vLLM's `/pooling` and `/invocations` give the same vectors unstamped and, as observed with vLLM 0.32.0 and 0.34.0, without the API key, which vLLM asks for only under `/v1` and a few other prefixes, so the loopback binding and not the key keeps the server private; and the document is read once, at start, where the middleware refuses a file whose SHA-256 is not the one the launcher states of the bytes it checked. The launcher checks the weights' identity and the served model's name, not the model's native width: a manifest that misstates the native width or the width served gives answers of another width than it states, and every service refuses such an answer by its width. A managed server is ready only when it serves the validated manifest and stamps a probe's answer: after health and the served name, the unit's readiness check asks the manifest path and requires the very bytes the launcher validated, then embeds one text as a service does and requires the answer's one stamp to be the manifest's id and its one vector to have the manifest's dimensions, finite numbers and norm 1; last it asks for the same text in the two ways a service does not ask, without `dimensions` where the manifest sends them, and with `dimensions` set to another width (the first of the manifest's Matryoshka widths that is not its dimensions; without one, half its dimensions and at least 1, so that a manifest of one dimension is asked for its own width, which shows nothing), and requires of each that no vector of another number of components than the manifest's comes back with a `200`. A server that came up without the middleware, with another width, with unnormalised vectors, or that gives another width when the dimensions are left out or another width is asked for, fails the unit's start with a line that says which. Of the two last requests these are not ready: a `200` that holds a vector of another width; no answer (none within the bound of a wait, or a connection that ends without one); and a redirect, which the readiness check follows for no request. These pass: an answer of any other status, which is what vLLM gives under the launcher's declaration; a `200` whose vectors have the manifest's width; and a `200` that holds no vector. The two requests are a check by sample of the server that was started (one other width, and the request without `dimensions`), not a proof that every other width is refused. The 60 seconds of the readiness check's requests after health and name bound each blocking socket operation of a request (the connection, the answer's head, each read of its body), not a request, and are outside `readinessTimeoutSeconds`; the check has no deadline of its own for these requests, and what bounds the whole is the unit's start timeout, `readinessTimeoutSeconds` and 30 seconds, at which the service manager stops a start that is still waiting. Chronicle reads the document and checks the header when its `embedding` block names the manifest with `manifestUrl` ("The embedding identity" below); with a block that declares the identity it asks nothing and checks nothing, for a managed endpoint too.
 
-To serve an embedding manifest from another deployment that starts vLLM through `nix/pkg/chronicle/model-runtime.py serve`, set the key `manifest` of the launcher's configuration to `{ "document": <manifest file>, "middleware": <path of embedding_manifest.py, alone in a directory>, "hfOverrides": <object> }`; `null` starts vLLM as before, and the key is required. With a manifest the launcher alone sets four options of vLLM: `--middleware`; `--hf-overrides`, the members of `hfOverrides` (`{}` for none; a text-only EmbeddingGemma 2 is `{"vision_config": null, "audio_config": null}`) with `matryoshka_dimensions` and `embedding_size` as the manifest's dimensions need them, which `hfOverrides` may not name; `--pooler-config`, with `dimensions` for fewer than the native ones and nothing else; and no `--api-key`, the key being the credential alone. The vLLM configuration must then be JSON (which is YAML), name the manifest's model as `served-model-name`, and be no second source of these four: the launcher refuses a key that vLLM's parser would read as one of them (the name, the name before a `.`, any abbreviation, `_` for `-`), a key with `=`, a key with `.` whose value is `true`, and a value that begins with `-` and is no whole number. Who starts vLLM by hand with the middleware sets `CHRONICLE_EMBEDDING_MANIFEST` to the file and `CHRONICLE_EMBEDDING_MANIFEST_SHA256` to the SHA-256 of its bytes. A run of EmbeddingGemma 2 under vLLM 0.32.0 on a GPU is recorded in `docs/drafts/20261205-0030-embedding-models/u2-model-server-gpu-run.md`; the container backend with its vLLM 0.29.0 image was not run with a manifest.
+To serve an embedding manifest from another deployment that starts vLLM through `nix/pkg/chronicle/model-runtime.py serve`, set the key `manifest` of the launcher's configuration to `{ "document": <manifest file>, "middleware": <path of embedding_manifest.py, alone in a directory>, "hfOverrides": <object> }`; `null` starts vLLM as before, and the key is required. With a manifest the launcher alone sets four options of vLLM: `--middleware`; `--hf-overrides`, the members of `hfOverrides` (`{}` for none; a text-only EmbeddingGemma 2 is `{"vision_config": null, "audio_config": null}`) with `matryoshka_dimensions` (the manifest's dimensions as the one width) and `embedding_size` (the native dimensions) for every manifest, which `hfOverrides` may not name, as it may not name `is_matryoshka` or `attribute_map` (which gives a member of the model's configuration another name), while what else `hfOverrides` changes of the model's configuration is the operator's, into which the launcher looks no further and of which the readiness check sees the started server by sample; `--pooler-config`, with `dimensions` for fewer than the native ones and nothing else; and no `--api-key`, the key being the credential alone. The vLLM configuration must then be JSON (which is YAML), name the manifest's model as `served-model-name`, and be no second source of these four: the launcher refuses a key that vLLM's parser would read as one of them (the name, the name before a `.`, any abbreviation, `_` for `-`), a key with `=`, a key with `.` whose value is `true`, and a value that begins with `-` and is no whole number. Who starts vLLM by hand with the middleware sets `CHRONICLE_EMBEDDING_MANIFEST` to the file and `CHRONICLE_EMBEDDING_MANIFEST_SHA256` to the SHA-256 of its bytes. A run of EmbeddingGemma 2 under vLLM 0.32.0 on a GPU is recorded in `docs/drafts/20261205-0030-embedding-models/u2-model-server-gpu-run.md`, and the same under vLLM 0.34.0, with the launcher's declaration of the one width on both and a comparison of the two runtimes' vectors, in `u2-model-server-vllm-0.34.0.md` beside it; the container backend with its vLLM 0.29.0 image was not run with a manifest.
+
+### The embedding identity (migration 037)
+
+The `embedding` block of the server's configuration states what Chronicle embeds with in one of two ways.
+
+- **Declared**: the block states the embedding space itself with `model`, `revision`, `dimensions`, `sendDimensions`, `queryPrefix` and `documentPrefix`, as before. Nothing is asked of the endpoint and no answer is checked.
+- **Reported**: the block has `manifestUrl` and none of those six keys. The URL is where the embedding server publishes its `embedding-manifest-v1` document; it has the scheme, host and port of `endpoint`, because the endpoint's credential is sent to it. For the managed role it is `<endpoint>/manifest`, for example `http://127.0.0.1:8001/v1/embeddings/manifest`. Model, revision, dimensions and prefixes are then the server's to state, and a model switch changes one deployment.
+
+Both keep `endpoint`, `credentialFile`, `timeoutSeconds` and `maxResponseBytes`. A block with `manifestUrl` and any of the six keys, and a block with neither, is refused where the configuration is read (`stage=config code=config`, a message that names the keys). So is a manifest URL of another origin than the endpoint's. A declared identity is recorded as a manifest and must be within a manifest's bounds: `model` and `revision` of 1 to 512 characters, each prefix of at most 1,024, no character of U+007F to U+009F, and a document of at most 16,384 bytes. Neither kind of identity may hold U+0000 in its model, revision or prefixes: Chronicle's catalogue of embedding spaces cannot store that character, so a declared block with it is refused where the configuration is read, and a reported manifest with it fails the start (`stage=identity code=config`), before anything is written. A configuration outside them, which earlier releases accepted, is refused with a message that names the bound.
+
+**From the Nix modules.** The option `smind.services.chronicle.embedding` (NixOS) takes either kind: `model`, `revision`, `dimensions`, `queryPrefix` and `documentPrefix` (with `sendDimensions`, false unless set), or `manifestUrl` with those left unset and `sendDimensions` left false. The module refuses both at once and neither at evaluation and renders only the keys of the block's kind. A changed identity of either kind is adopted at the server's next start, after which the affected owners keep their earlier profile until they rebuild their archive index (below). Beside the managed embedding role of the same host (`models.embedding`, below) the block stays declared and `manifestUrl` is refused: the role derives the manifest it serves from the block's dimensions, `sendDimensions` and prefixes. Under Home Manager, `smind.hm.services.chronicle.settings.embedding` is written to the server's file as given, except that a `manifestUrl` whose value is null is not written (the value of the NixOS option, which a deployment may give there, holds one for a declared block), and the server refuses a mixed or an empty block at its start. A reported block is written out there with its `manifestUrl`.
+
+**What a start does.** Before anything is built, a start with a reported block reads the manifest it adopted last from the database, then asks the server what it serves (one request, at most 10 seconds, no transaction open):
+
+| The server answers | The database has | The start |
+|---|---|---|
+| a manifest | the same one | keeps it: `embedding manifest kept id=…` |
+| a manifest | another one, or none | adopts the answered one: `embedding manifest adopted id=… model=… revision=… dimensions=… replaced=…` |
+| nothing (unreachable, an HTTP error, no valid manifest) | a manifest | goes on with the saved one: `embedding manifest unverified id=… code=…: the saved manifest stays bound` |
+| nothing | none | fails: `chronicle failure stage=identity code=model-identity-unknown` |
+
+A credential file that cannot be read is a configuration failure (`stage=identity code=config`), whatever is saved. The configuration the server is then built from has the manifest's model, revision, dimensions and prefixes, and every check of a declared identity is made of it. The archive's start records an adoption in the table `ch_embedding_manifests` (migration 037: a row for each adoption, in their order, with the manifest's document, `reported` or `declared`, and the time; rows are never changed or deleted), in the transaction that applies the migrations and before it registers the space. A declared block is recorded the same way, as a manifest without details. The lines above are logged among the start's lines once the server listens (`chronicle start …`); `migrate` prints them on standard error after its other lines. `migrate` and `reseed-claim-order` resolve the identity as a serving start does; the reseed records nothing.
+
+The decision is recorded only while the ledger still holds the adoption it was made on. When another process's start adopted a manifest after this one read the ledger (two processes that start at the same time after a model change or on a new archive, a `migrate` beside a starting server), this start fails, `chronicle failure stage=migrate code=conflict`, and nothing of it exists: the ledger and the registered profiles are as the other start left them, and a manifest that was replaced is not adopted again by a start that could not ask its server. Start it again, as a supervisor's restart does: it reads the ledger anew and decides on what it finds. A declared block is decided and recorded the same way (its start reads the ledger before it is built, too). The start's first transaction, which applies the migration files and records the decision, runs at READ COMMITTED whatever the default level of the database or the role is: it sets the level itself before it takes the start lock, so that it reads the ledger as the starts before it left it.
+
+**Upgrading and switching.** The first start of this release on an existing archive creates the table and adopts the manifest of the configured block; nothing else of the embedding identity changes, and an earlier release ignores the table. (The same start applies the release's other migrations: the index over the embedding parts, with its gate, is described under "Embedding parts of ended runs".) Switching a deployment from a declared block to a reported one whose manifest states the same seven values (the six keys and cosine normalization) changes nothing: the space and profile ids are the same, the start logs `kept`, no owner's target is refused and no job is queued. Check the ids before the switch: the manifest's id is the SHA-256 that `embedding manifest adopted id=…` printed for the declared block.
+
+**After a start that adopted another manifest**, Chronicle is as after a changed `embedding` block: owners keep their target profile, their ingest (while their indexing is on), Activity reads and retries are refused, semantic and hybrid search are refused for readers who see their sources, **Switch without backfill** refuses the other embedding space, and each owner's **Rebuild archive index** is the way forward. The start says so in a second line: `embedding manifest adopted: owners whose target profile is of another embedding space keep their earlier profile until they rebuild their archive index owners=N`.
+
+**While the server runs** (reported identity only), every answer of the embedding endpoint must carry the header `X-Embedding-Space` with the id of the bound manifest, for an indexing batch and for a query alike; the server also asks the manifest again every 30 seconds, and at once after an answer with another stamp. Its log has one line for each change of what it knows (while the log does not take them, at most 64 wait, and the oldest of more are dropped):
+
+- `embedding service reports another manifest bound=… reported=… …: embedding is held; restart to adopt`. The hold: no embedding request is sent, and an indexing lane, which asks before each claim, begins none. A claim that had begun when the hold began is completed and its attempt charged. So at the beginning of a hold at most one attempt per lane is charged: the job in flight, or the one whose claim had begun (`model-identity`, stage `Embedding`). A job charged so is queued again and is claimed once the hold has ended; a job that was on its last attempt becomes `Failed`, and its owner retries it as any failed job. A process that serves without workers (`serve-standby`) holds its searches the same way. Semantic and hybrid search answer `unavailable` ("semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected"); lexical search, reads and ingest are unaffected, and stored vectors are not touched. Putting the earlier model back ends the hold without a restart (`embedding manifest verified again id=…`) and indexing resumes. A restart adopts the reported manifest instead, with the consequences above. The start of another process (a `migrate`, a second server) that adopts the reported manifest does not change a process that runs: it stays bound to the manifest it was started under, and holds, until it is started again.
+- `embedding manifest unverified id=… code=…: the saved manifest stays bound`: the manifest cannot be asked for. This is no hold. Indexing and search go on, and every answer is still checked for its stamp.
+
+An answer without the stamp, or with another one, gives no vector even while the server reports the bound manifest (a proxy that drops the header, a second server behind one address). The indexing attempt then fails `model-identity` at stage `Embedding` and is charged as a model failure is: the job is `Failed` after five attempts and is retried from **Activity** once the service is corrected. A search answers `unavailable` as above. A declared identity has neither check.
+
+Chronicle's storage on ClickHouse keeps no such record.
 
 ### Optional managed GPU model serving
 

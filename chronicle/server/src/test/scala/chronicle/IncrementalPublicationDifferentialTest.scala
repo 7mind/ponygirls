@@ -36,8 +36,14 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     }
     val incremental=new PostgresArchive(db,config)
-    try run(Fixture(config,full,db,incremental,new PostgresArchive(db,full),new PostgresSearch(db,incremental,config),new PostgresArchiveIndex(db,incremental,config))) finally db.close()
+    running=Some(db)
+    try run(Fixture(config,full,db,incremental,new PostgresArchive(db,full),new PostgresSearch(db,incremental,config),new PostgresArchiveIndex(db,incremental,config))) finally { running=None; db.close() }
   }
+  /** The database of the running case, for `whole`. */
+  private var running=Option.empty[Database]
+  /** Invariant I1 (vector-retention spec E2.R3) after a publication: no chunk without a vector has a search row, is
+    * staged, or is a piece of a published generation. */
+  private def whole(): Unit = assertEquals(running.getOrElse(fail("no case is running")).transaction(VectorRetentionFixtures.broken),Nil)
   private def message(id: String,position: Int,text: String): Message = Message(id,None,"user",text,None,position)
   private def request(values: List[Message],source: Option[SourceIdentity],revision: Int): IngestRequest = {
     val raw=values.map(m => Json.obj("id"->Json.fromString(m.id),"text"->Json.fromString(m.text)).noSpaces+"\n").mkString
@@ -93,7 +99,7 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO(text.map(embedding))
     def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker queried embedding"))
   }
-  private def drain(worker: Worker): Unit = while(worker.once.unsafeRunSync()) {}
+  private def drain(worker: Worker): Unit = while(worker.once.unsafeRunSync()) whole()
   private def uuid(r: java.sql.ResultSet,column: Int): UUID = r.getObject(column,classOf[UUID])
   private def published(f: Fixture,owner: String,session: UUID): UUID = f.incremental.session(owner,session).view.generationId.getOrElse(fail("not published"))
   private final case class Lineage(lineage: UUID,version: Option[Int],format: String,parent: Option[UUID],pieces: Long)
@@ -241,7 +247,8 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
       val incrementalRows=plans.zip(sessions).map { case ((owner,_,_),session) => rows(f,published(f,owner,session)) }
       val incrementalAnswers=owned.toList.sortBy(_._1).map((owner,ids) => answers(f,owner,ids))
       pin()
-      // The same revisions published as roots (every window's accepted work reused: no model call).
+      // The same revisions published as roots (every window's decision reused: no annotation call; the pieces are
+      // embedded again, to the same vectors).
       annotator.calls.set(0)
       plans.zip(sessions).foreach { case ((owner,_,_),session) => f.incremental.retry(owner,job(f,session)) }
       drain(complete)
@@ -326,6 +333,7 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
       f.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_lease() CASCADE"))
       assert(incremental.once.unsafeRunSync())
       assertEquals(published(f,"a",session),generation)
+      whole()
       assertEquals(lineage(f,generation),Lineage(root,Some(1),GenerationRows.lineageFormat,Some(root),58))
       // Windows 1, 3 and 4 (pieces 8-15, 24-39) are written again under the new metadata, window 2 (16-23) keeps the
       // root's rows; window 5 on is the generation's own.
@@ -517,16 +525,16 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     // The rows around the tail, not the lineage's (before the history the table is small and a plan may scan it whole).
     val after=examined()
     assert(after<=16,s"segment rows examined: $before of the lineage's $base, with a history of 16,000 more $after")
-    // The same revision published whole takes the rebuild's accepted work (no model call): equal to the incremental version.
+    // The same revision published whole takes the rebuild's decisions (no annotation call): equal to the incremental version.
     annotator.calls.set(0)
     f.incremental.retry("a",job(f,session))
     drain(complete)
     assertEquals(annotator.calls.get,0)
     assertEquals(rows(f,published(f,"a",session)),incrementalRows)
-    // The reuse lookup of a checkpoint that 2,000 runs referenced (a recurring part across many versions) examines a
-    // bounded number of reference and generation rows, not its referrers.
+    // The reuse lookup of a checkpoint that 2,000 runs referenced (a recurring decision across many versions) examines
+    // a bounded number of reference and generation rows, not its referrers.
     val (checkpointJob,stage,content)=f.db.transaction(c => Sql.one(c,"""SELECT k.job_id,k.stage,k.content_hash FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id
-      WHERE j.session_id=? AND k.content_hash IS NOT NULL AND k.stage='Embedding' ORDER BY k.job_id,k.run_id,k.window_ordinal,k.part LIMIT 1""",session)(r => (uuid(r,1),r.getString(2),r.getString(3)))).get
+      WHERE j.session_id=? AND k.content_hash IS NOT NULL AND k.stage='Annotation' ORDER BY k.job_id,k.run_id,k.window_ordinal,k.part LIMIT 1""",session)(r => (uuid(r,1),r.getString(2),r.getString(3)))).get
     f.db.transaction { c =>
       Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs(job_id,run_id,stage,window_ordinal,part,input_hash,source_job,source_run,source_stage,source_window,source_part,output_hash)
         SELECT k.job_id,gen_random_uuid(),k.stage,100000+i,0,repeat('0',64),k.job_id,k.run_id,k.stage,k.window_ordinal,k.part,k.output_hash

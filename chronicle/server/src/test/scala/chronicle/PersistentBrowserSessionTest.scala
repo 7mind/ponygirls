@@ -37,7 +37,7 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
     config <- Resource.eval(IO(Fixtures.config().copy(sessionTtlSeconds=ttl,secureCookies=secure,allowedOrigin=if(secure) "https://chronicle.invalid" else "http://127.0.0.1:8448",allowInsecureHttp= !secure)))
     runtimeClient <- EmberClientBuilder.default[IO].build
     services <- {
-      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(config); make[Client[IO]].fromValue(runtimeClient) }
+      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config)); make[Client[IO]].fromValue(runtimeClient) }
       ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
     }
     _ <- Resource.eval(IO.blocking { services.database.initialize(); services.database.transaction(c => Sql.exec(c,"DELETE FROM ponygirls_account_sessions")) })

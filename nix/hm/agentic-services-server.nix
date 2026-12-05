@@ -27,6 +27,9 @@ let
   json = pkgs.formats.json { };
   accounts = import ../lib/service-account-options.nix { inherit lib; };
   indexingPolicy = import ../lib/service-indexing-options.nix { inherit lib; };
+  embeddingIdentity = import ../lib/embedding-identity.nix { inherit lib; };
+  # An embedding block as its service reads it: the keys of its kind of identity alone.
+  renderEmbedding = embedding: if embedding == null then null else embeddingIdentity.render embedding;
   # Haystack's store: PostgreSQL (`database`) or ClickHouse (`clickhouse`), by `storage`. Each section is rendered when
   # its options are given; the units wait for the selected store's readiness unit, and PostgreSQL's backup exists only
   # while PostgreSQL is selected.
@@ -138,7 +141,7 @@ let
     authReloadMs = 1000;
     webRoot = "${cfg.haystack.package}/share/haystack/web";
     auth = haystackAuth.value;
-    retrieval = cfg.haystack.retrieval;
+    retrieval = cfg.haystack.retrieval // { embedding = renderEmbedding cfg.haystack.retrieval.embedding; };
   } // lib.optionalAttrs (cfg.haystack.database != null) {
     database = builtins.removeAttrs cfg.haystack.database [ "readinessUnit" ];
   } // store.render {
@@ -157,7 +160,7 @@ let
     port = cfg.manure.port;
     data_dir = cfg.manure.dataDirectory;
     migration_receipt_dir = cfg.manure.migrationReceiptDirectory;
-    embedding = cfg.manure.embedding;
+    embedding = renderEmbedding cfg.manure.embedding;
     api_origin = endpoints.urls.manure;
     allow_insecure_http = cfg.manure.allowInsecureHttp;
     allowed_api_origins = cfg.manure.legacyOrigins;
@@ -190,7 +193,8 @@ let
     inherit (blabber) maxConnections authReloadMs limits live presenceWindowMs retention;
     retrieval = blabber.retrieval // {
       embedding = if blabber.retrieval.embedding == null then null
-        else blabber.retrieval.embedding // { operationUrl = credentialFree "operationUrl" blabber.retrieval.embedding.operationUrl; };
+        else embeddingIdentity.render blabber.retrieval.embedding // { operationUrl = credentialFree "operationUrl" blabber.retrieval.embedding.operationUrl; }
+          // lib.optionalAttrs (blabber.retrieval.embedding.manifestUrl != null) { manifestUrl = credentialFree "manifestUrl" blabber.retrieval.embedding.manifestUrl; };
     };
     database = builtins.removeAttrs blabber.database [ "readinessUnit" ] // {
       jdbcUrl = credentialFree "jdbcUrl" blabber.database.jdbcUrl;

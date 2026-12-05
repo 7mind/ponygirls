@@ -27,7 +27,12 @@ let
     };
     indexing.allowOptIn = true;
   };
-  homes = lib.mapAttrs (_: home) (stores.settings // { inherit everything; });
+  # The same endpoint with the identity the embedding service reports: `manifestUrl` in the place of the space's members.
+  reported = everything // {
+    retrieval.embedding = builtins.removeAttrs everything.retrieval.embedding [ "model" "revision" "dimensions" "sendDimensions" "documentPrefix" "queryPrefix" "normalization" ]
+      // { manifestUrl = "http://127.0.0.1:8081/v1/embeddings/manifest"; };
+  };
+  homes = lib.mapAttrs (_: home) (stores.settings // { inherit everything reported; });
   # The migration's unit under Home Manager, each store selected in turn and with a heap bound.
   migratingHomes = lib.mapAttrs (_: home) {
     migratingOnPostgresql = stores.settings.postgresqlWithClickhouse // { migrateStore.enable = true; };

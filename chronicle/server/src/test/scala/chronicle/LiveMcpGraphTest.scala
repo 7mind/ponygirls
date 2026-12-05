@@ -48,7 +48,7 @@ final class LiveMcpGraphTest extends munit.FunSuite {
       })
       production: Module=_root_.chronicle.plugins.ChroniclePlugin
       module=production.overriddenBy(new ModuleDef {
-        make[Config].fromValue(config)
+        make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(Client.fromHttpApp(provider))
         make[LiveMcpGraph]
       })
@@ -117,7 +117,7 @@ final class LiveMcpGraphTest extends munit.FunSuite {
       provider: HttpApp[IO]=cats.data.Kleisli(_ => entered.complete(()).void *> IO.never[Response[IO]].onCancel(cancelled.complete(()).void))
       production: Module=_root_.chronicle.plugins.ChroniclePlugin
       module=production.overriddenBy(new ModuleDef {
-        make[Config].fromValue(config)
+        make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(Client.fromHttpApp(provider))
         make[ModelTelemetry].fromValue(telemetry)
         make[LiveMcpGraph]

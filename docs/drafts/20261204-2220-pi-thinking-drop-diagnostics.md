@@ -1,8 +1,9 @@
 # Why every answer carries a long `diagnostics` list, and what it costs
 
 Status: 2026-12-05. Sections 1 to 7 are the finding of 2026-12-04 (decision Q418). The owner then chose option A
-of section 6 (decision Q419); section 8 says what was built, on what evidence, and what a live check still has
-to show. No patch to pi follows from the finding without a further decision. The session it was measured on is
+of section 6 (decision Q419); section 8 says what was built first and on what evidence. Section 9 is the live
+test after the deployment and the correction that followed it: the rule lost its third clause. Where sections 8
+and 9 differ, section 9 holds. No patch to pi follows from the finding without a further decision. The session it was measured on is
 private: this file gives counts, sizes, timings and field names only. The scripts that produced every figure
 are beside it in `20261204-2220-pi-thinking-drop-diagnostics/`; each takes a session file as its argument and
 prints numbers only.
@@ -129,8 +130,8 @@ change and the only one that leaves both the journal and the upload as they are.
   the recorded reports do not distinguish that from the rule.
 - Whether stripping stale blocks on the client changes the API's cache behaviour. The documentation says that
   removed blocks count no input tokens; it does not say how they enter a cache key. Whether the API binds a
-  block to the conversation as it was sent or as it was shown to the model is not said either. Both wait for
-  the live check of section 8.3.
+  block to the conversation as it was sent or as it was shown to the model is not said either. (Both were
+  settled by the live test: section 9.2.)
 - 19 rises of the count with no batch of edits, compaction, thread resend or list-less answer before them
   (section 8.1 groups what the rule misses into 35 events and says what stood before them; their mechanism is
   still not established).
@@ -139,6 +140,11 @@ change and the only one that leaves both the journal and the upload as they are.
   the model thinks.
 
 ## 8. What was built (decision Q419, option A)
+
+*Corrected by section 9. This section describes the rule as first built and deployed, with three clauses. The
+live test refuted the assumption behind the third clause (section 9.2, fact 3) and showed its cost (fact 2);
+the rule now has the first two clauses only (section 9.4). The figures of this section's table are those of the
+three-clause rule under the first model of the API; section 9.3 gives both rules under the corrected model.*
 
 The owner chose option A. `ponygirls-context-archive` now leaves stale thinking blocks out of the requests while
 the archive is ON: `src/stale-thinking.ts`, called from a handler of pi's `context_with_system` event with the
@@ -220,7 +226,10 @@ Cuckoo, 29 after a mid-conversation system message), but none was measured by it
 
 ### 8.3 The live check
 
-Still to come after the change is active in real sessions: `live-check.py <session.jsonl> <ISO time of the
+*A controlled live test was run on 5 December 2026: section 9. A check on real sessions is still to come; what
+it should show with the corrected rule is in section 9.5.*
+
+As planned before the deployment, after the change is active in real sessions: `live-check.py <session.jsonl> <ISO time of the
 activation>` prints, for the answers before and after that moment, the share with a report and the entries per
 answer (both should fall to near nothing), the share with a thinking block (should not fall: a fall would mean
 that the API switches thinking off for requests whose earlier answers lack their blocks), the cached share of
@@ -242,3 +251,121 @@ block on 57.7% of the answers, 90.2% of the input read from the cache.
   next request if pi skips that request's `context` handler too, which needs another extension's message object
   with a throwing accessor in both requests.
 - The replay is one session and a model of the API. Section 8.3 is what turns it into an observation.
+
+## 9. The live test, and the correction that followed (5 December 2026)
+
+### 9.1 The test
+
+Three sessions of the same 22 scripted prompts, each prompt answered in three requests with a thinking block
+(66 requests per session), through the deployed Pi 1.8.0 and an Anthropic model on the gateway route, thinking
+level high. The files the prompts work on are generated (invented words and numbers); the project's thresholds
+were set to 12% and 2%, so that an archive pass happens at about 120,000 tokens: two passes per session. Only
+the gateway provider and one build of the extension were loaded: the build before the change, the build as
+deployed (section 8, three clauses), a variant of it whose rule does not read the API's reports, and afterwards
+the build of the corrected tree (section 9.4). The scripts are in `live-test/` beside this file (`drive.sh`,
+`gen.py`, `show.py` for the per-request tables, which are there as `arm-*-table.txt`, and `live-trace.mjs` for
+what a function leaves out at each request of a session).
+
+| | before the change | as deployed | variant without the third clause | corrected build |
+|---|---|---|---|---|
+| answers with a report of dropped blocks, of 66 | 34 | 3 | 3 | 3 |
+| report entries stored | 1,307 | 4 | 4 | 4 |
+| input tokens | 4,564,997 | 4,553,401 | 4,567,896 | 4,570,284 |
+| of them written to the provider's prompt cache | 309,515 (6.8%) | 394,809 (8.7%) | 311,434 (6.8%) | 311,573 (6.8%) |
+| answers with a thinking block | 66 | 66 | 66 | 66 |
+| requests that failed | 0 | 0 | 0 | 0 |
+| size of the journal | 829 KB | 705 KB | 706 KB | 707 KB |
+
+The reports go away with either form of the rule, the API goes on thinking, and nothing fails. As deployed, the
+session wrote 27.6% more tokens to the prompt cache than without the change; without the third clause, 0.6%.
+
+### 9.2 What the test showed about the API
+
+Each at a few requests of one model on one route. Answers are named turn.request.
+
+1. **A block that the API drops is not part of the cached prompt.** As deployed, request 20.1 left out the block
+   of answer 19.1, which had been sent and dropped at the two requests before; it read 48,237 tokens from the
+   cache, the whole request that had ended behind that answer. In the variant, request 12.1 left out the two
+   dropped blocks of turn 11 and read 98.8% of its input from the cache. Leaving such a block out costs nothing.
+2. **Leaving out a block that the API still accepts makes the provider write its cache anew from that block
+   on.** As deployed, request 12.1 also left out the block of answer 1.1, which stands before every replaced
+   message and was accepted until then: 11.5% of the input came from the cache and 37,996 tokens were written,
+   the whole conversation. Request 12.2 left out the block of answer 11.3, the answer that carried the report:
+   10.3% from the cache, 42,929 written. After the second pass the same two steps wrote 5,544 and 10,536 tokens
+   where the variant wrote 461 and 5,161: a cache entry from before the block was in reach there.
+3. **The API's check of a block does not depend on the thinking blocks before it.** At four requests a block
+   was accepted after an accepted block before it had been left out (11.3 after 1.1, 12.1 after 11.3, 19.3
+   after 19.2, 20.1 after 19.3). Of the two readings left open in section 7, the stricter one is refuted.
+
+### 9.3 What that means for section 8
+
+The third clause ("the answer or a later one carries the API's report") was chosen on a model in which a block
+left in the request after one before it was taken out is dropped by the API (section 8.1, the comparison of the
+narrow and the wide form, and the model under the table). Fact 3 refutes that model, and fact 2 shows what the
+clause costs: it is the clause that takes blocks the API still accepts.
+
+The replay of the recorded session, with the model corrected (`replay4-cache.mjs`; a kept block is dropped when
+clauses 1 and 2 say so or when it stood before one of the 35 events of section 8.1, and for nothing else):
+
+| | recorded | three clauses | two clauses |
+|---|---|---|---|
+| report entries stored | 1,054,566 | 4,573 (0.43%) | 63,229 (6.0%) |
+| answers without any entry, of the 7,050 | 0 | 6,050 | 5,136 |
+| thinking blocks uploaded per request, median | 171 | 11 | 15 |
+| thinking blocks the model is shown per request, mean | 27.2 | 25.3 | 27.2 |
+| requests that leave out a block the API accepts | | 169 (2.4%) | 0 |
+| tokens written to the cache, more than recorded | | 0.4% to 3.2% | none |
+
+The range in the last row: the lower figure lets every such request write only what follows the block; the
+higher one takes a cache entry to be in reach only within about 20 content blocks before the end of a request
+(the provider's documentation) and not at all in the request after a full rewrite, which makes 33 of the 169
+requests write the whole conversation. Neither is measured on real sessions.
+
+So the third clause bought the last 5.6% of the entries with extra cache writes and with 7% of the thinking
+blocks the model would otherwise still see.
+
+### 9.4 The correction
+
+The rule has two clauses. An answer's thinking blocks are stale when, on the branch from the first kept entry
+of the latest compaction on, a context edit after the answer replaced a message entry before it, or a
+compaction came after it. The API's reports are not read. What section 8 says of the turn in progress, the last
+answer, the kinds of items and answers that are never touched, and of copies in place of changes, holds as
+before.
+
+A block that is stale for another cause (section 8.2) therefore stays in the request, and the API goes on
+dropping and reporting it until an archive pass or a compaction comes after it: on the recorded session that is
+the 6% of the entries in the table.
+
+How the correction was checked:
+
+- The committed function decides as the variant that ran live at every request of the three live sessions, and
+  on the recorded session it gives the figures of the "two clauses" column (`live-trace.mjs`,
+  `replay4-cache.mjs`).
+- A reviewer of a second model family compared it with the three-clause function on 20,000 generated inputs: it
+  equals that function on a branch without reports, and an independent scan of the two clauses; the old
+  function alone stripped 1,388 further answer positions. Its one finding was a gap in the tests (no test would
+  have noticed the rule ignoring an edit whose replacement is a string); a test closes it.
+- 32 single mutations of the function and the handlers, the two that bring a report clause back among them,
+  each fail a test of the extension (153 tests).
+- The fourth live session of section 9.1 ran the extension as built from the corrected tree, driven by
+  `live-test/drive.sh` as it is in this directory: the same four report entries as the variant, and 311,573
+  tokens written to the cache (the variant 311,434, the build before the change 309,515).
+
+The rule is not the API's own check. On the recorded session it named one block more than the API reported at
+24 of the 7,050 requests (section 8.1); in such a request the block left out is one the API accepts, and fact 2
+applies to it.
+
+### 9.5 Still not established
+
+- Nothing is measured on real sessions yet: no session had been started under the deployed build when this was
+  written. `live-check.py` (section 8.3) is the instrument, and with the corrected rule its expectations are:
+  reports on few answers and short, except in stretches after one of the other causes of section 8.2; the share
+  of the input read from the cache as before.
+- One model on one route, two passes per session. The direct Anthropic provider with message threads, and
+  OpenAI reasoning items, were not tested.
+- The estimate of the cache cost on the recorded session rests on a model of the provider's cache.
+- Why the blocks behind the 35 events are stale. By fact 3 it is not the thinking blocks before them.
+- Edits that restore originals (the archive switched OFF): the rule counts them like any other edit. By the
+  API's documentation a block written before the original was replaced should be accepted again once the
+  original is back; the rule would then leave such blocks out after the archive is switched ON again, with one
+  more rewrite of the cache. Not tested.

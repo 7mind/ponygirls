@@ -1,0 +1,7 @@
+read_at_utc	state	no_source	at_source_head	jobs
+2026-12-05 12:44:52.368794	Complete	f	f	27461
+2026-12-05 12:44:52.368794	Complete	f	t	13375
+2026-12-05 12:44:52.368794	Failed	f	f	20317
+2026-12-05 12:44:52.368794	Failed	f	t	1286
+2026-12-05 12:44:52.368794	Running	f	t	1
+(5 rows)

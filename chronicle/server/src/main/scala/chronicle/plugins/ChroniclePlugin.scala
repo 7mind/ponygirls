@@ -10,7 +10,8 @@ object ChroniclePlugin extends PluginDef {
   make[logstage.IzLogger].fromValue(logstage.IzLogger())
   make[IndexProfileCatalog].from { (config: Config) => IndexProfileCatalog.current(config) }
   make[Database].fromResource[DatabaseResource]
-  make[ArchiveLifecycle].from { (db: Database,config: Config) => new PostgresLifecycle(db,config) }
+  // The embedding identity is the process's own value, as its configuration is: `Main` resolves it before the graph.
+  make[ArchiveLifecycle].from { (db: Database,config: Config,identity: EmbeddingIdentity) => new PostgresLifecycle(db,config,identity.resolution,identity.told) }
   make[ArchiveDeclaration].from { (config: Config,catalog: IndexProfileCatalog) => ArchiveDeclaration.of(config,catalog) }
   make[JobBudget].from { (clock: java.time.Clock) => new JobBudget(JobLimits.production,clock) }
   make[Auth].from { (db: Database,config: Config,jobs: JobBudget,clock: java.time.Clock) => new Auth(db,config,jobs,clock) }
@@ -39,7 +40,7 @@ object ChroniclePlugin extends PluginDef {
   make[Embedder].from[OpenAIEmbedder]
   make[Worker.FailureBackoff].fromValue(Worker.FailureBackoff.production)
   make[Worker.Leases].fromValue(Worker.Leases.production)
-  make[WorkerArchive].from { (db: Database,config: Config,layout: RevisionLayoutPolicy,raws: RawStream.Policy) => WorkerArchive(new PostgresArchive(db.background,config,layout,raws)) }
+  make[WorkerArchive].from { (db: Database,config: Config,layout: RevisionLayoutPolicy,raws: RawStream.Policy,logger: logstage.IzLogger) => WorkerArchive(new PostgresArchive(db.background,config,layout,raws,logger)) }
   make[Worker].from { (archive: WorkerArchive,annotator: ProblemPassageAnnotator,embedder: Embedder,config: Config,profiles: IndexProfileCatalog,
       admission: ModelAdmission,logger: logstage.IzLogger,backoff: Worker.FailureBackoff,snapshots: SnapshotAdmission,leases: Worker.Leases) =>
     new Worker(archive.archive,annotator,embedder,config,profiles,admission,logger,backoff,snapshots,leases)
@@ -68,7 +69,7 @@ object ChroniclePlugin extends PluginDef {
   make[UploadStore].from[PostgresUploads]
   make[RawStream.Policy].fromValue(RawStream.Policy.production)
   make[RawStream]
-  make[StorageMaintenance].from { (db: Database) => new PostgresMaintenance(db.maintenance) }
+  make[StorageMaintenance].from { (db: Database,logger: logstage.IzLogger) => new PostgresMaintenance(db.maintenance,logger) }
   make[EpochMaintenance].fromResource[EpochMaintenanceResource]
   make[BrowserRpc]
   make[Http]

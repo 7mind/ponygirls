@@ -31,7 +31,7 @@ class CursorWebSocketTest extends munit.FunSuite {
     EmberClientBuilder.default[IO].build.use { client =>
       val module=new ModuleDef {
         include(_root_.chronicle.plugins.ChroniclePlugin)
-        make[Config].fromValue(config)
+        make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[org.http4s.client.Client[IO]].fromValue(client)
       }
       ChronicleInjector().produceGet[RuntimeServices](module).use { services =>

@@ -1,0 +1,8 @@
+QUERY PLAN
+Aggregate  (cost=26671.18..26671.19 rows=1 width=48)
+  ->  GroupAggregate  (cost=0.56..26593.68 rows=4428 width=24)
+        Group Key: ch_chunks.generation
+        Filter: (count(*) > 1)
+        ->  Index Only Scan using ch_chunks_order on ch_chunks  (cost=0.56..26282.38 rows=29049 width=16)
+              Index Cond: ((generation IS NOT NULL) AND (ordinal = 0))
+(6 rows)

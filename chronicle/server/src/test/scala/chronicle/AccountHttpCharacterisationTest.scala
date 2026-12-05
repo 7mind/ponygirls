@@ -189,7 +189,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     runtimeClient <- EmberClientBuilder.default[IO].build
     services <- {
       val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
-        make[Config].fromValue(config)
+        make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(runtimeClient)
         make[logstage.IzLogger].fromValue(logger(recorder))
         make[Auth].from { (jobs: JobBudget) => new Auth(recorded,config,jobs,clock) }

@@ -67,7 +67,7 @@ final class ChronicleJdbcRuntimeTest extends FunSuite {
     requirePostgres()
     val c = Fixtures.config()
     val module = new ModuleDef {
-      make[Config].fromValue(c)
+      make[Config].fromValue(c); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(c))
       make[IndexProfileCatalog].fromValue(IndexProfileCatalog.current(c))
       make[Database].fromResource[DatabaseResource]
     }

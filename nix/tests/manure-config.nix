@@ -1,11 +1,23 @@
 # Native check-config parses config only; referenced secrets/roots/DB/models must
 # not be opened. Special-file references make accidental IO fail boundedly.
+# It also accepts what the Home Manager stack renders for an embedding endpoint of each kind (declared: the members of
+# the embedding space; reported: manifestUrl in their place), as the files they are: none of the paths they name exists.
 { pkgs, manurePackage }:
 let native=manurePackage.nativeArtifact;
+  endpoint={operationUrl="http://127.0.0.1:8081/v1/embeddings";credentialFile="/run/secrets/embedding-key";deadlineMs=30000;maxResponseBytes=1048576;maxBatch=16;maxInputBytes=16384;maxRequestBytes=1048576;maxConcurrent=2;maxQueued=8;batchSize=4;leaseSeconds=120;pollIntervalMs=500;};
+  kinds={
+    declared=endpoint//{model="fixture-embedding";revision="fixture-v1";dimensions=384;sendDimensions=false;documentPrefix="passage: ";queryPrefix="query: ";normalization="cosine";};
+    reported=endpoint//{manifestUrl="http://127.0.0.1:8081/v1/embeddings/manifest";};
+  };
+  # The stack's legacy binding, without flake inputs (every package of the fixtures is given).
+  rendered=embedding:(pkgs.lib.evalModules {
+    specialArgs={inherit pkgs;};
+    modules=[(import ../hm/agentic-services-server.nix {inputs={};}) ./user-services-stub.nix ./agentic-services-legacy-config.nix {smind.hm.services.agentic.manure.embedding=embedding;}];
+  }).config.lib.ponygirls.agenticServices.manureConfig;
 in pkgs.runCommand "manure-native-config-only-boundary" {
   nativeBuildInputs=[pkgs.python3];
 } ''
-  python3 - ${native}/libexec/manure-server <<'PY'
+  python3 - ${native}/libexec/manure-server ${rendered kinds.declared} ${rendered kinds.reported} <<'PY'
   import json,os,pathlib,subprocess,sys,tempfile
   artifact=pathlib.Path(sys.argv[1])
   with tempfile.TemporaryDirectory(prefix='manure-config-only-') as directory:
@@ -26,6 +38,10 @@ in pkgs.runCommand "manure-native-config-only-boundary" {
       assert invoke().returncode!=0
       config['allowed_api_origins']=['http://localhost:12345','http://localhost:12345']
       assert invoke().returncode!=0
+  for rendered in sys.argv[2:]:
+      result=subprocess.run([str(artifact),'check-config',rendered],capture_output=True,text=True,timeout=5)
+      assert result.returncode==0 and result.stdout.strip()=='MANURE_CONFIG_OK',(rendered,result.stdout,result.stderr)
+      print('check-config accepted the rendered embedding block of',sorted(json.loads(pathlib.Path(rendered).read_text())['embedding']))
   PY
   touch "$out"
 ''

@@ -1,0 +1,223 @@
+Pager usage is off.
+psql:index-for-each-space.sql:12: NOTICE:  table "x_d" does not exist, skipping
+psql:index-for-each-space.sql:12: NOTICE:  table "x_s" does not exist, skipping
+psql:index-for-each-space.sql:12: NOTICE:  table "x_old" does not exist, skipping
+psql:index-for-each-space.sql:12: NOTICE:  table "x_new" does not exist, skipping
+psql:index-for-each-space.sql:12: NOTICE:  table "x_q" does not exist, skipping
+DROP TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 100000
+INSERT 0 10000
+CREATE TABLE
+CREATE TABLE
+INSERT 0 100000
+INSERT 0 100000
+VACUUM
+VACUUM
+  rows  | heap  | out_of_line 
+--------+-------+-------------
+ 100000 | 11 MB | 391 MB
+(1 row)
+
+== 1. The index of the earlier rows, as each layout has it before the change (a build over 100,000 rows)
+Timing is on.
+CREATE INDEX
+Time: 24383.823 ms (00:24.384)
+CREATE INDEX
+Time: 22527.218 ms (00:22.527)
+Timing is off.
+     index     |  size  
+---------------+--------
+ x_d_hnsw_d768 | 195 MB
+ x_s_hnsw_p1   | 195 MB
+(2 rows)
+
+== 2. What the adopting start creates. D: nothing, the index of 768 dimensions exists. S: the index of the new profile, which no row has yet.
+== The predicate on the plain column reads the heap only; the predicate vector_dims(embedding) reads every vector out of line.
+                    QUERY PLAN                    
+--------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: shared hit=1429
+   ->  Seq Scan on x_s (actual rows=0.00 loops=1)
+         Filter: (profile = 'p2'::text)
+         Rows Removed by Filter: 100000
+         Buffers: shared hit=1429
+ Planning:
+   Buffers: shared hit=15 read=1
+ Planning Time: 0.102 ms
+ Execution Time: 6.691 ms
+(10 rows)
+
+                    QUERY PLAN                    
+--------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: shared hit=401429
+   ->  Seq Scan on x_s (actual rows=0.00 loops=1)
+         Filter: (vector_dims(embedding) = 256)
+         Rows Removed by Filter: 100000
+         Buffers: shared hit=401429
+ Planning:
+   Buffers: shared hit=5
+ Planning Time: 0.064 ms
+ Execution Time: 257.443 ms
+(10 rows)
+
+BEGIN
+Timing is on.
+CREATE INDEX
+Time: 398.464 ms
+Timing is off.
+   mode    | granted 
+-----------+---------
+ ShareLock | t
+(1 row)
+
+COMMIT
+== 3. What the insertions of the change meet: 10,000 rows of the new profile, one statement
+== D: into the graph that holds the 100,000 earlier entries
+Timing is on.
+INSERT 0 10000
+Time: 52316.417 ms (00:52.316)
+Timing is off.
+== S: into the own, empty graph of the new profile (the index of the earlier profile takes no entry)
+Timing is on.
+INSERT 0 10000
+Time: 32643.712 ms (00:32.644)
+Timing is off.
+VACUUM
+VACUUM
+     index     |  size  
+---------------+--------
+ x_d_hnsw_d768 | 215 MB
+ x_s_hnsw_p1   | 195 MB
+ x_s_hnsw_p2   | 20 MB
+(3 rows)
+
+== 4. A semantic leg of the new profile during the change, with the settings of the server (CandidateSql.configureStatements)
+== The query vector is a row of the EARLIER profile: in the shared graph that row is the nearest entry.
+SELECT 1
+SET
+SET
+SET
+SET
+== 4a. D, the shape of the statement of today (Search.scala:348): the dimension as a literal, the profile as a filter
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=1000.00 loops=1)
+   Buffers: shared hit=106706
+   InitPlan 1
+     ->  Seq Scan on x_q (actual rows=1.00 loops=1)
+           Buffers: shared hit=1
+   ->  Index Scan using x_d_hnsw_d768 on x_d ch (actual rows=1000.00 loops=1)
+         Order By: ((l2_normalize(embedding))::halfvec(768) <=> (l2_normalize((InitPlan 1).col1))::halfvec(768))
+         Filter: (profile = 'p2'::text)
+         Rows Removed by Filter: 12203
+         Index Searches: 1
+         Buffers: shared hit=106706
+ Planning:
+   Buffers: shared hit=39 read=1
+ Planning Time: 0.177 ms
+ Execution Time: 158.987 ms
+(15 rows)
+
+== 4b. S, the profile as a literal and no test of the dimension: the index of the profile, and no row removed
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=1000.00 loops=1)
+   Buffers: shared hit=17893
+   InitPlan 1
+     ->  Seq Scan on x_q (actual rows=1.00 loops=1)
+           Buffers: shared hit=1
+   ->  Index Scan using x_s_hnsw_p2 on x_s ch (actual rows=1000.00 loops=1)
+         Order By: ((l2_normalize(embedding))::halfvec(768) <=> (l2_normalize((InitPlan 1).col1))::halfvec(768))
+         Index Searches: 1
+         Buffers: shared hit=17893
+ Planning:
+   Buffers: shared hit=14
+ Planning Time: 0.245 ms
+ Execution Time: 30.307 ms
+(13 rows)
+
+== 4c. S, the same with the test of the dimension kept, as the statement has it today: which plan the planner takes
+                                                      QUERY PLAN                                                      
+----------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=1000.00 loops=1)
+   Buffers: shared hit=101573
+   InitPlan 1
+     ->  Seq Scan on x_q (actual rows=1.00 loops=1)
+           Buffers: shared hit=1
+   ->  Sort (actual rows=1000.00 loops=1)
+         Sort Key: (((l2_normalize(ch.embedding))::halfvec(768) <=> (l2_normalize((InitPlan 1).col1))::halfvec(768)))
+         Sort Method: top-N heapsort  Memory: 168kB
+         Buffers: shared hit=101573
+         ->  Seq Scan on x_s ch (actual rows=10000.00 loops=1)
+               Filter: ((profile = 'p2'::text) AND (vector_dims(embedding) = 768))
+               Rows Removed by Filter: 100000
+               Buffers: shared hit=101573
+ Planning:
+   Buffers: shared hit=1
+ Planning Time: 0.135 ms
+ Execution Time: 193.021 ms
+(17 rows)
+
+== 4d. S, the profile as a parameter: a generic plan cannot prove the predicate of the index, a custom plan can
+PREPARE
+SET
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
+ Limit
+   InitPlan 1
+     ->  Seq Scan on x_q
+   ->  Gather Merge
+         Workers Planned: 1
+         ->  Sort
+               Sort Key: (((l2_normalize(ch.embedding))::halfvec(768) <=> (l2_normalize((InitPlan 1).col1))::halfvec(768)))
+               ->  Parallel Seq Scan on x_s ch
+                     Filter: (profile = $1)
+(9 rows)
+
+SET
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
+ Limit
+   InitPlan 1
+     ->  Seq Scan on x_q
+   ->  Index Scan using x_s_hnsw_p2 on x_s ch
+         Order By: ((l2_normalize(embedding))::halfvec(768) <=> (l2_normalize((InitPlan 1).col1))::halfvec(768))
+(5 rows)
+
+RESET
+== 4e. S, the profile only through a sub-select, as IndexProfiles.compatibleSql has it today: the index of the profile is not taken
+                                                      QUERY PLAN                                                      
+----------------------------------------------------------------------------------------------------------------------
+ Limit
+   InitPlan 1
+     ->  Seq Scan on x_q
+   ->  Sort
+         Sort Key: (((l2_normalize(ch.embedding))::halfvec(768) <=> (l2_normalize((InitPlan 1).col1))::halfvec(768)))
+         ->  Seq Scan on x_s ch
+               Filter: EXISTS(SubPlan 2)
+               SubPlan 2
+                 ->  Result
+                       One-Time Filter: ('p2'::text = ch.profile)
+(10 rows)
+
+== 4f. S, a leg over the earlier profile (a return, 7.2): its own index
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=1000.00 loops=1)
+   Buffers: shared hit=58354
+   InitPlan 1
+     ->  Seq Scan on x_q (actual rows=1.00 loops=1)
+           Buffers: shared hit=1
+   ->  Index Scan using x_s_hnsw_p1 on x_s ch (actual rows=1000.00 loops=1)
+         Order By: ((l2_normalize(embedding))::halfvec(768) <=> (l2_normalize((InitPlan 1).col1))::halfvec(768))
+         Index Searches: 1
+         Buffers: shared hit=58354
+ Planning:
+   Buffers: shared hit=1
+ Planning Time: 0.035 ms
+ Execution Time: 92.375 ms
+(13 rows)
+

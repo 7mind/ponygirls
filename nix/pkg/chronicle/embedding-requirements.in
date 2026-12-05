@@ -1,4 +1,4 @@
-vllm==0.33.0
+vllm==0.34.0
 transformers==5.19.0
 # Reference container compiler/bindings (the Torch CUDA runtime is 13.0).
 cuda-python==13.4.4
