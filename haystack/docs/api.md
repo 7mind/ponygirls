@@ -59,7 +59,8 @@ store would have to make for it, where the store bounds one (on ClickHouse one
 block, which no request reaches). It is final: the same request sent again is as
 large.
 
-The limit of a request body is 3 MiB, on these routes and on `/mcp`. Once a body is
+The limit of a request body is 3 MiB, on `/mcp` and on the `POST` routes above
+that read one (the legacy `logout` reads none). Once a body is
 known to be beyond it, by its declared length or by what has arrived, the server
 reads on and drops what it reads, because the HTTP server ends a connection whose
 request body was not read to its end. It reads at most 12 MiB of the body in all
