@@ -55,6 +55,9 @@ let
   embeddingSpace = [ "model" "revision" "dimensions" "sendDimensions" "documentPrefix" "queryPrefix" "normalization" ];
   reportedEmbedding = builtins.removeAttrs embedding embeddingSpace // { manifestUrl = "http://127.0.0.1:8081/v1/embeddings/manifest"; };
   reported = withBlabber { retrieval.embedding = reportedEmbedding; };
+  # A manifest address with an `@` in its path: no user information.
+  manifestAtInPath = "http://127.0.0.1:8081/v1/models/embed@v2/manifest";
+  reportedAtInPath = withBlabber { retrieval.embedding = reportedEmbedding // { manifestUrl = manifestAtInPath; }; };
   embeddingRule = "smind.hm.services.agentic: blabber.retrieval.embedding states either manifestUrl (the embedding service reports its identity) or all of model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix and normalization (the configuration declares it), never both and never neither.";
   full = withBlabber {
     agentTokenFile = "/run/secrets/blabber-agent-token";
@@ -159,6 +162,7 @@ let
     headless = rendered headless;
     full = rendered full;
     reported = rendered reported;
+    reportedAtInPath = rendered reportedAtInPath;
     explicitKey = rendered explicitKey;
     http = rendered http;
     edge = rendered edge;
@@ -289,6 +293,15 @@ assert failures reported == [ ] && (rendered reported).retrieval.embedding == re
 assert failures (withBlabber { retrieval.embedding = reportedEmbedding // { maxRequestBytes = 1; maxResponseBytes = 1; maxInputBytes = 1; }; }) == [ ];
 assert refused "blabber.retrieval.batchSize must not exceed retrieval.embedding.maxBatch" (withBlabber { retrieval = { embedding = reportedEmbedding; batchSize = 17; }; });
 assert refused "maxBatch must be at most 1024" (withBlabber { retrieval.embedding = reportedEmbedding // { maxBatch = 1025; }; });
+# The manifest's address: an `@` in its path is admitted and rendered; a query is refused as for the operation's
+# address, whatever it holds, and user information is refused. (With a synthetic key in them: B1 below.)
+assert failures reportedAtInPath == [ ] && (rendered reportedAtInPath).retrieval.embedding.manifestUrl == manifestAtInPath;
+assert lib.all (url: let config = withBlabber { retrieval.embedding = reportedEmbedding // { manifestUrl = url; }; };
+  in builtins.length (failures config) == 1 && typeRefused (rendered config)
+    && refused "blabber.retrieval.embedding.manifestUrl must be an http(s) URL without user information, query or fragment: a key comes from retrieval.embedding.credentialFile, never from the URL." config)
+  [ "http://127.0.0.1:8081/v1/manifest?variant=embed" "http://embed@127.0.0.1:8081/v1/embeddings/manifest" "http://embed:v2@127.0.0.1:8081/v1/embeddings/manifest" ];
+# The operation's address keeps its rule: an `@` in its path is refused as before.
+assert refused "blabber.retrieval.embedding.operationUrl must be an http(s) URL" (withBlabber { retrieval.embedding = embedding // { operationUrl = "http://127.0.0.1:8081/v1/models/embed@v2/embeddings"; }; });
 # Exactly one kind: both at once, neither, and a space with a member missing are refused with the rule, which names
 # the options, and with nothing else (no size is computed from a member that is not stated).
 assert failures (withBlabber { retrieval.embedding = embedding // { inherit (reportedEmbedding) manifestUrl; }; }) == [ embeddingRule ];

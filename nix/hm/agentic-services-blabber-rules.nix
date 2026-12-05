@@ -6,8 +6,6 @@ let
   defaultPorts = { https = 443; http = 80; };
   maxPort = 65535;
   originPattern = "(https?)://([a-z0-9.-]+)(:([1-9][0-9]{0,4}))?";
-  # An http(s) URL that carries no key: no user information, query or fragment.
-  keylessHttpUrl = url: builtins.match "https?://[^/?#@[:space:]]+(/[^?#@[:space:]]*)?" url != null;
 in
 {
   inherit originPattern defaultPorts;
@@ -26,12 +24,14 @@ in
   };
   # Stricter than the server, which admits a query: the module cannot tell a key in a query from a parameter.
   operationUrl = {
-    admits = keylessHttpUrl;
+    admits = url: builtins.match "https?://[^/?#@[:space:]]+(/[^?#@[:space:]]*)?" url != null;
     message = "${context}: blabber.retrieval.embedding.operationUrl must be an http(s) URL without user information, query or fragment: a key comes from retrieval.embedding.credentialFile, never from the URL.";
   };
-  # The operation's key is sent to the manifest's address too: the same form.
+  # The operation's key is sent to the manifest's address too: no user information, query or fragment either (the
+  # query as for the operation). User information is part of the authority, which ends at the first `/`; an `@` in the
+  # path is none and is admitted.
   manifestUrl = {
-    admits = keylessHttpUrl;
+    admits = url: builtins.match "https?://[^/?#@[:space:]]+(/[^?#[:space:]]*)?" url != null;
     message = "${context}: blabber.retrieval.embedding.manifestUrl must be an http(s) URL without user information, query or fragment: a key comes from retrieval.embedding.credentialFile, never from the URL.";
   };
 }
