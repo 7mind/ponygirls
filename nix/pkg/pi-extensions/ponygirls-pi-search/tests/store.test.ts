@@ -133,7 +133,7 @@ test('an index of another format, word rule or chunk rule starts empty, and one 
   const others: IndexVersions[] = [
     { ...INDEX_VERSIONS, format: INDEX_VERSIONS.format + 1 },
     { ...INDEX_VERSIONS, format: INDEX_VERSIONS.format + 1, wordRule: INDEX_VERSIONS.wordRule + 1 },
-    { format: INDEX_VERSIONS.format + 1, wordRule: INDEX_VERSIONS.wordRule + 1, chunkRule: INDEX_VERSIONS.chunkRule + 1 },
+    { ...INDEX_VERSIONS, format: INDEX_VERSIONS.format + 1, wordRule: INDEX_VERSIONS.wordRule + 1, chunkRule: INDEX_VERSIONS.chunkRule + 1 },
     INDEX_VERSIONS,
   ];
   putNote(directory);
