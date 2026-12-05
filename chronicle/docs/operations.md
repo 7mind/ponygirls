@@ -557,6 +557,111 @@ below).
 - `check-legacy-free.sql` reads the sessions with an end from the shared table (`LP.sessions.deadline`) and expects
   `ponygirls_account_sessions` in place of `ch_sessions`.
 
+## Word lists (migration 036)
+
+- **Migration 036** makes the word lists of the word search: the table `ch_search_words` (one row a search row: the
+  words of the passage's text, summary and tags as one `tsvector`, with its GIN index `ch_search_words_fts`), the column
+  `ch_revision_info.words` (one list for each metadata value of a revision), seven functions (`ch_words_plain`,
+  `ch_words_cased`, `ch_word_list`, `ch_passage_words`, `ch_metadata_words` and the two trigger functions) and two
+  triggers: every statement that inserts search rows inserts their lists, and every revision's info row gets its
+  metadata lists as it is inserted, whichever release writes. A list goes with its search row. This release only
+  keeps the lists; no search reads them yet. Ledger row 36 says that every search row has its list, every head its
+  metadata lists and that the index is valid.
+- **Before the first start of this release on an existing archive.** A start builds the lists itself only on an archive
+  of at most 10,000 search rows and 50,000 sources. A larger one it refuses with `migration-required` until
+  `chronicle/scripts/build-036-search-words.sql` has run, and it refuses an invalid `ch_search_words_fts` (an
+  interrupted concurrent build) at any size. Run the script before the upgrade, while the running release keeps
+  serving, with psql in autocommit:
+
+  ```
+  psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/build-036-search-words.sql
+  psql -X -q -v ON_ERROR_STOP=1 -c 'SET ROLE <owner>' -f chronicle/scripts/build-036-search-words.sql    # an admin session
+  ```
+
+  It prints `BUILD036.<key>|<value>` lines (names, counts and ids, never stored text) and ends with
+  `BUILD036.result|built` once the ledger row is written.
+- **How long.** Measured on production on 2026-12-05 (read-only, the functions' bodies written out): the work of
+  2,000 search rows took 10.3 to 11.3 s in one session and 7.3 to 8.0 s in each of six concurrent sessions, 85 % of it
+  waiting for reads of the chunk's row and its out-of-line JSON. So one session needs about 9 hours for 5.9 million
+  search rows, and six sessions over disjoint ranges about 1.1 hours each; more sessions were not measured. The ids are version-3 UUIDs, so ranges by
+  the first hexadecimal digit are equal shares: `-v from=00000000-0000-0000-0000-000000000000 -v
+  until=30000000-0000-0000-0000-000000000000` is three sixteenths. `from` and `until` are both exclusive: a search row
+  whose id is a bound itself is left to the last run. Sessions over ranges: start one, wait until it has printed
+  `BUILD036.objects|present`, then start the others (started together they would race in step 2); when all have ended
+  `range-complete`, run the script once without a range for steps 4 to 6.
+- **As the owner of the service's tables.** The script compares its role with the owner of `ch_search_chunks` and
+  `ch_revision_info` before it makes anything, and stops (`refused-another-role`, with the `SET ROLE` command) when they
+  differ. Objects made by another role, a superuser included, would belong to that role: the trigger then runs the
+  service's insert into a table the service may not write, so every publication of the serving release fails
+  (`permission denied for table ch_search_words`), and the next start fails at `CREATE OR REPLACE FUNCTION` (`must be
+  owner of function`). An admin session becomes the owner with `-c 'SET ROLE <owner>'` ahead of `-f`: the whole file
+  then runs as that role. `down-036` makes the same check.
+- **What the script does.** (1) A preflight that only reads: the role, PostgreSQL 18 with the Unicode 16.0 tables, the
+  counts, and a probe (about 10 s): a digest of the word lists of every character, which must be the one the tests
+  hold; a database host whose text search parser or Unicode tables give another digest is refused before anything is
+  made (`refused-another-probe`; what to do then is a decision of its own). (2) The objects, by the migration file a
+  start runs. (3) The lists of the search rows that have none, 200 rows a batch in id order, each batch committed.
+  (4) The metadata lists of the heads that have none. (5) `CREATE INDEX CONCURRENTLY IF NOT EXISTS
+  ch_search_words_fts`. (6) The final check (no search row without a list, no head without metadata lists, the index
+  valid), and only then ledger row 36.
+- **Beside the serving release.** The script only inserts lists, sets the `words` of head rows that have none and
+  creates objects. From step 2 on the triggers list everything the serving release writes. A batch locks the search
+  rows it lists until it commits and never waits for a row: a search row that the serving release is deleting at that
+  moment is passed over. So the script cannot deadlock with a statement of the serving release; a delete of the
+  serving release (a retirement, a purge) that meets a row of a running batch waits for that batch, about a
+  second, and can meet several batches one after another. A row that was passed over is gone when its deletion
+  commits; if the deletion is rolled back the row has no list, and the next run lists it. The script can be
+  interrupted at any point and run again; what exists is passed
+  over. Several sessions can share step 3: `-v from=<uuid> -v until=<uuid>` confines a run to the search rows with
+  `from < id < until`, and such a run ends after step 3 (`range-complete`, with
+  `BUILD036.range.search_rows_without_list`: how many search rows of its range have no list); a last run without them
+  does the rest. The index build of step 5 waits, as every concurrent build, for the transactions that have written
+  the table.
+- **When it stops, and what to do then.** A run that ends otherwise than `built` or `range-complete` has written no
+  ledger row; after the remedy the same command is run again and goes on where it stopped.
+  - `refused-another-role`: run it as the owner (the printed `BUILD036.as_owner` line). `refused-invalid-range`:
+    `from` and `until` must be UUIDs. `refused-missing-tables`: the session's schema is not the service's.
+    `refused-another-server`, `refused-another-probe`: this database host is not the tested one; do not upgrade, and
+    ask for a decision. Nothing was made in any of these cases.
+  - `canceling statement due to lock timeout` in step 2 (no result line): a transaction of the service held the table
+    for more than 5 s; nothing of that statement was done. Run the script again.
+  - A failed batch (an error `build-036: a batch of word lists failed`, no result line): a chunk whose stored JSON has
+    no `text` or `summary` string, or `tags` that are no array, has no list. The error names the ids of such search
+    rows of that batch and nothing else; every earlier batch stays committed. What is done with such a row is a
+    decision of its own; once the row is repaired or removed, run the script again.
+  - `check-failed`: the three counts are printed. Search rows without a list are rows that were passed over while a
+    deletion that was then rolled back was in flight: run the script again. An index that is not valid was left by an
+    interrupted build, and a start refuses it too: `DROP INDEX CONCURRENTLY ch_search_words_fts;` and the script again.
+- **Locks of step 2.** The script runs the migration file under `lock_timeout` 5 s, each statement in its own
+  transaction. `ALTER TABLE ch_revision_info ADD COLUMN words` takes ACCESS EXCLUSIVE on `ch_revision_info` and waits
+  for every open transaction that has read or written the table; while it waits, at most 5 s, every statement of the
+  service that needs the table (every archive and session read, every ingest) queues behind it. `CREATE TRIGGER` on
+  `ch_revision_info`, and `CREATE TABLE ch_search_words` with its foreign key and `CREATE TRIGGER` on
+  `ch_search_chunks`, take SHARE ROW EXCLUSIVE: they wait for open transactions that wrote the table (also for a
+  vacuum, an analyze or an index build on it), and new writes queue meanwhile; reads go on. Once granted each is a
+  change of the catalog and gives its lock back at once. A statement that does not get its lock in time fails
+  (`canceling statement due to lock timeout`) and has changed nothing: run the script again, its guards pass over what
+  exists. On a database on which the script has run, a start finds every object and takes no lock for them.
+- **A start that makes the objects itself** (a small archive on which the script has not run) holds the same locks
+  until its first transaction commits. As for migrations 033 and 034, that first application is an offline step: the
+  previous release must not serve beside it.
+- **Cost.** From step 2 on, the release that serves pays for the list of every search row it inserts: about 0.8 to
+  0.95 ms a row on the test host, so about 0.4 to 0.6 s for a statement of 500 search rows. Estimates for an archive
+  of 5.9 million search rows, from measurements on a loaded test host and not on production: 3 to 4 minutes for the
+  index, about 18 GB of disk and write-ahead log of the same order while it runs (step 3's duration: "How long"
+  above). A batch's row locks write each listed search row's page once more: besides the lists' own write-ahead log
+  expect up to the search table's heap again (3.9 GB) in page images per checkpoint interval; an estimate, not
+  measured.
+- **Roles.** From the release whose searches read the lists, a database role of its own that runs the read tools
+  (the MCP search under a SELECT-only role, for example) needs `SELECT` on `ch_search_words` as on the service's
+  other tables. The table belongs to the owner of the service's tables, so the service's own role needs nothing.
+- **Rollback.** The previous release starts and serves on a database with these objects without any script; the
+  triggers keep the lists complete meanwhile, and this release starts again afterwards. To remove the objects, stop
+  the server and run `chronicle/scripts/down-036-search-words.sql` as the tables' owner (read-only preflight, then
+  `mode=apply` with the confirmation it names): it drops the triggers, the table, the column, the functions and ledger
+  row 36. For an older rollback run it first: `down-028` refuses while `ch_search_words` exists, because it relabels
+  search rows whose generation and revision the lists repeat.
+
 ## Provider back-off (`indexing.providerBackoff`)
 
 - **Off (default)** every model-provider failure is recorded as before: the job is Queued again at once, its attempt
@@ -598,9 +703,13 @@ Use a compatible embedding endpoint with explicit model/revision/dimensions and 
 
 For external endpoints, a revision string is an operator assertion about the served weights/tokenizer/pooling. Chronicle cannot detect a server silently replacing weights behind the same model name. Pin that deployment. Managed roles derive their revision from the checked file manifest, pinned runtime and result-affecting settings; credentials, GPU placement and ports are excluded. Deterministic HTTP fixtures do not establish GPU behavior or real-model quality; the separate opt-in CUDA evidence uses synthetic inputs, not production histories.
 
+The managed embedding role reports what it serves. Its launcher starts vLLM with a middleware (`nix/pkg/chronicle/embedding_manifest.py`) that answers `GET /v1/embeddings/manifest` with an `embedding-manifest-v1` document and adds the header `X-Embedding-Space` to every `200` answer of `POST /v1/embeddings`. The document states the embedding space (model, revision, dimensions, whether they are sent with a request, both prefixes, normalization) and, as details, the model's name, the SHA-256 identity of the verified weight list, the runtime, dtype, pooling, input tokens, native dimensions and Matryoshka widths; the header carries the id of that space. With an API key the embedding manifest is refused without it exactly as an embedding request is; with an explicitly empty key both are open. For a client that reads the document and checks the header, this holds: the launcher has verified the weight files against the list whose identity the document names, and refuses to start when the document names another list or another model than vLLM serves, so the document is tied to the files loaded at that start and not to a name; the server gives vectors of the stated dimensions and refuses a request for any other (for fewer than the native ones it keeps the leading components of every vector and normalises it, whether or not the request names the dimensions); and a change of weights, runtime or a result-affecting setting changes the derived revision and with it the id. This does not hold: the prefixes are applied by the client and the server cannot check them; a request that itself asks for another output (`use_activation: false`) is answered and stamped; only `/v1/embeddings` is stamped, while vLLM's `/pooling` and `/invocations` give the same vectors unstamped and, as observed with vLLM 0.32.0, without the API key, which vLLM asks for only under `/v1` and a few other prefixes, so the loopback binding and not the key keeps the server private; and the document is read once, at start, where the middleware refuses a file whose SHA-256 is not the one the launcher states of the bytes it checked. The launcher checks the weights' identity and the served model's name, not the model's native width: a manifest that misstates the native width or the width served gives answers of another width than it states, and every service refuses such an answer by its width. A managed server is ready only when it serves the validated manifest and stamps a probe's answer: after health and the served name, the unit's readiness check asks the manifest path and requires the very bytes the launcher validated, then embeds one text as a service does and requires the answer's one stamp to be the manifest's id and its one vector to have the manifest's dimensions, finite numbers and norm 1; a server that came up without the middleware, with another width or with unnormalised vectors fails the unit's start with a line that says which. Chronicle does not read the document yet: its configured revision is what it works with, for a managed endpoint too.
+
+To serve an embedding manifest from another deployment that starts vLLM through `nix/pkg/chronicle/model-runtime.py serve`, set the key `manifest` of the launcher's configuration to `{ "document": <manifest file>, "middleware": <path of embedding_manifest.py, alone in a directory>, "hfOverrides": <object> }`; `null` starts vLLM as before, and the key is required. With a manifest the launcher alone sets four options of vLLM: `--middleware`; `--hf-overrides`, the members of `hfOverrides` (`{}` for none; a text-only EmbeddingGemma 2 is `{"vision_config": null, "audio_config": null}`) with `matryoshka_dimensions` and `embedding_size` as the manifest's dimensions need them, which `hfOverrides` may not name; `--pooler-config`, with `dimensions` for fewer than the native ones and nothing else; and no `--api-key`, the key being the credential alone. The vLLM configuration must then be JSON (which is YAML), name the manifest's model as `served-model-name`, and be no second source of these four: the launcher refuses a key that vLLM's parser would read as one of them (the name, the name before a `.`, any abbreviation, `_` for `-`), a key with `=`, a key with `.` whose value is `true`, and a value that begins with `-` and is no whole number. Who starts vLLM by hand with the middleware sets `CHRONICLE_EMBEDDING_MANIFEST` to the file and `CHRONICLE_EMBEDDING_MANIFEST_SHA256` to the SHA-256 of its bytes. A run of EmbeddingGemma 2 under vLLM 0.32.0 on a GPU is recorded in `docs/drafts/20261205-0030-embedding-models/u2-model-server-gpu-run.md`; the container backend with its vLLM 0.29.0 image was not run with a manifest.
+
 ### Optional managed GPU model serving
 
-`smind.services.chronicle.models.annotation` and `.embedding` are disabled by default. Enabling a role provisions checksummed weights outside the Nix store and a loopback endpoint; the module supplies its full URL, served name, semantic revision and credential path to Chronicle. Remove explicit external endpoint/model/revision/credential settings for that role if using this autowiring. Embedding dimensions and prefixes remain explicit.
+`smind.services.chronicle.models.annotation` and `.embedding` are disabled by default. Enabling a role provisions checksummed weights outside the Nix store and a loopback endpoint; the module supplies its full URL, served name, semantic revision and credential path to Chronicle. Remove explicit external endpoint/model/revision/credential settings for that role if using this autowiring. Embedding dimensions and prefixes remain explicit; the embedding role writes them into the embedding manifest its server reports, and its dimensions must be the model's native ones or one of its Matryoshka widths.
 
 The default runtime is the official vLLM 0.29.0 Linux/amd64 image pinned by registry digest, launched with daemonless Podman and NVIDIA CDI. The engine runs as root but the model process uses a dedicated nonroot UID/GID, read-only weights/configuration and a writable private cache. API keys are staged as model-owned runtime-only credentials, never command arguments or Nix-store values. Configure the host's NVIDIA driver separately. No model port is opened in the firewall. The pinned nixpkgs native CUDA vLLM is marked broken; the module does not clear that marker. The alternative `backend="native"` requires an explicitly supplied compatible package.
 
@@ -619,6 +728,12 @@ in {
       cudaVisibleDevices = [ "0" ];
       enforceEager = true;
       trustRemoteCode = true; # Review the pinned custom Python before enabling.
+      manifest = {
+        name = "Llama Nemotron Embed 1B v2";
+        nativeDimensions = 2048;
+        matryoshka = [ 2048 1024 768 512 384 ];
+        pooling = "mean";
+      };
     };
     models.annotation = (manifest "qwen3-4b-instruct-2507") // {
       enable = true;
@@ -639,7 +754,7 @@ in {
 
 This example needs two suitable GPUs; adjust placement/memory utilization for the machine. See [CUDA validation](cuda-validation.md) for exact experimental runtime identity and limitations: native wheel inference does **not** prove OCI/CDI execution.
 
-A role requires an immutable 40-character repository revision, a complete relative-path→SHA256 `files` manifest, `apiKeyFile` and `maxModelLength`. Include model/tokenizer configuration, tokenizer data, every weight shard/index and any reviewed custom Python files. Set `trustRemoteCode=true` only after reviewing that pinned code. Set GPU IDs and memory limits for the actual machine; defaults use separate GPUs for the two roles. Downloads resume verified partial files and publish the identity-stamped artifact only after every checksum succeeds. Corrupt published artifacts fail closed rather than being silently repaired. Restart the affected role and Chronicle after rotating API credentials. The model-user weights unit owns cache creation; the rootful engine unit must not claim that cache through `CacheDirectory`, which would reset its descendants' ownership on restart. If an earlier experimental configuration already produced root-owned cache descendants, stop the affected service and explicitly rebuild only its known generated cache. This preventive policy does not silently repair existing corrupted caches or recursively chown an untrusted tree.
+A role requires an immutable 40-character repository revision, a complete relative-path→SHA256 `files` manifest, `apiKeyFile` and `maxModelLength`. The embedding role also requires what its embedding manifest cannot derive: `manifest.name`, `manifest.nativeDimensions`, `manifest.matryoshka` (the widths the model was trained to be cut to, empty for none) and `manifest.pooling`; the example's values are those of the pinned model card and pooling configuration. Include model/tokenizer configuration, tokenizer data, every weight shard/index and any reviewed custom Python files. Set `trustRemoteCode=true` only after reviewing that pinned code. Set GPU IDs and memory limits for the actual machine; defaults use separate GPUs for the two roles. Downloads resume verified partial files and publish the identity-stamped artifact only after every checksum succeeds. Corrupt published artifacts fail closed rather than being silently repaired. Restart the affected role and Chronicle after rotating API credentials. The model-user weights unit owns cache creation; the rootful engine unit must not claim that cache through `CacheDirectory`, which would reset its descendants' ownership on restart. If an earlier experimental configuration already produced root-owned cache descendants, stop the affected service and explicitly rebuild only its known generated cache. This preventive policy does not silently repair existing corrupted caches or recursively chown an untrusted tree.
 
 ## Indexed retrieval and SSD tuning
 

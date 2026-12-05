@@ -21,6 +21,7 @@
 <a class="brand" href="#/artifacts"><span class="brand-mark" aria-hidden="true"><span data-icon="box"></span></span><span class="brand-name">manure</span></a>
 <nav id="main-nav" class="nav" aria-label="Main navigation" hidden>
 <a href="#/artifacts" data-nav="artifacts">Artifacts</a>
+<a href="#/search" data-nav="search">Search</a>
 <a href="#/upload" data-nav="upload">Upload</a>
 <a href="#/cli" data-nav="cli">CLI</a>
 </nav>
@@ -81,6 +82,7 @@
 <p id="query-diagnostic" class="query-diag" role="status" hidden></p>
 </form>
 <div class="viewbar-meta"><span id="list-status" role="status" aria-live="polite"></span></div>
+<div class="segmented" role="group" aria-label="Presentation"><a id="presentation-list" href="#/artifacts" aria-current="true">List</a><a id="presentation-cards" href="#/search">Cards</a></div>
 <button type="button" id="refresh-button" class="btn btn-ghost btn-icon" aria-label="Refresh" title="Refresh the applied query (not the draft)"><span data-icon="refresh"></span></button>
 <a class="btn btn-primary" href="#/upload"><span data-icon="upload"></span>Upload</a>
 </div>
@@ -120,6 +122,14 @@
 <tbody id="retrieval-results" data-list="hits" hidden></tbody>
 <tbody id="skeleton-rows" aria-hidden="true" hidden></tbody>
 </table>
+<p id="result-summary" class="result-summary" hidden></p>
+<ol id="result-cards" class="result-cards" aria-label="Artifacts" hidden></ol>
+<div id="search-idle" class="empty" hidden>
+<span data-icon="search"></span>
+<h2>Search artifacts by words, meaning and attributes</h2>
+<p>The same query language as the Artifacts list. Searches names, manifest paths, tags, hostname and project path, not file contents.</p>
+<div class="row row-wrap"><button type="button" class="filter filter-field" data-example>quarterly numbers</button><button type="button" class="filter filter-field" data-example>tag:report access:public</button><button type="button" class="filter filter-field" data-example>kind:dir hostname:build-host "release notes"</button><button type="button" class="filter filter-field" data-example>mode:lexical project:"/work/project" changelog</button></div>
+</div>
 <div id="empty-state" class="empty" hidden>
 <span data-icon="search"></span>
 <h2>No matching artifacts</h2>
@@ -233,7 +243,7 @@ manure delete &lt;id&gt;</pre><button type="button" class="btn btn-sm btn-icon" 
 
 <section id="detail-section" data-view="artifact" data-state="loading" aria-labelledby="detail-name" hidden>
 <div id="detail-viewbar" class="viewbar viewbar-line">
-<a id="detail-back-button" class="btn btn-ghost" href="#/artifacts" aria-label="Back to artifacts" title="Back to the list at the position you left it"><span data-icon="arrow-left"></span><span class="hide-sm">Artifacts</span></a>
+<a id="detail-back-button" class="btn btn-ghost" href="#/artifacts" aria-label="Back to artifacts" title="Back to the list at the position you left it"><span data-icon="arrow-left"></span><span id="detail-back-label" class="hide-sm">Artifacts</span></a>
 <span class="vr hide-sm"></span>
 <span id="detail-kind" class="kind hide-sm" aria-hidden="true"></span>
 <h1 id="detail-name" class="head-name">Artifact</h1>
@@ -262,7 +272,7 @@ manure delete &lt;id&gt;</pre><button type="button" class="btn btn-sm btn-icon" 
 <div class="empty detail-state">
 <h2 id="detail-missing-title"></h2>
 <p id="detail-missing-text"></p>
-<div class="row"><a id="detail-missing-back" class="btn btn-primary" href="#/artifacts"><span data-icon="arrow-left"></span>Back to artifacts</a><button type="button" id="detail-retry-button" class="btn">Retry</button><a id="detail-expired-link" class="btn" href="#/artifacts?query=expired%3Atrue">List expired artifacts</a></div>
+<div class="row"><a id="detail-missing-back" class="btn btn-primary" href="#/artifacts"><span data-icon="arrow-left"></span><span id="detail-missing-back-label">Back to artifacts</span></a><button type="button" id="detail-retry-button" class="btn">Retry</button><a id="detail-expired-link" class="btn" href="#/artifacts?query=expired%3Atrue">List expired artifacts</a></div>
 </div>
 </div>
 

@@ -1,0 +1,31 @@
+# K1: the arrangement of the unit's test: the purge of another source has deleted the reference and is stopped at its last statement. The removal waits for nothing and passes the part over; after the purge a later removal takes the part
+# Fixture: fixture-k1-two-sources.sql. Each session is one psql connection; the offset is when it starts.
+
+## session helper, starts at 0 s
+    BEGIN; SELECT 'holds the row of S2 in ch_revisions (for update)' FROM ch_revisions WHERE session_id='aaaaaaaa-0000-0000-0000-000000000002' FOR UPDATE; SELECT pg_sleep(3); COMMIT;
+
+## session purge, starts at 0.5 s: purge.sql for source aaaaaaaa-0000-0000-0000-000000000002
+
+## session removal, starts at 1.5 s
+    SET lock_timeout='500ms';
+    SELECT 'references that no other transaction holds: '||count(*) FROM (SELECT 1 FROM ch_index_checkpoint_refs FOR UPDATE SKIP LOCKED) x;
+    \set n 256
+    \i removal.sql
+    \echo sqlstate :SQLSTATE
+
+## session removal-later, starts at 4 s
+    \set n 256
+    \i removal.sql
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    removal: references that no other transaction holds: 0
+    removal: 0|0|1
+    removal: sqlstate 00000
+    helper: holds the row of S2 in ch_revisions (for update)
+    purge: ch_chunks 00000 at 0.0 s
+    purge: ch_generations 00000 at 0.0 s
+    purge: ch_jobs 00000 at 0.0 s
+    purge: ch_revisions 00000 at 2.5 s
+    purge: end of the transaction
+    removal-later: 1|0|0
+    end: parts=0 references=0 jobs=1

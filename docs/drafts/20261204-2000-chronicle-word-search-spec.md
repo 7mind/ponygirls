@@ -367,6 +367,13 @@ MCP query of at most 2,048 characters for at most 1,023 (two words and 1,022 one
 2,047 characters); the distance across a gap is 1,025 or more. The tags of a passage are one field: a phrase can run
 from one tag into the next, as it can today.
 
+*A known limit, found in U4's review.* The arithmetic above takes a stop word to need two typed characters. The
+letter U+0130 folds to `i` and a combining mark, which the cut removes, so one typed character is a stop word of its
+own; an MCP query with more than 1,024 of them between two words asks for a distance beyond the gap and can match a
+passage that holds the two words in different fields at exactly that distance **[I: the reader of U4; not run]**.
+Only a crafted query does that, and the passage it finds holds both words. It is left: the gap is built into the
+stored lists, and an archive operand (512 bytes, two bytes for that letter) stays below it.
+
 **R18. Bounds of a vector.** A piece's text has at most 2,048 bytes, its summary at most 1,000 code points, its at most
 16 tags at most 64 each **[C `ProblemPassages.scala:19-26`]**. A field of `n` characters has at most `n/2+1` positions
 in its words' run (a word that R13 splits has at least two characters a token) and at most `n` in its parts' run, so
@@ -455,7 +462,8 @@ matches and, for a word that most passages hold, reads the whole table and every
 where the index needs 7 to 8 ms **[O `E/07-table.txt`, `E/08-plan.txt`]**; at 5.8 million rows that plan is a
 `deadline`. Without statistics it has one fixed estimate and takes the index. An index on `session_id` would offer the
 planner the other bad plan (every list of every session of the corpus); the MCP search's scope does not need it for a
-lexical leg, which starts from the word index.
+lexical leg, which starts from the word index. The empty lexical query has no word to start from, and does not read
+the lists at all (R65).
 
 **R23. Cost of the trigger and of the foreign key.** The trigger computes the list where the search row is inserted:
 the two statements that inserted 60,720 search rows took 28.8 s and 24.3 s with it, 0.8 to 0.95 ms a row **[O
@@ -529,16 +537,25 @@ order:
    `Database.startupWordHeads` = 50,000 (each counted with `LIMIT` bound + 1): the migration file, then R28.
 3. Otherwise `migration-required`: "ch_search_chunks has more than 10000 rows and the word lists of this release are
    not built; before starting this release run chronicle/scripts/build-036-search-words.sql (docs/operations.md,
-   "Word lists")".
+   "Word lists")". When it is the heads that exceed their bound, the same sentence names `ch_sources` and that
+   bound.
+
+An invalid index `ch_search_words_fts` refuses the start in every case, also without row 36: R28's `CREATE INDEX IF
+NOT EXISTS` would pass over it and then write the ledger row, against R26. With row 36 present and the index missing
+the start refuses and names the script.
 
 **R28. A small start fills by itself,** in the start's transaction: the lists of the search rows that have none
 (`INSERT … SELECT … WHERE NOT EXISTS`, the expression of R20), the metadata lists of the heads that have none (R54),
 `CREATE INDEX IF NOT EXISTS ch_search_words_fts`, the ledger row. 10,000 lists are about 9 to 12 s at the measured 0.9
 to 1.2 ms a passage **[O `E/10b-trigger.txt`, `E/06-rate.txt`]**, 50,000 heads about 7 s at 0.14 ms **[O
 `E/09-metadata.txt`]**, each one statement under the service's 30 s. A new database and every test database take this
-branch with nothing to fill. Beside a serving process the fill can fail as a batch of the script can (R34: a selected
-search row retired meanwhile, `foreign_key_violation`; a chunk outside the domain, R68). The start then fails as it
-fails on any statement, leaves nothing, and is started again; nothing is repeated inside a start.
+branch with nothing to fill. The fill is one statement and takes no row locks as the script's batches do (R34). It
+needs none: every start applies `028_generation_lineage.sql` earlier in the same transaction
+(`PostgresLifecycle.scala:134`), and that file's `ALTER TABLE ch_search_chunks ADD COLUMN IF NOT EXISTS` (`:63`)
+holds the table exclusively until the start commits, so no deletion of search rows is in flight at the fill **[C;
+the lock's behaviour I, not run: reader A of U2's check]**. The fill can fail on a chunk outside the domain (R68).
+The start then fails as it fails on any statement, leaves nothing, and is started again; nothing is repeated inside
+a start.
 
 **R29. No catch-up.** From the moment the migration file has run (by the script or by a start) every new search row and
 every new head has its lists by trigger, whichever release writes it. So nothing is "published in between": the start
@@ -553,8 +570,9 @@ with `statement_timeout=0`; pure SQL and PL/pgSQL):
 
 **R31.** It can run beside the serving release and be interrupted and run again at any point. It only inserts into
 `ch_search_words`, updates the `words` of head rows of `ch_revision_info` that have none, and creates objects. What
-the serving release does meanwhile stops it in no case but the ones it names: a retirement is met by R34's
-repetition, a lock by R72, a chunk outside the domain by R34's report.
+the serving release does meanwhile stops it in no case but the ones it names: a deletion of search rows is met by
+R34's row locks, which never wait; a lock by R72; a chunk outside the domain by R34's report. A search row that was
+passed over and then not deleted is left for the next run (R34, R35).
 
 **R32. Steps.** (1) Preflight, read-only, before any object: the role (R71), server version 18, `unicode_version()`
 16.0, counts of search rows, lists and heads, the probe. (2) `\ir ../migrations/036_search_words.sql` under
@@ -566,22 +584,35 @@ runs, so there is one definition of every object. (3) The lists, in batches. (4)
 gives another one, printing both: the database's parser or tables differ from the tested ones, and the lists would
 not be what the tests hold. What then: section 13.
 
-**R34. Batches.** A `DO` block that commits after each batch: the next 2,000 search rows by `id` after the last one
-(`WHERE s.id > last AND s.id < until AND NOT EXISTS(list) ORDER BY s.id LIMIT 2000`), inserted with the expression of
-R20 and `ON CONFLICT DO NOTHING`. `-v from=… -v until=…` confine a run to a range of ids, so that several sessions
-can share the work; without them it is all ids. A run that starts again skips what exists.
+**R34. Batches.** A `DO` block that commits after each batch: the next 200 search rows by `id` after the last one
+that have no list and that no other transaction holds locked (`WHERE s.id > last AND s.id < until AND NOT EXISTS(list)
+ORDER BY s.id LIMIT 200 FOR KEY SHARE OF s SKIP LOCKED`), inserted with the expression of R20 and `ON CONFLICT DO
+NOTHING`. The number of rows (`batch_rows`) is a named value of the script. `-v from=… -v until=…` confine a run to a
+range of ids, both bounds exclusive, so that several sessions can share the work; without them it is all ids. A
+confined run ends after its batches with `BUILD036.result|range-complete` and prints how many search rows of its range
+have no list (`BUILD036.range.search_rows_without_list`); a bound that is no id is refused in the preflight
+(`refused-invalid-range`). A run that starts again skips what exists.
 
-*A batch beside a retirement.* The batch chooses search row X by its snapshot; the serving release deletes X
-(`PassageStorage.scala:368`, `:388`) and commits before the batch's statement ends; the foreign key's check then finds
-no X and fails the statement **[O `E/15-race.txt`, first part]**. A batch that fails `foreign_key_violation` is run
-again, at most 5 times in a row (a named constant of the script); its next snapshot no longer holds X **[O the same
-file, second part: one repetition, 299 search rows, 299 lists]**. After the fifth failure the script stops with the
-error. The batch takes no row lock of its own: the foreign key's check locks each search row it found until the batch
-commits, so a retirement that comes after the check waits for that commit and then removes the row and its list **[O
-third part]**. *Rejected:* `FOR KEY SHARE OF s` in the batch's select; it makes the service's retirement wait for the
-whole batch and can deadlock with a retirement statement that has deleted some rows of the batch and waits for others.
+*A batch beside a deletion of search rows.* The serving release deletes search rows in statements of many rows: a
+retirement (`PassageStorage.scala:368`, `:388`) and a purge (`Auth.scala:526`, by cascade from `ch_chunks`) were
+traced; the rule below does not depend on which statement deletes. A batch that locked its rows only at its
+foreign key's check could deadlock with such a statement: the statement has deleted row B and waits for row A, which
+the check has locked, while the check of B waits for the statement; PostgreSQL then ends one of the two, possibly
+the service's **[I: traced by both readers of U2's first review; not run]**. So the batch takes its locks first and
+waits for none: `FOR KEY SHARE … SKIP LOCKED` locks each row as it is listed and passes over a row that another
+transaction holds locked. The foreign key's check at the statement's end then finds every row locked by its own
+transaction and never waits; `ch_search_words` has this one foreign key. A deletion that comes later waits for the
+commit of each running batch it meets, at 200 rows about a second each, and then removes the row and its list by
+cascade. A row that was passed over because its deletion was in flight has no list if that deletion is rolled back:
+the final check (R35) finds it, the script ends without ledger row 36, and the next run lists it. Nothing is repeated
+inside a run **[O U2's cases "a deletion in flight neither makes the script wait nor stops its batches" and "a search
+row whose deletion was rolled back is listed by the next run"]**. (The first version of this requirement repeated a
+batch on `foreign_key_violation`. It rejected a row lock in the select for two reasons: a retirement would wait for a
+whole batch of 2,000 rows, and a select that waits for a row can itself deadlock with a retirement. The repetition
+did not cover the deadlock at the foreign key's check. `SKIP LOCKED` waits for no row, and a batch of 200 rows makes
+the retirement's wait about a second.)
 
-*A batch with a chunk outside the domain (R68).* When a batch fails for any other reason, the script prints the ids,
+*A batch with a chunk outside the domain (R68).* When a batch fails, the script prints the ids,
 and only the ids, of the search rows of that batch whose chunk is outside the domain (`text` or `summary` is missing or no
 string, or `tags` is present and no array: outside R68's domain; a chunk without `tags` is inside it), then the error, and stops. Every earlier batch is committed; no
 ledger row is written **[O `E/16-domain.txt`, last part: 20 lists committed, the one id named, no ledger row]**. What
@@ -589,7 +620,8 @@ is done with such rows is the owner's decision (section 13).
 
 **R35. The end.** `CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_search_words_fts …`; then the check: no search row
 without a list, no head without metadata lists, the index valid. Only then `INSERT INTO ch_schema_migrations
-VALUES(36) ON CONFLICT DO NOTHING`. A failed check prints the three counts and writes nothing.
+VALUES(36) ON CONFLICT DO NOTHING`. A failed check prints the three counts, writes nothing and ends the script with
+`BUILD036.result|check-failed` and exit status 3.
 
 **R36. An interrupted index build** leaves an invalid index: `DROP INDEX CONCURRENTLY ch_search_words_fts;` and the
 script again. The start names these commands (R27).
@@ -605,11 +637,20 @@ down-scripts) removes the objects when they are no longer wanted: the two trigge
 functions, ledger row 36. `down-036` prints `DOWN036.plan` and `DOWN036.result|…` and takes the variables of the other
 down-scripts. After U5 see R24.
 
-**R39. Estimate for production [I from P and O].** Lists: 5.8 million passages at 0.9 to 1.2 ms each is 1.4 to 1.9
-hours of one session's CPU on this (loaded) host; several sessions over ranges of ids divide it while cores are free.
-Reading 5.8 million chunk values out of the 128 GB `ch_chunks` in id order is random reading; its time on production
-was not measured. Index: 33 to 41 µs a row here, so 3 to 4 minutes serial. Disk: about 18 GB (R19), and write-ahead
-log of the same order while it runs. Metadata lists: 12,094 heads, about 2 s, 9 MB.
+**R39. What the rebuild costs on production.** A batch's reading and cutting were measured there on 2026-12-05 as
+read-only statements with the functions' bodies written out; the insert of the lists is not in these times **[O
+`…/out/83-*.txt`, `…/out/84-id-order.txt`: production's server]**. The ids are version-3 UUIDs: id order is no
+physical order (correlation 0.005), and a passage costs 1.75 to 1.9 uncached block reads of `ch_chunks` and its
+out-of-line JSON (128 GB, not in the warm-up) at about 2.6 ms each. 2,000 passages took 10.3 to 11.3 s in one session,
+8.8 to 9.6 s of it reading, and 7.3 to 8.0 s in each of six sessions side by side. For 5.9 million passages that is
+about 9 hours in one session and about 1.1 hours with six sessions over disjoint ranges of ids **[I from O]**; more
+sessions were not measured. (The first version of this requirement estimated 1.4 to 1.9 hours from the cut alone, 0.9
+to 1.2 ms a passage on the test host, and named the reading as not measured.) A batch's row locks write the page of
+each listed search row once more: besides the lists' own write-ahead log, up to the search table's heap again
+(3.9 GB) in page images per checkpoint interval **[I, not measured]**. Index: 33 to 41 µs a row on the test host, so 3
+to 4 minutes serial **[I from O]**; its concurrent build waits for every open transaction that holds a lock on
+`ch_search_words`, a deletion of search rows in flight included **[O U2's rollback case]**. Disk: about 18 GB (R19),
+and write-ahead log of the same order while it runs. Metadata lists: 12,094 heads, about 2 s, 9 MB.
 
 **R71. The script runs as the tables' owner, and checks it.** Before any object the preflight compares `current_user`
 with the owner of `ch_search_chunks` and of `ch_revision_info` (`pg_class.relowner`). When it is another role the
@@ -658,10 +699,14 @@ no lock.
 - "specified: the script can be interrupted and run again, and beside inserts": a run confined to half the ids, search
   rows published in between, the script again; every search row has its list; row 36 only after the last run (R29,
   R31, R34, R35).
-- "specified: a retirement while a batch runs does not stop the script": a second connection deletes a search row
-  that the running batch has selected and commits before the batch's statement ends (the case holds the batch open
-  as `E/15-race.sh` does, or by a lock it releases); the script ends with every search row listed, no list without
-  its search row, and row 36 (R31, R34).
+- "specified: a deletion in flight neither makes the script wait nor stops its batches": a transaction of the case
+  has deleted search rows and stays open; the script, confined to the range of all ids, lists every other row, and at
+  no poll of `pg_locks` does a statement of its session wait for a lock; after the commit no list is without its
+  search row (R31, R34).
+- "specified: a search row whose deletion was rolled back is listed by the next run": the same with the whole script
+  and a rollback; the only statement that waits is the index build; the run ends `check-failed` without row 36, and
+  the next run lists the row and writes row 36 (R34, R35).
+- "specified: a range that is no id is refused before any object": R34.
 - "specified: a chunk outside the domain stops the script with its id": one search row whose chunk value is `{}`
   (planted with the trigger disabled); the script exits with an error, its output names that id and no other, the
   batches before it are committed, row 36 is absent (R34, R68).
@@ -934,7 +979,10 @@ Paragraphs are named by their first words: other branches edit the same files an
    contract" gets ", applied to the word-cut terms".
 8. (U4) "Exact ties (equal cover density, …": "A candidate receives lexical RRF credit only when its document satisfies
    the full `@@ websearch_to_tsquery('english', query)` predicate" becomes "… only when its word list satisfies the
-   full `@@ websearch_to_tsquery('english', …)` predicate of the word-cut query".
+   full `@@ websearch_to_tsquery('english', …)` predicate of the word-cut query". The same paragraph's first sentence
+   says where a chunk's place is read (added while U4 was reviewed, U4-E of section 14): "(Hybrid's ranking and
+   lexical leg, and Lexical with a text, read it from the chunk's word list; a semantic leg's exact pass, Semantic
+   and the empty Lexical query read the search row's, unknown for rows published before it: last)".
 
 **`chronicle/web/README.md`** (U3), "The small Search syntax popover explains …": "Hybrid's unbounded exact lexical
 union" becomes "Hybrid's whole-word matching in published passages and metadata".
@@ -1063,18 +1111,26 @@ holds today the lexeme `for-each`, which typed `for-each` matches; the rewrite g
 row. The same for `it.each`, `if-then`, `do-while`, `or-a` **[O `E/14-stop-compounds.txt`]**. It follows from O1 (a).
 A term with one word that is no stop word still matches (`read-only` is asked as `read`, `flake.lock` as `flake lock`).
 
-**R65. Statements.** Lexical mode reads `ch_search_words` alone (it has every column the authorization and the order
-need). Hybrid: the nearest pieces as today, joined to their lists by id; the lexical leg takes its best
-`candidatesPerLeg` pieces from `ch_search_words` (profile compatible, list matches, authorized, scope) and joins
-`ch_search_chunks` for the vectors of those. The empty query lists the sessions with a piece, as today (every search
-row has a list, R20). It is the typed text being empty, tested where today's code tests it **[C `Search.scala:322`]**;
-every other typed text is bound rewritten. A text without a lexeme (`->`, `!=`, blanks only) is no empty query: it
+**R65. Statements.** Lexical mode with a text reads `ch_search_words` alone (it has every column the authorization and
+the order need: a chunk's place in its session is the list row's `ordinal`). Hybrid: the nearest pieces as today,
+joined to their lists by id; the lexical leg takes its best `candidatesPerLeg` pieces from `ch_search_words` (profile
+compatible, list matches, authorized, scope) and joins `ch_search_chunks` for the vectors of those. The empty query
+lists the sessions with a piece, as today (every search row has a list, R20). It is the typed text being empty,
+tested where today's code tests it **[C `Search.scala:322`]**; every other typed text is bound rewritten. *The empty
+lexical query does not read the lists:* under a scope ("is this session indexed") it would scan every list, where
+today it reaches the scope's rows through the index `ch_search_session` of `ch_search_chunks`; R22 gives the lists
+no index on `session_id`. Its statement stays today's on `ch_search_chunks`, without `document` and with the lexical
+score the constant 0 (U4-B of section 14). A text without a lexeme (`->`, `!=`, blanks only) is no empty query: it
 matches nothing in lexical mode, today and rewritten alike; the rewrites are `-""`, `""` and the empty text **[O
 `…/out/81-empty-tsquery.txt`, `82-rewritten-arrow.txt`: production's server, own strings]**. The scope's predicate
 stands on the list row's `session_id`. Today's lexical leg tests the vector's dimension before its limit **[C
 `Search.scala:339`]**; the list row has no vector, so the leg selects without that test and keeps it where it joins
 `ch_search_chunks`. This move changes the candidates only where a piece of a compatible profile holds a vector of
-another dimension **[I]**.
+another dimension **[I]**; rows the product wrote cannot hold one **[C `Retrieval.scala:38-40`,
+`IndexProfiles.scala:79-80`, `:99`, `Database.scala:808`: U4's author]**. *Semantic mode* reads no list. The shared
+rerank asks the candidates of every mode for a column `document` **[C `CandidateSql.scala:26-28`]**; the semantic
+statement gives it `NULL::tsvector`, so that no statement reads a table's `document` (the offer to U5). Its results
+do not change: the lexical score orders only a window that semantic mode does not read (U4-C of section 14).
 
 **R66.** `PostgresSearch.searchLegacy` (the suites' oracle) computes `ch_passage_words(ch.value)` in its statement and
 takes the same rewritten text, so that it stays the oracle of the same rule.
@@ -1136,6 +1192,8 @@ one and nullable, and the search table gets none. "Verify" below: `scripts/verif
 | `GenerationLineageTest.scala:409-417` (the visibility case's archive expressions) | verify (backend) | hybrid `goal` over rows whose summaries hold it | U3 | none expected: the hidden rows' lists hold `goal` too and R42's predicate must leave them out. U3 runs it and reports |
 | `MemorySearchRulesTest.scala:66` | verify (fast and backend) | "literal and window are two legs: 2, 2, 1" for `mode:hybrid needle` | U3 | the values stay (all three sessions are published); the words of the assertion and of `MemorySearch`'s ranking say "words and window" |
 | `IndexedSearchTest.scala:90` | verify (backend) | `targetterm` and `commonterm` only in `document` | U4 | the words go into the chunk JSON's `text` |
+| `GenerationLineageTest.scala:496` | verify (backend) | asserts that the plan of every page reads `ch_search_chunks` | U4, by ruling (U4-A) | for the Lexical page the relation asserted is `ch_search_words`, where its candidates come from |
+| `McpSourceBoundaryTest.scala:182` | verify (backend) | grants its SELECT-only role an enumerated list of tables | U4, by ruling (U4-D) | the list gets `ch_search_words`: `related_sessions` is a lexical search and reads the lists |
 | `ArchiveIndexTest.scala:80-81`, `:88-96` | verify (backend) | `needlealpha` in `document` and in the fragments; hybrid over 1,105 unpublished heads | U3 | already U3's suite: hybrid expects R51 |
 | `IndexedSearchSnapshotTest.scala:71`, `VersionedSearchTest.scala:28` | verify (backend) | `document` given apart from the chunk JSON; the searches are semantic, or lexical for `archive` | none | the chunk JSON's text is "synthetic PostgreSQL archive" (`Fixtures.scala:100`), which holds both searched words |
 | `GenerationLineageTest.scala:79`, `:362`, `TestPublications.scala:17` | verify (backend) | `document` from a parameter or from the chunk | none | the chunk JSON is complete; the lists come from it |
@@ -1214,8 +1272,9 @@ The trigger design keeps this campaign out of `PassageStorage.scala` and `Archiv
   a migrated Chronicle database); the JSON member names in `ch_metadata_words` (R15); the generated codecs behind R68
   (the model and F3, F4 were read, not the codecs); that the suite's cluster accepts a database of locale `C.UTF-8`
   inside the Nix sandbox (it does on this host outside it); times on production's disks; the plan of R42 at 5.8
-  million rows; the script itself (its batch loop, its repetition and its report were run as prototypes on tables of
-  the same shape: `E/15-race-retry.sql`, `E/16-domain.sql`).
+  million rows; the script itself (when this specification was written, its batch loop and its report had been run
+  as prototypes on tables of the same shape: `E/15-race-retry.sql`, `E/16-domain.sql`; U2 has built it since and
+  tests it, with row locks in place of the prototype's repetition, R34).
 
 ## 14. Changes after the first review
 
@@ -1298,3 +1357,43 @@ sentence of R65: the measurement cited for the rewrite of `->` had bound `-`, an
 measured since (`…/out/82-rewritten-arrow.txt`) and the sentence corrected. Its notes were applied: the lines cited in
 R48, R69's heading, two sentences that still said the owner may strike a choice, a pointer at item 3 of section 10,
 and the wording of R65's inference. These corrections were not reviewed again.
+
+**While U2 was built and reviewed (2026-12-05).** U2's author listed ten places where sections 5 and 6 left behaviour
+open. Two independent readers reviewed the unit (`…/campaign/review-u2/`): the migration, the triggers, the start and
+both down-scripts hold; both blocked the script's batch loop (B1 below). The unit's tests killed all 14 mutations of a
+list fixed before its code existed. After the author's correction both readers passed it, and the tests killed all 6
+mutations of a second list, fixed before the corrected code existed (`…/campaign/review-u2/mutation-mapping.md`). The
+texts below are the coordinator's and were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U2-A | A batch locks its rows first and waits for none (`FOR KEY SHARE … SKIP LOCKED`); 200 rows a batch; the repetition on `foreign_key_violation` (B4 of the first review) is gone; a passed-over row is left to the final check and the next run | R28, R31, R34, tests of section 6, section 13 | both readers' finding B1 (a deadlock with a deletion of two rows of a batch); the coordinator's ruling |
+| U2-B | The rebuild's duration is estimated from batches measured on production (read-only): about 9 hours in one session, about 1.1 hours with six, where the first version said 1.4 to 1.9 hours; the row locks' write-ahead log is estimated, not measured | R39 | the coordinator's measurement, 2026-12-05 |
+| U2-C | A confined run ends `range-complete` with the count of rows without a list; a bound that is no id is refused in the preflight | R34 | the author's open point 3 and reader B's note; accepted |
+| U2-D | An invalid index refuses the start also without row 36; row 36 without the index refuses; the heads' bound has its own sentence | R27 | the author's open points 1 and 2; accepted (R26 needs the first) |
+| U2-E | A failed final check ends `check-failed` with exit status 3 | R35 | the author's open point 9; accepted |
+| U2-F | Accepted as built, no requirement text changed: `lock_timeout` is 5 s for the migration file and 0 afterwards; the script works in `current_schema()`, `down-036` in `public`; the preflight's probe is R14's statement with the functions' bodies written out (no function exists yet); `down-028` refuses in every mode, before its `absent` exit; `down-036` says in its header that the server is stopped, and its plan token binds the counts of lists | R32, R33, R38, R72 | the author's open points 4 to 7 and 10 |
+| U2-G | `IndexedSearchTest`'s index-disabled control plans its statement without executing it: its subject is the planner's choice, and the executed sequential scan took 19 to 24 s under the 30 s statement bound | no requirement; `IndexedSearchTest.scala:141-143` | the author's request after one failure under load; the coordinator's ruling. Both assertions stand |
+| U2-H | `ann-budget.py:136` no longer overrides `annotation.requestPolicy` with a string. With the override the harness stops at its first server start (seen on U2's branch; the line is `main`'s since `2a964acc7`). Without it U2 ran `test-ann-budget.sh` once: 15 checks, none failed | no requirement; section 12's table of fixtures names the harness | found by U2's on-demand run |
+| U2-I | Noted, not changed: a start that finds revisions without an epoch whose archive projection is missing or of another lexical version rewrites the info rows of several sessions in one transaction (`ArchiveProjection.scala:132-156`). Beside the script's step 4 (one `UPDATE` of the heads' info rows, about 2 s) the two could deadlock; PostgreSQL would end one of them, and either is run again. No test covers it | R54 | reader B's check of the corrections (read, not run), not blocking |
+| U2-J | The operations text: a deletion can meet several running batches one after another, about a second each; 5.9 million search rows in both places | `chronicle/docs/operations.md`, "Word lists" | reader B's notes 1 and 3 |
+
+**While U4 was built and reviewed (2026-12-05).** U4's author asked the coordinator four times before writing a part;
+the coordinator ruled under the owner's decision Q75 (`…/campaign/RULINGS-while-U3-U4-build.md`). An independent
+reader reviewed the unit (`…/campaign/review-u4/`): everything on the bar held except one sentence of `CONTRACT.md`
+that the author had amended (U4-E); after the correction the reader checked it once more. Its tests killed 12 of 15
+mutations of a list fixed before its code existed (U4-K). The texts below are the coordinator's and were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U4-A | `GenerationLineageTest.scala:496` asserts, for the Lexical page, the relation its candidates come from (`ch_search_words`); the page stays within the case's two authorization bounds (17 against 32, 16 against 22) | section 12, fixtures | the fixtures table had missed the line; the author's question; ruling |
+| U4-B | The empty lexical query keeps today's statement on `ch_search_chunks`, without `document`, the lexical score 0; a plan case holds that the scoped statement goes through `ch_search_session`. Rejected again: an index on `ch_search_words(session_id)` | R22, R65 | the author's question (R65 against R22 for one supported input); ruling |
+| U4-C | The semantic statement gives its candidates `NULL::tsvector AS document`; a case drops `ch_search_fts` and both `document` columns in a database of its own and every mode, pass, the empty query and the oracle answer as before | R65 | the author's question (ruling 8 of his brief against the offer to U5); ruling |
+| U4-D | `McpSourceBoundaryTest.scala:182`: the SELECT-only role may read `ch_search_words`. A role of its own that runs the read tools needs that grant from this release on; production has no such role | section 12, fixtures; `chronicle/docs/operations.md` | the author's question after a failed case; ruling; the coordinator's read of production's roles |
+| U4-E | In hybrid's ranking and lexical leg and in lexical mode with a text a chunk's place is the list row's `ordinal`; a semantic leg's exact pass, semantic mode and the empty lexical query read the search row's, which is unknown for rows from before migration 028. `CONTRACT.md`'s sentence on exact ties says so | R65; section 10, item 8 | the author's open point; the reader's blocking finding on the first wording; corrected |
+| U4-F | Two cases hold the rewritten text in hybrid for a term the rule cuts: at the lexical leg (a piece that only the leg can bring) and at the shared rerank (the credit decides the order). The first runs under a scope, so through the exact pass only | section 11, tests | the reader's note: binding the typed text there passed every suite |
+| U4-G | A known limit of R17 for one crafted input (U+0130) | R17 | the reader's note; not run |
+| U4-H | Accepted as built, no requirement text changed: hybrid's nearest pieces are joined to their lists by an inner join (R26: every search row has its list); the oracle computes the lists in every mode and binds the rewritten text in semantic mode too, unused; `Operation.Related` (`related_sessions`) is a lexical search whose seed text is now rewritten like any other | R65, R66 | the author's open points 4 and 5, his list of callers |
+| U4-I | For U5: the "before" side of four cases of `SearchRulesPostgresTest` reads `ch_search_chunks.document` as `TestPublications.scala:17`, `:21` write it; `chronicle/scripts/ann-recall-probe.py:42-43` mirrors the semantic leg with `ch.document` | section 12, the row of U5 | the author's requests |
+| U4-J | Not run by anybody: phase H of `test-upload-bounds.sh` (60 GiB, hours); the oracle's edit there compiles, and its rewrite equals the prototype on 200,000 generated texts. `test-ann-budget.sh` was run once on the unit's head before the corrections: 15 checks, none failed | section 12, harness scripts | the author's report |
+| U4-K | Three of the 15 mutations survived the unit's tests on its first head: the lexical score bound with the typed text, hybrid's ranking bound with the typed text, and hybrid's lexical leg without its limit. No "Tests" paragraph names these cases, so none blocked the landing. The correction of U4-F added a case for the second; cases for the other two are added after the landing, and the three mutations are run again (`…/campaign/review-u4/mutation-mapping.md`, "Second run") | section 11, tests | the mutation run |

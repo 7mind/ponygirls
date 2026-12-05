@@ -8,6 +8,8 @@ let
   python = pkgs.python3.withPackages (p: [ p.huggingface-hub ]);
   helperScript = ../pkg/chronicle/model-runtime.py;
   helper = "${python}/bin/python ${helperScript}";
+  # vLLM imports its middleware by module name from a directory: the one module, alone in a directory of its own.
+  manifestMiddleware = builtins.path { name = "chronicle-embedding-manifest"; path = ../pkg/chronicle; filter = path: _: baseNameOf path == "embedding_manifest.py"; };
   modelOptions = role: {
     enable = lib.mkEnableOption "managed loopback vLLM ${role} endpoint and verified runtime weight download";
     backend = lib.mkOption { type = lib.types.enum [ "container" "native" ]; default = "container"; };
@@ -28,6 +30,13 @@ let
     maxModelLength = lib.mkOption { type = lib.types.ints.positive; description = "Explicit runtime context limit; size for the model and available device memory."; };
     trustRemoteCode = lib.mkOption { type = lib.types.bool; default = false; description = "Explicit opt-in to execute reviewed Python code from this pinned model's checksummed manifest. Never downloads code from a moving revision."; };
     readinessTimeoutSeconds = lib.mkOption { type = lib.types.ints.positive; default = 600; };
+  } // lib.optionalAttrs (role == "embedding") {
+    manifest = {
+      name = lib.mkOption { type = lib.types.str; description = "The model's name for people, in the manifest the server reports. Everything else of the manifest is derived: the space from the Chronicle embedding profile and the generated revision, the details from the weights, the runtime, dtype and maxModelLength."; };
+      nativeDimensions = lib.mkOption { type = lib.types.ints.positive; description = "The width the model computes. Fewer embedding dimensions than these make the server cut every vector to them and normalise it."; };
+      matryoshka = lib.mkOption { type = lib.types.listOf lib.types.ints.positive; description = "The widths the model was trained to be cut to, each by keeping the leading components and normalising; empty for a model trained for none. Embedding dimensions other than the native ones must be one of them."; };
+      pooling = lib.mkOption { type = lib.types.str; description = "The pooling of the model's vectors as the manifest states it, for example mean. It describes the model; it configures nothing."; };
+    };
   };
   definitions = role:
     let
@@ -46,6 +55,22 @@ let
       };
       managedEndpoint = "http://127.0.0.1:${toString model.port}/v1/${if role == "annotation" then "chat/completions" else "embeddings"}";
       managedRevision = "${model.revision}:chronicle-vllm-profile-v1:${builtins.hashString "sha256" (builtins.toJSON profileIdentity)}";
+      # embedding-manifest-v1, what the server reports of itself. `weights` is the launcher's identity of the list.
+      manifestDocument = pkgs.writeText "${unit}-manifest.json" (builtins.toJSON {
+        format = "embedding-manifest-v1";
+        model = model.servedModelName;
+        revision = managedRevision;
+        inherit (cfg.embedding) dimensions sendDimensions queryPrefix documentPrefix;
+        normalization = "cosine";
+        details = {
+          inherit (model.manifest) name pooling nativeDimensions matryoshka;
+          weights = builtins.hashString "sha256" (builtins.toJSON weights);
+          inherit (profileIdentity) runtime;
+          inherit (model) dtype;
+          maxInputTokens = model.maxModelLength;
+        };
+      });
+      manifest = if role == "embedding" then { document = "${manifestDocument}"; middleware = "${manifestMiddleware}/embedding_manifest.py"; hfOverrides = { }; } else null;
       container = model.backend == "container";
       cache = "/var/cache/${unit}";
       runtime = "/run/${unit}";
@@ -72,7 +97,7 @@ let
         trust-remote-code = model.trustRemoteCode;
       } // lib.optionalAttrs (role == "annotation") { default-chat-template-kwargs = { enable_thinking = false; }; }));
       runtimeConfig = pkgs.writeText "${unit}-runtime.json" (builtins.toJSON {
-        inherit root weights vllmConfig unit cache runtime environment;
+        inherit root weights vllmConfig unit cache runtime environment manifest;
         helper = "${helperScript}";
         executable = if container then "vllm" else "${model.package}/bin/vllm";
         image = if container then model.image else null;
@@ -110,6 +135,7 @@ let
         { assertion = model.gpuMemoryUtilization > 0 && model.gpuMemoryUtilization < 1; message = "Chronicle: gpuMemoryUtilization must be strictly between zero and one."; }
         { assertion = model.cudaVisibleDevices != [ ] && lib.all (device: builtins.match "([0-9]+|GPU-[a-zA-Z0-9-]+)" device != null) model.cudaVisibleDevices && builtins.length model.cudaVisibleDevices == builtins.length (lib.unique model.cudaVisibleDevices) && model.tensorParallelSize <= builtins.length model.cudaVisibleDevices; message = "Chronicle: specify distinct CUDA devices with at least tensorParallelSize entries."; }
         { assertion = model.servedModelName != "" && !(lib.hasInfix "\n" model.servedModelName); message = "Chronicle: managed model name must be nonempty and single-line."; }
+        { assertion = role != "embedding" || cfg.embedding.dimensions == model.manifest.nativeDimensions || builtins.elem cfg.embedding.dimensions model.manifest.matryoshka; message = "Chronicle: the managed embedding model serves its native dimensions or one of its Matryoshka widths; the launcher refuses a manifest of any other."; }
       ];
       hardware.nvidia-container-toolkit.enable = lib.mkIf container true;
       virtualisation.podman.enable = lib.mkIf container true;
@@ -170,7 +196,7 @@ in {
   options.smind.services.chronicle.models = lib.genAttrs roles (role: lib.mkOption {
     type = lib.types.submodule { options = modelOptions role; };
     default = { };
-    description = "Optional managed ${role} model; disabled has no weights, runtime or GPU side effects. Embedding dimensions/prefixes remain explicit on the Chronicle embedding profile.";
+    description = "Optional managed ${role} model; disabled has no weights, runtime or GPU side effects. Embedding dimensions/prefixes remain explicit on the Chronicle embedding profile; the managed embedding server reports them in its manifest and is started so that it gives vectors of exactly those dimensions.";
   });
   config = lib.mkIf cfg.enable (lib.mkMerge ([ {
     assertions = [

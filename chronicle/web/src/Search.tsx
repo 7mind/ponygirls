@@ -6,7 +6,8 @@ import { RequestFailure, type ManagerStats } from './transport/types.ts';
 import type { TextPart } from './highlight.ts';
 import { useResource } from './hooks.ts';
 import { Anchored } from './Popover.tsx';
-import { formatRoute, sessionPlaceRoute, viewRoute, type SessionPlace } from './router.ts';
+import { formatRoute, sessionPlaceRoute, viewRoute, type PresentationLinks, type SessionPlace } from './router.ts';
+import { PresentationSwitch } from './PresentationSwitch.tsx';
 import { listenSourceUnavailable, reportSourceUnavailable, sourcePin } from './source-authority.ts';
 import { contentViewKey, sameContentView } from './source-view.ts';
 import { CONTEXT_BYTES, SEARCH_PAGE_SIZE, SNIPPET_BYTES, snippetAnchor, sourceDenialAffectsResults, validateContext, validateArchiveSearchPage, contextParts, type SearchResultRow, type SearchSourceFailure } from './search-source.ts';
@@ -156,7 +157,7 @@ function useReturnFocus(root: React.RefObject<HTMLElement | null>): (event: Reac
 }
 // The draft and the submitted expression are owned by the shell (per-route state, the submitted one in the URL).
 export interface SearchQueryState { draft: string; setDraft: (draft: string) => void; submitted: string | null; setSubmitted: (submitted: string | null) => void }
-export function Search({ connection, stats, user, query }: SearchScope & { query: SearchQueryState }) {
+export function Search({ connection, stats, user, query, presentation }: SearchScope & { query: SearchQueryState; presentation: PresentationLinks }) {
   const { draft, setDraft, submitted, setSubmitted } = query, [composing, setComposing] = useState(false), [epoch, setEpoch] = useState(0), [cleared, setCleared] = useState<string | null>(null);
   useEffect(() => connection.onInvalidate(() => setSubmitted(null)), [connection]);
   function submit(expression: string) { if (composing || stats.activeId === null) return; setCleared(null); setSubmitted(expression); setEpoch(value => value + 1); }
@@ -177,7 +178,7 @@ export function Search({ connection, stats, user, query }: SearchScope & { query
     : chain.loading ? 'Searching…' : chain.error !== null ? 'Not loaded' : meta === null ? '' : chain.rows.length === 0 ? 'No matches' : <><strong>{meta.total.toString()}</strong> conversations · {chain.rows.length} loaded</>;
   return <main className="search-page" aria-label="Search" data-view="search" ref={root} onFocus={returnFocus}>
     <div className="search-editor"><ExpressionEditor submission="explicit" completion={{ connection, stats, owner: user.id, target: new ExpressionHintTarget_Archive() }} value={draft} applied={submitted ?? ''} change={setDraft} submit={submit} compositionChange={setComposing} composing={composing} disabled={stats.activeId === null} fields={archiveFields} help={null}/></div>
-    {submitted !== null && <div className="search-bar" data-view-bar><div className="viewbar-meta" role="status" aria-live="polite">{counter}</div>{meta !== null && <ResultsInfo meta={meta}/>}</div>}
+    <div className="search-bar" data-view-bar>{submitted !== null && <div className="viewbar-meta" role="status" aria-live="polite">{counter}</div>}<PresentationSwitch current="cards" links={presentation}/>{submitted !== null && meta !== null && <ResultsInfo meta={meta}/>}</div>
     {cleared !== null && submitted === null && <div className="search-notice"><Notice title="Search results cleared" actions={null}>{cleared}</Notice></div>}
     {submitted === null ? <section className="empty" data-state="intro"><Icon name="search" small={false}/><h2>Search every conversation you can read</h2><p>Plain words find passages by meaning and by exact text. Fields narrow the set. Results load as you scroll — no pages.</p>
       <div className="row row-wrap search-examples">{EXAMPLE_QUERIES.map(example => <button type="button" className="filter filter-field" key={example} onClick={() => { setDraft(example); submit(example); }}>{example}</button>)}</div></section>

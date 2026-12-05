@@ -1,0 +1,145 @@
+# K2 (L1): a retirement unit of E2.R6 beside the start of another process
+# Rows: fixture-real-k2.sql. deadlock_timeout is 2 s here (PostgreSQL's default is 1 s), to leave time to read pg_locks.
+
+## The unit alone: its table locks before its commit
+## one session: unit-plain.sql
+
+    unit: retirement row: payload false, retired true
+    unit: first statement: sqlstate 00000
+    unit: chunks processed 3, passed over 0
+    unit: second statement: sqlstate 00000
+    unit:   holds ch_chunks AccessShare, RowExclusive, RowShare
+    unit:   holds ch_generation_retirements RowShare
+    unit:   holds ch_search_chunks AccessShare, RowExclusive, RowShare
+    unit:   holds ch_search_words RowExclusive
+    unit:   holds ch_sources AccessShare
+    unit:   holds ch_staged_generations AccessShare
+
+## The order inside its second statement
+## session holder, at 0 s: BEGIN; LOCK TABLE ch_search_chunks IN ACCESS EXCLUSIVE MODE; 2 s; END
+## session unit, at 0.5 s: unit-plain.sql
+## an observer reads locks.sql at 1.2 s
+
+    locks at 1.2 s:
+      holder holds ch_search_chunks AccessExclusive
+      unit holds ch_chunks AccessShare
+      unit holds ch_generation_retirements RowShare
+      unit holds ch_sources AccessShare
+      unit holds ch_staged_generations AccessShare
+      unit WAITS FOR ch_search_chunks AccessShare
+    unit: retirement row: payload false, retired true
+    unit: first statement: sqlstate 00000
+    unit: chunks processed 3, passed over 0
+    unit: second statement: sqlstate 00000
+    unit:   holds ch_chunks AccessShare, RowExclusive, RowShare
+    unit:   holds ch_generation_retirements RowShare
+    unit:   holds ch_search_chunks AccessShare, RowExclusive, RowShare
+    unit:   holds ch_search_words RowExclusive
+    unit:   holds ch_sources AccessShare
+    unit:   holds ch_staged_generations AccessShare
+    end: of G: search rows=0 vectors=0 word lists=0; retirement rows: generation 1, range 1
+
+## Run 1: the unit is ended
+## session start, at 0 s: start.sql, held for 1.7 s after 001.sql
+## session unit, at 0.7 s: unit-plain.sql
+## an observer reads locks.sql at 2.3 s
+
+    locks at 2.3 s:
+      start holds ch_chunks AccessExclusive, AccessShare, Share
+      start holds ch_sources AccessShare
+      start WAITS FOR ch_sources AccessExclusive
+      unit holds ch_generation_retirements RowShare
+      unit holds ch_sources AccessShare
+      unit holds ch_staged_generations AccessShare
+      unit WAITS FOR ch_chunks AccessShare
+    unit: retirement row: payload false, retired true
+    unit: first statement: sqlstate 00000
+    unit: [unit-plain.sql:18] ERROR:  deadlock detected
+    unit: LINE 1: WITH batch AS MATERIALIZED (SELECT id FROM ch_chunks WHERE g...
+    unit:                                                    ^
+    unit: DETAIL:  Process N waits for AccessShareLock on relation R of database D; blocked by process N.
+    unit: Process N waits for AccessExclusiveLock on relation R of database D; blocked by process N.
+    unit: second statement: sqlstate 40P01
+    unit: [own-locks.sql:4] ERROR:  current transaction is aborted, commands ignored until end of transaction block
+    start: the start committed
+    end: of G: search rows=3 vectors=3 word lists=3; retirement rows: generation 1, range 1
+
+## Run 2: the start is ended
+## session start, at 0 s: start.sql, held for 4 s after 001.sql
+## session unit, at 0.7 s: unit-plain.sql
+## an observer reads locks.sql at 3 s and at 5 s
+
+    locks at 3 s:
+      start holds ch_chunks AccessExclusive, Share
+      start holds ch_sources AccessShare
+      unit holds ch_generation_retirements RowShare
+      unit holds ch_sources AccessShare
+      unit holds ch_staged_generations AccessShare
+      unit WAITS FOR ch_chunks AccessShare
+    locks at 5 s:
+      start holds ch_chunks AccessExclusive, AccessShare, Share
+      start holds ch_sources AccessShare
+      start WAITS FOR ch_sources AccessExclusive
+      unit holds ch_generation_retirements RowShare
+      unit holds ch_sources AccessShare
+      unit holds ch_staged_generations AccessShare
+      unit WAITS FOR ch_chunks AccessShare
+    start: [009_transient_security_epoch.sql:29] ERROR:  deadlock detected
+    start: DETAIL:  Process N waits for AccessExclusiveLock on relation R of database D; blocked by process N.
+    start: Process N waits for AccessShareLock on relation R of database D; blocked by process N.
+    start: psql ended with status 3: the start failed, and its transaction is rolled back
+    unit: retirement row: payload false, retired true
+    unit: first statement: sqlstate 00000
+    unit: chunks processed 3, passed over 0
+    unit: second statement: sqlstate 00000
+    unit:   holds ch_chunks AccessShare, RowExclusive, RowShare
+    unit:   holds ch_generation_retirements RowShare
+    unit:   holds ch_search_chunks AccessShare, RowExclusive, RowShare
+    unit:   holds ch_search_words RowExclusive
+    unit:   holds ch_sources AccessShare
+    unit:   holds ch_staged_generations AccessShare
+    end: of G: search rows=0 vectors=0 word lists=0; retirement rows: generation 1, range 1
+
+## A unit of a superseded range as E2.R7 has it (range-unit-plain.sql): its table locks alone, then beside a start: it waits, and nobody is ended
+## one session: range-unit-plain.sql; then:
+## session start, at 0 s: start.sql, held for 4 s after 001.sql
+## session unit, at 0.7 s: range-unit-plain.sql
+## an observer reads locks.sql at 3 s
+
+    unit alone: range row: piece_hi 4
+    unit alone: first statement: sqlstate 00000
+    unit alone: chunks processed 3, passed over 0
+    unit alone: second statement: sqlstate 00000
+    unit alone:   holds ch_chunks AccessShare, RowExclusive, RowShare
+    unit alone:   holds ch_search_chunks AccessShare, RowExclusive, RowShare
+    unit alone:   holds ch_search_retirements RowShare
+    unit alone:   holds ch_search_words RowExclusive
+    locks at 3 s:
+      start holds ch_chunks AccessExclusive, Share
+      unit holds ch_search_retirements RowShare
+      unit WAITS FOR ch_chunks AccessShare
+    unit: range row: piece_hi 4
+    unit: first statement: sqlstate 00000
+    unit: chunks processed 3, passed over 0
+    unit: second statement: sqlstate 00000
+    unit:   holds ch_chunks AccessShare, RowExclusive, RowShare
+    unit:   holds ch_search_chunks AccessShare, RowExclusive, RowShare
+    unit:   holds ch_search_retirements RowShare
+    unit:   holds ch_search_words RowExclusive
+    start: the start committed
+    end: of G: search rows=0 vectors=0 word lists=0; retirement rows: generation 1, range 1
+
+## The script's statement (E2.R11) beside a start: it waits holding no table, and nobody is ended
+## before it: the search rows of G and its queued retirement are deleted, as the release before E2 leaves a replaced generation
+## session start, at 0 s: start.sql, held for 4 s after 001.sql
+## session script, at 0.7 s: script-statement.sql from the generation's first chunk (lo=-1), in autocommit
+## an observer reads locks.sql at 3 s
+
+    locks at 3 s:
+      script WAITS FOR ch_chunks RowShare
+      start holds ch_chunks AccessExclusive, Share
+    script: cleared 3, last of the batch: ordinal 3
+    script: sqlstate 00000
+    script: clearable chunks left in G (passed_over): 0
+    start: the start committed
+    end: of G: search rows=0 vectors=0 word lists=0; retirement rows: generation 0, range 0

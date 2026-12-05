@@ -4,7 +4,7 @@ import cats.effect.{IO,Ref,Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import io.circe.Json
-import org.http4s.{Header,Method,Request,Uri}
+import org.http4s.{Header,Headers,Method,Request,Status,Uri}
 import org.http4s.client.Client
 import org.http4s.ember.client.EmberClientBuilder
 import org.typelevel.ci.CIString
@@ -58,14 +58,37 @@ object JsonHttp {
     */
   def postCancelableF[A](client: Client[IO],endpoint: String,credential: String,deadline: FiniteDuration,maxBytes: Int,payload: Json)(decode: Json => IO[A]): IO[A] =
     postAccepted(client,endpoint,credential,deadline,maxBytes,payload)(decode)(identity)
-  private def postAccepted[A](client: Client[IO],endpoint: String,credential: String,deadline: FiniteDuration,maxBytes: Int,payload: Json)(decode: Json => IO[A])(accept: IO[A] => IO[A]): IO[A] = IO.defer {
+  /** [[postF]] with a check of the answer's headers: `check` is given the headers of an answer of a successful status
+    * and decides first. A check that fails fails the call with its own error, whatever the body holds (a body that is
+    * no JSON or beyond its bound included), and nothing of the answer is given to `decode`. The accepted value is
+    * [[postF]]'s: captured before the response's resources are released, and not cancellable.
+    */
+  def postCheckedF[A](client: Client[IO],endpoint: String,credential: String,deadline: FiniteDuration,maxBytes: Int,payload: Json)(check: Headers => IO[Unit])(decode: Json => IO[A]): IO[A] =
+    exchange(client,endpoint,credential,deadline,maxBytes,Some(payload))(posted)(check)(decode)(effect => IO.uncancelable(_ => effect))
+  /** [[postCheckedF]] with a pure decoder. */
+  def postChecked[A](client: Client[IO],endpoint: String,credential: String,deadline: FiniteDuration,maxBytes: Int,payload: Json)(check: Headers => IO[Unit])(decode: Json => A): IO[A] =
+    postCheckedF(client,endpoint,credential,deadline,maxBytes,payload)(check)(json => IO(decode(json)))
+  /** A GET of `endpoint` whose answer is JSON: no body is sent; the credential, the bounds and the failure codes are
+    * those of [[post]]. Only a status of 200 to 299 is an answer: every other is `model-http`, a redirect too, and
+    * the transport ([[client]]) follows none.
+    */
+  def get[A](client: Client[IO],endpoint: String,credential: String,deadline: FiniteDuration,maxBytes: Int)(decode: Json => A): IO[A] =
+    exchange(client,endpoint,credential,deadline,maxBytes,None)(_.responseClass==Status.Successful)(_ => IO.unit)(json => IO(decode(json)))(identity)
+  private def postAccepted[A](client: Client[IO],endpoint: String,credential: String,deadline: FiniteDuration,maxBytes: Int,payload: Json)(decode: Json => IO[A])(accept: IO[A] => IO[A]): IO[A] =
+    exchange(client,endpoint,credential,deadline,maxBytes,Some(payload))(posted)(_ => IO.unit)(decode)(accept)
+  /** The statuses whose body a POST decodes: http4s's `isSuccess`, which holds below 400. */
+  private val posted: Status => Boolean = _.isSuccess
+  /** One bounded exchange: a POST of `payload`, or a GET when there is none. `answered` says which statuses have a
+    * body to decode; every other is `model-http`. */
+  private def exchange[A](client: Client[IO],endpoint: String,credential: String,deadline: FiniteDuration,maxBytes: Int,payload: Option[Json])(answered: Status => Boolean)(check: Headers => IO[Unit])(decode: Json => IO[A])(accept: IO[A] => IO[A]): IO[A] = IO.defer {
     RetrievalChecks(deadline>Duration.Zero && maxBytes>0,"config","invalid model response/deadline bound")
-    val base=Request[IO](Method.POST,operationUri(endpoint)).withEntity(payload.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
+    val uri=operationUri(endpoint)
+    val base=payload.fold(Request[IO](Method.GET,uri))(json => Request[IO](Method.POST,uri).withEntity(json.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"),"application/json")))
     RetrievalChecks(!credential.exists(c => c<' ' || c==127.toChar),"config","invalid model credential")
     val request=if(credential.isEmpty) base else base.putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $credential"))
     client.run(request).use { response =>
-      if(!response.status.isSuccess) IO.raiseError(RetrievalError("model-http",s"model returned HTTP ${response.status.code}"))
-      else response.body.take(maxBytes.toLong+1).compile.to(Array).flatMap { bytes => accept(IO {
+      if(!answered(response.status)) IO.raiseError(RetrievalError("model-http",s"model returned HTTP ${response.status.code}"))
+      else check(response.headers).handleErrorWith(error => IO.raiseError(DecoderFailure(error))) *> response.body.take(maxBytes.toLong+1).compile.to(Array).flatMap { bytes => accept(IO {
         RetrievalChecks(bytes.length<=maxBytes,"model-response-bound","model response byte bound exceeded")
         val text=try UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString catch { case _: Exception => throw RetrievalError("model-json","invalid model JSON") }
         io.circe.parser.parse(text).fold(_ => throw RetrievalError("model-json","invalid model JSON"),identity)
@@ -124,12 +147,18 @@ object EmbeddingClient {
   /** Queue + running slots bounded, cancellation releases both. Deadline includes admission. */
   def resource(config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): Resource[IO,EmbeddingClient] =
     JsonHttp.client(config.deadline).evalMap(client => make(client,config,maxConcurrent,maxQueued,telemetry))
-  def make(client: Client[IO],config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): IO[EmbeddingClient] = for {
+  def make(client: Client[IO],config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): IO[EmbeddingClient] =
+    guarded(client,config,maxConcurrent,maxQueued,telemetry,EmbeddingGuard.none)
+  /** [[make]]'s client whose calls pass `guard` in the two places [[EmbeddingGuard]] names. `before` is asked when a
+    * call begins, and again when the call holds its running slot and its credential, immediately before the caller's
+    * `admit`: a failure fails the call there; `admit` does not run and nothing is sent. `answer` is the check of the
+    * answer's headers ([[JsonHttp.postChecked]]): a failure fails the call, and no vector of the answer is given. */
+  private[retrieval] def guarded(client: Client[IO],config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry,guard: EmbeddingGuard): IO[EmbeddingClient] = for {
     _ <- IO { config.validate(); RetrievalChecks(maxConcurrent>0 && maxQueued>=0,"config","invalid model admission limits") }
     running <- Semaphore[IO](maxConcurrent.toLong)
     admitted <- Semaphore[IO](maxConcurrent.toLong+maxQueued.toLong)
   } yield new EmbeddingClient {
-    private def call(purpose: EmbeddingPurpose,text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = IO.defer {
+    private def call(purpose: EmbeddingPurpose,text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = guard.before *> IO.defer {
       val prefix=if(purpose==EmbeddingPurpose.Query) config.queryPrefix else config.documentPrefix
       val inputs=text.map(prefix+_)
       RetrievalChecks(inputs.nonEmpty && inputs.size<=config.maxBatch,"invalid","embedding batch bound")
@@ -143,7 +172,7 @@ object EmbeddingClient {
           case Resource.ExitCase.Errored(_) => ModelOutcome.Failed
           case Resource.ExitCase.Canceled => ModelOutcome.Cancelled
         }) }.use { _ => JsonHttp.credential(config.credentialFile).flatMap { key =>
-          admit *> JsonHttp.post(client,config.operationUrl,key,config.deadline,config.maxResponseBytes,payload)(EmbeddingCodec.decode(_,inputs.size,config.dimensions))
+          guard.before *> admit *> JsonHttp.postChecked(client,config.operationUrl,key,config.deadline,config.maxResponseBytes,payload)(guard.answer)(EmbeddingCodec.decode(_,inputs.size,config.dimensions))
         } }
       } }.timeoutTo(config.deadline,IO.raiseError(RetrievalError("model-timeout","model deadline exceeded")))
     }
