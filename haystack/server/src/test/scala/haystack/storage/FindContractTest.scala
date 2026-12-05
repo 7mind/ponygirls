@@ -251,6 +251,24 @@ abstract class FindContract(adapter: StorageAdapter) extends ContractSuite {
     val browsed = run(shared().items.find(input("type:todo", evidence = true)))
     assertEquals(browsed.rows.map(row => (row.description, row.evidence)), Vector((Some(DescriptionStart("Notes kept under golf.", false)), Vector.empty)))
   }
+  check("K14: the beginning of a description has at most Evidence.Chars code units, stops before a surrogate pair it would split, and says whether the description goes on") {
+    val face = "\ud83d\ude00"
+    // By key, each with what is shown of it.
+    val described = Vector(
+      ("p:exact", "d" * Evidence.Chars, DescriptionStart("d" * Evidence.Chars, false)),
+      ("p:longer", "d" * (Evidence.Chars + 1), DescriptionStart("d" * Evidence.Chars, true)),
+      ("p:pair-across", "d" * (Evidence.Chars - 1) + face, DescriptionStart("d" * (Evidence.Chars - 1), true)),
+      ("p:pair-inside", "d" * (Evidence.Chars - 2) + face, DescriptionStart("d" * (Evidence.Chars - 2) + face, false)))
+    def document(description: String): String =
+      s"""{"title":"deploy","description":"$description","fields":{},"type":"fact","status":"actual","importance":"low","human-attention":"cleared","links":[]}"""
+    run(adapter.store.use { store => for {
+      storage <- IO(store.open(policy, None, IndexingPolicy.defaults))
+      _ <- storage.migrate(Activity)
+      _ <- storage.initializeProjection
+      _ <- described.traverse_((key, description, _) => storage.items.commit(op(key, 0L, document(description)), Alice, Now))
+      found <- Vector("", "mode:lexical deploy").traverse(query => storage.items.find(input(query, evidence = true)))
+    } yield assertEquals(found.map(page => keys(page).zip(page.rows.map(_.description))), Vector.fill(2)(described.map((key, _, shown) => key -> Some(shown)))) })
+  }
   check("K16: a search text without context takes its nearest set among all records, and a record that matches no search text scores zero") {
     val found = find("deploy OR archived:all")
     assertEquals(scored(found), Vector("p:alpha" -> sum(1, 2), "p:hotel" -> sum(1, 3), "q:juliet" -> sum(1), "p:india" -> sum(1), "p:echo" -> sum(1), "p:delta" -> sum(1), "p:bravo" -> sum(1),

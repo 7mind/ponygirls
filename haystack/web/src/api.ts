@@ -53,16 +53,17 @@ export class RetrievalUnavailable extends Error {
 }
 
 import { stringify } from "lossless-json";
-import { MODES, UNAVAILABLE_REASONS, type RetrievalModeName } from "./retrieve-state.ts";
+import { MODES, SCORE_TEXT, UNAVAILABLE_REASONS, type RetrievalModeName } from "./find-state.ts";
 import { WriteCoordinator } from "./pending-write.ts";
 export { PendingWriteBlocked } from "./pending-write.ts";
 import { parseRaw as parse } from "./lossless-json.ts";
 import { BaboonCodecContext } from "../../generated/typescript/BaboonSharedRuntime.ts";
 import {
-  Ack, AnalyzeResult, CompletionResult, DocumentPayload, Failure, GetRequest,
+  Ack, AnalyzeResult, CompletionResult, DocumentPayload, Failure, FindRequest, FindResult, GetRequest,
   HistoryRequest, HistoryResult, Identity, Item as WireItem,
-  PutRequest, PutResult, QueryRequest, RetrievalCapabilities, RetrievalMode, RetrievalMode_parse, RetrieveRequest, RetrieveResult,
-  SearchRequest, SearchResult, SearchSort as WireSearchSort, ValuesRequest, ValuesResult,
+  PutRequest, PutResult, QueryRequest, RetrievalMode,
+  SearchRequest, SearchResult, SearchSort as WireSearchSort, Summary as WireSummary, ValuesRequest, ValuesResult,
+  type FindEvidence, type FindRecord,
 } from "../../generated/typescript/haystack/api/index.ts";
 
 const context = BaboonCodecContext.Default;
@@ -174,24 +175,61 @@ export function summaryKey(summary: Pick<Summary, "project" | "item">): string {
   return `${encode(summary.project)}:${encode(summary.item)}`;
 }
 
-/** One ranked hit: the record's best evidence chunk. */
-export interface RetrievedHit {
-  key: string;
-  revision: number;
-  field: string;
-  pointer: string;
-  text: string;
-  score: number;
+const toSummary = (item: WireSummary): Summary => ({ project: item.project, item: item.item, revision: item.revision,
+  title: item.title, type: item.docType, status: item.status, importance: item.importance, humanAttention: item.humanAttention,
+  tags: item.tags, modifiedAt: item.modifiedAt, modifiedBy: item.modifiedBy });
+
+/** One request of the unified search (`POST /api/v1/find`); `cursor` undefined asks for the first page. Evidence is always asked for. */
+export interface FindQuery {
+  readonly query: string;
+  readonly limit: number;
+  readonly cursor: string | undefined;
+  readonly sort: SearchSort;
+  readonly preferRelevance: boolean;
 }
 
-/** One page of ranked search; counts as the server declares them (`countScope` ExactMatches or CandidateWindow). */
-export interface RetrievedPage {
-  hits: RetrievedHit[];
-  mode: RetrievalModeName;
-  countScope: string;
-  total: number;
-  rankingLimit: number | undefined;
+/**
+ * One reason a record was found: by its `Words` (in its current revision) or by its `Meaning` (in the `revision` that is
+ * indexed), where, and the excerpt. `marks` are ascending, non-empty, half-open UTF-16 ranges of `excerpt`.
+ */
+export interface Evidence {
+  kind: "Words" | "Meaning";
+  field: string;
+  pointer: string;
+  revision: number;
+  excerpt: string;
+  cutBefore: boolean;
+  cutAfter: boolean;
+  marks: Array<{ start: number; end: number }>;
+}
+
+/** A found record. `score`: the exact decimal text, in a relevance-ordered answer only. */
+export interface FoundRecord {
+  summary: Summary;
+  score: string | undefined;
+  description: { text: string; cut: boolean } | undefined;
+  evidence: Evidence[];
+}
+
+/**
+ * What an answer of the unified search says of itself. `mode`: absent for a query without search text. `defaulted`: the
+ * query names no mode. `fallbackReason`: the server's fixed message of a defaulted lexical answer. `total`: the records
+ * the query selects, present exactly in a relevance-ordered answer. `nearestPerText`: present when the mode is
+ * semantic or hybrid.
+ */
+export interface FindAnswer {
+  mode: RetrievalModeName | undefined;
+  defaulted: boolean;
+  fallbackReason: string | undefined;
+  relevanceOrdered: boolean;
+  total: number | undefined;
+  nearestPerText: number | undefined;
   pending: number;
+}
+
+export interface FoundPage extends FindAnswer {
+  records: FoundRecord[];
+  cursor: string | undefined;
 }
 
 const modeName = (mode: RetrievalMode): RetrievalModeName => {
@@ -204,6 +242,22 @@ const count = (value: bigint): number => {
   if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) throw new ApiError(200, { code: "unavailable", message: "bad response" });
   return Number(value);
 };
+
+function toEvidence(entry: FindEvidence): Evidence {
+  let end = 0;
+  for (const mark of entry.marks) {
+    if (!Number.isInteger(mark.start) || !Number.isInteger(mark.end) || mark.start < end || mark.end <= mark.start || mark.end > entry.excerpt.length)
+      throw new ApiError(200, { code: "unavailable", message: "bad response" });
+    end = mark.end;
+  }
+  return { kind: entry.kind, field: entry.field, pointer: entry.pointer, revision: entry.revision, excerpt: entry.excerpt,
+    cutBefore: entry.cutBefore, cutAfter: entry.cutAfter, marks: entry.marks.map((mark) => ({ start: mark.start, end: mark.end })) };
+}
+const toFound = (record: FindRecord): FoundRecord => ({
+  summary: toSummary(record.summary), score: record.score,
+  description: record.description === undefined ? undefined : { text: record.description.text, cut: record.description.cut },
+  evidence: record.evidence.map(toEvidence),
+});
 
 export interface RevisionMeta {
   revision: number;
@@ -332,38 +386,44 @@ export const api = {
     const sort = opts?.sort ?? { field: "key", direction: "asc" };
     const result = await call("/api/v1/search", SearchResult.jsonCodec(), encode(SearchRequest.jsonCodec(),
       new SearchRequest(query, opts?.project, opts?.limit ?? 20, opts?.cursor, new WireSearchSort(sort.field, sort.direction))));
-    return { items: result.items.map((item): Summary => ({ project: item.project, item: item.item, revision: item.revision,
-      title: item.title, type: item.docType, status: item.status, importance: item.importance, humanAttention: item.humanAttention,
-      tags: item.tags, modifiedAt: item.modifiedAt, modifiedBy: item.modifiedBy })), cursor: result.cursor };
+    return { items: result.items.map(toSummary), cursor: result.cursor };
   },
-  history: (key: string) => call("/api/v1/history", HistoryResult.jsonCodec(), encode(HistoryRequest.jsonCodec(), new HistoryRequest(key))),
-  historyGet: async (key: string, revision: number) => toItem(await call("/api/v1/get", WireItem.jsonCodec(),
-    encode(GetRequest.jsonCodec(), new GetRequest(key, revision)))),
-  analyze: async (query: string) => {
-    const result = await call("/api/v1/query/analyze", AnalyzeResult.jsonCodec(), encode(QueryRequest.jsonCodec(), new QueryRequest(query, query.length)));
-    return { valid: result.valid, diagnostics: result.spans };
-  },
-  complete: (query: string, caret = query.length) => call("/api/v1/complete", CompletionResult.jsonCodec(),
-    encode(QueryRequest.jsonCodec(), new QueryRequest(query, caret))),
-  values: (field: string) => call("/api/v1/values", ValuesResult.jsonCodec(), encode(ValuesRequest.jsonCodec(), new ValuesRequest(field))),
-  /** The retrieval modes this server serves: Lexical always, Semantic and Hybrid only with a configured embedding. */
-  capabilities: async (): Promise<RetrievalModeName[]> =>
-    (await call("/api/v1/capabilities", RetrievalCapabilities.jsonCodec(), undefined, "GET")).modes.map(modeName),
-  /** Serves exactly `mode`; a refusal with a fixed reason is a RetrievalUnavailable, every other 503 a network error. */
-  retrieve: async (query: string, mode: RetrievalModeName, opts: { project: string | undefined; includeArchived: boolean; offset: number; limit: number }): Promise<RetrievedPage> => {
+  /**
+   * One page of the unified search. A refusal of the query's or the cursor's mode with one of the server's two fixed
+   * reasons is a RetrievalUnavailable, every other 503 a network error.
+   */
+  find: async (request: FindQuery): Promise<FoundPage> => {
     const owner = sessionIdentity;
-    let result: RetrieveResult;
+    let result: FindResult;
     try {
-      result = await callCurrent("/api/v1/retrieve", RetrieveResult.jsonCodec(), encode(RetrieveRequest.jsonCodec(),
-        new RetrieveRequest(query, RetrievalMode_parse(mode), opts.project, opts.includeArchived, opts.offset, opts.limit)), "POST", () => sessionIdentity === owner, undefined, true);
+      result = await callCurrent("/api/v1/find", FindResult.jsonCodec(), encode(FindRequest.jsonCodec(),
+        new FindRequest(request.query, request.limit, request.cursor, new WireSearchSort(request.sort.field, request.sort.direction), request.preferRelevance, true)),
+        "POST", () => sessionIdentity === owner, undefined, true);
     } catch (error) {
       if (!(error instanceof ApiError) || error.status !== 503) throw error;
       if (error.code === "unavailable" && UNAVAILABLE_REASONS.includes(error.message)) throw new RetrievalUnavailable(error.message);
       throw new NetworkError();
     }
+    const mode = result.mode === undefined ? undefined : modeName(result.mode);
+    // What the views rely on: a total and scores exactly in relevance order, the number of nearest records exactly by meaning.
+    if (result.relevanceOrdered !== (result.total !== undefined) || (mode === "Semantic" || mode === "Hybrid") !== (result.nearestPerText !== undefined) ||
+        result.records.some((record) => record.score === undefined ? result.relevanceOrdered : !result.relevanceOrdered || !SCORE_TEXT.test(record.score)))
+      throw new ApiError(200, { code: "unavailable", message: "bad response" });
     return {
-      hits: result.sources.map((source) => ({ key: source.key, revision: source.revision, field: source.field, pointer: source.pointer, text: source.text, score: source.score })),
-      mode: modeName(result.mode), countScope: result.countScope, total: count(result.total), rankingLimit: result.rankingLimit, pending: count(result.pending),
+      records: result.records.map(toFound), cursor: result.cursor, mode,
+      defaulted: result.defaulted, fallbackReason: result.fallbackReason, relevanceOrdered: result.relevanceOrdered,
+      total: result.total === undefined ? undefined : count(result.total), nearestPerText: result.nearestPerText, pending: count(result.pending),
     };
   },
+  /** Diagnostics of the unified language for `query`; the bounds that depend on the answering mode come from `find`. */
+  findAnalyze: async (query: string) => {
+    const result = await call("/api/v1/find-analyze", AnalyzeResult.jsonCodec(), encode(QueryRequest.jsonCodec(), new QueryRequest(query, query.length)));
+    return { valid: result.valid, diagnostics: result.spans };
+  },
+  history: (key: string) => call("/api/v1/history", HistoryResult.jsonCodec(), encode(HistoryRequest.jsonCodec(), new HistoryRequest(key))),
+  historyGet: async (key: string, revision: number) => toItem(await call("/api/v1/get", WireItem.jsonCodec(),
+    encode(GetRequest.jsonCodec(), new GetRequest(key, revision)))),
+  complete: (query: string, caret = query.length) => call("/api/v1/complete", CompletionResult.jsonCodec(),
+    encode(QueryRequest.jsonCodec(), new QueryRequest(query, caret))),
+  values: (field: string) => call("/api/v1/values", ValuesResult.jsonCodec(), encode(ValuesRequest.jsonCodec(), new ValuesRequest(field))),
 };
