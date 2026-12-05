@@ -11,7 +11,7 @@ import type { PreferenceStore } from './preferences.ts';
 import type { ScopedConfiguration } from './project-config.ts';
 import { journalOf, type ScopedSettingsScope } from '@ponygirls/pi-settings';
 import type { HistorianSettingsSnapshot } from './scoped-values.ts';
-import { ProjectSettings, type ProjectApplyResult } from './project-settings.ts';
+import { ProjectSettings, type ProjectApplyResult, type ScopedApplyResult } from './project-settings.ts';
 import { ConfigurationFence, type ConfigurationObservation } from './configuration-fence.ts';
 import { acquireSessionLock, JournalStore, LockHeld } from './store.ts';
 import { JournalEntries } from './journal-entries.ts';
@@ -20,7 +20,8 @@ import { WorkerFailure, type AttemptFinish, type AttemptSummary, type FailureCod
 import { formatDuration } from './duration.ts';
 import { ChroniclePreferences, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
 import { chronicleTarget, type ChronicleBinding, type ChronicleStatus } from './chronicle-model.ts';
-import { enabledChronicleBinding, configuredChronicleBinding, resolveChronicleBinding, deliverChronicle, HttpChronicleTransport, CHRONICLE_TIMEOUT_MS } from './chronicle-upload.ts';
+import { bindChronicleDestination, completeChronicleBinding, effectiveUpload, enabledChronicleBinding, configuredChronicleBinding, deliverChronicle, HttpChronicleTransport,
+  CHRONICLE_TIMEOUT_MS, UPLOAD_BINDING_REQUIRED, type EffectiveUpload } from './chronicle-upload.ts';
 
 export const RECONCILE_INTERVAL_MS = 10000;
 const MAX_BASELINE_PAGES = 1000;
@@ -35,11 +36,12 @@ const OVERSIZED_BATCH_FAILURES: ReadonlySet<FailureCode> = new Set(['output-trun
 const UPLOAD_SETTINGS_UNAVAILABLE = 'upload-settings-unavailable';
 const UPLOAD_STORAGE_UNAVAILABLE = 'upload-storage-unavailable';
 const UPLOADER_LOCK_UNAVAILABLE = 'uploader-lock-unavailable';
+const CHRONICLE_STATUS_UNAVAILABLE = 'Chronicle upload: unavailable (invalid settings; no new upload authority)\n';
 
 /** Summary uploads as the status pane shows them; `queue` is null while no journal is open. */
 export type HistorianChronicleStatus =
   | { kind: 'unavailable' }
-  | { kind: 'ready'; enabled: boolean; endpoint: string; uploading: boolean; queue: Omit<ChronicleStatus, 'error'> | null; error: string | null };
+  | { kind: 'ready'; enabled: boolean; source: EffectiveUpload['source']; endpoint: string; uploading: boolean; queue: Omit<ChronicleStatus, 'error'> | null; error: string | null };
 /** The values behind `status()`, for a structured view; `status()` stays the complete text. */
 export type HistorianStatus =
   | { kind: 'fault'; message: string }
@@ -100,10 +102,10 @@ export class HistorianController {
   constructor(pi: ExtensionAPI, preferences: PreferenceStore, ctx: ExtensionContext, changed: () => void) {
     this.pi = pi; this.preferences = preferences; this.ctx = ctx; this.owner = ctx.sessionManager.getSessionId();
     this.project = resolveProject(ctx.cwd); this.directory = join(preferences.journalRoot(), 'projects', digest(this.project)); this.changed = changed;
-    this.projectSettings = new ProjectSettings(pi, preferences, this.project,
-      candidate => !this.disposed && candidate === this.ctx && candidate.sessionManager.getSessionId() === this.owner, { token: randomUUID });
-    this.worker = new HistorianWorker(ctx.modelRegistry);
     this.chroniclePreferences = new ChroniclePreferences(join(dirname(preferences.path), 'historian-chronicle.json'));
+    this.projectSettings = new ProjectSettings(pi, preferences, this.project,
+      candidate => !this.disposed && candidate === this.ctx && candidate.sessionManager.getSessionId() === this.owner, { token: randomUUID }, this.chroniclePreferences);
+    this.worker = new HistorianWorker(ctx.modelRegistry);
   }
   private observeConfiguration(config: ScopedConfiguration): { config: ScopedConfiguration; observation: ConfigurationObservation } {
     const observation = this.configurationFence.observe(config.boundaryKey);
@@ -119,14 +121,14 @@ export class HistorianController {
     catch (error) { this.configurationFault(); throw error; }
   }
   effective(): ScopedConfiguration { return this.configuration().config; }
-  private withAuthorization<T>(key: string, use: () => T): T | undefined {
+  private withAuthorization<T>(key: string, use: (config: ScopedConfiguration) => T): T | undefined {
     try {
       return this.projectSettings.withSnapshot(this.ctx, config => {
         const current = this.observeConfiguration(config);
         if (this.disposed || !config.enabled || current.observation.key !== key) {
           this.schedule(0); return undefined;
         }
-        return use();
+        return use(config);
       });
     } catch (error) { this.configurationFault(); throw error; }
   }
@@ -177,8 +179,11 @@ export class HistorianController {
     return this.capture;
   }
   private async collect(): Promise<void> {
-    this.reconcileChronicle();
-    const current = this.configuration(); const config = current.config;
+    let current: { config: ScopedConfiguration; observation: ConfigurationObservation };
+    try { current = this.configuration(); }
+    catch (error) { this.reconcileChronicle(null); throw error; }
+    const config = current.config;
+    this.reconcileChronicle(config);
     if (!config.enabled) {
       this.request?.abort(); this.activeConfiguration = null;
       if (this.store === null && existsSync(join(this.directory, 'journal.sqlite'))) this.open();
@@ -272,14 +277,15 @@ export class HistorianController {
               if (this.disposed || request.signal.aborted) return;
               // A commit that the journal rejects fails this attempt. Thrown inside the authorization it would pass for a
               // fault of the configuration, which aborts the request and starts a capture boundary.
-              const commit = this.withAuthorization(key, (): { committed: true } | { committed: false; rejection: unknown } => {
+              const commit = this.withAuthorization(key, (committing): { committed: true } | { committed: false; rejection: unknown } => {
                 let uploadObserved = false;
                 try {
                   try {
-                    this.chroniclePreferences.withSnapshot(upload => {
+                    this.chroniclePreferences.withSnapshot(settings => {
                       uploadObserved = true;
-                      const chronicle = upload.enabled ? enabledChronicleBinding(upload) : undefined;
-                      store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id, ...(chronicle === undefined ? {} : { chronicle }) });
+                      // On without a binding: the revision is published locally and not queued; the status reports `upload-binding-required`.
+                      const chronicle = effectiveUpload(committing.scopedUpload, settings).enabled ? completeChronicleBinding(settings) : null;
+                      store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id, ...(chronicle === null ? {} : { chronicle }) });
                     });
                   } catch (error) {
                     if (uploadObserved) throw error;
@@ -337,7 +343,7 @@ export class HistorianController {
   async enableChronicle(enabled: boolean, expected: ChroniclePreferencesValue | null): Promise<void> {
     this.chroniclePreferences.update(previous => {
       this.checkChronicleSnapshot(previous, expected);
-      const tokenHash = enabled ? resolveChronicleBinding(previous).tokenHash : previous.tokenHash;
+      const tokenHash = enabled ? bindChronicleDestination(previous).tokenHash : previous.tokenHash;
       return { ...previous, enabled, tokenHash };
     });
     await this.chronicleSettingsChanged();
@@ -345,28 +351,55 @@ export class HistorianController {
   async retryChronicle(expected: ChroniclePreferencesValue | null): Promise<void> {
     if (this.uploading !== null) throw new Error('Chronicle upload is active; retry after it finishes');
     const release = acquireSessionLock(this.directory, 'chronicle-uploader');
-    try { this.chroniclePreferences.withSnapshot(settings => {
+    try { this.withUploadSnapshot((settings, upload) => {
       this.checkChronicleSnapshot(settings, expected);
-      this.open().retryChronicle(enabledChronicleBinding(settings));
+      this.open().retryChronicle(enabledChronicleBinding(settings, upload));
     }); }
     finally { release(); }
     this.uploadRetryAt = 0; this.uploadError = null;
     await this.reconcile();
   }
-  private async chronicleSettingsChanged(): Promise<void> {
-    this.uploadRequest?.abort();
-    if (this.uploading !== null) await this.uploading;
-    this.uploadRetryAt = 0; this.uploadError = null;
-    await this.reconcile();
+  /** The global upload settings and the upload switch as it applies to this session, read under the locks in their fixed order: global preferences, project target, Chronicle preferences. */
+  private withUploadSnapshot<T>(use: (settings: ChroniclePreferencesValue, upload: EffectiveUpload) => T): T {
+    return this.projectSettings.withSnapshot(this.ctx, config =>
+      this.chroniclePreferences.withSnapshot(settings => use(settings, effectiveUpload(config.scopedUpload, settings))));
   }
-  private reconcileChronicle(): void {
-    let binding: ChronicleBinding;
+  /** Whether, by the settings as they are now, upload is on for this session and bound to the target that the delivery in flight was started for: what the upload pass decides. */
+  private deliveryAuthorized(): boolean {
     try {
       const settings = this.chroniclePreferences.read();
+      const binding = effectiveUpload(this.projectSettings.read(this.ctx, null).scopedUpload, settings).enabled ? completeChronicleBinding(settings) : null;
+      return binding !== null && chronicleTarget(binding) === this.uploadTarget;
+    } catch { return false; }
+  }
+  /**
+   * After a change of upload settings the next pass starts from the settings as they are now, without the wait and the
+   * error of the last one. A delivery in flight ends only when the change took its authority away; a change that a
+   * narrower scope shadows leaves it running, since an aborted request counts as an attempt of its summary.
+   */
+  private async uploadSettingsChanged(): Promise<void> {
+    const request = this.uploadRequest;
+    if (request !== null && !this.deliveryAuthorized()) request.abort();
+    if (request !== null && request.signal.aborted && this.uploading !== null) await this.uploading;
+    this.uploadRetryAt = 0; this.uploadError = null;
+  }
+  private async chronicleSettingsChanged(): Promise<void> {
+    await this.uploadSettingsChanged();
+    await this.reconcile();
+  }
+  /** One upload pass. `config` is null when the configuration that holds the session's and the project's upload switch cannot be read. */
+  private reconcileChronicle(config: ScopedConfiguration | null): void {
+    let candidate: ChronicleBinding | null;
+    try {
+      if (config === null) throw new Error('Historian configuration unavailable');
+      const settings = this.chroniclePreferences.read();
       if (this.uploadError === UPLOAD_SETTINGS_UNAVAILABLE) this.uploadError = null;
-      if (!settings.enabled) { this.uploadRequest?.abort(); this.uploadTarget = null; this.uploadError = null; return; }
-      binding = enabledChronicleBinding(settings);
+      if (!effectiveUpload(config.scopedUpload, settings).enabled) { this.uploadRequest?.abort(); this.uploadTarget = null; this.uploadError = null; return; }
+      candidate = completeChronicleBinding(settings);
     } catch { this.uploadRequest?.abort(); this.uploadError = UPLOAD_SETTINGS_UNAVAILABLE; return; }
+    // On without a binding delivers nothing. The status says so from the settings it reads itself, not from this pass.
+    if (candidate === null) { this.uploadRequest?.abort(); this.uploadTarget = null; this.uploadError = null; return; }
+    const binding = candidate;
     const target = chronicleTarget(binding);
     if (target !== this.uploadTarget) { this.uploadRequest?.abort(); this.uploadTarget = target; }
     if (this.uploading !== null) return;
@@ -387,8 +420,8 @@ export class HistorianController {
     const request = new AbortController(); this.uploadRequest = request;
     this.uploading = deliverChronicle(store, binding, new HttpChronicleTransport(CHRONICLE_TIMEOUT_MS), request.signal, (expected, admit) => {
       let authorized = false;
-      this.chroniclePreferences.withSnapshot(current => {
-        if (this.disposed || request.signal.aborted || !current.enabled || JSON.stringify(enabledChronicleBinding(current)) !== JSON.stringify(expected)) return;
+      this.withUploadSnapshot((current, upload) => {
+        if (this.disposed || request.signal.aborted || !upload.enabled || JSON.stringify(completeChronicleBinding(current)) !== JSON.stringify(expected)) return;
         admit(); authorized = true;
       });
       return authorized;
@@ -406,17 +439,31 @@ export class HistorianController {
         if (!this.disposed) { this.changed(); this.schedule(RECONCILE_INTERVAL_MS); }
       });
   }
+  /**
+   * The session's upload error by the settings just read. On without a complete binding is `upload-binding-required`
+   * whatever the last pass found: another session may have reconfigured or bound the destination since. Every other
+   * error is what the last pass left.
+   */
+  private uploadErrorBy(config: ScopedConfiguration, settings: ChroniclePreferencesValue): string | null {
+    return effectiveUpload(config.scopedUpload, settings).enabled && completeChronicleBinding(settings) === null ? UPLOAD_BINDING_REQUIRED : this.uploadError;
+  }
   chronicleStatus(): string {
+    let config: ScopedConfiguration;
+    try { config = this.effective(); } catch { return CHRONICLE_STATUS_UNAVAILABLE; }
+    return this.chronicleStatusOf(config);
+  }
+  private chronicleStatusOf(config: ScopedConfiguration): string {
     try {
       const settings = this.chroniclePreferences.read();
+      const upload = effectiveUpload(config.scopedUpload, settings);
       const binding = configuredChronicleBinding(settings);
       const status = this.store === null ? null : this.store.chronicleStatus(binding);
-      return `Chronicle upload: ${settings.enabled ? 'ON' : 'OFF'} (private global settings; new commits only)\n` +
+      return `Chronicle upload: ${upload.enabled ? 'ON' : 'OFF'} (${upload.source === 'default' ? 'default' : `${upload.source} setting`}; new commits only)\n` +
         `Chronicle destination: ${settings.endpoint || 'unconfigured'}\n` +
         `Chronicle delivery: ${this.uploading === null ? 'idle' : 'uploading'}; pending: ${status === null ? 'unknown (journal not open)' : status.pending}; stopped: ${status === null ? 'unknown' : status.stopped}; acknowledged: ${status === null ? 'unknown' : status.acknowledged}; paused/other destinations: ${status === null ? 'unknown' : status.otherDestinations}\n` +
-        `Chronicle error: ${this.uploadError ?? (status === null ? null : status.error) ?? 'none'}\n` +
+        `Chronicle error: ${this.uploadErrorBy(config, settings) ?? (status === null ? null : status.error) ?? 'none'}\n` +
         'Only summary claims and provenance references are sent, never underlying evidence bodies. Existing claims may recur in new revisions. Chronicle indexing providers and account sharing apply. OFF retains queued work, does not retract admitted requests or delete remote copies.\n';
-    } catch { return 'Chronicle upload: unavailable (invalid settings; no new upload authority)\n'; }
+    } catch { return CHRONICLE_STATUS_UNAVAILABLE; }
   }
   private projectMarkdown(store: JournalStore): void {
     try { store.publishMarkdown(); this.projectionError = null; }
@@ -455,13 +502,17 @@ export class HistorianController {
     } catch (error) { this.configurationFault(); throw error; }
   }
   async applyScopedSettings(scope: ScopedSettingsScope, changes: unknown, signal: AbortSignal, expectedTarget: string): Promise<void> {
-    try { this.projectSettings.applyScoped(this.ctx, scope, changes, signal, expectedTarget); }
+    let applied: ScopedApplyResult;
+    try { applied = this.projectSettings.applyScoped(this.ctx, scope, changes, signal, expectedTarget); }
     catch (error) {
       try { this.configuration(); }
       catch (observationError) { throw new AggregateError([error, observationError], 'Historian settings failed and current configuration is unavailable'); }
       throw error;
     }
-    await this.settingsChanged();
+    if (applied.upload) await this.uploadSettingsChanged();
+    // The upload switch is no part of what capture depends on: applied alone, it leaves a running attempt and a failure streak as they are.
+    if (applied.upload && !applied.capture) await this.reconcile();
+    else await this.settingsChanged();
   }
   private attemptStatus(): string {
     if (this.store === null) return 'Attempt diagnostics: no journal open\n';
@@ -484,17 +535,18 @@ export class HistorianController {
       `Activity: ${this.working !== null ? 'journaling' : this.worker.busy ? 'cancelled; waiting for provider drain' : 'idle'}; pending events: ${this.store === null ? 0 : this.store.pending(this.owner)}\n` +
       `Last commit this runtime: ${this.lastCommit ?? 'none'}; failed attempts in a row: ${this.failures}${wait === null ? '' : `; next attempt in ${formatDuration(wait)}`}\n` +
       (this.batchLimit === MAX_BATCH_EVENTS ? '' : `Batch limit: ${this.batchLimit} of ${MAX_BATCH_EVENTS} events (an answer did not fit)\n`) +
-      this.chronicleStatus() + this.attemptStatus() +
+      this.chronicleStatusOf(config) + this.attemptStatus() +
       `Error: ${this.error ?? 'none'}\nMarkdown projection error: ${this.projectionError ?? 'none'}\nCoverage: ${state === null ? 'not capturing' : state.gaps.join('; ') || 'native transcript (not tool internals)'}\n` +
       'Configured provider receives this session family’s eligible evidence and shared published project episodes. Journals are historical, not current-state verification.';
   }
-  private chronicleSnapshot(): HistorianChronicleStatus {
+  private chronicleSnapshot(config: ScopedConfiguration): HistorianChronicleStatus {
     try {
       const settings = this.chroniclePreferences.read();
+      const upload = effectiveUpload(config.scopedUpload, settings);
       const status = this.store === null ? null : this.store.chronicleStatus(configuredChronicleBinding(settings));
-      return { kind: 'ready', enabled: settings.enabled, endpoint: settings.endpoint, uploading: this.uploading !== null,
+      return { kind: 'ready', enabled: upload.enabled, source: upload.source, endpoint: settings.endpoint, uploading: this.uploading !== null,
         queue: status === null ? null : { pending: status.pending, stopped: status.stopped, acknowledged: status.acknowledged, otherDestinations: status.otherDestinations },
-        error: this.uploadError ?? (status === null ? null : status.error) };
+        error: this.uploadErrorBy(config, settings) ?? (status === null ? null : status.error) };
     } catch { return { kind: 'unavailable' }; }
   }
   /** The same reads as `status()`, as values. */
@@ -509,14 +561,18 @@ export class HistorianController {
       activity: this.working !== null ? 'journaling' : this.worker.busy ? 'draining' : 'idle',
       pendingEvents: this.store === null ? 0 : this.store.pending(this.owner), lastCommit: this.lastCommit,
       failures: this.failures, nextAttemptInMs: this.retryWaitMs(config.enabled),
-      chronicle: this.chronicleSnapshot(), attempts: this.store === null ? null : this.store.attemptSummary(this.owner),
+      chronicle: this.chronicleSnapshot(config), attempts: this.store === null ? null : this.store.attemptSummary(this.owner),
       error: this.error, projectionError: this.projectionError,
     };
   }
   /** Border badge state: null while Historian is off and healthy. */
   badge(): 'idle' | 'working' | 'attention' | null {
     if (this.error !== null || this.projectionError !== null || this.uploadError !== null) return 'attention';
-    try { if (!this.effective().enabled) return null; } catch { return 'attention'; }
+    let config: ScopedConfiguration;
+    try { config = this.effective(); } catch { return 'attention'; }
+    // `upload-binding-required` as the status decides it, from the settings as they are.
+    try { if (this.uploadErrorBy(config, this.chroniclePreferences.read()) !== null) return 'attention'; } catch { return 'attention'; }
+    if (!config.enabled) return null;
     return this.working === null ? 'idle' : 'working';
   }
   journal(): string { return this.open().render(); }

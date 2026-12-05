@@ -9,6 +9,8 @@ import { acquireSessionLock } from '../src/store.ts';
 
 const pin = 'a'.repeat(64);
 const empty = { enabled: false, endpoint: '', tokenFile: '', collectorNamespace: '', tokenHash: null };
+/** No file, or a file without `enabled`: the global switch is not set. */
+const unset = { ...empty, enabled: null };
 const destination = { endpoint: 'https://chronicle.example/api/ingest', tokenFile: '/run/user/1000/chronicle-token', collectorNamespace: 'historian-installation-fixture' };
 const uploadOn = { enabled: true, ...destination, tokenHash: pin };
 
@@ -57,8 +59,8 @@ test('Chronicle endpoints reject insecure remote routes, URL credentials and amb
 test('absent Chronicle preferences read OFF without creating directories, files or an installation ID', t => {
   const f = fixture(t);
   assert.equal(f.preferences.path, join(f.agentDir, 'historian-chronicle.json'));
-  assert.deepEqual(f.preferences.read(), empty);
-  assert.deepEqual(f.preferences.read(), empty);
+  assert.deepEqual(f.preferences.read(), unset);
+  assert.deepEqual(f.preferences.read(), unset);
   assert.equal(existsSync(f.agentDir), false);
 });
 
@@ -69,7 +71,7 @@ test('managed Chronicle fallback is read-only, complete and never switches uploa
   f.put(target, bytes);
   mkdirSync(f.agentDir);
   symlinkSync(target, f.managedPath);
-  assert.deepEqual(f.preferences.read(), { enabled: false, ...destination, tokenHash: null });
+  assert.deepEqual(f.preferences.read(), { enabled: null, ...destination, tokenHash: null });
   assert.equal(lstatSync(f.managedPath).isSymbolicLink(), true);
   assert.equal(readFileSync(target, 'utf8'), bytes);
   assert.equal(existsSync(f.preferences.path), false);
@@ -97,7 +99,7 @@ test('project files cannot supply Chronicle routes, credentials, namespace or th
     console.log(JSON.stringify(new ChroniclePreferences(${JSON.stringify(f.preferences.path)}).read()));
   `], { cwd: project, encoding: 'utf8', timeout: 10000 });
   assert.equal(child.status, 0, child.stderr);
-  assert.deepEqual(JSON.parse(child.stdout), empty);
+  assert.deepEqual(JSON.parse(child.stdout), unset);
   assert.equal(existsSync(f.agentDir), false);
 });
 
@@ -108,12 +110,13 @@ test('malformed writable documents fail closed instead of inheriting managed des
     '{', 'null', '[]', '7',
     { version: 0, ...uploadOn }, { version: 2, ...uploadOn }, { version: '1', ...uploadOn },
     { version: 1, ...uploadOn, extra: true },
-    ...Object.keys(uploadOn).map(key => {
+    ...Object.keys(uploadOn).filter(key => key !== 'enabled').map(key => {
       const value = { version: 1, ...uploadOn };
       delete value[key];
       return value;
     }),
     { version: 1, ...uploadOn, enabled: 'true' },
+    { version: 1, ...uploadOn, enabled: null },
     { version: 1, ...uploadOn, endpoint: 5 },
     { version: 1, ...uploadOn, tokenFile: null },
     { version: 1, ...uploadOn, collectorNamespace: false },
@@ -125,6 +128,25 @@ test('malformed writable documents fail closed instead of inheriting managed des
     assert.throws(() => f.preferences.read(), /Invalid Historian Chronicle preferences/, bytes);
     assert.equal(readFileSync(f.preferences.path, 'utf8'), bytes);
   }
+});
+
+test('a file without `enabled` holds a global switch that is not set, is written back without it and stays version 1; a file with it is read as before', t => {
+  const f = fixture(t);
+  const { enabled: _on, ...bound } = uploadOn;
+  f.put(f.preferences.path, { version: 1, ...bound });
+  assert.deepEqual(f.preferences.read(), { ...uploadOn, enabled: null });
+  const other = 'b'.repeat(64);
+  f.preferences.update(current => ({ ...current, tokenHash: other }));
+  assert.deepEqual(JSON.parse(readFileSync(f.preferences.path, 'utf8')), { version: 1, ...bound, tokenHash: other }, 'a rebinding leaves the switch not set');
+  f.preferences.update(current => ({ ...current, enabled: false }));
+  assert.deepEqual(JSON.parse(readFileSync(f.preferences.path, 'utf8')), { version: 1, ...uploadOn, enabled: false, tokenHash: other });
+  f.preferences.update(current => ({ ...current, enabled: null }));
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.preferences.path, 'utf8'))), ['version', 'endpoint', 'tokenFile', 'collectorNamespace', 'tokenHash']);
+  for (const before of [uploadOn, { ...uploadOn, enabled: false }, empty]) {
+    f.put(f.preferences.path, { version: 1, ...before });
+    assert.deepEqual(f.preferences.read(), before, 'a file written before the switch could be left out');
+  }
+  assert.throws(() => f.preferences.update(current => ({ ...current, enabled: 'true' })), /Chronicle enabled must be a boolean or null/);
 });
 
 test('managed Chronicle documents reject incomplete shapes, enablement, pins and unsupported versions', t => {

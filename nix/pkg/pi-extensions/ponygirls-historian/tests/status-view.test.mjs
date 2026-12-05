@@ -182,7 +182,7 @@ test('the structured status agrees with the status text through failure, retry a
   assert.deepEqual({ pending: recovered.pendingEvents, failures: recovered.failures, wait: recovered.nextAttemptInMs, error: recovered.error, projection: recovered.projectionError, activity: recovered.activity },
     { pending: 0, failures: 0, wait: null, error: null, projection: null, activity: 'idle' });
   assert.ok(controller.status().includes(`Last commit this runtime: ${recovered.lastCommit};`));
-  assert.deepEqual(recovered.chronicle, { kind: 'ready', enabled: false, endpoint: '', uploading: false,
+  assert.deepEqual(recovered.chronicle, { kind: 'ready', enabled: false, source: 'default', endpoint: '', uploading: false,
     queue: { pending: 0, stopped: 0, acknowledged: 0, otherDestinations: 0 }, error: null });
 });
 
