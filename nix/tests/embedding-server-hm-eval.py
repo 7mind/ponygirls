@@ -41,7 +41,7 @@ class LauncherConfigurationTests(unittest.TestCase):
         self.space = {"model": sample["servedModelName"], "revision": sample["generatedRevision"], **sample["identity"], "normalization": "cosine"}
         # The manifest of the sample, from the sample's values alone.
         self.document = {"format": "embedding-manifest-v1", **self.space, "details": {
-            **sample["manifest"], "weights": runtime.identity(self.weights), "runtime": sample["runtime"],
+            **sample["manifest"], "weights": runtime.identity(self.weights),
             "dtype": sample["dtype"], "maxInputTokens": sample["maxModelLength"]}}
 
     def test_the_units_interpreter_has_the_library_the_download_imports(self):
@@ -93,6 +93,12 @@ class LauncherConfigurationTests(unittest.TestCase):
         self.assertEqual(environment[module.MANIFEST_ENVIRONMENT], config["manifest"]["document"])
         self.assertEqual(environment[module.DIGEST_ENVIRONMENT], module.digest(Path(config["manifest"]["document"]).read_bytes()))
         self.assertEqual(environment["PYTHONPATH"].split(":")[0], str(Path(config["manifest"]["middleware"]).parent))
+
+    def test_another_package_of_the_runtime_leaves_the_generated_revision_and_the_manifest(self):
+        ours, theirs = (json.loads(Path(c["manifest"]["document"]).read_text()) for c in (config, declaring))
+        self.assertNotEqual(declaring["executable"], config["executable"])
+        self.assertEqual(theirs["revision"], ours["revision"])
+        self.assertEqual(written(theirs), written(ours))
 
     def test_a_client_is_given_the_addresses_the_middleware_answers_on(self):
         module, _ = runtime.checked_manifest(config, config["weights"])

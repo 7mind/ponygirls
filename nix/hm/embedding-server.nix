@@ -23,7 +23,6 @@ let
   trustRemoteCode = false;
   tensorParallelSize = 1;
   runner = shared.runners.embedding;
-  runtime = toString cfg.package;
   # The packaged runtime declares its wrapper as its main program. A package that declares none is started as the
   # NixOS module starts one.
   executable = "${cfg.package}/bin/${cfg.package.meta.mainProgram or "vllm"}";
@@ -32,15 +31,15 @@ let
   runtimePath = path: builtins.match "(/[^/]+)+" (toString path) != null && lib.all (part: part != "." && part != "..") (lib.splitString "/" (toString path)) && shared.outsideStore path;
   weights = shared.weights cfg;
   space = shared.space cfg.identity;
-  revision = shared.generatedRevision (shared.profileIdentity {
-    inherit weights runtime runner trustRemoteCode tensorParallelSize;
+  revision = shared.generatedRevision (shared.profileIdentity.embedding {
+    inherit weights runner trustRemoteCode tensorParallelSize;
     inherit (cfg) dtype enforceEager maxModelLength;
     defaultChatTemplateKwargs = { };
     embeddingProfile = space;
   });
   manifestDocument = pkgs.writeText "${unit}-manifest.json" (builtins.toJSON (shared.manifestDocument {
     model = cfg.servedModelName;
-    inherit revision space weights runtime;
+    inherit revision space weights;
     details = cfg.manifest;
     inherit (cfg) dtype;
     maxInputTokens = cfg.maxModelLength;
