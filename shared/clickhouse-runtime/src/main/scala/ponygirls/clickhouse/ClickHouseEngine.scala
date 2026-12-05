@@ -146,6 +146,66 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
   /** Units waiting for their turn in the writers' queue. */
   private[clickhouse] def waiting: Int = queue.waiting
 
+  private val held = new AtomicInteger(0)
+
+  /** A unit of work that may write and that holds its caller while it runs. It is [[write]] in what it guarantees, in
+    * when it succeeds and in every failure; it shares the writers' queue with the units of [[write]], in the one order
+    * of their arrivals. Two things are its own.
+    *
+    * '''A cancelled caller.''' A caller that is cancelled while its unit waits withdraws it, and so does one cancelled
+    * while the unit arrived, as with [[write]]: a withdrawn unit leaves the queue and never runs, and the cancellation
+    * waits for nothing. A caller that is cancelled once its unit runs is held: its cancellation ends when the unit has
+    * been answered, at the instant at which a caller that was not cancelled would have had its answer, and not
+    * before. That is when the unit's block is committed and read back, or at once when `work` wrote nothing; when
+    * the unit failed; and for a commit in doubt at the unit's deadline, where the answer is `outcome-unknown`. The
+    * answer itself is dropped, as a cancellation drops every result: the unit is whole in the store or absent, as
+    * the answer said, and this caller has not learned which. So what a caller holds for its unit (an exclusion of
+    * its process, the place where `work` leaves what it opened) it still holds when `work` has returned and the unit
+    * is decided for it, and `work` never runs behind a caller that is gone. With [[write]] such a caller is let go
+    * at once, while its unit runs to its end.
+    *
+    * '''What `work` may block on.''' Beside its view: the work of its adapter that belongs inside the unit (files it
+    * writes, hashes or removes), and the entry of an exclusion of the adapter's process, provided that nothing which
+    * holds that exclusion waits for a unit of this engine that may write. All of it is part of the unit. It counts in
+    * the unit's duration, which runs from the opening read: a unit that has written and whose `work` returns after
+    * it fails `unit-too-long`, and nothing of it exists. And it holds the writers' queue, as the unit's statements
+    * do: no other unit that may write runs in this process meanwhile, and one that waits behind it for the queue's
+    * time fails `admission-timeout`. `work` must end: nothing interrupts it, neither a cancellation nor the closing of
+    * the engine, which waits for it.
+    */
+  def writeHolding[A](work: WriteView => A): IO[A] = writeHolding(work, IO.unit)
+
+  /** [[writeHolding]] with an effect that runs when the unit has arrived in the queue and before its caller can be
+    * cancelled again, as [[write]] has one: units run in the order in which their arrivals ended. */
+  private[clickhouse] def writeHolding[A](work: WriteView => A, arrived: IO[Unit]): IO[A] = IO.uncancelable { poll =>
+    IO {
+      // As for every unit that may write: none runs on tables this engine has not verified.
+      val ticket = new Ticket[A](answer => { tables.verify(Nil, made = false); writer.run(work, answer) }, () => queue.closing)
+      queue.enqueue(ticket)
+      ticket
+    }.flatMap { ticket =>
+      // Set once this caller has taken its unit out of the queue: such a unit never runs, and nothing answers it.
+      val gone = new AtomicBoolean(false)
+      val withdraw = IO { if (queue.withdraw(ticket)) gone.set(true); gone.get }
+      val turn = IO.fromCompletableFuture(IO.pure(ticket.started)).void.timeoutTo(config.writers.queueTimeout, IO.unit) *>
+        withdraw.flatMap(withdrawn => IO.raiseWhen(withdrawn)(RuntimeFailure(WriteQueue.Timeout)))
+      // The caller waits for an answer of its own, which the unit's answer completes: a cancellation ends the caller's
+      // and leaves the unit's to the unit, which completes it when it is decided for its caller, and not before.
+      val answer = IO.fromCompletableFuture(IO {
+        val own = new CompletableFuture[A]()
+        ticket.answer.whenComplete((value, error) => if (error == null) own.complete(value) else own.completeExceptionally(error))
+        own
+      })
+      val answered = IO.async_[Unit] { resume => ticket.answer.whenComplete((_, _) => resume(Right(()))); () }
+      // A unit that its caller cannot withdraw runs or has run, or the closing queue refused it: its answer comes.
+      val hold = withdraw.flatMap(withdrawn => if (withdrawn) IO.unit else IO(held.incrementAndGet()) *> answered.guarantee(IO(held.decrementAndGet()).void))
+      arrived *> poll(turn *> answer).onCancel(hold)
+    }
+  }
+
+  /** Callers of [[writeHolding]] that were cancelled while their units ran and are held until those are answered. */
+  private[clickhouse] def holding: Int = held.get
+
   /** A unit of work that only reads: it does not wait for writing units and holds none back. `work` sees one state
     * (see [[ReadView]]). Fails with what `work` threw, with the storage failure `unit-too-long` (a read after the
     * snapshot's deadline, or one that the store answers where a collection pass has recorded a floor above the

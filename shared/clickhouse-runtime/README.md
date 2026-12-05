@@ -16,6 +16,7 @@ ClickHouseEngine.resource(config): Resource[IO, ClickHouseEngine]
 engine.createTables(staged: List[StagedTable]): IO[Unit]           // incarnation, control, the staged tables: made, and verified
 engine.laidOut: IO[EngineTables]                                   // which of incarnation and control are there; it makes none
 engine.write[A](work: WriteView => A): IO[A]                       // a unit of work that may write
+engine.writeHolding[A](work: WriteView => A): IO[A]                // the same, and it holds a caller that is cancelled once the unit runs
 engine.read[A](work: ReadView => A): IO[A]                         // a unit that only reads
 engine.staging[A](work: Staging => A): IO[A]                       // staging outside a unit
 engine.collect(staged: List[StagedTable]): IO[Collected]           // one collection pass: removes what no unit can read any more
@@ -147,6 +148,31 @@ the opening did not end, and closing waited for it without a bound: the independ
 `EngineSuite` has a second writer commit two units before every reading of the head by a writer whose page is one
 header, and closes that one.)
 A unit that its caller withdrew (cancelled, or after the queue's timeout) leaves the queue at once and never runs.
+
+**A unit that holds its caller** (`engine.writeHolding`; the Manure design's N1). A unit of `write` whose caller is
+cancelled once it runs goes on to its end, and the caller is let go at once. That is wrong for an adapter whose
+callers hold something of the process for their unit: Manure's hold the gate of its artifact operations and are the
+ones to close a file that the unit's `work` opened, and a transaction of PostgreSQL, which Manure's units are on its
+other store, cannot be left once it runs. `writeHolding` is `write` with another answer to that cancellation. A caller
+cancelled while its unit waits, or while it arrived, withdraws it, as with `write`: the unit never runs, and the
+cancellation waits for nothing. A caller cancelled once its unit runs is held: its cancellation ends when the unit
+has been answered, at the instant at which a caller that was not cancelled would have had its answer (the block
+committed and read back, or at once where `work` wrote nothing; the unit's failure; `outcome-unknown` at the unit's
+deadline for a commit in doubt), and not before. The answer is dropped, as a cancellation drops every result: the
+unit is whole in the store or absent, as the answer said. `work` runs once, as ever, and never behind a caller that
+is gone. Everything else is `write`'s: the guarantees, the failures, and the one queue, in which the units of both
+entries wait in the order of their arrivals.
+
+The entry also says more of its `work` than `write` does, whose `work` blocks on nothing but its view. A `work` of
+`writeHolding` may also do its adapter's work that belongs inside the unit (files it writes, hashes or removes) and
+enter an exclusion of the adapter's process, provided that nothing which holds that exclusion waits for a unit of
+this engine that may write (Manure's lease of its payload root: of the shared kind its entry waits for nothing but
+the lease's close; of the exclusive kind for the body of another unit, which may be one that only reads and makes its
+statements inside). All of it is part of the unit: it counts in the unit's duration from the opening read, so a unit
+that has written and whose `work` returns after it fails `unit-too-long` with nothing of it existing; and it holds
+the writers' queue as the unit's statements do, so no other unit that may write runs in the process meanwhile and one
+that waits behind it for the queue's time fails `admission-timeout`. `work` must end: nothing interrupts it, and
+closing the engine waits for it. `HoldingSuite` holds the entry.
 
 A unit fails with what its `work` threw (it is passed on; such a unit commits nothing), or with a failure of one of
 three types. The four classes every storage port names are `ponygirls.storage.StorageFailure`s, with the guarantee of
@@ -2494,7 +2520,7 @@ was.
 
 Suites (munit): `WireSuite`, `ClientSuite`, `EncodingSuite`, `UnitMachineSuite` (the protocol's every branch against
 scripted answers and a clock the test moves) run without a server. `OwnedServerSuite`, `ClientServerSuite`,
-`EngineSuite`, `FaultSuite`, `StagedSuite`, `SnapshotQuerySuite`, `ProfileSuite`, `RequestLimitsSuite`, `TablesSuite`,
+`EngineSuite`, `HoldingSuite`, `FaultSuite`, `StagedSuite`, `SnapshotQuerySuite`, `ProfileSuite`, `RequestLimitsSuite`, `TablesSuite`,
 `CollectionSuite`, `HeadCheckSuite` and `RandomisedSuite` need the owned server, in a database of their own per case, and fail without the fixture's
 environment. Before the suites the runner
 runs `nix/tests/with-owned-clickhouse-test.py`, the test of the fixture's own interlock (the native server's process
