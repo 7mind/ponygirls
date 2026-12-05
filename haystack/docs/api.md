@@ -61,8 +61,8 @@ large. `unavailable` (503) may succeed later and is to be sent again, a write un
 its request id: the store was away, or did not finish in time (PostgreSQL's
 statement and queue timeouts; on ClickHouse a unit of work of 60 seconds). A read
 that is too slow for the store's time bound by what it reads (a `search`,
-`complete` or `values` over a very large store) is answered `unavailable` each
-time, as a statement that always times out is.
+`find`, `complete` or `values` over a very large store) is answered
+`unavailable` each time, as a statement that always times out is.
 
 ## Independent account API
 
