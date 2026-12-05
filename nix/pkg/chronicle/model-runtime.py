@@ -158,6 +158,9 @@ def ready(url, model, key, timeout):
 OWNED_OPTIONS = ("hf-overrides", "pooler-config", "api-key", "middleware")
 # The members of a model's configuration by which vLLM decides what `dimensions` a request may name.
 DIMENSION_OVERRIDES = ("matryoshka_dimensions", "is_matryoshka", "embedding_size")
+# The member by which a Transformers configuration reads one member under another's name: with it vLLM would take its
+# widths from a member the launcher does not set.
+REMAPPING_OVERRIDE = "attribute_map"
 # The one kind of value beginning with a dash that vLLM's parser takes for a value: a whole number below zero.
 NEGATIVE_WHOLE_NUMBER = re.compile(r"-\d+")
 # The text `ready` embeds to see what the server it started gives, and how far that vector's norm may be from 1.
@@ -255,8 +258,10 @@ def manifest_launch(config, spec):
     Refused unless the manifest is one a server reports, its weights are the identity of the verified list `spec`,
     and its model is the name the vLLM configuration serves. That configuration is read as JSON, which it must then
     be, and is no second source of what the launcher sets (refuse_second_sources): `--middleware`; `--hf-overrides`,
-    the operator's members with those dimension_settings derives, which the operator's may not name; and
-    `--pooler-config`, the derived member alone. The API key is the credential's and no option at all. The
+    the operator's members with those dimension_settings derives, which the operator's may not name, nor give
+    another name (REMAPPING_OVERRIDE); and `--pooler-config`, the derived member alone. What else the operator's
+    members make of the model's configuration is the operator's: the launcher looks no further into them, and
+    `ready` checks the started server by sample. The API key is the credential's and no option at all. The
     middleware is told the digest of the bytes that were checked here, and serves no others."""
     named = config["manifest"]
     if named is None:
@@ -283,6 +288,8 @@ def manifest_launch(config, spec):
     derived = next((name for name in DIMENSION_OVERRIDES if name in operator), None)
     if derived is not None:
         raise ModelError(f"The overrides named with an embedding manifest must not set what the launcher derives from it: {derived}")
+    if REMAPPING_OVERRIDE in operator:
+        raise ModelError(f"The overrides named with an embedding manifest must not set {REMAPPING_OVERRIDE}, which gives a member of the model's configuration another name")
     declared, cut = dimension_settings(document)
     middleware = Path(named["middleware"])
     arguments = ["--middleware", f"{middleware.stem}.{module.SERVING}", "--hf-overrides", json.dumps({**operator, **declared}, sort_keys=True)]
