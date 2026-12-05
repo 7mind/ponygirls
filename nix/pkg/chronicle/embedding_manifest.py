@@ -172,9 +172,11 @@ class ManifestMiddleware:
     no body is read or changed.
 
     vLLM puts the middleware of its `--middleware` option outside its own, its authentication among them, so a request
-    this class answers never reaches vLLM's check. The manifest is therefore guarded here, by vLLM's rule and with the
-    key vLLM has: with a `key`, a request for MANIFEST_PATH without `Authorization: Bearer <key>` is answered 401,
-    whatever its method; without a key (vLLM then guards nothing) the manifest is open as the embedding operation is.
+    this class answers never reaches vLLM's check. The manifest is therefore guarded here, by vLLM's rule: with a
+    `key`, a request for MANIFEST_PATH without `Authorization: Bearer <key>` is answered 401, whatever its method;
+    without a key the manifest is open. The key must be the one vLLM guards the embedding operation with. `Serving`
+    takes it from KEY_ENVIRONMENT as vLLM does, and the launcher gives vLLM no other; a vLLM given `--api-key` by
+    hand guards with that key instead, which this class does not learn.
     """
 
     def __init__(self, app, manifest, key):

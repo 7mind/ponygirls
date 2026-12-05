@@ -127,7 +127,10 @@ Each was made as said here and is the coordinator's to strike.
 
 1. **Who guards the manifest.** The middleware itself (section 3, "Order"). The other way, passing the request on
    and replacing vLLM's `404`, would take vLLM's own answer but rest on the list of guarded prefixes and on a `404`
-   meaning "let through". The path is `/v1/embeddings/manifest`, beside the operation.
+   meaning "let through". The path is `/v1/embeddings/manifest`, beside the operation. The middleware knows the key
+   of `VLLM_API_KEY` only. Through the launcher that is vLLM's only key; a vLLM started by hand with `--api-key` and
+   without the variable would guard the operation and leave the manifest open. Covering that too means reading
+   vLLM's parsed options from the application's state, which was not done.
 2. **When a bad manifest stops the start.** When vLLM takes the class (section 3, "Start"), by `SystemExit` with one
    line, after the model is loaded. Earlier is the launcher's refusal only.
 3. **One width, not the model's list.** The launcher declares to vLLM the manifest's dimensions alone, so a server
