@@ -143,9 +143,10 @@ function Hit({ hit, query, mode, account, now, open }: { hit: SearchHit; query: 
   const you = personHandle(account);
   const excerpt = excerptOf(message.body, hit.chunkStart, hit.chunkEnd, query);
   const today = localDay(new Date(now()).toISOString()) === localDay(message.createdAt);
+  const room = `#${message.room}`;
   return <li className="hit" data-hit={`${message.room}#${message.seq}`}>
     <a className="hit-link" href={roomHash(message.room, message.seq)} onClick={open}>
-      <span className="hit-head"><span className="chip chip-outline">#{message.room}</span> <span className="h-handle">{sender}</span>{sender === you && <span className="h-you">(you)</span>}{" "}
+      <span className="hit-head"><span className="chip chip-outline hit-room" title={room}><span className="truncate">{room}</span></span> <span className="h-handle">{sender}</span>{sender === you && <span className="h-you">(you)</span>}{" "}
         {message.senderKind === ParticipantKind.Human ? <span className="chip chip-person">person</span> : <span className="chip chip-outline chip-harness">{message.agent?.harness ?? "agent"}</span>}{" "}
         {message.to.length > 0 && <span className="chip chip-direct"><UiIcon name="mail" small />direct → {message.to.map((handle) => handle === you ? "you" : handle).join(", ")}</span>}
         <span className="hit-meta"><time dateTime={message.createdAt} title={utcTitle(message.createdAt)}>{localTime(message.createdAt)}</time>{today ? "" : ` (${localDay(message.createdAt).slice(5)})`} · #{message.seq}</span></span>
@@ -169,7 +170,7 @@ function QuerySyntax() {
   const overlay = useOverlay();
   return <div className="anchor" ref={overlay.anchor}>
     <button type="button" ref={overlay.trigger} className="link-button" aria-haspopup="dialog" aria-expanded={overlay.open} onClick={overlay.toggle}>Query syntax</button>
-    {overlay.open && <section className="popover search-syntax" aria-label="Query syntax">
+    {overlay.open && <section className="popover search-syntax" role="dialog" aria-label="Query syntax">
       <p>{SYNTAX_WORDS.text}</p>
       <dl className="dl dl-stack">{SYNTAX_WORDS.terms.map((entry) => <Fragment key={entry.term}><dt>{entry.term}</dt><dd>{entry.says}</dd></Fragment>)}</dl>
       <p>{SYNTAX_WORDS.colon}</p>
@@ -222,7 +223,7 @@ export function SearchPage({ search, account, privileged, pacedUntil, offline, u
   const origin = search.origin;
   const scope = draftScope(draft);
   // An administrator's room of which the account is no member, as the draft's one room: term names it (9i).
-  const theirs = scope.kind === "room" && privileged(scope.room) ? scope.room : null;
+  const theirs = scope.kind === "room" && privileged(scope.room) ? `Room ${scope.room} (as administrator)` : null;
   const shownSpec = page === null ? null : page.spec;
 
   // Which rooms the page's search covers (the summary's "in <n> rooms"): the count of the room list when it was made.
@@ -245,12 +246,13 @@ export function SearchPage({ search, account, privileged, pacedUntil, offline, u
         <button className="btn btn-primary" type="submit" disabled={disabled}>Search</button></div>
     </form>
     {offline && <p className="search-offline" id="search-off"><UiIcon name="alert" small />{SEARCH_WORDS.offline}</p>}
-    {/* The row edits the field: its scope buttons and inserters are disabled while the field is. */}
+    {/* The row edits the field: its scope buttons and inserters are disabled while the field is. A label that holds a
+        room id is cut where the row ends; its title holds the id whole. */}
     <div className="filterbar search-filters" role="group" aria-label="Filter shortcuts">
       {origin !== null && <button type="button" className="filter" aria-pressed={scope.kind === "room" && scope.room === origin} title={`room:${origin}`} disabled={offline}
-        onClick={() => rescope(withRoom(draft, origin))}>{`This room: ${origin}`}</button>}
+        onClick={() => rescope(withRoom(draft, origin))}><span className="truncate">{`This room: ${origin}`}</span></button>}
       <button type="button" className="filter" aria-pressed={scope.kind === "all"} disabled={offline} onClick={() => rescope(withoutRoom(draft))}>{SEARCH_WORDS.allRooms}</button>
-      {theirs !== null && <span className="chip chip-warn"><UiIcon name="shield" small />Room {theirs} (as administrator)</span>}
+      {theirs !== null && <span className="chip chip-warn" title={theirs}><UiIcon name="shield" small /><span className="truncate">{theirs}</span></span>}
       <span className="filter-divider hide-sm" aria-hidden="true" />
       {TERM_NAMES.map((name) => <button key={name} type="button" className="filter filter-field" aria-label={`Add ${name} filter`} disabled={offline} onClick={() => insert(name)}>{`${name}:`}</button>)}
       <div className="sortline"><QuerySyntax /></div>
@@ -308,7 +310,7 @@ function Results({ page, account, now, waitUntil, actions, allRooms, archivedToo
     : next !== null ? `${formatInt(first)}–${formatInt(last)} of ${formatInt(Number(result.total))}`
     : windowEnd ? `${SEARCH_WORDS.windowEnd} · ${formatInt(first)}–${formatInt(last)}` : `End of list · ${messages(result.total)}`;
   return <>
-    {result.hits.length > 0 && <ol className="hits" start={first}>{result.hits.map((hit) => <Hit key={`${hit.message.room}#${hit.message.seq}`} hit={hit} query={spec.query} mode={mode} account={account} now={now}
+    {result.hits.length > 0 && <ol className="hits" start={first}>{result.hits.map((hit) => <Hit key={`${hit.message.room}#${hit.message.seq}`} hit={hit} query={spec.plain} mode={mode} account={account} now={now}
       open={() => actions.open(hit.message.room, hit.message.seq)} />)}</ol>}
     <nav className="list-foot list-end search-paging" aria-label="Pages of results">
       {previous !== null && <button type="button" className="btn btn-sm" onClick={() => actions.page(previous)}><UiIcon name="arrow-left" small />Previous page</button>}

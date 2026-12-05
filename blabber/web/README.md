@@ -230,7 +230,8 @@ room at its message, or "Back to results" when retention removed it).
   `sender:<account id>` (R46), `kind:room|direct`, `archived:true|false`, `mode:lexical|semantic|hybrid` (closed values
   lower case, exact). Every other token is search text: those tokens joined by one space in their order, a quoted one
   in its raw spelling with its quotes. Nothing is taken as text silently and no term is ignored: an unknown name (the
-  refusal says that text holding a colon goes into quotes, `"error: timeout"`), a second term of a name, an empty or
+  refusal says that text holding a colon goes into quotes, `"error: timeout"`; the name is judged before the form of its
+  value, so a word with a colon gets this hint whatever follows the colon), a second term of a name, an empty or
   invalid value and a malformed JSON string (not closed, no JSON, half of a surrogate pair, a double quote inside a
   word) are refusals before anything is sent, the first in the string; on the search page its range is selected in the
   field (not for a refusal of the masthead's field, whose text is another field's). **The request** is the
@@ -242,7 +243,7 @@ room at its message, or "Back to results" when retention removed it).
   "This room: <id>" (where the page has an origin room) and "All my rooms" set or remove the `room:` term (exactly one
   is left, in place of the first or put first; a token with an open quote is never rewritten) and are shown pressed by
   what the draft holds; an administrator's chip follows them while the draft's one `room:` term names a room that is no
-  member room; an inserter per term puts `name:` at the caret (at the end of a token the caret is inside, with the
+  member room (a label that holds a room id is cut where the row ends; its title holds the id whole); an inserter per term puts `name:` at the caret (at the end of a token the caret is inside, with the
   spaces needed) and the caret after it, or, when the draft holds a term of that name, inserts nothing and selects that
   term's value; "Query syntax" opens the dialect in short. While the field is disabled (offline) the scope buttons and
   the inserters are disabled too. A search runs when the person presses Enter (or Search), never while they type and
@@ -252,7 +253,9 @@ room at its message, or "Back to results" when retention removed it).
   does. The masthead's field searches its string as typed (without a
   `room:` term every room of which the account is a member); a room's menu ("Search this room") and "/" on a room page
   open the search page with the draft `room:<id> ` and the caret after it (choice 10, view 9b; "/" in the composer or
-  any other editable control, or inside a dialog, types or does what it does there); a search afresh focuses its field.
+  any other editable control, or inside a dialog, types or does what it does there); a search page shown without a
+  search made has the focus in its field (after the room's menu and "/", and when the address or a refused submission
+  from the masthead's field opens it), while an accepted submission from the masthead's field leaves the focus there.
   Checks before sending: the dialect's refusals, then the contract's fixed bounds (a search text of 1 to 2,048 UTF-16
   units, without NUL; `limit` 20 of at most 50; an offset below the mode's remembered `rankingLimit`; the mode and the
   kind offered by `capabilities`, read first when they are not fresh); a refused search sends nothing and changes
@@ -276,7 +279,9 @@ room at its message, or "Back to results" when retention removed it).
   switch. An answer is checked against its request (mode, count scope, at most `limit` hits, Chat only, the named room,
   the kind and sender asked for, no message between other accounts, no duplicate, the chunk inside the body) or is an
   `invalid-response`. An excerpt is the hit's chunk as plain text (it can begin or end inside Markdown), at most 240 UTF-16
-  units around the first word of the search text, cut on character boundaries, the search text's words marked. **Held apart:** an
+  units around the first word of the search text, cut on character boundaries, the search text's words marked; a quoted
+  token is looked for as the string it stands for (its words, without its quotes and escapes), while the request
+  carries its raw spelling. **Held apart:** an
   administrator's search in a room the list does not show as a member room is privileged (rule 9.13.7), by the
   membership as the page knows it now, the same answer for "is something privileged held" and "must this page go": a
   `rooms` frame purges its hits, counts and `pending` at once and it is read again only once the identity confirmed the
@@ -295,8 +300,7 @@ room at its message, or "Back to results" when retention removed it).
   removed it, with "Back to results" (9g, N16). The marker of the opened hit belongs to the search's state and goes with
   it at a purge, a reduction and the end of the workspace; the address the person opened stays (the browser's history
   keeps it anyway), and nothing read from the server is shown for it once the authority is gone (the room page's rule).
-  Recorded limits: reloading the page forgets the search. The excerpt takes the words of the search text at its white
-  space, so a word of a quoted token is looked for with its quote and is not marked. An input method's composition has
+  Recorded limits: reloading the page forgets the search. An input method's composition has
   no handling of its own in the field or the row. A `rooms` frame during the wait of a failed automatic first
   page starts that search again as a first attempt, so one more Hybrid request (after the deadline) can precede the
   Lexical retry: no request before a deadline, no wrong result (RETRY-ACROSS-EPOCH, declined). The freshness of the
@@ -360,7 +364,8 @@ service received for every search, the checks before sending, the modes, the ret
 the pause for every trigger (the page's requests timed on its clock), paging to the window, R39 and R40, the privileged
 search across a `rooms` frame and a demotion with an obsolete answer delivered despite the abort, answers checked
 against their requests, the excerpt and the view's words (the field with the string as typed, the shortcut row and
-its pressed buttons, the administrator's chip beside them, the row disabled with the field, a refusal's words); a page
+its pressed buttons, the administrator's chip beside them, the row disabled with the field, a refusal's words, the
+excerpt of a quoted phrase, the labels of a room id of the greatest length); a page
 bound to its search across a refused submission (hits
 on screen, an answer in flight, Next, Retry, a new epoch), the order of the purge and the reduction (the first notice of
 the new authority), a search's `not-found` as a loss, the Lexical retry of an automatic first page, stale capabilities
@@ -371,7 +376,9 @@ credential), a named search's room read under its epoch, a refusal of the mode f
 capabilities), Previous and its Retry in the ranking's mode, the foot of a result that ended inside the window. The Chromium cases `search.browser.ts` hold the exit check of
 U18 and of the query string (the page of the unified search's mockup with the request the form sent, a refusal shown
 without a request and its range selected in the field, "Search this room" and "/" with the room's term as the draft, a
-scope button before and after a search, the row by the keyboard with the syntax popover, the page at 390 px without
+scope button before and after a search, an empty result's buttons with a draft that differs from the page's search, the
+row by the keyboard with the syntax popover, a quoted phrase's hit with its words marked, the page at 390 px, also with a
+room id of the greatest length, without
 horizontal overflow; a search with results, the `kind:` term, the fallback notice without an endpoint and `mode:` terms
 the server does not offer, paging to the window of a
 contract-shaped answer, an `unavailable` on a later page retried in its mode, a jump to a message and to one that is gone,

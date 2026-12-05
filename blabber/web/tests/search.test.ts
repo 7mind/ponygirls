@@ -586,8 +586,8 @@ test("the excerpt: the chunk of the hit, cut around the first word of the query 
 });
 
 const NOW = Date.UTC(2026, 10, 27, 12, 0, 0);
-function hitOf(seq: number, body: string, to: string[] = []): SearchHit {
-  const message = { room: "deploy-sync", seq, kind: MessageKind.Chat, actor: "alice", sender: "alice/human", senderKind: ParticipantKind.Human, agent: undefined, event: undefined, to, body,
+function hitOf(seq: number, body: string, to: string[] = [], room = "deploy-sync"): SearchHit {
+  const message = { room, seq, kind: MessageKind.Chat, actor: "alice", sender: "alice/human", senderKind: ParticipantKind.Human, agent: undefined, event: undefined, to, body,
     replyTo: undefined, createdAt: "2026-11-27T10:58:00.000Z" } as unknown as Message;
   return new SearchHit(message, 0, body.length, 1);
 }
@@ -639,7 +639,8 @@ test("the view's words: counts by countScope, pending, the fallback notice, 9j, 
 const summaryOf = (html: string): string | null => /data-search-summary="">(.*?)<\/p>/.exec(html)?.[1] ?? null;
 
 /** The opening tag of the button of a rendered page whose text is `label`; `null` without one. */
-const buttonOf = (html: string, label: string): string | null => new RegExp(`(<button[^>]*>)${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}</button>`).exec(html)?.[1] ?? null;
+const buttonOf = (html: string, label: string): string | null =>
+  new RegExp(`(<button[^>]*>)(?:<span class="truncate">)?${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:</span>)?</button>`).exec(html)?.[1] ?? null;
 const pressed = (html: string, label: string): string | null => / aria-pressed="(true|false)"/.exec(buttonOf(html, label) ?? "")?.[1] ?? null;
 const disabledButton = (html: string, label: string): boolean => (buttonOf(html, label) ?? "").includes(' disabled=""');
 const INSERTERS = ["room", "sender", "kind", "archived", "mode"] as const;
@@ -668,6 +669,38 @@ test("the search page of the mockup (B1): one field with the query string as typ
   same([/>This room: /.test(unscoped), pressed(unscoped, "All my rooms")], [false, "true"], "without an origin room there is no This room");
 });
 
+test("the excerpt of a quoted text (B1, F2): the page looks for the words of the string a quoted token stands for: a phrase late in a long chunk, without quote characters there, is in the excerpt with its words marked, and a hit of a ranking mode has no semantic-match note; what is sent keeps the quotes", () => {
+  const all = new SearchCapabilities([SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid], [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid]);
+  const marks = (html: string) => [...html.matchAll(/<mark>(.*?)<\/mark>/g)].map((match) => match[1]);
+  const hybrid = (body: string) => pageWith(new SearchResult([hitOf(7, body)], SearchMode.Hybrid, "CandidateWindow", 1n, 2_000, 0n));
+  const late = `${"filler words before the phrase ".repeat(12)}the deploy failed at the health check ${"and words after it ".repeat(6)}`;
+  assert.ok(late.indexOf("deploy failed") > 240, "the phrase lies beyond the first 240 units of the chunk");
+  const asked = spec('room:ops "deploy failed"');
+  const phrase = render(snapshot(hybrid(late), asked, all));
+  same(marks(phrase), ["deploy", "failed"], "the phrase's words are marked");
+  assert.ok(/<span class="hit-excerpt">…<span>/.test(phrase), "the excerpt is placed at the phrase: the chunk's start is cut");
+  assert.ok(!phrase.includes("a semantic match"), "no semantic-match note: the chunk holds the words");
+  same([asked.query, asked.plain], ['"deploy failed"', "deploy failed"], "sent with its quotes; looked for as the string it stands for");
+  same(excerptOf(late, 0, late.length, asked.plain).marked, true, "the excerpt of the plain text finds them");
+  same(marks(render(snapshot(hybrid("the log said error: timeout twice"), spec('"error: timeout"'), all))), ["error:", "timeout"], "a quoted text with a colon: its words marked");
+  same(marks(render(snapshot(hybrid("a tab\tseparated pair"), spec('"tab\\tseparated"'), all))), ["tab", "separated"], "an escape is read as JSON reads it: the words on both sides of the tab");
+  const none = render(snapshot(hybrid("nothing of it in this chunk"), asked, all));
+  same([marks(none), none.includes("No word of the query in this chunk: a semantic match.")], [[], true], "a chunk without any of the words keeps the note");
+});
+
+test("a room id of the greatest length (B1, F3): the scope button, the administrator's chip and a hit's room chip hold their label in a part that is cut with an ellipsis; a title keeps the whole id", () => {
+  const lexical = new SearchCapabilities([SearchMode.Lexical], [SearchMode.Lexical]);
+  const long = "w".repeat(63);
+  const page = render({ ...IDLE, generation: 2, scoped: true, origin: long }, true);
+  assert.ok(page.includes(` title="room:${long}"`) && page.includes(`<span class="truncate">This room: ${long}</span></button>`), "This room: the whole id as its text and in its title");
+  assert.ok(page.includes(`<span class="chip chip-warn" title="Room ${long} (as administrator)">`) && page.includes(`<span class="truncate">Room ${long} (as administrator)</span></span>`),
+    "the chip: the whole id as its text and in its title");
+  same([pressed(page, `This room: ${long}`), pressed(page, "All my rooms")], ["true", "false"], "pressed as with any id");
+  assert.ok(render(snapshot(pageWith(new SearchResult([], SearchMode.Lexical, "ExactMatches", 0n, undefined, 0n)), spec(`room:${long} words`), lexical)).includes(`in ${long}`), "the result's own words name the room in full");
+  const found = render(snapshot(pageWith(new SearchResult([hitOf(7, "words here", [], long)], SearchMode.Lexical, "ExactMatches", 1n, undefined, 0n)), spec(`room:${long} words`), lexical));
+  assert.ok(found.includes(`<span class="chip chip-outline hit-room" title="#${long}"><span class="truncate">#${long}</span></span>`), "a hit's room chip: the whole id as its text and in its title");
+});
+
 test("entering the page (B1): from a room's menu or \"/\" the draft is the room's term and a space; afresh without a room it is empty; with a page it is the page's string", () => {
   const entered = render({ ...IDLE, generation: 2, scoped: true, origin: "ops" });
   assert.ok(/<input type="search"[^>]* value="room:ops "/.test(entered), "the draft room:ops and a space");
@@ -684,7 +717,7 @@ test("the administrator's chip (ruling 10): beside the two scope buttons, which 
   const CHIP = "Room billing (as administrator)";
   const theirs = render(snapshot(pageWith(result, { privileged: true }), spec("room:billing backfill"), lexical), true);
   const at = (text: string) => theirs.indexOf(text);
-  assert.ok(at(">This room: billing</button>") !== -1 && at(">All my rooms</button>") > at(">This room: billing</button>"), "both scope buttons stay");
+  assert.ok(at(">This room: billing</span></button>") !== -1 && at(">All my rooms</button>") > at(">This room: billing</span></button>"), "both scope buttons stay");
   assert.ok(at(CHIP) > at(">All my rooms</button>") && at(CHIP) < at(">room:</button>"), "the chip follows them, before the inserters");
   same([pressed(theirs, "This room: billing"), pressed(theirs, "All my rooms")], ["true", "false"], "This room pressed");
   // The same administrator, a draft without a room: term: no chip; an ordinary account: no chip.
