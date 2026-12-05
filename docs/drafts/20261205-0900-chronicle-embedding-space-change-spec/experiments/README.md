@@ -31,6 +31,17 @@ every other run's, asks a run that the job continues only for a window that is n
 follows each run of `ch_run_continuations` once, with no other bound. The outputs of the index comparison are of
 the first correction round and were not made again.
 
+In the last pass (2026-12-05, 13:30 to 13:40 UTC, a fourth scratch cluster of the same kind; 037 and 038 from the
+line at `207797fd9`, where they are the files of `main`, 039 from `agent/em-e2` at `b2c20f091`) one experiment was
+added, `same-profile.sql` with `same-profile.out`: on a database made by `reset.sh <database>
+fixture-unpublished.sql` it adds a source published under one profile whose run holds its four windows as a row
+with a content key, a row without one, a reference to a row with a content key and a reference to a row of the
+same profile without one, removes the profiles of the other spaces, and shows for a job of that profile at an
+appended head what the statement of the release before U7 selects for each window (the text of
+`IndexCheckpoints.reusableQuery` on `main`), which is what U7 takes there (specification U7.R11, U7.R31), and what
+the lookup by position of the specification's third version took. No other statement of the experiments changed
+in that pass, and no other output was made again; the header of `decision-read.sql` says what it does not walk.
+
 Every row is synthetic and holds no text of any session. A hash that the server computes over a window's input is
 replaced by a stand-in of the same structure: `h_in(run, window)` stands for the input hash that the run stored for
 the window (`IndexCheckpoints.key`), and a statement that compares with "the input hash recomputed for the earlier
@@ -51,6 +62,7 @@ building unit's test (the specification, section 10).
 | `stored-forms.sql`, `stored-forms.out` | the bytes of a stored vector in pgvector's 4-byte and 2-byte forms, and that the functions of the search statements exist for the 2-byte form | 8.4, 11 (O5) |
 | `u7-tables.sql` | the two tables of U7's migration, in reference form | 9 (U7.R31) |
 | `fixture-unpublished.sql`, `decision-read.sql`, `reference-names-another-input.sql`, `continuations-report.sql`, `unpublished-run.sh`, `unpublished.out` | corrections K1 and K2. K1: a published reference that carries the genuine input hash of its window and names a genuine decision of another input, of another annotation identity, of another session: what the first version's rule takes and what the corrected rule takes. K2 and K11: after a retargeting, which run each new job continues; window by window, what the job takes and from where (the published chain, a run it continues, the content key under the earlier profile, nothing); a session published at its head whose owner's retry had decided its windows again, and one whose failed job had decided the unchanged last window again: the published decisions are taken; a job that the start replaced before it had run; a session whose published decisions cannot be verified: the job fails, also where its failed job had decided them again; the references of a job that U7 ran, as a release before U7 reads them; a change during a change and a return, with the chain of runs | 3.2, 4.3, 4.5, 4.6, 4.9, 7.1, 7.2 |
+| `same-profile.sql`, `same-profile.out` | K17: on a database with one embedding space of the annotation identity, what a job of its publication's own profile takes for a window that the published generation holds as a row with a content key, as a row without one, by reference to a row with a content key, and by reference to a row of the same profile without one (the state of the last check): the row that the statement of the release before U7 selects, or nothing; beside it what the specification's third version took by position | 4.5, U7.R31 |
 | `index-for-each-space.sql`, `index-for-each-space.out` | one vector index for each dimension against one for each profile, on 100,000 rows of an earlier profile and 10,000 of a new one, 768 components, vectors without structure: what the creation of the new index reads, the time of the insertions into a graph that holds the earlier entries and into an empty one, and the plans of a leg through the index (which predicates the planner needs) | 6.4, 6.7, 11 (O7) |
 | `index-for-each-space-end.sql`, `index-for-each-space-end.out` | on the same tables, the end of the change: the vacuum of the shared graph after the earlier rows are deleted, against dropping the earlier profile's index | 6.7, 11 (O7) |
 

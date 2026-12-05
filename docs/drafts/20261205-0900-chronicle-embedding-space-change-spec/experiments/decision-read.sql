@@ -1,7 +1,8 @@
 -- The read of a window's decision (U7.R10, U7.R11, U7.R30) in reference form over the stand-in hashes of
 -- fixture-unpublished.sql. Three functions and one statement. Every job that the fixture walks is a job of
 -- another space or of a source that is not published, so the statement asks the published decision at every
--- window; the narrower rule of U7.R11 for a job of the published generation's own profile is not exercised.
+-- window. A job of its publication's own profile is never asked it (U7.R11): same-profile.sql shows what such a
+-- job takes where one embedding space is registered.
 -- x_verified: a stored decision is verified for an input and a claim when its job is of the claim's session and of a
 --   registered profile of the claim's policy and descriptor, and its stored input hash is the one recomputed for the
 --   run that holds it: that run, its job's profile, its job's revision's binding and digest, and the input.

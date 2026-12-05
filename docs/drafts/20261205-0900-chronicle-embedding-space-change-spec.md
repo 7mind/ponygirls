@@ -3,8 +3,10 @@
 Status: specification of one unit of the campaign "embedding models" (design
 `docs/drafts/20261205-0030-embedding-models.md`, sections 2.3, 4.3, 4.4 and 4.5), written as unit C0. No production
 code and no test code was written for it; no test suite and no service was run and no database of a service was
-touched. Reviewed twice by two independent reviewers (2026-12-05) and corrected twice, by the coordinator's lists
-K1 to K10 and K11 to K16: section 14 says what was wrong and what changed.
+touched. Reviewed three times by two independent reviewers (2026-12-05), corrected twice by the coordinator's
+lists K1 to K10 and K11 to K16, and closed by a last pass, K17 to K21, which takes out of U7 what the last check
+left open, records what the owner and the coordinator have decided, and adds the two requirements that those
+decisions bring (U7.R32, U7.R33): section 14 says what was wrong and what changed.
 
 Base: the line `task/embedding-models` at `3476da6a8` (local `main` of 2026-12-05 07:50 UTC with migration 036 and
 the word lists). On 2026-12-05 09:45 UTC the line was at `5b186d074` and `main` at `34c9b2e8c`; nothing under
@@ -24,26 +26,37 @@ At 12:25 UTC, in the second correction, `main` was at `977007474` (nothing under
 `ef46c4003`, which stays the commit of the `main:` citations), the line at `26f1d49b9`, and `agent/em-e2` at
 `5a8fb733a`, with E2.R18 in its copy of the retention specification and in code, at the lines cited.
 
+At 13:04 UTC, for the last pass, the line's head `207797fd9` was merged into this document's branch (`f1ef0027d`),
+as that pass's task asks: it holds `main` with U6 and E1, the Nix modules' unit and a second set of readings of
+the team's database. `main` was at `6f1410a15`. Under `chronicle/` the line's head differs from `ef46c4003` in two
+lines of `docs/operations.md` and one of `scripts/upload-bounds.py` and in nothing else, so `ef46c4003` stays the
+commit of the `main:` citations. `agent/em-e2` was at `b2c20f091` and is not in the line. **A citation of this
+document is of the commit that the table or the labels name, not of this branch's tree after the merge**: one
+without a prefix is read with `git show 3476da6a8:<path>`. `cli/`, `web/` and `models/` are the same at the base
+and at the line's head.
+
 | Cited as | Branch | Head | Unit |
 |---|---|---|---|
 | `U6:` | `agent/em-chronicle-identity` | `136ad8894` | the embedding identity comes from a manifest; migration 037 |
 | `E1:` | `agent/em-e1` | `daf13061b` | a run embeds what it publishes; embedding parts go when a run has ended; migration 038 |
 | `E2:` | `agent/em-e2` | `b18d610a3` | a piece that search no longer serves keeps its text and loses its vector; migration 039 |
-| `main:` | `main` | `ef46c4003` | U6 and E1 merged; cited for the merged start only |
+| `main:` | `main` | `ef46c4003` | U6 and E1 merged; cited for the merged start and, in the last pass, for the files that U7.R11, U7.R32 and U7.R33 read as they are after both |
 
 The building unit follows this document. Each requirement `U7.R<n>` names the suite and the case that fails without
 it (section 10); two are held by review and say why (U7.R6, U7.R29). Section 1 lists the decisions and who made
-each. Section 11 lists what only the owner can decide. Section 13 says where the design and the earlier
-feasibility reading are wrong, and where this document's first version was. Section 14 lists the changes after
-the review.
+each. Section 11 lists what was put to the owner, and for each point who decided it and in which words. Section 13
+says where the design and the earlier feasibility reading are wrong, and where this document's earlier versions
+were. Section 14 lists the changes after each review.
 
 Labels:
 - **[C]** read in the code, with file and line. `X.scala:n` is `chronicle/server/src/main/scala/chronicle/X.scala`
   at the base; `U6:X.scala:n`, `E1:X.scala:n` and `E2:X.scala:n` are the same path on that unit's branch; a test file
   is under `chronicle/server/src/test/scala/chronicle/`; `migrations/`, `docs/`, `cli/`, `web/`, `models/` and
   `CONTRACT.md` are under `chronicle/`.
-- **[M n]** measured on the team's Chronicle database on 2026-12-05 00:33 to 00:35 UTC, read-only: the file
-  `out/n-*.tsv` with its statement under `docs/drafts/20261205-0030-embedding-models/production-readings/`.
+- **[M n]** measured on the team's Chronicle database, read-only: the file `out/n-*.tsv` with its statement under
+  `docs/drafts/20261205-0030-embedding-models/production-readings/`. The files 01 to 07 are of 2026-12-05 00:33
+  to 00:35 UTC; the files 19 to 24 are a second set, of 12:43 to 12:45 UTC the same day (on the line at
+  `207797fd9`).
 - **[V]** read in the specification of E1 and E2, `docs/drafts/20261205-0100-chronicle-vector-retention-spec.md`.
 - **[W]** read in the word-search specification, `docs/drafts/20261204-2000-chronicle-word-search-spec.md`.
 - **[X** file**]** shown by the experiment of that name under
@@ -76,25 +89,40 @@ Labels:
 - **The rule cannot match decisions that a run accepted under a profile id of model identity v1**, which the team's
   database held until November 2026. Their input hash holds a profile id that no stored row names any more. The
   sessions that rest on them are at most about 2,650 (21 % of the published sessions), inferred from the document
-  of that retirement; how many they are is not known and cannot be counted in SQL (4.9, section 11 O1).
+  of that retirement; how many they are is not known and cannot be counted in SQL (4.9). A read-only command of
+  the server counts them, and everything else that a change would do to each owner's sessions, before any change
+  (U7.R32; section 11, O1).
 - While a session that a reader can see is published under another space and has its job under way, that reader's
   semantic and hybrid searches are refused, with the count of sessions embedded and still to embed. A session whose
   job has failed, or that has none, refuses nobody. It is in no semantic leg and in no answer of the search's
   hybrid mode; the lexical modes find it, and so does the archive search's hybrid mode by its words. It is counted
-  apart. This is an exception to the owner's answer Q421 and is put to the owner (section 6; section 11, O6).
+  apart. This is an exception to the owner's answer Q421, and the owner has decided it so (Q445; section 6;
+  section 11, O6).
+- During a hold and during a change the command-line client answers a search whose mode was not chosen with the
+  lexical result and one notice that says why. The server states the two refusals by a failure code of their own;
+  no member of `chronicle/models` changes (U7.R33).
 - No row of another embedding space is returned, ranked or counted by a semantic leg. Where two spaces have the
-  same dimensions they share one vector index today, and its scan visits entries of both. Whether the index
-  becomes one for each space is evaluated and put to the owner (6.4, 6.7; section 11, O7).
+  same dimensions they share one vector index today, and its scan visits entries of both. One index for each
+  space is evaluated and not built: the coordinator decided that one for each dimension stays (6.4, 6.7; section
+  11, O7).
 - The index of a new dimension is no longer created inside a start over a large table. A start refuses and names
   the operator's concurrent build (3.5).
 - Returning to the earlier manifest costs nothing for sessions the change had not replaced, and a change again for
   those it had (section 7).
 - The start that adopts and retargets is the first step of restarting every process of the deployment. A process
   with a declared identity is stopped before its endpoint answers with another model (3.2, 7.3).
-- **The first start of U7 with a changed manifest is a one-way step.** After it no process of an earlier release
-  is started on the database: that release ends its server on a reference that U7's jobs record, and it would
-  annotate again every session that U7 queued. No undo is specified. The step is taken after a backup (3.2; O12).
-- U7 has one migration, of two small tables (U7.R31), and changes nothing in `chronicle/models`.
+- A job of its publication's own profile takes nothing from its publication by position. Where no second
+  embedding space of an annotation identity is registered, every job takes annotation decisions exactly as the
+  release before U7 does, and U7 writes no checkpoint and no reference that the release before it would not
+  write: an installation of U7 can be rolled back like any release (U7.R11, U7.R31).
+- **The first start of U7 on a database is made with every process of an earlier release stopped, and no process
+  of an earlier release is started on that database afterwards.** **Where at the first start of U7 an owner's
+  target is of another embedding space than the ledger's current manifest** (an earlier release adopted and did
+  not retarget), **that start retargets: it is the change**, and every precondition of performing a change
+  applies to it. A start of U7 that retargets is a one-way step, taken after a backup; no undo is specified
+  (3.2, U7.R28; section 11, O12).
+- U7 has one migration, of two small tables (U7.R31), one more command of the server's executable (U7.R32), and
+  changes nothing in `chronicle/models`.
 
 ## 1. Decisions
 
@@ -107,6 +135,14 @@ Labels:
   progress".
 - **Q427** (D8): "Keep the text, drop the vectors of pieces that search no longer serves".
 - **Q426** (D9): embedding checkpoints are removed at publication.
+- **Q445**, answered after the second review (section 11, O6 with O8): "Refuse nobody: a session that cannot be
+  embedded again without its owner is left out of semantic answers, still found by words, and counted apart;
+  readers get semantic search back when the automatic part is done".
+- **Q439** (O5): "Yes, introduced with the first model change: vectors written from then on are 2-byte; no
+  separate conversion of the existing archive". Not built in U7: a unit of its own (U7.R29, U7.R28).
+- **Q444** (O11): "Fall back in both cases: during a hold and during a model change, a search without --mode
+  shows word-search results with a notice that says why (and, for a change, how far it is); built with the
+  model-change unit". It is U7.R33.
 
 **Decided in the design** (section 4.4, approved with Q420 and Q421). This document states them as requirements and
 does not reopen them:
@@ -125,7 +161,7 @@ does not reopen them:
 
 **Decided by the coordinator in the brief of this unit**: no reader may stay refused for ever because of a session
 that will never be embedded again (U7.R20). After the first review the coordinator put this to the owner as an
-exception to Q421 (O6); the document builds it as it was.
+exception to Q421 (O6), and the owner decided it as it was built (Q445, above).
 
 **Decided by the coordinator after the first review** (the classification of 2026-12-05, one ruling a finding):
 a reference is verified through to the input of the decision it names (U7.R10); a job takes the decisions of the
@@ -142,6 +178,19 @@ earlier release after the one-way step, and no undo unless it is exact (3.2, U7.
 none, O12); today's acceptance by content key is stated as what it is and not changed (4.5); the dashboard's
 progress is a precondition of performing a change (U7.R28).
 
+**Decided by the coordinator after the last check** (the classification's sections "Round 3" and "After the
+corrections"; the task of the last pass, K17 to K21):
+
+- The lookup of the published decision by position is of a job of another embedding space than its publication's,
+  and of no other job: a job of its publication's own profile takes decisions as the release before U7 does
+  (U7.R11; the choice C5 of the earlier versions leaves U7).
+- No rolling upgrade across U7, and the first start of U7 that finds owners left on another space is the change
+  (3.2, U7.R28).
+- O12: a start of U7 that retargets is a one-way step after a backup; no undo in U7. Told to the owner.
+- O1: the sessions are counted before any change, by a read-only command of the server (U7.R32). Recovering the
+  profile ids of model identity v1 is not in U7.
+- O2, O3, O7 and O10 as built, O4 with O6; section 11 has the reason of each.
+
 **Chosen in this specification.** Each can be changed without changing the others unless it says so.
 
 | | Choice | Rejected | Why |
@@ -150,15 +199,20 @@ progress is a precondition of performing a change (U7.R28).
 | C2 | The retargeting is decided on stored rows, at every start (U7.R2). | Only at a start whose decision is `Adopted`. | A release with U6 and without U7 can adopt and leave the owners behind (`U6:EmbeddingIdentity.scala:72-75`). The first start with U7 then keeps its manifest and must still move them. |
 | C3 | A session's job under the new profile takes the state of its job under the earlier one: unfinished stays unfinished, Complete is queued, Failed stays Failed with its code; but a job whose head revision is itself published is queued whatever that state (U7.R5). | Queue a job for every session. | A job that had failed would run again without anyone asking, and where its head holds content that no run decided it would call the annotation model. Decision 1. A job of a published head cannot reach the annotation model (U7.R13), so nothing is given up by queueing it. What is left, a failed job of a head ahead of its publication, is the owner's (O8). |
 | C4 | One matching rule for decisions with and without a content key, held by a run itself or named by its reference: the input hash recomputed for the run that holds the decision (U7.R10). The window's position selects the row that is compared. | (a) The content key for decisions that have one, the input hash for the others. (b) A content key without the embedding space, written from now on. | (a) is two rules; a content key finds any decision of the content, and the published one must be chosen by position anyway. (b) serves no decision that exists today without a second lookup beside it. |
-| C5 | The published decision is looked up by position, before every other source but the run's own work: for a job of another space at every window, and for a job of the published generation's own profile at the windows that the generation holds by reference (U7.R11). | (a) Only for jobs of another space than their publication's. (b) For every job at every window, as this document's first two versions had it. | (a) After a change the published generation holds its decisions as references to rows of the earlier profile. A later job of the same profile finds them only by position; today's lookup would call the annotation model for them (4.5). (b) It changes what an ordinary append takes where no space has changed, and it records there a reference to a decision without a content key, which a release before U7 cannot read: installing U7 would itself be the one-way step (3.2). |
-| C6 | A session whose job has failed, or that has none, refuses no reader (U7.R20). | Refuse while any visible session is not embedded. | The coordinator's decision above. What it gives up is stated in 6.3. It bends Q421: O6 puts it to the owner with the alternative. |
-| C7 | The refusal's two numbers travel in the failure's message; `chronicle/models` does not change (U7.R22). | Fields of their own in `Failure`. | Every wire shows the message today (6.5). A field is a change of the model that the dashboard's views unit makes with its own. Q421 names the dashboard as well ("the refusal and the dashboard show the progress"): a rollout of U7 before the dashboard's unit shows the progress in the refusal only. |
+| C6 | A session whose job has failed, or that has none, refuses no reader (U7.R20). | Refuse while any visible session is not embedded. | The coordinator's decision above. What it gives up is stated in 6.3. It bends Q421; the owner has decided it so (Q445, O6). |
+| C7 | The refusal's two numbers travel in the failure's message; `chronicle/models` does not change (U7.R22). | Fields of their own in `Failure`. | Every wire shows the message today (6.5). A field is a change of the model that the dashboard's views unit makes with its own, and one that today's command-line client cannot decode (C16). Q421 names the dashboard as well ("the refusal and the dashboard show the progress"): that the dashboard shows it is a precondition of performing a change (U7.R28). |
 | C8 | The start refuses to create the index of the configured dimensions over a search table above a bound (U7.R7). | Create it in the start as today. | 3.5: the statement reads every stored vector under a lock on the table, inside the start's transaction and its statement timeout. With one index for each space (O7) the statement reads the heap only; the rule stays, over a smaller size. |
 | C9 | The job's loop stays as it is: a window's decision, then its embedding (U7.R13). | A pass that takes every decision before anything is embedded. | A fifth pass over every session, to save embedding calls only for jobs that fail after their first window (4.6). |
 | C10 | The run that a new job stands in the place of is named in a stored row of its own, keyed by the new job and its run (U7.R30). | (a) Leave the ended job its run. (b) A column of the job. (c) No pointer: find the ended run's decisions by content key. | (a) E1 removes a run's embedding parts once the job has another run; a clause "or the job's profile is not its owner's target" could become false again at a return (7.2). (b) A job is written again with another run at a return; the link of its earlier run would be overwritten, and a chain through one job twice would be a cycle. (c) finds no decision without a content key, and where two runs hold a decision for one input it can take the other run's (4.5). |
 | C11 | Today's lookup by content key asks the session's jobs of every registered profile of the claim's annotation identity (U7.R11, step 4). | Only the claim's profile, as today. | After a retargeting the session's accepted and unpublished decisions are under the earlier profile, and mostly not in the run that the start replaced: a head's job that was just queued holds none, and the job of a head that arrives during the change has no pointer. Without this they would be asked of the annotation model again (4.5). |
 | C12 | The retargeting records itself in a row, and every start logs the latest record (U7.R8). | A line logged once, after the start that retargeted. | That start can fail after the retargeting has committed; the next start retargets nothing and would log nothing. |
-| C13 | The first start of U7 on a database with a second embedding space of the annotation identity is a one-way step for the release; no undo is specified (3.2, U7.R31). | An undo script that makes a release before U7 safe again. | It could not be specified exactly. It needs each owner's earlier target, which no row holds; it has to end every job whose run holds a reference that the earlier release cannot read, and every job that the retargeting queued; and it still cannot keep that release from annotating a replaced session again at its next revision once the embedding service is returned as well. O12 puts the one-way step to the owner. |
+| C13 | A start of U7 that retargets is a one-way step for the release; no undo is specified (3.2, U7.R31). | An undo script that makes a release before U7 safe again. | It could not be specified exactly. It needs each owner's earlier target, which no row holds; it has to end every job whose run holds a reference that the earlier release cannot read, and every job that the retargeting queued; and it still cannot keep that release from annotating a replaced session again at its next revision once the embedding service is returned as well. The coordinator decided it so (O12). |
+| C14 | The count is given no manifest: where a retargeting to the deployment's profile is pending it counts that one, and otherwise a change to an embedding space that is not registered (U7.R32). | A manifest, or the id of a registered profile, given to the command. | Nothing that the walk reads depends on the new profile: the key of U7.R10 is of the run that holds the decision. So before a change the answer is the same for every new space, and the command needs only the configuration that the server has. A manifest would change the answer only for a return to a space that is registered (7.2), where the sessions published under it at their head get no job and the command without it counts them as embedded again: an upper bound. It would cost the command the reading of a manifest and a second way to make a profile. |
+| C15 | The count walks one session after the other, each in one read-only transaction of its own, on one connection, and does not resume (U7.R32). | (a) One transaction for the whole walk. (b) Several sessions at once. (c) A place to resume from. | (a) One snapshot held for the whole walk keeps every vacuum of the serving database from removing what has died since, for as long as the walk lasts. (b) It reads beside a serving process: one connection is the load of one indexing lane's reads. (c) The command keeps no state and writes nothing; a walk that was stopped is run again from its beginning, at the cost of the sessions it had walked. |
+| C16 | The server states a hold and the refusal of a change by a failure code of their own, `embedding-held` and `embedding-change`, in the place of `unavailable`; the client falls back on those codes and shows the refusal's own message for how far a change is (U7.R33). | (a) A field of `Failure`, or a variant of `Result`, that names the reason and carries the numbers. (b) The numbers through an operation for the read of U7.R23. (c) The client tells the two refusals by their text. | A failure's code is a string of the wire (`models/chronicle.baboon:112`), and the client already falls back on three codes of a failed query embedding (`cli/src/errors.ts:14-19`): two more values change no member of the generated model. (a) is a member of the model: today's command-line client checks every answer field by field against its own copy of the schema (`cli/src/wire.ts:47-50`), so against a server with the new field it would reject every failure of every operation until it is upgraded. (b) is a new operation, also a member, and a second request after each refusal; the dashboard's views unit adds that operation, and the client can then show the counts as data. (c) is what the owner's requirement excludes. What the choice costs: the two refusals show another code than `unavailable` on every wire, the dashboard and the MCP tool included, and the client shows the progress as the server's sentence, not as numbers of its own. |
+
+The earlier versions had a choice C5, the lookup of the published decision by position also for a job that is not
+of another space. It left U7 in the last pass (U7.R11; section 14, K17), and its number is not used again.
 
 ## 2. What it rests on
 
@@ -174,10 +228,23 @@ progress is a precondition of performing a change (U7.R28).
 - Of 12,352 published sessions, every one has a run; 12,349 have a decision of their own in a run of their published
   lineage; 3,627 rest on at least one decision without a content key, 3,358 on such decisions only; the runs of the
   published lineages hold 122,845 decisions **[M 07]**.
-- Not measured: the states of the jobs, the number of jobs Failed at their source's head, the number of published
-  sessions whose head's job is Failed (by code and stage: O8 says which reading counts them), the number of
-  generations without a lineage, the number of windows of the published revisions, the settings of `indexing`
-  other than the claim order, and the time of any statement.
+- The second set, twelve hours later **[M 22, M 23, M 24]**: 62,440 jobs, of them `Complete` 13,375 at their
+  source's head and 27,461 below it, `Failed` 1,286 at the head and 20,317 below it, and one `Running`. 12,699
+  published sessions: 12,691 are published at their head and the job of their owner's target is `Complete`; **8 are
+  published below a head whose job of the owner's target is `Failed`**, all with the error
+  `annotation-attempts-exhausted` and the stage `Annotation`. No published session has such a job `Queued`, or
+  none. Of the 1,286 jobs `Failed` at a head, 1,242 are in sessions published at their head, so they are jobs of
+  other profiles than their owner's target (645 `obsolete-owner-target`, 443 `explicit-rebuild-superseded`, 127
+  `model-output`, 19 `invalid`, 5 `model-http`, 2 `lease-exhausted`, 1 `model-timeout`); 8 are the ones above; 36
+  are in sessions that were never published (33 `annotation-attempts-exhausted`, and one each of
+  `explicit-rebuild-superseded`, `model-timeout` and `model-output`).
+- The embedding parts, by the class that decides their removal **[M 20]**: 650,569 parts, 105.39 GiB; 643,221 of
+  them removable by E1 (104.07 GiB); 7,334 kept for jobs `Failed` at their source's head (1.32 GiB); 14 pinned.
+- Not measured: the rows of `ch_index_profiles`, and so whether a second embedding space of an annotation identity
+  is registered (3.2); the number of generations without a lineage; the number of windows of the published
+  revisions; the sizes of the tables that hold the messages; the settings of `indexing` other than the claim
+  order; and the time of any statement of this unit. What only the walk of U7.R32 can count is not read either:
+  the sessions of 4.9.
 
 ### 2.2 Terms, each as stored rows
 
@@ -259,7 +326,8 @@ profile is of another embedding space keep their earlier profile until they rebu
   deployment's (`:165-170`, `:198`). The ledger must still hold the adoption the decision was made on; otherwise
   the start fails `conflict` and leaves nothing (`U6:EmbeddingIdentity.scala:76-89`). A running process whose
   service reports another manifest holds: its lanes begin no claim (`U6:Models.scala:816`), and a query embedding
-  fails `unavailable` with the text `Application.embeddingHeld` (`U6:Application.scala:130`, `:140`).
+  fails `unavailable` with the text `Application.embeddingHeld` (`U6:Application.scala:130`, `:140`); U7.R33 gives
+  that refusal a code of its own.
 - **E1.** A decision's key keeps its content key; an embedding part's key has none, and the lookup refuses an
   embedding key that carries one (`E1:IndexCheckpoints.scala:101-106`, `:174`). So a run embeds every piece it
   publishes. A part is removed once its run has ended: the job has another run, or is `Complete`, or is `Failed`
@@ -351,36 +419,59 @@ What a process that was started under the earlier identity does from then until 
 So a rollout restarts every process once the first has adopted; `docs/operations.md` says so (U7.R28). U7 builds
 nothing that fences a process of the earlier identity (section 11, O9, for the owner's information).
 
-*A second precondition: no process of an earlier release.* **The first start of U7 on a database that holds, or
-then registers, a second embedding space of the deployment's annotation identity is a one-way step for the
-release.** In practice that is the first start of U7 with a changed manifest; it is also the first start of U7 on
-a database on which an earlier release had already adopted another manifest. From that start on, no process of a
-release before U7 is started on the database: not as a rollback of the release, and not as a stand-by or a second
-process that was left on the earlier release and is restarted by its supervisor. What happens otherwise **[C]**:
+*A second precondition: no rolling upgrade across U7.* **The first start of U7 on a database is made with every
+process of an earlier release stopped, and no process of an earlier release is started on that database
+afterwards.** The one exception is a rollback of the whole deployment, with every process of U7 stopped first,
+and it is possible only while no second embedding space of an annotation identity is registered (below, and
+U7.R31).
+
+**Where at the first start of U7 an owner's target is of another embedding space than the ledger's current
+manifest** (an earlier release adopted and did not retarget), **that start retargets: it is the change**, and
+every precondition of performing a change applies to it (U7.R28): the count of U7.R32 is taken before it, with
+the release that holds U7 and without a start, and the backup is taken before it. Otherwise the first start of U7
+retargets nothing and changes nothing: it adds two empty tables (U7.R31). A release with the identity unit and
+without U7 adopts a reported manifest and leaves the owners where they were (2.3), so the embedding model of a
+deployment is not changed between that release and the release that holds U7: that order belongs to the rollout,
+and where it was not kept, the first start of U7 is the change.
+
+**A start of U7 that retargets is a one-way step for the release.** What happens otherwise **[C]**:
 
 - A worker of a release before U7 that claims a job whose run holds a reference to a decision of a job of another
   profile, or to a decision without a content key, fails `internal`. That release reads a run's own reference only
   where the named decision's content key is the key of the reading job's profile and input
-  (`main:IndexCheckpoints.scala:116-121`), and U7's jobs record references of both kinds (U7.R11). `internal`
-  ends the worker and with it the server (`main:Models.scala:659`, `:947`), at every start again for as long as
-  that job can be claimed **[X** `unpublished.out`: the references of a job that U7 ran, as that release reads
-  them**]**.
+  (`main:IndexCheckpoints.scala:116-121`), and after a retargeting U7's jobs record references of both kinds
+  (U7.R11). `internal` ends the worker and with it the server (`main:Models.scala:659`, `:947`), at every start
+  again for as long as that job can be claimed **[X** `unpublished.out`: the references of a job that U7 ran, as
+  that release reads them**]**.
 - A release before U7 has no reuse or fail. It treats every job that a retargeting queued as an ordinary job
   without a parent, and asks the annotation model for every window that the content key of its own profile does
   not find: for a session that U7 queued to be embedded again, every window. It would publish those answers in the
   place of the published annotations.
+- Nothing stops a process of a release before U7 that is still running when a start of U7 retargets. One that is
+  bound to the earlier manifest claims nothing: its catalog's profile is no owner's target any more (2.3). One
+  that has itself adopted the new manifest, which the release with the identity unit does without retargeting,
+  serves under the new profile, is not held, and from the commit of the retargeting it claims the jobs that the
+  retargeting queued (`Database.scala:459-463`, `:478-479`) and annotates them, as the bullet above says. This is
+  the case of the last check (review A-3), and the reason for "every process of an earlier release stopped"
+  before the start, and not only "none started" after it.
 
-*Why that start and none before it.* **[I]** Until a second space of the annotation identity is registered, U7
-records nothing that a release before it cannot read. No job is then of another space; no start retargets, so no
-run continues another (U7.R30); and the lookup by content key has no other profile to ask (U7.R11, step 4). A job
-of the published generation's own profile takes a published decision by position only where the generation holds
-it by reference (U7.R11, step 2), and the references that exist until then were recorded by today's lookup: each
-names a decision of the same profile under the content key of the same input, so the reference that U7 records to
-that decision is one that a release before U7 reads. The two tables of U7.R31 are empty and nothing reads them.
-Until that start a rollback of the release therefore needs nothing.
+*Why an installation of U7 can be rolled back until then.* By construction, not by an argument about which rows
+exist: where the claim's profile is the only registered profile of its annotation identity, a job of U7 reads and
+records decisions by the code of the release before U7 (U7.R11); no job is of another space (2.2); no start
+retargets (U7.R1), so the two tables of U7.R31 are empty and nothing reads them. U7.R31 states the consequence as
+a requirement and names its case. The earlier versions of this document reached the same claim by an inference
+over the references that can exist; the last check found a state that the schema permits in which it was false
+(section 13, 18).
 
-*No undo.* This document specifies none (choice C13). The step is taken after a backup of the database, and it is
-put to the owner (O12). `docs/operations.md` states it among the preconditions of a change of the embedding space
+*A database that holds a second embedding space before U7 is installed.* Where the statement below returns a row
+before the first start of U7 and no owner's target is of another space, that start retargets nothing, and yet a
+rollback is not possible afterwards: U7's jobs there take decisions across the registered profiles of their
+annotation identity (U7.R11, steps 2 and 4), and record references that a release before U7 cannot read. On
+such a database the installation of U7 is itself the one-way step. Whether the team's database is one was not
+read; the statement is one read-only reading, to be taken before U7 is installed (section 12).
+
+*No undo.* This document specifies none (choice C13; the coordinator's decision, O12). The step is taken after a
+backup of the database. `docs/operations.md` states it among the preconditions of a change of the embedding space
 (U7.R28), with the statement that tells whether a database has passed it: a row of
 
 ```sql
@@ -490,8 +581,8 @@ the change retries nothing: its head holds content that no run decided, and a jo
 annotation model for that content without anyone asking. A retry is the owner's ("Retry indexing job", "Retry
 failed"), and both act on a `Failed` job of the owner's target at its source's head (`Database.scala:213-217`;
 `RetryFailedJobs.scala:14`). Without the carried row such a session would have no job that its owner could retry.
-What this leaves of a session that is published below such a head is stated in 6.3 and put to the owner with the
-alternatives (O8).
+What this leaves of a session that is published below such a head is stated in 6.3. It was put to the owner with
+the alternatives, and decided as built (O8).
 
 *Why "unless published under the deployment's profile at its head".* That session is embedded already: after a
 return to an earlier manifest it is every session that the change had not replaced (7.2).
@@ -864,24 +955,34 @@ belongs to the content, and the matching rule does not rest on it.
    (`IndexCheckpoints.scala:102-109`, the check at `:107`; `E1:` `:121`). It fails `internal`, which ends the
    worker and with it the server (`Models.scala:621`, `:902`).
 
-The content key keeps its form. Lookups by position are added and today's lookup is widened to the profiles of
-the claim's annotation identity (U7.R11); the third check becomes the verification of U7.R10 (U7.R12).
+The content key keeps its form. Where a second embedding space of the claim's annotation identity is registered,
+a lookup by position is added for a job of another space, and today's lookup also asks the other profiles of that
+identity (U7.R11); the third check gains the verification of U7.R10 as a second way (U7.R12). Where none is
+registered, nothing of the three changes.
 
 **U7.R11. Phase W's read of a decision.** `IndexCheckpoints` gains one operation, the read of a window's decision,
 which is given the window's index, its input and whether the window is of published content (U7.R13), beside the
-claim's key. `windowWork` stays the read of an embedding part. For a decision, in one unit of work under the
-claim's authority, as `windowWork` is (`Database.scala:644-649`), the first of these that holds a decision answers:
+claim's key. `windowWork` stays the read of an embedding part. A decision is read in one unit of work under the
+claim's authority, as `windowWork` is (`Database.scala:644-649`).
+
+**Where the claim's profile is the only registered profile of its policy and descriptor, the read is that of the
+release before U7 and nothing else**: the run's own row or reference by today's read
+(`main:IndexCheckpoints.scala:124-129`), then today's lookup by content key among the session's jobs of the
+claim's profile, recorded as today (`main:` `:155-164`, `:173-180`). No step below is evaluated, no row of
+`ch_run_continuations` is read, and a reference is read by today's check alone (U7.R12). This holds in every state
+of the rows, also one that no writer produces. U7.R31 states what follows from it for a rollback.
+
+Where a second embedding space of the claim's annotation identity is registered, the first of these that holds a
+decision answers:
 
 1. *The run's own accepted work* at the window's coordinates, its own row or its reference
    (`IndexCheckpoints.scala:110-115`), read as U7.R12 says: `Accepted`, as today.
 
    A run of a rebuild's cohort (`IndexCheckpoints.scala:153-154`) stops here, as today: its owner asked for new
    annotations, and it takes nothing of another run.
-2. *The published decision* (U7.R10), where the source's published generation `G` is of a registered profile of
-   the claim's policy and descriptor:
-   - for a job of another space (`G`'s profile is not the claim's): at every window;
-   - for a job of `G`'s own profile: at a window that the governing version's run holds by reference (way (b) of
-     U7.R10), and at no other.
+2. *The published decision* (U7.R10), **for a job of another space and for no other job**: where the source's
+   published generation `G` is of a registered profile of the claim's policy and descriptor and that profile is
+   not the claim's. For such a job, at every window.
 3. *Only for a window that is not of published content:* the decision that a run this run continues holds for the
    input at the window (U7.R30), the nearest such run first.
 4. *Only for a window that is not expected* (U7.R13): today's lookup by content key
@@ -898,6 +999,9 @@ A decision taken at 2, 3 or 4 is recorded as the run's reference at the window's
 coordinates, the claim's own input hash, and the coordinates and the output hash of the decision `k` itself, never
 of a reference through which `k` was reached. The chain of U7.R9 and the runs of U7.R30 are read in the unit of
 work of the lookup.
+
+A job of its publication's own profile (`G`'s profile is the claim's) is asked steps 1, 3 and 4 and never step 2:
+it takes nothing from its publication by position. Below: why, and what steps 3 and 4 are for it.
 
 `decision-read.sql` is this read in reference form for a job of another space; **[X** `unpublished.out`**]**
 shows it for each source of `fixture-unpublished.sql`.
@@ -954,18 +1058,33 @@ those decisions at step 4, under the profile they were accepted under. A decisio
 by no content key, today or with U7: it is taken at its run's own coordinates (step 1), at those of the published
 chain, or at those of a run that the job continues, and nowhere else.
 
-*Why step 2 is narrower for a job of the published generation's own profile.* Choice C5. Such a job needs the
-position only where today's lookup cannot find the published decision: after a change, a published generation
-holds the decisions that it took as references to rows of jobs of the earlier profile, and a reference is no
-candidate of the lookup by content key. A later job of the same profile finds them by position: for the last
-window of a revision that changed nothing in it, and for every window of a publication that has no parent
-(`indexing.incrementalPublication` off, another metadata horizon, a generation without a cut:
-`Database.scala:726-737`). Where the generation holds a window by a row of its own, the job goes on as today:
-the lookup by content key finds that row when it has a key, and a job that continues a generation decides its
-last window again when it has none (2.2). U7 does not change that, for two reasons. It is today's behaviour of
-an append and no part of a change of the embedding space. And a reference to a decision without a content key
-is one that a release before U7 cannot read: recorded for an ordinary job on a database where no space has
-changed, it would make the installation of U7 a one-way step (3.2).
+*Why step 2 is of a job of another space only.* The earlier versions of this document also looked the published
+decision up by position for a job that is not of another space: at every window in the first two, and in the
+third only where the generation holds the window by reference (the choice C5 of those versions). The last check
+found a state that the schema permits and no writer produces, on a database with one registered space: a
+published reference to a decision of the same profile that has no content key. The path by reference copied it
+into a new run, and the release before U7 ends its server on such a reference (review A-3; 3.2). So the path is
+gone, and with it every lookup by position for a job that is not of another space. What a job of its
+publication's own profile does for a window whose input its publication had decided **[X** `same-profile.out`:
+the four states with one space registered, and beside them what the third version took**]**:
+
+- where the generation holds the window as a row of its own with a content key, today's lookup finds that row
+  (step 4), as before U7;
+- where the generation holds it by reference, the named row is itself a candidate of the lookup, under the
+  content key of its own profile. After a change that row is of the earlier profile: step 4 asks that profile as
+  well (choice C11) and takes the row when it is verified, and today's order puts first a row that the published
+  root took by reference (`main:IndexCheckpoints.scala:160-162`);
+- where the decision behind the window has no content key, no lookup finds it and the annotation model decides
+  the window again. That is today's behaviour for such a window, and it is what removing the path gives up
+  (section 12).
+
+*What steps 3 and 4 do for a job that is not of another space, when a second space is registered.* They are the
+two ways in which such a job's run can come to hold a reference that a release before U7 cannot read: at step 4
+one to a decision of another profile of its annotation identity, and at step 3, for a job that continues a run
+(after a return, 7.2), one to a decision of that run, which can be without a content key. Neither can happen
+where the claim's profile is the only registered one (above). Where a second space is registered, no release
+before U7 runs: the start of U7 that registered it retargeted and was the one-way step, or the space was
+registered before U7 was installed and the installation was that step (3.2).
 
 *What steps 1 and 4 rest on for the claim's own profile.* **[C]** Two acceptances are today's and stay as they
 are: the lookup by content key among the jobs of the claim's own profile (step 4; `IndexCheckpoints.scala:145`),
@@ -993,15 +1112,17 @@ for the window's input, shown in one of two ways.
 A reference that passes neither is an `internal` fault, as one that fails today's third check is. For the second
 way the read of a run's accepted work is given the window's input when the key's stage is `Annotation`; both
 callers have it when they build the key (`Models.scala:422`, `:571-572`). A key of stage `Embedding` is read as
-today.
+today. Where the claim's profile is the only registered profile of its policy and descriptor, the second way is
+not evaluated: the read is today's, and a reference that fails today's check is an `internal` fault there, as it
+is in the release before U7 (U7.R11).
 
 *What the content-key check still adds.* Nothing to the proof for rows that the server wrote: either way shows
 that the named decision was accepted for the window's input, and no way accepts a decision on its recorded output
 alone. It stays, as the first way, because every reference that exists today was recorded under it and passes it
 without a read of the named row's job and revision. So no reference that reads today comes to depend on the
 recomputation, which is not established for every stored row (section 12). The second way is for the references
-that this unit records: to a decision of a job of another profile, whose content key holds that other profile,
-and to a decision without a content key.
+that this unit records where a second space is registered: to a decision of a job of another profile, whose
+content key holds that other profile, and to a decision without a content key (U7.R11, steps 2 to 4).
 
 *Why a reference that was recorded reads.* A reference is recorded only to a decision that the lookup verified
 for the claim's input, by the way that the read uses for it. The read repeats that test on the same rows: a
@@ -1021,8 +1142,8 @@ A window is *of published content* when there is such a `G`, the job's revision 
 revision, every window; for a later revision of the epoch, every window whose fragments all have a
 `messagePosition` below the published revision's `message_count`. For a job of another space (2.2: `G`'s profile is
 not the job's) a window of published content is *expected*. A job of `G`'s own profile, a job without such a `G`
-and a member of a cohort have no expected window and go on as today, with the read of U7.R11. The rest of this
-requirement is of a job of another space.
+and a member of a cohort have no expected window and go on with the read of U7.R11, in which step 2 is not theirs.
+The rest of this requirement is of a job of another space.
 
 - For an expected window the job takes its own accepted work or the published decision (steps 1 and 2 of U7.R11),
   and nothing else: never a decision of a run that it continues, never one that the content key finds, never an
@@ -1053,7 +1174,7 @@ A job of a revision that does not continue the published one (another epoch: the
 expected window, as without the change it would have no parent (`Database.scala:730`).
 
 *What a change does not take, of work that was accepted and not published.* Named, each with what would count it;
-O10 puts them to the owner.
+O10 lists them for the owner.
 
 1. *The kept answers of an unfinished chain.* With `indexing.annotationContinuations` a window's answer can arrive
    in up to five requests, and the answers kept so far are rows of `ch_annotation_partials`, bound to the job, its
@@ -1071,8 +1192,9 @@ O10 puts them to the owner.
    the new job's inputs, and the job asks the annotation model for those windows again **[X** `unpublished.out`,
    source `cut`**]**. An upper bound, in SQL at the time of the start: the jobs that U7.R4 gives another run whose
    run holds a decision of its own at a window at or below the last window of its source's published generation
-   (at any window, where that generation has no last window). Once a session has been embedded again, its
-   published decisions are references or have a content key, and no later run but a rebuild's decides them again.
+   (at any window, where that generation has no last window). After a session has been embedded again, a later
+   job of its profile decides a published window again exactly where a job does today: where the decision behind
+   the window has no content key (U7.R18; section 12).
 3. *The decisions of a rebuild that the change interrupts.* The members that had not finished are ended
    (U7.R6). Their sessions' new jobs take the published decisions for published content, not the rebuild's new
    ones, and the rebuild is asked for again and annotates again, as every rebuild does. Count: the members of the
@@ -1199,7 +1321,8 @@ window 0.
 
 The rule stays exact with more than one candidate for the profile id in `K`: a hash that equals the stored one
 proves the input whatever the candidate was (4.3, point 1). So if the v1 profile ids are known from outside the
-database, the rule can try them. Whether they are known, and what to do otherwise, is the owner's (O1).
+database, the rule can try them. Whether they are known is asked of the owner when the count of U7.R32 exists
+(O1).
 
 A later run of such a session that decided its windows again under a profile id of today and did not publish, a
 failed retry or the job that the start replaces, does not help it. A decision of a run that the job continues is
@@ -1278,16 +1401,23 @@ of the earlier space.
 ### 5.3 A later revision
 
 **U7.R18.** Nothing is added for it; the existing rules give this **[C]**. After the switch the session is
-published under the deployment's profile as a root with a cut. The job of an appended revision has that generation
-as its parent (`Database.scala:726-737`) and indexes from the parent's last window (`Models.scala:579-580`):
+published under the deployment's profile as a root with a cut. The job of an appended revision is a job of its
+publication's own profile (U7.R11): it has that generation as its parent (`Database.scala:726-737`) and indexes
+from the parent's last window (`Models.scala:579-580`):
 
 - that window is decided again. Where the append left its input as it was, the decision that the generation holds
-  is taken: by position where the change recorded it as a reference (U7.R11, step 2), by its content key where
-  the job of the change wrote it as a row of its own (step 4);
-  otherwise the annotation model decides, as for any append;
+  is taken by its content key (U7.R11, step 4): a row that the job of the change wrote itself, under the claim's
+  profile; or the row of the earlier profile that the job of the change took by reference, under that profile's
+  content key, verified by U7.R10. Where that row has no content key (a decision accepted before migration 027),
+  the annotation model decides the window again, as it does today at the first append to such a session. Where
+  the append changed the input, the annotation model decides, as for any append;
 - the windows after it are new;
 - the publication is version 1 of the new lineage and replaces only ranges of the root's rows
   (`PassageStorage.scala:136-173`).
+
+A job of that profile whose publication has no parent (`indexing.incrementalPublication` off, another metadata
+horizon, a generation without a cut) indexes every window again, as today, and takes each the same way: by
+content key where the decision behind the window has one, from the annotation model where it has none.
 
 ## 6. Search during the change, for each reader
 
@@ -1320,9 +1450,9 @@ indexing is on, no tombstone). It answers four values:
   is the deployment's profile, and whose head revision has a job of that profile that is `Queued` or `Running`.
 - `waiting`: the sources published by a generation of a registered profile of another space that are not pending.
 
-The read is refused `unavailable` when `unknown` holds, with today's text, and when `pending` is above 0, with the
-text of U7.R22. The first two checks of 6.1 and the check of the configured space stay as they are. The statement
-in reference form is `refusal.sql`.
+The read is refused when `unknown` holds, `unavailable` with today's text, and when `pending` is above 0, with the
+code and the text of U7.R22. The first two checks of 6.1 and the check of the configured space stay as they are. The
+statement in reference form is `refusal.sql`.
 
 The predicate is of the reader's whole view, for a search under a scope of sessions and for one without, as
 today's is: Q421 names "the reader's visible sessions".
@@ -1376,9 +1506,9 @@ search has no operand of its own to negate.
 | Semantic | holds, whatever the session says: it is in no ANN leg. It is as for a session that was never indexed |
 | Hybrid | holds exactly when no piece's word list and no metadata value of the HEAD has the operand's words. The word part of the negation is exact. The semantic part is missing: a waiting session that only the ANN leg would have found passes the negation |
 
-*Why.* The coordinator's decision of section 1, now put to the owner (O6). Each of these sessions is embedded
-again only after a person acts: its owner retries or rebuilds, or an operator does. Today each of them refuses
-every reader who sees it until then (2.3).
+*Why.* The coordinator's decision of section 1, which the owner has confirmed (Q445; O6). Each of these sessions is
+embedded again only after a person acts: its owner retries or rebuilds, or an operator does. Today each of them
+refuses every reader who sees it until then (2.3).
 
 *Why an answer is not partial.* A semantic leg's promise is over the pieces of the reader's corpus that are in the
 configured space: "every session of the corpus with a piece in the configured space is found and counted"
@@ -1393,8 +1523,9 @@ that is **published** and whose job is carried as failed (U7.R5, the last row) o
 `annotation-decision-unmatched` (4.9). Today the semantic legs serve such a session from its published generation,
 whatever the state of its head's job (`IndexProfiles.scala:92-95` looks at the publication's profile and the
 owner's target, not at a job). After the change they do not, until its owner acts, and no reader is refused for
-it. How many published sessions have a failed job at their head was not read (O8); with the sessions of 4.9 they
-may be a large share of the archive (O6).
+it. On the team's database 8 published sessions have a failed job of their owner's target at a head ahead of
+their publication, and none has one at a published head **[M 24]**; the sessions of 4.9 are not counted, and
+with them the waiting sessions may be a large share of the archive (O6; U7.R32 counts them).
 
 *What it gives up, stated plainly.*
 
@@ -1446,7 +1577,8 @@ the index would visit no entry of another space.
 
 ### 6.5 The refusal on each wire
 
-**U7.R22.** The refusal of pending sessions is the code `unavailable` with the detail
+**U7.R22.** The refusal of pending sessions is the code `embedding-change` (U7.R33; `unavailable` in this
+document's earlier versions) with the detail
 
 ```
 semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: <embedded> of <embedded+pending> sessions that you can read are embedded; word search is not affected
@@ -1465,9 +1597,9 @@ Every wire carries a failure as its code and its detail, and shows both **[C]**:
 | the archive search | the same failure through the same wires (`ArchiveIndex.scala:501-502`) | both |
 | the command-line client | the server's code and message after its own text (`cli/src/errors.ts:54-64`) | one line |
 
-So `chronicle/models` does not change, and no client changes. No client falls back to the lexical mode on this
-refusal: the command-line client falls back only on `model-transport`, `model-timeout` and `model-http`, and only
-when no mode was chosen (`cli/src/errors.ts:14-19`; `cli/src/main.ts:82`).
+So `chronicle/models` does not change: the code is a string of the wire, and the two numbers are in the detail.
+The command-line client answers a search whose mode was not chosen with the lexical result on this refusal and
+on a hold (U7.R33, 6.8); no other client falls back, and the server never does (`CONTRACT.md:135`).
 
 A search embeds its query before the store is asked, as today. So during a hold (2.4) the query's embedding is
 refused first, with U6's text, and U7.R22's text is answered when the embedding succeeded.
@@ -1530,8 +1662,8 @@ converted.
 
 *What this document builds.* D, as it is today: U7.R7 and U7.R21 are stated over it, and 6.4 says what it does not
 guarantee. S is better in part and costs a change of the search statements beyond what the rulings of this round
-ask, so it is not chosen here; both are put to the owner with these costs (O7). If the owner chooses S, these
-places change and nothing else:
+ask, so it was not chosen here; both were put with these costs, and the coordinator decided that D stays (O7).
+If S is built later, these places change and nothing else:
 
 - U7.R7: the index is `ch_search_hnsw_p<the first 32 hexadecimal digits of the deployment's profile's id>`, with the
   predicate `profile='<the deployment's profile's id>'`. The start creates it unless a valid index of that name
@@ -1549,13 +1681,99 @@ places change and nothing else:
   `ch_search_hnsw_d<d>`, that index is dropped or replaced; when the earlier profile's index may be dropped, and
   what a return costs afterwards.
 
+### 6.8 The command-line client during a hold and during a change
+
+The owner's answer Q444: "Fall back in both cases: during a hold and during a model change, a search without
+--mode shows word-search results with a notice that says why (and, for a change, how far it is); built with the
+model-change unit".
+
+*How a failure of the search reaches the client today* **[C]**. A failure is a `DomainError` with a code and a
+detail. The dashboard's socket carries it as `Result.Error { failure: Failure { code, message } }`
+(`Http.scala:448-449`), the MCP tool as a tool error whose text is that `Failure` (`Mcp.scala:219-223`). The
+command-line client's search goes through one of the two: the socket with a human session, the MCP tool with a
+bearer token (`cli/src/main.ts:106-111`, `cli/src/mcp.ts:22`). It reads the code from either
+(`cli/src/transport.ts:189-199`; `cli/src/mcp.ts:41-42`) and keeps it beside its own class of the failure
+(`RemoteError.remoteCode`, `cli/src/errors.ts:13`, `:61-65`). `Failure.code` is a `str` of the generated model
+(`models/chronicle.baboon:112`): its values are no members of the model; `CONTRACT.md:135` lists them in prose.
+The client already falls back by such a value: a search without `--mode` sends the hybrid mode, and on the codes
+`model-transport`, `model-timeout` and `model-http` of a failed query embedding it writes one notice and asks
+again with the lexical mode (`cli/src/errors.ts:14-19`; `cli/src/main.ts:78-88`; `cli/README.md:186-196`). A hold
+answers `unavailable` with the text `Application.embeddingHeld` (`main:Application.scala:130`, `:140`), and so
+did the refusal of U7.R22 until this pass: the client cannot tell either from any other `unavailable` but by its
+text.
+
+**U7.R33. The fallback of the command-line client.**
+
+1. *What the server states.* The two refusals have failure codes of their own, on every wire, with their texts
+   unchanged:
+   - a query embedding that the embedding identity's guard refuses, in the search (`main:Application.scala:130`):
+     `embedding-held`, with the text `Application.embeddingHeld`;
+   - the refusal of pending sessions (U7.R22), in the search and in the archive search: `embedding-change`.
+
+   Both are built beside `Application.embeddingHeld`, each by one function. Every other failure keeps its code:
+   among them the archive search's answer to a failed query embedding, `unavailable` "query embedding unavailable"
+   (`main:Application.scala:121`), and the refusal for an unknown profile (U7.R19). Where a route answers a
+   failure by an HTTP status, the two codes take the status of `unavailable` (`Http.scala:34-36`: a code that the
+   function does not name is answered 400); no route answers a search so today.
+2. *What the client does for a search whose mode the caller did not choose.* On either code it writes one line to
+   standard error and asks again once with the lexical mode, under a `--timeout-ms` budget of its own, as it does
+   today on the three codes of a failed query embedding:
+
+   ```
+   chronicle: hybrid search unavailable (<the server's message> [<code>]); showing lexical results
+   ```
+
+   `<the server's message>` is the failure's message as the client shows every server text: every secret of the
+   request masked, one terminal-safe line of at most 512 characters (`cli/src/errors.ts:46-60`). It is the
+   server's sentence, so the notice says why, and for a change how far it is: the two numbers of U7.R22 are in
+   it. **The client reads nothing out of the message**: it decides by the code alone and prints the message as it
+   is. Where the server sent no message, the notice has the client's own words for the code in its place ("the
+   embedding service reports another model than the index was built with"; "the archive is embedded again after
+   a change of the embedding model"). The notice is written before the lexical request, in the human and in the
+   `--json` form, also when that request then fails; the result says `mode: lexical`
+   (`cli/README.md:186-196`, unchanged).
+3. *What stays.* A search whose mode the caller named (`--mode semantic`, `--mode hybrid`) is refused: the client
+   knows the two codes as `unavailable`, so it prints what it prints today, "Service temporarily unavailable; no
+   automatic mutation retry was attempted." with the server's code and message after it, and ends with status 6.
+   The server never answers another mode than the one asked: the MCP tool and its instructions ("Search modes do
+   not silently degrade", `Mcp.scala:232`) and the dashboard are not changed by this requirement. Both show the
+   failure as before; where they show its code (`McpText.scala:86-90`; `web/src/Search.tsx:58-64`), it is the
+   new one.
+4. *Across versions.*
+
+   | Client | Server | A search without `--mode` during a hold or a change |
+   |---|---|---|
+   | of today | with U7 | No fallback and no notice. The client does not know the code and prints `chronicle: unavailable: The service returned an unrecognized error. Server embedding-held: <message>` (or `embedding-change`), with status 6 (`cli/src/errors.ts:61-65`, `:4-11`). Against today's server it prints `Service temporarily unavailable; no automatic mutation retry was attempted. Server unavailable: <message>` with the same status. Both carry the server's sentence, which ends "word search is not affected" |
+   | with this change | of today (the hold of U6 on `main`) | No fallback and no notice: the hold answers `unavailable`, which is none of the client's fallback codes, whatever its text. The client prints what today's client prints, with status 6 |
+   | with this change | before the identity unit | That server has no hold and no such refusal. After a start under another space it answers `unavailable` "visible publications or owner targets have an unknown or incompatible embedding profile" (2.3): no fallback |
+   | with this change | with U7 | point 2 |
+
+   Neither side fails to decode the other: the failure has the two fields it has today.
+5. *What kind of wire change it is.* None of the generated API model: no member and no version of
+   `chronicle.api` changes, `models/lock.json` and the generated codecs stay, and no client has to be upgraded
+   with the server. What changes is the value of a string of the wire for two refusals. Its cost: `CONTRACT.md`
+   lists the two codes and says which client falls back on them; the cases of U6 that assert the hold's code
+   (`EmbeddingHoldTest.scala:18`) assert the new one; every reader of the code sees another value for these two
+   refusals: the dashboard and an MCP client where they show it, the operation record's `outcome` in the
+   server's log (`Mcp.scala:224-225`; `Http.scala:464`), and a script that compares a search's failure with
+   `unavailable`. The alternatives and why they were not taken: choice C16.
+
+*Which numbers, and how the client gets them.* Those of the refusal itself: `<embedded>` and
+`<embedded+pending>` of U7.R19, in the failure's message, which the client prints and does not parse. The third
+count of U7.R23, the waiting sessions, is not in the refusal and not in the notice; no operation carries that
+read in U7 (6.6). When the dashboard's views unit adds the operation, the client can show all three as data.
+
+*What a fallback costs.* During a change each such search embeds its query once before it is refused (6.5) and
+is then asked again: two requests in the place of one, for as long as the change lasts. During a hold the first
+request is refused before any embedding request is sent.
+
 ## 7. A change during a change, and going back
 
 Nothing in sections 3 to 6 is of a first change. The start decides on stored rows (U7.R1, U7.R2), a job's earlier
 publication is whatever its source publishes (2.2), the matching rule follows references (U7.R10, way (b)), and
 the run that a job continues can itself continue one (U7.R30).
 
-**U7.R24.** The requirements U7.R1 to U7.R23, U7.R30 and U7.R31 hold for any sequence of adopted spaces. The cases
+**U7.R24.** The requirements U7.R1 to U7.R23 and U7.R30 to U7.R33 hold for any sequence of adopted spaces. The cases
 of 7.1 and 7.2 are part of the suites (section 10).
 
 ### 7.1 The service reports a third manifest while the archive is embedded again
@@ -1726,8 +1944,9 @@ the largest session's own time.
     every job that is `Failed` at its source's head, until its owner retries it or a start gives it another run.
     A part is JSON text: by the readings a part of up to 16 vectors of 768 components takes about 180 KB (108.0 GiB
     of `ch_index_checkpoints` over 639,068 parts **[I from M 02, M 04]**), so about a third of that at 256
-    components. A change in which many jobs fail late, for instance while the embedding service refuses, keeps
-    the parts of all of them;
+    components. Today the jobs `Failed` at their source's head keep 7,334 parts, 1.32 GiB **[M 20]**; U7.R4 gives
+    those of other profiles another run, so that E1 removes theirs. A change in which many jobs fail late, for
+    instance while the embedding service refuses, keeps the parts of all of them;
   - with one index for each space where the dimensions are the same (O7), the index of the new space beside the
     earlier one, which today's shared index of one dimension holds as one.
 
@@ -1747,18 +1966,149 @@ the largest session's own time.
 
 | Step | Why there |
 |---|---|
-| A backup of the database. | The start that adopts is a one-way step for the release: no release before U7 is started afterwards, and no undo is specified (3.2, O12). |
+| U7 is installed with the unchanged identity, with every process of an earlier release stopped, and the count of U7.R32 is taken. | No rolling upgrade across U7 (3.2). The count says how many sessions a change embeds again, fails and carries, before anything is changed (8.6). Until a second embedding space is registered this installation can be rolled back (U7.R31). |
+| A backup of the database. | A start of U7 that retargets is a one-way step for the release: no process of an earlier release is started afterwards, and no undo is specified (3.2, O12). |
 | The dashboard shows the progress of a change (its views' unit has landed), or the owner has waived that for this change. | Q421: "the refusal and the dashboard show the progress". U7 gives the read and no view (U7.R23). A precondition of performing a change, not of installing U7. |
 | The word lists of migration 036 are built. | A start of any release from 036 on refuses without them (`PostgresLifecycle.scala:79-100`). During a change the trigger writes each new row's list, and a list goes with its search row. |
 | E1's release runs until its pass has removed the existing embedding parts. | Independent of the change. It frees space in `ch_index_checkpoints` only, and its statements would otherwise compete with the change for the disk. |
 | E2's script clears the vectors of the pieces that search no longer serves; `ch_chunks` is vacuumed. | It frees about 33 GiB inside `ch_chunks` **[V 2.1]**, which the change's 31.9 GiB of new rows at 256 dimensions can then use. Run during a change it only competes with the retirements. |
+| The unit that stores a new space's vectors as 2-byte floats has landed. | The owner's answer Q439: with the first change (O5; U7.R29). A change performed before it writes 4-byte vectors, and the answer then needs the conversion that it excludes. |
 | The measurement of U7.R26. | |
 | The vector index of the new dimensions is built concurrently (U7.R7), while the process of the earlier identity serves. | A start refuses without it. |
-| The start that adopts, and then the restart of every other process of the deployment. | U7.R1 to U7.R8; the precondition of 3.2. With a declared identity every process is stopped first (7.3). |
+| The start that adopts, and then the restart of every other process of the deployment. | U7.R1 to U7.R8; the preconditions of 3.2: no process of an earlier release runs. With a declared identity every process is stopped first (7.3). |
 | After the change, when no return is intended: the index of the earlier dimensions is dropped. | 3.5. |
 
 What each leaves for this unit: E1 the runs of U7.R4; E2 nothing, this unit relies on its retirement as it is
 (5.2); the word lists nothing.
+
+### 8.6 The count before a change
+
+The coordinator's decision on O1: the sessions are counted before any change (section 11).
+
+**U7.R32. A read-only command of the server counts what a change would do.**
+
+*Invocation.* `chronicle-server count-embedding-change CONFIG.json`, beside `migrate` and `reseed-claim-order`
+(`main:Main.scala:25-38`, `:44`). It takes the configuration that the server has and nothing else. It resolves
+the embedding identity as every command does (`main:Main.scala:104-119`: for a reported block it asks the
+embedding service with no transaction open, for a declared one it reads the block), and so has the deployment's
+profile. It is no start: it runs no migration, takes no start lock, records no adoption and tells nothing of the
+ledger, as the reseed does not (`main:Main.scala:32-38`). It reads no table of U7.R31, so it answers on a
+database that no start of U7 has migrated: that is the state in which the first start of U7 is the change (3.2).
+
+*What it counts* (choice C14). The retargeting that the next start would make:
+
+- `pending`: where U7.R1 selects at least one owner for the deployment's profile (the service reports another
+  manifest already, a declared block was edited, or an earlier release adopted without retargeting), exactly that
+  retargeting: the rows of U7.R5, evaluated on stored rows as the start would evaluate them now. The profile's
+  policy, descriptor and embedding space are those of the configuration: where no start has registered the
+  profile yet, the command registers nothing.
+- `new-space`: where U7.R1 selects no owner, which is the state before a change, with the unchanged identity: the
+  retargeting to a profile of the deployment's annotation identity on an embedding space that is not registered.
+  For it U7.R1 selects every owner whose target is a registered profile of that annotation identity; no source is
+  "published under the deployment's profile at its head"; and no job of the new profile exists. The answer is the
+  same for every embedding space that is not registered: nothing that U7.R5 or the walk reads depends on the new
+  profile, since the key of U7.R10 is of the run that holds the decision.
+
+Each live source of a selected owner is in exactly one class:
+
+| Class | The source |
+|---|---|
+| `noJob` | gets no job by U7.R5: its head has no job under the owner's earlier target; or that job is `Complete` and the head is not published under the annotation identity; or, for `pending`, it is published under the deployment's profile at its head. Also a source that is a tombstone when its unit of work reads it |
+| `carriedFailed` | the last row of U7.R5: its job is `Failed` and its head is not published under the annotation identity |
+| `nothingExpected` | gets a queued job that has no expected window (U7.R13): the session was never published under the annotation identity, or its head is of another epoch than its publication. Pending indexing work, as it is today |
+| `verified` | gets a queued job with expected windows, and each of them takes a verified decision: the session is embedded again from its published decisions |
+| `unmatched` | gets a queued job, and one of its expected windows takes no decision: the job fails `annotation-decision-unmatched` there. Counted by the reason at the first such window |
+| `faulty` | a decision that the walk takes cannot be read: its value does not hash to its output hash, does not decode, or cannot be applied to its window. A job ends the worker with `internal` there (`IndexCheckpoints.scala:93-97`; `main:Models.scala:264`, `:611`) |
+| `notWalked` | its unit of work failed by a failure of the database: a timeout, a lost connection, a deadlock's victim |
+
+The reason of an `unmatched` session is what the job's line of U7.R13 says of the same window: `chain`, the chain
+of the published generation is not whole (U7.R9); `absent`, `stored=none`; `own`, `stored=own` and the row's
+input hash is not the one recomputed for it, which is the case of 4.9 and also that of a row accepted for another
+input; `reference`, `stored=reference` and the reference's own input hash, the row it names, that row's output
+or that row's verification fails.
+
+*The walk.* For a source that gets a queued job the command walks the windows that U7.R13 expects for that job,
+in their order, as phase W does (`main:Models.scala:595-621`): it cuts the next window from the source, builds
+its input from the window's source and the carried passage, asks for the published decision of U7.R10 at the
+window's index, applies the decision to the carry and goes on. It stops at the first window that is not expected,
+at the first that takes no decision, and at the source's end. It has no run, so step 1 of U7.R11 holds nothing
+for it; steps 3 and 4 are not asked for an expected window; it calls no model and embeds nothing. What a job does
+beyond its expected windows (a run that it continues, the content key, the annotation model) is pending work and
+is not walked.
+
+*Nothing is recorded.* No checkpoint, no reference, no job, no target, no row of the ledger, of U7.R30 or of
+U7.R8, and nothing outside the database. Every unit of work is a transaction that the command sets read-only, at
+the isolation level REPEATABLE READ, before its first statement, as the previews do (`Auth.scala:407-409`), and
+whose first statement checks that `transaction_read_only` is `on`, as the search diagnostics do
+(`chronicle/eval/relevance/SearchDiagnostics.scala:168-174`). A statement that would write fails in the database.
+
+*The classes are the server's.* The command has no implementation of its own for any rule. The selection of U7.R1
+and the rows of U7.R5 are the read of the retargeting's statement, the same text without its writes. The cutting
+of a window, its input, the test of U7.R13, the read of the published decision with what it found and why it took
+nothing, and the application of a decision are the functions that the job calls. For that the read of U7.R11 is
+built in two parts: one finds the decision and says where it was found, or why none was; one records the
+reference. The job calls both in one unit of work; the count calls the first alone (U7.R27).
+
+*What it prints*, on standard output: ids of owners and counts, never a session's id or content.
+
+```
+embedding change count: counted=<pending|new-space> profile=<the deployment's profile> owners=<n> sessions=<n>
+embedding change count owner=<owner id> sessions=<n> verified=<n> nothingExpected=<n> unmatched=<n> unmatchedChain=<n> unmatchedAbsent=<n> unmatchedOwn=<n> unmatchedReference=<n> faulty=<n> carriedFailed=<n> noJob=<n> notWalked=<n>
+embedding change count total owners=<n> sessions=<n> verified=<n> nothingExpected=<n> unmatched=<n> unmatchedChain=<n> unmatchedAbsent=<n> unmatchedOwn=<n> unmatchedReference=<n> faulty=<n> carriedFailed=<n> noJob=<n> notWalked=<n>
+embedding change count complete: <n> of <n> sessions walked in <seconds> s
+```
+
+One line for each selected owner, in the order of the owner ids. `sessions` is the sum of the seven classes, and
+`unmatched` the sum of its four reasons. The last line says `complete` only when every listed session was
+walked. With `notWalked` above 0 it is `embedding change count incomplete: <n> of <n> sessions walked in
+<seconds> s`, and the command ends with a failure status. A command that is stopped writes no last line: its
+output is accepted only with one. A failure of the command itself is the one line of a failed command
+(`main:Main.scala:58-66`).
+
+*What it costs, and what bounds it.*
+
+- *The reads.* One statement first, the list: the selected owners and their live sources, by the read of the
+  retargeting's statement (with its writes that statement took 540 ms on rows of the team's counts **[X**
+  `production-size.out`**]**). Then one unit of work for each listed source: its row of U7.R5 again, on that
+  unit's snapshot, so that a head that moved or a purge since the list is classed as it then is; for a queued job
+  the chain of U7.R9 (4 ms for a lineage of 22 versions **[X** `decisions.out`**]**), the published revision's
+  message count, and the head revision's messages up to its last expected window, in position order through the
+  reader that the job's windows use (`main:Models.scala:563-565`, `:597-599`). That is the session's published
+  text once, where a job reads the source four times (8.1). For each expected window one probe by primary key
+  into `ch_index_checkpoints`, and where it finds no row one into `ch_index_checkpoint_refs` and one for the row
+  that the reference names, with that row's job and revision; and one SHA-256 over the window's input. No chunk,
+  no vector, no embedding part and no word list is read.
+- *On the team's database* **[I from M 07, M 24]**: about 12,700 published sessions and of the order of 123,000
+  expected windows (the runs of the published lineages held 122,845 decisions at the first reading). The size of
+  the tables that hold the messages was not read; it is at most the 113 GiB of the database that are not in the
+  ten tables of **[M 02]** **[I from M 01, M 02]**. The time was not measured. The building unit runs the command
+  on the scratch archive of U7.R26 and reports sessions a minute and the largest session's time; the last line
+  gives the elapsed time of a run.
+- *Unit of work and timeouts.* One transaction a session, one after the other, on one connection of the
+  command's own pool (`main:PostgresLifecycle.scala:246-250`). Every statement runs under the deployment's
+  configured limits, as every statement of the server does: the statement timeout, the lock timeout and the
+  idle-in-transaction timeout (`shared/service-runtime/src/main/scala/ponygirls/runtime/JdbcConfig.scala:14-16`,
+  `JdbcTransactionEngine.scala:241-256`). A unit has no bound as a whole: it lasts as long as its session's
+  walk, and for that long its snapshot keeps a vacuum from removing rows that died after it began. The longest is
+  the largest session's walk; no snapshot is held from one session to the next (choice C15). A session whose
+  unit fails is counted `notWalked`, and the command goes on.
+- *Beside a serving process.* The load of one connection that reads: less than one indexing lane, which reads
+  the same rows and writes. No pause between sessions is built; where the reads compete with serving, the command
+  is run at another hour. Its statements take no row lock, and table locks of the weakest mode only, which wait
+  for nothing but a start's migrations: it is not run beside a start (3.2), and a statement that waits for one
+  ends under the lock timeout.
+- *Stopped and run again.* The command keeps no state. Stopped at any moment it has written nothing, and it is
+  run again from its beginning.
+
+*When.* It is the first precondition of performing a change (U7.R28): taken with the release that holds U7 and
+the unchanged identity, before the embedding model is changed; and, where the first start of U7 is the change
+(3.2), before that start. Its numbers are of the time of the walk. It does not say whether a job fails for
+another reason than its decisions (the embedding service, the database), how long a change takes (U7.R26), or
+anything of the windows beyond a publication.
+
+On the team's database its first run answers what section 12 lists as not read: the sessions of 4.9 are its
+`unmatchedOwn`, and `carriedFailed` is expected to be the 8 sessions of **[M 24]** and at most the 36 of
+**[M 23]** that were never published.
 
 ## 9. Ports, the memory model, ClickHouse, the stored form, texts
 
@@ -1771,7 +2121,16 @@ What each leaves for this unit: E1 the runs of U7.R4; E2 nothing, this unit reli
   window's input for a decision (U7.R12). `IndexCheckpoints.key` takes the run, the profile, the binding and the
   digest as values, so that one function computes a claim's key and `K` of U7.R10. The comment on a run that has
   ended (`E1:IndexCheckpoints.scala:191-195`) says "embedding parts" where it says that no claim reads the run's
-  rows (4.7).
+  rows (4.7). The read of a decision is in two parts, one that finds the decision and says where it was found or
+  why none was, and one that records the reference; and where the claim's profile is the only registered profile
+  of its policy and descriptor it is the code of the release before U7, unchanged (U7.R11).
+- The count (U7.R32): a command of the server's executable beside `migrate` and `reseed-claim-order`
+  (`main:Main.scala:25-38`), over a read of the lifecycle that runs each unit of work read-only. It calls the
+  read of the retargeting's statement, the functions of phase W that cut a window and build its input, the test
+  of U7.R13 and the first part of the read of a decision; it has none of its own.
+- The failure codes `embedding-held` and `embedding-change` are built beside `Application.embeddingHeld`, each
+  by one function (U7.R33); `Http.failure` gives them the status of `unavailable`. The command-line client's
+  table of the codes it falls back on gains the two (`cli/src/errors.ts:14-19`).
 - The lifecycle: the retargeting writes the rows of U7.R30 and U7.R8, and a start tells the latest record.
 - `FailureRecord.terminal` holds for `annotation-decision-unmatched`; the rule is stated once for every store
   (`FailureRecord.scala:5-7`, `:16-18`).
@@ -1795,28 +2154,47 @@ What each leaves for this unit: E1 the runs of U7.R4; E2 nothing, this unit reli
   and the command that drops the index of the earlier dimensions, what a reader is answered during the change, the
   codes `embedding-space-superseded` and `annotation-decision-unmatched` with what an owner can do, the reseed's
   class (U7.R15), that a change under the claim order `source-id` gives new sessions no precedence (4.1), and the
-  paragraphs of U7.R25. It states the two preconditions (3.2, 7.3) and what a process of the earlier identity
+  paragraphs of U7.R25. It states the preconditions of 3.2 and 7.3 and what a process of the earlier identity
   refuses until it is restarted; that a start beside a serving process can be ended by a deadlock and is then
   started again (3.2), in the paragraph that describes this for every start; the line of U7.R8 with the meaning
   of each number; and what a waiting session is in each mode of the search and of the archive search (6.3). The
   sentence of U6's section that owners "keep their earlier profile until they rebuild" is narrowed to owners of
   another annotation identity.
 - In the same section, under a heading of their own, **the preconditions of performing a change of the embedding
-  space on a deployment**. They are not preconditions of installing U7:
-  1. a backup of the database, because the start that adopts is a one-way step for the release: after it no
-     process of a release before U7 is started on the database, as a rollback, a stand-by or a second process,
-     and there is no undo; with what happens otherwise, in the two sentences of 3.2, and the statement that tells
-     whether a database has passed the step;
-  2. the dashboard shows the progress of a change, which means that the unit of its views has landed, or the
+  space on a deployment**. They are not preconditions of installing U7 with the unchanged identity. They apply
+  to every start of U7 that retargets. **Where at the first start of U7 an owner's target is of another
+  embedding space than the ledger's current manifest** (an earlier release adopted and did not retarget), **that
+  start retargets: it is the change**, and every one of them applies to it.
+  1. the count of U7.R32 has been taken on that database, with the release that holds U7 and before the embedding
+     model is changed, and its numbers are accepted: how many sessions are embedded again, how many fail and
+     why, how many stay failed;
+  2. a backup of the database, because a start of U7 that retargets is a one-way step for the release: after it
+     no process of a release before U7 is started on the database, as a rollback, a stand-by or a second
+     process, and there is no undo; with what happens otherwise, in the three points of 3.2, and the statement
+     that tells whether a database has passed the step;
+  3. the dashboard shows the progress of a change, which means that the unit of its views has landed, or the
      owner has waived that for this change (Q421: "the refusal and the dashboard show the progress");
-  3. the measurement of U7.R26 and the expected length of the refusal that follows from it;
-  4. every process of the deployment is restarted once the first has adopted, and a process with a declared
-     identity is stopped before its endpoint changes (3.2, 7.3).
+  4. E2's script has cleared the vectors of the pieces that search no longer serves, and `ch_chunks` is vacuumed
+     (8.5);
+  5. the unit that stores a new space's vectors as 2-byte floats has landed (the owner's answer Q439; U7.R29);
+  6. the measurement of U7.R26 and the expected length of the refusal that follows from it;
+  7. **the first start of U7 on a database is made with every process of an earlier release stopped, and no
+     process of an earlier release is started on that database afterwards** (3.2); every process of the
+     deployment is restarted once the first has adopted; and a process with a declared identity is stopped
+     before its endpoint changes (7.3).
+- The command of U7.R32: how it is run, that it writes nothing and can be stopped and run again, what each
+  number of its lines means, and that its output is accepted only with its last line.
+- That the command-line client answers a search without `--mode` lexically during a hold and during a change,
+  with the notice of U7.R33, and that no other client and no named mode does.
 - For a change between two spaces of the same dimensions: that the first pass of a semantic leg then goes
   through a graph that both spaces share, with what U7.R21 guarantees and what it does not (6.4), and
   `REINDEX INDEX CONCURRENTLY` of that index after the change (the coordinator's decision on O7: one index for
-  each dimension stays).
-- `CONTRACT.md`: the search refusal's text and the two job errors.
+  each dimension stays). And that once new vectors are stored as 2-byte floats (precondition 5) the rows of the
+  first new space are in an index of their own in any case, over the 2-byte column, also at the dimensions of
+  the earlier space; two later spaces of equal dimensions, both stored so, share one again.
+- `CONTRACT.md`: the two failure codes of U7.R33 with their texts, in the list of codes (`CONTRACT.md:135`), with
+  the sentence that the server never answers another mode than the one asked; and the two job errors.
+- `cli/README.md`: the two codes beside the three it names for the fallback (`cli/README.md:186-196`).
 - `README.md`: where it says that a rebuild is the way forward after a model change.
 
 **U7.R31. The migration.** One file, with the next free number after 039, run by every start in its first
@@ -1847,12 +2225,30 @@ on `ch_jobs` for the foreign key; a start holds that table exclusively from migr
 migration adds nothing to the order of a start's table locks **[I]**. At a later start `CREATE TABLE IF NOT
 EXISTS` finds the tables.
 
+*Rollback.* **Where no second embedding space of an annotation identity is registered, U7 writes no row to
+`ch_index_checkpoints` or `ch_index_checkpoint_refs` that the release before U7 would not write in the same
+state.** It holds by construction, in every state of the rows: there the read of a decision is that release's
+code (U7.R11) and the read of a reference its check (U7.R12); no job is of another space (2.2); no start
+retargets (U7.R1), so the two tables above are empty, and nothing reads them. So an installation of U7 is rolled
+back like any release: every process of U7 is stopped, and the earlier release is started. It needs no script.
+The two tables and the ledger's row of this migration can stay: that release neither reads nor writes them, and
+no start refuses a migration number that it does not know, as the release before migration 036 runs beside that
+migration's objects (`chronicle/scripts/down-036-search-words.sql:1-3`).
+
+The case that holds it (section 10): on a database with one embedding space, a job of its publication's own
+profile is run over a published generation that holds one window as a row with a content key, one as a row
+without, one by reference to a row with a content key, and one by reference to a row of the same profile
+without a content key, which is the state of the last check (review A-3). For each window, what U7's read takes
+and records is what the statement of the release before U7 selects (`main:IndexCheckpoints.scala:155-164`,
+evaluated by the suite on the same rows): the same row, coordinate for coordinate; and where that statement
+selects none, the annotation model is asked and no reference is recorded. **[X** `same-profile.out`**]** has the
+four states over stand-in hashes, with what that statement selects for each: the row itself, nothing, the named
+row, nothing.
+
 *No undo script.* The first correction of this document named one that drops the two tables. It is deleted: on a
 database that has passed the one-way step of 3.2 it would leave the references that U7's jobs recorded, on which
 a release before U7 ends its server, and the jobs that a retargeting queued, which that release would annotate
-again; and a script that makes that release safe could not be specified exactly (C13, O12). Before that step the
-two tables are empty and a release before U7 does not read them: a rollback of the release needs no script, and
-the tables can stay.
+again; and a script that makes that release safe could not be specified exactly (C13, O12).
 
 **U7.R29. The stored form of a vector is decided in one place.** This requirement is held by review, not by a
 case: it says where a definition lives, and a suite cannot show that a statement takes its text from one place.
@@ -1882,6 +2278,24 @@ them from it. In U7 it has one value, today's, and changes no statement's text. 
 what its creation reads), U7.R16 (how a new vector is written), U7.R17 (which column a retirement clears) and
 U7.R21 (which column is tested and ranked) are stated over "the stored vector" and hold for either form.
 
+*The owner's answer to Q439* (section 11, O5): "Yes, introduced with the first model change: vectors written from
+then on are 2-byte; no separate conversion of the existing archive". It is not built in U7. A unit of its own
+builds it after U7 and before a change is performed (U7.R28, precondition 5), through this one place, by column
+(b) of O5's table as it stands:
+
+- a migration of its own adds a second, nullable column of the 2-byte type to `ch_chunks` and to
+  `ch_search_chunks`, and `ch_search_chunks.embedding` loses `NOT NULL`; it rewrites no row;
+- `StoredVector` answers by the embedding space: the rows of a space adopted from then on hold their vector in
+  the 2-byte column, the rows of the spaces before keep the 4-byte one, and the form of a space is recorded with
+  the space's row, so that a space adopted again after a return keeps the form its rows have;
+- the statements of the table above take the column, the cast and the dimension function from it; the vector
+  index of a new space is an index over the 2-byte column (U7.R7), and the cast of the second ranking in the
+  shared retrieval library becomes its parameter;
+- **E2's statements and its script are changed by that unit, not by U7**: they clear and test
+  `ch_chunks.embedding` today, and must then clear and test whichever column holds a piece's vector.
+
+U7's requirements stand as written for either form.
+
 ## 10. Tests
 
 No test was written or run for this document. Suites that are new: `EmbeddingSpaceStartContract`, on the stores
@@ -1889,7 +2303,10 @@ whose lifecycle the contract suites run (the memory model and PostgreSQL, as `Ar
 `EmbeddingSpaceStartPostgresTest` for what only PostgreSQL has; `PublishedDecisionContract`, on every store with
 publications; `EmbeddingSpaceJobTest`, the worker with an annotator that fails the case when it is called for an
 expected window and an embedder that counts its requests; `EmbeddingSpaceSearchContract`, on the memory search and
-PostgreSQL. A case that needs PostgreSQL executes there and is never skipped.
+PostgreSQL; `EmbeddingChangeCountTest`, on PostgreSQL, for the command of U7.R32. The cases of U7.R33 are in
+`EmbeddingHoldTest` and `EmbeddingSpaceSearchContract` for the server and in `cli/test/cli.test.ts`, beside the
+case of today's fallback (`:112-131`), for the client. A case that needs PostgreSQL executes there and is never
+skipped.
 
 ### 10.1 The negative cases, first
 
@@ -1920,7 +2337,7 @@ and no annotation request is sent.
 | N25 | a run of a rebuild's cohort whose job has a row of `ch_run_continuations`: it takes nothing of the run it continues |
 | N26 | by content key: a decision of a job of another profile whose content key is the one of the input under the claim's profile is no candidate (its key was computed with another profile than its job's); a decision of a job of another annotation identity is none; a candidate of another profile whose input hash is not the recomputed one is passed over and the next one is asked |
 | N27 | an expected window is never served by content key: with a matching decision in a superseded job's run under the earlier profile, and none in the published chain, the job fails |
-| N29 | **published content keeps its published decisions.** A run that the job continues holds a verified decision for the input of a window of published content, with another output than the published one: for every window of a session published at its head whose owner's retry, or whose rebuild's member, had decided it again; and for the published last window of a head ahead whose input the head left unchanged. The published decision is taken at each. And where the published decision of such a window is not verified, the job fails although the continued run holds a verified decision for the same input |
+| N29 | **published content keeps its published decisions.** A run that the job continues holds a verified decision for the input of a window of published content, with another output than the published one: for every window of a session published at its head whose owner's retry, or whose rebuild's member, had decided it again; and for the published last window of a head ahead whose input the head left unchanged. The published decision is taken at each. And where the published decision of such a window is not verified, the job fails although the continued run holds a verified decision for the same input. A third place, for the content key: a run of a superseded job that the job does not continue holds, under a content key, a verified decision for the input of a window of published content, with another output than the published one, **and the published decision has no content key**: the published decision is taken |
 
 *A reader that must stay refused, and one that must not.* `EmbeddingSpaceSearchContract`; each for the semantic
 mode, the hybrid mode, a search under a scope of sessions that are all embedded, the MCP tool and an archive
@@ -1938,6 +2355,18 @@ expression with a text operand in the Semantic and in the Hybrid mode.
 | N30 | (`EmbeddingSpaceStartContract`) a session published under the earlier target, rebuilt under another annotation identity, whose owner then switched back without backfill: its `Complete` job under the earlier target gets no job under the deployment's profile, the session is `waiting` and refuses nobody, and no annotation request is sent for it |
 | N28 | a published session whose head is ahead of its publication and whose head's job is `Failed`: before the start the semantic mode finds it; after the start it is `waiting`, refuses nobody, and is found as N16 says. And a session published at its head whose job is `Failed`: after the start it is `pending`, and `embedded` once its queued job has published, with no annotation request sent |
 
+*What the count must not do* (`EmbeddingChangeCountTest`), and *when the client must not fall back*
+(`cli/test/cli.test.ts`).
+
+| | Case |
+|---|---|
+| N31 | the count writes nothing: after a run over a fixture with a session of every class, every row of `ch_index_checkpoints`, `ch_index_checkpoint_refs`, `ch_jobs`, `ch_owner_targets`, `ch_sources`, the ledger of adoptions, `ch_run_continuations` and `ch_embedding_space_changes` is as it was (compared by content), and each of its units reported `transaction_read_only` on |
+| N32 | the count takes nothing but a verified published decision for an expected window: the sessions of N4, N20, N27 and of the last part of N29 (a decision for the input exists in another run, behind a reference, under a content key, in a run that the job would continue) are counted `unmatched`, each under its reason, and none `verified` |
+| N33 | a session whose unit of work fails is counted `notWalked`, the last line says `incomplete` and the command ends with a failure status; a command that is stopped writes no last line |
+| N34 | no fallback by text: a server answers a search without `--mode` with the code `unavailable` and the text of the hold, and in a second case with the text of U7.R22: the client asks once, writes no notice and ends with status 6 |
+| N35 | no fallback for a named mode: with `--mode hybrid` and with `--mode semantic` a server that answers `embedding-held` or `embedding-change` is asked once, and the client writes no notice and ends with status 6 |
+| N36 | the server answers no other mode: during a hold and during a change the search with the hybrid mode asked, through the socket and through the MCP tool, is answered the failure and never a lexical result (`EmbeddingHoldTest`, `EmbeddingSpaceSearchContract`) |
+
 ### 10.2 For each requirement
 
 | Requirement | Suite | The case that fails without it |
@@ -1951,23 +2380,25 @@ expression with a text operand in the Semantic and in the Hybrid mode.
 | U7.R7 | `EmbeddingSpaceStartPostgresTest` | above the bound and without the index the start refuses `migration-required` with the command, and leaves no adoption, no moved target and no record; an invalid index refuses at any size; below the bound the start builds; an index built by the command is found; the command in the text is the statement the start runs |
 | U7.R8 | `EmbeddingIdentityStartTest`; `EmbeddingSpaceStartPostgresTest` | the stored record and its numbers; the line from it; **a start that retargets and then fails in its last phase logs nothing, and the next start, which retargets nothing, logs that record**; a start on a database without a record logs no such line; U6's second line counts only owners that U7.R1 does not move |
 | U7.R9, U7.R10 | `PublishedDecisionContract`; `IndexCheckpointsTest` | N1 to N10, N20, N21; a lineage of three versions is taken window by window from the governing versions, own rows and references; a generation without a lineage and without content keys is taken whole; `K` computed for a stored run equals the input hash that the run's own claim computed for the same window (the key function called both ways on one fixture) |
-| U7.R11 | `PublishedDecisionContract`; `WindowReuseTest` | the reference names the row itself when the run that was asked held a reference; a job of the published generation's own profile takes a decision that the generation holds by reference to a row of another profile. The order, four cases: (1) N29: at a window of published content the published decision is taken where a run that the job continues holds another for the same input; (2) a window that is not of published content takes the continued run's decision where the content key would give another run's; (3) a job that continues no run takes, by content key, a decision that a superseded job of the earlier profile accepted (a head that moved); (4) a job of the published generation's own profile takes by position a decision that the generation holds by reference to a row of another profile, also where an unpublished run of the claim's profile holds another decision for the same input, and it does not take by position a decision that the generation holds as a row of its own without a content key: the annotation model is asked, as today, and no reference to that row is recorded. N23 to N27. Every case of `WindowReuseContract` holds unchanged, and one that does not is reported, not adapted |
-| U7.R12 | `IndexCheckpointsTest` | the publication of a job of another space reads its references (today: `internal`); a reference of the claim's own profile to a row with another content key that is not verified either fails `internal`; N22 |
+| U7.R11 | `PublishedDecisionContract`; `WindowReuseTest` | the reference names the row itself when the run that was asked held a reference. The order, for a job of another space: (1) N29: at a window of published content the published decision is taken where a run that the job continues, or a superseded job's run under a content key, holds another for the same input; (2) a window that is not of published content takes the continued run's decision where the content key would give another run's; (3) a job that continues no run takes, by content key, a decision that a superseded job of the earlier profile accepted (a head that moved). A job of its publication's own profile, with a second space registered: it takes by content key the row of the earlier profile that its publication holds by reference, and records a reference to that row; it takes nothing by position: where the row behind a window has no content key the annotation model is asked and no reference is recorded. With one space registered: the case of U7.R31. N23 to N27. Every case of `WindowReuseContract` holds unchanged, and one that does not is reported, not adapted |
+| U7.R12 | `IndexCheckpointsTest` | the publication of a job of another space reads its references (today: `internal`); a reference of the claim's own profile to a row with another content key that is not verified either fails `internal`; with one space registered a reference to a verified row of the claim's profile without a content key fails `internal`, as in the release before U7; N22 |
 | U7.R13 | `EmbeddingSpaceJobTest` | a job at the published revision sends no annotation request and publishes; N9 fails it at once with the code, whatever its attempts, and the worker goes on; a retry fails again without a request; **a head ahead of its publication takes the windows of published content, takes from the run it continues every window that run had decided, and sends requests only for windows that no run of the session decided** (the annotator fails the case when it is asked for an input that a run of the session holds a decision for); a revision of another epoch has no expected window; the window whose last fragment is of the last published message is expected, and the one with a fragment of the next message is not |
 | U7.R14 | `EmbeddingSpaceJobTest`; `EmbeddingPartRetirementTest` | the job's embedder is asked for every piece; after its switch its parts are removed and its references to decisions stay, those to decisions of an ended run of another profile among them; E1's pass removes the embedding parts of a run that a job continues and none of its decisions; the chain of a session that changed twice still reads them |
 | U7.R15 | `ClaimOrderMigrationTest` | after a reseed a job that embeds again is bulk and a new session's job is fresh |
 | U7.R16 | `EmbeddingSpaceJobTest`; `IncrementalPublicationDifferentialTest` | the publication of a job of another space is a root; after its switch every search row of the session is of the new generation and the deployment's profile, and no row of the new generation has a vector of other dimensions |
 | U7.R17 | `VectorRetentionTest` | after the switch and the retirement: the replaced lineage's generations have no search row, no word list and no vector, and their passages, spans and chunks read as before by their ids; every chunk the published generation holds has its vector and its search row; both retirement queues are empty; the pass logged no warning of E2.R18 |
-| U7.R18 | `EmbeddingSpaceJobTest` | an append after the change publishes version 1 of the new lineage, takes its parent's last window's decision when the input is unchanged and sends a request when it is not |
+| U7.R18 | `EmbeddingSpaceJobTest` | an append after the change publishes version 1 of the new lineage; with the input of its parent's last window unchanged it takes that window's decision by content key and sends no request, where the row behind it has a content key, of the claim's profile or of the earlier one; it sends one request where that row has none; and it sends a request when the input changed |
 | U7.R19 to U7.R22 | `EmbeddingSpaceSearchContract`; `ArchiveSearchTest`; `OwnerProfilesTest` | N13 to N19, N28; the detail's two numbers at the beginning, half way and at the last pending session; the same code and detail through the WebSocket, the MCP tool and the archive search. The two cases of `OwnerProfilesTest` that assert today's behaviour ("restart retains owner targets…", "…incompatible published profiles are explicit availability failures") are rewritten to U7.R1 and U7.R19. |
 | U7.R23 | `EmbeddingSpaceSearchContract` | the three counts for two readers with different views |
 | U7.R24 | `EmbeddingSpaceStartContract`; `EmbeddingSpaceJobTest` | the rows of 7.1's table; 7.2: a session not replaced gets no job and is searched at once, a replaced one is embedded again from its references with no annotation request; the cases of U7.R30 after two changes and after a return |
-| U7.R25, U7.R28 | – | texts; read in review. The two preconditions (3.2, 7.3) are text and have no case: U7 builds nothing that enforces them |
+| U7.R25, U7.R28 | – | texts; read in review. The preconditions (3.2, 7.3, and the list of U7.R28) are text and have no case: U7 builds nothing that enforces them |
 | U7.R26 | – | a measurement, reported by the building unit |
 | U7.R27 | the contract suites on the memory model | the cases above run on it; `test.sh clickhouse` unchanged |
 | U7.R29 | – | held by review (section 9); its consequence for the index's command is U7.R7's last case |
 | U7.R30 | `EmbeddingSpaceStartContract`; `EmbeddingSpaceJobTest` | the start writes a row for each job that it puts in the place of an unfinished or failed one, naming the run that job had before the start, and none for a `Complete` one; a job queued in the place of an unfinished one sends no request for a window that the ended run had decided, with and without a content key; a carried failure that its owner retries takes what the failed run had accepted; after a change during a change the job takes through two links; after a return the chain passes through one job twice and the read ends |
-| U7.R31 | `EmbeddingSpaceStartPostgresTest` | the two tables after a first start; a second start changes nothing; a purge of a session leaves no row of its jobs. And for the claim of 3.2 that a rollback needs nothing before the one-way step: on a database with one embedding space, after jobs of U7 have run, every reference of a job that is not `Complete` names a decision of the job's own profile whose content key is the key of the window's input (the predicate of the release before U7, evaluated by the suite) |
+| U7.R31 | `EmbeddingSpaceStartPostgresTest`; `WindowReuseTest` | the two tables after a first start; a second start changes nothing; a purge of a session leaves no row of its jobs. The rollback's case, with one embedding space registered: for a job of its publication's own profile, over windows that the published generation holds as a row with a content key, as a row without one, by reference to a row with a content key, and by reference to a row of the same profile without one (review A-3), the reference that U7's read records names the row that the statement of the release before U7 selects on the same rows, coordinate for coordinate, and where that statement selects none the annotator is asked and no reference is recorded; afterwards every reference of every run passes the check of the release before U7 (`main:IndexCheckpoints.scala:116-121`, evaluated by the suite) |
+| U7.R32 | `EmbeddingChangeCountTest` | on a fixture with a session of every class and reason, with the unchanged identity: the lines of the command, `counted=new-space`. Then the embedding space is changed, a start retargets and the worker runs every job, with an annotator that fails the case when it is asked for an expected window: **what the command reported is what the jobs do**. A `verified` session's job publishes, or with a head ahead reaches its first window beyond the publication, without a failure; an `unmatched` one's job is `Failed` `annotation-decision-unmatched` at the window and with the `stored` and `verified` of the reason; a `carriedFailed` one's is `Failed` with the earlier code; a `noJob` one has none; a `faulty` one's ends the worker `internal`; and the record of U7.R8 has `jobsQueued` equal to the sum of `verified`, `unmatched`, `nothingExpected` and `faulty`, and `failuresCarried` equal to `carriedFailed`. With owners left on another space by an adoption, on a database that no start of U7 has migrated: `counted=pending`, the same classes, and a session published under the deployment's profile at its head is `noJob`. A source that is purged, and one whose head moves, between the list and its own unit of work is classed as its unit finds it (the suite acts between the two through a hook that it passes to the walk). N31 to N33 |
+| U7.R33 | `EmbeddingHoldTest`; `EmbeddingSpaceSearchContract`; `cli/test/cli.test.ts` | the server: a hold answers `embedding-held` with the text of `Application.embeddingHeld`, and pending sessions `embedding-change` with the text of U7.R22, through the socket, the MCP tool and, for the second, the archive search; every other refusal of the search keeps `unavailable` (N18's, a short leg's, the archive search's failed query embedding). The client, without `--mode`, for each of the two codes, in the human and the `--json` form: the hybrid mode is asked, then the lexical one; standard error is exactly the notice with the server's message and the code; the result is the lexical one with `mode: lexical`; the notice precedes the failure when the lexical request fails; a message with a secret of the request and with control characters is shown masked and safe; an empty message gives the client's own words. N34, N35, N36. Across versions: a code that the client does not know is never a fallback and is printed as an unrecognized error with the server's text and status 6 (the path that today's client takes for the two new codes) |
 
 ### 10.3 Single mutations, for an independent run after the build
 
@@ -1993,7 +2424,7 @@ with S, the constant of U7.R7's bound is renamed, and no case may fail.
 | M11 | the chain is read for the lineage of any generation of the source, not the published one | N4 |
 | M12 | the published profile's descriptor is not compared with the claim's | N7 |
 | M13 | a rebuild's run takes the published decision | N11 |
-| M14 | today's lookup by content key runs before the published decision | U7.R11's case (4): the decision of the unpublished run of the claim's own profile would be taken. (For a job of another space the mutation changes nothing that a case sees: no content key is asked for an expected window, and for another window the published decision cannot be verified. So the case is of a job of the published generation's own profile) |
+| M14 | for an expected window the lookup by content key is asked, and before the published decision | N29, its third place: the superseded job's decision would be taken. The published decision of that case has no content key; with one, today's order would put the published row first and the mutation would change nothing (review B-3) |
 | M15 | an expected window that has no match calls the annotation model | N9 |
 | M16 | a window with a fragment of the first message after the published revision's is expected | U7.R13's case of the two windows at the published revision's end |
 | M17 | a job of a revision of another epoch has expected windows | U7.R13's case of another epoch |
@@ -2003,7 +2434,7 @@ with S, the constant of U7.R7's bound is renamed, and no case may fail.
 | M21 | **way (b) does not verify the named decision's input (the rule of this document's first version)** | N20 |
 | M22 | the named decision's job's session is not compared; and, separately, its annotation identity | N21, each half |
 | M23 | the start writes no row of `ch_run_continuations`; and, separately, writes the run that the ended job has after the statement | U7.R30's first and second case |
-| M24 | a continued run is asked before the published decision; and, separately, only at the published last window | N29, each of its two places |
+| M24 | a window of published content takes the decision of a run that the job continues although the published decision is verified (the rule of the first correction): at every such window; and, separately, only at the published last window | N29, its first and its second place |
 | M25 | a continued run's decision is taken for a window of published content whose published decision is not verified | N29, its last part |
 | M26 | the content key is asked before a continued run | U7.R11's case (2) |
 | M27 | the lookup by content key asks only the jobs of the claim's profile; and, separately, computes every candidate's key with the claim's profile | U7.R11's case of a head that moved; N26 |
@@ -2012,7 +2443,15 @@ with S, the constant of U7.R7's bound is renamed, and no case may fail.
 | M30 | a rebuild's run takes a continued run's decision | N25 |
 | M31 | (removed: the requirement it mutated is gone, U7.R30) | – |
 | M32 | a candidate of another profile is taken by its content key without the recomputation | N26, the third part |
-| M33 | a job of the published generation's own profile takes by position a decision that the generation holds as a row of its own | U7.R11's case (4), its last part; U7.R31's case of the one-way step |
+| M33 | (removed with the choice it mutated: no job that is not of another space takes a decision by position, U7.R11) | – |
+| M34 | where the claim's profile is the only registered profile of its annotation identity, the read follows a published reference by position (the path of this document's third version) | U7.R31's case, the window held by reference to a row without a content key |
+| M35 | where the claim's profile is the only registered one, a reference that fails today's check is read by the second way of U7.R12 | U7.R12's case of one registered space |
+| M36 | a job of its publication's own profile is asked the published decision by position where a second space is registered | U7.R11's case of such a job: a reference to the row without a content key would be recorded and no request sent |
+
+Exchanging steps 2 and 3 of U7.R11 while step 3 keeps its restriction is no mutation of this list (review A-3):
+it changes nothing that a case can see. A window of published content never reaches step 3, and for every other
+window of a revision that continues the published one the published decision is not verified. M24 is therefore
+the taking itself, and M25 the removal of the restriction where the published decision is not verified.
 
 *The refusal.*
 
@@ -2050,21 +2489,40 @@ with S, the constant of U7.R7's bound is renamed, and no case may fail.
 | T14 | the record of the retargeting is written outside the first transaction; and, separately, a start logs the line only when it retargeted itself | U7.R2's second case; U7.R8's case of a start that fails late |
 | T15 | a `Complete` job whose head is not published under the deployment's annotation identity gets a job under the deployment's profile | N30 |
 
+*The count and the client's fallback.*
+
+| | Mutation | Must fail |
+|---|---|---|
+| W1 | the count's walk records the reference of a decision it takes | N31 (in a read-only transaction the write fails, so also U7.R32's first case: the session is `notWalked`) |
+| W2 | the count asks a run that the job continues, or the content key, for an expected window (an implementation of its own) | N32 |
+| W3 | with the unchanged identity the count evaluates U7.R5 for the deployment's present profile | U7.R32's first case: every session would be `noJob` |
+| W4 | the last line says `complete` although a session was not walked | N33 |
+| W5 | the count classes a session by the list's snapshot and not by its own unit's | a case of U7.R32 in which a head moves between the list and the session's unit |
+| F1 | the server answers the hold `unavailable`; and, separately, the refusal of pending sessions | U7.R33's cases of the server |
+| F2 | the client falls back on every `unavailable` of a search without `--mode`; and, separately, where the server's text is the hold's or U7.R22's | N34 |
+| F3 | the client falls back for a named mode | N35 |
+| F4 | the notice has the client's own words where the server sent a message (the progress is lost) | U7.R33's case of the notice |
+| F5 | the search answers the lexical result itself during a hold or a change | N36 |
+
 The second half of T12 in the first version ("the refusal comes after the adoption is recorded") is removed: the
 refusal ends the transaction that would have recorded the adoption, so no case can tell the two orders apart, and
 U7.R7 no longer requires one (3.5).
 
-## 11. Open, for the owner
+## 11. Put to the owner: each point and its decision
 
-None of these blocks the specification: for each, the document builds the first option. O1 to O5 are of the first
-version; O1 and O4 are restated after the first review; O6 to O11 came with it; O12 came with the second. O9 is
-for information. The coordinator has since decided some of them (the classification of 2026-12-05, its section
-"After the corrections"): O2, O3, O7, O8 and O10 as built, O4 with O6; O1 waits for a count; O5, O6 and O11 are
-with the owner. The texts below stay as they were put.
+Each point was put with its options, and the document built the first of each. After the last check every point
+is decided or is for information. The texts of the options stay as they were put, and each point begins with its
+decision: by whom, and in which words. The owner's answers are quoted as the coordinator's classification of
+2026-12-05 quotes them from the inbox (its section "Round 3"); the coordinator's decisions are those of its
+sections "After the corrections" and "Round 3". O1 to O5 are of the first version, O6 to O11 came with the first
+review, O12 with the second. O9 is for information.
 
 **O1. The sessions whose decisions were accepted under a profile id of model identity v1** (4.9). At most about
-2,650 sessions, 21 % of the published ones **[I]**; fewer by those that a later run had decided again (4.9). How
-many is not known.
+2,650 sessions, 21 % of the published ones **[I]**. How many is not known.
+
+*Decided by the coordinator, and told to the owner with Q445: the sessions are counted before any change.* Option
+(b) is built as U7.R32, and (a) stays what a change does with a session that does not match. Whether the profile
+ids of model identity v1 are recovered, option (c), is asked when the count exists; it is not in U7.
 
 | Option | Cost |
 |---|---|
@@ -2073,23 +2531,31 @@ many is not known.
 | (c) Find the v1 profile ids and let the rule try them beside the job's profile. A v1 profile id is the hash of `["context-aware-problems-profile-v1", <v1 space id>, <descriptor>]` (`ModelIdentityMigration.scala:56` at `3a13e3468`), and a v1 space id hashes the endpoint's address beside the model's values (the retirement's document, 2.1, fact 1). So the ids need **the configuration of that time with its endpoint values**: from the history of the deployment repository, with the code of `3a13e3468`; or from the backup that the retirement required before it applied (its 2.6), whose tables `ch_index_profiles`, `ch_embedding_spaces` and `ch_model_identity_migrations` name them. The check of 2026-11-18 counted six profiles on the v1 space. The retirement kept the registry rows of retired policies with "id and descriptor unchanged" (its 2.2, step 4); whether those descriptors hold values that help is a reading of the team's database that was not made. | A list of ids in the configuration; exactness is not affected (4.9); someone has to find the ids, and a wrong one matches nothing. |
 | (d) A second rule for them that needs no hash: accept a stored decision when applying it to the window gives exactly the rows that the published generation holds there. | Not specified here: reads of the published rows for each window on every store, and a proof of its own. |
 
-**O2. What an owner can do for one failed session.** Today the only operation that lets the annotation model decide
-again is the rebuild of an owner's whole archive. (a) Nothing new. (b) A rebuild of one session, confirmed as the
+**O2. What an owner can do for one failed session.** *Decided by the coordinator: (a), nothing new; "a new
+operation in the model, the dashboard and the client is a feature nobody asked for", recorded as a possible later
+request.* Today the only operation that lets the annotation model decide again is the rebuild of an owner's whole
+archive. (a) Nothing new. (b) A rebuild of one session, confirmed as the
 whole one is: an operation in the model, the dashboard and the command-line client; like a rebuild it retires the
 session's earlier generations with their text.
 
-**O3. An appended revision of a session that waits to be embedded again.** (a) As the claim-order rules have it
+**O3. An appended revision of a session that waits to be embedded again.** *Decided by the coordinator: (a); no
+change of the claim order in this unit.* (a) As the claim-order rules have it
 (`Database.scala:257-260`): the new head's job inherits the bulk class and the waiting time, so an active session's
 new content waits behind the backlog, up to the length of the change. (b) It becomes fresh work: active sessions
 are embedded first, in the lanes kept for fresh work; a change of the claim-order rules for one kind of
 predecessor.
 
-**O4. Whether a search result says what it lacks.** After a change a reader's semantic answers, and those of the
+**O4. Whether a search result says what it lacks.** *Decided by the coordinator: it follows O6, so (a).* After a
+change a reader's semantic answers, and those of the
 search's hybrid mode, do not hold the waiting sessions (6.3). (a) The count is in the progress read and in the
 dashboard's view only. (b) `SearchResult` carries it: a change of `chronicle/models`, of the dashboard, the MCP
 presentation and the command-line client.
 
-**O5. Q439: whether stored vectors become 2-byte floats** (inbox, unanswered). **[K]** The benchmark measured that
+**O5. Q439: whether stored vectors become 2-byte floats.** *Decided by the owner (Q439): "Yes, introduced with the
+first model change: vectors written from then on are 2-byte; no separate conversion of the existing archive".*
+That is column (b) of the table. It is not built in U7: a unit of its own builds it after U7 and before a change
+is performed, through the one place that U7.R29 names (U7.R29 says what that unit changes; U7.R28, precondition
+5). **[K]** The benchmark measured that
 a stored vector as 2-byte floats (pgvector's `halfvec`) takes 0.39 of the 4-byte form and changes the ten nearest
 pieces for 5 of 1,435 queries, by one piece each; the coordinator recommends "yes, introduced with the first change
 of the embedding space", without converting the existing archive, because the change embeds every served piece
@@ -2116,11 +2582,21 @@ and the statements of its table, and for (b) the migration and E2's statements.
 
 **O6. A session that cannot be embedded again without a person: does it refuse its readers?** The owner's answer
 Q421 is "Refused until the reader's visible sessions are embedded again; the refusal and the dashboard show the
-progress". The document builds an exception to it, which the coordinator ruled in this unit's brief and now puts to
-the owner: a *waiting* session (6.2) refuses nobody. The sessions it concerns:
+progress". The document builds an exception to it, which the coordinator ruled in this unit's brief and put to
+the owner: a *waiting* session (6.2) refuses nobody.
 
-- the sessions of 4.9: at most about 2,650, 21 % of the published sessions **[I]**; not counted;
-- a published session whose head is ahead of its publication and whose head's job is `Failed` (O8): not counted;
+*Decided by the owner (Q445), with O8: "Refuse nobody: a session that cannot be embedded again without its owner
+is left out of semantic answers, still found by words, and counted apart; readers get semantic search back when
+the automatic part is done".* That is (a), as built. "Found by words" holds in the lexical modes and in the
+archive search's Hybrid mode; the search's hybrid mode does not find such a session (the last paragraph of this
+point, with which the question was put).
+
+The sessions it concerns:
+
+- the sessions of 4.9: at most about 2,650, 21 % of the published sessions **[I]**; not counted until the command
+  of U7.R32 has run;
+- a published session whose head is ahead of its publication and whose head's job is `Failed` (O8): 8 on the
+  team's database **[M 24]**;
 - a session of an owner of another annotation identity, or published under one: none on the team's database today,
   which has one profile **[M 05, M 06]**.
 
@@ -2138,6 +2614,14 @@ built and not specified here.
 
 **O7. One vector index for each embedding space, or one for each dimension** (6.7, with its experiments).
 
+*Decided by the coordinator: (a), one for each dimension, as today; nothing is built in U7.* One for each profile
+is a possible later unit, to be decided by a measurement at the benchmark's scale, and needed only before a
+change between two spaces of the same dimensions that are stored in the same column. Until then such a change
+works with the guarantee of U7.R21 and a first pass through a graph that both spaces share; the operations text
+says so and names `REINDEX INDEX CONCURRENTLY` after the change (U7.R28). With O5 decided, the rows of the first
+new space are in an index of their own in any case, over the 2-byte column, also at the dimensions of the earlier
+space; two later spaces of equal dimensions, both stored so, share one again.
+
 | | (a) One for each dimension, as today (built) | (b) One for each profile |
 |---|---|---|
 | A change to other dimensions | the creation of the new index reads every stored vector; C8 refuses above a bound and names the concurrent build | the creation reads the heap only; the same rule over a smaller size |
@@ -2149,10 +2633,13 @@ built and not specified here.
 It meets Q439 (O5): with 2-byte vectors in a column of their own, the index of a new space is another index
 already, and the choice here is whether two later spaces of equal dimensions share it.
 
-**O8. A session published below a head whose job has failed.** Today the semantic modes serve its published
-revision. At the change its head's job is carried as failed (U7.R5); the session is then `waiting` and out of the
-semantic legs until its owner retries (6.3). A session published **at** its head is not in question: its job is
-queued, whatever state the job it replaces had (U7.R5). What the job model permits for the rest:
+**O8. A session published below a head whose job has failed.** *Decided by the owner with O6 (Q445): as built, (a):
+the failure is carried, and the session is left out of semantic answers and refuses nobody.* On the team's database
+the class is 8 sessions, all failed `annotation-attempts-exhausted` at the stage `Annotation` **[M 23, M 24]**.
+Today the semantic modes serve its published revision. At the change its head's job is carried as failed (U7.R5);
+the session is then `waiting` and out of the semantic legs until its owner retries (6.3). A session published **at**
+its head is not in question: its job is queued, whatever state the job it replaces had (U7.R5). What the job model
+permits for the rest:
 
 | Option | What happens | Cost |
 |---|---|---|
@@ -2160,11 +2647,13 @@ queued, whatever state the job it replaces had (U7.R5). What the job model permi
 | (b) The head's job is queued once, without its owner | The session is embedded again if the job succeeds; it takes the same decisions as in (a) | The job asks the annotation model for every window of the head that no run decided, and nobody asked for that: for a job that had failed at the annotation stage it is the request that failed. That is contrary to decision 1 as the owner approved it. Queueing only the jobs whose failure stage is not `Annotation` still sends the requests of the windows not yet decided |
 | (c) The published revision is embedded again by a job below the head, while the head's failure stays | The session stays in semantic answers with what it served; no annotation request | Not possible in today's job model. A claim takes only the job of a source's head (`Database.scala:478-479`); every start ends the unfinished jobs of older revisions (`migrations/001.sql:18-20`); so does every ingest of a newer revision (`Database.scala:227-243`). It needs a kind of job that the three rules pass over, and a publication that is not of the head: a new mechanism |
 
-No option meets decisions 1 and 5 without a new mechanism, so none is chosen beyond (a), which adds nothing. To
-judge them, three numbers of the team's database, read-only: the published sessions by the state of their head's
-job; of those `Failed`, how many are published at their head (queued by U7.R5) and how many below it; and for the
-latter the failure's code and stage (`ch_jobs.error`, `.failure_stage`). And beside them every job `Failed` at
-its source's head by code, published or not: these are what U7.R5 carries.
+No option meets decisions 1 and 5 without a new mechanism, so none was chosen beyond (a), which adds nothing. The
+numbers that were asked for to judge them have been read **[M 22, M 23, M 24]** (2.1): of 12,699 published
+sessions, 12,691 are published at their head with the job of their owner's target `Complete`, and are queued by
+U7.R5; 8 are published below a head whose job of that target is `Failed`, and are carried; none has such a job at
+a published head. Of the 1,286 jobs `Failed` at their source's head, 1,242 are jobs of other profiles than their
+owner's target, in sessions published at their head, and 36 are in sessions that were never published: of those,
+the ones under their owner's target are carried too.
 
 **O9. For the owner's information: what holds only by an order of operations.** Nothing is to be decided for this
 unit; U7 builds no fence.
@@ -2178,16 +2667,21 @@ unit; U7 builds no fence.
 - Q421 names the dashboard as well as the refusal. U7 gives the dashboard's unit its read (U7.R23) and no view.
   So that the dashboard shows the progress is a precondition of performing a change on a deployment, unless the
   owner waives it for that change (U7.R28, 8.5); it is no precondition of installing U7 (C7).
-- Where no second embedding space of the annotation identity is registered, U7 changes nothing in what a job
-  takes (3.2). The first two versions of this document had the published decision looked up by position for every
-  job, which the first review named as the owner's to decide; that is withdrawn (C5). After a change, two
-  choices do reach jobs that are not of another space (C5, C11): a job of the published generation's own profile
-  takes by position what the generation holds by reference, and a job takes, by content key, a decision that a
-  job of its session accepted under another profile of the same annotation identity. Each puts a stored decision
-  for the same input, the same model and the same request in the place of a call.
+- No rolling upgrade across U7: the first start of U7 on a database is made with every process of an earlier
+  release stopped, and no process of an earlier release is started on that database afterwards (3.2; O12). The
+  embedding model of a deployment is not changed between the release that holds the identity unit and the release
+  that holds U7; where it was, the first start of U7 is the change.
+- Where no second embedding space of an annotation identity is registered, U7 changes nothing in what a job
+  takes, by construction (U7.R11, U7.R31). The earlier versions of this document looked the published decision up
+  by position also for a job that is not of another space, which the first review named as the owner's to decide;
+  that choice left U7 in the last pass. After a change one choice still reaches a job that is not of another space
+  (C11): it takes, by content key, a decision that a job of its session accepted under another profile of the same
+  annotation identity, when that decision is verified. It puts a stored decision for the same input, the same
+  model and the same request in the place of a call.
 
-**O10. Work that was accepted and not published, and that a change does not take** (4.6). The first two are
-caused by the change; each has a number that says how much.
+**O10. Work that was accepted and not published, and that a change does not take** (4.6). *Decided by the
+coordinator: as built; reported to the owner; the start logs the counts.* The first two are caused by the change;
+each has a number that says how much.
 
 | What | How much | (a) As built | (b) What taking it would need |
 |---|---|---|---|
@@ -2195,38 +2689,68 @@ caused by the change; each has a number that says how much.
 | the decisions of an ended run that had decided published content again: an owner's retry at the published revision, and under a release before U7 a run without a parent, or any run at an unchanged published last window, where the published decision has no content key | at most the ended jobs whose run holds a decision of its own at or below the last window of its source's published generation: a count in SQL at the time of the start | never taken for published content, which keeps its published decisions (U7.R11). Where the run's decision differs from the published one, the windows beyond the publication that the run had decided do not fit and are asked again | the new job would have to take the ended run's decision in the place of a published one, at the last window or below it. That replaces published annotations by those of a run that never completed: both reviewers found it in the first correction, and it is withdrawn |
 | the decisions of a rebuild that the change interrupts | the members of the interrupted request that hold a decision: a count in SQL | not taken; the rebuild is asked for again and annotates again, as every rebuild does | a rebuild that continues across a change: the request would have to move to the new target with its members. Not specified |
 
-**O11. Whether the command-line client falls back to the lexical mode when a search is refused.** The design's
-corrected 4.3 puts this to the owner with this document's questions. Today the client falls back for a search
-whose mode was not chosen only on `model-transport`, `model-timeout` and `model-http` (`cli/src/errors.ts:14-19`);
-a hold and the refusal of U7.R22 answer `unavailable`, and the user is told that word search is not affected.
-(a) As it is: the user asks for `--mode lexical`. (b) The client falls back on these two refusals as well: it
-needs a way to tell them from every other `unavailable`, which is a failure code of their own or a field of the
-failure, a change of `chronicle/models` that C7 avoided; the MCP wire states "Search modes do not silently
-degrade" (`Mcp.scala:232`) and stays as it is.
+**O11. Whether the command-line client falls back to the lexical mode when a search is refused.** *Decided by the
+owner (Q444): "Fall back in both cases: during a hold and during a model change, a search without --mode shows
+word-search results with a notice that says why (and, for a change, how far it is); built with the model-change
+unit".* That is (b). It is U7.R33 (6.8). It needs no change of `chronicle/models`: the two refusals get failure
+codes of their own, and a code is a string of the wire; a field of the failure would have been a member of the model
+(choice C16). The design's corrected 4.3 puts this to the owner with this document's questions. Today the client
+falls back for a search whose mode was not chosen only on `model-transport`, `model-timeout` and `model-http`
+(`cli/src/errors.ts:14-19`); a hold and the refusal of U7.R22 answer `unavailable`, and the user is told that word
+search is not affected. (a) As it is: the user asks for `--mode lexical`. (b) The client falls back on these two
+refusals as well: it needs a way to tell them from every other `unavailable`, which is a failure code of their own
+or a field of the failure, a change of `chronicle/models` that C7 avoided; the MCP wire states "Search modes do not
+silently degrade" (`Mcp.scala:232`) and stays as it is.
 
-**O12. The first start of U7 with a changed manifest is a one-way step for the release** (3.2, C13). After it a
-release before U7 must not be started on the database: it ends its server on a reference that U7's jobs record,
-and it would annotate again every session that U7 queued to be embedded again. The first correction of this
-document named an undo; it left exactly those references and jobs, and is deleted.
+**O12. A start of U7 that retargets is a one-way step for the release** (3.2, C13). *Decided by the coordinator,
+and told to the owner: (a), a one-way step taken after a backup; no undo in U7.* The decision can be taken back:
+an undo can be built as a unit of its own before any rollout, and the rollout is a separate request in which the
+owner decides. **Where at the first start of U7 an owner's target is of another embedding space than the
+ledger's current manifest** (an earlier release adopted and did not retarget), **that start retargets: it is the
+change**, and every precondition of performing a change applies to it (U7.R28). Otherwise the first start of U7
+changes nothing, and while no second embedding space of an annotation identity is registered U7 is rolled back
+like any release (U7.R31). That gives the rollout its order: U7 is installed with the unchanged identity; the
+count of U7.R32 is taken; then, after a backup, the model is changed.
+
+After a start that retargets, a release before U7 must not be started on the database: it ends its server on a
+reference that U7's jobs record, and it would annotate again every session that U7 queued to be embedded again;
+and a process of such a release that is still running then is not held either (3.2). The first correction of
+this document named an undo; it left exactly those references and jobs, and is deleted. The table is kept as the
+record of what an undo would need.
 
 | | (a) A one-way step, as built | (b) An undo that makes a release before U7 safe |
 |---|---|---|
-| What the operator does | takes a backup before the first start of U7 with a changed manifest; afterwards goes forward only, with U7 or a later release. Where no second embedding space of the annotation identity is registered, U7 can be rolled back like any release (3.2) | runs a script with every process stopped, then starts the earlier release |
+| What the operator does | takes a backup before a start of U7 that retargets; afterwards goes forward only, with U7 or a later release. Where no second embedding space of an annotation identity is registered, U7 can be rolled back like any release (3.2) | runs a script with every process stopped, then starts the earlier release |
 | What it needs | nothing in the server; the operations text (U7.R28) | not specified, because it could not be made exact in this round. It would need: each owner's earlier target, which no row holds today, recorded by the retargeting; every job that is not `Complete` and whose run holds a reference that the earlier release cannot read given another run and, where unfinished, ended; every job that a retargeting queued, carried or made to continue a run ended under a code of its own; the owners' targets returned, so that the earlier release behaves as it documents after an adoption (2.3); and a rule for what a later start of U7 does with what is left |
 | What it cannot give | – | once the embedding service is returned to the earlier manifest as well, a session that U7 has replaced is published under a profile that the earlier release cannot continue: its next revision is annotated again by that release, as an ordinary job without a parent. No script prevents that; only the backup does |
 
-The owner is asked to accept (a) at the rollout.
+The coordinator decided (a) and told the owner; the rollout is a separate request.
 
 ## 12. Not established, and not covered
 
 Not established by reading or by experiment:
 
-- On the team's database: how many sessions 4.9 affects, and when the relocations of 4.9 were applied; how many
-  jobs are `Failed` at their source's head, and how many published sessions have such a job at or above their
-  publication (O8); how many generations have no lineage; how many sessions have more than 100 windows; how many
-  ended runs hold a decision at or below their source's published last window (4.6); whether
-  `indexing.annotationContinuations` is on; the other settings of `indexing` but the claim order; the pool's
-  statement timeout. None was read.
+- Read on the team's database since the second correction, in the second set of readings (the file
+  `docs/drafts/20261205-0030-embedding-models/production-readings/README.md`, 2026-12-05 12:43 to 12:45 UTC)
+  **[M 22, M 23, M 24]**: 12,699 published sessions; 12,691 published at their head with the job of their owner's
+  target `Complete`; 8 published below a head whose job is `Failed`, all `annotation-attempts-exhausted` at the
+  stage `Annotation`, which is the class of O8; 36 sessions with a failed head job that were never published;
+  1,286 jobs `Failed` at their source's head in all; one job `Running`. The earlier versions listed these as not
+  read.
+- Not read, still, on the team's database:
+  - everything that needs the walk of U7.R32: how many sessions 4.9 affects, and with it how many sessions a
+    change embeds again and how many fail;
+  - when the relocations of 4.9 were applied;
+  - the rows of `ch_index_profiles`: whether a second embedding space of an annotation identity is registered
+    already, which decides whether the installation of U7 can be rolled back there (3.2). It is one read-only
+    statement, the one of 3.2, to be taken before U7 is installed;
+  - which of the 36 never-published sessions with a failed head job have that job under their owner's target (the
+    ones that U7.R5 carries);
+  - how many generations have no lineage; how many sessions have more than 100 windows; how many ended runs hold a
+    decision at or below their source's published last window (4.6); the sizes of the tables that hold the
+    messages (8.6);
+  - whether `indexing.annotationContinuations` is on; the other settings of `indexing` but the claim order; the
+    deployment's database limits (the statement, lock and idle-in-transaction timeouts).
 - Every duration on the team's database: the creation of the vector index (3.5), the read of U7.R19, the
   retargeting, and the whole change (8.2). The experiments' times are of synthetic rows on a loaded host.
 - That the server computes `K` equal to the stored hash for the windows of real sessions. Read here: the key's
@@ -2238,10 +2762,14 @@ Not established by reading or by experiment:
   would show a difference.
 - That a recorded reference of the new kinds always reads (U7.R12) rests on the same recomputation giving the same
   result twice over rows that do not change; it was not run.
-- That U7 records nothing which a release before it cannot read while one embedding space of the annotation
-  identity is registered (3.2) is inferred from the rules of U7.R11; the case of U7.R31 is to show it. What a
-  release before U7 does with the references of a job that U7 ran is shown on stand-in rows only **[X**
-  `unpublished.out`**]**; no release was run.
+- What a release before U7 does with the references of a job that U7 ran is shown on stand-in rows only **[X**
+  `unpublished.out`**]**; no release was run. That U7 writes nothing which a release before it cannot read while
+  one embedding space is registered is no longer an inference: it is U7.R31, by construction of U7.R11, with its
+  case.
+- Of U7.R32: the time of a walk on the team's database, and the largest session's; the command's cases are the
+  building unit's, and no walk was run for this document.
+- Of U7.R33: what every reader of a failure's code outside this repository does with a code that it does not
+  know. Read here: the command-line client, the dashboard and the MCP presentation (6.8).
 - No experiment of this document runs a start beside a serving process. That such a start can be ended by a
   deadlock is established for every start **[V 2.4]** and was reproduced by the first review; whether the
   retargeting's own statements can close such a cycle through an owner's target row was not established (3.2).
@@ -2262,20 +2790,35 @@ Not established by reading or by experiment:
 Not covered:
 
 - The views of the dashboard, and the operation that carries U7.R23.
-- A fallback of any client to the lexical mode during a hold or a change (O11).
+- A fallback of any client but the command-line client's (U7.R33), and the numbers of a change's progress as data
+  on a wire: the refusal carries them in its message (C7, C16).
 - A fence for a process of the earlier identity; the preconditions of 3.2 and 7.3 stand in its place (O9).
 - The text leg of the search's hybrid mode for a session of another space (O6).
 - One vector index for each profile: specified as an alternative in 6.7 and not built (O7).
 - The kept answers of an unfinished annotation chain across a change (O10).
-- A downgrade below U7 after the one-way step, and an undo (3.2, O12).
+- A downgrade below U7 after the one-way step, an undo, and a deployment in which a process of an earlier release
+  runs beside U7 (3.2, O12).
+- The storing of new vectors as 2-byte floats: decided by the owner (Q439), built by a unit of its own
+  (U7.R29).
+- The recovery of the profile ids of model identity v1 (O1, option (c)).
 - A uniform verification by U7.R10 of today's own-profile path, the lookup by content key and the first way of
   U7.R12: to be considered after the counting command of O1 has shown the recomputation on real sessions (4.5).
 - The removal of earlier views, or a limit in time for them (D8).
-- The conversion of stored vectors to another form (O5).
+- The conversion of the stored vectors of the existing archive, which the owner's answer excludes (O5).
 - The change of the embedding space on the ClickHouse store (U7.R27).
 - A change of the annotation identity: it stays "Switch without backfill" or "Rebuild archive index".
 
-## 13. Where the design, the feasibility reading and this document's first version are wrong
+Given up in the last pass, with the lookup by position for a job that is not of another space (U7.R11):
+
+- A job of its publication's own profile asks the annotation model again for a window whose published decision
+  has no content key, as it does today. Such decisions are those accepted before migration 027: 80,790 of 185,572
+  **[M 04]**, in 3,627 of the published sessions **[M 07]**. For a session with a parent that is at most the
+  parent's last window, when the append left its input unchanged; for a publication without a parent it is every
+  such window. Each is asked once: the row that the job then writes has a content key. After a change this is so
+  as well, where the row that the session's generation holds by reference has no content key (U7.R18). The
+  earlier versions took those windows by position.
+
+## 13. Where the design, the feasibility reading and this document's earlier versions are wrong
 
 Design, `docs/drafts/20261205-0030-embedding-models.md`, as first written. Its sections 4.3 and 4.4 were corrected
 on the line on 2026-12-05 (`198267efc`) by what this list and its review found; the list stays as the record of
@@ -2376,6 +2919,24 @@ Its first correction (`5636e64d7`), as the second review found it:
 17. O9 informed the owner that the dashboard's view is not built, where the owner's answer Q421 makes the
     dashboard's progress part of the answer.
 
+Its second correction (`59dfae8bf`), as the last check found it:
+
+18. The lookup by position that it kept for a job of the published generation's own profile, where the
+    generation holds a window by reference, copied the reference into the new run. With one registered space, in
+    a state that the schema permits and no writer produces (a published reference to a decision of the same
+    profile without a content key), that is a reference on which the release before U7 ends its server. So "U7
+    can be rolled back like any release while no second space is registered" did not hold in every state of the
+    rows, and 3.2 argued it from the references that writers produce (review A-3).
+19. 3.2 forbade starting a process of an earlier release after the one-way step, and said nothing of one that is
+    still running at it. A process of the release with the identity unit that has itself adopted the new
+    manifest is not held; it claims the jobs that U7's retargeting queued and annotates them (review A-3).
+20. U7.R28 listed the backup among the preconditions of "performing a change", and section 0 and O12 spoke of "a
+    changed manifest" only, while 3.2 said that the first start of U7 on a database where an earlier release had
+    adopted is the same step: an operator in that state would have installed U7 without the backup (review
+    B-3).
+21. Mutation M14 changed nothing where the published row has a content key, and mutation M24, as a mere exchange
+    of two steps, changed nothing at all (reviews B-3 and A-3).
+
 ## 14. Changes after review
 
 Two independent reviews read the first version (`7195b5387`). Both confirmed, and this version does not reopen:
@@ -2420,5 +2981,39 @@ rule of this round: the correction that removes a case is preferred to the one t
 | K15 | Notes of both reviews | U7.R30 no longer tests the session of a named run, N24 says what is not taken, and M31 is removed; 4.6's sentence is replaced; `decision-read.sql` follows each run once, with no bound and no test that U7.R30 does not state; 6.7 calls its two vacuums single observations; 4.5 cites migration 024's trigger |
 | K16 | The dashboard's progress was information, where Q421 makes it part of the answer (review A) | U7.R28 and 8.5: a precondition of performing a change on a deployment, unless the owner waives it for that change; O9 keeps the item |
 
-The requirement numbers are kept; none is new in this round. The negative cases are N1 to N30; the mutations are
-M1 to M33 without M31, S1 to S11 and T1 to T15; the open questions are O1 to O12.
+The requirement numbers were kept; none was new in that round. After it the negative cases were N1 to N30, the
+mutations M1 to M33 without M31, S1 to S11 and T1 to T15, and the open questions O1 to O12.
+
+**Last pass.** Both reviewers made their last check (`59dfae8bf`). Reviewer B: sound, with two notes. Reviewer A:
+K11, K12 and K14 to K16 closed, two cases open under K13. There is no further correction round of the matching
+rule: what was open is closed by taking something out of U7, and the rule for a job of another embedding space
+(U7.R10, U7.R11 for such a job, U7.R13) stands as both reviewers closed it. This pass also records what the owner
+and the coordinator have decided since, and adds the two requirements that those decisions bring. For it the
+line's head was merged into this branch (the header).
+
+| | What it is | What changed |
+|---|---|---|
+| K17 | The lookup by position for a job that is not of another space leaves U7 (review A-3's second case: a state that the schema permits in which the path copies a reference that the release before U7 ends its server on) | The choice C5 is removed from section 1. U7.R11: step 2 is of a job of another space and of no other job; where the claim's profile is the only registered profile of its annotation identity, the read is the code of the release before U7 and nothing else. U7.R12 the same for the read of a reference. U7.R31 states the consequence once, as a requirement with its case: with one space registered, U7 writes no checkpoint and no reference that the release before it would not write. 4.5 says why, what a job of its publication's own profile does, and what the lookup by content key over the profiles of the annotation identity (C11) does for it when a second space is registered. U7.R13, U7.R18, 4.6, O9 and section 10 follow; section 12 says what is given up. Mutation M33 is removed; M34 to M36 are new |
+| K18 | No rolling upgrade across U7; when the first start is the change (review A-3's first case; review B-3's first note) | 3.2: the first start of U7 is made with every process of an earlier release stopped, and none is started afterwards; where an owner's target is of another space than the ledger's current manifest that start retargets and is the change; what a running process of an earlier release does otherwise; and the database that holds a second space before U7 is installed. Section 0, U7.R28, 8.5 and O12 say the same in the same words. O12 is the coordinator's decision |
+| K19 | The owner's answers, the coordinator's decisions, and the two requirements they add | Section 1 and section 11 record each point: O6 with O8 (Q445), O5 (Q439), O11 (Q444) by the owner; O1, O2, O3, O4, O7, O10 and O12 by the coordinator. **U7.R32** (8.6): a read-only command of the server that counts, before any change, what a change does to each owner's sessions, by the job's own code; choices C14 and C15; the first precondition of U7.R28. **U7.R33** (6.8): the two refusals get failure codes of their own, and the command-line client falls back on them for a search whose mode was not chosen; no member of the generated model changes; choice C16; U7.R22's code follows. U7.R29 says what the unit of Q439 changes and that E2's statements are that unit's. Cases N31 to N36; mutations W1 to W5 and F1 to F5 |
+| K20 | Mutations that could survive (reviews B-3 and A-3) | M14 is of an expected window and its case has the published decision without a content key (N29, third place). M24 is the taking of a continued run's decision for published content; the mere exchange of steps 2 and 3 is said to be no mutation, with the reason |
+| K21 | The second set of readings of the team's database | 2.1, 6.3, 8.4, O6, O8 and section 12 have its numbers with the files as their source; section 12 says what is still not read: everything that needs the walk of U7.R32, and whether a second space is registered |
+
+Requirement numbers are kept; U7.R32 and U7.R33 are new and no number is used twice. After this pass: the
+requirements are U7.R1 to U7.R33; the negative cases N1 to N36; the mutations M1 to M36 without M31 and M33, S1
+to S11, T1 to T15, W1 to W5 and F1 to F5; the choices C1 to C16 without C5; the points put to the owner O1 to
+O12, each with its decision.
+
+Not done as the task of the last pass words it, and why:
+
+- K17 asks that a job of its publication's own profile take decisions "exactly as the release before U7 does".
+  That holds exactly where no second embedding space of its annotation identity is registered, which is the
+  condition of the requirement that K17 states. Where one is registered, such a job's lookup by content key also
+  asks the other profiles of its annotation identity (C11), and a job that continues a run asks that run for
+  windows beyond its publication (U7.R30), as both reviewers closed them. Without the first, every session would
+  pay one annotation call at its first append after a change for a window that today's lookup finds. 4.5 states
+  it.
+- K18 says that otherwise the first start of U7 "changes nothing and can be rolled back". The exact condition of
+  the rollback is that of K17, the registered spaces, and not the absence of a retargeting: a database that
+  holds a second space of an annotation identity before U7 is installed is in neither of K18's two cases, and
+  whether the team's database is one was not read (3.2, section 12).

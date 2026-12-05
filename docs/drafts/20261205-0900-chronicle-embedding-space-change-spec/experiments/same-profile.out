@@ -1,0 +1,16 @@
+== the registered embedding spaces of each annotation identity
+         policy         | annotation_model | registered_spaces 
+------------------------+------------------+-------------------
+ ContextAwareProblemsV1 | am               |                 1
+ ContextAwareProblemsV1 | other            |                 1
+(2 rows)
+
+== a job of the own profile of its publication (the queued job of revision 3 of own, P1), window by window
+ window |          the_published_generation_holds_it_as           | the_release_before_u7_takes_and_u7_now |                            the_third_version_took_by_position                             
+--------+---------------------------------------------------------+----------------------------------------+-------------------------------------------------------------------------------------------
+      0 | a row with a content key                                | the row of own revision 2 window 0     | not asked: no reference there
+      1 | a row without a content key                             | nothing: the annotation model decides  | not asked: no reference there
+      2 | a reference to a row with a content key                 | the row of own revision 1 window 2     | the row of revision 1 window 2: readable
+      3 | a reference to a row without a content key (review A-3) | nothing: the annotation model decides  | the row of revision 1 window 3: a reference that the release before U7 ends its server on
+(4 rows)
+
