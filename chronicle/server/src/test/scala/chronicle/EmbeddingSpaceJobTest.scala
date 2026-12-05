@@ -153,10 +153,13 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(changed.continuations.get((job(changed,kept.id),changed.run(job(changed,kept.id)))),Some((unfinished.jobId,unfinished.runId)))
     val lane=new Lane(changed,"asked")
     assertEquals(lane.drained(),(Nil,1),"no annotation request; a job that fails at its first window has embedded nothing, and the other source's job embeds its one part")
+    // What the owner sees of each: the job Failed with the code and the stage, in the status read.
+    val statuses=changed.reader.statuses("a",0,100).jobs.map(info => info.id->(info.state,info.error,info.failureStage)).toMap
     for(((name,session,compared),generation) <- all.zip(generations)) {
       val failed=job(changed,session)
       failedUnmatched(changed,lane,failed,0,1,s"publishedGeneration=$generation governingVersion=0 $compared",name)
       assertEquals((published(changed,session),changed.references(failed),lane.published(failed)),(generation,none,List(0->true)),name)
+      assertEquals(statuses.get(failed),Some((JobState.Failed,Some(unmatchedCode),Some(IndexingFailureStage.Annotation))),name)
     }
     // The other source was never published: its job takes the decision of the run that it continues.
     assertEquals((changed.job(job(changed,elsewhere.sessionId)).state,summaries(changed,"b",elsewhere.sessionId)),(JobState.Complete,List("goal u")))

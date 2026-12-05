@@ -98,7 +98,7 @@ final class CheckpointInputMismatch extends DomainError("internal","checkpoint i
   * writer is made again by its caller as it is, with the answer it holds, and then does what it would have done: no
   * model is called again for it. After any other failure the operation may have taken effect: its caller does not
   * make it again in place, and the job's next attempt reads what was written (accepted work is immutable and is
-  * found by `windowWork`; a reservation that was made stays spent).
+  * found by `windowWork` and `windowDecision`; a reservation that was made stays spent).
   *
   * '''What is kept.''' A decision (the stage Annotation) is kept as long as its job. An embedding part is kept while
   * its run can present a claim, and a store may remove it once the run has ''ended'': its job was given another run (a

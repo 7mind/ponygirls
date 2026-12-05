@@ -377,3 +377,164 @@ Each by `sbt testOnly` on one PostgreSQL cluster that the run made and removed, 
   names (`PublishedDecisionDummyTest` 8, `PublishedDecisionPostgresTest` 14, `WindowReuseDummyTest` 6,
   `WindowReuseTest` 14, `DummyIndexCheckpointsTest` 11, `PostgresIndexCheckpointsTest` 16). 6 suites, 69 cases, none
   failed or ignored.
+
+## Group 2, slice S5: the job, reuse or fail (U7.R13, U7.R14, U7.R16 to U7.R18, the job of U7.R30, the rollback of U7.R31 at the worker)
+
+Author's task run `650f7851`, 2026-12-05. Before the slice, in commits of their own: the merge of the campaign's
+line (`2273261ef`, no conflict; it brings unit G1's start gates and the specification's amendments B3 to B6) and the
+form of `requireSearchIndex` after G1 (`cf34cd081`). The slice is `6b15b40b1` and the commit that holds this
+section. With it group 2 is whole: a job that a start queued takes the published decisions and no longer asks the
+annotation model for them. Runs: at the end of this section.
+
+### Before the slice: the gate of the vector index after unit G1 (`cf34cd081`)
+
+- `PostgresLifecycle.indexAndSize(c,index,table,size)` is G1's lookup in the start's own schema with the function
+  that measures the table as a parameter; `indexAndHeap` is that with `pg_relation_size`, and `requireSearchIndex`
+  asks with `pg_table_size`. The gate is asked a second time immediately before the statement that builds the index.
+- **No lock is added** (G1's form for migration 038, not the one for 017). Observed with the statements of the
+  migration files in psql on a cluster of the author's (PostgreSQL 18.7; `probe-locks.sh`, `probe-locks.out`): the
+  gate's read of the size leaves no lock; `002.sql:12` (`CREATE INDEX IF NOT EXISTS ch_search_fts`, which every start
+  runs) takes `ShareLock` on `ch_search_chunks`; `028_generation_lineage.sql:63` (`ALTER TABLE … ADD COLUMN IF NOT
+  EXISTS ordinal`) takes `AccessExclusiveLock`; both are held to the end of the start's first transaction, where the
+  build is. A `DROP INDEX CONCURRENTLY` beside a holder of that `ShareLock` waits (`ShareUpdateExclusiveLock`, not
+  granted) and completes after the holder's commit.
+- `pg_table_size` of a table without a row is one page (8,192 bytes: the index of its TOAST relation), where
+  `pg_relation_size` is 0. So a start with a bound of 0 refuses an empty table that has no index: a case that wants
+  a fresh schema to build gives a bound of at least a page.
+- Cases, in `EmbeddingSpaceStartPostgresTest`, each seen to fail before the correction: G1's two of a search path of
+  two archives (`Fixtures.ownSchema`), and one by the order of locks (the case holds `ch_jobs`, the start waits in
+  migration 001, the case drops the index and lets go).
+- A stated behaviour changes: a table that grows across the bound between the two asks is refused at the second.
+  U7.R7's sentence "the start reads" is the coordinator's to amend.
+
+### What was built, and where
+
+- **The worker** (`main/.../Models.scala`). `indexWindows` reads `archive.publishedContent(claim)` once an attempt,
+  after the first progress report and before the first window (the unit `publishedContent`), and gives each window's
+  flag to `Windows.decision(key,window,state,index,published)`. `Windows.decided` is the read of a decision (the unit
+  `windowDecision`): `Accepted` and `Reused` are decoded, `Undecided` runs the annotation, and `Unmatched(compared)`
+  logs U7.R13's line (`window decision unmatched jobId=… fence=… windowOrdinal=… totalWindows=… publishedGeneration=…
+  governingVersion=… stored=… verified=… contentKey=…`, level warn) and fails the window through the existing
+  `failed(…,"annotation",0)`: stage Annotation, no reservation, no request. `Windows.work` is now the read of an
+  embedding part alone (`windowWork`); `checkpointed` is the checkpoint write that `accepted` and `decision` share.
+- **The value's function** (`main/.../IndexCheckpoints.scala`): `PublishedContent.covers(window)`, whether a window
+  is of published content. `UnmatchedDecision.code` is `annotation-decision-unmatched`; the enums `Held` and
+  `Matched` carry the words of the line (`word`).
+- **`FailureRecord.terminal`** holds for the code, so both stores fail the job at once.
+- The port's paragraph on failures says that accepted work is found again "by `windowWork` and `windowDecision`".
+- **`StoredVector.parameterType` is removed**, as ruled for the end of S5: no statement reads it. The object's
+  comment says that the type of a parameter's cast is no value of it. U7.R29's sentence is the coordinator's to
+  amend.
+
+Test tree:
+
+- **`test/.../EmbeddingSpaceJobTest.scala`** (new): `EmbeddingSpaceJobCases` (`Lane`, a worker of a store's process
+  that keeps the first message of every window that the annotation model was asked for, the embedding requests, the
+  worker's lines, and for each window the claim and the flag that the worker gave the read; `failedUnmatched`, the
+  job's record and its three lines in their order); `EmbeddingSpaceJobContract` (8 cases, memory and PostgreSQL,
+  with `EmbeddingSpaceJobDummyTest` in `scripts/fast-suites.txt`); `EmbeddingSpaceJobTest`, the contract on
+  PostgreSQL and 5 cases by SQL (N8 and N21, N20, N10 three times).
+- One case or more in each of `WindowReuseTest` (U7.R31 at the worker, twice), `ReindexCohortTest` (N11),
+  `EmbeddingPartRetirementContract` (N12; the case of S3 goes on to the jobs that take the kept decisions),
+  `EmbeddingPartRetirementTest` (the two refusals of an embedding key with a second space registered),
+  `VectorRetentionTest` (U7.R16, U7.R17), `IncrementalPublicationDifferentialTest` (U7.R16, with another number of
+  dimensions), `FailureRecordTest`, `EmbeddingIdentityStartTest` (no annotation request).
+- **The doubles of D10**: the 18 that override `windowWork` in `TransientRecordTest`, `TransientPublicationTest`,
+  `ProviderHoldTest` and `PoolWiringTest` have `publishedContent` and `windowDecision` with the same body.
+  `StoreFailureTest`: the list of an attempt's units is `…,Progress,PublishedContent,WindowDecision,
+  ReserveAnnotation,CheckpointWrite,WindowWork,…`, and the four places that refused `WindowWork` as the worker's
+  first read of a window refuse `WindowDecision` (and, in the list of the bounded repeats, `PublishedContent`).
+
+### What differs from the plan, and from the specification's letter
+
+1. **`publishedContent` is read after the attempt's first progress report**, not as the first unit of phase W:
+   a store's failure there leaves what a failure of the first window's read left before the slice (the progress
+   committed, no stage). The doubles of D10 rest on it.
+2. **A refused `windowWork` is now the read of an embedding part**, and its failure is of the stage Embedding. So
+   `StoreFailureTest` could not keep `WindowWork -> None` in its list of bounded repeats: the entry became
+   `WindowDecision -> None` and `PublishedContent -> None`. No expected value changed. D10's "no assertion changes"
+   holds for the values and not for which operation is refused.
+3. **`Windows.work` keeps a case for `WindowWork.Reused`**, which no store answers for an embedding part. It decodes
+   as before; the count of reused decisions is `decided`'s.
+4. **The line's level is warn**, and it is one line more than the two that D14 names: all three appear, in the
+   order unmatched, `window failed`, `job failed`. The `window failed` line says `reason=unknown`, as it does for
+   every failure that `failureDetails` does not name; that function was not touched.
+5. **The cases of N1, N2 and N6 at the job** write the stored row through the port under a key made for another
+   input, or with another profile id in its hash, and publish with `storePublication`: no SQL was needed for
+   them. N8, N10, N20 and N21 are by SQL, PostgreSQL only (D11).
+6. **N29's rebuild half** (a rebuild's member had decided a published window again) has no case of its own at the
+   job: the owner's retry is the case. The two states differ in the row of `ch_reindex_members` for the run that the
+   start ended, which neither the retargeting's statement nor the read of a run that a job continues reads (the
+   reads ask that table for the claim's own run alone).
+7. **U7.R14's "the chain of a session that changed twice"** and U7.R30's cases of two links and of a return are
+   S7's, as the plan has them.
+8. **U7.R16's case with other dimensions** (`IncrementalPublicationDifferentialTest`) starts a process of 4
+   dimensions on the suite's database and takes back what it registered and built (the owners' targets, the
+   registry, the index `ch_search_hnsw_d4`).
+9. **Every attempt of every job has one unit more**, `publishedContent`, also where one embedding space is
+   registered: U7.R13 has every job read its source's publication. It writes nothing (U7.R31's claim is of rows).
+   What it costs an attempt was not measured (U7.R26 is open).
+10. **Two existing assertions changed** (D3). `FailureRecordTest`, "the terminal codes are…": the list of the codes
+    for which `FailureRecord.terminal` holds was the three of the annotation ledger and the budget's, and has
+    `annotation-decision-unmatched` as a fifth (U7.R13: the code is terminal). `StoreFailureTest`: point 2 above
+    (U7.R11 as amended by B1: the worker reads a decision by the decision's read).
+
+### What the next slice must know
+
+- **A worker of a process**: `new EmbeddingSpaceJobCases.Lane(store,label)`; `once()` and `drained()` answer what
+  the models were asked; `published(job)` the flags; `claim(job)` the claim; `lines(job)` the log.
+- **A job that failed `annotation-decision-unmatched`** for S6's cases of a waiting session (N16): the second case
+  of `EmbeddingSpaceJobContract` makes nine, each by a few lines (its local `scene` and `later` show how: a session
+  whose published run holds, at its one window, a decision for another input, a reference, or nothing). The owner
+  reads the failure in the status read (`SessionReads.statuses`: the code and the stage), which that case asserts.
+- **A double that fails or observes the worker's first read of a window** overrides three members with one body:
+  `publishedContent` (the first that the worker calls), `windowDecision`, and `windowWork` (now the read of an
+  embedding part, inside the stage Embedding).
+- **A session embedded again** (S6's `embedded`): the first case of the contract.
+- **`MemorySearch` still takes its space from the first configuration** (S3's note): S6's.
+- The memory model needed no change in S5: its `fail` asks `FailureRecord`, and its two reads are S4's.
+
+### Open
+
+- U7.R26, the measurement (D16).
+- The specification's sentences that this section names for the coordinator: U7.R7 ("the start reads": twice),
+  U7.R29 (the type of a parameter's cast is no member of `StoredVector`).
+- `test.sh clickhouse` was not run: the slice changes no file of that store; its legs of `StoreFailureContract`
+  and `WindowReuseContract` compile the changed contract files and define no case that the slice touches (their
+  cases need publications). Group 3 runs it.
+- The difference between the stores that S4 found (for a generation without a lineage PostgreSQL ranks first what
+  the published run accepted, the memory model does not) is not met by a case of this slice: none has two
+  candidates of one content hash under a generation without a lineage.
+
+### Runs
+
+Each by `sbt testOnly` on one PostgreSQL cluster that the run made and removed, inside `nix develop .#chronicle`;
+outputs in the author's scratch directory (`/tmp/em-u7-s5.awb5Ah`).
+
+- After the merge (`2273261ef`): the gates' and the start's suites and S4's six (`EmbeddingSpaceStartPostgresTest`,
+  `EmbeddingSpaceStartDummyTest`, `EpochSchemaTest`, `EmbeddingPartRetirementTest`, `NativeResourcesTest`,
+  `EmbeddingIdentityStartTest`, the legs of `PublishedDecisionContract`, `WindowReuseContract` and
+  `IndexCheckpointsContract`). 12 suites, 169 cases, none failed.
+- The gate. Before the correction `EmbeddingSpaceStartPostgresTest`: 26 cases, 3 failed, the three new ones (built
+  inline; refused at the first ask; built inline). After it, with `EpochSchemaTest`, `EmbeddingPartRetirementTest`,
+  `EmbeddingIdentityStartTest`, `EmbeddingSpaceStartDummyTest` and `NativeResourcesTest`: 6 suites, 103 cases, none
+  failed.
+- The slice's new suite on the tree before the worker's change (the port's members, the code and the terminal rule in
+  place, `Models.scala` as S4 left it): `EmbeddingSpaceJobDummyTest` 8 of 8 and `EmbeddingSpaceJobTest` 13 of 13
+  failed. In every case that forbids a request the annotation model had been asked for every window and the jobs had
+  completed; the two cases that forbid none (another epoch, N7) failed where the worker had said nothing of a window.
+  N11 and N12 describe what the tree before the slice does as well and were not seen to fail; nor was U7.R31's case
+  at the worker, which must hold before and after.
+- With the worker's change, in three runs: the new suite's two legs, the six suites that the slice extends
+  (`ReindexCohortTest`, both legs of `EmbeddingPartRetirementContract`, `IncrementalPublicationDifferentialTest`,
+  `VectorRetentionTest`, `WindowReuseTest` and its memory leg, `FailureRecordTest`), `EmbeddingIdentityStartTest`,
+  the suites of D10's doubles and lists (both legs of `StoreFailureContract`, `TransientRecordContract` and
+  `ProviderHoldContract`, `TransientPublicationTest`, `PoolWiringTest`) and the legs of `PublishedDecisionContract`
+  and `IndexCheckpointsContract`: 23 suites. Two cases failed in the second run and passed after a correction of the
+  case: the expected format label of a root in the new case of `IncrementalPublicationDifferentialTest` (the case
+  was wrong), and `FailureRecordTest`'s list of the terminal codes (point 10 above).
+- Three mutations by hand in one run, then reverted: `covers` with `<=` (M16), `terminal` without the code (M18),
+  and on PostgreSQL `publicationParent` without its condition on the profile (M20). 16 of 65 cases failed in the
+  five suites that were run: in the memory leg the two cases that the first two must fail; in the PostgreSQL leg ten;
+  `FailureRecordTest`'s two; the case of U7.R16 in `VectorRetentionTest` and in
+  `IncrementalPublicationDifferentialTest`.
