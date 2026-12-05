@@ -62,7 +62,7 @@ object ClickHouseUnitMeasurements:
       Resource.fromAutoCloseable(IO(new FaultProxy(store.database.server.uri))).use { proxy =>
         val config = ClickHouseLeg.config(store.database)
         val engine = ClickHouseEngine.resource(config.copy(endpoint = config.endpoint.copy(uri = proxy.uri)))
-        def storage(engine: ClickHouseEngine): ClickHouseStorage = new ClickHouseStorage(engine,files.lease,ClickHouseStorage.index(deployment.config),Clock.systemUTC())
+        def storage(engine: ClickHouseEngine): ClickHouseStorage = new ClickHouseStorage(engine,files.lease,ClickHouseStorage.index(deployment.config,None),Clock.systemUTC())
         def measure[A](unit: String,call: IO[A]): IO[(String,List[String],Long)] = for
           before <- IO(proxy.calls.size)
           started <- IO.monotonic
