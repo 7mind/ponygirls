@@ -132,7 +132,7 @@ abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
       for
         before <- store.observe()
         _ <- IO(assertEquals(before.binding,None))
-        _ <- refused("migration-required",Main.startup(fixture.config,true,None,files,raced,new Accounts(fixture.metadata,fixture.auth),fixture.artifacts,fixture.search))
+        _ <- refused("migration-required",Main.startup(fixture.config,true,None,files,raced,new Accounts(fixture.metadata,fixture.auth),fixture.artifacts,fixture.search,new SearchEmbedding(None,None)))
         after <- store.observe()
         _ <- IO(assertEquals(after.binding,Some(other)))
       yield ()

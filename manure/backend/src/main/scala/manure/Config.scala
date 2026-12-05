@@ -4,6 +4,7 @@ import io.circe.{Json, HCursor}
 import java.net.{InetAddress, URI}
 import java.nio.file.{Files, Path}
 import ponygirls.auth.IndexingPolicy
+import ponygirls.retrieval.{EmbeddingManifest, EmbeddingSpace, EmbeddingTransport, JsonHttp}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
@@ -39,10 +40,41 @@ final case class Network(cidr: String):
       }
     catch case _: Exception => false
 
-final case class EmbeddingSettings(endpoint: ponygirls.retrieval.EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration):
+/** How the service knows what its embedding service serves. The `embedding` block of the configuration says which of
+  * the two it is, and one never stands in for the other. */
+enum EmbeddingIdentity:
+  /** The configuration states the embedding space: nothing is asked of the service and no answer is checked. */
+  case Declared(space: EmbeddingSpace)
+  /** The service publishes its manifest at `manifestUrl` and stamps its answers
+    * ([[ponygirls.retrieval.HttpEmbeddingService.reported]]). */
+  case Reported(manifestUrl: String)
+object EmbeddingIdentity:
+  /** The key of a reported identity. */
+  val ManifestKey = "manifestUrl"
+  /** The keys of a declared identity: the members of the embedding space, which the block states all or none of. */
+  val DeclaredKeys: Vector[String] = Vector("model","revision","dimensions","sendDimensions","queryPrefix","documentPrefix","normalization")
+  /** The code of a block that states both kinds of identity or neither, and what a failed command says of it: the
+    * keys, never a value. */
+  val Refused = "embedding-identity"
+  val RefusedMessage: String = s"embedding: state either $ManifestKey (the service reports its identity) or " +
+    s"${DeclaredKeys.init.mkString(", ")} and ${DeclaredKeys.last} (the configuration declares it), never both and never neither"
+
+/** The `embedding` block: how the embedding operation is reached and bounded (`transport`), which kind of identity the
+  * service has, the admission bounds of the client and the settings of the indexing worker. */
+final case class EmbeddingSettings(transport: EmbeddingTransport,identity: EmbeddingIdentity,maxConcurrent: Int,maxQueued: Int,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration):
+  /** What is checked where the configuration is read. A declared identity: the endpoint it makes with the transport,
+    * and the bounds of a manifest ([[ponygirls.retrieval.EmbeddingManifest.validate]]), within which a declared space
+    * is as a reported one. A reported identity: the transport, and that the manifest's address is a full HTTP URL;
+    * what its manifest states is checked by the same rules when a start has learned it. */
   def validate(): Unit =
-    endpoint.validate()
-    Require(maxConcurrent > 0 && maxQueued >= 0 && batchSize > 0 && batchSize <= endpoint.maxBatch && leaseSeconds >= 3 && leaseSeconds <= 3600 && pollInterval > Duration.Zero, "bad-envelope")
+    identity match
+      case EmbeddingIdentity.Declared(space) =>
+        transport.endpoint(space).validate()
+        EmbeddingManifest(space,None).validate()
+      case EmbeddingIdentity.Reported(manifestUrl) =>
+        transport.validate()
+        JsonHttp.operationUri(manifestUrl)
+    Require(maxConcurrent > 0 && maxQueued >= 0 && batchSize > 0 && batchSize <= transport.maxBatch && leaseSeconds >= 3 && leaseSeconds <= 3600 && pollInterval > Duration.Zero, "bad-envelope")
 
 final case class AccountSignupConfig(enabled: Boolean, requireApproval: Boolean, maxUsers: Int)
 final case class AccountEnrollmentConfig(enabled: Boolean, ttlSeconds: Long)
@@ -169,10 +201,16 @@ object Config:
     val pool = JdbcPoolSizing.partitioned(database.limits,poolKey("requestConnections"),poolKey("backgroundConnections"),0).getOrElse(throw DomainError("bad-envelope"))
     val embedding = c.get[Option[Json]]("embedding").getOrElse(throw DomainError("bad-envelope")).map { value =>
       val e = value.hcursor
-      val endpoint = ponygirls.retrieval.EmbeddingEndpoint(field(e,"operationUrl"),field(e,"model"),field(e,"revision"),field(e,"dimensions"),
-        field(e,"sendDimensions"),field(e,"documentPrefix"),field(e,"queryPrefix"),field(e,"normalization"),field(e,"credentialFile"),
-        field[Long](e,"deadlineMs").millis,field(e,"maxResponseBytes"),field(e,"maxBatch"),field(e,"maxInputBytes"),field(e,"maxRequestBytes"))
-      EmbeddingSettings(endpoint,field(e,"maxConcurrent"),field(e,"maxQueued"),field(e,"batchSize"),field(e,"leaseSeconds"),field[Long](e,"pollIntervalMs").millis)
+      // A key is stated when the block holds it with a value: absent and null are the same, as for `embedding` itself.
+      def stated(key: String): Boolean = e.downField(key).focus.exists(!_.isNull)
+      val identity = (stated(EmbeddingIdentity.ManifestKey),EmbeddingIdentity.DeclaredKeys.exists(stated)) match
+        case (true,false) => EmbeddingIdentity.Reported(field(e,EmbeddingIdentity.ManifestKey))
+        case (false,true) => EmbeddingIdentity.Declared(EmbeddingSpace(field(e,"model"),field(e,"revision"),field(e,"dimensions"),
+          field(e,"sendDimensions"),field(e,"queryPrefix"),field(e,"documentPrefix"),field(e,"normalization")))
+        case _ => throw DomainError(EmbeddingIdentity.Refused)
+      val transport = EmbeddingTransport(field(e,"operationUrl"),field(e,"credentialFile"),field[Long](e,"deadlineMs").millis,
+        field(e,"maxResponseBytes"),field(e,"maxBatch"),field(e,"maxInputBytes"),field(e,"maxRequestBytes"))
+      EmbeddingSettings(transport,identity,field(e,"maxConcurrent"),field(e,"maxQueued"),field(e,"batchSize"),field(e,"leaseSeconds"),field[Long](e,"pollIntervalMs").millis)
     }
     val apiOrigin = ApiOrigin.parse(field(c,"api_origin"))
     val indexingPolicy = IndexingPolicy.decode(c).getOrElse(throw DomainError("bad-envelope"))

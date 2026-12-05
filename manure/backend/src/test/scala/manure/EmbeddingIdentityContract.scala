@@ -1,0 +1,472 @@
+package manure
+
+import cats.effect.{IO,Ref,Resource}
+import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
+import java.nio.file.Files
+import manure.{api => wire}
+import munit.FunSuite
+import ponygirls.retrieval.*
+import ponygirls.runtime.JdbcDatabase
+import scala.concurrent.duration.*
+
+/** The embedding identity of the started service, on either store: `Main.resources`' start on PostgreSQL (the
+  * production graph, with the interval of the binding's watch and the sink of the lines given by the case), the same
+  * services and `Main.startup` over one `MemoryStore` in memory, against a controlled embedding service on the
+  * loopback interface ([[ControlledEmbedding]]). Behaviour, not relevance: every text has the same vector.
+  *
+  * A case reads what a reader of the service is given (search pages, their hits' embedding space and publication),
+  * what the embedding service was asked, the lines the start and the binding wrote, the binding's state and the
+  * store's ledger of manifests.
+  */
+abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
+  protected val keyword = "identityneedle"
+  /** The interval at which the cases' bindings ask their service, where production has 30 s
+    * (`EmbeddingIdentityConfigSuite` holds the production values), and the bound of one such question. */
+  protected val quick: SearchEmbedding.Watch = SearchEmbedding.Watch(100.millis,5.seconds)
+  /** A watch that does not ask by itself within a case: what a binding then learns, it learns from a refused answer. */
+  protected val idle: SearchEmbedding.Watch = SearchEmbedding.Watch(1.hour,5.seconds)
+  private val pollPause = 50.millis
+  /** How long a case waits for something the service does by itself (the watch's next question, a job whose back-off
+    * of two seconds has passed): 15 s. */
+  private val polls = 300
+  private val modes = List(wire.SearchMode.Lexical,wire.SearchMode.Semantic,wire.SearchMode.Hybrid)
+  private val vectorModes = List(wire.SearchMode.Semantic,wire.SearchMode.Hybrid)
+
+  /** A manifest of the controlled model: its revision and its dimensions are what the cases change. */
+  protected def manifest(revision: String,dimensions: Int): EmbeddingManifest =
+    EmbeddingManifest(EmbeddingSpace("controlled-identity",revision,dimensions,false,"query:","doc:","cosine"),
+      Some(ManifestDetails("Controlled identity","0"*64,"fixture runtime","float32","mean",512,4,List(3,2))))
+
+  /** A deployment, the two managers, and what its starts and bindings wrote since a case last read it. */
+  protected final class Scene(val deployment: Deployment,credential: String,written: Ref[IO,Vector[String]]):
+    val config: Config = deployment.config
+    private val auth = new Auth(config.users)
+    val producer: Identity = auth.authenticate(deployment.ownerToken).get
+    val reader: Identity = auth.authenticate(deployment.otherToken).get
+    private def block(service: ControlledEmbedding,identity: EmbeddingIdentity): Config = config.copy(embedding=Some(EmbeddingSettings(
+      EmbeddingTransport(service.operationUrl,credential,5.seconds,4096,16,1024,4096),identity,1,0,16,30,1.second)))
+    /** The configuration whose embedding service reports its identity at `manifestUrl`. */
+    def reportedAt(service: ControlledEmbedding,manifestUrl: String): Config = block(service,EmbeddingIdentity.Reported(manifestUrl))
+    def reported(service: ControlledEmbedding): Config = reportedAt(service,service.manifestUrl)
+    /** The configuration that declares `space` for the embedding operation of `service`. */
+    def declared(service: ControlledEmbedding,space: EmbeddingSpace): Config = block(service,EmbeddingIdentity.Declared(space))
+    def start(config: Config,watch: SearchEmbedding.Watch): Resource[IO,Started] = deployment.watching(config,watch,line => written.update(_ :+ line))
+    /** The lines written since the last call, in their order. */
+    def lines: IO[Vector[String]] = written.getAndSet(Vector.empty)
+    def upload(s: Started,suffix: String): IO[Artifact] =
+      s.artifacts.init(producer,InitUpload(s"$keyword $suffix",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
+        .flatMap(draft => s.artifacts.finish(producer,draft.artifact.id))
+    def search(s: Started,mode: wire.SearchMode): IO[wire.SearchPage] =
+      s.search.query(reader,wire.SearchQuery(keyword,mode,wire.SearchFilter(None,None,None,Nil,None,None),20,None),config.apiOrigin)
+    /** Runs the indexing worker until nothing is due; how many jobs it worked. */
+    def drain(s: Started): IO[Int] = s.worker.once().flatMap(worked => if worked then drain(s).map(_ + 1) else IO.pure(0))
+    def state(s: Started): IO[Option[IdentityState]] = s.embedding.binding.traverse(_.state)
+    def adoptions: IO[List[(EmbeddingManifest,ManifestSource)]] = deployment.store.manifests.map(_.map(adopted => (adopted.manifest,adopted.source)))
+
+  protected def scene(body: Scene => IO[Unit]): Unit = leg.deployment.use { deployment => for
+    credential <- IO.blocking(Files.writeString(deployment.config.dataDir.getParent.resolve("embedding-credential"),""))
+    written <- Ref.of[IO,Vector[String]](Vector.empty)
+    _ <- body(new Scene(deployment,credential.toString,written))
+  yield () }.unsafeRunSync()
+
+  protected def eventually(what: String)(check: IO[Boolean]): IO[Unit] =
+    def poll(left: Int): IO[Unit] = check.flatMap { happened =>
+      if happened then IO.unit else if left == 0 then IO(fail(what + ": not within the bound of the wait")) else IO.sleep(pollPause) *> poll(left-1)
+    }
+    poll(polls)
+  protected def line(event: ManifestEvent): String = "manure " + event.line
+  private val embeddedAgain = "manure " + SearchEmbedding.EmbeddedAgain
+  /** The hits of `page` are the artifacts `ids`, each found under the embedding space `space` (none for a lexical
+    * page), and `pending` sources are still to be embedded. */
+  protected def expect(page: wire.SearchPage,ids: Set[String],space: Option[String],pending: Long): Unit =
+    assertEquals(page.hits.map(_.artifact.artifactId).toSet,ids)
+    assertEquals(page.total,ids.size.toLong)
+    assertEquals(page.hits.map(_.embeddingSpace).toSet,if ids.isEmpty then Set.empty else Set(space))
+    assertEquals(page.pending,pending)
+  protected def unavailable(result: Either[Throwable,wire.SearchPage]): Unit =
+    assertEquals(result.left.toOption.collect { case error: DomainError => (error.code,error.reason) },Some(("search-unavailable",Some(UnavailableReason.EmbeddingFailed))))
+  protected def refusal(result: Either[Throwable,Unit]): Option[String] = result.left.toOption.map(error => Main.failureLine(error)._2)
+  private def failed(stage: String,code: String): Option[String] = Some(s"""manure failure stage=$stage code=$code error=RetrievalError message="$code"""")
+
+  test("a first start with a reported identity adopts the manifest its service reports and embeds everything stored; a second start keeps it, queues no job and computes no vector") { scene { sc =>
+    val first = manifest("v1",3)
+    ControlledEmbedding.serving(first).use { service => val config = sc.reported(service); for
+      // Stored while the service had no embedding service at all.
+      stored <- sc.start(sc.config,quick).use(s => List("one","two").traverse(sc.upload(s,_)).map(_.map(_.id).toSet))
+      nothing <- (sc.lines,service.asked).tupled
+      _ <- IO(assertEquals(nothing,(Vector.empty,0)))
+      before <- IO.realTimeInstant
+      all <- sc.start(config,quick).use { s => for
+        lines <- sc.lines
+        after <- IO.realTimeInstant
+        adopted <- sc.deployment.store.manifests
+        state <- sc.state(s)
+        _ <- IO {
+          assertEquals(lines,Vector(line(ManifestEvent.Adopted(None,first))))
+          assertEquals(adopted.map(a => (a.manifest,a.source)),List((first,ManifestSource.Reported)))
+          assert(adopted.forall(a => !a.adoptedAt.isBefore(before.minusMillis(1)) && !a.adoptedAt.isAfter(after)),adopted.map(_.adoptedAt))
+          assertEquals(s.embedding.binding.map(bound => (bound.manifest,bound.source)),Some((first,ManifestSource.Reported)))
+          assert(state.exists(_.isInstanceOf[IdentityState.Verified]),state)
+          assertEquals(s.search.modes,modes)
+        }
+        // The projection at start queued what was stored: nothing of it is embedded yet.
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,Set.empty,Some(first.id),2L)))
+        _ <- sc.drain(s).map(assertEquals(_,2))
+        later <- sc.upload(s,"three")
+        _ <- sc.drain(s).map(assertEquals(_,1))
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,stored + later.id,Some(first.id),0L)))
+        _ <- sc.search(s,wire.SearchMode.Lexical).map(expect(_,stored + later.id,None,0L))
+        _ <- service.documents.map(texts => assertEquals(texts.sorted,Vector("one","three","two").map(suffix => s"$keyword $suffix")))
+      yield stored + later.id }
+      embedded <- service.documents
+      _ <- sc.start(config,quick).use { s => for
+        lines <- sc.lines
+        _ <- IO(assertEquals(lines,Vector(line(ManifestEvent.Kept(first.id)))))
+        _ <- sc.drain(s).map(assertEquals(_,0))
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,all,Some(first.id),0L)))
+        _ <- service.documents.map(assertEquals(_,embedded))
+        _ <- sc.adoptions.map(assertEquals(_,List((first,ManifestSource.Reported))))
+      yield () }
+    yield () }
+  }}
+
+  test("a start after the service's manifest changed, by its revision and then by its dimensions, adopts it: every source is embedded again, and until then semantic and hybrid answers hold what is embedded again and count the rest as pending") { scene { sc =>
+    val first = manifest("v1",3)
+    /** A start that finds `replaced` saved and `next` reported, over the two artifacts `ids`. */
+    def switched(config: Config,service: ControlledEmbedding,ids: Set[String],replaced: EmbeddingManifest,next: EmbeddingManifest): IO[Unit] = for
+      embedded <- service.documents.map(_.size)
+      _ <- sc.lines
+      _ <- sc.start(config,quick).use { s => for
+        lines <- sc.lines
+        _ <- IO(assertEquals(lines,Vector(line(ManifestEvent.Adopted(Some(replaced.id),next)),embeddedAgain)))
+        // Nothing is embedded under the adopted manifest yet, and no hit of the earlier profile is given.
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,Set.empty,Some(next.id),2L)))
+        _ <- sc.search(s,wire.SearchMode.Lexical).map(expect(_,ids,None,0L))
+        _ <- s.worker.once().map(assert(_))
+        halfway <- vectorModes.traverse(mode => sc.search(s,mode))
+        _ <- IO(halfway.foreach { page =>
+          assertEquals((page.hits.size,page.pending),(1,1L))
+          assert(page.hits.forall(hit => ids(hit.artifact.artifactId) && hit.embeddingSpace.contains(next.id)),page.hits)
+        })
+        _ <- sc.drain(s).map(assertEquals(_,1))
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,ids,Some(next.id),0L)))
+        _ <- service.documents.map(texts => assertEquals(texts.size,embedded+2))
+      yield () }
+    yield ()
+    ControlledEmbedding.serving(first).use { service => val config = sc.reported(service); for
+      ids <- sc.start(config,quick).use(s => List("one","two").traverse(sc.upload(s,_)).map(_.map(_.id).toSet).flatTap(_ => sc.drain(s).map(assertEquals(_,2))))
+      revised = manifest("v2",3)
+      _ <- service.serve(revised) *> switched(config,service,ids,first,revised)
+      _ <- sc.adoptions.map(assertEquals(_,List(revised,first).map((_,ManifestSource.Reported))))
+      shorter = manifest("v2",2)
+      _ <- service.serve(shorter) *> switched(config,service,ids,revised,shorter)
+      _ <- sc.adoptions.map(assertEquals(_,List(shorter,revised,first).map((_,ManifestSource.Reported))))
+    yield () }
+  }}
+
+  test("a deployment that declared its identity switches to a service that reports the same seven values: nothing is embedded again; unreachable at that start, the saved manifest stays bound unverified until the service answers") { scene { sc =>
+    val same = manifest("v1",3)
+    val saved = EmbeddingManifest(same.space,None)
+    (ControlledEmbedding.serving(same),ControlledEmbedding.unreachable).tupled.use { (service,absent) => for
+      ids <- sc.start(sc.declared(service,same.space),quick).use { s => for
+        lines <- sc.lines
+        ids <- List("one","two").traverse(sc.upload(s,_)).map(_.map(_.id).toSet)
+        _ <- sc.drain(s).map(assertEquals(_,2))
+        state <- sc.state(s)
+        _ <- IO {
+          assertEquals(lines,Vector(line(ManifestEvent.Adopted(None,saved))))
+          assertEquals((s.embedding.binding.map(bound => (bound.manifest,bound.source)),state),(Some((saved,ManifestSource.Declared)),Some(IdentityState.Declared)))
+        }
+      yield ids }
+      embedded <- service.documents
+      // A declared identity is asked nothing.
+      _ <- service.asked.map(assertEquals(_,0))
+      _ <- sc.adoptions.map(assertEquals(_,List((saved,ManifestSource.Declared))))
+      _ <- sc.start(sc.reported(service),quick).use { s => for
+        lines <- sc.lines
+        state <- sc.state(s)
+        _ <- IO {
+          assertEquals(lines,Vector(line(ManifestEvent.Kept(same.id))))
+          assertEquals(s.embedding.binding.map(bound => (bound.manifest,bound.source)),Some((same,ManifestSource.Reported)))
+          assert(state.exists(_.isInstanceOf[IdentityState.Verified]),state)
+        }
+        _ <- sc.drain(s).map(assertEquals(_,0))
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,ids,Some(same.id),0L)))
+        _ <- service.documents.map(assertEquals(_,embedded))
+      yield () }
+      // Nothing is written for a manifest that is kept: the record is still the declared one.
+      _ <- sc.adoptions.map(assertEquals(_,List((saved,ManifestSource.Declared))))
+      _ <- sc.start(sc.reported(absent),quick).use { s => for
+        lines <- sc.lines
+        state <- sc.state(s)
+        _ <- IO {
+          assertEquals(lines,Vector(line(ManifestEvent.Unverified(same.id,"model-transport"))))
+          assertEquals(s.embedding.binding.map(bound => (bound.manifest,bound.source)),Some((saved,ManifestSource.Reported)))
+          assert(state.exists(_.isInstanceOf[IdentityState.Unverified]),state)
+        }
+        // No job was superseded or queued: nothing is due, and what is published is found once the service answers.
+        _ <- sc.drain(s).map(assertEquals(_,0))
+        _ <- sc.search(s,wire.SearchMode.Lexical).map(expect(_,ids,None,0L))
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).attempt.map(unavailable))
+        _ <- absent.serve(same)
+        _ <- eventually("the binding verifies its manifest once the service answers")(sc.state(s).map(_.exists(_.isInstanceOf[IdentityState.Verified])))
+        _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Restored(same.id)))))
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,ids,Some(same.id),0L)))
+        _ <- sc.drain(s).map(assertEquals(_,0))
+        _ <- absent.documents.map(assertEquals(_,Vector.empty))
+      yield () }
+      _ <- sc.adoptions.map(assertEquals(_,List((saved,ManifestSource.Declared))))
+    yield () }
+  }}
+
+  test("nothing saved and no answer: the start fails model-identity-unknown and the service does not come up, whether its embedding service cannot be reached or publishes no manifest; the next start, which is answered, adopts") { scene { sc =>
+    val first = manifest("v1",3)
+    ControlledEmbedding.unreachable.use { service => val config = sc.reported(service); for
+      unreached <- sc.start(config,quick).use(_ => IO.unit).attempt
+      _ <- IO(assertEquals(refusal(unreached),failed("embedding","model-identity-unknown")))
+      _ <- service.serve(first)
+      unpublished <- sc.start(sc.reportedAt(service,service.elsewhereUrl),quick).use(_ => IO.unit).attempt
+      _ <- IO(assertEquals(refusal(unpublished),failed("embedding","model-identity-unknown")))
+      nothing <- (sc.lines,sc.adoptions).tupled
+      _ <- IO(assertEquals(nothing,(Vector.empty,Nil)))
+      _ <- sc.start(config,quick).use(s => sc.search(s,wire.SearchMode.Semantic).map(expect(_,Set.empty,Some(first.id),0L)))
+      _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Adopted(None,first)))))
+    yield () }
+  }}
+
+  test("a start whose embedding service answers what is no manifest goes on with the saved one, unverified; a credential that cannot be read fails the start itself") { scene { sc =>
+    val first = manifest("v1",3)
+    ControlledEmbedding.serving(first).use { service => val config = sc.reported(service); for
+      id <- sc.start(config,quick).use(s => sc.upload(s,"one").map(_.id).flatTap(_ => sc.drain(s).map(assertEquals(_,1))))
+      embedded <- service.documents
+      _ <- sc.lines
+      _ <- sc.start(sc.reportedAt(service,service.elsewhereUrl),quick).use { s => for
+        lines <- sc.lines
+        state <- sc.state(s)
+        _ <- IO {
+          assertEquals(lines,Vector(line(ManifestEvent.Unverified(first.id,"model-identity"))))
+          assertEquals(s.embedding.binding.map(_.manifest),Some(first))
+          assert(state.exists(_.isInstanceOf[IdentityState.Unverified]),state)
+        }
+        // The embedding operation answers under the bound manifest: nothing is queued, and what is published is found.
+        _ <- sc.drain(s).map(assertEquals(_,0))
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,Set(id),Some(first.id),0L)))
+      yield () }
+      unreadable = config.copy(embedding=config.embedding.map(block => block.copy(transport=block.transport.copy(credentialFile=sc.config.dataDir.getParent.resolve("no-such-credential").toString))))
+      refused <- sc.start(unreadable,quick).use(_ => IO.unit).attempt
+      _ <- IO(assertEquals(refusal(refused),failed("embedding","config")))
+      _ <- service.documents.map(assertEquals(_,embedded))
+      _ <- sc.adoptions.map(assertEquals(_,List((first,ManifestSource.Reported))))
+    yield () }
+  }}
+
+  test("an answer of another model is refused by its stamp while a server runs: the query is unavailable, the binding learns of the other manifest at once and holds; a restart adopts it") { scene { sc =>
+    val first = manifest("v1",3)
+    val other = manifest("v2",3)
+    ControlledEmbedding.serving(first).use { service => val config = sc.reported(service); for
+      ids <- sc.start(config,idle).use { s => for
+        one <- sc.upload(s,"one")
+        _ <- sc.drain(s).map(assertEquals(_,1))
+        _ <- sc.lines
+        counted <- (service.queries,service.documents).tupled
+        _ <- service.serve(other)
+        // The binding has not asked again: the query reaches the service, whose answer carries the other stamp.
+        _ <- sc.search(s,wire.SearchMode.Semantic).attempt.map(unavailable)
+        _ <- service.queries.map(assertEquals(_,counted._1+1))
+        _ <- eventually("the binding learns of the other manifest from the refused answer")(sc.state(s).map {
+          case Some(IdentityState.Changed(reported,_)) => reported == other
+          case _ => false
+        })
+        _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Changed(first.id,other)))))
+        // Held: neither a query nor an indexing attempt reaches the service now.
+        two <- sc.upload(s,"two")
+        attempt <- s.worker.once().attempt
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).attempt.map(unavailable))
+        after <- (service.queries,service.documents).tupled
+        _ <- IO {
+          assertEquals(attempt.left.toOption.collect { case error: RetrievalError => error.code },Some("model-identity"))
+          assertEquals(after,(counted._1+1,counted._2))
+          assertEquals(s.embedding.binding.map(_.manifest),Some(first))
+        }
+        _ <- sc.search(s,wire.SearchMode.Lexical).map(expect(_,Set(one.id,two.id),None,0L))
+      yield Set(one.id,two.id) }
+      _ <- sc.adoptions.map(assertEquals(_,List((first,ManifestSource.Reported))))
+      _ <- sc.lines
+      _ <- sc.start(config,idle).use { s => for
+        lines <- sc.lines
+        _ <- IO(assertEquals(lines,Vector(line(ManifestEvent.Adopted(Some(first.id),other)),embeddedAgain)))
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,Set.empty,Some(other.id),2L)))
+        // The start queued a job for each under the adopted manifest, the returned one's among them.
+        _ <- sc.drain(s).map(assertEquals(_,2))
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,ids,Some(other.id),0L)))
+      yield () }
+      _ <- sc.adoptions.map(assertEquals(_,List(other,first).map((_,ManifestSource.Reported))))
+    yield () }
+  }}
+
+  test("while a server runs its embedding service reports another manifest: indexing attempts fail and are returned with their back-off, semantic and hybrid queries are unavailable, lexical ones answer, and what is published stays; when the service reports the bound manifest again, all of it works without a restart") { scene { sc =>
+    val first = manifest("v1",3)
+    val other = manifest("v1",2)
+    ControlledEmbedding.serving(first).use { service => val config = sc.reported(service); sc.start(config,quick).use { s => for
+      one <- sc.upload(s,"one")
+      _ <- sc.drain(s).map(assertEquals(_,1))
+      published <- vectorModes.traverse(mode => sc.search(s,mode).map(_.hits))
+      _ <- sc.lines
+      _ <- service.serve(other)
+      _ <- eventually("the binding's watch learns of the other manifest")(sc.state(s).map {
+        case Some(IdentityState.Changed(reported,_)) => reported == other
+        case _ => false
+      })
+      _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Changed(first.id,other)))))
+      counted <- (service.queries,service.documents).tupled
+      two <- sc.upload(s,"two")
+      attempt <- s.worker.once().attempt
+      // Returned with its back-off: not due again at once.
+      again <- s.worker.once()
+      _ <- vectorModes.traverse_(mode => sc.search(s,mode).attempt.map(unavailable))
+      held <- (service.queries,service.documents).tupled
+      _ <- IO {
+        assertEquals(attempt.left.toOption.collect { case error: RetrievalError => error.code },Some("model-identity"))
+        assert(!again)
+        assertEquals(held,counted)
+      }
+      _ <- sc.search(s,wire.SearchMode.Lexical).map(expect(_,Set(one.id,two.id),None,0L))
+      _ <- service.serve(first)
+      _ <- eventually("the binding's watch finds the bound manifest reported again")(sc.state(s).map(_.exists(_.isInstanceOf[IdentityState.Verified])))
+      _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Restored(first.id)))))
+      // The publication made before the hold is the one found: nothing embedded under the bound manifest was lost.
+      kept <- vectorModes.traverse(mode => sc.search(s,mode))
+      _ <- IO { assertEquals(kept.map(_.hits),published); assertEquals(kept.map(_.pending),List(1L,1L)) }
+      _ <- eventually("the job that was returned with its back-off is claimed again")(s.worker.once())
+      _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,Set(one.id,two.id),Some(first.id),0L)))
+      _ <- sc.adoptions.map(assertEquals(_,List((first,ManifestSource.Reported))))
+    yield () } }
+  }}
+
+  test("a declared identity goes through the same start: its adoption is recorded with its source, a start with the same declaration keeps it, and a changed declaration is adopted and everything embedded again") { scene { sc =>
+    val first = EmbeddingManifest(manifest("v1",3).space,None)
+    val second = EmbeddingManifest(manifest("v2",3).space,None)
+    ControlledEmbedding.serving(manifest("v1",3)).use { service => for
+      id <- sc.start(sc.declared(service,first.space),quick).use(s => sc.upload(s,"one").map(_.id).flatTap(_ => sc.drain(s).map(assertEquals(_,1))))
+      _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Adopted(None,first)))))
+      _ <- sc.start(sc.declared(service,first.space),quick).use(s => sc.drain(s).map(assertEquals(_,0)))
+      _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Kept(first.id)))))
+      _ <- sc.start(sc.declared(service,second.space),quick).use { s => for
+        lines <- sc.lines
+        state <- sc.state(s)
+        _ <- IO {
+          assertEquals(lines,Vector(line(ManifestEvent.Adopted(Some(first.id),second)),embeddedAgain))
+          assertEquals(state,Some(IdentityState.Declared))
+        }
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,Set.empty,Some(second.id),1L)))
+        _ <- sc.drain(s).map(assertEquals(_,1))
+        _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,Set(id),Some(second.id),0L)))
+      yield () }
+      _ <- sc.adoptions.map(assertEquals(_,List(second,first).map((_,ManifestSource.Declared))))
+      // Nothing was ever asked of the service about its identity.
+      _ <- service.asked.map(assertEquals(_,0))
+    yield () }
+  }}
+
+  test("migrate asks nothing of the embedding service and adopts nothing, before a first start and after it") { scene { sc =>
+    val first = manifest("v1",3)
+    ControlledEmbedding.serving(first).use { service => val config = sc.reported(service); for
+      _ <- sc.deployment.store.migrate(config,None)
+      before <- (service.asked,sc.adoptions,sc.lines).tupled
+      _ <- IO(assertEquals(before,(0,Nil,Vector.empty)))
+      id <- sc.start(config,idle).use(s => sc.upload(s,"one").map(_.id).flatTap(_ => sc.drain(s).map(assertEquals(_,1))))
+      asked <- service.asked
+      // The start asked, once: its binding's watch does not ask within the case.
+      _ <- IO(assertEquals(asked,1))
+      _ <- sc.deployment.store.migrate(config,None)
+      after <- (service.asked,sc.adoptions).tupled
+      _ <- IO(assertEquals(after,(asked,List((first,ManifestSource.Reported)))))
+      // The start after it finds what the one before it left: nothing is embedded again.
+      _ <- sc.lines
+      _ <- sc.start(config,idle).use(s => sc.drain(s).map(assertEquals(_,0)) *> sc.search(s,wire.SearchMode.Semantic).map(expect(_,Set(id),Some(first.id),0L)))
+      _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Kept(first.id)))))
+    yield () }
+  }}
+
+  test("a start that is refused for its payload root asks nothing of the embedding service and leaves the store as it was; so does one whose manifest is published at another origin than the embedding operation") { scene { sc =>
+    ControlledEmbedding.serving(manifest("v1",3)).use { service => for
+      elsewhere <- sc.start(sc.reportedAt(service,"http://127.0.0.1:1/manifest"),quick).use(_ => IO.unit).attempt
+      _ <- IO(assertEquals(refusal(elsewhere),failed("embedding","config")))
+      _ <- IO.blocking {
+        Files.writeString(sc.config.dataDir.resolve("manure.db"),"legacy SQLite preserved bytes")
+        Files.createDirectories(sc.config.dataDir.resolve("live/acknowledged"))
+        Files.writeString(sc.config.dataDir.resolve("live/acknowledged/file"),"acknowledged payload")
+      }
+      refused <- sc.start(sc.reported(service),quick).use(_ => IO.unit).attempt
+      untouched <- (service.asked,sc.deployment.store.pristine,sc.lines).tupled
+      _ <- IO {
+        assertEquals(refused.left.toOption.collect { case error: DomainError => error.code },Some("migration-required"))
+        assertEquals(untouched,(0,true,Vector.empty))
+      }
+    yield () }
+  }}
+
+final class EmbeddingIdentityMemorySuite extends EmbeddingIdentityContract(MemoryLeg)
+final class EmbeddingIdentityPostgresSuite extends EmbeddingIdentityContract(PostgresLeg):
+  /** The rows of the index that hold jobs, accepted vectors, publications and their chunks, as PostgreSQL sends them:
+    * equal exactly while none of them changed. */
+  private def indexed(config: Config,tables: List[String]): IO[List[(String,Vector[String])]] = JdbcDatabase.resource(config.database).use(_.transaction { c =>
+    tables.map(table => table -> Jdbc.rows(c,s"SELECT pg_catalog.record_send(t) FROM $table t")(r => SecretCodec.sha256(r.getBytes(1))).sorted)
+  })
+  private val published = List("pony_retrieval_generations","pony_retrieval_chunks","pony_retrieval_accepted")
+
+  // PostgreSQL only: the rows are read with SQL.
+  test("a start that binds the saved manifest unverified leaves every job, accepted vector, publication and chunk row as it was") { scene { sc =>
+    val same = manifest("v1",3)
+    val rows = "pony_retrieval_jobs" :: published
+    (ControlledEmbedding.serving(same),ControlledEmbedding.unreachable).tupled.use { (service,absent) => for
+      _ <- sc.start(sc.reported(service),quick).use(s => List("one","two").traverse_(sc.upload(s,_)) *> sc.drain(s).map(assertEquals(_,2)))
+      before <- indexed(sc.config,rows)
+      _ <- sc.start(sc.reported(absent),quick).use(s => sc.state(s).map(state => assert(state.exists(_.isInstanceOf[IdentityState.Unverified]),state)))
+      after <- indexed(sc.config,rows)
+      _ <- IO { assertEquals(after,before); assertEquals(before.map(_._2.size),List(2,2,2,2)) }
+    yield () }
+  }}
+
+  // PostgreSQL only: an index that an earlier release built has no adoption recorded, which is arranged with SQL.
+  test("a deployment whose index was built before adoptions were recorded adopts the manifest of the space it was built under, declared or reported, and embeds nothing again") { scene { sc =>
+    val same = manifest("v1",3)
+    val declared = EmbeddingManifest(same.space,None)
+    def unrecorded: IO[Unit] = JdbcDatabase.resource(sc.config.database).use(_.transaction(c => Jdbc.exec(c,"DELETE FROM pony_retrieval_manifests"))).void
+    ControlledEmbedding.serving(same).use { service => for
+      ids <- sc.start(sc.declared(service,same.space),quick).use(s => List("one","two").traverse(sc.upload(s,_)).map(_.map(_.id).toSet).flatTap(_ => sc.drain(s).map(assertEquals(_,2))))
+      embedded <- service.documents
+      rows <- indexed(sc.config,"pony_retrieval_jobs" :: published)
+      _ <- unrecorded *> sc.lines
+      _ <- sc.start(sc.declared(service,same.space),quick).use(s => sc.drain(s).map(assertEquals(_,0)) *> sc.search(s,wire.SearchMode.Semantic).map(expect(_,ids,Some(same.id),0L)))
+      _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Adopted(None,declared)))))
+      _ <- sc.adoptions.map(assertEquals(_,List((declared,ManifestSource.Declared))))
+      _ <- unrecorded
+      _ <- sc.start(sc.reported(service),quick).use(s => sc.drain(s).map(assertEquals(_,0)) *> sc.search(s,wire.SearchMode.Semantic).map(expect(_,ids,Some(same.id),0L)))
+      _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Adopted(None,same)))))
+      _ <- sc.adoptions.map(assertEquals(_,List((same,ManifestSource.Reported))))
+      after <- (service.documents,indexed(sc.config,"pony_retrieval_jobs" :: published)).tupled
+      _ <- IO(assertEquals(after,(embedded,rows)))
+    yield () }
+  }}
+
+  test("while the binding holds, an indexing attempt that fails writes no vector and no publication: the rows of what is published stay as they were") { scene { sc =>
+    val first = manifest("v1",3)
+    ControlledEmbedding.serving(first).use { service => sc.start(sc.reported(service),idle).use { s => for
+      _ <- sc.upload(s,"one") *> sc.drain(s).map(assertEquals(_,1))
+      before <- indexed(sc.config,published)
+      _ <- service.serve(manifest("v2",3))
+      _ <- sc.upload(s,"two")
+      // The first attempt reaches the service and is refused by its stamp; the binding then holds the next.
+      refusedByStamp <- s.worker.once().attempt
+      _ <- eventually("the binding learns of the other manifest from the refused answer")(sc.state(s).map(_.exists(_.isInstanceOf[IdentityState.Changed])))
+      _ <- eventually("the returned job is claimed again and held")(s.worker.once().attempt.map(_.isLeft))
+      after <- indexed(sc.config,published)
+      _ <- IO {
+        assertEquals(refusedByStamp.left.toOption.collect { case error: RetrievalError => error.code },Some("model-identity"))
+        assertEquals(after,before)
+        assertEquals(before.map(_._2.size),List(1,1,1))
+      }
+    yield () } }
+  }}
