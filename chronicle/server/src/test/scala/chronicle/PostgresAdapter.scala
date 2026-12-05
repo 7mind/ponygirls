@@ -100,7 +100,9 @@ extension (archive: PostgresArchive) {
   def headSnapshot(reader: String,id: UUID): IngestRequest = PostgresAdapter.headSnapshot(archive,reader,id)
 }
 /** One emptied database for one case. `db` and `postgres` are for the cases that only PostgreSQL has. */
-final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,val db: Database) extends ContractStore {
+final class PostgresStore private (val config: Config,val catalog: IndexProfileCatalog,val db: Database,shared: PostgresStore.Case) extends ContractStore {
+  /** The store of a case: the process of `config` on the case's database. */
+  def this(config: Config,catalog: IndexProfileCatalog,db: Database) = this(config,catalog,db,new PostgresStore.Case(config))
   val postgres: PostgresArchive = new PostgresArchive(db,config)
   def archive: SessionArchive & SessionReads = postgres
   /** The pool of the Lost faults, once a case asked for one: archives opened afterwards work on it. */
@@ -116,8 +118,26 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
     }
     FaultNames(classOf[ponygirls.runtime.JdbcFailure].getName,PostgresFaults.state(fault))
   }
-  /** Ends the faults: the trigger of a refused one, the pool of a lost one. */
-  def close(): Unit = synchronized { try db.transaction(PostgresFaults.drop) finally lossy.foreach(_._2.close()) }
+  /** Ends the faults: the trigger of a refused one, the pool of a lost one; and the pools of the processes that the
+    * case started beside its store ([[under]]). */
+  def close(): Unit = try ended() finally shared.close()
+  private def ended(): Unit = synchronized { try db.transaction(PostgresFaults.drop) finally lossy.foreach(_._2.close()) }
+  /** ContractStore.under: a store of `declared` on this database, on a pool of its own, its start made. Its faults
+    * and its pool end with the case's store. */
+  def under(declared: Config): PostgresStore = {
+    Check(declared.jdbcUrl==config.jdbcUrl,"test","a process beside a store is one on the store's database")
+    val executed=IndexProfileCatalog.current(declared); val pool=new Database(declared,executed)
+    val process=new PostgresStore(declared,executed,pool,shared)
+    shared.beside(() => try process.ended() finally pool.close())
+    process.lifecycle.start(process.declaration(declared),_ => ())
+    process
+  }
+  def register(declared: Config): Unit = db.transaction(IndexProfileCatalog.current(declared).register)
+  def run(job: UUID): UUID = db.transaction(c => Sql.one(c,"SELECT run_id FROM ch_jobs WHERE id=?",job)(_.getObject(1,classOf[UUID])).get)
+  def continuations: Map[(UUID,UUID),(UUID,UUID)] = db.transaction(c => Sql.rows(c,"SELECT job_id,run_id,ended_job,ended_run FROM ch_run_continuations") { r =>
+    (r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID])) -> (r.getObject(3,classOf[UUID]),r.getObject(4,classOf[UUID]))
+  }.toMap)
+  def spaceChanges: List[EmbeddingSpaceChange.Record] = db.transaction(c => Sql.rows(c,s"SELECT ${EmbeddingSpaceChange.Record.columns} FROM ch_embedding_space_changes ORDER BY id")(EmbeddingSpaceChange.Record.read))
   val reindex: OwnerReindex = new PostgresOwnerReindex(db)
   val collectors: CollectorProgressStore = new PostgresCollectorProgressStore(db)
   val search: PostgresSearch = new PostgresSearch(db,postgres,config)
@@ -159,11 +179,10 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
     def activeImperativeAccounts(): Int = process.activeImperativeAccounts()
     def imperativeAccountsSealedByAnotherKey(keyId: String): Int = process.imperativeAccountsSealedByAnotherKey(keyId)
   }
-  /** The users that declarations of this case named and the store's own configuration does not. */
-  private val beyond=scala.collection.mutable.Set.empty[String]
-  def declaredBeyond: Set[String] = synchronized(beyond.toSet)
-  def declaration(declared: Config): ArchiveDeclaration = synchronized {
-    beyond++=declared.users.map(_.id).filterNot(config.users.map(_.id).toSet)
+  /** The users that declarations of this case named and the configuration of the case's store does not. */
+  def declaredBeyond: Set[String] = shared.declaredBeyond
+  def declaration(declared: Config): ArchiveDeclaration = {
+    shared.declared(declared)
     ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   }
   def leftBehind(source: UUID): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_epochs WHERE session_id=?",source)(_.getInt(1)).get)
@@ -320,6 +339,25 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   def evidence(job: UUID): WorkerEvidence = db.transaction { c =>
     val claims=Sql.one(c,"SELECT attempts FROM ch_jobs WHERE id=?",job)(_.getInt(1)).get
     Sql.one(c,"SELECT count(*),count(rejection_reason) FROM ch_annotation_attempts WHERE job_id=?",job)(r => WorkerEvidence(claims,r.getInt(1),r.getInt(2))).get
+  }
+}
+object PostgresStore {
+  /** What the stores of one case share, the case's own and those of the processes it started beside it
+    * (ContractStore.under): the users that their declarations named beyond the configuration `own` of the case's
+    * store, which the adapter takes back when the case ends; and what ends each of those processes (its faults, its
+    * pool), run when the case's store is closed. */
+  private[chronicle] final class Case(own: Config) {
+    private val beyond=scala.collection.mutable.Set.empty[String]
+    private val endings=scala.collection.mutable.ListBuffer.empty[() => Unit]
+    def declaredBeyond: Set[String] = synchronized(beyond.toSet)
+    def declared(config: Config): Unit = synchronized { beyond++=config.users.map(_.id).filterNot(own.users.map(_.id).toSet); () }
+    def beside(end: () => Unit): Unit = synchronized { endings+=end; () }
+    /** Every process ended, each whatever the one before it raised; the first failure is raised afterwards. */
+    def close(): Unit = {
+      val open=synchronized { val all=endings.toList; endings.clear(); all }
+      val failed=open.flatMap(end => try { end(); None } catch { case failure: Throwable => Some(failure) })
+      failed.headOption.foreach(throw _)
+    }
   }
 }
 /** The faults PostgreSQL raises for a case (ContractStore.failing). A refused one is a row trigger on the table the

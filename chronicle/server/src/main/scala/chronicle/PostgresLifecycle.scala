@@ -44,7 +44,21 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * decision was made on: a start that finds another one, because another process's start adopted meanwhile, fails,
   * `conflict`, and leaves nothing; the start made again decides on what it finds. `told` receives the lines of the
   * decision after the whole start succeeded, as `report` receives its own; an adoption that leaves owners on a
-  * profile of another embedding space says so in a second line. An earlier release ignores the table. */
+  * profile of another embedding space says so in a second line. An earlier release ignores the table.
+  *
+  * The first phase also retargets ([[EmbeddingSpaceChange.retarget]];
+  * docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 3): once the declaration's profiles
+  * are registered and every user has a target, the owners whose target is a profile of the preferred profile's
+  * policy and descriptor on another embedding space are moved to the preferred profile, with their jobs, at every
+  * start and whatever the start decided of its manifest. It is in this transaction and in no other, so the adoption,
+  * the profile, the moved targets, the ended and the new jobs, the runs they continue and the record of the
+  * retargeting exist together or not at all: a start that fails here leaves all of them as they were, and the start
+  * made again decides anew and retargets; a start that fails in a later phase leaves the retargeting done. The
+  * owners that the second line of an adoption counts ([[EmbeddingLedger.Settled]]) are those the retargeting does
+  * not move: of another policy or descriptor, or on a profile that is not registered. `told` also receives, after the lines of the decision, one line for the
+  * latest record of a retargeting that the database holds (ch_embedding_space_changes, migration 040), whether this
+  * start retargeted or an earlier one did, and none on a database without a record: so the line of a start that
+  * retargeted and then failed in a later phase is told by the next start that succeeds. */
 final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) extends ArchiveLifecycle {
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) =
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,Database.startupSearchIndexBytes)
@@ -169,6 +183,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
   def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = {
     var filled=Option.empty[String]
     var settled=Option.empty[EmbeddingLedger.Settled]
+    var changed=Option.empty[EmbeddingSpaceChange.Record]
     // The index of the dimensions, the profiles and the ledger are of one identity: the one the process was resolved to.
     Check(identity.manifest.id==EmbeddingSpaceDescriptor.from(config.embedding).id,"internal","the start's embedding identity is not the embedding space of its configuration")
     db.transaction { c =>
@@ -239,7 +254,13 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     wordLists(c)
     StaticTokens.reconcile(c,declaration.tokens)
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users ON CONFLICT DO NOTHING",declaration.profiles.preferred.profile)
-    // After an adoption: the owners whose target stays a profile of another embedding space, every user having a target now.
+    // Every user having a target now: the owners of the preferred profile's annotation identity on another embedding
+    // space move to it, with their jobs. Then the record that the database holds of the latest retargeting, this
+    // start's or an earlier one's, for the line told once the start succeeded.
+    EmbeddingSpaceChange.retarget(c,declaration.profiles.preferred.profile)
+    changed=EmbeddingSpaceChange.latest(c)
+    // After an adoption: the owners whose target stays a profile of another embedding space, which the retargeting
+    // did not move.
     val stranded=identity.decision match {
       case ponygirls.retrieval.Adoption.Adopted(manifest,_) => EmbeddingLedger.stranded(c,manifest)
       case _ => 0
@@ -255,6 +276,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     }
     filled.foreach(report)
     settled.foreach(_.lines.foreach(told))
+    changed.foreach(record => told(record.line))
   }
   /** Under the start lock (ClaimOrderSeed.reseed takes it first). */
   def reseedClaimOrder(): ClaimOrderReseed = db.transaction(ClaimOrderSeed.reseed)

@@ -90,6 +90,24 @@ abstract class EmbeddingPartRetirementContract(adapter: StoreAdapter) extends mu
   protected def scene(config: Config)(run: Scene => Unit): Unit = adapter.store(config)(store => run(new Scene(store)))
   private def scene(run: Scene => Unit): Unit = scene(Fixtures.config())(run)
 
+  test("after a start under another embedding space the job that it ended and the job that had failed at its source's head have another run: the removal takes the embedding parts of their earlier runs and none of their decisions") { scene { s => import s.*
+    // Failed at its head with embedding parts, which are kept while its owner may retry it under the same run.
+    val failed=ingested(messages(0,202)); stoppedAtSixthPart(failed.jobId)
+    archive.fail(claim(),IndexingBudget.exceededCode)
+    // Unfinished, with embedding parts of its run.
+    val unfinished=ingested(messages(0,202)); stoppedAtSixthPart(unfinished.jobId)
+    removal()
+    assertEquals(List(failed,unfinished).map(receipt => (state(receipt.jobId),accepted(receipt.jobId))),List((JobState.Failed,(2,5)),(JobState.Queued,(2,5))))
+    val runs=List(failed,unfinished).map(receipt => store.run(receipt.jobId))
+    // The start (the specification of a change of the embedding space, U7.R4): no claim reads those runs again.
+    val changed=store.under(EmbeddingSpaceCases.space(config,"space-2"))
+    assertEquals(List(failed,unfinished).map(receipt => changed.job(receipt.jobId).error),List(Some(IndexingBudget.exceededCode),Some("embedding-space-superseded")))
+    assert(List(failed,unfinished).map(receipt => changed.run(receipt.jobId)).zip(runs).forall(_!=_),"both jobs have another run")
+    assertEquals(List(failed,unfinished).map(receipt => accepted(receipt.jobId)),List((2,5),(2,5)),"the start removes no accepted work itself")
+    removal()
+    assertEquals(List(failed,unfinished).map(receipt => accepted(receipt.jobId)),List((2,0),(2,0)))
+  }}
+
   for(stopped <- List("among its windows","in its publication, whose staged generation the maintenance removes meanwhile"))
   test(s"a job that failed at its source's head and may be retried with the same run keeps its embedding parts: stopped $stopped, its retry embeds nothing it had embedded") { scene { s => import s.*
     val receipt=ingested(messages(0,202))

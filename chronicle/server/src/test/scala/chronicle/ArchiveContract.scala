@@ -18,10 +18,15 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
 }
 /** The in-memory archive: one object and one lock for every port of the archive, as the PostgreSQL adapters share one
   * database. `clock` is the store's clock: leases and holds are judged by it alone, as PostgreSQL judges them by the
-  * database's. It stands as the first start of `config` with `catalog` left it: the users `config` declares, each with
-  * the catalog's preferred profile as its target, and the catalog's profiles registered. Part uploads are `uploads`'
-  * (MemoryUploads), over the same state and under the same lock: their commit is this archive's head switch. */
-final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java.time.Clock) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
+  * database's. It stands as the first start of `config` with `built` left it: the users `config` declares, each with
+  * the catalog's preferred profile as its target, and the catalog's profiles registered. It is one process at a time:
+  * the profiles it executes are those of `built` until a start, and from a start on those of that start's declaration
+  * (`catalog`; ContractStore.under), as a process that starts under another configuration executes that one's. Part
+  * uploads are `uploads`' (MemoryUploads), over the same state and under the same lock: their commit is this
+  * archive's head switch. */
+final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
+  /** The profiles that this archive's process executes (above). */
+  private var catalog: IndexProfileCatalog = built
   def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
   // The epochs (AccessEpochs): advanced by hand at every write that PostgreSQL's triggers advance them at (migrations
   // 009, 014, 020, 032), by one for each row those count.
@@ -413,7 +418,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     val stored=generations.filter(_._2.sessionId==id).keys.toList
     stored.foreach { generation => generations.remove(generation); retired-=generation; retirementQueue-=generation; publications.dropped(generation) }
     secured(stored.size+staged.generations)
-    jobs--=gone; waiting--=gone; annotationEpochs--=gone; failedStages--=gone
+    jobs--=gone; waiting--=gone; annotationEpochs--=gone; failedStages--=gone; continuations.filterInPlace((slot,_) => !gone(slot._1))
     acceptedWork.filterInPlace((slot,_) => !gone(slot._1)); annotationAttempts.filterInPlace((slot,_) => !gone(slot._1))
     partials.filterInPlace((slot,_) => !gone(slot._1)); activeChains.filterInPlace((slot,_) => !gone(slot._1))
     val deleted=revisions.keys.filter(_._1==id).toList
@@ -451,7 +456,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     generations(generation)=Publication(c.sessionId,view,Some(PassageFormat.ContextAwareProblems),chunks,None)
     val j=jobs(c.jobId); j.state=JobState.Complete; j.error=None; j.until=None; failedStages.remove(c.jobId); ()
   }
-  val knownProfiles: Set[String] = catalog.knownProfiles
+  def knownProfiles: Set[String] = synchronized(catalog.knownProfiles)
   private def target(owner: String): OwnerTarget = targets.getOrElseUpdate(owner,OwnerTarget(catalog.preferred.profile,0))
   users.keys.foreach(target)
   /** The registered embedding spaces and profiles (`ch_embedding_spaces`, `ch_index_profiles`): immutable once written.
@@ -468,6 +473,16 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     (spaces.updated(profile.embedding.id,profile.embedding.json),profiles.updated(profile.profile,described))
   }
   private var registry: Registry = catalog.profiles.foldLeft((Map.empty,Map.empty): Registry)(registered)
+  /** ContractStore.register: the profiles of `declared` registered, and nothing else of a start. */
+  def register(declared: IndexProfileCatalog): Unit = synchronized { registry=declared.profiles.foldLeft(registry)(registered) }
+  /** The runs that a job's run continues (`ch_run_continuations`): written by a start's retargeting alone, never
+    * changed, and gone with their job at a purge. */
+  private val continuations=mutable.Map.empty[(UUID,UUID),(UUID,UUID)]
+  def continuationRecords: Map[(UUID,UUID),(UUID,UUID)] = synchronized(continuations.toMap)
+  /** The records of the retargetings (`ch_embedding_space_changes`), in their order. */
+  private val spaceChanges=mutable.ListBuffer.empty[EmbeddingSpaceChange.Record]
+  def spaceChangeRecords: List[EmbeddingSpaceChange.Record] = synchronized(spaceChanges.toList)
+  def runOf(job: UUID): UUID = synchronized(jobs(job).claim.runId)
   def retainTarget(owner: String,profile: String): Unit = synchronized {
     Check.text(profile,256)
     targets(owner)=OwnerTarget(profile,if(sources.values.exists(_.owner==owner)) target(owner).epoch+1 else 0)
@@ -847,6 +862,74 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   private def bulkWork(j: Job): Boolean =
     rebuilds.exists { case ((owner,_),rebuild) => owner==j.claim.owner && rebuild.epoch==target(owner).epoch && rebuild.members.exists(member => member.jobId==j.claim.jobId && member.runId==j.claim.runId) } ||
       annotationEpochs.getOrElse(j.claim.jobId,0L)>0
+  /** EmbeddingSpaceChange.retarget over this archive's state, part for part
+    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R1, U7.R3 to U7.R5, U7.R30, U7.R8), for
+    * the deployment's profile `deployment`, which is registered. Every part is of the state as it was before: the
+    * selection, the heads and the jobs to end and to close are read before anything is written. Not written here,
+    * because no state of this archive reaches it: an unfinished job without its claim-order values, which the
+    * start's fill has given every such job before the retargeting (one without them fails the start, `internal`,
+    * before the retargeting writes). */
+  private def retarget(deployment: String): Unit = {
+    val (space,policy,descriptor)=registry._2(deployment)
+    /** A registered profile of the deployment's annotation identity. */
+    def identity(profile: String): Boolean = registry._2.get(profile).exists((_,held,described) => held==policy && described==descriptor)
+    // U7.R1: the owners whose target is a registered profile of that identity on another embedding space.
+    val moved=targets.toList.collect { case (owner,OwnerTarget(earlier,_)) if earlier!=deployment && identity(earlier) && registry._2(earlier)._1!=space => owner -> earlier }.toMap
+    if(moved.nonEmpty) {
+      val at=now
+      val live=sources.values.filter(h => moved.contains(h.owner) && !removed(h.id)).toList
+      // The job of each head under its owner's earlier target, unless the source is published under the deployment's
+      // profile at its head: as it is before the retargeting, and whether the head revision is published under the
+      // deployment's annotation identity.
+      final case class Earlier(head: Head,job: UUID,run: UUID,state: JobState,attempts: Int,error: Option[String],stage: Option[IndexingStage],since: Option[Instant],bulk: Option[Boolean],published: Boolean)
+      val heads=live.flatMap { h =>
+        val atHead=published.get(h.id).filter(_._1.revision==h.revision).map(_._3)
+        jobs.values.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && j.claim.profile==moved(h.owner)).filterNot(_ => atHead.contains(deployment)).map { j =>
+          val (since,bulk)=waiting(j.claim.jobId)
+          Check(!unfinished(j) || (since.nonEmpty && bulk.nonEmpty),"internal","an unfinished job without its claim-order values after the start's fill")
+          Earlier(h,j.claim.jobId,j.claim.runId,j.state,j.attempts,j.error,failedStages.get(j.claim.jobId),since,bulk,atHead.exists(identity))
+        }
+      }
+      val others=jobs.values.filter(j => live.exists(_.id==j.claim.sessionId) && j.claim.profile!=deployment).toList
+      val (ended,closed)=(others.filter(unfinished),others.filter(j => j.state==JobState.Failed && j.claim.revision==headRevision(j.claim)))
+      // U7.R3: each target at its next epoch.
+      moved.keys.foreach(owner => targets(owner)=OwnerTarget(deployment,targets(owner).epoch+1))
+      // U7.R4: unfinished jobs of other profiles end, with another run and without their partial answers and chain
+      // markers; jobs of other profiles that had failed at their source's head get another run.
+      ended.foreach { j =>
+        j.state=JobState.Failed; j.error=Some(EmbeddingSpaceChange.superseded); j.claim=j.claim.copy(fence=j.claim.fence+1,runId=UUID.randomUUID()); j.until=None; failedStages.remove(j.claim.jobId)
+      }
+      val gone=ended.map(_.claim.jobId).toSet
+      val chains=partials.keys.count(slot => gone(slot._1))
+      partials.filterInPlace((slot,_) => !gone(slot._1)); activeChains.filterInPlace((slot,_) => !gone(slot._1))
+      closed.foreach(j => j.claim=j.claim.copy(runId=UUID.randomUUID()))
+      // U7.R5: the job of each head under the deployment's profile, by the earlier job's state and the publication.
+      val made=heads.filterNot(earlier => earlier.state==JobState.Complete && !earlier.published).map { earlier =>
+        val h=earlier.head
+        val carried=earlier.state==JobState.Failed && !earlier.published
+        val (state,attempts,error,stage)=if(carried) (JobState.Failed,earlier.attempts,earlier.error,earlier.stage) else (JobState.Queued,0,None,None)
+        val order=if(earlier.state==JobState.Queued || earlier.state==JobState.Running) (earlier.since,earlier.bulk) else (Some(at),Some(true))
+        val job=jobs.values.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && j.claim.profile==deployment) match {
+          // Written again, as an owner's rebuild writes such a row: a new fence, another run, its progress cleared.
+          case Some(j) =>
+            j.state=state; j.attempts=attempts; j.claim=j.claim.copy(fence=j.claim.fence+1,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=error; j.consecutive=0; j.range=None; j
+          case None =>
+            val indexed=h.request.copy(messages=Nil,files=Nil); val messages=ClaimedMessages.decoded(h.request.messages)
+            val claim=Claim(UUID.randomUUID(),h.id,h.revision,0L,deployment,indexed,h.owner,targets(h.owner).epoch,UUID.randomUUID(),RevisionBinding.captured(revisionIdentities((h.id,h.revision)),h.id,h.revision,indexed,messages),messages)
+            val j=Job(claim,state,attempts,None,0,None,error,0); jobs(claim.jobId)=j; j
+        }
+        stage.fold(failedStages.remove(job.claim.jobId))(value => failedStages.put(job.claim.jobId,value))
+        waiting(job.claim.jobId)=order
+        (earlier,job)
+      }
+      // U7.R30: a job in the place of an unfinished or a failed one continues the run that job had.
+      val continued=made.filter(_._1.state!=JobState.Complete)
+      continued.foreach((earlier,job) => continuations((job.claim.jobId,job.claim.runId))=(earlier.job,earlier.run))
+      // U7.R8: the record.
+      spaceChanges+=EmbeddingSpaceChange.Record(at,deployment,space,moved.values.toSet.size,moved.size,ended.size,made.count(_._2.state==JobState.Queued),made.count(_._2.state==JobState.Failed),continued.size,chains)
+      ()
+    }
+  }
   def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = {
     val line=synchronized {
       // One atomic phase: a refusal at any point of it leaves the archive as it was. What the phase changes before its
@@ -884,9 +967,11 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         declaration.accountsEnabled
         // The tokens are read (a declaration that cannot be read refuses the start here) and not kept.
         declaration.tokens
-        // Nothing refuses the phase from here on.
+        // Nothing refuses the phase from here on. The process that started executes the declaration's profiles.
         registry=registering
+        catalog=declaration.profiles
         users.keys.foreach(owner => targets.getOrElseUpdate(owner,OwnerTarget(declaration.profiles.preferred.profile,0)))
+        retarget(declaration.profiles.preferred.profile)
         ArchiveLifecycle.startFillLine(filled.size)
       } catch { case refused: Throwable =>
         before._1.foreach { (id,was) => val job=jobs(id); job.claim=was.claim; job.state=was.state; job.until=was.until; job.error=was.error }

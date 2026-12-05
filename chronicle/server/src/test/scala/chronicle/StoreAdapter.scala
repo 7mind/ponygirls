@@ -214,6 +214,29 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   /** Moves the owner's target to `profile` at its next epoch (the in-memory archive: for an owner that has sources), so
     * that the owner's earlier claims are no longer current. */
   def retarget(owner: String,profile: String): Unit
+  /** This store as the process that starts under `declared` has it, that start made
+    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 3: a start under another embedding
+    * space retargets): the ports, the hooks and the lifecycle of a process whose configuration is `declared`, over
+    * the same archive. The start is one of what `declared` declares ([[declaration]]); a start that is refused fails
+    * the call. PostgreSQL: a second store on the same database, on a pool of its own that is closed with the case;
+    * the store it was asked of stays the process of its own configuration, beside it. In memory the archive is one
+    * process at a time: from that start on it executes the profiles that `declared` declares, for every store object
+    * of the case, and the returned one names them (`config`, `catalog`). So a case asks the returned store for what
+    * the process under `declared` does, and an earlier one only for what a process of another configuration can
+    * still try (a write under a claim it took). */
+  def under(declared: Config): ContractStore
+  /** Registers the profiles and the embedding spaces that `declared` declares, as a start under it registers them,
+    * and does nothing else of a start: no owner's target moves and no job changes. For a case that needs a second
+    * embedding space registered and no retargeting. */
+  def register(declared: Config): Unit
+  /** The run that the job has now. */
+  def run(job: UUID): UUID
+  /** The runs that a job's run continues, as the store keeps them (ch_run_continuations; the specification above,
+    * U7.R30): for a job and a run of it, the job and the run that it was put in the place of. */
+  def continuations: Map[(UUID,UUID),(UUID,UUID)]
+  /** The records of the retargetings that starts of this store made, in their order (ch_embedding_space_changes; the
+    * specification above, U7.R8). */
+  def spaceChanges: List[EmbeddingSpaceChange.Record]
   /** The owner's purge of a source. */
   def purge(id: UUID): Unit
   /** Marks a generation retired, as the publication of an explicit rebuild leaves the ones it replaced. */
@@ -325,14 +348,17 @@ object MemoryAdapter extends StoreAdapter {
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = run(new DummyActivity(seed,Clock.fixed(seed.observedAt,ZoneOffset.UTC)))
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = run(new DummyHints(seed))
 }
-final class MemoryStore(val config: Config) extends ContractStore {
+/** A store object of one in-memory archive: `value`, with its clock and its collector reports. The archive is built
+  * as the first start of a configuration left it; a store object of another configuration over the same archive is
+  * the process that started under that one ([[ContractStore.under]]). */
+final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive,val collectors: CollectorProgressStore) extends ContractStore {
+  private def this(config: Config,clock: StoreClock) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock),new DummyCollectorProgressStore)
+  /** An empty archive as the first start of `config` left it. */
+  def this(config: Config) = this(config,new StoreClock(MemoryStore.start))
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
-  private val clock=new StoreClock(MemoryStore.start)
-  private val value=new DummyArchive(config,catalog,clock)
   def archive: SessionArchive & SessionReads = value
   def opened(): SessionArchive = value
   def reindex: OwnerReindex = value
-  val collectors: CollectorProgressStore = new DummyCollectorProgressStore
   def search: SearchIndex = value
   def archiveIndex: ArchiveIndex = value
   def storePublication(claim: Claim,chunks: List[IndexedChunk]): Unit = value.storePublication(claim,chunks)
@@ -352,6 +378,15 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def advance(duration: FiniteDuration): Unit = clock.advance(duration)
   def retry(job: UUID): Unit = value.retryJob(job)
   def retarget(owner: String,profile: String): Unit = value.retainTarget(owner,profile)
+  def under(declared: Config): ContractStore = {
+    val process=new MemoryStore(declared,clock,value,collectors)
+    process.lifecycle.start(process.declaration(declared),_ => ())
+    process
+  }
+  def register(declared: Config): Unit = value.register(IndexProfileCatalog.current(declared))
+  def run(job: UUID): UUID = value.runOf(job)
+  def continuations: Map[(UUID,UUID),(UUID,UUID)] = value.continuationRecords
+  def spaceChanges: List[EmbeddingSpaceChange.Record] = value.spaceChangeRecords
   def queueRow(job: UUID): QueueRow = value.queueRow(job)
   def plant(job: UUID)(change: QueueRow => QueueRow): Unit = value.synchronized(value.plant(job,change(value.queueRow(job))))
   def queue: QueueSnapshot = value.queueSnapshot

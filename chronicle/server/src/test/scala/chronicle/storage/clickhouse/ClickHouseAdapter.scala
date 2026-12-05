@@ -435,6 +435,13 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
     view.get(TargetRow.kind.name, TargetRow.kind.key(owner)).map(TargetRow.value(_)._2).getOrElse(throw new NoSuchElementException(s"no target of $owner"))
   def targetEpoch(owner: String, epoch: Long): Unit = storage.writing(view => view.put(TargetRow.row(owner -> target(view, owner).copy(epoch = epoch))))
   def retarget(owner: String, profile: String): Unit = storage.writing(view => view.put(TargetRow.row(owner -> OwnerTarget(profile, target(view, owner).epoch + 1))))
+  // A change of the embedding space (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R27): this
+  // store has no publications, so its start retargets nobody, and the contracts of a change have no leg here.
+  def under(declared: Config): ContractStore = later("a process of another embedding space", "A3")
+  def register(declared: Config): Unit = later("a second registered embedding space", "A3")
+  def run(job: UUID): UUID = later("the runs that a run continues", "A3")
+  def continuations: Map[(UUID, UUID), (UUID, UUID)] = later("the runs that a run continues", "A3")
+  def spaceChanges: List[EmbeddingSpaceChange.Record] = later("the record of a retargeting", "A3")
   // Publications (A3).
   def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit = later("publications", "A3")
   def maintenance: StorageMaintenance = later("StorageMaintenance", "A3")
