@@ -843,18 +843,14 @@ one at a time, and more workers add nothing but what the one's own pauses left. 
 that queue. These are times of a shared host under load; they show the order and no more.
 
 **Publications in that queue** (`ClickHousePublicationCostsTest`, "how long publications take, and what one writers'
-queue carries of them beside renewals". Every figure of this paragraph is of one run of that case with the rows of
+queue carries of them beside renewals". Every measured figure of this paragraph is of one run of that case with the rows of
 the search index: the tree 56a0e7542 of slice A4b-1, on the storage engine of that slice's base 6081211b2, on the
 suites' owned server, at a 1-minute load of 69 to 74. Each row of the table above states its own load.) A small root,
 12 one after another: 406 ms at the median (439 at the 90th percentile), of which 301 ms are its four units in the
 writers' queue (start 53, the passages' record 66, the pieces' 80, the switch 102) and the rest its five staged
 `INSERT`s, which wait for no unit. So one queue carries some 3.3 such publications a second by its units alone, and
 one worker makes 2.5 a second. Beside four workers that each renew a claim without a pause, the same publications
-took 909 ms each: 1.0 publications and 10.4 renewals a second together, some 14 units a second in all, where the
-queue carried 16.9 renewals a second alone in the run of the paragraph above (another run, with its own load). The
-same case on the engine before that base and without the rows of the search had given 346 ms, 204 ms of units and
-2.9 publications a second (slice A3's run, whose load this text did not keep): the two runs differ in the engine, in
-the rows and in the load, and neither says whose part of the difference is whose. A job of the workload the design
+took 909 ms each: 1.0 publications and 10.4 renewals a second together, some 14 units a second in all. A job of the workload the design
 assumes (its 4.2: 5 units of a publication a job, 0.2 to 0.8 jobs a second) is 1 to 4 units a second of publications.
 
 **No unit of a publication is near a bound of the engine, but the switch of a generation of very many tags** (a
@@ -1071,7 +1067,7 @@ so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that
 763 to 772 s), against 48 minutes serially (2,890 s at a load of 21 to 354); with that suite beside the other groups
 16 to 19 minutes (986, 1,074 and 1,132 s at loads of 23 to 56, 20 to 84 and 41 to 109), where a lane with the group
 took 27 minutes in the same hours (1,603 s at 21 to 102). With the three suites of the search index (slice A4b-1:
-49 suites and 496 cases) the lane took 31 minutes on a busy host (1,863 s at a load of 32 to 137: the five groups side
+49 suites and 496 cases then, 498 since the first review) the lane took 31 minutes on a busy host (1,863 s at a load of 32 to 137: the five groups side
 by side 813 s, then that suite alone 1,048 s). Every run of the fixture lasts as long
 as the lane, so the fixture's bound of an hour on a command bounds the lane, as it did the serial one. Every server
 is removed when the lane ends, whatever ends it: the suites, a server or sbt that does not start, a signal to the
@@ -1146,12 +1142,12 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHousePublicationCostsTest` | 5 |
 | `ClickHousePublicationTest` | 25 |
 | `ClickHouseSearchCostsTest` | 2 |
-| `ClickHouseSearchTest` | 7 |
+| `ClickHouseSearchTest` | 9 |
 | `ClickHouseSessionReadsTest` | 13 |
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The ClickHouse lane: 49 suites, 496 cases: 34 legs of 32 contracts with 356 cases, and 15 suites of the storage alone with 140.
+The ClickHouse lane: 49 suites, 498 cases: 34 legs of 32 contracts with 356 cases, and 15 suites of the storage alone with 142.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 102, Archive 1, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
@@ -1237,7 +1233,8 @@ What only this store has, by suite:
   root, a repeated part, discarded embedding parts and a version, each against the pieces the published generation
   holds; a switch that fails, which leaves nothing for a search; the retirement that removes a replaced lineage's
   counts, by the worker's call and by the maintenance's, in bounded units; a generation of more tags than a block of
-  the engine takes, refused at its switch; the bound of a scope at 1,000 and 1,001 sessions.
+  the engine takes, refused at its switch; the bound of a scope at 1,000 and 1,001 sessions, also for a reader whose
+  indexing is off; the tag catalog's pages under a lower bound of the start.
 - `ClickHouseSearchCostsTest`: the statements of each read of the search index, pinned, and each read at two sizes
   of an owner, with the rows the server read for it.
 
