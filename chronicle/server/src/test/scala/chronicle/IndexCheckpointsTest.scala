@@ -132,6 +132,27 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
     if(second) assertEquals(intercept[DomainError](f.archive.checkpoint(next,decision(next,1,input))).code,"internal")
     else assertEquals(f.archive.checkpoint(next,decision(next,1,input)),Some(accepted(1)))
   }}
+  // A decision is accepted work of the stage Annotation at part 0 (the same specification, U7.R10). The input hash of
+  // accepted work holds neither its stage nor its part, so a checkpoint of the stage at another part, stored for the
+  // window's input, has the hash that a decision for that input would have. The lookup by content hash can record a
+  // reference to it; the verification names it no decision.
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("where a second embedding space of the claim's annotation identity is registered, a reference at a decision's coordinates that names accepted work of the stage Annotation at another part than 0 is read by its content hash as before and is not verified: with a key that carries no content hash it is an internal fault, although that work was accepted for the window's input") { withFixture { f =>
+    f.register(f.config.copy(embedding=f.config.embedding.copy(revision="another-space")))
+    val input=Json.fromString("the window's input")
+    def decision(of: Claim): CheckpointKey = IndexCheckpoints.key(of,IndexingStage.Annotation,0,0,ProblemPassages.identity,input)
+    val content=Some(IndexCheckpoints.hash(Json.fromString("one content")))
+    val first=f.archive.ingest("a",Fixtures.snapshot()); val earlier=claim(f)
+    // Part 1 of window 0, under the hash that the earlier run computes for a decision of the input.
+    f.archive.checkpoint(earlier,decision(earlier).copy(part=1,contentHash=content),value)
+    assertEquals(IndexCheckpoints.key(earlier,IndexingStage.Annotation,0,1,ProblemPassages.identity,input).inputHash,decision(earlier).inputHash)
+    expire(f)
+    f.archive.ingest("a",Fixtures.snapshot().copy(source=f.headSnapshot("a",first.sessionId).source,expectedRevision=1))
+    val next=claim(f)
+    assertEquals(f.archive.windowWork(next,decision(next).copy(contentHash=content)),Some(WindowWork.Reused(value)))
+    assertEquals(f.references(next.jobId),Map((IndexingStage.Annotation,0,0)->(first.jobId,0,1)))
+    assertEquals(f.archive.checkpoint(next,decision(next).copy(contentHash=content)),Some(value))
+    assertEquals(intercept[DomainError](f.archive.checkpoint(next,decision(next))).code,"internal")
+  }}
 }
 /** The contract in memory, and what is of the key alone. */
 final class DummyIndexCheckpointsTest extends IndexCheckpointsContract(MemoryAdapter) {
@@ -209,11 +230,14 @@ final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(Postgr
   }
   /** A reference of `reader`'s run at `window`, as a run records one for `input`: the reader's own input hash for the
     * input, and the coordinates and the output hash of the decision of `named`'s run at window `at`. */
-  private def refer(db: Database,reader: Claim,window: Int,named: Claim,at: Int): Unit = db.transaction { c =>
+  private def refer(db: Database,reader: Claim,window: Int,named: Claim,at: Int): Unit = refer(db,reader,window,named,at,0)
+  /** The same, to the accepted work of the stage Annotation at `part` of that window: at another part than 0, a
+    * reference that no run records. */
+  private def refer(db: Database,reader: Claim,window: Int,named: Claim,at: Int,part: Int): Unit = db.transaction { c =>
     assertEquals(Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs(job_id,run_id,stage,window_ordinal,part,input_hash,source_job,source_run,source_stage,source_window,source_part,output_hash)
       SELECT ?,?,'Annotation',?,0,?,k.job_id,k.run_id,k.stage,k.window_ordinal,k.part,k.output_hash FROM ch_index_checkpoints k
-      WHERE k.job_id=? AND k.run_id=? AND k.stage='Annotation' AND k.window_ordinal=? AND k.part=0""",
-      reader.jobId,reader.runId,window,IndexCheckpoints.annotation(reader,window,input).inputHash,named.jobId,named.runId,at),1)
+      WHERE k.job_id=? AND k.run_id=? AND k.stage='Annotation' AND k.window_ordinal=? AND k.part=?""",
+      reader.jobId,reader.runId,window,IndexCheckpoints.annotation(reader,window,input).inputHash,named.jobId,named.runId,at,part),1)
   }
   private def secondSpace(db: Database,profile: String): Boolean = db.transaction(PublishedDecisions.secondSpace(_,profile))
 
@@ -257,6 +281,25 @@ final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(Postgr
     }
     // A reference whose own input hash is of another input is the mismatch it was before, whatever it names.
     intercept[CheckpointInputMismatch](store.postgres.checkpoint(reader,IndexCheckpoints.annotation(reader,2,another)))
+  }}
+
+  test("where a second embedding space of the claim's annotation identity is registered, a reference at a decision's coordinates that names accepted work of the stage Annotation at part 1, stored by a job of the claim's session and profile under the input hash that its run computes for the window's input, is an internal fault: only a decision, at part 0, is verified") { database { store =>
+    val scene=new Scene(store); import scene.{fixture,space}
+    // The state of the review of this rule: part 1 of window 0 holds the genuine hash for the input and no content
+    // hash; the reader's reference at part 0 names it with the output it holds.
+    val earlier=scene.job(fixture) { (archive,claim) =>
+      archive.checkpoint(claim,plain(claim,0,input).copy(part=1),accepted("part 1"))
+      archive.checkpoint(claim,plain(claim,1,input),accepted("part 0"))
+    }
+    store.db.transaction(IndexProfileCatalog.current(space).register)
+    val reader=scene.job(fixture)((_,_) => ())
+    assert(secondSpace(store.db,reader.profile))
+    refer(store.db,reader,0,earlier,0,1); refer(store.db,reader,1,earlier,1)
+    assertEquals(store.db.transaction(c => Sql.rows(c,"SELECT r.window_ordinal,r.source_part,k.input_hash=?,k.content_hash IS NULL FROM ch_index_checkpoint_refs r JOIN ch_index_checkpoints k ON k.job_id=r.source_job AND k.run_id=r.source_run AND k.stage=r.source_stage AND k.window_ordinal=r.source_window AND k.part=r.source_part WHERE r.job_id=? AND r.run_id=? ORDER BY 1",
+      IndexCheckpoints.annotation(earlier,0,input).inputHash,reader.jobId,reader.runId)(r => (r.getInt(1),r.getInt(2),r.getBoolean(3),r.getBoolean(4)))),List((0,1,true,true),(1,0,true,true)))
+    assertEquals(intercept[DomainError](store.postgres.checkpoint(reader,IndexCheckpoints.annotation(reader,0,input))).code,"internal")
+    // The decision of the same run, of the same input and without a content hash either, is verified.
+    assertEquals(store.postgres.checkpoint(reader,IndexCheckpoints.annotation(reader,1,input)),Some(accepted("part 0")))
   }}
 
   test("where no second embedding space of the claim's annotation identity is registered, a reference to a decision of the claim's profile without a content hash is an internal fault although the decision was accepted for the window's input, as in the release before; a second profile of the annotation identity on the same space, and a profile of another annotation identity, change nothing; once a second space is registered the same reference reads") { database { store =>

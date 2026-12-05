@@ -21,8 +21,17 @@ private[chronicle] object PublishedDecisions {
     Sql.one(c,"""SELECT 1 FROM ch_index_profiles own JOIN ch_index_profiles other ON other.policy=own.policy AND other.descriptor=own.descriptor
       AND other.embedding_space<>own.embedding_space WHERE own.profile=? LIMIT 1""",profile)(_ => true).nonEmpty
   /** A stored decision as a read names it: the row of ch_index_checkpoints of stage Annotation and part 0 at the
-    * window `window` of the run `run` of the job `job`, with the input hash it was stored with. */
+    * window `window` of the run `run` of the job `job`, with the input hash it was stored with. A read that follows a
+    * reference makes one through [[decision]], from the coordinates that the reference names. */
   final case class Stored(job: UUID,run: UUID,window: Int,inputHash: String)
+  /** The decision at the coordinates that a reference names, when they are a decision's: of stage Annotation and at
+    * part 0. Accepted work at any other coordinates is no decision, whatever input hash it was stored with: the input
+    * hash holds the run, the profile, the revision, the algorithm and the input, and neither the stage nor the part
+    * (`IndexCheckpoints.key`), so the hash alone does not tell a decision from other work that was stored for the same
+    * input. The schema lets a reference name any part of its own stage (migration 027); no run stores annotation work
+    * at another part than 0 (`IndexCheckpoints.annotation`). */
+  def decision(job: UUID,run: UUID,stage: String,window: Int,part: Int,inputHash: String): Option[Stored] =
+    Option.when(stage==IndexingStage.Annotation.toString && part==0)(Stored(job,run,window,inputHash))
   /** The input hash that the run `run` of a job of `profile`, whose revision has the binding id `binding` and the
     * snapshot digest `digest`, computed for a window's `input`, if it ever met it: `IndexCheckpoints.annotation`'s
     * input hash with these values in the place of a claim's. */
