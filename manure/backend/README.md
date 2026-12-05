@@ -271,8 +271,9 @@ manifest bound=… reported=… …: embedding is held; restart to adopt`) the s
 the embedding service: an indexing attempt that has a batch to send fails `model-identity` and is returned with its
 back-off, semantic and hybrid requests answer `search-unavailable` with `query embedding failed`, and lexical search
 answers. A hold does not stop the publication of vectors that were accepted before it: an attempt all of whose
-batches an earlier attempt had accepted, under the bound manifest, publishes them without asking the service. Nothing
-that is published is changed by a hold. When the service reports the bound manifest again (`manure embedding manifest
+batches an earlier attempt had accepted, under the bound manifest, publishes them without asking the service. No
+vector of another manifest is accepted or published while the server holds. When the service reports the bound
+manifest again (`manure embedding manifest
 verified again id=…`), indexing and queries go on without a restart; a restart adopts the other manifest instead.
 These lines go to standard error, where the indexing events go.
 
