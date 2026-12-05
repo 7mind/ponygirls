@@ -474,7 +474,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
   }
   let request = 0;
 
-  const compact = (run, how, template, part) => {
+  const compact = (run, how, template, part, detail = {}) => {
     const { world, metrics } = run;
     if (world.seg.length === 0) return false;
     const prepared = sdk.prepareCompaction(world.seg, COMPACTION_SETTINGS);
@@ -483,7 +483,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
     if ((how === 'synced' || how === 'other') && template) { metrics.cuts++; if (realCut.get(template.id) === world.firstVisibleFrom(prepared.firstKeptEntryId)) metrics.sameCut++; }
     world.compact({ type: 'compaction', id: `sim-c${++run.ids}`, timestamp: world.seg[world.seg.length - 1].timestamp, summary: template ? template.summary ?? '' : 'x'.repeat(SUMMARY_FALLBACK_CHARS),
       firstKeptEntryId: prepared.firstKeptEntryId, tokensBefore: world.piEstimate().tokens, ...(system ? { systemMessage: system } : {}) });
-    observe(run.policy.name, { type: 'compaction', turn: request, how });
+    observe(run.policy.name, { type: 'compaction', turn: request, how, ...detail });
     metrics.compactions[how]++; metrics.summarized += before; metrics.afterCompaction += world.measure().sum;
     if (part.threshold - part.configured > CHECK_TOLERANCE && (how === 'overflow' || how === 'later')) metrics.aboveLevelStretch[how]++;
     const slot = metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 };
@@ -536,14 +536,17 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
       for (const run of runs) {
         const { world, metrics } = run;
         // Pi before the request: compaction above the threshold, as far as its estimate shows it.
-        if (world.piEstimate().tokens > part.threshold) compact(run, 'later', run.template ?? templateFrom(i), part);
+        const seen = world.piEstimate();
+        if (seen.tokens > part.threshold) compact(run, 'later', run.template ?? templateFrom(i), part, { seen: seen.tokens, usageBased: seen.lastUsageIndex !== null });
         let message = entry.message;
         if (real.valid) {
           const counted = () => { const m = world.measure(); return real.usage - k.release.reduce((n, each, c) => n + each * (m.archived[c] - real.arch[c]), 0)
             - k.growth * (real.gross - real.thinking - (m.gross - m.thinking + own)) + alive(run.alive) - alive(session); };
           let usage = counted();
           // A request beyond the window is refused by the provider; Pi compacts and repeats it.
-          if (usage > part.window && compact(run, 'overflow', run.template ?? templateFrom(i), part)) usage = counted();
+          // `ahead`: what the branch holds beyond what the session held at this request, in the character estimate.
+          if (usage > part.window && compact(run, 'overflow', run.template ?? templateFrom(i), part, { seen: seen.tokens, usageBased: seen.lastUsageIndex !== null, counted: Math.round(usage), window: part.window,
+            level: part.threshold, ahead: Math.round(world.measure().gross + own - real.gross), sessionUsage: real.usage })) usage = counted();
           const floor = usageFloor(real, world.measure().sum + sdk.estimate(entry.message)), floored = usage < floor;
           if (floored) { usage = floor; metrics.floorHits++; }
           usage = Math.max(1, Math.round(usage));
@@ -933,11 +936,13 @@ function report([simDir, verifyDir, calibrationFile, traceDir]) {
 function sensitivity([gridDir, ...settings]) {
   const signed = (x) => `${x >= 0 ? '+' : ''}${(100 * x).toFixed(1)}%`, shipped = cellsOf(gridDir).get(POLICIES[0].name);
   const lines = ['| Factors | Minimum / cap | Compactions | Batches | Re-read | Overflow | Requests above 95% | By the rule |', '|---|---|---:|---:|---:|---:|---:|---|'];
+  const wanted = new Set(settings.flatMap((setting) => [...cellsOf(setting.split('=')[1]).keys()]));
   for (const [label, dir] of [['as calibrated', gridDir], ...settings.map((setting) => setting.split('='))]) {
-    for (const [name, cell] of cellsOf(dir)) {
-      if (name === POLICIES[0].name || (dir === gridDir && !settings.some((setting) => cellsOf(setting.split('=')[1]).has(name)))) continue;
-      const fails = failures(cell, shipped, signed);
-      lines.push(`| ${label} | ${name.replace('/', ' / ')} | ${activeAll(cell)} (${signed(activeAll(cell) / activeAll(shipped) - 1)}) | ${signed(cell.batches / shipped.batches - 1)} | ${signed(reread(cell) / reread(shipped) - 1)} | ${active(cell, 'overflow')} | ${cell.above95} | ${fails.length === 0 ? 'candidate' : `fails ${fails.length}`} |`);
+    const cells = cellsOf(dir), base = cells.get(POLICIES[0].name) ?? shipped;
+    for (const [name, cell] of cells) {
+      if (name === POLICIES[0].name || !wanted.has(name)) continue;
+      const fails = failures(cell, base, signed);
+      lines.push(`| ${label} | ${name.replace('/', ' / ')} | ${activeAll(cell)} (${signed(activeAll(cell) / activeAll(base) - 1)}) | ${signed(cell.batches / base.batches - 1)} | ${signed(reread(cell) / reread(base) - 1)} | ${active(cell, 'overflow')} | ${cell.above95} against ${base.above95} | ${fails.length === 0 ? 'candidate' : `no (${fails.join('; ')})`} |`);
     }
   }
   console.log(lines.join('\n'));
@@ -966,6 +971,29 @@ else if (mode === 'trace') {
     const scale = Object.fromEntries((scales ?? '').split(',').filter(Boolean).map((pair) => { const [name, value] = pair.split('='); return [name, Number(value)]; }));
     writeFileSync(outFile, JSON.stringify({ file: basename(sessionFile), scale, runs: simulate(sdk, path, traceData, regimes, calibration.kappa, policies, scale) }));
   }
+} else if (mode === 'overflows') {
+  // Diagnostic: every compaction by overflow of the given cells in one session, with what Pi's check saw before the request.
+  const [archiveArg, sessionFile, traceFile, calibrationFile, policyNames] = rest;
+  const sdk = await load(archiveArg), traceData = readJson(traceFile), calibration = readJson(calibrationFile);
+  const policies = POLICIES.filter((policy) => policyNames.split(',').includes(policy.name)), last = new Map();
+  simulate(sdk, await readPath(sessionFile), traceData, calibration.regimes[basename(sessionFile)], calibration.kappa, policies, {}, (policy, event) => {
+    if (event.type === 'batch') last.set(policy, event.turn);
+    if (event.type === 'compaction' && event.how === 'overflow') console.log(JSON.stringify({ file: basename(sessionFile).slice(0, 19), policy, ...event, batchAtPreviousTurn: last.get(policy) === event.turn - 1 }));
+  });
+} else if (mode === 'follow') {
+  // Diagnostic: one cell in one session, every compaction with its request number, beside the session's own.
+  const [archiveArg, sessionFile, traceFile, calibrationFile, policyName] = rest;
+  const sdk = await load(archiveArg), traceData = readJson(traceFile), calibration = readJson(calibrationFile), regimes = calibration.regimes[basename(sessionFile)];
+  const requestOf = (at) => traceData.assistants.findIndex((a) => a.at > at), kinds = new Map(regimes.compactions.map((compaction) => [compaction.at, compaction.kind]));
+  console.log(JSON.stringify({ session: traceData.compactions.map((compaction) => [requestOf(compaction.at), kinds.get(compaction.at), compaction.tokensBefore]) }));
+  const usages = [];
+  simulate(sdk, await readPath(sessionFile), traceData, regimes, calibration.kappa, POLICIES.filter((policy) => policy.name === policyName), {}, (_policy, event) => {
+    if (event.type === 'usage') usages.push(event.usage);
+    else if (event.type === 'compaction') console.log(JSON.stringify({ request: event.turn, how: event.how, seen: event.seen ?? null }));
+  });
+  const real = traceData.assistants.filter((a) => a.valid).map((a) => a.usage);
+  const apart = usages.map((usage, n) => usage - real[n]), first = apart.findIndex((d) => d !== 0);
+  console.log(JSON.stringify({ requests: usages.length, firstDifferentUsageAt: first, differing: apart.filter((d) => d !== 0).length, largest: Math.max(...apart.map(Math.abs)), sample: apart.filter((_, n) => n % 1500 === 0) }));
 } else if (mode === 'report') report(rest);
 else if (mode === 'sensitivity') sensitivity(rest);
-else throw Error('Usage: replay.mjs selftest|trace|calibrate|verify|sim|report|sensitivity ... (see the header)');
+else throw Error('Usage: replay.mjs selftest|trace|calibrate|verify|sim|overflows|report|sensitivity ... (see the header)');
