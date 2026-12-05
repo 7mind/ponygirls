@@ -63,4 +63,13 @@ class AdoptionTest extends munit.FunSuite {
     }
     assertEquals(io.circe.parser.parse(ManifestEvent.quoted(hostile.space.model)).toOption.flatMap(_.asString),Some(hostile.space.model))
   }
+  test("AD: a reported configuration is checked without anything acquired: the transport's bounds, and a manifest URL of the operation's origin") {
+    import scala.concurrent.duration.*
+    val transport=EmbeddingTransport("http://127.0.0.1:8000/v1/embeddings","/run/credentials/embedding",30.seconds,1048576,16,16384,1048576)
+    HttpEmbeddingService.check(transport,"http://127.0.0.1:8000/v1/embeddings/manifest")
+    List("http://127.0.0.1:8001/v1/embeddings/manifest","https://127.0.0.1:8000/v1/embeddings/manifest","http://localhost:8000/v1/embeddings/manifest","/v1/embeddings/manifest","not a url").foreach { url =>
+      assertEquals(intercept[RetrievalError](HttpEmbeddingService.check(transport,url)).code,"config",url)
+    }
+    assertEquals(intercept[RetrievalError](HttpEmbeddingService.check(transport.copy(maxBatch=0),"http://127.0.0.1:8000/v1/embeddings/manifest")).code,"config")
+  }
 }

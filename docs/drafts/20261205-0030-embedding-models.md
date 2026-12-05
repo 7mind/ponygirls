@@ -348,7 +348,8 @@ the taking of embedding parts by one run from another, so that a removal needs n
   stays and the vectors go; a limit in time for earlier views is not set.
 - **Shared PostgreSQL index.** The accepted vectors of finished jobs, and the generations, jobs, profile rows and
   per-dimension index of profiles that nothing targets any more.
-- **After a model switch**, per session: the replaced generation's rows, as an owner's rebuild removes them (4.4).
+- **After a model switch**, per session: the vectors of the replaced generation with its search rows, by the
+  retirement that unit E2 specifies; its text stays (4.4, the owner's decision D8).
 
 Deleting rows makes the space reusable inside PostgreSQL; the files shrink only when a table is rewritten
 (`VACUUM FULL`, minutes for the checkpoint table once it is nearly empty, under a lock that stops indexing and not

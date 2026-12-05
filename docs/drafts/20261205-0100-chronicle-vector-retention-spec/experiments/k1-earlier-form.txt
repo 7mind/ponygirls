@@ -1,0 +1,37 @@
+# K1: the removal as first specified (lock the parts, then delete the references) beside a purge that holds the reference: a deadlock, ended here at the purge's cost
+# Fixture: fixture-k1.sql. Each session is one psql connection; the offset is when it starts.
+
+## session helper, starts at 0 s
+    BEGIN; SELECT 'holds part P0 (key share)' FROM ch_index_checkpoints WHERE job_id='bbbbbbbb-0000-0000-0000-000000000001' AND window_ordinal=0 FOR KEY SHARE; SELECT pg_sleep(3); COMMIT;
+
+## session purge, starts at 0.5 s: purge.sql for source aaaaaaaa-0000-0000-0000-000000000001
+
+## session removal, starts at 1.5 s
+    WITH doomed AS MATERIALIZED (SELECT k.job_id,k.run_id,k.window_ordinal,k.part FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id
+        WHERE k.stage='Embedding' AND j.state='Complete' ORDER BY 1,2,3,4 LIMIT 256 FOR UPDATE OF k SKIP LOCKED),
+      unnamed AS (DELETE FROM ch_index_checkpoint_refs r USING doomed d WHERE r.source_job=d.job_id AND r.source_run=d.run_id
+        AND r.source_stage='Embedding' AND r.source_window=d.window_ordinal AND r.source_part=d.part RETURNING 1),
+      removed AS (DELETE FROM ch_index_checkpoints k USING doomed d WHERE k.job_id=d.job_id AND k.run_id=d.run_id AND k.stage='Embedding'
+        AND k.window_ordinal=d.window_ordinal AND k.part=d.part RETURNING 1)
+    SELECT (SELECT count(*) FROM removed)||'|'||(SELECT count(*) FROM unnamed) AS "removed|unnamed";
+    \echo sqlstate :SQLSTATE
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    helper: holds part P0 (key share)
+    removal: 1|1
+    removal: sqlstate 00000
+    purge: ch_chunks 00000 at 0.0 s
+    purge: ch_generations 00000 at 0.0 s
+    purge: ERROR:  deadlock detected
+    purge: DETAIL:  Process N waits for ShareLock on transaction T; blocked by process N.
+    purge: Process N waits for ShareLock on transaction T; blocked by process N.
+    purge: HINT:  See server log for query details.
+    purge: CONTEXT:  while deleting tuple (0,2) in relation "ch_index_checkpoints"
+    purge: SQL statement "DELETE FROM ONLY "public"."ch_index_checkpoints" WHERE $1 OPERATOR(pg_catalog.=) "job_id""
+    purge: ERROR:  current transaction is aborted, commands ignored until end of transaction block
+    purge: ch_jobs 40P01 at 0.0 s
+    purge: ERROR:  current transaction is aborted, commands ignored until end of transaction block
+    purge: ERROR:  current transaction is aborted, commands ignored until end of transaction block
+    purge: ch_revisions 25P02 at 0.0 s
+    purge: end of the transaction
+    end: parts=1 references=0 jobs=2

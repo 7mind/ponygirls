@@ -1,0 +1,26 @@
+# K1: the removal's final form; the purge arrived first and is stopped inside its cascade, holding the reference and not yet the part. The removal waits for nothing and passes the part over; the purge completes
+# Fixture: fixture-k1.sql. Each session is one psql connection; the offset is when it starts.
+
+## session helper, starts at 0 s
+    BEGIN; SELECT 'holds part P0 (key share)' FROM ch_index_checkpoints WHERE job_id='bbbbbbbb-0000-0000-0000-000000000001' AND window_ordinal=0 FOR KEY SHARE; SELECT pg_sleep(3); COMMIT;
+
+## session purge, starts at 0.5 s: purge.sql for source aaaaaaaa-0000-0000-0000-000000000001
+
+## session removal, starts at 1.5 s
+    SET lock_timeout='500ms';
+    SELECT 'references that no other transaction holds: '||count(*) FROM (SELECT 1 FROM ch_index_checkpoint_refs FOR UPDATE SKIP LOCKED) x;
+    \set n 256
+    \i removal.sql
+    \echo sqlstate :SQLSTATE
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    removal: references that no other transaction holds: 0
+    removal: 0|0|1
+    removal: sqlstate 00000
+    helper: holds part P0 (key share)
+    purge: ch_chunks 00000 at 0.0 s
+    purge: ch_generations 00000 at 0.0 s
+    purge: ch_jobs 00000 at 2.5 s
+    purge: ch_revisions 00000 at 2.5 s
+    purge: end of the transaction
+    end: parts=0 references=0 jobs=0

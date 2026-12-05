@@ -1,0 +1,21 @@
+# K2: the lock of an update that changes no key does not make the insert of a row that refers to the chunk wait (E2.R12, first row of its table). The rows are not a state the server produces: the script never takes a chunk of a staged generation
+# Fixture: fixture-k2.sql. Each session is one psql connection; the offset is when it starts.
+
+## session script, starts at 0 s
+    BEGIN;
+    \set lo -1
+    \set lid 00000000-0000-0000-0000-000000000000
+    \i s/script-statement.sql
+    SELECT pg_sleep(2); COMMIT;
+
+## session insert, starts at 0.5 s
+    SET lock_timeout='500ms';
+    INSERT INTO ch_search_chunks SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,'[1,0]'::vector,ch.ordinal
+      FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE ch.id='eeeeeeee-0000-0000-0000-000000000001';
+    \echo the insert of a search row for a chunk that the script holds and has updated: sqlstate :SQLSTATE
+
+## output (each line with the session that printed it; lines of different sessions in the order they arrived)
+    insert: the insert of a search row for a chunk that the script holds and has updated: sqlstate 00000
+    script: cleared 3, last of the batch: ordinal 3
+    script: sqlstate 00000
+    script: clearable chunks left in G (passed_over): 0
