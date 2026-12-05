@@ -64,6 +64,7 @@ final class LiveMcpGraphTest extends munit.FunSuite {
             graph.database.transaction { c =>
               Sql.exec(c,"TRUNCATE ch_sources,ponygirls_account_sessions,ch_groups,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
               Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
+              PostgresAdapter.unregistered(c,config)
             }
             val source=Fixtures.snapshot()
             val receipt=graph.archive.ingest("a",source)

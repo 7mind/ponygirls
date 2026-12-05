@@ -30,6 +30,7 @@ final class StagedGenerationTest extends munit.FunSuite {
       // PostgresAdapter empty their store when a case begins), and the cases here read as `a` what only `a` owns.
       Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups CASCADE")
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
+      PostgresAdapter.unregistered(c,config)
     }
     try f(config,db,new PostgresArchive(db,config)) finally db.close()
   }
