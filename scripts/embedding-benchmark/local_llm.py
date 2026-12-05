@@ -14,6 +14,8 @@ them: it is the same for every judge. The options are a JSON object with exactly
     max_concurrent_sequences the most sequences the engine works on at once, where its own number is more than a
                              model's cache on the GPU can hold and the engine then refuses to start (a model with
                              a state of its own for each sequence).
+    moe_backend              the engine's kernels for the experts of a mixture-of-experts model, where those it
+                             picks by itself cannot be built on this host.
     chat_template_arguments  arguments of the model's chat template, to switch a model's reasoning off: a judge
                              answers within the protocol's bound of tokens, and a model that spends them thinking
                              gives no grade.
@@ -30,15 +32,15 @@ import os
 MAX_MODEL_TOKENS = 8192
 ALLOWED_GPUS = ("1", "2", "3", "4", "5", "6", "7")
 OPTION_KEYS = ("gpus", "gpu_memory_share", "tokenizer_mode", "config_format", "load_format", "limit_mm_per_prompt", "max_concurrent_sequences",
-               "chat_template_arguments")
+               "moe_backend", "chat_template_arguments")
 # The engine's name of each option that goes to the engine when it is stated.
 _ENGINE_NAMES = {"tokenizer_mode": "tokenizer_mode", "config_format": "config_format", "load_format": "load_format", "limit_mm_per_prompt": "limit_mm_per_prompt",
-                 "max_concurrent_sequences": "max_num_seqs"}
+                 "max_concurrent_sequences": "max_num_seqs", "moe_backend": "moe_backend"}
 # How the harness loaded every model before a judge had options: one GPU, the share of memory below, and no other
 # argument. The first judge and the writer of queries (the same model) are loaded so; the first judge's options
 # file says the same.
 PLAIN_OPTIONS = {"gpus": 1, "gpu_memory_share": 0.92, "tokenizer_mode": None, "config_format": None, "load_format": None,
-                 "limit_mm_per_prompt": None, "max_concurrent_sequences": None, "chat_template_arguments": None}
+                 "limit_mm_per_prompt": None, "max_concurrent_sequences": None, "moe_backend": None, "chat_template_arguments": None}
 
 
 def identity(model_dir):
@@ -61,7 +63,7 @@ def checked_options(options):
         refuse("ask for a number of GPUs that is not 1 to %d" % len(ALLOWED_GPUS))
     if type(options["gpu_memory_share"]) is not float or not 0.0 < options["gpu_memory_share"] <= 1.0:
         refuse("give a share of GPU memory that is not a fraction above 0 and at most 1")
-    for name in ("tokenizer_mode", "config_format", "load_format"):
+    for name in ("tokenizer_mode", "config_format", "load_format", "moe_backend"):
         if options[name] is not None and (type(options[name]) is not str or not options[name]):
             refuse("give a %s that is neither null nor a name" % name)
     limits = options["limit_mm_per_prompt"]
