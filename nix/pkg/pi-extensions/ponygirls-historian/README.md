@@ -64,9 +64,11 @@ one. Beside a switch that is effectively on without a complete destination the
 dialog notes `needs a destination`. With the row selected, the global tab names
 `historian-chronicle.json` as the file its value is saved to. An Apply saves in a
 fixed order: the capture settings, then the upload switch of the tab, then, for ON
-in the session or project tab, the fingerprint of the token (in the global tab the
-switch and the fingerprint are one write). If a later step fails, the error says
-what was saved before it.
+in the session or project tab, the fingerprint of the token. In the project tab the
+capture settings and the switch are one write of the project file, at the location
+that was read, confirmed and locked when the Apply began; a location that no longer
+matches is refused. In the global tab the switch and the fingerprint are one write.
+If a later step fails, the error says what was saved before it.
 
 Project preferences live at `<cwd>/.pi/historian.json`, independently of the shared
 journal identity, and are set in the `settings` dialog. Only the file of a trusted
