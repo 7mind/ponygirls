@@ -578,6 +578,12 @@ below).
   psql -X -q -v ON_ERROR_STOP=1 -c 'SET ROLE <owner>' -f chronicle/scripts/build-036-search-words.sql    # an admin session
   ```
 
+  Run it only so, with `-f` in a session of its own: a failure then ends the session and with it the start lock that
+  step 2 holds ("Locks of step 2" below). Run from an open interactive session (`\i`), a failure in step 2 returns to
+  the prompt with the lock still held, and a second run in that session takes it a second time and gives it back
+  once: it stays held through the batches and until that session ends, and every start of a release fails at its
+  lock timeout meanwhile.
+
   It prints `BUILD036.<key>|<value>` lines (names, counts and ids, never stored text) and ends with
   `BUILD036.result|built` once the ledger row is written.
 - **How long.** Measured on production on 2026-12-05 (read-only, the functions' bodies written out): the work of
@@ -647,6 +653,11 @@ below).
   start's first phase and for another session of the script in its step 2. It asks for the lock before the 5 s
   apply, so that wait has no bound, prints `BUILD036.start_lock|held` once it has it, and gives it back after the
   file; a session that ends inside step 2 gives it back by ending.
+  A start waits for the lock at most its own lock timeout (`lockTimeoutMs`, 35 s as deployed), then fails and is
+  started again. Sessions queued for step 2 can outlast that while the objects are not all made: each can wait up to
+  5 s for a table lock at each of the file's four statements that take one; so can one session given a large
+  `-v lock_timeout`. So start no release while sessions of the script are in step 2: a session has left it once it
+  has printed `BUILD036.objects|present`, or has ended.
 - **A start that makes the objects itself** (a small archive on which the script has not run) holds the same locks
   until its first transaction commits. As for migrations 033 and 034, that first application is an offline step: the
   previous release must not serve beside it.
