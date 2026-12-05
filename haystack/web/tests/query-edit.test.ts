@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  appendField, appendFilter, completionEdit, completionRange, DIRECTIVE_FIELD, directiveOf, directiveValueRange, directiveValues, hasConjunct, NO_SUGGESTION, replaceDirective,
+  appendField, appendFilter, completionEdit, completionRange, conjoinTerms, DIRECTIVE_FIELD, directiveOf, directiveValueRange, directiveValues, hasConjunct, NO_SUGGESTION, replaceDirective,
   suggestionDetail, suggestionList, toggleConjunct, withDirectivePrefix,
 } from "../src/query-edit.ts";
 
@@ -222,4 +222,53 @@ test("J1: the dashboard completes mode: and its three values itself", () => {
   assert.equal(suggestionDetail("MODE:lexical"), "every word must occur");
   assert.equal(suggestionDetail("mode:semantic"), "nearest in meaning");
   for (const suggestion of ["mode:", "type:fact", 'tag:"mode:hybrid"']) assert.equal(suggestionDetail(suggestion), null, suggestion);
+});
+
+// The server's lexer separates terms at space, tab, line feed and carriage return only: a no-break space is part of a term.
+const NBSP = "\u00a0";
+const LEXER_SPACE = /[ \t\n\r]/;
+const DIRECTIVE_TERM = /^mode:(lexical|semantic|hybrid)$/i;
+
+test("a term ends where the server's lexer ends it: a shortcut turned off leaves the other text as it was and one directive", () => {
+  const query = `tag:x${NBSP}mode:hybrid mode:lexical archived:true`;
+  assert.equal(hasConjunct(query, "archived:true"), true);
+  const off = toggleConjunct(query, "archived:true");
+  assert.equal(off, `tag:x${NBSP}mode:hybrid mode:lexical`, "the tag keeps its value, and nothing in it becomes a term");
+  assert.equal(`tag:x${NBSP}mode:hybrid mode:lexical`.split(LEXER_SPACE).filter((term) => DIRECTIVE_TERM.test(term)).length, 1);
+  assert.deepEqual(directiveOf(`tag:x${NBSP}mode:hybrid mode:lexical`), { mode: "lexical", start: 18, end: 30 });
+  assert.equal(hasConjunct(`tag:x${NBSP}archived:true`, "archived:true"), false, "what stands after a no-break space is no term of its own");
+});
+
+test("the token being completed ends where the server's lexer ends it: the directive is not completed inside a tag's value", () => {
+  const query = `tag:x${NBSP}mode:s`;
+  const range = completionRange(query, query.length, query.length);
+  assert.deepEqual(range, { start: 0, end: query.length, fragment: query });
+  assert.equal(directiveValues(query), null, "the token is a tag's value: the server is asked about it");
+  assert.deepEqual(completionRange(`deploy tag:x${NBSP}mode:s)`, 12, 12), { start: 7, end: 19, fragment: "tag:x" }, "the whole token, to the parenthesis");
+  assert.deepEqual(completionEdit(`ty${NBSP}x`, { start: 0, end: 2 }, "type:fact"), { query: `type:fact ${NBSP}x`, caret: 10 }, "a no-break space after the insertion separates nothing: a space is added");
+  assert.deepEqual(completionEdit("ty\tx", { start: 0, end: 2 }, "type:fact"), { query: "type:fact\tx", caret: 9 }, "the lexer's white space separates");
+});
+
+test("a no-break space stays inside its term through every conjoining edit", () => {
+  const cases: ReadonlyArray<{ query: string; term: string }> = [
+    { query: `tag:x${NBSP}y`, term: `tag:x${NBSP}y` },
+    { query: `deploy tag:x${NBSP}y`, term: `tag:x${NBSP}y` },
+    { query: `tag:x${NBSP}y OR deploy`, term: `tag:x${NBSP}y` },
+    { query: `tag:x${NBSP}y mode:lexical`, term: `tag:x${NBSP}y` },
+    { query: `deploy tag:x${NBSP}`, term: `tag:x${NBSP}` },
+    { query: `${NBSP}x deploy`, term: `${NBSP}x` },
+  ];
+  const kept = (edited: string | null, query: string, edit: string) => {
+    if (edited === null) throw new Error(`${edit} refused ${JSON.stringify(query)}`);
+    assert.ok(edited.includes(query), `${edit} of ${JSON.stringify(query)} keeps its text: ${JSON.stringify(edited)}`);
+    return edited;
+  };
+  for (const { query, term } of cases) {
+    kept(appendFilter(query, "project", "p"), query, "appendFilter");
+    kept(conjoinTerms(query, ["archived:all"]), query, "conjoinTerms");
+    assert.equal(appendField(query, "type"), `${query} type:`);
+    const on = kept(toggleConjunct(query, "archived:true"), query, "toggleConjunct on");
+    const off = toggleConjunct(on, "archived:true");
+    assert.ok(off !== null && off.split(LEXER_SPACE).some((part) => part === term || part === `(${term}` || part === `${term})`), `toggleConjunct off of ${JSON.stringify(on)} keeps ${JSON.stringify(term)}: ${JSON.stringify(off)}`);
+  }
 });
