@@ -11,8 +11,8 @@ import java.util.UUID
   * embedding space and in nothing else, so they ask the same annotation model the same request for the same window.
   *
   * The rule is apart from [[IndexCheckpoints]]'s own reads on purpose. Where no second embedding space of a claim's
-  * annotation identity is registered ([[secondSpace]]), a run reads and records accepted work by `IndexCheckpoints.read`
-  * and `reuse` as they are, and nothing here is evaluated but that one question. */
+  * annotation identity is registered ([[secondSpace]]), a run reads and records accepted work as the release before
+  * this rule did (`IndexCheckpoints.read`, `reuse`), and of this module that one question alone is asked. */
 private[chronicle] object PublishedDecisions {
   /** Whether a profile of `profile`'s policy and descriptor is registered on another embedding space than `profile`'s:
     * a second distinct space of its annotation identity. A second profile of the same policy and descriptor on the
@@ -48,11 +48,11 @@ private[chronicle] object PublishedDecisions {
     * named checkpoint's is equal: a content hash is a hash over the profile and the input, and the server's writers
     * compute it and the input hash from one input. Else, for a decision where a second embedding space of the claim's
     * annotation identity is registered (`secondSpace`), shown when the named decision is `verified` for the key's
-    * input: that is the way of the references that a run records there to a decision of a job of another profile,
-    * whose content hash holds that other profile, and to a decision without a content hash. Where none is
-    * registered, and for an embedding part, the check is the one of the release before and `verified` is not
-    * evaluated: a key that has a content hash names a checkpoint of that content hash and no other, and a key
-    * without one names whatever its reference does. */
+    * input: the one way in which a reference to a decision of a job of another profile, whose content hash holds
+    * that other profile, and a reference to a decision without a content hash can be read. Where none is registered,
+    * and for an embedding part, the check is the one of the release before and `verified` is not evaluated: a key
+    * that has a content hash names a checkpoint of that content hash and no other, and a key without one names
+    * whatever its reference does. */
   def names(key: CheckpointKey,named: Option[String],secondSpace: => Boolean,verified: => Boolean): Boolean =
     key.contentHash.exists(named.contains) || (if(key.stage==IndexingStage.Annotation && secondSpace) verified else key.contentHash.isEmpty)
 }
