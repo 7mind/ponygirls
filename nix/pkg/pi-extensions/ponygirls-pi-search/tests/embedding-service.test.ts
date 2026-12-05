@@ -215,6 +215,45 @@ test('the requests of a call respect the bound of a request to the byte: a reque
   }
 });
 
+test('documentsInOneRequest makes one request of the first texts that it holds, and checks every text first', async () => {
+  const texts = Array.from({ length: 20 }, (_unused, number) => `text ${number}`);
+  const { embedder, sent } = reportedEmbedder({ maxBatch: 8 }, embedding(STAMP));
+  const vectors = await embedder.documentsInOneRequest(texts, NEVER_ABORTED);
+  assert.deepEqual(sent.map(inputsOf), [texts.slice(0, 8).map((text) => `document: ${text}`)]);
+  assert.deepEqual(vectors.map((vector) => [...vector]), texts.slice(0, 8).map((_text, number) => float32(vectorOf(number, DIMENSIONS))));
+  assert.equal((await embedder.documentsInOneRequest(texts.slice(0, 3), NEVER_ABORTED)).length, 3);
+  assert.deepEqual(sent.map((request) => inputsOf(request).length), [8, 3]);
+  // A text that no request can hold refuses the call, wherever it stands, before anything is sent.
+  assert.deepEqual(await failureOf(embedder.documentsInOneRequest([...texts, 'b\ud800'], NEVER_ABORTED)), { kind: 'input', fault: 'not-encodable', index: 20 });
+  assert.deepEqual(await failureOf(embedder.documentsInOneRequest([], NEVER_ABORTED)), { kind: 'input', fault: 'no-text', index: null });
+  assert.deepEqual(await failureOf(embedder.documentsInOneRequest(texts, AbortSignal.abort())), { kind: 'cancelled' });
+  assert.equal(sent.length, 2);
+});
+
+test('a call that ends while the credential is read sends nothing', async () => {
+  const { dependencies, sent } = scripted(embedding(STAMP));
+  let read: () => void = () => undefined;
+  const slow: EmbeddingDependencies = {
+    ...dependencies,
+    readCredentialFile: async (path, maxBytes) => {
+      await new Promise<void>((resolve) => { read = resolve; });
+      return dependencies.readCredentialFile(path, maxBytes);
+    },
+  };
+  const embedder = embeddingService(reportedConfiguration(NO_CHANGE), slow).bound(REPORTED);
+  for (const begin of [(signal: AbortSignal) => embedder.query('text 1', signal), (signal: AbortSignal) => embedder.documents(['text 1', 'text 2'], signal)]) {
+    const caller = new AbortController();
+    const call = begin(caller.signal);
+    assert.equal(await settled(call), false);
+    caller.abort();
+    assert.deepEqual(await failureOf(call), { kind: 'cancelled' });
+    // The credential is read after the call has ended: the request it was read for does not leave.
+    read();
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    assert.equal(sent.length, 0);
+  }
+});
+
 test('a text beyond its bound refuses the whole call before anything is sent, and names the text', async () => {
   const bytes = (text: string): number => Buffer.byteLength(text, 'utf8');
   const prefixBytes = bytes(REPORTED.space.documentPrefix);

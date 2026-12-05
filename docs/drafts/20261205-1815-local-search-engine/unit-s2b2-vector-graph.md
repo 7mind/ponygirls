@@ -8,6 +8,14 @@ README of `nix/pkg/pi-extensions/ponygirls-pi-search/`, above all its part on ve
 **Base:** the commit your worktree is at after the merge your task message names. Work only in that worktree;
 commit there (one commit per finished part); do not push.
 
+**Narrowed by the coordinator on 2026-12-05, after two review rounds** (the text below is the contract as
+narrowed). Nine of the fourteen blocking findings of the two rounds were about the graph's file: which file a
+record names, what a save may remove, what a reopened graph may trust. No slow start has been observed that the
+file would cure. So the file is split off: **the graph lives in memory only and is built from the table at each
+start.** Two things follow and are new: a vector's id is live once (the store gives a vector that becomes live
+again a new id), so that the graph never has to look below the last id it took in; and the rule on stale keys is
+a plain count.
+
 ## Purpose
 
 The owner decided: "SQLite for text, USearch (HNSW) for the vectors from the start." The vectors are in the store
@@ -18,17 +26,26 @@ nearest to this vector".
 What can go wrong here, in the order of what it costs: a hit that is not a chunk of the index now, or not in the
 asked scope, or a chunk under another vector than its own (a wrong answer); an answer that silently leaves out
 vectors the graph does not hold yet (a partial answer taken for a whole one); a session that stalls because the
-graph is being built; a graph file that does not belong to the table it is used with.
+graph is being built.
 
 ## What is fixed
 
-- **The vectors are in SQLite; the graph is derived from them.** Nothing exists only in the graph or its file. A
-  graph can always be built again from `Vectors.read`.
+- **The vectors are in SQLite; the graph is derived from them and lives in memory only.** Nothing exists only in
+  the graph, and nothing of it is written to disk: each process builds its graph from `Vectors.read` by `advance`.
+  At about 2 ms a vector (facts file) that is seconds for a project's journal and three to four minutes of bounded
+  slices for the largest session measured; until it is done, `lacking` says what is not in the graph. A file that
+  keeps the graph between starts is a later unit, if a start is ever observed to be too slow.
 - **Settings**, from the measurement of proposal 4.3: inner product over the stored unit vectors, 2-byte floats
   (`f16`), connectivity 32, 256 candidates at insertion, search effort 1,024, `multi: false`. Named constants.
 - **Insertion on one thread** (`threads` 1): with more, the addon leaves vectors unreachable (facts file).
 - **The graph's key of a vector is the vector's id** in the store. Ids ascend and the id of a committed vector is
   never given to another; the graph reads committed state.
+- **An id is live once.** A vector that stopped being live (its document was replaced or removed, or the text
+  half was emptied by a change of versions) never becomes live again under the same id: when a document is put
+  again with the digest that kept vectors belong to, the store gives those vectors new ids in that transaction.
+  So everything live that the graph does not hold has an id above the last one it took in, and the graph keeps
+  no list of ids to come back to. (This is a change of the store, in `src/vectors/` and where the store puts a
+  document; it is yours for this unit.)
 - **`exactSearch` of the addon is not used** (facts file: it reads a typed-array view from the start of its
   buffer). The exact ranking is `Vectors.exact`.
 - **The addon is loaded when a graph is opened, not when the package is imported.** A consumer that uses only the
@@ -51,8 +68,6 @@ export interface VectorGraph {
   nearest(query: Float32Array, k: number, scope: Scope): Nearest;
   /** Of the `k` nearest by `Vectors.exact` for each query, the share that `nearest` returns: the graph measured. */
   agreement(queries: readonly Float32Array[], k: number): number;
-  /** Writes the graph to its file when it holds enough more than the file, or when forced. */
-  save(force: boolean): Saved;
   close(): void;
 }
 export interface Nearest {
@@ -76,30 +91,17 @@ export interface Nearest {
   counts the live vectors in scope that it does not hold. An empty graph answers no hits and counts all of them.
 - **`advance`** reads the vectors after the last id the graph holds, adds them, and stops when the budget ends (a
   number of vectors and a time, the time by the injected clock). It is the only thing that grows the graph.
-- **Stale keys.** A vector whose document was replaced or removed stays in the graph until `nearest` meets it. When
-  the graph holds more keys that are not live than a named share of its size, it is discarded and built again by
-  `advance`; until then `nearest` answers from what is there and `lacking` counts the rest.
-- **The file** (only for an index in a directory; an index in memory has a graph in memory and no file):
-  - It is a cache of the graph for the next start. One file per space, named by the engine with the space's
-    number in the store and a generation, inside the index's directory.
-  - The store records, per space: the generation that is current, the last vector id that file holds, how many
-    keys, and the settings and versions it was built under.
-  - **Open:** if the store names a file, the file is there, loads, and has the recorded number of keys and the
-    recorded settings, the graph starts from it; otherwise it starts empty and `advance` builds it.
-  - **Save:** written under a temporary name, renamed to the name of the next generation, then recorded in the
-    store by a compare-and-set against the generation this graph started from or last recorded. If another process
-    recorded a generation first, this file is removed and nothing else changes. Files of generations the store no
-    longer names are removed; a file that a saver in another process may still be writing is not.
-  - **When to save** unforced: when the graph holds at least a named number and a named share more vectors than
-    the file. Forced: always, if it holds anything the file does not.
-  - Removing the vectors of a space, or a change of versions that removes them, removes the record; the file is
-    then one the store does not name.
-- **Several processes** each have their own graph in memory, built from the same file and table. A vector put by
-  one is added by another's `advance`; a document removed by one disappears from another's answers through the
-  check against the table.
-- **Transactions.** The graph is not transactional. `advance` and `save` are refused, with a typed error, inside a
-  transaction of the index, because they must read committed state; `nearest` inside one answers from the graph as
-  it is and checks against the transaction's view.
+- **Stale keys.** A vector that is no longer live stays in the graph until `nearest` meets it and takes it out.
+  They cost room in the graph's answers, not correctness. `advance` counts them plainly: the keys the graph holds,
+  less the live vectors of the space with an id up to the last one taken in (one count in the store, no vectors
+  read). When that is more than a named share of what the graph holds, the graph is discarded and built again by
+  `advance` from the first id; until it is built, `lacking` counts the rest.
+- **Several processes** each have their own graph in memory, built from the same table. A vector put by one is
+  added by another's `advance`; a document removed by one disappears from another's answers through the check
+  against the table.
+- **Transactions.** The graph is not transactional. `advance` is refused, with a typed error, inside a transaction
+  of the index, because it must read committed state; `nearest` inside one answers from the graph as it is and
+  checks against the transaction's view.
 
 ## What the tests must show
 
@@ -121,12 +123,12 @@ something to get wrong.
    small scope is answered exactly and says so; scope `all` says `graph`.
 6. **Replaced and removed documents**: never among the hits, in the process that removed them and in another
    graph opened on the same index; the rebuild when stale keys pass their share.
-7. **The file**: save, open again, the same answers without a rebuild (count what `advance` adds: nothing); a
-   missing file, a file of another size, a record without a file, a file without a record: each starts empty and
-   builds; a file the store does not name is removed; two graphs on one index both saving: one generation wins,
-   the other's file is gone, both keep answering; the unforced rule saves at its threshold and not before.
-8. **Removal of a space** and a change of versions that removes the vectors: the next open builds from nothing and
-   never loads the old file.
+7. **An id is live once**: an index emptied by a change of its text versions, then documents put again with
+   their digests: their vectors have new ids, above every id given before; a graph that was built before
+   takes them in by `advance` alone and never answers with the old ids; the vectors' values are unchanged.
+8. **A graph built again in another process or after `close`**: the same answers as the first, from the table
+   alone; removal of a space, and a change of versions that removes the vectors, leave a graph that answers
+   nothing and lacks nothing until vectors are put.
 9. **The addon cannot load**: opening a graph is a typed error, and the text half of the package still works
    (import the package where the addon is not resolvable).
 10. **Transactions**: the refusals; `nearest` inside a transaction.
@@ -139,9 +141,10 @@ Timing is not asserted; the bound of test 2 is on agreement, not on time. Tests 
   in the package's entry file; the README (a section on the graph); `package.nix` of the package and its two
   entries in `flake.nix`, so that `usearch` resolves from the built package and in its check (the flake package
   `usearch-node`).
-- Yours where the graph needs it, and no further: in `src/vectors/` one reading method that gives the chunks of a
-  set of vector ids, with its test; the table that records a space's file, beside the vector tables and removed
-  with them; in the store an internal way to learn the index's real directory.
+- Yours where the graph needs it, and no further: in `src/vectors/` what the graph reads (the chunks of a set of
+  vector ids; the count of live vectors up to an id), with tests; in `src/vectors/` and where the store puts a
+  document, the new ids of vectors that become live again, with its tests. No table for the graph, no file, no
+  way to learn the index's directory.
 - Not yours: the meaning or signature of anything the package exports today; `src/embedding/` (another unit works
   there now); every extension; the proposal.
 
@@ -158,6 +161,6 @@ All exit 0.
 ## Report
 
 At most 600 words: what was built, the commits, the count of tests run, the result of each acceptance command, the
-observed agreement and the bound you set, the named numbers you chose (the small scope, the share of stale keys,
-the saving rule) with a reason each, every place where this brief left behaviour open (with the options and the one
+observed agreement and the bound you set, the named numbers you chose (the small scope, the share of stale keys)
+with a reason each, every place where this brief left behaviour open (with the options and the one
 you took), and what you did not verify.

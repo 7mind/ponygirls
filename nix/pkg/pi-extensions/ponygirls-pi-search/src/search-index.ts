@@ -5,7 +5,8 @@ import { chunksOf } from './chunks.ts';
 import { IndexDirectoryNotNameable, IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal } from './errors.ts';
 import { literalForm, trigramExpression } from './literal.ts';
 import {
-  DELETE_VECTORS_OF_KEY, DELETE_VECTORS_OF_OTHER_DIGESTS, INSERT_HIGHEST_VECTOR_ID, INSERT_VECTOR_VERSION, SELECT_HIGHEST_VECTOR_ID, SELECT_VECTOR_VERSION,
+  DELETE_VECTORS_OF_DOCUMENT, DELETE_VECTORS_OF_KEY, DELETE_VECTORS_OF_OTHER_DIGESTS, INSERT_HIGHEST_VECTOR_ID, INSERT_VECTOR, INSERT_VECTOR_VERSION,
+  SELECT_HIGHEST_VECTOR_ID, SELECT_VECTORS_OF_DOCUMENT, SELECT_VECTOR_VERSION,
   VECTOR_FORM_VERSION, VECTOR_SCHEMA, VECTOR_TABLE_PREFIX,
 } from './vectors/schema.ts';
 import { indexBody, wordExpression } from './word-tokens.ts';
@@ -247,6 +248,9 @@ class SqliteSearchIndex implements SearchIndex, Store {
   private readonly insertWords: StatementSync;
   private readonly deleteWords: StatementSync;
   private readonly deleteVectorsOfOtherDigests: StatementSync;
+  private readonly selectVectorsOfDocument: StatementSync;
+  private readonly deleteVectorsOfDocument: StatementSync;
+  private readonly insertVector: StatementSync;
   private readonly deleteVectorsOfKey: StatementSync;
   private readonly countDocuments: StatementSync;
   private readonly countChunks: StatementSync;
@@ -271,6 +275,9 @@ class SqliteSearchIndex implements SearchIndex, Store {
     this.insertWords = database.prepare('INSERT INTO words(rowid, body) VALUES(?, ?)');
     this.deleteWords = database.prepare('DELETE FROM words WHERE rowid IN (SELECT id FROM chunk WHERE document = ?)');
     this.deleteVectorsOfOtherDigests = database.prepare(DELETE_VECTORS_OF_OTHER_DIGESTS);
+    this.selectVectorsOfDocument = database.prepare(SELECT_VECTORS_OF_DOCUMENT);
+    this.deleteVectorsOfDocument = database.prepare(DELETE_VECTORS_OF_DOCUMENT);
+    this.insertVector = database.prepare(INSERT_VECTOR);
     this.deleteVectorsOfKey = database.prepare(DELETE_VECTORS_OF_KEY);
     this.countDocuments = database.prepare('SELECT count(*) AS n FROM document');
     this.countChunks = database.prepare('SELECT count(*) AS n FROM chunk');
@@ -294,6 +301,14 @@ class SqliteSearchIndex implements SearchIndex, Store {
       }
       // Also where no document was held: an index emptied for other text versions keeps its vectors.
       this.deleteVectorsOfOtherDigests.run(document.key, document.digest);
+      // The vectors kept for this text were not live while the index did not hold it: they get new ids.
+      const kept = this.selectVectorsOfDocument.all(document.key, document.digest);
+      this.deleteVectorsOfDocument.run(document.key, document.digest);
+      for (const vector of kept) {
+        const value = vector['value'];
+        if (!(value instanceof Uint8Array)) throw new TypeError('a stored vector is not a blob');
+        this.insertVector.run(integer(vector, 'space'), document.key, document.digest, integer(vector, 'start'), integer(vector, 'length'), value);
+      }
       const id = Number(this.insertDocument.run(document.key, document.digest).lastInsertRowid);
       this.insertLiteral.run(id, literalForm(document.text));
       for (const chunk of chunksOf(document.text)) {

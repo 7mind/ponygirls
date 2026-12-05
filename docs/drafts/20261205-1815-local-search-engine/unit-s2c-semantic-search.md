@@ -7,6 +7,11 @@ sections 5 and 6 of `docs/drafts/20261205-1815-local-search-engine.md` (the prop
 **Base:** the commit your worktree starts from. Work only in that worktree; commit there (one commit per finished
 part); do not push.
 
+**Amended by the coordinator on 2026-12-05, after two review rounds** (the text below is the contract as amended):
+the text a consumer gives is trusted to be the text it indexed; cancellation is a duty at the waits for the service
+and not in every ordering of microtasks; a step's report describes what the step saw; the budget bounds the work
+that grows with the corpus, apart from two named places; the two additions to landed interfaces are approved.
+
 ## Purpose
 
 The package has the parts of a search by meaning: a store of documents and chunks with ranked word search, a
@@ -70,14 +75,27 @@ export interface SemanticSearch {
 ### Embedding in the background: `step`
 
 - A step does, in this order and within its budget: learn and adopt the manifest if that is still to do; embed
-  chunks that have no vector; let the graph take in stored vectors; save the graph when its rule says so; remove
-  the vectors of other spaces when the rule above allows.
-- **At most one request to the embedding service per step**, of at most a named number of chunks. The consumer
-  calls `step` again; the report says whether anything is left to do and when the next attempt is allowed.
-- **The text of a chunk comes from the consumer** (`TextSource`), because the index stores none. The text given
-  for a document is checked before use: cut by the package's chunk rule it must give exactly the chunks the index
-  holds for that document. A document whose text is null or does not pass is counted as unavailable and skipped;
-  it does not stop the chunks after it from being embedded, in this step or later ones.
+  chunks that have no vector; let the graph take in stored vectors; remove the vectors of other spaces when the
+  rule above allows. The graph lives in memory only (unit S2b2 as landed): it is built again from the stored
+  vectors by these steps after every start, and until it holds them all, a page says what it lacks.
+- **At most one request to the embedding service per step**, of at most a named number of chunks, whatever the
+  client's own bounds are (the client has a call that makes exactly one request). The consumer calls `step`
+  again; the report says whether anything is left to do and when the next attempt is allowed. **What a report
+  says is what its step saw:** `more: false` means that this step found nothing to embed and nothing for the graph
+  to take in. A consumer keeps calling `step` at its own pace for as long as the object is open, because another
+  process, or a later `put`, can add work at any time; a page's `pending` and `status()` are computed when asked.
+- **The budget** bounds the work of a step that grows with the corpus: reading texts, reading the chunks without
+  a vector, and the graph's taking in. Two things are outside it and are named in the README with what they cost:
+  the graph's count of its live keys (`campaign.md`, known limits), and the one transaction that proves, before
+  the vectors of other spaces are removed, that the adopted space lacks nothing; that proof runs only in a step
+  that has such vectors to remove.
+- **The text of a chunk comes from the consumer** (`TextSource`), because the index stores none. The consumer is
+  this repository's own code (`campaign.md`, section 4): the text it gives for a key and a digest is trusted to be
+  the text it indexed under them. One cheap check guards against a consumer's bug, and is not proof of identity:
+  cut by the package's chunk rule the text must give exactly the chunks the index holds for that document. The
+  package does not compute or compare digests of texts: a digest is the consumer's own name for a text. A
+  document whose text is null or does not pass is counted as unavailable and skipped; it does not stop the chunks
+  after it from being embedded, in this step or later ones.
 - **A vector is stored only for the text it was made from**: `Vectors.put` refuses a chunk whose document changed
   meanwhile; that refusal loses the vectors of that document only, and the new text is embedded by a later step.
 - **Back-off.** After a failed request the next one is not made before a time that grows with each failure in a
@@ -102,14 +120,18 @@ export interface SemanticSearch {
   leg refuses the query. `hybrid` never answers with one leg because the other failed.
 - **Bounds.** A query has the bound of the word search; a page's `limit` is 1 to 100 and a page lies within a
   named window of each leg's best. A blank query is refused.
-- A call that is cancelled ends as cancelled and changes nothing.
+- **Cancellation** is the caller's way to stop waiting for the service. A call whose signal is aborted before it
+  starts, or while it waits for the service, ends as cancelled, and nothing it learnt from the service after the
+  abort is kept. An abort that arrives after the last wait for the service may be too late: the call may complete.
+  What a call found out locally before it was cancelled (that a document's text is unavailable, a graph that took
+  in vectors) may stay: it is true and would be found again.
 
 ### Status and close
 
 - `status()` tells, without any request: whether a service is configured; the adopted manifest and its space;
   how many chunks the index has, how many have a vector, how many the graph holds, how many are unavailable; the
   last failure and the time of the next attempt; whether this object holds, and why.
-- `close()` saves the graph and closes it.
+- `close()` closes the graph; nothing of it is kept.
 
 ## What the tests must show
 
@@ -149,8 +171,11 @@ report. Timing is not asserted. Tests must not skip.
 - Yours where this unit needs it, and no further: in `src/vectors/` a way to read the chunks without a vector
   beyond those already seen in a pass (so that unavailable documents at the front cannot starve the rest), with
   its test; in the store the table that records adoptions.
-- Not yours: the meaning or signature of anything the package exports today; `flake.nix` (the check picks up new
-  test files by itself); every extension; the proposal.
+- Approved after the first review, as additions that change no existing member: `BoundEmbedder.documentsInOneRequest`
+  (the one request of a step) and `VectorGraph.nearestHeld` (an answer that ranks no vector the graph does not
+  hold). No code outside this package implements those two interfaces.
+- Not yours: the meaning or signature of any existing member that the package exports; `flake.nix` (the check
+  picks up new test files by itself); every extension; the proposal.
 
 ## Acceptance (from the worktree's root; everything committed)
 

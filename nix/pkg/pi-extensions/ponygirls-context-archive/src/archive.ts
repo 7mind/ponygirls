@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { estimateTokens, type ContextEditableContent, type ProjectedSessionEntry, type SessionBoundaryDraft, type SessionEntry, type SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { fold, parts, runs, spaced, words } from "@ponygirls/pi-search";
 
 export const ARCHIVE_TYPE = "ponygirls.context-archive";
 export const RECALL_TOOL = "context_recall";
@@ -32,22 +33,24 @@ export const DEFAULT_POLICY: Readonly<ArchivePolicy> = {
 };
 
 type InputField = { block: number; field: "command" | "content" };
-interface ArchiveRecord {
+export interface ArchiveRecord {
   version: 1;
   entryId: string;
   sha256: string;
   selection: { kind: "result" } | { kind: "inputs"; fields: InputField[] };
 }
 type ArchivedSource = SessionMessageEntry & { message: Extract<AgentMessage, { role: "assistant" | "toolResult" }> };
-interface Archive {
+export interface Archive {
   record: ArchiveRecord;
   source: ArchivedSource;
   replacement: ContextEditableContent;
   active: boolean;
 }
+export type FindMode = "literal" | "words";
 export type RecallRequest =
   | { action: "list"; offset: number; limit: number }
-  | { action: "find"; query: string; offset: number; limit: number }
+  /** Without `mode` a find is literal. */
+  | { action: "find"; mode?: FindMode; query: string; offset: number; limit: number }
   | { action: "read"; entryId: string; sha256: string; offset: number; limit: number };
 export interface ArchiveCatalogItem {
   entryId: string;
@@ -63,9 +66,20 @@ export interface ArchiveMatch {
   readOffset: number;
   readLimit: number;
 }
+/** A chunk of archived text that a word search ranked; the coordinates are those of a literal match. */
+export interface ArchiveWordHit {
+  entryId: string;
+  sha256: string;
+  score: number;
+  excerpt: string;
+  readOffset: number;
+  readLimit: number;
+}
 export type RecallResponse =
   | { warning: string; items: ArchiveCatalogItem[]; total: number; nextOffset: number | null }
   | { warning: string; matches: ArchiveMatch[]; nextOffset: number | null }
+  /** `total`: the chunks that match; `unindexed`: the archives of the branch that no word search can reach yet. */
+  | { warning: string; hits: ArchiveWordHit[]; total: number; unindexed: number; nextOffset: number | null }
   | { warning: string; entryId: string; sha256: string; payload: string; totalChars: number; nextOffset: number | null };
 
 function json(value: unknown): string {
@@ -89,7 +103,7 @@ interface BranchFold {
   records: Map<string, ArchiveRecord>;
 }
 /** Where what is derived from a branch comes from, and what is told when an original handed out no longer has its digest. */
-interface Verifier {
+export interface Verifier {
   fold(branch: SessionEntry[]): BranchFold;
   digest(message: AgentMessage): string;
   /** The archive of a manifest, its original, and the latest edit of that original on the branch (undefined: none). */
@@ -117,12 +131,18 @@ export class ArchiveLedger implements Verifier {
     return foldEntries(this.known.fold, branch, (message) => this.digest(message));
   }
   digest(message: AgentMessage): string {
+    return this.digestTelling(message, () => {});
+  }
+  /** As `digest`. Where the message has to be serialised and hashed for it, `taken` gets the serialised form. */
+  digestTelling(message: AgentMessage, taken: (sha256: string, payload: string) => void): string {
     // A malformed journal can hold a message that is no object: it cannot be a key, and is hashed each time.
     if (typeof message !== "object" || message === null) return digest(message);
     let known = this.known.digests.get(message);
     if (known === undefined) {
-      known = digest(message);
+      const payload = json(message);
+      known = payloadDigest(payload);
       this.known.digests.set(message, known);
+      taken(known, payload);
     }
     return known;
   }
@@ -142,6 +162,18 @@ function nothingKnown() {
 }
 function emptyFold(): BranchFold {
   return { entries: [], sources: new Map(), edits: new Map(), records: new Map() };
+}
+/**
+ * `ledger` for one planning. Where it has to serialise and hash an original for its digest, the serialised form is
+ * kept in `payloads` under that digest, so that what indexes the planned batch does not serialise and hash it again.
+ */
+export function keepingPayloads(ledger: ArchiveLedger, payloads: Map<string, string>): Verifier {
+  return {
+    fold: (branch) => ledger.fold(branch),
+    digest: (message) => ledger.digestTelling(message, (sha256, payload) => { payloads.set(sha256, payload); }),
+    archive: (record, source, edit) => ledger.archive(record, source, edit),
+    forget: () => ledger.forget(),
+  };
 }
 function verifiedPayload({ record, source }: Archive, verifier: Verifier): string {
   try {
@@ -229,7 +261,7 @@ function foldEntries(fold: BranchFold, branch: SessionEntry[], digestOf: (messag
   return fold;
 }
 
-function archivesOnBranch(branch: SessionEntry[], verifier: Verifier): Archive[] {
+export function archivesOnBranch(branch: SessionEntry[], verifier: Verifier): Archive[] {
   const { sources, edits, records } = verifier.fold(branch);
   for (const [entryId, content] of edits) {
     if (!records.has(entryId) && content !== null && hasArchiveStub(content, entryId)) throw new Error(`Context archive manifest missing: ${entryId}`);
@@ -246,9 +278,49 @@ function deriveArchive(record: ArchiveRecord, source: SessionMessageEntry, edit:
   return { record, source: source as ArchivedSource, replacement, active: json(edit) === json(replacement) };
 }
 
+/** Where a selected text stands in its original's JSON. */
+export type TextPath = readonly (string | number)[];
+/** One text that `find` searches in an archive. */
+export interface ArchivedText { readonly path: TextPath; readonly text: string }
+/** An original whose manifest a planning has just made; `payload` is its serialised form where the planning took it. */
+export interface PlannedOriginal { readonly record: ArchiveRecord; readonly source: SessionMessageEntry; readonly payload: string | null }
+
+/** The originals of the manifests among `drafts`, each with its serialised form where `payloads` has it under the manifest's digest. */
+export function plannedOriginals(drafts: SessionBoundaryDraft[], entryOf: (id: string) => SessionEntry | undefined, payloads: ReadonlyMap<string, string>): PlannedOriginal[] {
+  return drafts.flatMap((draft) => {
+    if (draft.type !== "custom" || draft.customType !== ARCHIVE_TYPE) return [];
+    const record = parseRecord(draft.data);
+    const source = entryOf(record.entryId);
+    if (source === undefined || source.type !== "message") return [];
+    const payload = payloads.get(record.sha256);
+    return [{ record, source, payload: payload === undefined ? null : payload }];
+  });
+}
+
+/**
+ * The texts that `find` searches in an archive, taken from the serialised original. `payload` is that form where the
+ * caller holds it as the very string the manifest's digest was taken of; null has it made and hashed here. The answer
+ * is null where the original cannot be serialised, has another digest than its manifest's, or is not valid for its
+ * manifest. Nothing is handed out here, so nothing is thrown and the verifier forgets nothing: the next `find` or
+ * `read` of that original says what is wrong with it, as it does today.
+ */
+export function archivedTexts(record: ArchiveRecord, source: SessionMessageEntry, payload: string | null): ArchivedText[] | null {
+  try {
+    const serialised = payload === null ? json(source.message) : payload;
+    if (payload === null && payloadDigest(serialised) !== record.sha256) return null;
+    const original = { ...source, message: JSON.parse(serialised) } as ArchivedSource;
+    replacementFor(record, original);
+    const texts = [...selectedText(record, original)];
+    // A stored text part need not hold a string; the scan fails on such an original, and so it stays with the scan.
+    return texts.every(({ text }) => typeof text === "string") ? texts : null;
+  } catch {
+    return null;
+  }
+}
+
 // Use only the validated manifest selection. Iterate the original blocks, not the order of
 // fields in a manifest, and never join text across a block/argument boundary.
-function* selectedText(record: ArchiveRecord, source: ArchivedSource) {
+function* selectedText(record: ArchiveRecord, source: ArchivedSource): Generator<ArchivedText> {
   const selected = record.selection.kind === "inputs"
     ? new Map(record.selection.fields.map(({ block, field }) => [block, field])) : null;
   for (const [index, part] of source.message.content.entries()) {
@@ -264,7 +336,7 @@ function* selectedText(record: ArchiveRecord, source: ArchivedSource) {
 // A shallow structural prefix, ending at the selected string's opening quote. Let the
 // same JSON serializer as read account for sibling order, escapes and omitted fields.
 // No searching the serialized bytes for a value: metadata may contain an identical one.
-function jsonStringStart(root: unknown, path: (string | number)[]): number {
+function jsonStringStart(root: unknown, path: TextPath): number {
   function prefix(node: unknown, depth: number): unknown {
     if (depth === path.length) return "";
     const key = path[depth];
@@ -282,10 +354,12 @@ function jsonStringStart(root: unknown, path: (string | number)[]): number {
   return json(prefix(root, 0)).length - path.length - 1;
 }
 
-function findArchive(archives: Archive[], verifier: Verifier, query: string, offset: number, limit: number) {
+/** `unread`: the archives that are known to hold no occurrence of `query`; they are not serialised, hashed or searched. */
+function findArchive(archives: Archive[], verifier: Verifier, unread: ReadonlySet<Archive>, query: string, offset: number, limit: number) {
   const matches: ArchiveMatch[] = [];
   let skip = offset;
   for (const archive of archives) {
+    if (unread.has(archive)) continue;
     // In-memory tool objects may implement toJSON(). Match the bytes read will return,
     // including field order and values, not a transient pre-serialization object.
     const payload = verifiedPayload(archive, verifier);
@@ -316,6 +390,124 @@ function findArchive(archives: Archive[], verifier: Verifier, query: string, off
   return { warning: HISTORY_WARNING, matches, nextOffset: null };
 }
 
+/** A chunk of one selected text of an archive, as a word search ranked it; `start` and `length` are in UTF-16 units of that text. */
+export interface RankedChunk { readonly archive: Archive; readonly path: TextPath; readonly start: number; readonly length: number; readonly score: number }
+export interface RankedPage { readonly chunks: readonly RankedChunk[]; readonly total: number; readonly unindexed: number }
+/** The text index under `find`. What it answers is about the archives it is given: those of the branch, in branch order. */
+export interface FindIndex {
+  /**
+   * The archives that hold no occurrence of `query` in any text `find` searches: every such text is indexed under
+   * the archive's digest, and none can contain the literal. Never throws; with nothing known, the answer is empty.
+   */
+  withoutLiteral(archives: readonly Archive[], query: string): ReadonlySet<Archive>;
+  /** The chunks of indexed archives that hold every word of `query`, best first. Throws where the index refuses the request or cannot answer. */
+  ranked(archives: readonly Archive[], query: string, offset: number, limit: number): RankedPage;
+}
+/** No index: `find` reads every archive, and nothing is ranked. */
+const NO_INDEX: FindIndex = {
+  withoutLiteral: () => new Set(),
+  ranked() { throw new Error("Context archive word search needs the search index of a session"); },
+};
+
+/** The words a query asks for: of each run of word characters, its words and its parts. */
+function askedWords(query: string): ReadonlySet<string> {
+  return new Set(runs(query).flatMap((run) => [...words(run), ...parts(run)]));
+}
+/** The span of a source text that one UTF-16 unit of a text derived from it comes from. */
+interface Origin { readonly start: number; readonly end: number }
+/** A text derived from a source text, with the origin of each of its units. */
+interface Derived { readonly text: string; readonly origins: readonly Origin[] }
+
+function asWritten(text: string): Derived {
+  return { text, origins: Array.from({ length: text.length }, (_, at) => ({ start: at, end: at + 1 })) };
+}
+/** The spaced form. `spaced` only ever puts a space between two word characters, so a unit that is not the source's next one is such a space. */
+function spacedForm(source: Derived): Derived {
+  const text = spaced(source.text);
+  const origins: Origin[] = [];
+  let at = 0;
+  for (let unit = 0; unit < text.length; unit++) {
+    if (text.charCodeAt(unit) === source.text.charCodeAt(at)) origins.push(source.origins[at++]);
+    else origins.push({ start: source.origins[at].start, end: source.origins[at].start });
+  }
+  return { text, origins };
+}
+/**
+ * The fold, taken of the whole text as the index takes it. A code point folds to as many units within a text as
+ * alone (what its neighbours decide is which small sigma a capital one becomes), so each unit of the fold is given
+ * the code point it comes from.
+ */
+function foldedForm(source: Derived): Derived {
+  const text = fold(source.text);
+  const origins: Origin[] = [];
+  let at = 0;
+  for (const point of source.text) {
+    const origin = { start: source.origins[at].start, end: source.origins[at + point.length - 1].end };
+    for (let units = fold(point).length; units > 0; units--) origins.push(origin);
+    at += point.length;
+  }
+  if (origins.length !== text.length) throw new Error("Context archive word excerpt: the fold of a text is not the folds of its code points");
+  return { text, origins };
+}
+/** The runs of word characters of a derived text, each with the span of the source it comes from. */
+function* wordSpans(derived: Derived): Generator<Origin & { readonly word: string }> {
+  let from = 0;
+  for (const word of runs(derived.text)) {
+    // Only characters that belong to no word stand between two runs, so the next place of a run's text is the run.
+    const at = derived.text.indexOf(word, from);
+    from = at + word.length;
+    yield { word, start: derived.origins[at].start, end: derived.origins[from - 1].end };
+  }
+}
+/**
+ * Where in a chunk the first word stands that the query asks for, cut as the index cuts a chunk: the words of the
+ * chunk's fold, and the words of the fold of its spaced form. Null where the chunk holds none, which a chunk that
+ * the index ranked for the query cannot be.
+ */
+function firstAsked(chunk: string, asked: ReadonlySet<string>): Origin | null {
+  const written = asWritten(chunk);
+  let first: Origin | null = null;
+  for (const found of [...wordSpans(foldedForm(written)), ...wordSpans(foldedForm(spacedForm(written)))]) {
+    if (asked.has(found.word) && (first === null || found.start < first.start || (found.start === first.start && found.end < first.end))) first = found;
+  }
+  return first;
+}
+
+function findWords(archives: Archive[], verifier: Verifier, index: FindIndex, query: string, offset: number, limit: number) {
+  const page = index.ranked(archives, query, offset, limit);
+  const asked = askedWords(query);
+  // An original that several hits come from is serialised and hashed once in the call.
+  const originals = new Map<Archive, { payload: string; source: ArchivedSource }>();
+  const hits = page.chunks.map(({ archive, path, start: chunkStart, length, score }): ArchiveWordHit => {
+    let original = originals.get(archive);
+    if (original === undefined) {
+      const payload = verifiedPayload(archive, verifier);
+      original = { payload, source: { ...archive.source, message: JSON.parse(payload) } };
+      replacementFor(archive.record, original.source);
+      originals.set(archive, original);
+    }
+    const { payload, source } = original;
+    const selected = [...selectedText(archive.record, source)].find((candidate) => candidate.path.length === path.length && candidate.path.every((step, depth) => step === path[depth]));
+    const chunkEnd = chunkStart + length;
+    if (selected === undefined || chunkEnd > selected.text.length) throw new Error(`Context archive index does not match its original: ${archive.record.entryId}`);
+    const { text } = selected;
+    const occurrence = firstAsked(text.slice(chunkStart, chunkEnd), asked);
+    if (occurrence === null) throw new Error(`Context archive index does not match its original: ${archive.record.entryId}`);
+    let start = Math.max(chunkStart, chunkStart + occurrence.start - FIND_CONTEXT_CHARS);
+    let end = Math.min(chunkEnd, chunkStart + occurrence.end + FIND_CONTEXT_CHARS);
+    // Shrink the excerpt if a cut lands inside a valid surrogate pair, as a literal excerpt does.
+    if ((text.codePointAt(start - 1) ?? 0) > 0xffff) start++;
+    if ((text.codePointAt(end - 1) ?? 0) > 0xffff) end--;
+    const excerpt = text.slice(start, end);
+    const encoded = json(excerpt).slice(1, -1);
+    const readOffset = jsonStringStart(source.message, path) + json(text.slice(0, start)).length - 2;
+    if (!payload.startsWith(encoded, readOffset)) throw new Error(`Context archive excerpt mismatch: ${archive.record.entryId}`);
+    return { entryId: archive.record.entryId, sha256: archive.record.sha256, score, excerpt, readOffset, readLimit: encoded.length };
+  });
+  const next = offset + hits.length;
+  return { warning: HISTORY_WARNING, hits, total: page.total, unindexed: page.unindexed, nextOffset: next < page.total ? next : null };
+}
+
 // Without a ledger every original is hashed at each call. A ledger must return or throw the same.
 export function recallArchive(branch: SessionEntry[], request: RecallRequest): RecallResponse {
   return recallArchiveWith(SCAN, branch, request);
@@ -330,7 +522,12 @@ export function planArchive(branch: SessionEntry[], projection: ProjectedSession
   return planArchiveWith(SCAN, branch, projection, contextWindow, policy, context);
 }
 
+/** The scan: no index narrows `find`. It is what `recallArchiveThrough` must answer for every literal request. */
 export function recallArchiveWith(verifier: Verifier, branch: SessionEntry[], request: RecallRequest): RecallResponse {
+  return recallArchiveThrough(verifier, NO_INDEX, branch, request);
+}
+
+export function recallArchiveThrough(verifier: Verifier, index: FindIndex, branch: SessionEntry[], request: RecallRequest): RecallResponse {
   const maximum = request.action === "list" ? MAX_LIST_ITEMS : request.action === "find" ? MAX_FIND_ITEMS : MAX_READ_CHARS;
   if (!Number.isSafeInteger(request.offset) || request.offset < 0 || !Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > maximum) {
     throw new Error(`Invalid context archive range (limit 1..${maximum})`);
@@ -338,8 +535,14 @@ export function recallArchiveWith(verifier: Verifier, branch: SessionEntry[], re
   if (request.action === "find" && (typeof request.query !== "string" || request.query.length > MAX_FIND_QUERY_CHARS || !request.query.trim())) {
     throw new Error(`Expected a nonblank context archive query of at most ${MAX_FIND_QUERY_CHARS} UTF-16 code units`);
   }
+  if (request.action === "find" && request.mode !== undefined && request.mode !== "literal" && request.mode !== "words") {
+    throw new Error('Expected the context archive find mode "literal" or "words"');
+  }
   const archives = archivesOnBranch(branch, verifier);
-  if (request.action === "find") return findArchive(archives, verifier, request.query, request.offset, request.limit);
+  if (request.action === "find") {
+    if (request.mode === "words") return findWords(archives, verifier, index, request.query, request.offset, request.limit);
+    return findArchive(archives, verifier, index.withoutLiteral(archives, request.query), request.query, request.offset, request.limit);
+  }
   if (request.action === "list") {
     if (request.offset > archives.length) throw new Error("Context archive catalog offset out of range");
     const items = archives.slice(request.offset, request.offset + request.limit).map(({ record, source, active }) => ({

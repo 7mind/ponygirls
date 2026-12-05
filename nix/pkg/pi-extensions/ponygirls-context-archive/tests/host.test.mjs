@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as sdk from "@earendil-works/pi-coding-agent";
@@ -10,6 +10,7 @@ import { ARCHIVE_TYPE, RECALL_TOOL, recallArchive } from "../src/archive.ts";
 import { FilePreferenceStore } from "../src/preferences.ts";
 import { SESSION_SETTING_TYPE, sessionOverrides } from "../src/session-settings.ts";
 import { assistant, manifests, productionHistory, recentTurns, toolGroup, usage } from "./fixtures.mjs";
+import { documentsIn } from "./search-fixtures.mjs";
 
 const extensionPath = resolve(import.meta.dirname, "../index.ts");
 const fixture = (t, contextWindow, beside = []) => fixtureOf(t, contextWindow, beside, "openai-completions", productionHistory, []);
@@ -427,3 +428,48 @@ for (const [what, change] of Object.entries(DEFAULTS_BECOME)) {
     assert.deepEqual([thoughts(f.contexts[4].messages), f.errors.length], [EVERY, 1]);
   });
 }
+
+test("real Pi: the search index appears beside the session file, and after a reload a find in both modes answers from it", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, 80000);
+  const directory = `${f.manager.getSessionFile()}.search`;
+  assert.equal(existsSync(directory), false);
+  f.replies.push("Archived."); await f.session.prompt("Continue");
+  assert.equal(recallArchive(f.manager.getBranch(), { action: "list", offset: 0, limit: 20 }).total, 2);
+  assert.equal(statSync(directory).mode & 0o777, 0o700, "private, as the session file's words are in it");
+  assert.equal(documentsIn(directory), 2, "the archived command and the archived result");
+
+  await f.session.reload();
+  const call = (id, args) => ({ type: "toolCall", name: RECALL_TOOL, id, arguments: args });
+  // The new extension instance learns what the directory holds at its first boundary, which ends the first turn.
+  f.replies.push([call("early", { action: "find", mode: "words", query: "old observation" })], "Looked once.");
+  await f.session.prompt("Look for the old observation by its words");
+  // What tells a literal find through the index from one that reads every archive: an original that cannot hold the
+  // literal is not read, so a change made to it in place is not met. The archived command is changed here, for the
+  // length of the next prompt; a find that reads every archive refuses at this point, whatever it looks for.
+  const literal = { action: "find", query: "OLD_OBSERVATION" };
+  const archivedCall = f.manager.getEntry(f.ids.input).message.content[0].arguments, command = archivedCall.command;
+  archivedCall.command += " # changed in place after it was indexed";
+  assert.throws(() => recallArchive(f.manager.getBranch(), { ...literal, offset: 0, limit: 4 }), /Context archive original missing, changed, or duplicated/);
+  f.replies.push([call("words", { action: "find", mode: "words", query: "old observation" }), call("literal", literal),
+    call("absent", { action: "find", query: "ABSENT_RECORD" }), call("refused", { action: "find", mode: "words", query: "=?=" })],
+    "Consulted the archive.");
+  await f.session.prompt("Find the old observation by its words and by its text");
+  archivedCall.command = command;
+  const answer = (id) => f.manager.getBranch().find((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === id).message;
+  const reply = (id) => { const message = answer(id); assert.equal(message.isError, false, message.content[0].text); return JSON.parse(message.content[0].text); };
+  assert.deepEqual([reply("early").hits, reply("early").unindexed], [[], 2], "before that boundary the answer says that nothing is indexed");
+  const ranked = reply("words"), found = reply("literal");
+  assert.deepEqual([ranked.total, ranked.unindexed, ranked.nextOffset], [1, 0, null]);
+  assert.equal(ranked.hits[0].entryId, f.ids.output); assert.match(ranked.hits[0].excerpt, /^OLD_OBSERVATION=17\n/);
+  // Answered, not refused: the index named the archived result alone, and the changed command was not read.
+  assert.equal(found.matches.length, 1); assert.equal(found.matches[0].entryId, f.ids.output);
+  assert.deepEqual(reply("absent").matches, []);
+  assert.equal(answer("refused").isError, true);
+  assert.match(answer("refused").content[0].text, /Context archive search refused: the query has no word character/);
+  for (const hit of [ranked.hits[0], found.matches[0]]) {
+    const read = recallArchive(f.manager.getBranch(), { action: "read", entryId: hit.entryId, sha256: hit.sha256, offset: hit.readOffset, limit: hit.readLimit });
+    assert.equal(JSON.parse(`"${read.payload}"`), hit.excerpt);
+  }
+  assert.equal(documentsIn(directory), 2, "the index of before the reload, with nothing added");
+  assert.deepEqual(f.errors, []);
+});

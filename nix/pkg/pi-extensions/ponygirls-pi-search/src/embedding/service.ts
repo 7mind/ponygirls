@@ -20,6 +20,10 @@ export interface BoundEmbedder {
   readonly manifest: EmbeddingManifest;
   /** One vector for each text, in the order of the texts: all of them, or a failure. */
   documents(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]>;
+  /** The vectors of the first of the texts, in their order: as many as one request holds, and at least one. It
+   *  makes exactly one request, whatever the bounds of the configuration are; `documents` makes as many as the
+   *  texts need. Every text is checked first, as `documents` checks it. */
+  documentsInOneRequest(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]>;
   query(text: string, signal: AbortSignal): Promise<Float32Array>;
 }
 
@@ -79,6 +83,13 @@ class HttpBoundEmbedder implements BoundEmbedder {
     const vectors: Float32Array[] = [];
     for (const batch of batches) vectors.push(...await this.embedded(batch, signal));
     return vectors;
+  }
+
+  async documentsInOneRequest(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]> {
+    refuseCancelled(signal);
+    const [first] = this.batches(texts, this.#manifest.space.documentPrefix);
+    if (first === undefined) throw new Error('texts were made no request');
+    return this.embedded(first, signal);
   }
 
   async query(text: string, signal: AbortSignal): Promise<Float32Array> {
