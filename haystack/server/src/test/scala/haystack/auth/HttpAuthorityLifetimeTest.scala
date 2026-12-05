@@ -5,9 +5,9 @@ import cats.syntax.all.*
 import fs2.Stream
 import haystack.{api,domain}
 import haystack.application.ItemService
-import haystack.http.{Http,ServerUnderTest,Wire}
+import haystack.http.{Http,LiveHub,ServerUnderTest,Wire}
 import haystack.retrieval.HaystackRetrieval
-import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,ItemRepository,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
+import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,FailingStorage,FailurePoint,ItemRepository,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,StorageOperation,StoreFailures,StoreUnderTest,TestSupport}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header,Method,Request,Response,Status,Uri}
@@ -251,6 +251,10 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       def current(key:domain.ItemKey):IO[Option[domain.StoredItem]]=repo.current(key).flatTap(_=>entered.complete(()).void *> release.get)
     },(_,_)=>IO.unit),server.retrieval)
   }
+  /** `POST path` by `bearer` with a body that says when its reading begins, waits for `release` and then is `text`. */
+  private def heldBody(path:String,bearer:String,text:String,entered:Deferred[IO,Unit],release:Deferred[IO,Unit]):Request[IO]=
+    Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)).covary[IO])
+      .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+bearer),Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Accept"),"application/json, text/event-stream"))
   private def getAbsent(credential:Header.Raw):Request[IO]=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/get")).withEntity(Wire.encode(api.GetRequest.codecJson,api.GetRequest(Absent,None)).noSpaces)
     .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),credential,Header.Raw(CIString("Content-Type"),"application/json"))
   // (whether the bearer is revoked while the request is held, how a case's name says so)
@@ -283,10 +287,43 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
           server<-ServerUnderTest.start(store,auth,imperative)
           (bearer,revoke)<-issuedBearer(server)
           entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
-          body=Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits("{".getBytes(java.nio.charset.StandardCharsets.UTF_8)).covary[IO]
-          request=Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(body).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+bearer),Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Accept"),"application/json, text/event-stream"))
-          answer<-heldRefusal(server.http,request,entered,release,if(revoked)revoke else IO.unit)
+          answer<-heldRefusal(server.http,heldBody(path,bearer,"{",entered,release),entered,release,if(revoked)revoke else IO.unit)
         }yield assertEquals(answer,if(revoked)Status.Unauthorized->"unauthorized" else Status.BadRequest->"bad-envelope")})
+      }}
+    }
+  }
+
+  // The failure of a check is the answer, and no later check replaces it. In these cases the account store fails at
+  // one check of a request whose bearer is revoked while its body is held.
+  private val LostConnection=ponygirls.runtime.JdbcFailure("database-unavailable",Some("08006"))
+  /** A started server over a storage of `store` that a case makes fail, with what arms its failures. */
+  private def failingServer(store:StoreUnderTest,auth:Auth):IO[(ServerUnderTest,StoreFailures)]=for{
+    failures<-IO(new StoreFailures)
+    storage=new FailingStorage(store.open(ServerUnderTest.Policy,None,IndexingPolicy.defaults),failures)
+    _<-storage.migrate(TestSupport.Activity)
+    accounts=new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts),()=>auth,imperative,IndexingPolicy.defaults)
+    _<-accounts.install(auth)
+    hub<-LiveHub.create
+    _<-storage.initializeProjection
+  }yield new ServerUnderTest(storage,accounts,hub,()=>auth,None)->failures
+  // (the route, its path, a body that it would dispatch)
+  private val Dispatched=Vector(("get","/api/v1/get",Wire.encode(api.GetRequest.codecJson,api.GetRequest(Absent,None))),
+    ("mcp","/mcp",io.circe.Json.obj("jsonrpc"->io.circe.Json.fromString("2.0"),"id"->io.circe.Json.fromInt(1),"method"->io.circe.Json.fromString("tools/list"))))
+  // (what the store does after the bearer was revoked, the account reads that pass before the one that fails, the answer)
+  private val ChecksAfterTheBody=Vector(
+    ("the check refuses the revoked bearer and the store fails after it",1,Status.Unauthorized->"unauthorized"),
+    ("the check fails with the store, which then answers again",0,Status.ServiceUnavailable->"unavailable"))
+  Dispatched.foreach { (route,path,valid)=>
+    ChecksAfterTheBody.foreach { (what,readsBeforeTheFailure,expected)=>
+      check(s"the failure of the check after the body is the answer, whatever a later check would say: $route, $what") { directory { dir=>
+        val auth=Auth.load(passwordConfig(dir))
+        run(adapter.store.use { store=>for{
+          (server,failures)<-failingServer(store,auth)
+          (bearer,revoke)<-issuedBearer(server)
+          entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
+          answer<-heldRefusal(server.http,heldBody(path,bearer,valid.noSpaces,entered,release),entered,release,
+            revoke *> failures.failAfter(StorageOperation.AccountRead,readsBeforeTheFailure,LostConnection,FailurePoint.Refused))
+        }yield assertEquals(answer,expected)})
       }}
     }
   }
