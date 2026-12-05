@@ -1,9 +1,9 @@
-/* Manure dashboard shell: session, masthead, fragment routes and the artifact catalogue.
+/* Manure dashboard shell: session, masthead, fragment routes and the artifact catalogue as a list and as cards.
  * Same-origin management only; uploaded bytes never render here. Credentials and one-time
  * passwords stay transient. No HTML injection; account surfaces belong to account.js.
  */
 import * as current from "./current-protocol.js";
-import { ID_RE, NEW_TAB_NOTE, domHelpers, errorLabel, bytes, expired, contentUrl, createConnection } from "./common.js";
+import { ID_RE, NEW_TAB_NOTE, LIST_ROUTES, routeAddress, parseAddress, domHelpers, errorLabel, bytes, expired, contentUrl, createConnection } from "./common.js";
 import { createOverlays } from "./overlays.js";
 import { createDetail } from "./detail.js";
 import { createUpload } from "./upload.js";
@@ -90,7 +90,17 @@ function expressionInput(input, list, change, compositionChange) {
   var MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
   var ACCOUNT_PREFIX = "#account";
   var LIST_CACHE_ENTRIES = 8;
-  var VIEWS = { catalogue: "dashboard-section", upload: "upload-section", cli: "cli-section", detail: "detail-section" };
+  var VIEWS = { catalogue: "dashboard-section", search: "dashboard-section", upload: "upload-section", cli: "cli-section", detail: "detail-section" };
+  // The two presentations of an applied expression (LIST_ROUTES), the table and the cards: the navigation entry of each,
+  // its link in the presentation switch, and what an artifact page opened from it calls the way back.
+  var LISTS = {
+    catalogue: { nav: "artifacts", link: "presentation-list", label: "Artifacts", back: "Back to artifacts" },
+    search: { nav: "search", link: "presentation-cards", label: "Search", back: "Back to search" }
+  };
+  var SORT_NAMES = { name: "Name", kind: "Kind", visibility: "Access", state: "State", total_bytes: "Size", file_count: "Files",
+    created_at: "Created", expires_at: "Expires", created_by_user: "Owner" };
+  var SCORE_DECIMALS = 4;
+  var EMPTY_KEY = JSON.stringify(parseExpression(""));
   var ACCESS_CHIPS = { internal: ["chip", "lock", "Internal"], external: ["chip chip-warn", "key", "External"], public: ["chip chip-info", "external", "Public"] };
   var STATES = { uploading: ["status status-run", "Uploading"], publishing: ["status status-run", "Publishing"] };
   var EVIDENCE = { name: "Name", manifestpath: "Manifest path", tag: "Tag", hostname: "Hostname", projectpath: "Project path" };
@@ -119,7 +129,13 @@ function expressionInput(input, list, change, compositionChange) {
   var listCache = new Map();
   var dragDepth = 0;
   var state = readRoute().state;
+  // The list view that holds the applied expression and the loaded rows: the one the address belongs to (listOf), or
+  // was shown last.
+  var listView = listOf(readRoute()) === null ? "catalogue" : listOf(readRoute());
+  // Where each list view was last: its navigation entry returns there.
+  var listAddresses = Object.assign({}, LIST_ROUTES);
   var dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  var dayFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
   var overlays = createOverlays(document, window);
   // Every request below goes through the connection's fetch: its outcome is what the masthead indicator shows.
   var connection = createConnection({ fetch: networkFetch, document: document, window: window, now: function () { return Date.now(); },
@@ -133,7 +149,7 @@ function expressionInput(input, list, change, compositionChange) {
   var $ = ctx.$, setText = ctx.setText, element = ctx.element;
   var accountClient = createAccountClient({ fetch: fetch, requestTimeoutMs: ACCOUNT_REQUEST_TIMEOUT_MS, signal: null });
   var detail = createDetail(ctx, { readRoute: readRoute, routeHash: routeHash, renderList: renderList, invalidateCatalogue: invalidateCatalogue,
-    failVisible: failVisible, backToList: backToList, showCatalogue: function () { showView("catalogue"); }, suspendForDetail: suspendForDetail });
+    failVisible: failVisible, backToList: backToList, showCatalogue: function () { showView(listView); }, suspendForDetail: suspendForDetail });
   var upload = createUpload(ctx, { showLoggedOut: showLoggedOut, reloadAfterUpload: reloadAfterUpload }, detail.copy);
   overlays.hydrateIcons(document);
   // Lists restore their own scroll position (restorePlace); the browser's would land on stale document heights.
@@ -164,7 +180,7 @@ function expressionInput(input, list, change, compositionChange) {
       setText("path-mode-label", "Path-mode hosting");
       chip.title = "Low-security path hosting: artifacts share the dashboard/API origin and can exercise your browser session permissions. Trusted content only.";
       updateDraft();
-      if (ctx.authenticated && readRoute().view === "catalogue") { handleRoute(true); }
+      if (ctx.authenticated && isList(readRoute().view)) { handleRoute(true); }
     }).catch(function () {
       if (generation !== capabilityGeneration) { return; }
       capabilities = null; capabilitiesError = true;
@@ -173,7 +189,7 @@ function expressionInput(input, list, change, compositionChange) {
       setText("path-mode-label", "Isolation unknown");
       chip.title = "Content-origin isolation could not be determined. Verify hosting configuration before opening untrusted content.";
       updateDraft();
-      if (ctx.authenticated && readRoute().view === "catalogue") { handleRoute(true); }
+      if (ctx.authenticated && isList(readRoute().view)) { handleRoute(true); }
     });
   }
   // The retrieval modes this server offers (none until its capabilities are known).
@@ -229,14 +245,11 @@ function expressionInput(input, list, change, compositionChange) {
   $("connection-check").addEventListener("click", connection.checkNow);
 
   // ── Routes ─────────────────────────────────────────────────────────────
-  // #/artifacts?query=… (catalogue) · #/artifact/<id>?query=… · #/upload · #/cli; #account… belongs to account.js.
+  // #/artifacts?query=… (catalogue) · #/search?query=… (the same as cards) · #/artifact/<id>?query=… · #/upload · #/cli
+  // (common.js); #account… belongs to account.js.
   function readRoute() {
-    var hash = window.location.hash;
-    var queryAt = hash.indexOf("?");
-    var params = new URLSearchParams(queryAt === -1 ? "" : hash.slice(queryAt + 1));
-    var match = /^#\/artifact\/([0-9a-f]{32})(?:\?|$)/.exec(hash);
-    var page = /^#\/(upload|cli)(?:\?|$)/.exec(hash);
-    var routeView = match ? "detail" : page ? page[1] : "catalogue";
+    var address = parseAddress(window.location.hash);
+    var params = address.params;
     var parts = [];
     params.forEach(function (value,key) {
       if (["mode","access","state","expired","kind","owner","sort","direction","tag","hostname","project","q"].includes(key)) {
@@ -246,37 +259,72 @@ function expressionInput(input, list, change, compositionChange) {
     var expression = [params.get("query"),parts.join(" ")].filter(function (value) { return value; }).join(" ");
     try {
       if (params.getAll("query").length > 1) { throw new current.ExpressionError("Duplicate query URL parameter.",0,expression.length); }
-      return { view: routeView, id: match ? match[1] : null, state: parseExpression(expression), error: null, expression: expression };
+      return { view: address.view, id: address.id, state: appliedState(address.view, parseExpression(expression), expression), error: null, expression: expression };
     }
-    catch (error) { return { view: routeView, id: match ? match[1] : null, state: parseExpression(""), error: error, expression: expression }; }
+    catch (error) { return { view: address.view, id: address.id, state: parseExpression(""), error: error, expression: expression }; }
   }
-  function stateParams(value) {
-    var params = new URLSearchParams();
-    var expression = serializeExpression(value);
-    if (expression) { params.set("query",expression); }
-    return params;
+  function isList(name) { return Object.hasOwn(LISTS, name); }
+  // In the Search view nothing applied means nothing requested. An expression that is not blank but compiles to the
+  // defaults (sort:created_at, expired:false) asks for the whole catalogue and must stay distinct from the empty one:
+  // there it is held, and so written to the field and the address, with its mode explicit (mode:catalogue).
+  function appliedState(presentation, value, expression) {
+    return presentation === "search" && expression.trim() !== "" && JSON.stringify(value) === EMPTY_KEY ? Object.assign({}, value, { modeExplicit: true }) : value;
   }
+  // The list view an artifact page was opened from is recorded with its history entry, for that artifact
+  // (openArtifact): Back, Forward and a reload keep it. An artifact address opened afresh has none, and neither has an
+  // entry whose state was recorded for another artifact: such a page belongs to the catalogue.
+  function artifactOrigin(id) {
+    var entry = window.history.state;
+    return entry !== null && typeof entry === "object" && entry.artifact === id && isList(entry.origin) ? entry.origin : "catalogue";
+  }
+  // The list view a route belongs to: its own for a list view, its origin for an artifact page, none (null) otherwise.
+  function listOf(route) { return isList(route.view) ? route.view : route.id !== null ? artifactOrigin(route.id) : null; }
+  // What loaded rows, a submission and a remembered list belong to: a presentation and an applied expression.
+  function listKey(presentation, value) { return presentation + " " + JSON.stringify(value); }
+  function appliedKey() { return listKey(listView, state); }
+  // The Search view with nothing applied: it requests nothing.
+  function idle() { return listView === "search" && JSON.stringify(state) === EMPTY_KEY; }
+  // The address of an artifact page, or (null) of the list view that holds the applied expression.
   function routeHash(id) {
-    var query = stateParams(state).toString();
-    return (id ? "#/artifact/" + id : "#/artifacts") + (query ? "?" + query : "");
+    return routeAddress(id ? "#/artifact/" + id : LIST_ROUTES[listView], serializeExpression(state));
   }
   function showView(name) {
     view = name;
     $("main").dataset.currentView = name;
-    Object.keys(VIEWS).forEach(function (key) { $(VIEWS[key]).hidden = key !== name; });
+    Object.keys(VIEWS).forEach(function (key) { $(VIEWS[key]).hidden = VIEWS[key] !== VIEWS[name]; });
+    if (isList(name)) {
+      $("dashboard-section").dataset.view = name;
+      $("dashboard-section").setAttribute("aria-label", LISTS[name].label);
+    }
     markNav(navName(name));
   }
-  function navName(name) { return name === "detail" || name === "catalogue" ? "artifacts" : name; }
+  // An artifact page belongs to the list view it was opened from (artifactOrigin).
+  function navName(name) { return name === "detail" ? LISTS[listView].nav : isList(name) ? LISTS[name].nav : name; }
+  function plainClick(event) { return event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey; }
   function markNav(current) {
     document.querySelectorAll("[data-nav]").forEach(function (link) {
       if (link.dataset.nav === current) { link.setAttribute("aria-current", "page"); }
       else { link.removeAttribute("aria-current"); }
     });
   }
-  // The Artifacts link and the brand return to the applied query, not to an empty catalogue.
+  // Each navigation entry (and the brand, for the catalogue) returns to the expression last applied in its own view, not
+  // to an empty one; the presentation switch leads to the other view with the applied expression.
   function updateListLinks() {
-    var hash = routeHash(null);
-    document.querySelectorAll('[data-nav="artifacts"], .brand').forEach(function (link) { link.setAttribute("href", hash); });
+    listAddresses[listView] = routeHash(null);
+    Object.keys(LISTS).forEach(function (name) {
+      document.querySelectorAll('[data-nav="' + LISTS[name].nav + '"]' + (name === "catalogue" ? ", .brand" : "")).forEach(function (link) {
+        link.setAttribute("href", listAddresses[name]);
+      });
+      var link = $(LISTS[name].link);
+      link.setAttribute("href", routeAddress(LIST_ROUTES[name], serializeExpression(state)));
+      if (name === listView) { link.setAttribute("aria-current", "true"); } else { link.removeAttribute("aria-current"); }
+    });
+  }
+  // An artifact page names the list view it returns to.
+  function markOrigin() {
+    setText("detail-back-label", LISTS[listView].label);
+    $("detail-back-button").setAttribute("aria-label", LISTS[listView].back);
+    setText("detail-missing-back-label", LISTS[listView].back);
   }
   function backToList() {
     if (detailFromList) { window.history.back(); return; }
@@ -298,7 +346,7 @@ function expressionInput(input, list, change, compositionChange) {
     $("query-diagnostic").textContent = diagnostic !== null ? diagnostic.message : unavailable ? "Retrieval mode " + draft.mode + " unavailable; no fallback will be sent." : "";
     $("filter-text").setAttribute("aria-invalid", String(diagnostic !== null));
     $("list-form").dataset.invalid = String(diagnostic !== null);
-    $("refresh-button").disabled = readRoute().error !== null;
+    $("refresh-button").disabled = readRoute().error !== null || idle();
     $("clear-search-button").hidden = $("filter-text").value.length === 0;
     $("clear-search-button").disabled = composing;
     $("draft-status").hidden = !differs;
@@ -312,14 +360,20 @@ function expressionInput(input, list, change, compositionChange) {
     document.querySelectorAll("[data-visibility-preset], [data-toggle-preset]").forEach(function (button) {
       button.disabled = differs || button.dataset.togglePreset !== undefined && state.mode !== "catalogue";
     });
-    $("sort-summary").hidden = state.mode === "catalogue";
-    setText("sort-summary", state.mode === "catalogue" ? "Sorted by " + document.querySelector('[data-sort="' + state.sort + '"]').getAttribute("aria-label").replace(/^Sort by /, "") + (state.direction === "asc" ? " ↑" : " ↓") : retrievalSummary());
+    // The cards say this above themselves (renderSummary).
+    $("sort-summary").hidden = state.mode === "catalogue" || listView === "search";
+    setText("sort-summary", state.mode === "catalogue" ? sortedBy() : retrievalSummary());
+  }
+  function sortedBy() { return "Sorted by " + SORT_NAMES[state.sort] + (state.direction === "asc" ? " ↑" : " ↓"); }
+  // The list asks for pages of PAGE_LIMIT. Ranked cards ask for the most the server gives: a ranked answer has no further page.
+  function pageLimit() {
+    return listView === "search" && state.mode !== "catalogue" ? capabilities.max_list_limit : Math.min(PAGE_LIMIT, capabilities.max_list_limit);
   }
   function retrievalSummary() {
     if (searchPage === null) { return "Relevance order · not sortable"; }
     var scope = searchPage.count_scope === "exactmatches" ? searchPage.total + " exact matches" :
       searchPage.total + " candidate-window artifacts (ranked candidate window " + searchPage.ranking_limit + "; not a corpus-wide total)";
-    return "Relevance order · " + scope + " · one page, up to " + Math.min(PAGE_LIMIT, capabilities.max_list_limit) + " hits";
+    return "Relevance order · " + scope + " · one page, up to " + pageLimit() + " hits";
   }
   function updateControls() {
     $("filter-text").value = serializeExpression(state);
@@ -348,19 +402,21 @@ function expressionInput(input, list, change, compositionChange) {
     if (observer !== null) { observer.disconnect(); }
     detail.invalidate();
   }
-  function navigateList(next, submitted) {
+  // Applies an expression in a list view (`target`: the one shown, or the other one for the presentation switch);
+  // `submitted`: a retrieval runs without waiting for Search.
+  function navigateList(target, next, submitted) {
     // The state the route will hold: a defaulted mode that the changed fields no longer select is written explicitly.
     next = parseExpression(serializeExpression(next));
-    var query = stateParams(next).toString();
-    var hash = "#/artifacts" + (query ? "?" + query : "");
-    if (JSON.stringify(next) !== JSON.stringify(state)) { rememberList(null); }
+    var hash = routeAddress(LIST_ROUTES[target], serializeExpression(next));
+    if (listKey(target, next) !== appliedKey()) { rememberList(null); }
     invalidateNavigation();
     loadedKey = "";
-    submittedKey = submitted ? JSON.stringify(next) : null;
+    listView = target;
+    submittedKey = submitted ? listKey(target, next) : null;
     state = next;
     // The rendered rows belong to the previous query until the route is handled.
-    $("catalogue-table").setAttribute("aria-busy", "true");
-    if (next.mode === "catalogue") { setCounter("Loading artifacts…"); }
+    $("catalogue-table").setAttribute("aria-busy", "true"); $("result-cards").setAttribute("aria-busy", "true");
+    if (next.mode === "catalogue" && !idle()) { setCounter("Loading artifacts…"); }
     updateControls();
     if (window.location.hash === hash) { handleRoute(); }
     else { window.location.hash = hash; }
@@ -374,11 +430,11 @@ function expressionInput(input, list, change, compositionChange) {
       if (!(error instanceof current.ExpressionError)) { throw error; }
       notice("danger", error.message + " Query and results unchanged.", false); return;
     }
-    navigateList(next, next.mode === "catalogue");
+    navigateList(listView, next, next.mode === "catalogue");
   }
   // Leaving the catalogue keeps its rows; only pending reads are fenced. A cancelled first page reloads on return.
   function leaveCatalogue() {
-    if (view === "catalogue") { listPlace = { key: loadedKey, y: window.scrollY, focus: listPlace !== null && listPlace.pendingFocus ? listPlace.pendingFocus : null }; }
+    if (view === listView) { listPlace = { key: loadedKey, y: window.scrollY, focus: listPlace !== null && listPlace.pendingFocus ? listPlace.pendingFocus : null }; }
     listGeneration++; pendingPage = null; queuedRead = null;
     if (observer !== null) { observer.disconnect(); }
     if (pendingReset) { loadedKey = ""; pendingReset = false; }
@@ -387,10 +443,10 @@ function expressionInput(input, list, change, compositionChange) {
   function suspendForDetail() { leaveCatalogue(); }
   // Keeps the applied query's loaded rows, scroll position, focused row and unsent draft (spec §5 rule 2).
   function rememberList(draft) {
-    var key = JSON.stringify(state);
+    var key = appliedKey();
     if (loadedKey !== key || pendingReset || listError || state.mode !== "catalogue" && searchPage === null) { return; }
     var active = document.activeElement;
-    var place = view === "catalogue" ? { y: window.scrollY, focus: active !== null && $("catalogue-table").contains(active) && active.dataset.artifactId ? active.dataset.artifactId : null }
+    var place = view === listView ? { y: window.scrollY, focus: active !== null && listHolder().contains(active) && active.dataset.artifactId ? active.dataset.artifactId : null }
       : listPlace !== null && listPlace.key === key ? listPlace : { y: 0, focus: null };
     listCache.delete(key);
     listCache.set(key, { summaries: summaries, nextCursor: nextCursor, searchPage: searchPage, y: place.y, focus: place.focus, draft: draft });
@@ -418,7 +474,9 @@ function expressionInput(input, list, change, compositionChange) {
       }
       return;
     }
-    var changed = JSON.stringify(route.state) !== JSON.stringify(state);
+    // An artifact page's expression belongs to the list view of its origin, never to the other one.
+    var routeList = listOf(route);
+    var changed = routeList !== listView || JSON.stringify(route.state) !== JSON.stringify(state);
     var currentDraft = keepDraft === true || !changed ? $("filter-text").value : null;
     var restored = null;
     if (changed) {
@@ -426,7 +484,8 @@ function expressionInput(input, list, change, compositionChange) {
       // result and any queued unsent intent before changing the owner of rows.
       rememberList($("filter-text").value === serializeExpression(state) ? null : $("filter-text").value);
       invalidateNavigation(); loadedKey = ""; submittedKey = null; listPlace = null;
-      restored = route.error === null ? restoreList(JSON.stringify(route.state)) : null;
+      listView = routeList;
+      restored = route.error === null ? restoreList(listKey(routeList, route.state)) : null;
     }
     state = route.state;
     updateControls();
@@ -435,26 +494,27 @@ function expressionInput(input, list, change, compositionChange) {
     if (route.error !== null) {
       invalidateNavigation(); loadedKey = ""; summaries = []; searchPage = null; nextCursor = null;
       $("filter-text").value = route.expression; updateDraft(); renderList();
-      detail.leave(); showView("catalogue");
+      detail.leave(); showView(listView);
       notice("warn", "Invalid URL query. Edit the visible expression and press Search; no request was sent.", false);
       setCounter("Not loaded");
       return;
     }
     if (route.id !== null) {
-      if (view === "catalogue" && restored === null) { leaveCatalogue(); } else { detailFromList = false; }
+      if (view === listView && restored === null) { leaveCatalogue(); } else { detailFromList = false; }
       // detail.js replaces the list with the artifact page (its loading state first); other views close now.
-      view = "detail"; $("main").dataset.currentView = "detail"; markNav("artifacts");
+      view = "detail"; $("main").dataset.currentView = "detail"; markNav(navName("detail")); markOrigin();
       $("upload-section").hidden = true; $("cli-section").hidden = true;
       window.scrollTo(0, 0);
       detail.showDetail(route.id); return;
     }
     detail.leave(); detailFromList = false;
-    var returning = view !== "catalogue";
-    showView("catalogue");
-    if (loadedKey !== JSON.stringify(state)) {
+    var returning = view !== listView;
+    showView(listView);
+    if (loadedKey !== appliedKey()) {
       listPlace = null;
       summaries = []; searchPage = null; nextCursor = null; renderList();
-      if (capabilities === null) {
+      if (idle()) { setCounter(""); clearNotice(); }
+      else if (capabilities === null) {
         setCounter(capabilitiesError ? "Not loaded" : "Loading artifacts…");
         if (capabilitiesError) { notice("danger", "Capabilities unavailable. Retry connection; no search was sent.", true); }
         else { notice("info", "Checking search capabilities…", false); }
@@ -462,7 +522,7 @@ function expressionInput(input, list, change, compositionChange) {
         setCounter("Not loaded");
         notice("warn", state.modeExplicit ? "Retrieval mode " + state.mode + " unavailable on this server. No fallback was sent." :
           "Retrieval is unavailable on this server. No search was sent.", true);
-      } else if (state.mode !== "catalogue" && submittedKey !== JSON.stringify(state)) {
+      } else if (state.mode !== "catalogue" && submittedKey !== appliedKey()) {
         setCounter("Not searched");
         notice("info", "Press Search to run retrieval. No model query has been sent.", false);
       } else { loadPage(true); }
@@ -480,16 +540,21 @@ function expressionInput(input, list, change, compositionChange) {
     if (place === null || place.key !== loadedKey) { return; }
     window.scrollTo(0, place.y);
     if (place.focus !== null) {
-      var target = document.querySelector('#catalogue-table [data-action="details"][data-artifact-id="' + place.focus + '"]');
+      var target = listHolder().querySelector('[data-action="details"][data-artifact-id="' + place.focus + '"]');
       if (target !== null) { target.focus({ preventScroll: true }); }
     }
   }
-  function openFromList(event, id) {
-    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) { return; }
-    event.preventDefault();
+  // Opens an artifact's page from the list view shown and records that view as the origin of the new history entry.
+  function openArtifact(id) {
     listPlace = { pendingFocus: id };
     detailFromList = true;
     window.location.hash = routeHash(id);
+    window.history.replaceState({ origin: listView, artifact: id }, "", window.location.href);
+  }
+  function openFromList(event, id) {
+    if (!plainClick(event)) { return; }
+    event.preventDefault();
+    openArtifact(id);
   }
 
   // ── Session ────────────────────────────────────────────────────────────
@@ -512,11 +577,13 @@ function expressionInput(input, list, change, compositionChange) {
     // session boundary remove applied queries, owner filters and unsent input.
     if (hadAccount) { window.history.replaceState(null, "", "#/artifacts"); }
     state = readRoute().state;
+    listView = listOf(readRoute()) === null ? "catalogue" : listOf(readRoute());
+    listAddresses = Object.assign({}, LIST_ROUTES);
     updateControls();
     summaries = []; searchPage = null; submittedKey = null; queuedRead = null; loadedKey = ""; nextCursor = null; listError = false;
     listPlace = null; detailFromList = false; view = null; listCache.clear();
     if (observer !== null) { observer.disconnect(); }
-    $("artifact-list").textContent = ""; $("retrieval-results").textContent = "";
+    $("artifact-list").textContent = ""; $("retrieval-results").textContent = ""; $("result-cards").textContent = ""; $("result-summary").textContent = "";
     detail.clear();
     setText("whoami-text", ""); setText("whoami-label", ""); setText("whoami-avatar", "");
     setCounter(""); clearNotice();
@@ -624,21 +691,49 @@ function expressionInput(input, list, change, compositionChange) {
       element("span", dateFormat.format(date), "sub"));
     return cell;
   }
+  // What a row and a card show alike: the kind tile, the access chip, the mark of an expired or unfinished artifact
+  // (null: none), the link to the artifact page and the Open control.
+  function kindTile(item) {
+    var kind = element("span", null, item.kind === "dir" ? "kind kind-dir" : "kind");
+    kind.title = item.kind === "dir" ? "Directory" : "File";
+    kind.append(overlays.iconNode(item.kind === "dir" ? "folder" : "file", ""), element("span", kind.title, "sr-only"));
+    return kind;
+  }
+  function accessChip(item) {
+    var access = ACCESS_CHIPS[item.visibility];
+    var chip = element("span", null, access[0]); chip.append(overlays.iconNode(access[1], "icon-sm"), access[2]);
+    return chip;
+  }
+  function stateMark(item) {
+    return expired(item) ? element("span", "Expired", "status status-danger") : STATES[item.state] ? element("span", STATES[item.state][1], STATES[item.state][0]) : null;
+  }
+  function detailsLink(item, label, className) {
+    var id = item.artifact_id;
+    var link = element("a", label, className);
+    link.href = routeHash(id); link.title = label;
+    link.dataset.action = "details"; link.dataset.artifactId = id;
+    link.addEventListener("click", function (event) { openFromList(event, id); });
+    return link;
+  }
+  function openControl(item) {
+    var id = item.artifact_id;
+    var open = element("a", "Open", "btn btn-sm btn-ghost");
+    open.setAttribute("role", "link"); open.dataset.action = "open"; open.dataset.artifactId = id; open.dataset.visibility = item.visibility;
+    open.setAttribute("aria-label", "Open" + NEW_TAB_NOTE);
+    detail.setOpenLink(open, item, item.state === "ready" && !expired(item) && !ctx.accessMutations.has(id));
+    open.title = contentUrl(item, window.location.origin) === null ? "Content hosting is not configured" : item.state !== "ready" ? "Upload is not ready" : expired(item) ? "Artifact expired" : "Open the content in a new tab";
+    return open;
+  }
   function artifactRow(item, evidence) {
     var id = item.artifact_id, label = item.name || id, isExpired = expired(item);
     var row = element("tr", null, isExpired ? "is-expired" : null);
     row.dataset.artifactId = id;
     row.dataset.visibility = item.visibility;
-    var kind = element("span", null, item.kind === "dir" ? "kind kind-dir" : "kind");
-    kind.title = item.kind === "dir" ? "Directory" : "File";
-    kind.append(overlays.iconNode(item.kind === "dir" ? "folder" : "file", ""), element("span", kind.title, "sr-only"));
-    var link = element("a", label, "cell-title");
-    link.href = routeHash(id); link.title = label;
-    link.dataset.action = "details"; link.dataset.artifactId = id;
-    link.addEventListener("click", function (event) { openFromList(event, id); });
+    var kind = kindTile(item);
+    var link = detailsLink(item, label, "cell-title");
     var sub = element("div", null, "cell-sub");
-    if (isExpired) { sub.appendChild(element("span", "Expired", "status status-danger")); }
-    else if (STATES[item.state]) { sub.appendChild(element("span", STATES[item.state][1], STATES[item.state][0])); }
+    var mark = stateMark(item);
+    if (mark !== null) { sub.appendChild(mark); }
     if (evidence === null) { sub.appendChild(element("span", id, "hex")); }
     else {
       var matched = element("span", "Matched · " + evidence.text, "evidence");
@@ -648,9 +743,7 @@ function expressionInput(input, list, change, compositionChange) {
     var grow = element("div", null, "grow"); grow.append(link, sub);
     var nameCell = element("td", null, null);
     var nameBox = element("div", null, "name-cell"); nameBox.append(kind, grow); nameCell.appendChild(nameBox);
-    var access = ACCESS_CHIPS[item.visibility];
-    var chip = element("span", null, access[0]); chip.append(overlays.iconNode(access[1], "icon-sm"), access[2]);
-    var accessCell = element("td", null, null); accessCell.appendChild(chip);
+    var accessCell = element("td", null, null); accessCell.appendChild(accessChip(item));
     row.append(nameCell, accessCell, element("td", bytes(item.total_bytes), "col-num hide-sm"), element("td", String(item.file_count), "col-num hide-md"),
       timeCell(item.created_at, "hide-sm"), expiryCell(item), element("td", item.created_by_user, "hide-md"), actionsCell(item, label));
     return row;
@@ -668,11 +761,7 @@ function expressionInput(input, list, change, compositionChange) {
     var id = item.artifact_id;
     var cell = element("td", null, "col-actions");
     var end = element("span", null, "row-end");
-    var open = element("a", "Open", "btn btn-sm btn-ghost");
-    open.setAttribute("role", "link"); open.dataset.action = "open"; open.dataset.artifactId = id; open.dataset.visibility = item.visibility;
-    open.setAttribute("aria-label", "Open" + NEW_TAB_NOTE);
-    detail.setOpenLink(open, item, item.state === "ready" && !expired(item) && !ctx.accessMutations.has(id));
-    open.title = contentUrl(item, window.location.origin) === null ? "Content hosting is not configured" : item.state !== "ready" ? "Upload is not ready" : expired(item) ? "Artifact expired" : "Open the content in a new tab";
+    var open = openControl(item);
     var hover = element("span", null, "row-actions");
     var copy = element("button", null, "btn btn-sm btn-ghost btn-icon");
     copy.type = "button"; copy.dataset.action = "copy-link"; copy.dataset.artifactId = id;
@@ -702,7 +791,7 @@ function expressionInput(input, list, change, compositionChange) {
     menu.append(
       item_("Copy ID", "copy", "copy-id", function () { overlays.copyText("Artifact ID · " + label, id, "Artifact ID copied"); }),
       item_("Copy content link", "link", "copy-link-menu", function () { copyLink(item, label); }),
-      item_("Details", "info", "details-menu", function () { listPlace = { pendingFocus: id }; detailFromList = true; window.location.hash = routeHash(id); }),
+      item_("Details", "info", "details-menu", function () { openArtifact(id); }),
       element("div", null, "menu-sep"), remove);
     anchor.append(more, menu);
     hover.append(copy, anchor);
@@ -710,20 +799,88 @@ function expressionInput(input, list, change, compositionChange) {
     cell.appendChild(end);
     return cell;
   }
-  function hitEvidence(hit) {
-    return { text: hit.evidence.map(function (entry) { return EVIDENCE[entry.field] + ": " + (entry.field === "manifestpath" ? entry.path : entry.text); }).join(" · "),
-      source: "Representative metadata/path evidence, not file bytes · pinned source " + hit.source_version + " · generation " + hit.generation_id + " · policy " + hit.policy_id };
+  function evidenceText(entry) { return EVIDENCE[entry.field] + ": " + (entry.field === "manifestpath" ? entry.path : entry.text); }
+  function evidenceSource(hit) {
+    return "Representative metadata/path evidence, not file bytes · pinned source " + hit.source_version + " · generation " + hit.generation_id + " · policy " + hit.policy_id;
   }
+  function hitEvidence(hit) {
+    return { text: hit.evidence.map(evidenceText).join(" · "), source: evidenceSource(hit) };
+  }
+  // A card says a span in words ("in 12 days") where a table cell abbreviates it (relative).
+  function relativeWords(time) {
+    var delta = time - Date.now(), span = Math.abs(delta);
+    var unit = span < HOUR_MS ? [MINUTE_MS, " minute"] : span < DAY_MS ? [HOUR_MS, " hour"] : [DAY_MS, " day"];
+    var amount = Math.max(1, Math.round(span / unit[0]));
+    var text = amount + unit[1] + (amount === 1 ? "" : "s");
+    return delta < 0 ? text + " ago" : "in " + text;
+  }
+  // A fact of a card about a moment: its words, with the exact time in the title as the table's cells have it.
+  function timeFact(value, words, unknown) {
+    var fact = element("span", null, "sep");
+    var date = new Date(value);
+    if (!Number.isFinite(date.getTime())) { fact.textContent = unknown; return fact; }
+    fact.title = date.toISOString();
+    fact.textContent = words(date);
+    return fact;
+  }
+  // One result of the Search view; hit: the ranked hit the artifact came in (score, evidence), or null for a catalogue entry.
+  function artifactCard(item, hit) {
+    var id = item.artifact_id, label = item.name || id;
+    var card = element("li", null, expired(item) ? "result-card is-expired" : "result-card");
+    card.dataset.artifactId = id;
+    card.dataset.visibility = item.visibility;
+    var head = element("div", null, "result-card-head");
+    head.append(kindTile(item), detailsLink(item, label, "result-card-title"), accessChip(item));
+    var mark = stateMark(item);
+    if (mark !== null) { head.appendChild(mark); }
+    if (hit !== null) { head.appendChild(element("span", "score " + hit.score.toFixed(SCORE_DECIMALS), "result-card-score")); }
+    var actions = element("span", null, "result-card-actions");
+    var copy = element("button", null, "btn btn-sm btn-ghost");
+    copy.type = "button"; copy.dataset.action = "copy-link"; copy.dataset.artifactId = id;
+    copy.title = linkUnavailable(item) || "Copy content link (no password or access grant)";
+    copy.disabled = linkUnavailable(item) !== null;
+    copy.append(overlays.iconNode("link", "icon-sm"), "Copy link");
+    copy.addEventListener("click", function () { copyLink(item, label); });
+    actions.append(openControl(item), copy);
+    head.appendChild(actions);
+    var facts = element("div", null, "result-card-facts");
+    facts.append(element("span", id, "hex"),
+      element("span", (item.file_count === 1 ? "1 file" : item.file_count + " files") + " · " + bytes(item.total_bytes), "sep"),
+      timeFact(item.created_at, function (date) { return "created " + dayFormat.format(date) + " by " + item.created_by_user; }, "created at an unknown time by " + item.created_by_user),
+      item.expires_at === null || item.expires_at === undefined ? element("span", "never expires", "sep") :
+        timeFact(item.expires_at, function (date) { return (date.getTime() > Date.now() ? "expires " : "expired ") + relativeWords(date.getTime()); }, "expiry unknown"));
+    card.append(head, facts);
+    if (item.tags.length > 0) {
+      var tags = element("div", null, "tag-list");
+      item.tags.forEach(function (tag) { var chip = element("span", tag, "chip"); chip.title = tag; tags.appendChild(chip); });
+      card.appendChild(tags);
+    }
+    var provenance = [item.hostname, item.project_path].filter(function (value) { return value !== null && value !== undefined; });
+    if (provenance.length > 0) { card.appendChild(element("div", provenance.join(" · "), "result-card-provenance")); }
+    if (hit !== null) {
+      hit.evidence.forEach(function (entry) {
+        var line = element("div", null, "result-card-evidence");
+        line.title = evidenceSource(hit);
+        // The card's title is the name of the pinned snapshot: a name match does not repeat it.
+        line.append(element("span", "Matched", "chip"), element("span", entry.field === "name" ? EVIDENCE.name : evidenceText(entry), null));
+        card.appendChild(line);
+      });
+    }
+    return card;
+  }
+  // Where the applied expression's results are rendered: the table of the list, the cards of the Search view.
+  function listHolder() { return listView === "search" ? $("result-cards") : $("catalogue-table"); }
   function renderList() {
     var retrieval = state.mode !== "catalogue";
-    var list = retrieval ? $("retrieval-results") : $("artifact-list");
+    var cards = listView === "search";
+    var list = cards ? $("result-cards") : retrieval ? $("retrieval-results") : $("artifact-list");
     var active = document.activeElement;
-    var focused = active !== null && $("catalogue-table").contains(active) && active.dataset.artifactId ? { id: active.dataset.artifactId, action: active.dataset.action } : null;
+    var focused = active !== null && listHolder().contains(active) && active.dataset.artifactId ? { id: active.dataset.artifactId, action: active.dataset.action } : null;
     var fragment = document.createDocumentFragment();
-    if (retrieval) { if (searchPage !== null) { searchPage.hits.forEach(function (hit) { fragment.appendChild(artifactRow(hit.artifact, hitEvidence(hit))); }); } }
-    else { summaries.forEach(function (item) { fragment.appendChild(artifactRow(item, null)); }); }
+    if (retrieval) { if (searchPage !== null) { searchPage.hits.forEach(function (hit) { fragment.appendChild(cards ? artifactCard(hit.artifact, hit) : artifactRow(hit.artifact, hitEvidence(hit))); }); } }
+    else { summaries.forEach(function (item) { fragment.appendChild(cards ? artifactCard(item, null) : artifactRow(item, null)); }); }
     list.replaceChildren(fragment);
-    (retrieval ? $("artifact-list") : $("retrieval-results")).replaceChildren();
+    [$("artifact-list"), $("retrieval-results"), $("result-cards")].forEach(function (other) { if (other !== list) { other.replaceChildren(); } });
     $("artifact-list").hidden = retrieval; $("retrieval-results").hidden = !retrieval;
     if (focused !== null) {
       var target = list.querySelector('[data-artifact-id="' + focused.id + '"][data-action="' + focused.action + '"]');
@@ -732,6 +889,7 @@ function expressionInput(input, list, change, compositionChange) {
     var count = retrieval ? searchPage === null ? 0 : searchPage.hits.length : summaries.length;
     var loading = pendingPage !== null && pendingReset;
     $("catalogue-table").setAttribute("aria-busy", String(pendingPage !== null));
+    $("result-cards").setAttribute("aria-busy", String(pendingPage !== null));
     var skeleton = $("skeleton-rows");
     skeleton.hidden = !loading;
     if (loading && skeleton.children.length === 0) {
@@ -747,7 +905,7 @@ function expressionInput(input, list, change, compositionChange) {
         skeleton.appendChild(row);
       }
     }
-    var settled = pendingPage === null && !listError && (retrieval ? searchPage !== null : loadedKey === JSON.stringify(state) && loadedKey !== "");
+    var settled = pendingPage === null && !listError && (retrieval ? searchPage !== null : loadedKey === appliedKey() && loadedKey !== "");
     var empty = settled && count === 0;
     $("empty-state").hidden = !empty;
     if (empty) {
@@ -755,13 +913,27 @@ function expressionInput(input, list, change, compositionChange) {
       $("empty-text").replaceChildren(applied ? "Nothing matches " : "There are no artifacts yet", applied ? element("code", applied, null) : "",
         ". Field values are exact and case-sensitive; expired artifacts are hidden unless you add ", element("code", "expired:true", null), ".");
     }
-    $("catalogue-table").hidden = listError && count === 0;
+    $("catalogue-table").hidden = cards || listError && count === 0;
+    $("result-cards").hidden = !cards || count === 0;
+    $("search-idle").hidden = !idle();
+    renderSummary(cards && retrieval ? searchPage : null, cards && !retrieval && !idle());
     renderFoot(retrieval, count, settled);
     if (settled) {
       setCounter(retrieval ? count + " hits · " + searchPage.effective_mode : count === 0 ? "No matches" : nextCursor !== null ? count + " loaded · more available" : "All " + count + " artifacts loaded");
       if (!listError) { retrievalNotice(retrieval); }
     }
     updateDraft();
+  }
+  // The line above the cards. page: the ranked answer they show (null: none); the mode that produced it, whether the
+  // expression chose that mode, and what the count means. catalogue: the cards list a catalogue, in its order.
+  function renderSummary(page, catalogue) {
+    var summary = $("result-summary");
+    summary.hidden = page === null && !catalogue;
+    if (page === null) { summary.textContent = catalogue ? sortedBy() : ""; return; }
+    var total = String(page.total);
+    summary.replaceChildren("Mode ", element("strong", page.effective_mode, null), (state.modeExplicit ? " (chosen) · " : " (default) · ") +
+      (page.count_scope === "exactmatches" ? total + (total === "1" ? " exact match" : " exact matches") :
+        total + (total === "1" ? " artifact" : " artifacts") + " in the candidate window of " + page.ranking_limit));
   }
   // A settled retrieval page states a lexical substitution of the default hybrid and unindexed in-scope items.
   function retrievalNotice(retrieval) {
@@ -784,7 +956,7 @@ function expressionInput(input, list, change, compositionChange) {
   }
   function watchList() {
     if (observer !== null) { observer.disconnect(); }
-    if (state.mode !== "catalogue" || typeof IntersectionObserver === "undefined" || nextCursor === null || listError || pendingPage !== null || !ctx.authenticated || view !== "catalogue") { return; }
+    if (state.mode !== "catalogue" || typeof IntersectionObserver === "undefined" || nextCursor === null || listError || pendingPage !== null || !ctx.authenticated || view !== listView) { return; }
     var cursor = nextCursor;
     observer = new IntersectionObserver(function (entries) {
       if (entries.some(function (entry) { return entry.isIntersecting; }) && cursor === nextCursor) { loadPage(false); }
@@ -792,20 +964,20 @@ function expressionInput(input, list, change, compositionChange) {
     observer.observe($("list-foot"));
   }
   function loadPage(reset) {
-    if (!ctx.authenticated || readRoute().view !== "catalogue" || readRoute().error !== null || capabilities === null ||
-        (state.mode !== "catalogue" && (retrievalRequest(state).mode === null || submittedKey !== JSON.stringify(state))) ||
-        (!reset && (state.mode !== "catalogue" || nextCursor === null || listError || loadedKey !== JSON.stringify(state)))) { return; }
+    if (!ctx.authenticated || readRoute().view !== listView || readRoute().error !== null || capabilities === null || idle() ||
+        (state.mode !== "catalogue" && (retrievalRequest(state).mode === null || submittedKey !== appliedKey())) ||
+        (!reset && (state.mode !== "catalogue" || nextCursor === null || listError || loadedKey !== appliedKey()))) { return; }
     // Capture the entire intent now. A superseding request replaces only an
     // unsent intent, never launches another physical list/Search request.
     var intent = { generation: ++listGeneration, epoch: ctx.sessionEpoch, cursor: reset ? null : nextCursor,
-      reset: reset, value: Object.assign({}, state), limit: Math.min(PAGE_LIMIT, capabilities.max_list_limit),
+      reset: reset, view: listView, value: Object.assign({}, state), limit: pageLimit(),
       retrieval: state.mode === "catalogue" ? null : retrievalRequest(state) };
     pendingPage = intent.generation; pendingReset = reset; listError = false;
     if (observer !== null) { observer.disconnect(); }
     clearNotice();
     if (reset) {
       summaries = []; searchPage = null; nextCursor = null;
-      loadedKey = JSON.stringify(intent.value);
+      loadedKey = listKey(intent.view, intent.value);
       listCache.delete(loadedKey);
       window.scrollTo(0, 0);
       setCounter(state.mode === "catalogue" ? "Loading artifacts…" : "Searching metadata and manifest paths…");
@@ -821,7 +993,7 @@ function expressionInput(input, list, change, compositionChange) {
     var generation = intent.generation, epoch = intent.epoch, value = intent.value, cursor = intent.cursor;
     // The mode sent and the reason it replaces the default hybrid (null: no substitution).
     var sent = value.mode === "catalogue" ? null : intent.retrieval.mode, reason = value.mode === "catalogue" ? null : intent.retrieval.reason;
-    function stale() { return epoch !== ctx.sessionEpoch || generation !== listGeneration || readRoute().view !== "catalogue"; }
+    function stale() { return epoch !== ctx.sessionEpoch || generation !== listGeneration || readRoute().view !== intent.view; }
     function search(mode) { return apiFetch(current.search(Object.assign({}, value, { mode: mode }), intent.limit)); }
     (value.mode === "catalogue" ? apiFetch(current.catalogue(cursor,value,intent.limit)) : search(sent).catch(function (error) {
       // A defaulted hybrid the server cannot run is re-run once lexically (not for a superseded read).
@@ -871,7 +1043,7 @@ function expressionInput(input, list, change, compositionChange) {
   }
   function reloadAfterUpload() {
     loadedKey = ""; listCache.clear();
-    if (view === "catalogue") { if (state.mode === "catalogue") { loadPage(true); } else { invalidateCatalogue(); } }
+    if (view === listView) { if (state.mode === "catalogue") { loadPage(true); } else { invalidateCatalogue(); } }
   }
   function invalidateCatalogue() {
     listGeneration++; pendingPage = null; pendingReset = false; queuedRead = null; summaries = []; searchPage = null; nextCursor = null; loadedKey = ""; listError = false;
@@ -879,7 +1051,7 @@ function expressionInput(input, list, change, compositionChange) {
     if (observer !== null) { observer.disconnect(); }
     renderList();
     if (state.mode !== "catalogue") { submittedKey = null; setCounter("Not searched"); notice("info", "Results invalidated. Press Search to run retrieval again.", false); }
-    if (ctx.authenticated && readRoute().view === "catalogue" && state.mode === "catalogue") { loadPage(true); }
+    if (ctx.authenticated && readRoute().view === listView && state.mode === "catalogue") { loadPage(true); }
   }
 
   // The view bar wraps on narrow screens: the table header sticks under its actual height (CSSOM, not a style attribute).
@@ -946,7 +1118,7 @@ function expressionInput(input, list, change, compositionChange) {
   $("list-form").addEventListener("submit", function (event) {
     event.preventDefault();
     if (composing || event.isComposing || pointerCompositionBlocked) { return; }
-    try { navigateList(draftState(), true); }
+    try { navigateList(listView, appliedState(listView, draftState(), $("filter-text").value), true); }
     catch (error) { updateDraft(); $("filter-text").focus(); $("filter-text").setSelectionRange(error.start,error.end); }
   });
   var queryEditor = expressionInput($("filter-text"), $("query-suggestions"), updateDraft, function (active) { composing = active; updateDraft(); });
@@ -968,22 +1140,32 @@ function expressionInput(input, list, change, compositionChange) {
     if (!event.composedPath().includes($("search-submit"))) { pointerCompositionBlocked = false; }
   });
   $("clear-search-button").addEventListener("click", queryEditor.reset);
-  $("empty-clear-button").addEventListener("click", function () { navigateList(parseExpression(""), true); });
+  $("empty-clear-button").addEventListener("click", function () { navigateList(listView, parseExpression(""), true); });
   $("query-diagnostic").addEventListener("click", function () {
     try { draftState(); } catch (error) { $("filter-text").focus(); $("filter-text").setSelectionRange(error.start,error.end); }
   });
   document.addEventListener("keydown", function (event) {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !event.altKey &&
-        !event.isComposing && !composing && ctx.authenticated && view === "catalogue" && !$("main").hidden &&
+        !event.isComposing && !composing && ctx.authenticated && isList(view) && !$("main").hidden &&
         !document.querySelector("dialog[open], [role=dialog]:not([hidden])")) {
       event.preventDefault(); $("filter-text").focus(); $("filter-text").select();
     }
   });
-  $("refresh-button").addEventListener("click", function () { if (state.mode !== "catalogue") { submittedKey = JSON.stringify(state); } loadPage(true); });
+  $("refresh-button").addEventListener("click", function () { if (state.mode !== "catalogue") { submittedKey = appliedKey(); } loadPage(true); });
+  // The switch shows the applied expression in the other presentation. That view runs a retrieval at once when this one
+  // has run it (Search or Refresh was pressed for it here); otherwise it waits for Search as after any address. Opened in
+  // a new tab the link is such an address.
+  Object.keys(LISTS).forEach(function (name) {
+    $(LISTS[name].link).addEventListener("click", function (event) {
+      if (!plainClick(event)) { return; }
+      event.preventDefault();
+      if (name !== listView) { navigateList(name, state, submittedKey === appliedKey()); }
+    });
+  });
   $("retry-list-button").addEventListener("click", function () {
     if (capabilities === null || state.mode !== "catalogue" && retrievalRequest(state).mode === null) { checkHostingMode(); return; }
     var reset = nextCursor === null; listError = false;
-    if (state.mode !== "catalogue") { submittedKey = JSON.stringify(state); }
+    if (state.mode !== "catalogue") { submittedKey = appliedKey(); }
     loadPage(reset);
   });
   document.querySelectorAll("[data-sort]").forEach(function (button) {
@@ -991,7 +1173,7 @@ function expressionInput(input, list, change, compositionChange) {
       var sort = button.dataset.sort;
       if (button.disabled) { return; }
       try {
-        navigateList(Object.assign({}, state, { sort: sort, direction: state.sort === sort ? state.direction === "asc" ? "desc" : "asc" : ["created_at", "total_bytes", "file_count"].indexOf(sort) !== -1 ? "desc" : "asc" }), false);
+        navigateList(listView, Object.assign({}, state, { sort: sort, direction: state.sort === sort ? state.direction === "asc" ? "desc" : "asc" : ["created_at", "total_bytes", "file_count"].indexOf(sort) !== -1 ? "desc" : "asc" }), false);
       } catch (error) {
         if (!(error instanceof current.ExpressionError)) { throw error; }
         notice("danger", error.message + " Query and results unchanged; shorten the query before sorting.", false);
@@ -1019,6 +1201,17 @@ function expressionInput(input, list, change, compositionChange) {
       input.focus();
       var caret = before.length + prefix.length + text.length;
       input.setSelectionRange(caret, caret);
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+  });
+  // An example of the idle Search view replaces the draft and focuses the field; like an inserter it sends nothing.
+  document.querySelectorAll("[data-example]").forEach(function (button) {
+    button.addEventListener("click", function () {
+      if (composing) { return; }
+      var input = $("filter-text");
+      input.value = button.textContent;
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
       input.dispatchEvent(new window.Event("input", { bubbles: true }));
     });
   });

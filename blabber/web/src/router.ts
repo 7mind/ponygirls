@@ -1,6 +1,6 @@
 /**
  * Fragment routes (design 9.2). `#account…` belongs to the shared account module and is never a route of the page.
- * The search page (U18) is `#/search` alone: its query and filters stay in the page's memory, never in the address.
+ * The search page (U18) is `#/search` alone: its query string stays in the page's memory, never in the address.
  */
 export type Route =
   | { name: "home" }
