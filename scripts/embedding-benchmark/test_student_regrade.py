@@ -18,20 +18,13 @@ class WithoutGrade(unittest.TestCase):
         self.assertEqual(student_regrade.without_grade([line("q1", "a", None, prompt="other"), line("q1", "b", None)], "p"), [("q1", "b")])
 
 
-class SameUnderEveryGrade(unittest.TestCase):
-    def metrics(self, value, other):
-        return {"slices": {"R+T": {"all": {"ndcg": {"arm-256": {"difference": 0.5, "low": 0.1}, "arm-768": {"difference": value, "low": other}}}}, "S": {"recall": {"arm-256": {"difference": 0.25}}}}}
+class Answers(unittest.TestCase):
+    def test_a_pair_s_answers_are_counted_over_every_call_under_the_prompt(self):
+        lines = [line("q1", "a", None), line("q1", "a", None), line("q1", "b", 2), line("q1", "a", None, prompt="other")]
+        self.assertEqual(student_regrade.answers_of(lines, "p"), {("q1", "a"): 2, ("q1", "b"): 1})
 
-    def test_the_values_that_differ_are_named_and_the_others_counted(self):
-        values, differing = student_regrade.same_under_every_grade({"0": self.metrics(0.5, 0.25), "1": self.metrics(0.5, 0.25), "2": self.metrics(0.75, 0.25), "3": self.metrics(0.5, 0.25)})
-        self.assertEqual((values, differing), (5, [("R+T", "all", "ndcg", "arm-768", "difference")]))
-        self.assertEqual(student_regrade.same_under_every_grade({"0": self.metrics(0.5, 0.25), "3": self.metrics(0.5, 0.25)}), (5, []))
-
-    def test_measures_of_another_shape_are_refused(self):
-        other = self.metrics(0.5, 0.25)
-        del other["slices"]["S"]
-        with self.assertRaises(SystemExit):
-            student_regrade.same_under_every_grade({"0": self.metrics(0.5, 0.25), "1": other})
+    def test_the_rule_s_number_is_the_coordinator_s(self):
+        self.assertEqual(student_regrade.FURTHER_REQUESTS, 2)
 
 
 if __name__ == "__main__":

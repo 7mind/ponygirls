@@ -3,8 +3,12 @@
 trained arm with both intervals, which recipes are eligible and which is chosen (the plan's section 5 and the
 amendments A5, A7, A11 and A12 of its section 12).
 
-    graded  A7: every pair of every arm's top lists in the graded slices of a run has a grade in the store. Ends 1
-            when a pair is not in the pool, not in the store, or stored without a grade: no figure is read then.
+    graded  A7 (as amended, the plan's 12.7): what the judge's store holds of every pair of every arm's top lists
+            in the graded slices of a run. Ends 0 when every pair has a grade, and when the pairs without one have
+            had their further requests (student_regrade.py) and are at most MOST_PAIRS_WITHOUT_GRADE: the reading
+            is then made under each grade they could have. Ends 1 when a pair is not in the pool or not in the
+            store, when a pair without a grade can still be asked, or when there are more such pairs than that.
+            The record (graded.json) says which; it says `holds` only when every pair has a grade.
     read    the figures of a measured run and its reserved run for the unit's models at 256 and 128: per measure
             the benchmark's comparison (measure.py's, over single queries), the interval that resamples clusters
             beside it, the figure that counts a query without a value as zero, and the number of such queries;
@@ -22,6 +26,13 @@ amendments A5, A7, A11 and A12 of its section 12).
             primary measure apart for Chronicle's and Haystack's queries, for the held-out and the later cohort,
             and without the queries whose text a training passage holds (A2); the guard apart for the two cohorts.
 
+A reading (read, final) measures its runs itself, with measure.py: in the judge's view when every pair has a grade.
+Where pairs stay without a grade after their requests, it measures scratch copies of the view under each assignment
+of the grades 0 to 3 to those pairs and computes every figure under each: a figure that is the same under all is
+given as it is, one that is not as {"least", "most"}; a condition, an eligibility and the choice count as held only
+if they hold under every assignment ({"under_every_grade": false} otherwise). The figures under each assignment
+stand in the output (`under`), with the number of such pairs and the arms whose top lists hold them.
+
 The benchmark's rule decides the choice (its interval over single queries); the clustered interval is reported
 beside. Every command names the judge whose grades it reads (--judge, the key of the judge's own store:
 student_judge.py); the choice is by the grades of the judge it names, and records which. Nothing here needs a GPU.
@@ -29,8 +40,12 @@ Standard output holds aggregates only.
 """
 
 import argparse
+import itertools
 import json
+import multiprocessing
 import os
+import shutil
+import subprocess
 import sys
 import time
 
@@ -40,6 +55,7 @@ import store
 import student_data
 import student_deliver
 import student_judge
+import student_regrade
 import student_runs
 
 GRADED = ("R", "T", "H")
@@ -51,6 +67,18 @@ HOLDS = "holds"
 NOT_DECIDED = "not decided at this number of queries"
 LOSS_SHOWN = "a loss is shown"
 NOT_HELD = "not held"
+NO_VALUE = "no query has a value"
+
+# The reading under each grade is made for at most this many pairs without a grade (four to the power of their
+# number assignments, each a measure of both runs); with more, the verdict is withheld as the first A7 withheld it.
+MOST_PAIRS_WITHOUT_GRADE = 2
+MEASURES_AT_ONCE = 8
+
+EVERY_PAIR = "every pair has a grade"
+EXHAUSTED = "pairs without a grade after their further requests: the reading is made under each grade they could have"
+CAN_BE_ASKED = "a pair without a grade can still be asked again: run student_regrade.py again first"
+NOT_THERE = "a pair of a top list is not in the pool or not in the store"
+TOO_MANY = "withheld: more pairs without a grade than the reading under each grade is made for"
 
 
 def utc_now():
@@ -59,9 +87,21 @@ def utc_now():
 
 # --- pure -----------------------------------------------------------------------------------------------------------
 
+def has_values(comparison):
+    """Whether a comparison is over one query or more. A measure of which no query has a value has no comparison;
+    its place is taken by no_values()."""
+    return comparison["queries"] > 0
+
+
+def no_values(scored):
+    return {"queries": 0, "no_query_has_a_value": True, "scored_queries": scored, "scored_queries_without_a_value": scored}
+
+
 def conditions(primary, confirming, guard):
-    """The benchmark's three conditions for one arm, each a comparison of paired_bootstrap or clustered_bootstrap."""
-    return {"primary": benchmark_eval.within_bounds(primary), "confirming": benchmark_eval.within_bounds(confirming), "guard": benchmark_eval.guard_holds(guard)}
+    """The benchmark's three conditions for one arm, each a comparison of paired_bootstrap or clustered_bootstrap.
+    A condition over a measure of which no query has a value does not hold: nothing shows it."""
+    return {"primary": has_values(primary) and benchmark_eval.within_bounds(primary), "confirming": has_values(confirming) and benchmark_eval.within_bounds(confirming),
+            "guard": has_values(guard) and benchmark_eval.guard_holds(guard)}
 
 
 def outcome(primary, confirming, guard):
@@ -70,9 +110,61 @@ def outcome(primary, confirming, guard):
     confirming measure and the guard hold or do not. A guard that holds says that no loss was detected: an interval
     that reaches zero is not parity."""
     bound = -benchmark_eval.MAX_LOSS_POINTS / benchmark_eval.POINTS
-    first = HOLDS if benchmark_eval.within_bounds(primary) else NOT_DECIDED if primary["high"] >= bound else LOSS_SHOWN
-    return {"primary": first, "confirming": HOLDS if benchmark_eval.within_bounds(confirming) else NOT_HELD,
-            "guard": HOLDS if benchmark_eval.guard_holds(guard) else NOT_HELD}
+    first = NO_VALUE if not has_values(primary) else HOLDS if benchmark_eval.within_bounds(primary) else NOT_DECIDED if primary["high"] >= bound else LOSS_SHOWN
+    return {"primary": first, "confirming": NO_VALUE if not has_values(confirming) else HOLDS if benchmark_eval.within_bounds(confirming) else NOT_HELD,
+            "guard": NO_VALUE if not has_values(guard) else HOLDS if benchmark_eval.guard_holds(guard) else NOT_HELD}
+
+
+def fold(values):
+    """One value for the same figure under several assignments of the missing grades: the value when it is the
+    same under all; of numbers that differ {"least", "most"}; of conditions that differ {"under_every_grade":
+    False} (a condition counts as held only if it holds under every assignment); of dictionaries with the same
+    keys the fold of each key; of anything else that differs {"differs": the distinct values}."""
+    first = values[0]
+    if all(value == first for value in values):
+        return first
+    if all(isinstance(value, dict) for value in values) and all(set(value) == set(first) for value in values):
+        return {key: fold([value[key] for value in values]) for key in first}
+    if all(isinstance(value, bool) for value in values):
+        return {"under_every_grade": all(values)}
+    if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+        return {"least": min(values), "most": max(values)}
+    return {"differs": sorted({json.dumps(value, sort_keys=True) for value in values})}
+
+
+def held(value):
+    """Whether a condition of a folded reading counts as held: under every assignment of the missing grades."""
+    return value["under_every_grade"] if isinstance(value, dict) else value
+
+
+def recipes_under(assignments, recipes, seeds):
+    """The recipes' verdicts and the chosen recipe from the figures under each assignment of the missing grades
+    (one assignment when no grade is missing). `assignments`: {label: {model: {width: figures}}}. A recipe is
+    eligible only if it is under every assignment; among those the recipe with the largest mean primary
+    difference at 256 is chosen only if it is the same recipe under every assignment (of equal ones the earlier in
+    `recipes`). Returns ({recipe: verdict with the means folded}, {recipe: {seed: what its verdict read, folded}},
+    the chosen recipe or None)."""
+    per_seed, verdicts = {}, {}
+    for label, models in assignments.items():
+        per_seed[label], verdicts[label] = {}, {}
+        for recipe in recipes:
+            per_seed[label][recipe] = {}
+            for seed in seeds:
+                figures = models.get("%s-s%d" % (recipe, seed), {}).get("256")
+                per_seed[label][recipe][seed] = None if not figures or figures["whole_corpus"] is None or figures["reserved"] is None else {
+                    "conditions": figures["whole_corpus"]["conditions"], "primary": figures["whole_corpus"]["primary"]["difference"], "reserved_primary": figures["reserved"]["primary"]["difference"]}
+            verdicts[label][recipe] = recipe_verdict(per_seed[label][recipe])
+    labels = list(assignments)
+    out = {}
+    for recipe in recipes:
+        each = [verdicts[label][recipe] for label in labels]
+        out[recipe] = {"eligible": all(verdict["eligible"] for verdict in each), "why_not": sorted({reason for verdict in each for reason in verdict["why_not"]}),
+                       "mean_primary": fold([verdict["mean_primary"] for verdict in each]), "mean_reserved_primary": fold([verdict["mean_reserved_primary"] for verdict in each])}
+    eligible = [recipe for recipe in recipes if out[recipe]["eligible"]]
+    first = {chosen_recipe({recipe: verdicts[label][recipe] for recipe in eligible}, eligible) for label in labels}
+    chosen = first.pop() if len(first) == 1 else None
+    seeds_read = {recipe: {str(seed): fold([per_seed[label][recipe][seed] for label in labels]) for seed in seeds} for recipe in recipes}
+    return out, seeds_read, chosen
 
 
 def recipe_verdict(seeds):
@@ -138,7 +230,7 @@ def both_intervals(arm, baseline, clusters):
 def grades_of(view):
     """The grades of one judge's store ({(query id, piece id): grade}); `view`: the judge's data directory."""
     prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
-    return {(line["query_id"], line["piece_id"]): line["grade"] for line in store.read_lines(os.path.join(view, "judge", "grades.jsonl")) if line["prompt"] == prompt}
+    return {(line["query_id"], line["piece_id"]): line["grade"] for line in store.required_lines(os.path.join(view, "judge", "grades.jsonl")) if line["prompt"] == prompt}
 
 
 def judge_view(student, key):
@@ -149,33 +241,140 @@ def judge_view(student, key):
     return store.require_data_dir(view)
 
 
+def grading_state(view, runs, slices):
+    """What a judge's store holds of every pair of every arm's top lists in the graded slices of the runs (names
+    of runs of the view). Returns {"state": one of EVERY_PAIR, EXHAUSTED, CAN_BE_ASKED, NOT_THERE, TOO_MANY;
+    "runs": {run: {slice: counts}}; "pairs_without_a_grade": the pairs (query id, piece id) whose last answer
+    holds no grade, sorted; "of_them_after_their_further_requests": how many of those have had every request the
+    rule allows; "arms": {run: the arms whose top lists hold such a pair, sorted}}. A pair of two runs is one pair."""
+    prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
+    lines = store.required_lines(os.path.join(view, "judge", "grades.jsonl"))
+    grades = {(line["query_id"], line["piece_id"]): line["grade"] for line in lines if line["prompt"] == prompt}
+    answers = student_regrade.answers_of(lines, prompt)
+    out = {"runs": {}, "arms": {}}
+    missing, absent = set(), 0
+    for run_name in runs:
+        run = os.path.join(view, "runs", run_name)
+        out["runs"][run_name], touched = {}, set()
+        for name in slices:
+            pool = {(pair["query_id"], pair["piece"]): pair["piece_id"] for pair in store.required_lines(os.path.join(run, "pool", name + ".jsonl"))}
+            pairs, not_pooled, not_stored, without_grade = set(), set(), set(), set()
+            arms = measure.rankings_of(run, name)
+            for arm, tops in arms.items():
+                for query_id, top in tops.items():
+                    for _, piece, _ in top:
+                        key = (query_id, piece)
+                        pairs.add(key)
+                        if key not in pool:
+                            not_pooled.add(key)
+                        elif (query_id, pool[key]) not in grades:
+                            not_stored.add(key)
+                        elif grades[(query_id, pool[key])] is None:
+                            without_grade.add(key)
+                            missing.add((query_id, pool[key]))
+                            touched.add(arm)
+            absent += len(not_pooled) + len(not_stored)
+            out["runs"][run_name][name] = {"arms": len(arms), "pairs": len(pairs), "pairs_not_in_the_pool": len(not_pooled), "pairs_not_in_the_store": len(not_stored),
+                                           "pairs_stored_without_a_grade": len(without_grade)}
+        out["arms"][run_name] = sorted(touched)
+    exhausted = sum(1 for pair in missing if answers[pair] > student_regrade.FURTHER_REQUESTS)
+    out["pairs_without_a_grade"] = sorted(missing)
+    out["of_them_after_their_further_requests"] = exhausted
+    if absent:
+        out["state"] = NOT_THERE
+    elif not missing:
+        out["state"] = EVERY_PAIR
+    elif exhausted < len(missing):
+        out["state"] = CAN_BE_ASKED
+    elif len(missing) > MOST_PAIRS_WITHOUT_GRADE:
+        out["state"] = TOO_MANY
+    else:
+        out["state"] = EXHAUSTED
+    return out
+
+
+def can_be_read(state):
+    """Whether a reading goes on: every pair has a grade, or the pairs without one have had their requests and are
+    few enough for the reading under each grade."""
+    return state["state"] in (EVERY_PAIR, EXHAUSTED)
+
+
 def graded(arguments):
     student = store.require_data_dir(arguments.student_dir)
     view = judge_view(student, arguments.judge)
-    run = os.path.join(view, "runs", arguments.run)
-    grades = grades_of(view)
-    out = {"run": arguments.run, "judge": arguments.judge, "slices": {}}
-    for name in arguments.slices.split(","):
-        pool = {(pair["query_id"], pair["piece"]): pair["piece_id"] for pair in store.read_lines(os.path.join(run, "pool", name + ".jsonl"))}
-        pairs, not_pooled, not_stored, without_grade = set(), set(), set(), set()
-        arms = measure.rankings_of(run, name)
-        for tops in arms.values():
-            for query_id, top in tops.items():
-                for _, piece, _ in top:
-                    key = (query_id, piece)
-                    pairs.add(key)
-                    if key not in pool:
-                        not_pooled.add(key)
-                    elif (query_id, pool[key]) not in grades:
-                        not_stored.add(key)
-                    elif grades[(query_id, pool[key])] is None:
-                        without_grade.add(key)
-        out["slices"][name] = {"arms": len(arms), "pairs": len(pairs), "pairs_not_in_the_pool": len(not_pooled), "pairs_not_in_the_store": len(not_stored),
-                               "pairs_stored_without_a_grade": len(without_grade)}
-    out["holds"] = all(counts["pairs_not_in_the_pool"] + counts["pairs_not_in_the_store"] + counts["pairs_stored_without_a_grade"] == 0 for counts in out["slices"].values())
-    store.write_json(os.path.join(run, "graded.json"), dict(out, written_at=utc_now()))
+    state = grading_state(view, (arguments.run,), arguments.slices.split(","))
+    out = {"run": arguments.run, "judge": arguments.judge, "slices": state["runs"][arguments.run], "holds": state["state"] == EVERY_PAIR, "state": state["state"],
+           "pairs_without_a_grade": len(state["pairs_without_a_grade"]), "of_them_after_their_further_requests": state["of_them_after_their_further_requests"],
+           "most_pairs_the_reading_under_each_grade_is_made_for": MOST_PAIRS_WITHOUT_GRADE, "arms_they_touch": state["arms"][arguments.run]}
+    store.write_json(os.path.join(view, "runs", arguments.run, "graded.json"), dict(out, written_at=utc_now()))
     print(json.dumps(out, indent=1))
-    sys.exit(0 if out["holds"] else 1)
+    sys.exit(0 if can_be_read(state) else 1)
+
+
+def scratch_copy(view, runs, directory, lines, given):
+    """A scratch copy of a judge's view under one assignment of grades: its store with every answer without a
+    grade of a pair of `given` ({pair: grade}) set to that grade, the runs by links, results of their own."""
+    os.makedirs(os.path.join(directory, "judge"), mode=0o700)
+    os.chmod(directory, 0o700)
+    shutil.copyfile(os.path.join(view, "judge", "exports.json"), os.path.join(directory, "judge", "exports.json"))
+    store.write_lines(os.path.join(directory, "judge", "grades.jsonl"), [dict(line, grade=given[(line["query_id"], line["piece_id"])])
+                                                                        if line["grade"] is None and (line["query_id"], line["piece_id"]) in given else line for line in lines])
+    for run in runs:
+        os.makedirs(os.path.join(directory, "runs", run, "results"), mode=0o700)
+        for name in student_judge.SHARED:
+            os.symlink(os.path.realpath(os.path.join(view, "runs", run, name)), os.path.join(directory, "runs", run, name))
+
+
+def measure_all(jobs):
+    """Runs measure.py for every (data directory, run), MEASURES_AT_ONCE at a time; a measure that fails is a
+    refusal: no figure is read of a run that was not measured."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "measure.py")
+    waiting = list(jobs)
+    running = []
+    while waiting or running:
+        while waiting and len(running) < MEASURES_AT_ONCE:
+            directory, run = waiting.pop(0)
+            running.append((directory, run, subprocess.Popen([sys.executable, script, "--data-dir", directory, "--run", run, "--slices", "R,T,H,S"], stdout=subprocess.DEVNULL)))
+        directory, run, process = running.pop(0)
+        if process.wait() != 0:
+            for _, _, other in running:
+                other.kill()
+            raise SystemExit("refused: the measure of run %s in %s failed" % (run, directory))
+
+
+def under_each_assignment(student, view, runs, missing, compute, job):
+    """The figures of a reading, under each assignment of grades to the pairs that stay without one.
+    `compute((data directory,) + job)` gives the figures of one measured data directory and must be a function
+    of a module (it runs in worker processes). Without such pairs the runs are measured in the view and the
+    figures are computed once. With them, a scratch copy of the view is made for each assignment of the grades 0
+    to 3 to `missing` (pairs, sorted: an assignment's label is its grades in that order), measured and read.
+    Returns (the folded figures, {label: figures} or None, the number of assignments)."""
+    if not missing:
+        measure_all([(view, run) for run in runs])
+        return compute((view,) + job), None, 1
+    os.makedirs(os.path.join(student, "tmp"), mode=0o700, exist_ok=True)
+    root = os.path.join(student, "tmp", "under-each-grade-%d" % os.getpid())
+    os.makedirs(root, mode=0o700)
+    lines = store.required_lines(os.path.join(view, "judge", "grades.jsonl"))
+    copies = []
+    for assignment in itertools.product(student_regrade.GRADES, repeat=len(missing)):
+        label = "".join(str(grade) for grade in assignment)
+        scratch_copy(view, runs, os.path.join(root, label), lines, dict(zip(missing, assignment)))
+        copies.append((label, os.path.join(root, label)))
+    measure_all([(directory, run) for _, directory in copies for run in runs])
+    with multiprocessing.Pool(min(len(copies), MEASURES_AT_ONCE)) as workers:
+        every = workers.map(compute, [(directory,) + job for _, directory in copies])
+    shutil.rmtree(root)
+    return fold(every), {label: figures for (label, _), figures in zip(copies, every)}, len(copies)
+
+
+def read_state(view, runs):
+    """The state of the judge's store over the runs' top lists; a refusal that says why when no reading can be made."""
+    state = grading_state(view, runs, GRADED)
+    if not can_be_read(state):
+        raise SystemExit("%s%s (runs %s: %d pairs without a grade, %d of them after their further requests)" % (
+            "" if state["state"] == TOO_MANY else "refused: ", state["state"], ", ".join(runs), len(state["pairs_without_a_grade"]), state["of_them_after_their_further_requests"]))
+    return state
 
 
 def clusters_of(data, student, scan):
@@ -200,48 +399,72 @@ def queries_held_by_a_passage(student, run):
 def per_query_of(run):
     """{slice: {query id: line of results/per-query.jsonl}} of a measured run."""
     out = {}
-    for line in store.read_lines(os.path.join(run, "results", "per-query.jsonl")):
+    for line in store.required_lines(os.path.join(run, "results", "per-query.jsonl")):
         out.setdefault(line["slice"], {})[line["id"]] = line
     return out
 
 
+def ranked_arms(run):
+    """The arms a run holds a ranking file of in every one of its slices (measure.rankings_of's names)."""
+    directory = os.path.join(run, "rankings")
+    return set.intersection(*({file_name[:-len(".jsonl")].replace("-then-", ">") for file_name in os.listdir(os.path.join(directory, name))} for name in os.listdir(directory)))
+
+
 def measured(run, arm, clusters, synthetic_clusters):
     """The three measures of one arm in one measured run, each with both intervals, the zero-inclusive figure and
-    the number of scored queries without a value; None when the run holds no ranking of the arm."""
-    metrics = store.read_json(os.path.join(run, "results", "metrics.json"))
+    the number of scored queries without a value; None when the run holds no ranking of the arm. A measure of
+    which no query has a value (nothing relevant in any pool, or no scored query) has no comparison: no_values()
+    stands in its place and its condition does not hold."""
+    metrics = store.required_json(os.path.join(run, "results", "metrics.json"))
     counts = metrics["counts"]
     if any(counts[name]["left_out_for_an_ungraded_pair"] or counts[name]["pairs_ungraded"] for name in counts):
         raise SystemExit("withheld: the run was measured over an ungraded pair (A7)")
+    if arm not in ranked_arms(run):
+        return None
     per_query = per_query_of(run)
     baseline = benchmark_eval.BASELINE
-    if arm not in metrics["slices"]["R+T"]["all"]["ndcg"]:
-        return None
     out = {}
     for label, slices, key in (("primary", ("R", "T"), "ndcg"), ("guard", ("H",), "ndcg")):
+        slice_name = "R+T" if label == "primary" else "H"
+        scored = sum(metrics["counts"][name]["queries_in_the_slice"] - metrics["counts"][name]["left_out_for_fewer_than_%d_candidates" % benchmark_eval.MIN_CANDIDATES] for name in slices)
         lines = [line for name in slices for line in per_query.get(name, {}).values()]
         valued = [line for line in lines if line[key][baseline] is not None]
+        if not valued:
+            out[label] = no_values(scored)
+            continue
         comparison = both_intervals([line[key][arm] for line in valued], [line[key][baseline] for line in valued], [clusters[line["id"]] for line in valued])
-        slice_name = "R+T" if label == "primary" else "H"
         theirs = metrics["slices"][slice_name]["all"][key][arm]
         if (theirs["queries"], theirs["difference"], theirs["low"], theirs["high"]) != (comparison["queries"], comparison["difference"], comparison["low"], comparison["high"]):
             raise SystemExit("refused: the comparison made here is not measure.py's")
+        if len(lines) != scored:
+            raise SystemExit("refused: the measure of %s holds %d scored queries and the tables %d" % (slice_name, len(lines), scored))
         comparison["scored_queries"] = len(lines)
         comparison["scored_queries_without_a_value"] = len(lines) - len(valued)
         comparison["difference_with_those_as_zero"] = metrics["slices"][slice_name]["all"][key + "_with_zero"][arm]["difference"]
         out[label] = comparison
     lines = list(per_query.get("S", {}).values())
-    comparison = both_intervals([line["found"][arm] for line in lines], [line["found"][baseline] for line in lines], [synthetic_clusters[line["id"]] for line in lines])
-    theirs = metrics["slices"]["S"]["recall"][arm]
-    if (theirs["queries"], theirs["difference"], theirs["low"], theirs["high"]) != (comparison["queries"], comparison["difference"], comparison["low"], comparison["high"]):
-        raise SystemExit("refused: the comparison made here is not measure.py's")
-    comparison.update({"scored_queries": len(lines), "scored_queries_without_a_value": 0})
-    out["confirming"] = comparison
+    if len(lines) != len(synthetic_clusters):
+        raise SystemExit("refused: the measure of S holds %d queries and its table %d" % (len(lines), len(synthetic_clusters)))
+    if not lines:
+        out["confirming"] = no_values(0)
+    else:
+        comparison = both_intervals([line["found"][arm] for line in lines], [line["found"][baseline] for line in lines], [synthetic_clusters[line["id"]] for line in lines])
+        theirs = metrics["slices"]["S"]["recall"][arm]
+        if (theirs["queries"], theirs["difference"], theirs["low"], theirs["high"]) != (comparison["queries"], comparison["difference"], comparison["low"], comparison["high"]):
+            raise SystemExit("refused: the comparison made here is not measure.py's")
+        comparison.update({"scored_queries": len(lines), "scored_queries_without_a_value": 0})
+        out["confirming"] = comparison
     out["conditions"] = conditions(out["primary"], out["confirming"], out["guard"])
     out["outcome"] = outcome(out["primary"], out["confirming"], out["guard"])
-    clustered = [dict(out[name], low=out[name]["clustered_low"], high=out[name]["clustered_high"]) for name in ("primary", "confirming", "guard")]
+    clustered = [dict(out[name], low=out[name]["clustered_low"], high=out[name]["clustered_high"]) if has_values(out[name]) else out[name] for name in ("primary", "confirming", "guard")]
     out["conditions_on_the_clustered_interval"] = conditions(*clustered)
     out["outcome_on_the_clustered_interval"] = outcome(*clustered)
     return out
+
+
+def synthetic_clusters_of(run):
+    """{query id: the session its passage is of} of a run's written slice; its table must be there."""
+    return {query["id"]: query["target_group"] for query in store.required_lines(os.path.join(run, "queries", "S.jsonl"))}
 
 
 def shares(run, student, view, arms, clusters):
@@ -278,30 +501,21 @@ def shares(run, student, view, arms, clusters):
     return out
 
 
-def read(arguments):
-    data, student = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir)
-    view = judge_view(student, arguments.judge)
-    whole, reserved_run = os.path.join(view, "runs", arguments.run), os.path.join(view, "runs", arguments.reserved)
-    for run in (arguments.run, arguments.reserved):
-        graded_record = os.path.join(view, "runs", run, "graded.json")
-        if not os.path.exists(graded_record) or not store.read_json(graded_record)["holds"]:
-            raise SystemExit("withheld: run %s has no record that every pair is graded (A7)" % run)
-    clusters = clusters_of(data, student, arguments.scan)
-    held_by_a_passage = queries_held_by_a_passage(student, arguments.run)
+def tuning_figures(job):
+    """The figures of the tuning reading from one measured data directory (a judge's view, or a scratch copy of it
+    under one assignment of the missing grades). `job`: (data directory, student directory, run, reserved run,
+    models, {query id: cluster}, the ids of the queries a training passage holds or None)."""
+    directory, student, run, reserved, models, clusters, held_by_a_passage = job
+    whole, reserved_run = os.path.join(directory, "runs", run), os.path.join(directory, "runs", reserved)
     primary_lines = [line for name in ("R", "T") for line in per_query_of(whole).get(name, {}).values()]
-    out = {"written_at": utc_now(), "run": arguments.run, "reserved_run": arguments.reserved, "judge": arguments.judge,
-           "judge_model": store.read_json(os.path.join(view, "identity.json")), "baseline": benchmark_eval.BASELINE, "models": {},
-           "bootstrap": {"resamples": benchmark_eval.BOOTSTRAP_RESAMPLES, "seed": benchmark_eval.BOOTSTRAP_SEED},
-           "scored_queries_of_R_and_T_whose_text_a_training_passage_holds": None if held_by_a_passage is None else sum(1 for line in primary_lines if line["id"] in held_by_a_passage)}
+    synthetic = {"whole_corpus": synthetic_clusters_of(whole), "reserved": synthetic_clusters_of(reserved_run)}
+    out = {"models": {}, "scored_queries_of_R_and_T_whose_text_a_training_passage_holds": None if held_by_a_passage is None else sum(1 for line in primary_lines if line["id"] in held_by_a_passage)}
     arms = []
-    for model in arguments.models.split(","):
+    for model in models:
         out["models"][model] = {}
         for width in WIDTHS_READ:
             arm = "%s-%d" % (model, width)
-            figures = {}
-            for label, run in (("whole_corpus", whole), ("reserved", reserved_run)):
-                synthetic = {query["id"]: query["target_group"] for query in store.read_lines(os.path.join(run, "queries", "S.jsonl"))}
-                figures[label] = measured(run, arm, clusters, synthetic)
+            figures = {label: measured(path, arm, clusters, synthetic[label]) for label, path in (("whole_corpus", whole), ("reserved", reserved_run))}
             if figures["whole_corpus"] is not None and held_by_a_passage is not None:
                 # A2, beside the rule's figure and never in its place: the primary measure without the queries whose
                 # folded text a training passage holds.
@@ -310,43 +524,63 @@ def read(arguments):
             out["models"][model][str(width)] = figures
             if figures["whole_corpus"] is not None:
                 arms.append(arm)
-    out["share_of_relevant_sessions_found"] = shares(whole, student, view, arms, clusters)
-    store.write_json(os.path.join(whole, "results", "student.json"), out)
-    print(json.dumps(out, indent=1))
+    out["share_of_relevant_sessions_found"] = shares(whole, student, directory, arms, clusters)
+    return out
 
 
-def final(arguments):
-    student = store.require_data_dir(arguments.student_dir)
+def reading(student, view, judge, runs, compute, job):
+    """A reading of two runs of a judge's view: the head of its record and the figures `compute` gives, under each
+    assignment of the grades that pairs without one could have (under_each_assignment)."""
+    state = read_state(view, runs)
+    folded, under, assignments = under_each_assignment(student, view, runs, state["pairs_without_a_grade"], compute, job)
+    return dict({"written_at": utc_now(), "run": runs[0], "reserved_run": runs[1], "judge": judge, "judge_model": store.required_json(os.path.join(view, "identity.json")),
+                 "baseline": benchmark_eval.BASELINE, "bootstrap": {"resamples": benchmark_eval.BOOTSTRAP_RESAMPLES, "seed": benchmark_eval.BOOTSTRAP_SEED},
+                 "pairs_without_a_grade": len(state["pairs_without_a_grade"]), "arms_the_pairs_touch": state["arms"], "assignments_measured": assignments,
+                 "under": under}, **folded)
+
+
+def read(arguments):
+    data, student = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir)
     view = judge_view(student, arguments.judge)
-    whole, reserved_run = os.path.join(view, "runs", arguments.run), os.path.join(view, "runs", arguments.reserved)
-    for run in (arguments.run, arguments.reserved):
-        graded_record = os.path.join(view, "runs", run, "graded.json")
-        if not os.path.exists(graded_record) or not store.read_json(graded_record)["holds"]:
-            raise SystemExit("withheld: run %s has no record that every pair is graded (A7)" % run)
-    meta = {line["id"]: line for line in store.read_lines(arguments.meta or os.path.join(whole, "queries", "meta.jsonl"))}
+    runs = (arguments.run, arguments.reserved)
+    clusters = clusters_of(data, student, arguments.scan)
+    out = reading(student, view, arguments.judge, runs, tuning_figures, (student, arguments.run, arguments.reserved, arguments.models.split(","), clusters, queries_held_by_a_passage(student, arguments.run)))
+    store.write_json(os.path.join(view, "runs", arguments.run, "results", "student.json"), out)
+    print(json.dumps({key: value for key, value in out.items() if key != "under"}, indent=1))
+
+
+def final_figures(job):
+    """The figures of the final reading from one measured data directory. `job`: (data directory, run, reserved
+    run, arms, {query id: its line of meta.jsonl}, the ids of the queries a training passage holds or None)."""
+    directory, run, reserved, arms, meta, held_by_a_passage = job
+    whole, reserved_run = os.path.join(directory, "runs", run), os.path.join(directory, "runs", reserved)
     clusters = {query_id: line["cluster"] for query_id, line in meta.items()}
-    held_by_a_passage = queries_held_by_a_passage(student, arguments.run)
     lines = [line for name in ("R", "T") for line in per_query_of(whole).get(name, {}).values()]
     guard_lines = list(per_query_of(whole).get("H", {}).values())
     by_cohort = [("the cohort %s" % cohort, lambda line, cohort=cohort: meta[line["id"]]["cohort"] == cohort) for cohort in sorted({line["cohort"] for line in meta.values()})]
     apart = [("Chronicle's queries", lambda line: line["slice"] == "R"), ("Haystack's queries", lambda line: line["slice"] == "T")] + by_cohort
     if held_by_a_passage is not None:
         apart.append(("without the queries whose text a training passage holds", lambda line: line["id"] not in held_by_a_passage))
-    out = {"written_at": utc_now(), "run": arguments.run, "reserved_run": arguments.reserved, "judge": arguments.judge,
-           "judge_model": store.read_json(os.path.join(view, "identity.json")), "baseline": benchmark_eval.BASELINE,
-           "the_rule_is_read_on": "the interval that resamples clusters (conditions_on_the_clustered_interval, outcome_on_the_clustered_interval)",
-           "scored_queries_of_R_and_T_whose_text_a_training_passage_holds": None if held_by_a_passage is None else sum(1 for line in lines if line["id"] in held_by_a_passage),
-           "arms": {}}
-    for arm in arguments.arms.split(","):
-        figures = {}
-        for label, run in (("whole_corpus", whole), ("reserved", reserved_run)):
-            synthetic = {query["id"]: query["target_group"] for query in store.read_lines(os.path.join(run, "queries", "S.jsonl"))}
-            figures[label] = measured(run, arm, clusters, synthetic)
+    synthetic = {"whole_corpus": synthetic_clusters_of(whole), "reserved": synthetic_clusters_of(reserved_run)}
+    out = {"scored_queries_of_R_and_T_whose_text_a_training_passage_holds": None if held_by_a_passage is None else sum(1 for line in lines if line["id"] in held_by_a_passage), "arms": {}}
+    for arm in arms:
+        figures = {label: measured(path, arm, clusters, synthetic[label]) for label, path in (("whole_corpus", whole), ("reserved", reserved_run))}
         figures["primary_apart"] = {name: subset(lines, "ndcg", arm, benchmark_eval.BASELINE, clusters, keep) for name, keep in apart}
         figures["guard_apart"] = {name: subset(guard_lines, "ndcg", arm, benchmark_eval.BASELINE, clusters, keep) for name, keep in by_cohort}
         out["arms"][arm] = figures
+    return out
+
+
+def final(arguments):
+    student = store.require_data_dir(arguments.student_dir)
+    view = judge_view(student, arguments.judge)
+    whole = os.path.join(view, "runs", arguments.run)
+    meta = {line["id"]: line for line in store.required_lines(arguments.meta or os.path.join(whole, "queries", "meta.jsonl"))}
+    out = reading(student, view, arguments.judge, (arguments.run, arguments.reserved), final_figures,
+                  (arguments.run, arguments.reserved, arguments.arms.split(","), meta, queries_held_by_a_passage(student, arguments.run)))
+    out["the_rule_is_read_on"] = "the interval that resamples clusters (conditions_on_the_clustered_interval, outcome_on_the_clustered_interval)"
     store.write_json(os.path.join(whole, "results", "final.json"), out)
-    print(json.dumps(out, indent=1))
+    print(json.dumps({key: value for key, value in out.items() if key != "under"}, indent=1))
 
 
 def choose(arguments):
@@ -355,22 +589,13 @@ def choose(arguments):
     if os.path.exists(path):
         raise SystemExit("refused: a choice is recorded; it is recorded once")
     view = judge_view(student, arguments.judge)
-    figures = store.read_json(os.path.join(view, "runs", arguments.run, "results", "student.json"))
+    figures = store.required_json(os.path.join(view, "runs", arguments.run, "results", "student.json"))
     if figures["judge"] != arguments.judge:
         raise SystemExit("refused: the figures were read from another judge's grades")
     recipes, seeds = arguments.recipes.split(","), [int(seed) for seed in arguments.seeds.split(",")]
-    verdicts, per_seed = {}, {}
-    for recipe in recipes:
-        per_seed[recipe] = {}
-        for seed in seeds:
-            read_figures = figures["models"].get("%s-s%d" % (recipe, seed), {}).get("256")
-            if not read_figures or read_figures["whole_corpus"] is None or read_figures["reserved"] is None:
-                per_seed[recipe][seed] = None
-            else:
-                per_seed[recipe][seed] = {"conditions": read_figures["whole_corpus"]["conditions"], "primary": read_figures["whole_corpus"]["primary"]["difference"],
-                                          "reserved_primary": read_figures["reserved"]["primary"]["difference"]}
-        verdicts[recipe] = recipe_verdict(per_seed[recipe])
-    recipe = chosen_recipe(verdicts, recipes)
+    # Under each assignment of the grades that pairs without one could have; one assignment when there is none.
+    assignments = {label: under["models"] for label, under in figures["under"].items()} if figures.get("under") else {"": figures["models"]}
+    verdicts, per_seed, recipe = recipes_under(assignments, recipes, seeds)
     chosen = None
     if recipe is not None:
         run = "%s/%s-s%d" % (arguments.train, recipe, CHOSEN_SEED)
@@ -379,9 +604,11 @@ def choose(arguments):
             raise SystemExit("refused: the chosen run's delivered directory is not as it was recorded before it was scored: %s" % json.dumps(differences))
         chosen = {"recipe": recipe, "seed": CHOSEN_SEED, "run": run, "delivered_identity": record["identity"],
                   "delivered_files": {name: entry["sha256"] for name, entry in record["files"].items()}}
-    out = {"recorded_at": utc_now(), "chosen": chosen, "judge": arguments.judge, "judge_model": figures["judge_model"], "recipes": verdicts, "seeds": {recipe: {str(seed): value for seed, value in values.items()} for recipe, values in per_seed.items()},
+    out = {"recorded_at": utc_now(), "chosen": chosen, "judge": arguments.judge, "judge_model": figures["judge_model"], "recipes": verdicts, "seeds": per_seed,
+           "pairs_without_a_grade": figures.get("pairs_without_a_grade", 0), "assignments_of_their_grades": len(assignments),
            "rule": "the benchmark's three conditions at 256 for each seed (its interval over single queries); the mean over seeds of the primary difference at 256 on the reserved run at least %.1f; "
-                   "among eligible recipes the largest mean primary difference at 256; the checkpoint of seed %d" % (MIN_RESERVED_PRIMARY_POINTS, CHOSEN_SEED),
+                   "among eligible recipes the largest mean primary difference at 256; the checkpoint of seed %d; where pairs stay without a grade, each of these under every grade they could have" % (
+                       MIN_RESERVED_PRIMARY_POINTS, CHOSEN_SEED),
            "figures_read_from": os.path.join("judges", arguments.judge, "runs", arguments.run, "results", "student.json")}
     store.write_json(path, out)
     print(json.dumps(out, indent=1))
