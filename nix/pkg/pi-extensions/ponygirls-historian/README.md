@@ -59,7 +59,8 @@ fails; errors do not claim rollback.
 Project preferences live at `<cwd>/.pi/historian.json`, independently of the shared
 journal identity, and are set in the `settings` dialog. Only the file of a trusted
 project counts. A project that is ON there is on for every session in it that has
-no session setting of its own, also after a restart.
+no session enablement override, also after a restart; a session's own model or
+focus does not switch it off.
 
 Capture never reaches back. It starts at a fresh boundary when Historian is switched
 on, after an interval in which it was off, after a configuration that could not be
@@ -193,7 +194,10 @@ policy before enabling.
 
 Upload settings live only in `<agentDir>/historian-chronicle.json`. Version 1 requires
 all fields, including `enabled`, `endpoint`, `tokenFile`, `collectorNamespace` and
-`tokenHash` (null until upload is first switched on). Disabled settings may be incomplete; nonempty
+`tokenHash` (null until upload is switched on). Reconfiguring the destination (`configure`,
+or `Configure destination` in `settings`) switches upload off and clears the stored
+fingerprint, also when uploads were on before: upload must be switched on again.
+Disabled settings may be incomplete; nonempty
 values still must be valid. ON requires a complete destination and lowercase
 SHA-256 pin. Namespaces must be nonblank Unicode scalar text of at most 256 UTF-16
 code units. Reading settings never creates files, generates a namespace, opens a

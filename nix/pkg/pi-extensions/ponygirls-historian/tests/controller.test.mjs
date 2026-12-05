@@ -752,9 +752,13 @@ test('after a receipt that cannot be finished the session attempts nothing more 
 });
 
 for (const scope of ['global', 'session', 'project']) test(`${scope} ON with a configured model captures and journals; nothing else is asked or recorded`, async t => {
-  const { make, entries, ctx, preferences, defaults } = fixture(t); const sent = [];
+  const { make, entries, ctx, preferences, defaults, dir } = fixture(t); const sent = [];
   ctx.isProjectTrusted = () => true; preferences.write({ ...defaults, enabled: false });
-  t.mock.method(HistorianWorker.prototype, 'run', async (batch, _recent, model) => { sent.push({ ids: batch.evidence.map(evidence => evidence.entryId), model }); return scripted; });
+  t.mock.method(HistorianWorker.prototype, 'run', async (batch, _recent, model) => {
+    sent.push({ ids: batch.evidence.map(evidence => evidence.entryId), model });
+    return { ...scripted, proposals: [{ episodeId: null, expectedRevision: 0, title: `Journaled under ${scope} ON`, kind: 'experiment', status: 'ongoing',
+      claims: [{ section: 'objective', basis: 'reported', text: 'Synthetic claim', evidence: [batch.evidence[0].ref] }] }] };
+  });
   const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
   assert.deepEqual([controller.statusSnapshot().enabled, controller.badge()], [false, null]);
   await controller.applyScopedSettings(scope, [{ key: 'enabled', op: 'set', value: true }], new AbortController().signal, controller.settingsSnapshot().targets[scope]);
@@ -763,6 +767,11 @@ for (const scope of ['global', 'session', 'project']) test(`${scope} ON with a c
   assert.deepEqual([status.enabled, status.enabledSource, status.capturing, status.error, controller.badge()], [true, scope, true, null, 'idle']);
   assert.deepEqual(sent, [{ ids: ['said-while-on'], model: defaults.model }]);
   assert.deepEqual(entries.filter(entry => entry.type === 'custom').map(entry => entry.customType), scope === 'session' ? [ENABLED_TYPE] : []);
+  const store = new JournalStore(join(controller.directory, 'journal.sqlite'), dir); t.after(() => store.close());
+  assert.deepEqual(store.recent(10).map(revision => [revision.title, revision.revision, revision.owner, revision.claims.map(claim => claim.text)]),
+    [[`Journaled under ${scope} ON`, 1, 'root', ['Synthetic claim']]]);
+  assert.deepEqual([status.pendingEvents, status.attempts.validated, status.lastCommit !== null], [0, 1, true]);
+  assert.match(readFileSync(join(controller.directory, 'journal.md'), 'utf8'), new RegExp(`Journaled under ${scope} ON`));
 });
 
 for (const origin of ['applied in this session', 'written by another session']) test(`a changed model (${origin}) is used at the next attempt without a further step`, async t => {
