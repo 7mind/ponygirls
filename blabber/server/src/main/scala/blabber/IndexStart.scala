@@ -83,7 +83,7 @@ final class Indexed(val storage: BlabberStorage, val embedding: Option[IndexEmbe
   * manifests. `timing`: how a reported service is asked ([[ManifestTiming.Production]] in a serving process).
   * `clock`: the service's clock. `notice`: a line of the service's log. `staged`: names the step of the start a
   * failure arose in (`Main`'s stages): [[IndexStart.MigrateStage]] for a layout, [[IndexStart.ManifestStage]] for
-  * the identity, the refusal of a record that changed among it. */
+  * the identity, to which the refusal of a record that changed belongs although the layout's unit raises it. */
 final class IndexStart(opening: StoreOpening, retrieval: RetrievalConfig, timing: ManifestTiming, clock: IO[Instant], notice: String => IO[Unit],
   staged: String => PartialFunction[Throwable, Throwable]) {
   import IndexStart.*
@@ -137,8 +137,8 @@ final class IndexStart(opening: StoreOpening, retrieval: RetrievalConfig, timing
 }
 
 object IndexStart {
-  /** The stages of a start that this part names: the layout of the store, and the identity of the embedding service
-    * (the record's read, the question, the decision, the adoption and the binding). */
+  /** The stages of a start that this part names: a layout of the store, and the identity of the embedding service
+    * (the record's read, the question, the decision, the refusal of a record that changed since, the binding). */
   val MigrateStage = "migrate"
   val ManifestStage = "manifest"
   /** The shared layer's code of a configuration that cannot be used; and its codes of the two refusals of a start by
