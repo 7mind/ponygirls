@@ -1385,8 +1385,8 @@ the repository's operator scripts (`scripts/down-027-window-reuse.sql:9-12` for 
   once for the counts that need no join, and once each for `to_clear` and `published_without_search_row`, in which
   the rule stands in the `WHERE` clause, so that PostgreSQL joins the chunks by hash to the search rows and to what
   the published generations hold (as a filter of one count it would be evaluated for each row). On the cluster of
-  E2.R8, 17.5 million chunks, the statement took 86 and 100 s; the session sets `statement_timeout` to 0 for it. Outcome
-  `preflight-complete`.
+  E2.R8, 17.5 million chunks, the statement took 86 s, and 100 s in the form measured before it, which named
+  `holding` before the counts; the session sets `statement_timeout` to 0 for it. Outcome `preflight-complete`.
 - **Apply**: the generations in the order of their ids from `from_generation`; of each, its clearable chunks in the
   order of their ordinals, `batch_rows` a statement, each statement its own transaction. A statement selects its
   chunks `FOR NO KEY UPDATE … SKIP LOCKED` and sets their `embedding` to NULL; it writes nothing else. It continues
