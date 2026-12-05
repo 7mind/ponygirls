@@ -683,187 +683,6 @@ below).
   row 36. For an older rollback run it first: `down-028` refuses while `ch_search_words` exists, because it relabels
   search rows whose generation and revision the lists repeat.
 
-## Vectors of pieces that search no longer serves (migration 039)
-
-- **What changes.** `ch_chunks` kept the text and the vector of every piece ever published. From this release on a
-  piece that search no longer serves keeps its text and loses its vector: the transaction that deletes a piece's
-  search row (the retirement of a replaced generation, of the generations of a replaced lineage, of the ranges that an
-  incremental version superseded) sets the piece's `ch_chunks.embedding` to NULL. NULL means that the chunk has no
-  search row and no vector. A chunk has a vector while it has a search row, while its generation is staged, and while it
-  is a piece of its source's published generation. Every earlier view of a session reads its chunks, passages and spans
-  as before; search reads vectors from `ch_search_chunks` only, which this release does not change. An earlier
-  generation cannot be made searchable again without embedding its texts again. A rebuild's retirement deletes the
-  chunks themselves, as before.
-- **Migration 039** (applied by the start) drops `NOT NULL` from `ch_chunks.embedding`: a change of the catalog alone,
-  no scan and no rewrite. The statement needs the table's ACCESS EXCLUSIVE lock, which is no new lock: every start
-  takes it already, in migration 001 (`ALTER TABLE ch_chunks ADD COLUMN IF NOT EXISTS ordinal`, which asks for it
-  although the column exists), and holds it to the end of its first transaction, so the requests of another serving
-  process that read or write `ch_chunks` wait for that end, as before. The migration lengthens that transaction, and
-  their wait, by about a millisecond. It executes its `ALTER` only while the catalog shows the column `NOT NULL`: a
-  later start reads the catalog and asks for no lock there. Measured on a `ch_chunks` of 17.6 million rows: the
-  migration's text, the column nullable already, 0.2 to 2 ms; `ALTER … DROP NOT NULL`, the statement of a first
-  start, 1 ms (on another column of that table). While another session holds the table (a read of another process,
-  the script's preflight, a `VACUUM`: both below), a start waits as before, new readers of `ch_chunks` queue behind
-  it, and after the statement timeout the start fails and is made again.
-- **A retirement's units.** A unit works on at most 1,250 chunks (a unit of the release before deleted 10,000 search
-  rows): it deletes their search rows and clears their vectors in one statement, in a transaction of its own. Measured
-  on rows of production's average sizes among 17.6 million chunks and 6 million search rows (PostgreSQL 18.7,
-  `full_page_writes` and data checksums on, no `wal_compression`, the cache warm; each unit right after a checkpoint,
-  when every page it changes is written to the log whole): a unit took 0.2 to 0.3 s and wrote 28 to 60 MB of
-  write-ahead log. It wrote the most where its generation is much larger than the unit: a generation's unit takes the
-  chunks in the order of their ids, which is not the order in which they lie, so each of them is on pages of its own
-  (a unit of 2,500 such chunks wrote 97 to 106 MB, which is why the bound is 1,250). A unit locks the chunks and the
-  search rows it works on, and passes over a row that another transaction holds: a purge, the script below, a unit of
-  another retirement that covers the same chunk, the build of the word lists. A chunk that was passed over keeps its
-  search row and its vector, the retirement stays queued, and the next call (the worker's next retirement of the
-  source, or the next maintenance pass a minute later) starts from the retirement's row again: it reads the chunks
-  that are done, locks none of them, and takes the chunk. So a unit waits for no row lock while it holds one, and is
-  in no cycle of row locks with a purge, with the script or with another unit.
-- **A unit beside the start of another process.** What "A start beside a serving stand-by, after the first
-  application" (under migration 034) says of requests holds of the maintenance's retirement units too, as it did before
-  this release: they join that paragraph's list of what can still meet a start. A unit of a generation's retirement
-  reads `ch_sources` in its first statement and asks for `ch_chunks` in its second; a start takes `ch_chunks`
-  exclusively in migration 001 and asks for `ch_sources` in 009. A unit that begins while the start is between the two
-  holds `ch_sources` and waits for `ch_chunks`, the start then waits for `ch_sources`, and PostgreSQL ends one of the
-  two (`deadlock detected`, after its deadlock timeout). A start that is ended leaves nothing; the process ends with
-  the one line of a failed start and is started again. A unit that is ended changes nothing: no search row and no
-  vector, and its retirement stays queued for the next call (the worker logs that the retirement is left to the
-  maintenance; a pass that fails so is followed by the next pass). The unit of a superseded range asks for `ch_chunks`
-  first, as the start does: where the unit of the release before, which asked for `ch_search_chunks` first, was ended
-  beside a start, this one waits for the start holding nothing that the start asks for, and goes on. All of this needs
-  a second process whose start runs beside a serving one (a stand-by, a server started beside a serving stand-by,
-  `migrate` beside a server); a deployment of one process does not have it.
-- **The rows that exist.** About 11.5 million of the 17.45 million rows of the team's `ch_chunks` had no search row on
-  2026-12-05 (estimated from the planner's row counts), 33 GiB of vectors. The retirements of this release clear what
-  they retire; the rows that earlier releases left are cleared once by the operator's script
-  `chronicle/scripts/clear-unserved-vectors.sql`, run with psql in autocommit as the service's database role, beside
-  the serving release. It creates no object.
-
-  ```
-  psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/clear-unserved-vectors.sql        # preflight: reads only
-  psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> \
-       [-v max_batches=<n>] [-v pause_seconds=<s>] [-v batch_rows=<n>] [-v from_generation=<uuid>] \
-       -f chronicle/scripts/clear-unserved-vectors.sql
-  ```
-
-  It prints `UNSERVED.<key>|<value>` lines (names, counts and ids, never stored text); the last line of a run that
-  reaches its end or a refusal is `UNSERVED.result|<outcome>`. A chunk is clearable when it has a vector, has no
-  search row, is of no staged generation and is no piece of its source's published generation; such a chunk stays
-  clearable, so the script may be interrupted at any point and run again, and what is cleared is passed over.
-- **When to run it.** After this release has started on the database (migration 039) and serves, so that no unit of an
-  earlier release leaves a row behind the script. It may be run again at any time. After a rollback to the release
-  before and a new upgrade it is run once more. Before the embedding model is changed: a model change keeps the earlier
-  views, so it writes the served pieces again beside the old rows, and the space that the script and a vacuum free
-  inside `ch_chunks` is where those rows go. A run writes write-ahead log for hours (below): it is not run beside
-  another removal of that size.
-- **The preflight** is one statement that reads every row of `ch_chunks` once (minutes), of one snapshot:
-  `UNSERVED.chunks`, `chunks.with_search_row`, `chunks.staged` (chunks of staged generations), `chunks.cleared` (no
-  vector), `chunks.to_clear` (clearable) and `chunks.published_without_search_row`, the pieces of published
-  generations that have no search row. That last number is expected to be 0: such a piece is never cleared, and
-  another number is a broken state to be looked at before an apply. Outcome `preflight-complete`. The statement
-  changes nothing and holds ACCESS SHARE on the six tables it reads for as long as it runs: 250 s on the measurement's
-  17.6 million chunks, most of them narrow rows, where production's are 19 GiB of heap. No read and no write of a row
-  waits for that lock. A start of another process does (migration 001 asks for ACCESS EXCLUSIVE on `ch_chunks`), and
-  the requests of a serving process queue behind the waiting start until it fails at its statement timeout: no
-  process is started while the preflight runs.
-- **The apply** needs `-v apply_irreversible=yes -v confirm_database=<the database's name>`: it destroys vectors that
-  only the embedding model can make again. It takes the generations in the order of their ids from `from_generation`
-  (default: the first), and of each its clearable chunks in the order in which their publication wrote them,
-  `batch_rows` a statement (default 2,500, at most 10,000), each statement a transaction of its own that sets
-  `embedding` to NULL and writes nothing else. Every generation takes at least one statement, also one that has
-  nothing to clear. A statement holds ROW EXCLUSIVE on `ch_chunks`, ACCESS SHARE on the five tables it reads and the
-  row locks of the chunks it clears, all of them to its commit: 0.2 to 0.7 s for 2,500 chunks on the measurement's
-  rows. No read of a row waits for them, and no write but one of a chunk that the statement holds. The script asks
-  for its locks under a `lock_timeout` of 5 s and holds none while it waits `pause_seconds`. For each statement psql
-  shows a notice as it comes,
-  `UNSERVED.batch|<n>|generation=<id>|rows=<chunks cleared>|wal_bytes=<w>|ms=<t>`: the write-ahead log that the whole
-  cluster wrote and the time taken, from before the statement to after its commit. Each time the script has cleared
-  `batch_rows` chunks since its last wait, counted across generations, it waits `pause_seconds` (default 5), after a
-  commit and holding no lock. `max_batches` ends a run after that many statements. It ends with the totals
-  `UNSERVED.cleared`, `UNSERVED.batches`, `UNSERVED.waits`, `UNSERVED.passed_over`, `UNSERVED.wal_bytes` and
-  `UNSERVED.seconds` (of its statements; its waits are not counted), and one outcome:
-  - `cleared`: it reached the last generation and passed over nothing;
-  - `incomplete`: it reached the last generation and passed over chunks that another transaction held (a retirement,
-    a purge): run it again;
-  - `slice-complete`, with `UNSERVED.next_generation|<id>`: it stopped after `max_batches` statements; run it again
-    with `-v from_generation=<that id>`.
-
-  An outcome speaks of the generations that its run went through: of a run that began at `from_generation`, of those
-  from there on. `cleared` at the end of such a run says nothing of the generations before it, in which an earlier
-  run may have passed chunks over (the `UNSERVED.passed_over` of that run). What certifies the whole table is the
-  preflight: its `chunks.to_clear` is 0.
-- **When it stops, and what to do then.** A refusal happens before any change and exits 3: `refused-unknown-mode`;
-  `refused-missing-tables` (the service's tables do not resolve in the session: wrong database, schema or role);
-  `refused-not-nullable` (the column is still `NOT NULL`: start this release first); `refused-invalid-variable`
-  (`batch_rows` is 1 to 10000, `pause_seconds` a number from 0 on, `max_batches` an integer from 1 on,
-  `from_generation` a UUID); `refused-unconfirmed` (an apply without its two confirmations). `canceling statement due
-  to lock timeout` (no result line, exit 3): a statement waited more than 5 s for a table's lock, behind a start or
-  another statement that locks a whole table; every earlier statement stays committed, and the script is run again.
-- **Beside the serving release.** A statement locks the chunks it clears and passes over a chunk that another
-  transaction holds, so it never waits for a row lock while it holds one and is in no cycle of row locks with a
-  statement of the server. A publication's chunks are of a staged generation until its switch, and are published
-  pieces with their search rows from it on: the script takes none of them. A chunk that a retirement's unit holds is
-  passed over; a chunk that the script holds is passed over by the unit, whose retirement stays queued and whose next
-  call finds the chunk cleared. Each statement is a transaction of its own that asks for `ch_chunks` first: beside
-  the start of another process it waits holding no table, and goes on when the start has committed. It holds no lock
-  while it waits `pause_seconds`.
-- **What the one-time removal does to the table.** None of this is measured; it is computed from the sizes read on
-  2026-12-05 (`ch_chunks`: 19.2 GiB of heap, 107.9 GiB out of line, three indexes of 2.86 GiB together).
-  - Rows cleared: about 11.5 million of 17.45 million. PostgreSQL does not change a row in place: each cleared row
-    gets a new version, the row without its 18-byte pointer to the vector (the out-of-line value and document are not
-    copied): about 13.4 GB of new versions, the old ones dead until a vacuum.
-  - Heap: grows until autovacuum frees the old versions; at PostgreSQL's default scale of 0.2 that is after 3.5
-    million dead rows, so the growth is of the order of 4 to 6 GiB, kept afterwards as free space.
-  - Indexes: `embedding` is in none of them, but the heap's pages are full, so a new version does not fit beside the
-    old one and each cleared row gets a new entry in all three: 34.6 million entries, about 1.9 GiB, reusable after
-    the vacuum.
-  - Out-of-line storage: two rows of each vector are dead, 23 million rows, about 33 GiB, reusable once the TOAST
-    relation is vacuumed (at the default scale twice during the run).
-  - Write-ahead log, before compression: the records, about 1.6 KB a row, 18 GB; page images of the heap pages left,
-    13.6 GB; of the TOAST pages that hold the vectors, 35 to 76 GB; of the leaf pages of `ch_chunks_pkey`, nearly all
-    79,800 of which a run changes in every checkpoint interval, 0.65 GB an interval, about 21 GB over eight hours at
-    an interval of 15 minutes (three times that at PostgreSQL's default of five); of the two other indexes, 2 to 4 GB.
-    Together of the order of 90 to 130 GB, 3 to 5 MB a second. Where `wal_compression` is set the images are
-    compressed before they are written, by a factor that was not measured. The vacuums change the heap and TOAST
-    pages once more.
-  - Time: 4,607 statements that clear 2,500 chunks, more where a generation ends inside a statement, and one
-    statement at least for each of about 37,000 generations. The script waits once for every 2,500 chunks it cleared:
-    4,607 waits of 5 s are 6.4 hours, and with the statements' own time about seven to eight hours.
-  - Returned to the operating system: nothing.
-
-  The first slice of a production run (`-v max_batches=<n>`) is the measurement that this lacks: the script prints
-  the seconds and the write-ahead log of its statements, and the operator sets `pause_seconds` from them. On the
-  measurement's rows (those of a retirement's units, above) a statement of 2,500 chunks right after a checkpoint
-  took 0.2 to 0.7 s and wrote 35 to 45 MB.
-- **Afterwards.** To make the space reusable at once: `VACUUM (VERBOSE, TRUNCATE FALSE) ch_chunks;`.
-  - What it does: it reads the changed heap pages, the three indexes whole and the changed pages of the table's TOAST
-    relation, and writes the pages it cleans and their write-ahead log. On the measurement cluster (2.9 GiB of heap
-    and TOAST, 2.9 GiB of indexes) it took 19 s and wrote 0.94 GB of log. On production's 130 GiB it was not measured:
-    of the order of the time the disk takes to read them, tens of minutes at the least.
-  - Its lock: SHARE UPDATE EXCLUSIVE on `ch_chunks` from its first moment to its last, the time it works on the
-    table's TOAST relation included (seen in `pg_locks` beside a run). No read and no write of a row waits for it:
-    beside the running `VACUUM` a read and a write of a chunk and a statement of the script ended without a wait.
-  - What waits for it: another `VACUUM` or `ANALYZE` of the table, an index build, and the start of a server
-    process, whose migration 001 asks for ACCESS EXCLUSIVE on `ch_chunks` (beside the running `VACUUM` that statement
-    ended at its lock timeout). A `VACUUM` that an operator runs does not give way to a waiting session, as
-    autovacuum does. So while it runs no server process can start: a process that is restarted waits, the requests
-    of another serving process queue behind it, and after its statement timeout the start fails and is made again,
-    until the `VACUUM` has ended or is cancelled (`SELECT pg_cancel_backend(<its pid>);`, which holds no lock; what
-    the `VACUUM` has cleaned by then stays clean, and it is run again later).
-  - `TRUNCATE FALSE`: without it a `VACUUM` that finds the last pages of the table or of its TOAST relation empty
-    cuts them off under ACCESS EXCLUSIVE, which it holds briefly and gives up when another session waits; a read of
-    `ch_chunks` can wait for it meanwhile. The option keeps the command from that lock. The script leaves no empty
-    tail worth it: the newest rows are the served ones.
-
-  To return the space to the operating system, `VACUUM FULL ch_chunks` would rewrite the about 97 GiB that stay
-  under the table's ACCESS EXCLUSIVE lock, for tens of minutes at the least, while every search hit, every read of a
-  session's chunks and every publication waits: it is not a step beside a serving database, and this release does not
-  ask for it. Without it the freed space is what later publications fill.
-- **Rollback.** None of this needs a script. The previous release starts and serves on a database that this release
-  and the script have changed: it reads the vector of a staged chunk and of a published piece only, and those are
-  there; it never writes NULL; its start does not restore `NOT NULL`. Its retirements leave vectors behind again, so
-  after the next upgrade the script is run once more. `NOT NULL` cannot be restored once a vector is cleared.
-
 ## Embedding parts of ended runs (migration 038)
 
 An *embedding part* is a row of `ch_index_checkpoints` with the stage `Embedding`: one batch of a window's accepted
@@ -1113,6 +932,239 @@ run can still present a claim.
   runs that have not ended are all there. A part that this release stored has no content hash and is never taken by
   that release's lookup. `down-027-window-reuse.sql` finds the part of every reference that is left. The index stays,
   and that release runs with it. Nothing brings the removed parts back, and nothing needs them.
+
+## Vectors of pieces that search no longer serves (migration 039)
+
+- **What changes.** `ch_chunks` kept the text and the vector of every piece ever published. From this release on a
+  piece that search no longer serves keeps its text and loses its vector: the transaction that deletes a piece's
+  search row (the retirement of a replaced generation, of the generations of a replaced lineage, of the ranges that an
+  incremental version superseded) sets the piece's `ch_chunks.embedding` to NULL. NULL means that the chunk has no
+  search row and no vector. A chunk has a vector while it has a search row, while its generation is staged, and while a
+  source's published generation holds it: as that generation's own chunk, or through a piece segment of its lineage
+  that is valid at its version. Every earlier view of a session reads its chunks, passages and spans as before; search reads vectors from `ch_search_chunks` only, which this release does not change. An earlier
+  generation cannot be made searchable again without embedding its texts again. A rebuild's retirement deletes the
+  chunks themselves, as before.
+- **Migration 039** (applied by the start) drops `NOT NULL` from `ch_chunks.embedding`: a change of the catalog alone,
+  no scan and no rewrite. The statement needs the table's ACCESS EXCLUSIVE lock, which is no new lock: every start
+  takes it already, in migration 001 (`ALTER TABLE ch_chunks ADD COLUMN IF NOT EXISTS ordinal`, which asks for it
+  although the column exists), and holds it to the end of its first transaction, so the requests of another serving
+  process that read or write `ch_chunks` wait for that end, as before. The migration lengthens that transaction, and
+  their wait, by about a millisecond. It executes its `ALTER` only while the catalog shows the column `NOT NULL`: a
+  later start reads the catalog and asks for no lock there. Measured on a `ch_chunks` of 17.6 million rows: the
+  migration's text, the column nullable already, 0.2 to 2 ms; `ALTER … DROP NOT NULL`, the statement of a first
+  start, 1 ms (on another column of that table). While another session holds the table (a read of another process,
+  the script's preflight, a `VACUUM`: both below), a start waits as before, new readers of `ch_chunks` queue behind
+  it, and after the statement timeout the start fails and is made again.
+- **A retirement's units.** A unit works on at most 1,250 chunks (a unit of the release before deleted 10,000 search
+  rows): it deletes their search rows and clears their vectors in one statement, in a transaction of its own. Measured
+  on rows of production's average sizes among 17.6 million chunks and 6 million search rows (PostgreSQL 18.7,
+  `full_page_writes` and data checksums on, no `wal_compression`, the cache warm; each unit right after a checkpoint,
+  when every page it changes is written to the log whole): a unit took 0.13 to 0.3 s and wrote 28 to 60 MB of
+  write-ahead log. It wrote the most where its generation is much larger than the unit: a generation's unit takes the
+  chunks in the order of their ids, which is not the order in which they lie, so each of them is on pages of its own
+  (a unit of 2,500 such chunks wrote 97 to 106 MB, which is why the bound is 1,250). A unit locks the chunks and the
+  search rows it works on, and passes over a row that another transaction holds: a purge, the script below, a unit of
+  another retirement that covers the same chunk, the build of the word lists. A chunk that was passed over keeps its
+  search row and its vector, the retirement stays queued, and the next call (the worker's next retirement of the
+  source, or the next maintenance pass a minute later) starts from the retirement's row again: it reads the chunks
+  that are done, locks none of them, and takes the chunk. So a unit waits for no row lock while it holds one, and is
+  in no cycle of row locks with a purge, with the script or with another unit.
+- **What a unit never erases, and its warning line.** A unit changes nothing of a chunk whose generation is staged,
+  or that a source's published generation holds, on the snapshot of its statement: it does not lock the chunk, and
+  the chunk keeps its search row and its vector. The statement reads this as a reader reaches a piece, from the
+  `published` pointers of the sources to their generations, their own chunks and their lineages' segments,
+  whichever source a generation, a segment's origin or a pointer is of. That costs a unit 2.5 ms and no write-ahead
+  log (measured with 12,350 sources). No writer of this release queues a retirement that names such a chunk; one
+  that does is a fault of whatever queued it (a row written by hand, by a repair, by a later writer). The unit
+  retires the other chunks of its batch, the retirement stays queued, and the pass that ran the unit logs one
+  warning line for it:
+
+  ```
+  search row retirement left queued: it names chunks that a staged or a published generation holds generation=<id> chunks=<n>
+  search row retirement left queued: it names chunks that a staged or a published generation holds origin=<id> pieceLo=<lo> pieceHi=<hi> chunks=<n>
+  ```
+
+  The first is of a row of `ch_generation_retirements` (`generation`), the second of a row of
+  `ch_search_retirements` (`origin`, `piece_lo`, `piece_hi`); the worker's retirement after a switch adds
+  ` jobId=<id>`. `<n>` is the number of such chunks in the unit that met them, at most 1,250, not in the whole
+  generation or range: every call ends at that unit, so what lies behind it is not retired while the row is as it
+  is. The maintenance pass logs the line again every 60 s for as long as the row is there. The pass does not fail
+  for it: its other retirements and its other steps run, and each pass reads the retirement's chunks up to that
+  unit and writes nothing (15 to 50 ms for each 1,250 chunks it walks). What to do when the line appears: nothing
+  is lost and nothing is urgent, since the unit erased nothing of what is held, and search and reads are as before.
+  Report the line to the owner of the archive, with what holds the chunks (read-only; `<id>` is the line's
+  `generation` or `origin`):
+
+  ```
+  SELECT s.id AS source, s.published, m.lineage, m.since, m.until, m.lo, m.hi
+    FROM ch_sources s JOIN ch_generations p ON p.id = s.published
+    JOIN ch_lineage_segments m ON m.lineage = p.lineage AND m.kind = 'piece' AND m.since <= p.lineage_version
+      AND (m.until IS NULL OR m.until > p.lineage_version)
+    WHERE m.origin = '<id>'
+  UNION ALL SELECT s.id, s.published, NULL, NULL, NULL, NULL, NULL FROM ch_sources s WHERE s.published = '<id>';
+  SELECT generation, job_id, phase FROM ch_staged_generations WHERE generation = '<id>';
+  ```
+
+  A row of the first statement is a source whose published generation holds pieces of the generation (through the
+  segment shown, or as its own when the segment's columns are NULL); a row of the second is the staged generation
+  itself. One of the two is wrong, the queued row or what holds the chunks, and which is the owner's to decide: no
+  row of either queue and no segment is changed by hand without that decision. Once the queued row is gone, or
+  nothing holds the chunks any more, the line stops; in the second case the next pass completes the retirement.
+- **A unit beside the start of another process.** What "A start beside a serving stand-by, after the first
+  application" (under migration 034) says of requests holds of the maintenance's retirement units too, as it did before
+  this release: they join that paragraph's list of what can still meet a start. A unit of a generation's retirement
+  reads `ch_sources` in its first statement and asks for `ch_chunks` in its second; a start takes `ch_chunks`
+  exclusively in migration 001 and asks for `ch_sources` in 009. A unit that begins while the start is between the two
+  holds `ch_sources` and waits for `ch_chunks`, the start then waits for `ch_sources`, and PostgreSQL ends one of the
+  two (`deadlock detected`, after its deadlock timeout). A start that is ended leaves nothing; the process ends with
+  the one line of a failed start and is started again. A unit that is ended changes nothing: no search row and no
+  vector, and its retirement stays queued for the next call (the worker logs that the retirement is left to the
+  maintenance; a pass that fails so is followed by the next pass). The unit of a superseded range asks for `ch_chunks`
+  first, as the start does: where the unit of the release before, which asked for `ch_search_chunks` first, was ended
+  beside a start, this one waits for the start holding nothing that the start asks for, and goes on. All of this needs
+  a second process whose start runs beside a serving one (a stand-by, a server started beside a serving stand-by,
+  `migrate` beside a server); a deployment of one process does not have it.
+- **The rows that exist.** About 11.5 million of the 17.45 million rows of the team's `ch_chunks` had no search row on
+  2026-12-05 (estimated from the planner's row counts), 33 GiB of vectors. The retirements of this release clear what
+  they retire; the rows that earlier releases left are cleared once by the operator's script
+  `chronicle/scripts/clear-unserved-vectors.sql`, run with psql in autocommit as the service's database role, beside
+  the serving release. It creates no object.
+
+  ```
+  psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/clear-unserved-vectors.sql        # preflight: reads only
+  psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> \
+       [-v max_batches=<n>] [-v pause_seconds=<s>] [-v batch_rows=<n>] [-v from_generation=<uuid>] \
+       -f chronicle/scripts/clear-unserved-vectors.sql
+  ```
+
+  It prints `UNSERVED.<key>|<value>` lines (names, counts and ids, never stored text); the last line of a run that
+  reaches its end or a refusal is `UNSERVED.result|<outcome>`. A chunk is clearable when it has a generation and a
+  vector, has no search row, is of no staged generation, and no source's published generation holds it: the rule
+  of a unit, read the same way, from every source's `published` pointer. Such a chunk stays clearable, so the script
+  may be interrupted at any point and run again, and what is cleared is passed over. A chunk without a generation
+  (the column admits NULL; no writer of the server leaves one) is never cleared: the script leaves it as it is and
+  counts it in a line of the preflight.
+- **When to run it.** After this release has started on the database (migration 039) and serves, so that no unit of an
+  earlier release leaves a row behind the script. And after the removal of the embedding parts of ended runs has
+  ended on that database: `chronicle/scripts/embedding-part-counts.sql` prints `EMBPARTS.removable|0`
+  ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)). The passes of that removal write
+  write-ahead log for hours on an archive that earlier releases filled, and so does an apply of this script; the
+  apply begins when `removable` is 0, and not before. It may be run again at any time. After a rollback to the release
+  before and a new upgrade it is run once more. Before the embedding model is changed: a model change keeps the earlier
+  views, so it writes the served pieces again beside the old rows, and the space that the script and a vacuum free
+  inside `ch_chunks` is where those rows go. A run writes write-ahead log for hours (below): it is not run beside
+  another removal of that size.
+- **The preflight** is one statement of one snapshot, which reads `ch_chunks` three times and `ch_search_chunks`
+  twice (minutes): `UNSERVED.chunks`, `chunks.with_search_row`, `chunks.staged` (chunks of staged generations),
+  `chunks.cleared` (no vector), `chunks.to_clear` (clearable), `chunks.published_without_search_row`, the chunks
+  that a source's published generation holds and that have no search row, and `chunks.without_generation`, the
+  chunks without a generation that have a vector and no search row. The last two numbers are expected to be 0.
+  Such chunks are never cleared, and another number is a broken state to be looked at before an apply: of the
+  first, a published piece that search does not serve; of the second, chunks that no generation labels, which the
+  script leaves as they are and whose count is reported to the owner of the archive. Outcome `preflight-complete`.
+  The statement changes nothing and holds ACCESS SHARE on the six tables it reads for as long as it runs: 86 to 100 s
+  on the measurement's 17.5 million chunks, most of them narrow rows, where production's are 19 GiB of heap. No read and no write of a row
+  waits for that lock. A start of another process does (migration 001 asks for ACCESS EXCLUSIVE on `ch_chunks`), and
+  the requests of a serving process queue behind the waiting start until it fails at its statement timeout: no
+  process is started while the preflight runs.
+- **The apply** needs `-v apply_irreversible=yes -v confirm_database=<the database's name>`: it destroys vectors that
+  only the embedding model can make again. It takes the generations in the order of their ids from `from_generation`
+  (default: the first), and of each its clearable chunks in the order in which their publication wrote them,
+  `batch_rows` a statement (default 2,500, at most 10,000), each statement a transaction of its own that sets
+  `embedding` to NULL and writes nothing else. Every generation takes at least one statement, also one that has
+  nothing to clear. A statement holds ROW EXCLUSIVE on `ch_chunks`, ACCESS SHARE on the five tables it reads and the
+  row locks of the chunks it clears, all of them to its commit: 0.1 to 0.4 s for 2,500 chunks on the measurement's
+  rows. No read of a row waits for them, and no write but one of a chunk that the statement holds. The script asks
+  for its locks under a `lock_timeout` of 5 s and holds none while it waits `pause_seconds`. For each statement psql
+  shows a notice as it comes,
+  `UNSERVED.batch|<n>|generation=<id>|rows=<chunks cleared>|wal_bytes=<w>|ms=<t>`: the write-ahead log that the whole
+  cluster wrote and the time taken, from before the statement to after its commit. Each time the script has cleared
+  `batch_rows` chunks since its last wait, counted across generations, it waits `pause_seconds` (default 5), after a
+  commit and holding no lock. `max_batches` ends a run after that many statements. It ends with the totals
+  `UNSERVED.cleared`, `UNSERVED.batches`, `UNSERVED.waits`, `UNSERVED.passed_over`, `UNSERVED.wal_bytes` and
+  `UNSERVED.seconds` (of its statements; its waits are not counted), and one outcome:
+  - `cleared`: it reached the last generation and passed over nothing;
+  - `incomplete`: it reached the last generation and passed over chunks that another transaction held (a retirement,
+    a purge): run it again;
+  - `slice-complete`, with `UNSERVED.next_generation|<id>`: it stopped after `max_batches` statements; run it again
+    with `-v from_generation=<that id>`.
+
+  An outcome speaks of the generations that its run went through: of a run that began at `from_generation`, of those
+  from there on. `cleared` at the end of such a run says nothing of the generations before it, in which an earlier
+  run may have passed chunks over (the `UNSERVED.passed_over` of that run). What certifies the whole table is the
+  preflight: its `chunks.to_clear` is 0.
+- **When it stops, and what to do then.** A refusal happens before any change and exits 3: `refused-unknown-mode`;
+  `refused-missing-tables` (the service's tables do not resolve in the session: wrong database, schema or role);
+  `refused-not-nullable` (the column is still `NOT NULL`: start this release first); `refused-invalid-variable`
+  (`batch_rows` is 1 to 10000, `pause_seconds` a number from 0 on, `max_batches` an integer from 1 on,
+  `from_generation` a UUID); `refused-unconfirmed` (an apply without its two confirmations). `canceling statement due
+  to lock timeout` (no result line, exit 3): a statement waited more than 5 s for a table's lock, behind a start or
+  another statement that locks a whole table; every earlier statement stays committed, and the script is run again.
+- **Beside the serving release.** A statement locks the chunks it clears and passes over a chunk that another
+  transaction holds, so it never waits for a row lock while it holds one and is in no cycle of row locks with a
+  statement of the server. A publication's chunks are of a staged generation until its switch, and are published
+  pieces with their search rows from it on: the script takes none of them. A chunk that a retirement's unit holds is
+  passed over; a chunk that the script holds is passed over by the unit, whose retirement stays queued and whose next
+  call finds the chunk cleared. Each statement is a transaction of its own that asks for `ch_chunks` first: beside
+  the start of another process it waits holding no table, and goes on when the start has committed. It holds no lock
+  while it waits `pause_seconds`.
+- **What the one-time removal does to the table.** None of this is measured; it is computed from the sizes read on
+  2026-12-05 (`ch_chunks`: 19.2 GiB of heap, 107.9 GiB out of line, three indexes of 2.86 GiB together).
+  - Rows cleared: about 11.5 million of 17.45 million. PostgreSQL does not change a row in place: each cleared row
+    gets a new version, the row without its 18-byte pointer to the vector (the out-of-line value and document are not
+    copied): about 13.4 GB of new versions, the old ones dead until a vacuum.
+  - Heap: grows until autovacuum frees the old versions; at PostgreSQL's default scale of 0.2 that is after 3.5
+    million dead rows, so the growth is of the order of 4 to 6 GiB, kept afterwards as free space.
+  - Indexes: `embedding` is in none of them, but the heap's pages are full, so a new version does not fit beside the
+    old one and each cleared row gets a new entry in all three: 34.6 million entries, about 1.9 GiB, reusable after
+    the vacuum.
+  - Out-of-line storage: two rows of each vector are dead, 23 million rows, about 33 GiB, reusable once the TOAST
+    relation is vacuumed (at the default scale twice during the run).
+  - Write-ahead log, before compression: the records, about 1.6 KB a row, 18 GB; page images of the heap pages left,
+    13.6 GB; of the TOAST pages that hold the vectors, 35 to 76 GB; of the leaf pages of `ch_chunks_pkey`, nearly all
+    79,800 of which a run changes in every checkpoint interval, 0.65 GB an interval, about 21 GB over eight hours at
+    an interval of 15 minutes (three times that at PostgreSQL's default of five); of the two other indexes, 2 to 4 GB.
+    Together of the order of 90 to 130 GB, 3 to 5 MB a second. Where `wal_compression` is set the images are
+    compressed before they are written, by a factor that was not measured. The vacuums change the heap and TOAST
+    pages once more.
+  - Time: 4,607 statements that clear 2,500 chunks, more where a generation ends inside a statement, and one
+    statement at least for each of about 37,000 generations. The script waits once for every 2,500 chunks it cleared:
+    4,607 waits of 5 s are 6.4 hours, and with the statements' own time about seven to eight hours.
+  - Returned to the operating system: nothing.
+
+  The first slice of a production run (`-v max_batches=<n>`) is the measurement that this lacks: the script prints
+  the seconds and the write-ahead log of its statements, and the operator sets `pause_seconds` from them. On the
+  measurement's rows (those of a retirement's units, above) a statement of 2,500 chunks right after a checkpoint
+  took 0.1 to 0.4 s and wrote 39 to 46 MB where the chunks are of production's sizes, and 35 to 62 MB where they
+  are narrow rows spread over the table (the page of each row and the page that takes its new version).
+- **Afterwards.** To make the space reusable at once: `VACUUM (VERBOSE, TRUNCATE FALSE) ch_chunks;`.
+  - What it does: it reads the changed heap pages, the three indexes whole and the changed pages of the table's TOAST
+    relation, and writes the pages it cleans and their write-ahead log. On the measurement cluster (2.9 GiB of heap
+    and TOAST, 2.9 GiB of indexes) it took 19 s and wrote 0.94 GB of log. On production's 130 GiB it was not measured:
+    of the order of the time the disk takes to read them, tens of minutes at the least.
+  - Its lock: SHARE UPDATE EXCLUSIVE on `ch_chunks` from its first moment to its last, the time it works on the
+    table's TOAST relation included (seen in `pg_locks` beside a run). No read and no write of a row waits for it:
+    beside the running `VACUUM` a read and a write of a chunk and a statement of the script ended without a wait.
+  - What waits for it: another `VACUUM` or `ANALYZE` of the table, an index build, and the start of a server
+    process, whose migration 001 asks for ACCESS EXCLUSIVE on `ch_chunks` (beside the running `VACUUM` that statement
+    ended at its lock timeout). A `VACUUM` that an operator runs does not give way to a waiting session, as
+    autovacuum does. So while it runs no server process can start: a process that is restarted waits, the requests
+    of another serving process queue behind it, and after its statement timeout the start fails and is made again,
+    until the `VACUUM` has ended or is cancelled (`SELECT pg_cancel_backend(<its pid>);`, which holds no lock; what
+    the `VACUUM` has cleaned by then stays clean, and it is run again later).
+  - `TRUNCATE FALSE`: without it a `VACUUM` that finds the last pages of the table or of its TOAST relation empty
+    cuts them off under ACCESS EXCLUSIVE, which it holds briefly and gives up when another session waits; a read of
+    `ch_chunks` can wait for it meanwhile. The option keeps the command from that lock. The script leaves no empty
+    tail worth it: the newest rows are the served ones.
+
+  To return the space to the operating system, `VACUUM FULL ch_chunks` would rewrite the about 97 GiB that stay
+  under the table's ACCESS EXCLUSIVE lock, for tens of minutes at the least, while every search hit, every read of a
+  session's chunks and every publication waits: it is not a step beside a serving database, and this release does not
+  ask for it. Without it the freed space is what later publications fill.
+- **Rollback.** None of this needs a script. The previous release starts and serves on a database that this release
+  and the script have changed: it reads the vector of a staged chunk and of a published piece only, and those are
+  there; it never writes NULL; its start does not restore `NOT NULL`. Its retirements leave vectors behind again, so
+  after the next upgrade the script is run once more. `NOT NULL` cannot be restored once a vector is cleared.
 
 ## Provider back-off (`indexing.providerBackoff`)
 
