@@ -653,8 +653,11 @@ is done by code that exists:
   rebuild that a change interrupts is asked for again; what its unfinished members had decided is not taken for
   published content (4.6, O10).
 - *A pending "Switch without backfill" or rebuild preview.* Its selection hash names the earlier target and epoch;
-  applied after the start it is refused `conflict` (`OwnerProfileSwitch.scala:43-45`, `:56-57`;
-  `ReindexCohort.scala:27`, `:61`).
+  applied after the start it is refused, and nothing of it is applied. A rebuild's preview is refused `conflict`
+  (`ReindexCohort.scala:27`, `:61`). A switch's selection is refused `unavailable`, "incompatible embedding space
+  for profile switch", while the owner's target is of another space than the selection's, because the space is
+  checked before the selection is compared (`OwnerProfileSwitch.scala:40-42`); it is refused `conflict` where the
+  spaces agree again, after a return, by the epoch (`:43-45`, `:56-57`) (section 14, B3).
 - *The claim order.* The start fill writes only jobs whose `waiting_since` or `bulk` is NULL
   (`ClaimOrderSeed.scala:17-18`); U7.R5 sets both.
 
@@ -2853,6 +2856,13 @@ found sixteen differences; two change a sentence here, and no requirement:
 |---|---|---|
 | B1 | The plan's D10: cases of three contracts (their ClickHouse legs too) and 18 test doubles call `windowWork` with a decision's key and expect today's reuse, and `WindowReuseContract` is to hold unchanged (10.2) | U7.R11's sentence on `windowWork`: it is not changed for any key; the decision's read is a member beside it |
 | B2 | The plan's D14: a failed job's lane waits the failure back-off | 8.2 lists it |
+
+**During the build** (2026-12-05; slice S3, the start that retargets). One sentence said of the existing code what
+it does not do; a case of the slice observed it, and no requirement changes:
+
+| | What it is | What changed |
+|---|---|---|
+| B3 | 3.4 said that a pending "Switch without backfill" applied after the start is refused `conflict`. A case in `OwnerProfileSwitchHttpTest` observed `unavailable` after one retargeting start, and `conflict` only after a return: `plan` checks the space before it compares the selection | 3.4's sentence gives both codes and when each is answered; the rebuild's preview is `conflict` as written (a case in `ReindexCohortTest`). Either way the selection is not applied, which is what U7.R6 holds |
 
 The other differences are rulings on the build and on the test fixtures and change no sentence of this document:
 the citations are read by their text (the lines moved); the fixtures of the PostgreSQL suites kept the profile
