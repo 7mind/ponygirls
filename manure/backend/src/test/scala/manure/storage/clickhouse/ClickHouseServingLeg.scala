@@ -21,6 +21,6 @@ object ClickHouseServingLeg extends StoreLeg:
 final class ClickHouseServingStore(store: ClickHouseDeployment) extends DeploymentStore:
   export store.{binding as _,*}
   def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] =
-    ClickHouseLeg.engine(store.database).map(engine => new ClickHouseStorage(engine,files.lease,ClickHouseStorage.index(config),Clock.systemUTC()).binding)
+    ClickHouseLeg.engine(store.database).map(engine => new ClickHouseStorage(engine,files.lease,ClickHouseStorage.index(config,None),Clock.systemUTC()).binding)
 
 final class RootBindingClickHouseServingSuite extends RootBindingContract(ClickHouseServingLeg)

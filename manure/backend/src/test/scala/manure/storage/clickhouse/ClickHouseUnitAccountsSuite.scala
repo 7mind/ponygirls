@@ -39,7 +39,7 @@ final class ClickHouseUnitAccountsSuite extends munit.FunSuite:
     files <- RootDirectories.resource(owned._1.config,true,RootLeaseKind.Shared)
     wire = new RecordingWire(owned._2.database.wire())
     engine <- Engines.over(owned._2.database,Engines.Units,wire)
-    storage = new ClickHouseStorage(engine,files.lease,ClickHouseStorage.index(owned._1.config),clock)
+    storage = new ClickHouseStorage(engine,files.lease,ClickHouseStorage.index(owned._1.config,None),clock)
     _ <- Resource.eval(storage.binding.migrate() *> storage.binding.initialize(_.adopt(RootBinding.physical(files.payload))))
   yield Serving(owned._1,files,owned._2,wire,storage)
   /** What `unit` answers, and how many statements the engine sent for it. */
