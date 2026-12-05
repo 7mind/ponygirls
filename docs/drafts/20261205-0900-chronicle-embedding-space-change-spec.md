@@ -1073,9 +1073,10 @@ window 0.
 
 - The affected sessions are among the 3,627 that rest on a decision without a content key **[M 07]**, and at most
   about 2,650 of them, 21 % of the published sessions **[I]**. The derivation: that document counts 2,610 published
-  sources in the current format on 2026-11-18 and 41 more that it relocates by SQL (its 2.4 and 2.5); every
-  session published since then was annotated under a profile id of today; and a session of that time is affected
-  only while a run of its published lineage is still of that time. A decision without a content key that a run
+  sources in the current format on 2026-11-18 and 41 that it relocates by SQL (its 2.4 and 2.5; it does not say
+  whether the 41 are among the 2,610, so the bound adds them); every session published since then was annotated
+  under a profile id of today; and a session of that time is affected only while a run of its published lineage
+  is still of that time. A decision without a content key that a run
   accepted under a profile id of today, before migration 027, matches.
 - **How many are affected is not known.** No stored row dates a job, a run or a decision or says which profile id a
   hash holds, and a hash cannot be tested without the window's input, which is the session's text. The count needs
