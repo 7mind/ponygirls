@@ -1,9 +1,8 @@
 # Search unification: one query string, two presentations
 
 Status: **approved by the owner on 2026-12-04 with every recommended option of §8 (D1 to D10) and with the
-mockups as shown; nothing is implemented.** Implementation is on hold: the owner asked to wait until the
-session named "chronicle-perf" has finished its work (§7 says what that session changes). Base commit
-`bcf3ffee9` (main, 2026-12-04).
+mockups as shown; implementation in progress since 2026-12-05** (the owner lifted the hold of 2026-12-04 on
+the same day). §12 lists what has landed. Base commit of the plan `bcf3ffee9` (main, 2026-12-04).
 
 Mockups of every interface change (twelve static pages, synthetic data, light theme): Manure artifact
 `651c4cf2992fe9107c58935210bc108a` ("Search unification mockups: Haystack, Manure, Blabber, Chronicle"); a
@@ -336,3 +335,23 @@ Blabber: `blabber/README.md` ("Search"), `web/README.md` (U18), `models/current.
 `web/src/SearchPage.tsx`.
 Earlier work this builds on: `docs/drafts/20261107-1250-unified-search-validation.md` (one expression field
 in Haystack and Manure), `docs/drafts/20261117-2130-dashboard-redesign-spec.md` (view bar, lists, cards).
+
+## 12. Progress
+
+What has landed on local `main`, each unit after an independent review and `scripts/verify` of its service on the
+commit that landed. Nothing is pushed or deployed.
+
+| Unit | State | Landed as | Verification of record |
+|---|---|---|---|
+| B1 Blabber: mode, kind, sender, archived rooms and the room as query terms | landed 2026-12-05 | merge `7e7525d7e` | `scripts/verify blabber` at `7e7525d7e`, exit 0: 5 member checks built (`blabber`, `blabber-browser` 137 cases, `blabber-contract-native` 140 cases, `blabber-hm-server`, `blabber-native` 8 cases; no failure, error or skip), 11 reused |
+| C1 Chronicle: List / Cards switch | in review | | |
+| M1 Manure: Search tab with cards | in work | | |
+| H1 Haystack server, H2 Haystack dashboard | in work; specification `docs/drafts/20261204-2350-haystack-find-spec.md` on branch `agent/su-haystack` | | |
+
+Details of B1 beyond §6: the dialect, the compiled request, the shortcut row and the checks before sending are in
+`blabber/web/README.md` ("Search"). Decided while building, by the coordinator: an inserter pressed while the draft
+holds a term of that name selects the term's value; the two scope buttons always stay and the administrator's chip
+follows them; the row is disabled while the field is; the search page's excerpt, marks and semantic-match note use
+the decoded text of quoted tokens while the raw spelling is sent; room ids of the greatest length do not overflow
+the search page at 390 px. Found and not changed: the member's room page overflows at 390 px through the
+composer's room chip for such an id.
