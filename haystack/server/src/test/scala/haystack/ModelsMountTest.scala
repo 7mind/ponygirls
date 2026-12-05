@@ -243,7 +243,7 @@ final class PostgresModelsMountTest extends ContractSuite {
     } yield () }
   }
 
-  check("the index as the view counts it: the records it is to hold are those whose creator and last author allow indexing, and embedded are those the worker published; after a restart under another manifest the summary names the earlier one with what the index held under it and the minute of that reading, and under the new one, which the index never held, every such record waits") { world =>
+  check("the index as the view counts it: the records it is to hold are those whose creator and last author allow indexing, and embedded are those the worker published; after a restart under another manifest the summary names the earlier one with what the index held under it and the minute of that reading, and has no index of its own until the restarted server's loop has written its first minute; then the index is that server's reading, in which every such record waits under the new manifest, which the index never held") { world =>
     world.service.serve(First)
     val config = reported(world)
     for {
@@ -257,19 +257,28 @@ final class PostgresModelsMountTest extends ContractSuite {
         _ = assertEquals(index(summary), Some((Minute.toString, 2L, 2L, 0L, 0L)), "the third record is in none of the four numbers")
         _ = assertEquals(member(summary, "embedding", "earlier"), Json.arr())
       } yield () }
+      left <- minutes(world)
       _ = world.service.serve(Revised)
       _ <- serving(world, config).use { server => for {
         _ = assertEquals(server.start.map(_.adoption), Some(Adoption.Adopted(Revised, Some(First))))
+        // The loop has done what it does at its start and waits for its first boundary: it has written no minute.
+        _ <- waiting(world.time)
+        rows <- minutes(world); _ = assertEquals(rows, left, "the restarted server has written nothing yet")
         summary <- server.answer(Summary)
+        // The earlier server's reading is within the hour, and it is of the earlier adoption: it is no index of this server.
+        _ = assertEquals(index(summary), None, "no reading of the index under the adoption this server is bound under")
         earlier = member(summary, "embedding", "earlier").asArray.getOrElse(fail("earlier is no array"))
         _ = assertEquals(earlier.map(entry => (member(entry, "manifest", "id"), member(entry, "from"), member(entry, "until"), entry.hcursor.downField("embedded").focus, entry.hcursor.downField("at").focus)),
           Vector((Json.fromString(First.id), Json.fromString(Started.toString), Json.fromString(Boundary.toString), Some(Json.fromInt(2)), Some(Json.fromString(Minute.toString)))))
         _ = assertEquals((member(summary, "embedding", "manifest", "id"), member(summary, "embedding", "adopted", "id")), (Json.fromString(Revised.id), Json.fromString(Revised.id)))
-        // The first server's stop wrote its part of the minute too: the index of that minute is this server's reading.
-        _ <- waiting(world.time) *> world.time.advance(NextBoundary)
-        _ <- eventually("the index read under the new manifest")(server.answer(Summary).map(index(_).exists(_._1 == Boundary.toString)))
+        // The first server's stop wrote its part of the minute too: the index of that minute is this server's reading,
+        // written by its loop under the key the plane was given.
+        _ <- world.time.advance(NextBoundary)
+        _ <- eventually("the index read under the new manifest")(server.answer(Summary).map(index(_).nonEmpty))
         again <- server.answer(Summary)
         _ = assertEquals(index(again), Some((Boundary.toString, 2L, 0L, 2L, 0L)), "what is embedded again after a change of manifest is seen in the counts")
+        _ = assertEquals(member(again, "embedding", "earlier").asArray.map(_.map(entry => (member(entry, "manifest", "id"), entry.hcursor.downField("embedded").focus))),
+          Some(Vector((Json.fromString(First.id), Some(Json.fromInt(2))))), "the earlier model keeps what the index held under it")
       } yield () }
     } yield ()
   }
