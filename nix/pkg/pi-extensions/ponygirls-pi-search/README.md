@@ -511,7 +511,12 @@ directory:
 ```
 
 `embedding` holds the fifteen members of `EmbeddingConfiguration` under their names, a member that is not stated as
-`null`. With the option unset there is no file.
+`null`. With the option unset there is no file. The module refuses at evaluation what the reader below would refuse
+of the file it writes, by rules that are the reader's or narrower: a credential file in the Nix store or with a
+reference to it, an address of a shape the module does not take (it takes fewer shapes than a URL parser), a manifest
+address whose scheme, host and port are not written as the operation's are, a bound the client refuses, a declared
+identity outside a manifest's bounds (lengths in bytes, where the client counts UTF-16 units), and a file of more
+than `MAX_SEARCH_SETTINGS_BYTES` bytes.
 
 ```ts
 import { embeddingService, nodeEmbeddingDependencies, nodeSearchSettingsDependencies, readSearchSettings } from '@ponygirls/pi-search';
@@ -525,11 +530,11 @@ Everything else that is not a valid file throws `SearchSettingsError`, whose `re
 
 | `reason.kind` | When |
 |---|---|
-| `unreadable` | Something is at the path and could not be read: no permission, a directory, a link whose target is gone |
+| `unreadable` | Something is at the path and could not be read: no permission, a link whose target is gone, or what is there is no regular file (a directory, a pipe) |
 | `too-large` | The file has more than `MAX_SEARCH_SETTINGS_BYTES` bytes |
 | `not-json` | The bytes are no JSON document in UTF-8 |
 | `not-an-object` | The document (`object: 'file'`) or its `embedding` (`object: 'embedding'`) is no JSON object |
-| `another-version` | `version` is a whole number other than `SEARCH_SETTINGS_VERSION`; checked before the other members |
+| `another-version` | `version` is a whole number written in digits, of any size, other than `SEARCH_SETTINGS_VERSION`; checked before the other members |
 | `missing-member` | A member is not there; `member` names it |
 | `unknown-member` | An object holds a member that the reader does not know; `object` says which object |
 | `member-kind` | A member is no text, truth value or whole number as its kind asks; `null` only where a member may be unstated |
@@ -541,12 +546,16 @@ value, and no name of a member that the reader does not know (`member` is one of
 The reader reads that one file through `SearchSettingsDependencies.readFileHead`, makes no request and does not
 open the credential file; the client reads the credential at each request. `nodeSearchSettingsDependencies()` gives
 the reader of a Node process. It asks whether anything is at the path of the path itself and not of what a link
-there points to, because Home Manager writes the file as a link into the Nix store.
+there points to, because Home Manager writes the file as a link into the Nix store. It opens what is there without
+waiting and reads only a regular file, so a pipe without a writer is `unreadable` and is not waited for.
 
 `tests/settings.test.ts` holds the reader's cases. Two of them read the files that the evaluation of the option
-produced: the flake check `pi-search-hm-eval` evaluates the module for a reported and a declared identity and keeps
-each settings file with the members as they were set, and the flake check of this package names that directory in
-`PI_SEARCH_SETTINGS_FILES`. Those tests fail when the module and the reader drift apart, and without the variable.
+produced: the flake check `pi-search-hm-eval` evaluates the module for every configuration it accepts there (a
+reported and a declared identity, addresses of every shape the module takes, and configurations that stand on its
+bounds: a file of exactly `MAX_SEARCH_SETTINGS_BYTES` bytes, a declared identity whose manifest document has exactly
+`MAX_MANIFEST_BYTES` bytes, `MAX_BATCH`) and keeps each settings file with the members as they were set; the flake
+check of this package names that directory in `PI_SEARCH_SETTINGS_FILES`. Those tests fail when the module accepts
+what the reader refuses or the two read a file differently, and without the variable.
 
 ## Semantic and hybrid search
 
