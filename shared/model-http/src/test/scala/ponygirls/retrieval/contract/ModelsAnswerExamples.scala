@@ -12,7 +12,8 @@ import scala.concurrent.duration.*
   * plane answers for the inputs that name's case builds. The names are a contract between the plane's suite and the
   * view's: a name is not changed or taken away without the view's unit.
   *
-  * Every value is synthetic: the mockups' model names, made-up counts, the time 2026-12-05 14:02:30 UTC. A case of
+  * The model names are public ones, as the mockups show them; every other value is made up (the counts, the time
+  * 2026-12-05 14:02:30 UTC), and nothing of a host, a deployment, an account or a session is in the file. A case of
   * [[ModelsPlaneContract]] builds each answer on its store and compares it with the file. When an answer changes on
   * purpose, the file is written again by [[main]] and committed with the change. */
 private[retrieval] object ModelsAnswerExamples {
@@ -117,6 +118,10 @@ private[retrieval] object ModelsAnswerExamples {
       threeAdoptions(f); counted(f)
       f.ok(f.plane(Some(ModelsBinding(narrow33,Reported,cats.effect.IO.pure(IdentityState.Verified(at("2026-12-05T14:02:18Z"))),cats.effect.IO.pure(true))),None),Summary)
     }),
+    // A service that has an annotation model and no embedding block.
+    Example("summary/no-embedding-annotation",summary(_ => None,Some(annotator))(_ => ())),
+    // A bound manifest while the service's ledger answers no adoption (a store that keeps no ledger): no adoption is given and none is earlier.
+    Example("summary/adopted-none",summary(_.bound(narrow33,Reported,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None)(f => f.process(writer).minute(minute-1,Some(IndexState(5812443,5812101,330,12))))),
     Example("history/1h",past(HistoryRange.Hour)(f => f.unit(traffic(f,_,minute-70,minute,_ => true)))),
     Example("history/24h",past(HistoryRange.Day)(f => f.unit(traffic(f,_,minute-1450,minute,at => at%5!=4)))),
     Example("history/7d",past(HistoryRange.Week)(f => settledTraffic(f,hour-170,hour,_ => true))),
