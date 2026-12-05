@@ -2409,11 +2409,13 @@ def query_vector(text):
 # SearchPolicy.tieBreak: session_id, ordinal, id) over an exact vector leg — every visible row (the published
 # generation's own rows and the retained origins' rows inside its piece segments, as GenerationRows.publishedInfo; one
 # owner, no filters, one profile) ordered by the ORIGINAL-vector distance with the tie-break, LIMIT candidatesPerLeg — and,
-# for hybrid, the production lexical leg (document @@ websearch_to_tsquery, ts_rank_cd DESC, tie-break, LIMIT) in a UNION.
+# for hybrid, the production lexical leg (the piece's word list @@ websearch_to_tsquery, ts_rank_cd DESC, tie-break,
+# LIMIT) in a UNION. A row's `document` is its word list (ch_search_words, by id), and :'arg2' is the query as the product
+# rewrites it (websearch_rewrite).
 # Run with index scans off in its own transaction, so neither leg can use the HNSW index.
 EXACT_SQL = """WITH g AS (SELECT gg.id, gg.lineage, gg.lineage_version AS v FROM ch_sources s JOIN ch_generations gg ON gg.id=s.published WHERE s.id=:'arg0'),
   held AS (SELECT m.origin, m.lo, m.hi FROM g JOIN ch_lineage_segments m ON m.kind='piece' AND m.lineage=g.lineage AND m.since<=g.v AND (m.until IS NULL OR m.until>g.v)),
-  visible AS (SELECT sc.id, sc.session_id, sc.ordinal, sc.document, sc.embedding FROM ch_search_chunks sc JOIN held m ON sc.generation=m.origin
+  visible AS (SELECT sc.id, sc.session_id, sc.ordinal, w.words AS document, sc.embedding FROM ch_search_chunks sc JOIN ch_search_words w ON w.id=sc.id JOIN held m ON sc.generation=m.origin
               AND sc.ordinal>=m.lo AND sc.ordinal<m.hi WHERE sc.session_id=:'arg0' AND vector_dims(sc.embedding)=%(dimensions)d),
   ann AS MATERIALIZED (SELECT * FROM visible ORDER BY embedding <=> :'arg1'::vector, session_id, ordinal, id LIMIT %(limit)d),
   %(legs)s
@@ -2434,6 +2436,34 @@ EXACT_SCORES = {'semantic': '1.0-distance', 'hybrid': '(CASE WHEN lex>0 THEN 1.0
 EXACT_TOP, CANDIDATES_PER_LEG, RECIPROCAL_RANK_CONSTANT = 5, 1000, 60  # CandidatePolicy.candidatesPerLeg / reciprocalRankConstant
 
 
+def websearch_rewrite(text):
+    """A query text as the product rewrites it before PostgreSQL reads it (WordRule.websearch), in the harness's own
+    lines: the items are quoted phrases and runs of characters that are neither a quote nor one of the six characters
+    that separate items; a run that is `or` in any case is the operator; of any other run the leading dashes stay and the
+    rest becomes its words between quotes; a phrase becomes its words between quotes. A word is a run of letters and
+    digits of the lower-cased text, by Python's classes: the product's on the ASCII texts this harness generates."""
+    separators, out, i = '\t\n\x0b\x0c\r ', [], 0
+
+    def words(part):
+        return '"' + ' '.join(''.join(ch if ch.isalpha() or ch.isdecimal() else ' ' for ch in part.lower()).split()) + '"'
+    while i < len(text):
+        if text[i] in separators:
+            i += 1
+        elif text[i] == '"':
+            j = text.find('"', i + 1)
+            j = len(text) if j < 0 else j
+            out.append(words(text[i + 1:j]))
+            i = j + 1
+        else:
+            j = i
+            while j < len(text) and text[j] not in separators and text[j] != '"':
+                j += 1
+            run, i = text[i:j], j
+            rest = run.lstrip('-')
+            out.append('or' if run in ('or', 'Or', 'oR', 'OR') else run[:len(run) - len(rest)] + (words(rest) if rest else ''))
+    return ' '.join(out)
+
+
 def exact_answer(session, mode, query, vector, pieces=None):
     """The EXACT_TOP best rows (ordinal, score, distance, lex) of the exact answer (EXACT_SQL), index scans off; with
     `pieces` (ordinals) instead the rows of those pieces in the exact candidate universe (absent when outside it)."""
@@ -2442,7 +2472,7 @@ def exact_answer(session, mode, query, vector, pieces=None):
                                  score=EXACT_SCORES[mode] % dict(k=RECIPROCAL_RANK_CONSTANT), select=select)
     counter = HNSW_XACT_SCANS % dict(dimensions=DIMENSIONS)
     rows, scans = scanned(sql(f"BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; {counter}; {statement}; {counter}; COMMIT",
-                              session, vector, query, ','.join(str(ordinal) for ordinal in pieces or [-1])))
+                              session, vector, websearch_rewrite(query), ','.join(str(ordinal) for ordinal in pieces or [-1])))
     assert scans == 0, f'the exact answer scanned the HNSW index ({scans})'
     return [dict(ordinal=int(o), score=float(sc), distance=float(d), lex=float(lx)) for o, sc, d, lx in rows]
 
@@ -2453,8 +2483,9 @@ def answer_chunk(session, answer, vector, query):
     hit = next((h for h in answer.get('hits', []) if h['chunks'] and h['chunks'][0]['sessionId'] == session), None)
     if hit is None:
         return None
-    row = one("SELECT ordinal, embedding <=> :'arg1'::vector, CASE WHEN document @@ websearch_to_tsquery('english', :'arg2') "
-              "THEN ts_rank_cd(document, websearch_to_tsquery('english', :'arg2')) ELSE 0 END FROM ch_search_chunks WHERE id=:'arg0'", hit['chunks'][0]['id'], vector, query)
+    row = one("SELECT sc.ordinal, sc.embedding <=> :'arg1'::vector, CASE WHEN w.words @@ websearch_to_tsquery('english', :'arg2') "
+              "THEN ts_rank_cd(w.words, websearch_to_tsquery('english', :'arg2')) ELSE 0 END FROM ch_search_chunks sc JOIN ch_search_words w ON w.id=sc.id WHERE sc.id=:'arg0'",
+              hit['chunks'][0]['id'], vector, websearch_rewrite(query))
     return dict(ordinal=int(row[0]), distance=float(row[1]), lex=float(row[2]), score=hit['chunks'][0]['score'])
 
 

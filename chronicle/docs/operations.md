@@ -656,6 +656,9 @@ below).
   above). A batch's row locks write each listed search row's page once more: besides the lists' own write-ahead log
   expect up to the search table's heap again (3.9 GB) in page images per checkpoint interval; an estimate, not
   measured.
+- **Roles.** From the release whose searches read the lists, a database role of its own that runs the read tools
+  (the MCP search under a SELECT-only role, for example) needs `SELECT` on `ch_search_words` as on the service's
+  other tables. The table belongs to the owner of the service's tables, so the service's own role needs nothing.
 - **Rollback.** The previous release starts and serves on a database with these objects without any script; the
   triggers keep the lists complete meanwhile, and this release starts again afterwards. To remove the objects, stop
   the server and run `chronicle/scripts/down-036-search-words.sql` as the tables' owner (read-only preflight, then
