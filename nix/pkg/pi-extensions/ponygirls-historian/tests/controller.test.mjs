@@ -544,12 +544,15 @@ test('a message appended while the approval was withdrawn during a paused pass i
 
 const NO_METRICS = { responseChars: null, usage: null };
 const TEN_MINUTES_MS = 600000;
-/** A controller under a clock that moves only when the test says so; `pass` lets time go by, reconciles and lets an attempt settle. */
+/**
+ * A controller under a clock that moves only when the test says so; `pass` lets time go by, reconciles and lets an
+ * attempt settle. The clock counts whole milliseconds, so that sums and differences of waits are exact.
+ */
 function paced(t, run) {
   const f = fixture(t); const notices = [];
   f.ctx.ui.notify = text => notices.push(text);
   t.mock.method(HistorianWorker.prototype, 'run', run);
-  let now = performance.now(); t.mock.method(performance, 'now', () => now);
+  let now = Math.ceil(performance.now()); t.mock.method(performance, 'now', () => now);
   const controller = f.make(); t.after(() => controller.dispose());
   const pass = async elapsedMs => { now += elapsedMs; await controller.reconcile(); await new Promise(resolve => setImmediate(resolve)); };
   return { controller, entries: f.entries, notices, pass };
