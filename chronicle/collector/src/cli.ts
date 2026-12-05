@@ -6,16 +6,15 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { loadConfig } from './config.ts';
 import { CollectorError } from './domain.ts';
-import { pathAliases } from './controls.ts';
-import { excludedPath } from './discovery.ts';
+import { coveringExclusion } from './controls.ts';
 import { FileSecretReader } from './runtime-privacy.ts';
 import { HttpProgressReporter } from './progress.ts';
-import { HttpIngester } from './ingest.ts';
+import { endpointURL, HttpIngester } from './ingest.ts';
 import { HttpUploader } from './uploads.ts';
 import { Collector, COLLECTION_PAUSED_TEXT, POLICY_CHANGED } from './collector.ts';
 import { LocalGitMetadata } from './git.ts';
-import { DaemonLock, droppedOnlyFor, readOnlySpool, spoolBusy, SqliteSpool, type Spool } from './spool.ts';
-import { formatCollectorStatus, formatTombstones, literal, PauseNotices, type TombstoneReport } from './status.ts';
+import { DaemonLock, daemonLockHeld, droppedOnlyFor, readOnlySpool, spoolBusy, SqliteSpool, SUMMARY_BUSY_TIMEOUT_MS, type Spool } from './spool.ts';
+import { collectorSummary, formatCollectorStatus, formatCollectorSummary, formatTombstones, literal, PauseNotices, type TombstoneReport } from './status.ts';
 
 const PROGRAM = 'chronicle-collector';
 const HELP = `${PROGRAM} — uploads local Claude, Codex and Pi session histories to Chronicle
@@ -26,6 +25,8 @@ Commands:
   (none)              run as a daemon, scanning every poll interval
   --once              scan and upload once, then exit (1 on failure or leftovers)
   --status            show the last scan, the queue and diagnostics
+  --summary PATH      show whether the daemon runs, the controls, the queue and
+                      whether PATH is excluded; changes nothing
   --pause             stop collecting; queued uploads are kept
   --resume            continue collecting
   --exclude PATH      stop collecting from a directory
@@ -48,9 +49,9 @@ Options:
 `;
 // The command line itself is wrong: reported as text with exit 2, unlike runtime failures.
 class UsageError extends Error {}
-const COMMANDS = ['once', 'status', 'retry', 'drop', 'pause', 'resume', 'exclude', 'unexclude', 'exclusions', 'clear-policy-tombstones'] as const;
+const COMMANDS = ['once', 'status', 'summary', 'retry', 'drop', 'pause', 'resume', 'exclude', 'unexclude', 'exclusions', 'clear-policy-tombstones'] as const;
 type Command = typeof COMMANDS[number];
-const OPERANDS: Partial<Record<Command, string>> = { retry: 'a request id', drop: 'a request id', exclude: 'a path', unexclude: 'a path' };
+const OPERANDS: Partial<Record<Command, string>> = { summary: 'a path', retry: 'a request id', drop: 'a request id', exclude: 'a path', unexclude: 'a path' };
 interface Arguments { configPath: string; operation: 'daemon' | Command; operand: string | null; json: boolean; apply: boolean }
 function args(argv: string[], defaultConfigPath: string): Arguments {
   let configPath: string | null = null; let operation: Command | null = null; let operand: string | null = null; let json = false; let apply = false;
@@ -72,6 +73,8 @@ function args(argv: string[], defaultConfigPath: string): Arguments {
     if (expected === undefined) continue;
     operand = argv[++i] ?? '';
     if (operand.length === 0) throw new UsageError(`${argument} needs ${expected}`);
+    // What begins with -- is an option or a command that was meant as one, never the path of --summary.
+    if (command === 'summary' && operand.startsWith('--')) throw new UsageError(`--summary needs a path, got '${literal(operand)}'; ./${literal(operand)} names a directory of that name`);
   }
   if ((operation === 'retry' || operation === 'drop') && !/^[0-9a-f-]{36}$/i.test(operand!)) throw new UsageError(`--${operation} needs a request id as --status prints it, got '${literal(operand!)}'`);
   if (apply && operation !== 'clear-policy-tombstones') throw new UsageError('--apply needs --clear-policy-tombstones');
@@ -91,8 +94,7 @@ const CONTROLS: Record<Control, (spool: Spool, operand: string | null) => string
   unexclude: (spool, operand) => {
     const path = resolve(operand!); spool.unexclude(path);
     // A remaining exclusion above the path, or above what it links to, still holds its sessions.
-    const aliases = pathAliases(path);
-    const covering = spool.controls().exclusions.find(exclusion => aliases.some(alias => excludedPath(alias, [exclusion])));
+    const covering = coveringExclusion(path, spool.controls().exclusions);
     return covering === undefined ? `No longer excluded: ${literal(path)}.` : `Still excluded: ${literal(path)} is under ${literal(covering)}.`;
   },
   exclusions: spool => { const paths = spool.controls().exclusions; return paths.length === 0 ? 'No excluded directories.' : paths.map(literal).join('\n'); },
@@ -124,7 +126,13 @@ async function main(): Promise<void> {
   try {
     if (statSync(arguments_.configPath).size > 1_048_576) throw new Error();
     input = JSON.parse(readFileSync(arguments_.configPath, 'utf8')) as unknown;
-  } catch { throw new CollectorError('config-read-failed'); }
+  } catch (error) {
+    // No collector configured here is an answer of --summary, not a failure; a file that exists and cannot be read or parsed is one.
+    if (arguments_.operation !== 'summary' || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw new CollectorError('config-read-failed');
+    if (arguments_.json) print({ configured: false });
+    else process.stdout.write(`Chronicle collector: not configured (no configuration file at ${literal(arguments_.configPath)})\n`);
+    return;
+  }
   const config = loadConfig(input);
   const controlMutation = ['pause', 'resume', 'exclude', 'unexclude'].includes(arguments_.operation) || arguments_.apply;
   // The daemon and --once report JSON lines to the journal; every other command answers in text unless --json.
@@ -135,15 +143,24 @@ async function main(): Promise<void> {
     else print({ enabled: false });
     return;
   }
-  const lock = ['status', 'pause', 'resume', 'exclude', 'unexclude', 'exclusions', 'clear-policy-tombstones'].includes(arguments_.operation) ? null : new DaemonLock(config.stateDir);
+  const lock = ['status', 'summary', 'pause', 'resume', 'exclude', 'unexclude', 'exclusions', 'clear-policy-tombstones'].includes(arguments_.operation) ? null : new DaemonLock(config.stateDir);
   let spool: Spool | null = null;
   try {
-    // The dry run of --clear-policy-tombstones creates, initialises and chmods nothing.
+    // --summary and the dry run of --clear-policy-tombstones create, initialise and chmod nothing.
+    const summary = arguments_.operation === 'summary';
+    // The check that building the ingester runs for the other commands: an endpoint they refuse is not printed either.
+    if (summary) endpointURL(config.endpoint, config.trustedHTTP);
     const dryRun = arguments_.operation === 'clear-policy-tombstones' && !arguments_.apply;
-    spool = dryRun ? readOnlySpool(config.stateDir) : new SqliteSpool(config.stateDir);
+    spool = summary ? readOnlySpool(config.stateDir, SUMMARY_BUSY_TIMEOUT_MS) : dryRun ? readOnlySpool(config.stateDir) : new SqliteSpool(config.stateDir);
     if (spool === null) {
-      if (text) process.stdout.write('No collector state yet: nothing to clear.\n');
+      if (text) process.stdout.write(summary ? 'No collector state yet.\n' : 'No collector state yet: nothing to clear.\n');
       else print({ initialized: false });
+      return;
+    }
+    if (summary) {
+      const report = collectorSummary(config, spool, daemonLockHeld(config.stateDir), resolve(arguments_.operand!));
+      if (text) process.stdout.write(formatCollectorSummary(report));
+      else print(report);
       return;
     }
     if (isControl(arguments_.operation)) {
