@@ -84,9 +84,13 @@ The backend remains loopback-only. The module does not open firewall ports. With
 ## Upgrading to the epoch layout
 
 From the release with the epoch layout (migration 024) on, every revision switch of a source finds the source's previous
-search candidates through the index `ch_archive_fragments_session_candidates`. Its start builds that index itself only while `ch_archive_fragments` is at
-most 1 GiB (`pg_relation_size`); on a larger archive it refuses with `migration-required` until the index exists, and it
-refuses an invalid one (left by an interrupted concurrent build) at any size. Build it before the upgrade while the
+search candidates through the index `ch_archive_fragments_session_candidates`. Its start builds that index itself only while it measures `ch_archive_fragments` at
+most 1 GiB (`pg_relation_size`, read before migration 017); on a larger archive it refuses with `migration-required` until the index exists, and it
+refuses an invalid one (left by an interrupted concurrent build) at any size. The bound is of the heap as measured:
+where migration 017 is applied for the first time (an archive from before it), that migration's own backfill of
+`head_candidate` rewrites rows of the table between the measure and the build, and the heap the index is built on can
+be larger than the measured one (on the fixture of this change's reviewer, 319,488 bytes at the build for 163,840
+measured). Build it before the upgrade while the
 running release keeps serving (a concurrent build blocks neither reads nor writes; it waits for transactions already
 writing the table), in psql as the owner of the table, without the service's timeouts:
 
@@ -106,11 +110,17 @@ build and does not disturb the build. A start that passes then takes the table's
 (an index dropped meanwhile on a table above 1 GiB refuses the start there) and applies migration 017 under it. That
 lock waits for the table's writers and for a concurrent build, reindex or drop of any index of the table. Beside a
 concurrent drop the wait ends with the drop. Beside a concurrent build either the build ends first and the start goes
-on, or PostgreSQL finds a deadlock between the build and the waiting start and ends the build after
-`deadlock_timeout`, leaving its index invalid (both observed with the start's statements in psql on PostgreSQL 18.7).
+on, or PostgreSQL finds a deadlock between the build and the waiting start and ends one of the two after
+`deadlock_timeout`; in the probe it was the build, whose index stayed invalid (both observed with the start's
+statements in psql on PostgreSQL 18.7).
 A wait longer than the statement timeout (`databaseLimits.statementTimeoutMs`; 30 s in the NixOS module unless set,
-below its lock timeout of 35 s) fails the start (from the configuration; not run). Migration 017's first statement
-took the same lock at the same place in the releases before, with the same waits.
+below its lock timeout of 35 s) fails the start (from the configuration; not run). Where migration 017 is
+recorded as applied (a restart, or an upgrade from a release that applied it), that migration's first statement on the
+table took the same lock at the same place in the releases before, with the same waits. Where it is applied for the
+first time, the lock now comes before the migration's exclusive locks on `ch_users`, `ch_sources`, `ch_revisions` and
+the table, which the releases before took first: a writer that holds `ch_users` and then writes
+`ch_archive_fragments`, beside a start that holds the table and waits for `ch_users`, is a deadlock that the earlier
+order let both finish (reproduced by this change's reviewer).
 
 ## Upgrading to streamed indexing (migration 026)
 

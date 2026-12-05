@@ -83,21 +83,25 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val own="FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()"
     Sql.one(c,s"SELECT coalesce((SELECT CASE WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=(SELECT r.oid $own)),'missing'),coalesce((SELECT pg_relation_size(r.oid) $own),0)",index,table)(r => (r.getString(1),r.getLong(2))).get
   }
-  /** Migration 017 builds [[Database.candidateIndex]] inside the start's transaction only on a heap of at most `inlineBytes`;
-    * above it a missing index, and an invalid one (an interrupted concurrent build) at any size, refuse the start with the
-    * operator's psql commands. Asked three times. The first phase's ask, before its first migration, and the last
+  /** Migration 017 builds [[Database.candidateIndex]] inside the start's transaction only on a heap that this gate measures
+    * at most `inlineBytes`; above it a missing index, and an invalid one (an interrupted concurrent build) at any size, refuse
+    * the start with the operator's psql commands. The bound is of the heap as measured: on a first application of
+    * migration 017 that migration's own backfill of `head_candidate` comes between the measure and the build, and the
+    * heap at the build can be larger (on a reviewer's fixture 319,488 bytes for 163,840 measured). Asked three times. The first phase's ask, before its first migration, and the last
     * phase's first, after the start lock, keep nothing of the table: a start they refuse has neither waited for an
     * operator's concurrent build of the index nor disturbed it. Either can answer `valid` for an index whose drop
     * commits while its read of the size waits for the table, so the last phase asks once more under the table's
-    * `SHARE` lock, which it holds from there to its end: between that ask and the build no transaction drops the
-    * index, leaves it invalid or grows the table. The last phase sets READ COMMITTED itself, as the first does: each
+    * `SHARE` lock, which it holds from there to its end: between that ask and the build no other transaction drops
+    * the index, leaves it invalid or grows the table. The last phase sets READ COMMITTED itself, as the first does: each
     * of its asks reads what is committed when it is made, not what was when the phase began to wait for the start
     * lock. The lock is the one migration 017 takes at its first statement on the table (`CREATE INDEX IF NOT EXISTS`
     * takes it whether or not the index exists), now before that migration's read of the schema ledger; on a first
     * application of 017 it comes before the migration's own exclusive locks on `ch_users`, `ch_sources`,
-    * `ch_revisions` and the table, and is upgraded while held. Its wait is the one 017 had: for the table's writers,
-    * and for an operator's concurrent build, reindex or drop of any index of the table, within the statement timeout;
-    * PostgreSQL can end such a build as the victim of a deadlock with the waiting start (docs/operations.md,
+    * `ch_revisions` and the table, and is upgraded while held: there a writer that holds `ch_users` and then writes
+    * the table, beside the start that holds the table and waits for `ch_users`, is a deadlock that the earlier order
+    * let both finish. Where row 17 is recorded its wait is the one 017 had: for the table's writers, and for an
+    * operator's concurrent build, reindex or drop of any index of the table, within the statement timeout; PostgreSQL
+    * can find a deadlock between such a build and the waiting start and end one of the two (docs/operations.md,
     * "Upgrading to the epoch layout"). */
   private def requireCandidateIndex(c: Connection,inlineBytes: Long): Unit = {
     val (index,bytes)=indexAndHeap(c,Database.candidateIndex,"ch_archive_fragments")
