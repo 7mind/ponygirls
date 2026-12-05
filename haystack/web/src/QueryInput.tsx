@@ -68,9 +68,9 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
         if (!mounted || serial.current !== token || current.current !== stamp) return;
         offer(withDirectivePrefix(range.fragment, result.suggestions));
       }).catch((err: unknown) => {
-        if (err instanceof AuthError) { onAuthLost(); return; }
         if (!mounted || serial.current !== token || current.current !== stamp) return;
-        setCompletion(null); setError("Query suggestions unavailable.");
+        if (err instanceof AuthError) onAuthLost();
+        else { setCompletion(null); setError("Query suggestions unavailable."); }
       }).finally(() => { busy.current = false; pump.current(); });
     };
     const timer = window.setTimeout(() => { ready = true; pump.current(); }, COMPLETION_DELAY_MS);
