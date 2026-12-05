@@ -83,6 +83,13 @@ trait BoundEmbedding {
 trait ManifestLedgerStore {
   def unit[A](work: ManifestLedger => A): IO[A]
 }
+object ManifestLedgerStore {
+  /** The in-memory ledger as a store: tests and local experiments only. Its units run one at a time and none fails by
+    * the store itself. */
+  def memory(ledger: MemoryManifestLedger): ManifestLedgerStore = new ManifestLedgerStore {
+    def unit[A](work: ManifestLedger => A): IO[A] = IO.blocking(ledger.unit(work))
+  }
+}
 
 /** What a service's log is told of its embedding identity: ids and fixed codes, the model's name, revision and
   * dimensions; never an address, a credential or a text of an answer. */

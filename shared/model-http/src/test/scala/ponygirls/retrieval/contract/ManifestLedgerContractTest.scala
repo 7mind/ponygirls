@@ -16,7 +16,7 @@ private[retrieval] trait LedgerBackend {
 /** The in-memory ledger: rows of its own for each backend. */
 private[retrieval] final class MemoryLedgerBackend extends LedgerBackend {
   private val rows=new MemoryManifestLedger.Rows
-  def ledger(namespace: String): ManifestLedgerStore = ManifestLedgerStores.memory(new MemoryManifestLedger(namespace,rows))
+  def ledger(namespace: String): ManifestLedgerStore = ManifestLedgerStore.memory(new MemoryManifestLedger(namespace,rows))
 }
 /** One namespace of a backend for one case, through the production seam. */
 private[retrieval] final class LedgerFixture(backend: LedgerBackend) {
@@ -107,14 +107,19 @@ abstract class ManifestLedgerContractTest extends munit.FunSuite {
     assertEquals(f.held,(Some(two),List(two,one)))
     assertEquals(f.held._2.map(_.manifest.details),List(None,reported.details))
   }
-  test("ML: a manifest within its bounds is kept whatever the size of its document, also beyond the bound of a document read from text") {
+  test("ML: a manifest of the greatest texts within the document's bound comes back as it was given; one whose document is beyond the bound is model-identity and nothing is written") {
     val f=fixture()
-    // Every text at its greatest length, of characters that a document writes as six.
-    val name="\u0001"*EmbeddingManifest.MaxNameLength; val prefix="\u0001"*EmbeddingManifest.MaxPrefixLength
-    val large=EmbeddingManifest(EmbeddingSpace(name,name,4,false,prefix,prefix,"cosine"),Some(details.copy(name=name,runtime=name,dtype=name,pooling=name)))
-    assert(large.json.noSpaces.getBytes(UTF_8).length>EmbeddingManifest.MaxBytes)
-    val adopted=f.adopt(large,Reported,start)
-    assertEquals(adopted,AdoptedManifest(large,Reported,start))
+    def greatest(character: String): EmbeddingManifest = {
+      val name=character*EmbeddingManifest.MaxNameLength; val prefix=character*EmbeddingManifest.MaxPrefixLength
+      EmbeddingManifest(EmbeddingSpace(name,name,4,false,prefix,prefix,"cosine"),Some(details.copy(name=name,runtime=name,dtype=name,pooling=name)))
+    }
+    // A document writes a control character as six bytes and a character of three bytes as itself.
+    val beyond=greatest("\u0001"); val within=greatest("\u6a21")
+    assert(beyond.json.noSpaces.getBytes(UTF_8).length>EmbeddingManifest.MaxBytes)
+    assertEquals(refused(f.adopt(beyond,Reported,start)),"model-identity")
+    assertEquals(f.held,(None,Nil))
+    val adopted=f.adopt(within,Reported,start)
+    assertEquals(adopted,AdoptedManifest(within,Reported,start))
     assertEquals(f.held,(Some(adopted),List(adopted)))
   }
   test("ML: namespaces do not see each other") {
@@ -183,11 +188,24 @@ abstract class ManifestLedgerContractTest extends munit.FunSuite {
   test("ML: a manifest with a text that UTF-8 cannot encode is model-identity and nothing is written") {
     val f=fixture()
     val unpaired="unpaired \ud800 surrogate"
-    List(first.copy(space=first.space.copy(model=unpaired)),first.copy(space=first.space.copy(documentPrefix=unpaired)),first.copy(details=Some(details.copy(name=unpaired)))).foreach { manifest =>
-      manifest.validate()
-      assertEquals(refused(f.adopt(manifest,Reported,start)),"model-identity")
-    }
+    List(first.copy(space=first.space.copy(model=unpaired)),first.copy(space=first.space.copy(documentPrefix=unpaired)),first.copy(details=Some(details.copy(name=unpaired))))
+      .foreach(manifest => assertEquals(refused(f.adopt(manifest,Reported,start)),"model-identity"))
     assertEquals(f.held,(None,Nil))
+  }
+  test("ML: an adoption's time is from ManifestLedger.FirstTime to LastTime, both included; a time one step beyond either is invalid and nothing is written, also when the manifest's id is the current adoption's") {
+    val f=fixture()
+    val outside=List(ManifestLedger.FirstTime.minusNanos(1),ManifestLedger.LastTime.plusNanos(1),Instant.MIN,Instant.MAX)
+    outside.foreach(at => assertEquals(refused(f.adopt(first,Reported,at)),"invalid",at.toString))
+    assertEquals(f.held,(None,Nil))
+    val one=f.adopt(first,Reported,ManifestLedger.FirstTime); val two=f.adopt(second,Reported,ManifestLedger.LastTime)
+    assertEquals((one.adoptedAt,two.adoptedAt),(ManifestLedger.FirstTime,ManifestLedger.LastTime))
+    outside.foreach { at =>
+      assertEquals(refused(f.adopt(second,Reported,at)),"invalid",at.toString)
+      assertEquals(refused(f.adopt(revision(3),Reported,at)),"invalid",at.toString)
+      // The manifest's bounds come first.
+      assertEquals(refused(f.adopt(first.copy(space=first.space.copy(model="")),Reported,at)),"model-identity",at.toString)
+    }
+    assertEquals(f.held,(Some(two),List(two,one)))
   }
   test("ML: units of work that adopt one manifest at the same time make one adoption: each answers it, or fails by the store because another writer committed first") {
     val f=fixture()

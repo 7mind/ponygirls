@@ -1,6 +1,5 @@
 package ponygirls.retrieval
 
-import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
@@ -13,8 +12,8 @@ import java.time.temporal.ChronoUnit
   * atomic by itself and with no unit of an in-memory index.
   *
   * Where it differs from PostgreSQL: units of work run one at a time, so none waits for another's adoption and none
-  * fails by the store itself; a manifest is kept as the object it was given, where PostgreSQL keeps its document and
-  * reads it again; and every time is kept, where PostgreSQL refuses an adoption at a time its table does not hold. */
+  * fails by the store itself; and a manifest is kept as the object it was given, where PostgreSQL keeps its document
+  * and reads it again. */
 final class MemoryManifestLedger(val namespace: String,rows: MemoryManifestLedger.Rows) {
   RetrievalChecks.text(namespace,128)
 
@@ -31,8 +30,7 @@ final class MemoryManifestLedger(val namespace: String,rows: MemoryManifestLedge
     def current: Option[AdoptedManifest] = adoptions.headOption
     def adopt(manifest: EmbeddingManifest,source: ManifestSource,at: Instant): AdoptedManifest = {
       manifest.validate()
-      // A text that UTF-8 cannot encode (an unpaired surrogate) has no document a store of text keeps as given.
-      RetrievalChecks(UTF_8.newEncoder().canEncode(manifest.json.noSpaces),"model-identity","a text of the manifest cannot be encoded")
+      RetrievalChecks(!at.isBefore(ManifestLedger.FirstTime) && !at.isAfter(ManifestLedger.LastTime),"invalid","adoption time outside its bounds")
       adoptions.headOption.filter(_.manifest.id==manifest.id).getOrElse {
         val adopted=AdoptedManifest(manifest,source,at.truncatedTo(ChronoUnit.MICROS))
         adoptions=adopted::adoptions

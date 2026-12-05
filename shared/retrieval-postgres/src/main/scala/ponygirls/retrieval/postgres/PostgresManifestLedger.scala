@@ -2,7 +2,6 @@ package ponygirls.retrieval.postgres
 
 import ponygirls.retrieval.*
 import cats.effect.IO
-import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection,ResultSet}
 import java.time.{Instant,OffsetDateTime}
 import java.time.temporal.ChronoUnit
@@ -31,13 +30,7 @@ import java.time.temporal.ChronoUnit
   * '''What the table holds is checked at every read.''' A row whose document is no valid manifest, whose id is not
   * its document's, or whose source is none of [[ManifestSource]] is not what `adopt` writes: the call that reads it
   * fails with an `IllegalStateException` ("retrieval invariant"), and the row is neither left out nor rewritten.
-  * `current` and `adopt` read the last row, `history` the rows it answers with.
-  *
-  * A manifest within its bounds is kept whatever the size of its document: [[EmbeddingManifest.MaxBytes]] bounds a
-  * document read from text, and a row's document is not read under it. A manifest holding a text that UTF-8 cannot
-  * encode is refused as `model-identity`: its document would not be read as it was given. An adoption at a time that
-  * `timestamptz` does not hold as it is (before [[PostgresManifestLedger.FirstTime]], after
-  * [[PostgresManifestLedger.LastTime]]) is refused as `invalid` and nothing is written. */
+  * `current` and `adopt` read the last row, `history` the rows it answers with. */
 final class PostgresManifestLedger(val namespace: String) {
   import Jdbc.*
   import PostgresManifestLedger.*
@@ -60,15 +53,13 @@ final class PostgresManifestLedger(val namespace: String) {
     def adopt(manifest: EmbeddingManifest,source: ManifestSource,at: Instant): AdoptedManifest = {
       transaction()
       manifest.validate()
-      val document=manifest.json.noSpaces
-      RetrievalChecks(UTF_8.newEncoder().canEncode(document),"model-identity","a text of the manifest cannot be encoded")
+      RetrievalChecks(!at.isBefore(ManifestLedger.FirstTime) && !at.isAfter(ManifestLedger.LastTime),"invalid","adoption time outside its bounds")
       exec(c,"SELECT pg_advisory_xact_lock(hashtextextended(?,?))",AdoptionLock+ns,AdoptionLockSeed)
       last(1).headOption match {
         case Some((_,held)) if held.manifest.id==manifest.id => held
         case latest =>
           val adopted=AdoptedManifest(manifest,source,at.truncatedTo(ChronoUnit.MICROS))
-          RetrievalChecks(!adopted.adoptedAt.isBefore(FirstTime) && !adopted.adoptedAt.isAfter(LastTime),"invalid","adoption time outside what the ledger's table holds")
-          exec(c,"INSERT INTO pony_retrieval_manifests(namespace,ordinal,id,document,source,adopted_at) VALUES(?,?,?,?,?,?)",ns,latest.fold(FirstOrdinal)(_._1+1),manifest.id,document,code(source),adopted.adoptedAt)
+          exec(c,"INSERT INTO pony_retrieval_manifests(namespace,ordinal,id,document,source,adopted_at) VALUES(?,?,?,?,?,?)",ns,latest.fold(FirstOrdinal)(_._1+1),manifest.id,manifest.json.noSpaces,code(source),adopted.adoptedAt)
           adopted
       }
     }
@@ -85,10 +76,6 @@ private[postgres] object PostgresManifestLedger {
   val AdoptionLock = "pony-retrieval-manifests:"
   val AdoptionLockSeed = 71393722L
   val FirstOrdinal = 1L
-  /** The times a row holds as they are: `timestamptz` reaches from 4713 BC to 294276 AD, to the microsecond. The
-    * driver binds an earlier time as `-infinity`, and the database refuses a later one. */
-  val FirstTime: Instant = Instant.parse("-4712-01-01T00:00:00Z")
-  val LastTime: Instant = Instant.parse("+294276-12-31T23:59:59.999999Z")
   def code(source: ManifestSource): String = source match {
     case ManifestSource.Reported => "reported"
     case ManifestSource.Declared => "declared"
@@ -96,8 +83,7 @@ private[postgres] object PostgresManifestLedger {
   private val sources: Map[String,ManifestSource] = ManifestSource.values.map(source => code(source) -> source).toMap
   private def fault(detail: String): Nothing = throw new IllegalStateException("retrieval invariant: "+detail)
   private def read(r: ResultSet): (Long,AdoptedManifest) = {
-    val manifest=io.circe.parser.parse(r.getString("document")).toOption.flatMap(document => try Some(EmbeddingManifest.parse(document)) catch { case _: RetrievalError => None })
-      .getOrElse(fault("a row of the manifest ledger holds no valid manifest"))
+    val manifest=try EmbeddingManifest.parse(r.getString("document")) catch { case _: RetrievalError => fault("a row of the manifest ledger holds no valid manifest") }
     if(manifest.id!=r.getString("id")) fault("a row of the manifest ledger names another id than its document's")
     val source=sources.getOrElse(r.getString("source"),fault("a row of the manifest ledger names no known source"))
     (r.getLong("ordinal"),AdoptedManifest(manifest,source,r.getObject("adopted_at",classOf[OffsetDateTime]).toInstant))
