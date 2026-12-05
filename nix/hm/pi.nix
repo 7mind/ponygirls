@@ -44,64 +44,27 @@ let
     && lib.all (part: part != "." && part != "..") (lib.splitString "/" path)
     && path != builtins.storeDir && !(lib.hasPrefix "${builtins.storeDir}/" path);
 
-  # What the engine refuses of a settings file (ponygirls-pi-search: readSearchSettings, and checkedConfiguration and
-  # validateManifest of its embedding client), stated here so that an evaluation refuses it first. Every rule below is
-  # the engine's or narrower, never wider: a file this module writes is one the engine reads. The engine's check reads
-  # files that this module wrote at these bounds (nix/tests/pi-search-hm-eval.nix).
-  searchEngineBounds = {
-    maxBatch = 1024;
-    # The largest whole number that a number of JavaScript holds exactly.
-    maxWholeNumber = 9007199254740991;
-    # The engine counts a name and a prefix in UTF-16 units, of which a text has at most as many as bytes.
-    maxNameBytes = 512;
-    maxPrefixBytes = 1024;
-    maxManifestBytes = 16384;
-    maxSettingsBytes = 65536;
-  };
-  # The characters U+007F to U+009F, which no text of a manifest holds.
-  unstableControls = map (code: builtins.fromJSON ''"\u00${lib.toHexString code}"'') (lib.range 127 159);
-  ipv6Groups = part: if part == "" then [ ] else lib.splitString ":" part;
-  # The address between the brackets, in lowercase: eight groups, or fewer around one `::`.
-  ipv6Address = inner:
-    let
-      halves = lib.splitString "::" inner;
-      groups = lib.concatMap ipv6Groups halves;
-    in lib.all (group: builtins.match "[0-9a-f]{1,4}" group != null) groups
-      && (if builtins.length halves == 1 then builtins.length groups == 8 else builtins.length halves == 2 && builtins.length groups <= 7);
-  # A host name in lowercase. One whose last label reads as a number is an IPv4 address to a URL parser, and is taken
-  # here only as four decimal numbers up to 255; a label in Punycode is not taken, since a parser decodes and may
-  # refuse it.
-  hostName = host:
-    let
-      labels = lib.splitString "." host;
-      decimalByte = label: builtins.match "0|[1-9][0-9]{0,2}" label != null && lib.toIntBase10 label <= 255;
-    in lib.all (label: label != "") labels
-      && (if builtins.match "[0-9]+|0x[0-9a-f]*" (lib.last labels) != null
-          then builtins.length labels == 4 && lib.all decimalByte labels
-          else !(lib.any (lib.hasPrefix "xn--") labels));
-  hostAndPort = authority:
-    let
-      found = builtins.match "(\\[[0-9a-f:]+]|[a-z0-9._-]+)(:([0-9]{1,5}))?" authority;
-      host = builtins.elemAt found 0;
-      port = builtins.elemAt found 2;
-    in found != null && (port == null || lib.toIntBase10 port <= 65535)
-      && (if lib.hasPrefix "[" host then ipv6Address (lib.removeSuffix "]" (lib.removePrefix "[" host)) else hostName host);
-  # The scheme and the authority, in lowercase, of a full HTTP URL of the shapes this module takes; null for every
-  # other text. Two URLs of the same scheme and authority here have the same origin.
-  httpUrlOrigin = text:
-    let
-      found = builtins.match "([hH][tT][tT][pP][sS]?)://([^/?#@\\\\[:space:]]+)([/?][^#\\\\[:space:][:cntrl:]]*)?" text;
-      origin = { scheme = lib.toLower (builtins.elemAt found 0); authority = lib.toLower (builtins.elemAt found 1); };
-    in if found != null && hostAndPort origin.authority then origin else null;
   searchEmbedding = piCfg.search.embedding;
-  searchSettingsText = builtins.toJSON { version = 1; embedding = searchEmbedding; };
-  searchOperationOrigin = httpUrlOrigin searchEmbedding.operationUrl;
-  # The document of the manifest that a declared identity is, as the engine writes it to measure it.
-  declaredManifestBytes = builtins.stringLength (builtins.toJSON {
-    format = "embedding-manifest-v1";
-    inherit (searchEmbedding) model revision dimensions sendDimensions queryPrefix documentPrefix normalization;
-  });
-  declaredTexts = with searchEmbedding; [ model revision queryPrefix documentPrefix ];
+  # search-defaults.json as Home Manager links it: the written text, which this derivation gives out unchanged, and
+  # only when the engine that the extensions' bundle is built from reads it and the engine's client takes what was
+  # read. So what a configuration must be is stated once, in the engine, and a profile whose search settings the
+  # engine would refuse does not build; the build's log has the engine's reason. Neither the reader nor the client's
+  # check of a configuration opens the credential file or makes a request.
+  searchSettingsFile = pkgs.runCommand "search-defaults.json" {
+    nativeBuildInputs = [ pkgs.nodejs ];
+    text = builtins.toJSON { version = 1; embedding = searchEmbedding; };
+    passAsFile = [ "text" ];
+  } ''
+    mkdir agent
+    cp "$textPath" agent/search-defaults.json
+    node --input-type=module -e '
+      import { embeddingService, nodeEmbeddingDependencies, nodeSearchSettingsDependencies, readSearchSettings } from "${piSearch}/dist/index.js";
+      const { embedding } = await readSearchSettings(process.argv[1], nodeSearchSettingsDependencies());
+      if (embedding === null) throw new Error("the search settings were not written");
+      embeddingService(embedding, nodeEmbeddingDependencies());
+    ' "$PWD/agent"
+    cp "$textPath" "$out"
+  '';
 
   # Retry/timeout policy for transient provider failures (e.g. 503
   # service_overloaded): agent-level turn re-drive with exponential backoff
@@ -664,14 +627,15 @@ in
         configuration declares it). credentialFile is an absolute path of a
         runtime file outside the Nix store, never a key; an empty file means
         that no Authorization is sent. The file holds the path only. The texts
-        that are embedded are sent to operationUrl. What the engine would
-        refuse of the file is refused at evaluation, by rules that are the
-        engine's or narrower: the shapes of the two addresses, which must have
-        the same scheme, host and port written the same way; maxBatch above
-        1024; the lengths and characters of a declared identity; a file of
-        more than 65536 bytes. The file is written and these rules hold
-        whenever the option is set, whether or not Pi or the rest of this
-        module is enabled.
+        that are embedded are sent to operationUrl. The file is checked when
+        the profile is built: the engine reads it and its client checks the
+        configuration, without opening the credential file and without a
+        request. A configuration the engine refuses (the shape of an address,
+        a manifest address of another origin than the operation's, a bound, a
+        declared identity, the size of the file) fails the build of the
+        profile, and the build's log has the engine's reason. The file is
+        written and checked whenever the option is set, whether or not Pi or
+        the rest of this module is enabled.
       '';
     };
 
@@ -1048,50 +1012,21 @@ in
           [ "mcp__haystack__get" "mcp__haystack__search" "mcp__haystack__retrieve" ]
       );
     }
-    # The embedding service of the local search engine. The file and what is refused follow the option alone, whatever
-    # else of this module is enabled. RO store symlink: change it in programs.pi.search.embedding.
+    # The embedding service of the local search engine. The file and the two refusals follow the option alone,
+    # whatever else of this module is enabled. RO store symlink: change it in programs.pi.search.embedding.
     (lib.mkIf (searchEmbedding != null) {
-      home.file."${piCfg.configDir}/search-defaults.json".text = searchSettingsText;
-    })
-    {
+      home.file."${piCfg.configDir}/search-defaults.json".source = searchSettingsFile;
       assertions = [
         {
           assertion = embeddingIdentity.holds searchEmbedding;
           message = "programs.pi.search.embedding ${embeddingIdentity.rule}";
         }
         {
-          assertion = searchEmbedding == null || runtimeFilePath searchEmbedding.credentialFile;
+          assertion = runtimeFilePath searchEmbedding.credentialFile;
           message = "programs.pi.search.embedding.credentialFile must be an absolute runtime file path outside ${builtins.storeDir}, a plain string without empty, . or .. components and without a reference to a store path, never a key.";
         }
-        {
-          assertion = searchEmbedding == null || searchOperationOrigin != null;
-          message = "programs.pi.search.embedding.operationUrl must be a full HTTP URL of a shape the search engine takes: http or https, no user information, a host that is a name (no Punycode label), four decimal numbers of an IPv4 address or a bracketed IPv6 address of hexadecimal groups, a port up to 65535 if any, and a path and query without #, backslash, spaces and control characters.";
-        }
-        {
-          assertion = searchEmbedding == null || searchEmbedding.manifestUrl == null
-            || (let origin = httpUrlOrigin searchEmbedding.manifestUrl; in origin != null && (searchOperationOrigin == null || origin == searchOperationOrigin));
-          message = "programs.pi.search.embedding.manifestUrl must be a URL of the shape of operationUrl, with the scheme, host and port of operationUrl written as they are there: the operation's credential is sent to it.";
-        }
-        {
-          assertion = searchEmbedding == null || (searchEmbedding.maxBatch <= searchEngineBounds.maxBatch
-            && lib.all (bound: bound <= searchEngineBounds.maxWholeNumber) (with searchEmbedding; [ maxInputBytes maxRequestBytes maxResponseBytes ]));
-          message = "programs.pi.search.embedding: maxBatch must be at most ${toString searchEngineBounds.maxBatch}, and maxInputBytes, maxRequestBytes and maxResponseBytes at most ${toString searchEngineBounds.maxWholeNumber}, the largest whole number the search engine reads exactly.";
-        }
-        {
-          assertion = searchEmbedding == null || !(embeddingIdentity.isDeclared searchEmbedding) || (
-            searchEmbedding.model != "" && searchEmbedding.revision != ""
-            && lib.all (text: builtins.stringLength text <= searchEngineBounds.maxNameBytes) (with searchEmbedding; [ model revision ])
-            && lib.all (text: builtins.stringLength text <= searchEngineBounds.maxPrefixBytes) (with searchEmbedding; [ queryPrefix documentPrefix ])
-            && !(lib.any (control: lib.any (lib.hasInfix control) declaredTexts) unstableControls)
-            && declaredManifestBytes <= searchEngineBounds.maxManifestBytes);
-          message = "programs.pi.search.embedding: a declared identity needs a nonempty model and revision of at most ${toString searchEngineBounds.maxNameBytes} bytes each, a queryPrefix and a documentPrefix of at most ${toString searchEngineBounds.maxPrefixBytes} bytes each, no character of U+007F to U+009F in any of them, and a manifest document of at most ${toString searchEngineBounds.maxManifestBytes} bytes.";
-        }
-        {
-          assertion = searchEmbedding == null || builtins.stringLength searchSettingsText <= searchEngineBounds.maxSettingsBytes;
-          message = "programs.pi.search.embedding: search-defaults.json would have more than ${toString searchEngineBounds.maxSettingsBytes} bytes, which the search engine does not read.";
-        }
       ];
-    }
+    })
     (lib.mkIf cfg.enable (lib.mkMerge [
     {
       programs.pi = sharedAgentWiring // {

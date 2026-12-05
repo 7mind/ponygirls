@@ -3,7 +3,7 @@
 // Manager module produced.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -270,38 +270,28 @@ test('the reader of Node refuses what is at the path and is no readable file of 
   });
 });
 
-// The files that the evaluation of `programs.pi.search.embedding` produced (the flake check `pi-search-hm-eval`): one
-// directory for each configuration that the module accepts, among them one of each kind of identity and those that
-// stand on the module's bounds, each with the settings file as Home Manager writes it and beside it the members as
-// the evaluation set them. The flake check of this package names their directory.
+// The files that the module of `programs.pi.search.embedding` produced (the flake check `pi-search-hm-eval`): for
+// each kind of identity a directory with the settings file as Home Manager links it and beside it the members as the
+// evaluation set them. The flake check of this package names their directory.
 const HOME_MANAGER_FILES = 'PI_SEARCH_SETTINGS_FILES';
 const MEMBERS_AS_SET = 'members.json';
 
-test('every file Home Manager writes is read as the members that were set, which the client accepts', async () => {
-  const files = process.env[HOME_MANAGER_FILES];
-  assert.ok(files !== undefined, `${HOME_MANAGER_FILES} names no directory: the flake check ponygirls-pi-search gives it the files of pi-search-hm-eval`);
-  const configurations = readdirSync(files);
-  for (const required of ['reported', 'declared', 'reported-largest', 'declared-largest']) {
-    assert.ok(configurations.includes(required), `no configuration ${required}`);
-  }
-  for (const name of configurations) {
-    const directory = join(files, name);
+for (const identity of ['reported', 'declared'] as const) {
+  test(`the file Home Manager writes for a ${identity} identity is read as the members that were set, which the client accepts`, async () => {
+    const files = process.env[HOME_MANAGER_FILES];
+    assert.ok(files !== undefined, `${HOME_MANAGER_FILES} names no directory: the flake check ponygirls-pi-search gives it the files of pi-search-hm-eval`);
+    const directory = join(files, identity);
     const set: unknown = JSON.parse(readFileSync(join(directory, MEMBERS_AS_SET), 'utf8'));
     const { embedding } = await readSearchSettings(directory, nodeSearchSettingsDependencies());
-    assert.ok(embedding !== null, name);
-    assert.deepEqual(embedding, set, name);
+    assert.ok(embedding !== null);
+    assert.deepEqual(embedding, set);
+    assert.equal(embedding.manifestUrl !== null, identity === 'reported');
     const service = embeddingService(embedding, nodeEmbeddingDependencies());
-    if (embedding.manifestUrl === null) {
+    if (identity === 'declared') {
       // A declared identity is answered from the configuration: no request is made.
       const { space } = await service.current(NEVER_ABORTED);
       const { model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix, normalization } = embedding;
-      assert.deepEqual(space, { model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix, normalization }, name);
+      assert.deepEqual(space, { model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix, normalization });
     }
-  }
-});
-
-test('the largest file Home Manager writes has exactly the most bytes that are read', () => {
-  const files = process.env[HOME_MANAGER_FILES];
-  assert.ok(files !== undefined, `${HOME_MANAGER_FILES} names no directory`);
-  assert.equal(readFileSync(join(files, 'reported-largest', SEARCH_SETTINGS_FILE)).length, MAX_SEARCH_SETTINGS_BYTES);
-});
+  });
+}
