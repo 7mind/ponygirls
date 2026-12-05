@@ -107,11 +107,15 @@ for (const place of places()) {
       const halfWay = await asked();
       assert.deepEqual([halfWay.pending, halfWay.partial, halfWay.ranked], [35, true, 5]);
       assert.deepEqual(new Set(keysOf(halfWay)), new Set(stored.slice(0, 5)));
-      // A scope of few keys is ranked from the stored vectors themselves: what has a vector takes part.
-      const scope = { kind: 'keys', keys: new Set([...keys.slice(10, 20)]) } as const;
-      const scoped = await search.semantic(query, scope, WINDOW, NEVER_ABORTED);
-      assert.deepEqual([scoped.pending, scoped.partial], [20 - CHUNKS_PER_REQUEST, true]);
-      assert.deepEqual(new Set(keysOf(scoped)), new Set(keys.slice(10, CHUNKS_PER_REQUEST)));
+      // A scope of few keys: the chunks whose vector the graph does not hold are pending there too, and none of
+      // them is ranked, though a vector is stored for six of these ten.
+      const behind = { kind: 'keys', keys: new Set(keys.slice(10, 20)) } as const;
+      assert.deepEqual(await search.semantic(query, behind, WINDOW, NEVER_ABORTED), { mode: 'semantic', space: SPACE.id, hits: [], ranked: 0, pending: 10, partial: true });
+      const across = { kind: 'keys', keys: new Set(keys.slice(3, 12)) } as const;
+      const scoped = await search.semantic(query, across, WINDOW, NEVER_ABORTED);
+      assert.deepEqual([keysOf(scoped).toSorted(), scoped.pending, scoped.partial], [keys.slice(3, 5), 7, true]);
+      const scopedHybrid = await search.hybrid(query, across, WINDOW, NEVER_ABORTED);
+      assert.deepEqual([scopedHybrid.pending, scopedHybrid.partial, scopedHybrid.ranked], [7, true, 9]);
 
       await stepsToTheEnd(search, WHOLE);
       const whole = await asked();
@@ -137,6 +141,46 @@ for (const place of places()) {
     }
   });
 }
+
+test('a scope of few keys ranks no vector that the graph does not hold: the chunk is pending while its request is out, and while the graph is behind', async () => {
+  const index = openSearchIndex({ directory: null });
+  try {
+    const { search, service, texts } = setting(index);
+    const [first, second] = putNumbered(index, texts, 'series', 2) as [string, string];
+    const onlySecond = { kind: 'keys', keys: new Set([second]) } as const;
+    const onlyFirst = { kind: 'keys', keys: new Set([first]) } as const;
+    const query = 'the series';
+    await search.step(WHOLE, NEVER_ABORTED);
+    // The request for the two documents is out: no chunk has a vector, under any scope.
+    service.waitFor('documents');
+    const step = search.step(vectorsOnly(1), NEVER_ABORTED);
+    for (const scope of [onlySecond, onlyFirst]) {
+      assert.deepEqual(await search.semantic(query, scope, TEN, NEVER_ABORTED), { mode: 'semantic', space: SPACE.id, hits: [], ranked: 0, pending: 1, partial: true });
+    }
+    assert.deepEqual((await search.semantic(query, EVERYWHERE, TEN, NEVER_ABORTED)).pending, 2);
+    // The reply stores both vectors, and the graph takes in one: the first document's.
+    service.answer();
+    assert.equal((await step).embedded, 2);
+    const status = search.status();
+    assert.deepEqual([status.withVector, status.inGraph], [2, 1]);
+    for (const ask of [search.semantic.bind(search), search.hybrid.bind(search)]) {
+      const behind = await ask(query, onlySecond, TEN, NEVER_ABORTED);
+      assert.deepEqual([behind.pending, behind.partial], [1, true]);
+      const held = await ask(query, onlyFirst, TEN, NEVER_ABORTED);
+      assert.deepEqual([keysOf(held), held.pending, held.partial], [[first], 0, false]);
+    }
+    // The vector that is stored and not held is not a hit: only the words rank its chunk in a hybrid page.
+    assert.deepEqual((await search.semantic(query, onlySecond, TEN, NEVER_ABORTED)).hits, []);
+    assert.deepEqual((await search.hybrid(query, onlySecond, TEN, NEVER_ABORTED)).hits.map((hit) => [hit.key, hit.score]), [[second, term(1)]]);
+    // The graph takes the second in: its chunk is ranked, and nothing is pending.
+    await search.step(vectorsOnly(1), NEVER_ABORTED);
+    const whole = await search.semantic(query, onlySecond, TEN, NEVER_ABORTED);
+    assert.deepEqual([keysOf(whole), whole.pending, whole.partial], [[second], 0, false]);
+    search.close();
+  } finally {
+    index.close();
+  }
+});
 
 test('the join by reciprocal rank: the sum of the terms of the legs that returned a chunk, higher first, equal scores by key, then start', () => {
   const chunk = (key: string, start: number) => ({ key, start, length: 5 });

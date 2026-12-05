@@ -1,5 +1,8 @@
 // Which manifest an index is bound to: adoption, another manifest than the last, and the hold.
 import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   BACKOFF_FIRST_MILLISECONDS, BACKOFF_MAX_MILLISECONDS, CHUNKS_PER_REQUEST, manifestId, openSearchIndex, openSemanticSearch, openVectors, vectorSpaces,
@@ -7,8 +10,8 @@ import {
 } from '../src/index.ts';
 import { EVERYWHERE, places } from './support.ts';
 import {
-  FIRST_MANIFEST, NEVER_ABORTED, SECOND_MANIFEST, SENTENCES, START_TIME, STOPPED, WHOLE, ScriptedService,
-  again, putNumbered, putSentences, refusalOf, setting, stepsToTheEnd, wordsVector,
+  FIRST_MANIFEST, NEVER_ABORTED, SECOND_MANIFEST, SENTENCES, START_TIME, STOPPED, WHOLE, ActingClock, ScriptedService,
+  again, numberedText, putNumbered, putSentences, refusalOf, setting, stepsToTheEnd, wordsVector,
 } from './semantic-support.ts';
 
 const TEN: Page = { limit: 10, offset: 0 };
@@ -125,6 +128,80 @@ test('the vectors of the space before are not removed while a chunk that can be 
   assert.deepEqual(vectorsBySpace(index), new Map([[FIRST_SPACE.id, series], [SECOND_SPACE.id, series + CHUNKS_PER_REQUEST]]));
   await stepsToTheEnd(second, WHOLE);
   assert.deepEqual(vectorsBySpace(index), new Map([[SECOND_SPACE.id, series + 20]]));
+  second.close();
+}));
+
+test('a document that another connection commits between the look for chunks without a vector and the removal keeps the vectors of the space before, and the step says that more is left', async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'pi-search-adoption-')));
+  try {
+    // The clock of a step's budget is read between the pieces of its work. At each of its first readings in turn,
+    // another connection commits a document: before the step looks for chunks, between its look and its removal,
+    // or after both.
+    const outcomes: string[] = [];
+    for (let reading = 1; reading <= 8; reading++) {
+      const directory = join(base, `index-${reading}`);
+      const index = openSearchIndex({ directory });
+      const other = openSearchIndex({ directory });
+      try {
+        const first = setting(index);
+        const { service, texts } = first;
+        putNumbered(index, texts, 'series', 5);
+        await stepsToTheEnd(first.search, WHOLE);
+        first.search.close();
+        service.serving = SECOND_MANIFEST;
+        const added = 'added-000';
+        const commit = (): void => texts.put(other, added, numberedText('added', added));
+        // The object of the new manifest embeds every chunk; the step after that is the one that would remove.
+        let acting = false;
+        const clock = { now: () => 0 };
+        const second = openSemanticSearch({ index, service, texts, dependencies: { clock: first.clock, graph: { clock: { now: () => clock.now() } } } });
+        await second.step(WHOLE, NEVER_ABORTED);
+        await second.step(WHOLE, NEVER_ABORTED);
+        assert.deepEqual(vectorsBySpace(index), new Map([[FIRST_SPACE.id, 5], [SECOND_SPACE.id, 5]]));
+        const ticking = new ActingClock(reading, () => { acting = true; commit(); });
+        clock.now = () => ticking.now();
+        const requests = service.documentRequests.length;
+        const report = await second.step({ vectors: 1_000_000, milliseconds: 1_000_000 }, NEVER_ABORTED);
+        const held = vectorsBySpace(index);
+        const lacking = index.counts().chunks - (held.get(SECOND_SPACE.id) ?? 0);
+        // Whenever the step ends with a chunk that lacks its vector, the space before is whole and more is left.
+        if (lacking > 0) assert.deepEqual([held.get(FIRST_SPACE.id), report.more], [5, true], `reading ${reading}`);
+        outcomes.push(!acting ? 'not committed' : service.documentRequests.length > requests ? 'embedded' : lacking > 0 ? 'committed after the look' : 'no chunk lacking');
+        await stepsToTheEnd(second, WHOLE);
+        assert.deepEqual(vectorsBySpace(index), new Map([[SECOND_SPACE.id, index.counts().chunks]]));
+        second.close();
+      } finally {
+        other.close();
+        index.close();
+      }
+    }
+    // The readings of the step cover the case this test is for: committed after the look, before the removal.
+    assert.ok(outcomes.includes('committed after the look'), outcomes.join('; '));
+    assert.ok(outcomes.includes('embedded'), outcomes.join('; '));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('vectors of a request that was out while another object adopted another manifest and removed the other spaces are not stored: the space is not made again', async () => withMemoryIndex(async (index) => {
+  const first = setting(index);
+  putNumbered(index, first.texts, 'series', 5);
+  await first.search.step(WHOLE, NEVER_ABORTED);
+  // The first object's request for documents is out.
+  first.service.waitFor('documents');
+  const step = first.search.step(WHOLE, NEVER_ABORTED);
+  // Another object adopts another manifest, embeds everything and removes what is not of its space.
+  const other = new ScriptedService(SECOND_MANIFEST);
+  const second = openSemanticSearch({ index, service: other, texts: first.texts, dependencies: { clock: first.clock, graph: { clock: STOPPED } } });
+  await stepsToTheEnd(second, WHOLE);
+  assert.deepEqual(vectorsBySpace(index), new Map([[SECOND_SPACE.id, 5]]));
+  // The request is answered now, under the first object's own identity.
+  first.service.answer();
+  assert.deepEqual(await step, IDLE);
+  assert.deepEqual(first.search.status().hold, { kind: 'superseded', space: SECOND_SPACE.id });
+  assert.deepEqual(vectorsBySpace(index), new Map([[SECOND_SPACE.id, 5]]));
+  assert.equal(openVectors(index, FIRST_SPACE).counts(EVERYWHERE).withVector, 0);
+  first.search.close();
   second.close();
 }));
 

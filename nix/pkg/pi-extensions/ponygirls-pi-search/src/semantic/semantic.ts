@@ -12,7 +12,7 @@ import { VectorRefusal } from '../vectors/errors.ts';
 import { MIN_NEAREST, dropVectorSpace, openVectors, vectorSpaces, type ChunkRef, type ChunkVector, type VectorSpace, type Vectors } from '../vectors/vectors.ts';
 import { MAX_QUERY_UNITS, wordExpression } from '../word-tokens.ts';
 import { Adoptions } from './adoptions.ts';
-import { DocumentTexts, type TextSource } from './documents.ts';
+import { DocumentTexts, type TextSource, type UnavailableDocument } from './documents.ts';
 import { SemanticRefusal, type HoldReason, type SemanticRefusalReason } from './errors.ts';
 import { joinedByReciprocalRank, type JoinedHit, type LegHit } from './fusion.ts';
 import { BACKOFF_FIRST_MILLISECONDS, BACKOFF_MAX_MILLISECONDS, CHUNKS_PER_REQUEST, LEG_WINDOW, MISSING_PAGE_CHUNKS } from './settings.ts';
@@ -62,8 +62,8 @@ export interface StepReport {
   /** The chunks whose vectors this step made and did not store, because their document was replaced or removed
    *  meanwhile. */
   readonly superseded: number;
-  /** Whether the caller's signal, or the closing of this object, ended the step before its request did. Nothing
-   *  was changed then. */
+  /** Whether the caller's signal, or the closing of this object, ended the step: before it began, or before what
+   *  its request came to was kept. Nothing was changed then. */
   readonly cancelled: boolean;
   /** Whether a further step has something to do, at once or from `nextAttemptAt` on. */
   readonly more: boolean;
@@ -110,13 +110,14 @@ interface Bound {
 }
 
 interface PlannedChunk { readonly chunk: ChunkRef; readonly text: string }
-/** The chunks of one request, and how far the pass over the chunks without a vector has come with them. */
+/** The chunks of one request, and what the pass over the chunks without a vector found on its way to them. Nothing
+ *  of it is recorded before the step knows that it was not cancelled. */
 interface Planned {
   readonly chunks: readonly PlannedChunk[];
-  /** The last chunk the pass looked at; null where it looked at none. */
+  /** The documents that the pass found unavailable. */
+  readonly unavailable: readonly UnavailableDocument[];
+  /** The last chunk the pass has dealt with; null where it dealt with none. */
   readonly position: ChunkRef | null;
-  /** Whether the pass began in this step, at the first chunk without a vector. */
-  readonly began: boolean;
   /** Whether the pass came to the last chunk without a vector. */
   readonly ended: boolean;
 }
@@ -177,6 +178,9 @@ class IndexSemanticSearch implements SemanticSearch {
   readonly #dependencies: SemanticDependencies;
   readonly #adoptions: Adoptions;
   readonly #documents: DocumentTexts;
+  /** Aborted when this object begins to hold and when it is closed: every request of it that is out ends then,
+   *  and one that was not sent yet is never sent. */
+  readonly #halt = new AbortController();
   /** null until the service's manifest is learnt; then the same for the life of this object. */
   #bound: Bound | null = null;
   #hold: HoldReason | null = null;
@@ -186,10 +190,10 @@ class IndexSemanticSearch implements SemanticSearch {
   #failures = 0;
   #lastFailure: EmbeddingFailure | null = null;
   #notBefore: number | null = null;
-  /** How far the pass over the chunks without a vector has come: the next request is put together from the chunks
-   *  after it. null: the next pass begins at the first one. */
+  /** How far the pass over the chunks without a vector has come: the next step goes on after it. null: the next
+   *  pass begins at the first one. */
   #cursor: ChunkRef | null = null;
-  /** Whether the vectors of other spaces were removed, or there were none: it is looked at once. */
+  /** Whether the vectors of other spaces were removed, or there were none: it is done once. */
   #othersRemoved = false;
 
   constructor(parts: SemanticParts, store: Store) {
@@ -221,8 +225,9 @@ class IndexSemanticSearch implements SemanticSearch {
     // One request at a time: a second step would make a second one.
     if (this.#stepping) refuse({ kind: 'step-running' });
     const service = this.#service;
-    if (service === null || this.#hold !== null) return this.report(0, 0, false, false);
-    if (signal.aborted) return this.report(0, 0, true, true);
+    const idle = service === null || this.#hold !== null;
+    if (signal.aborted) return this.report(0, 0, true, !idle);
+    if (service === null || idle) return this.report(0, 0, false, false);
     this.#stepping = true;
     try {
       return await this.stepped(service, budget, signal);
@@ -242,6 +247,7 @@ class IndexSemanticSearch implements SemanticSearch {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#halt.abort();
     if (this.#bound !== null) this.#bound.graph.close();
   }
 
@@ -257,15 +263,31 @@ class IndexSemanticSearch implements SemanticSearch {
     return this.#notBefore !== null && this.#dependencies.clock.now() < this.#notBefore;
   }
 
+  /** The signal of a request to the service: the caller's, and this object's own, which ends the request when
+   *  the object begins to hold or is closed. */
+  private requestSignal(signal: AbortSignal): AbortSignal {
+    return AbortSignal.any([signal, this.#halt.signal]);
+  }
+
+  /** Whether the caller of a call has cancelled it, or the object was closed under it: nothing of the call is
+   *  kept then, whatever its request came to. */
+  private ended(signal: AbortSignal): boolean {
+    return signal.aborted || this.#closed;
+  }
+
+  private held(reason: HoldReason): void {
+    this.#hold = reason;
+    this.#halt.abort();
+  }
+
   /** The step: at most one request to the service, the manifest's or one of chunks; then the graph and the vectors
    *  of other spaces, which need no service. */
   private async stepped(service: EmbeddingService, budget: WorkBudget, signal: AbortSignal): Promise<StepReport> {
     const work = new Work(this.#dependencies.graph.clock, budget.milliseconds);
     let embedded = 0;
     let superseded = 0;
-    // Whether chunks may be left to embed. Only a pass that began and ended in this step and found none says no:
-    // a pass of several steps has not seen what was put behind it meanwhile.
-    let toEmbed = true;
+    // Whether the pass over the chunks without a vector came to its end and found none to embed.
+    let passEnded = false;
     if (this.#bound === null) {
       if (this.backingOff()) return this.report(0, 0, false, true);
       const learnt = await work.waiting(() => this.learnt(service, signal));
@@ -276,7 +298,10 @@ class IndexSemanticSearch implements SemanticSearch {
         const bound = this.#bound;
         const planned = this.planned(bound, work);
         if (planned.chunks.length === 0) {
-          toEmbed = !(planned.began && planned.ended);
+          // No request, so nothing can cancel what the pass found.
+          this.#documents.record(planned.unavailable);
+          this.#cursor = planned.ended ? null : planned.position;
+          passEnded = planned.ended;
         } else {
           const outcome = await work.waiting(() => this.requested(bound, planned, signal));
           if (outcome.kind === 'cancelled') return this.report(0, 0, true, true);
@@ -289,8 +314,7 @@ class IndexSemanticSearch implements SemanticSearch {
     if (bound === null) throw new Error('a step went on without an adopted manifest');
     const left = work.left();
     const lacking = left > 0 ? bound.graph.advance({ vectors: budget.vectors, milliseconds: left }) : this.graphLacks(bound);
-    // The adopted space lacks no chunk that can be embedded: the vectors of other spaces go now, and not before.
-    if (!toEmbed && !this.#othersRemoved) this.removeOtherSpaces(bound);
+    const toEmbed = !(passEnded && this.nothingToEmbed(bound));
     return this.report(embedded, superseded, false, this.#hold === null && (toEmbed || lacking > 0));
   }
 
@@ -298,11 +322,16 @@ class IndexSemanticSearch implements SemanticSearch {
   private async learnt(service: EmbeddingService, signal: AbortSignal): Promise<'adopted' | 'failed' | 'cancelled'> {
     let embedder: BoundEmbedder;
     try {
-      embedder = service.bound(await service.current(signal));
+      const manifest = await service.current(this.requestSignal(signal));
+      // The answer may have come when the call was cancelled already: nothing is adopted then.
+      if (this.ended(signal)) return 'cancelled';
+      embedder = service.bound(manifest);
     } catch (error) {
-      return this.requestFailed(error);
+      if (!(error instanceof EmbeddingError)) throw error;
+      if (this.ended(signal) || error.reason.kind === 'cancelled') return 'cancelled';
+      this.requestFailed(error.reason);
+      return 'failed';
     }
-    if (this.#closed) return 'cancelled';
     const manifest = embedder.manifest;
     const space: VectorSpace = { id: manifestId(manifest), dimensions: manifest.space.dimensions };
     const vectors = openVectors(this.#index, space);
@@ -314,16 +343,11 @@ class IndexSemanticSearch implements SemanticSearch {
     return 'adopted';
   }
 
-  /** What the failure of a request of the background means: the caller cancelled, or the request failed and the
-   *  next one waits. Anything that is no failure of the embedding client is a broken invariant and is thrown. */
-  private requestFailed(error: unknown): 'failed' | 'cancelled' {
-    if (!(error instanceof EmbeddingError)) throw error;
-    const failure = error.reason;
-    if (failure.kind === 'cancelled') return 'cancelled';
+  /** A request of the background failed: the failure is kept for the status, and the next request waits. */
+  private requestFailed(failure: EmbeddingFailure): void {
     this.#failures += 1;
     this.#lastFailure = failure;
     this.#notBefore = this.#dependencies.clock.now() + Math.min(BACKOFF_MAX_MILLISECONDS, BACKOFF_FIRST_MILLISECONDS * BACKOFF_GROWTH ** (this.#failures - 1));
-    return 'failed';
   }
 
   private requestSucceeded(): void {
@@ -337,27 +361,30 @@ class IndexSemanticSearch implements SemanticSearch {
     if (this.#hold !== null) return true;
     const last = this.#adoptions.last();
     if (last !== null && last.space === bound.adoption.space.id) return false;
-    this.#hold = { kind: 'superseded', space: last === null ? null : last.space };
+    this.held({ kind: 'superseded', space: last === null ? null : last.space });
     return true;
   }
 
   /** The chunks of the next request: the first ones after the pass's place that have no vector and whose text is
-   *  available, in the order of the store. Chunks of unavailable documents are passed over. */
+   *  available, in the order of the store. Chunks of unavailable documents are passed over. The pass reads the
+   *  store a page at a time and asks the source a document at a time, and begins neither once the budget is spent:
+   *  the next step goes on where this one stopped. It records nothing. */
   private planned(bound: Bound, work: Work): Planned {
-    const began = this.#cursor === null;
     const chunks: PlannedChunk[] = [];
+    const unavailable = new Map<string, UnavailableDocument>();
     let position = this.#cursor;
     let ended = false;
-    pass: for (;;) {
+    pass: while (work.left() > 0) {
       const page = position === null ? bound.vectors.missing(MISSING_PAGE_CHUNKS) : bound.vectors.missingAfter(position, MISSING_PAGE_CHUNKS);
       for (const chunk of page) {
-        // Asking the source for a text and cutting it is the work that takes time: none is begun without budget.
-        const atHand = this.#documents.knownUnavailable(chunk) || this.#documents.atHand(chunk);
-        if (!atHand && work.left() <= 0) break pass;
-        const text = this.#documents.textOf(chunk);
+        const passedOver = this.#documents.knownUnavailable(chunk) || unavailable.get(chunk.key)?.digest === chunk.digest;
+        if (!passedOver) {
+          if (!this.#documents.atHand(chunk) && work.left() <= 0) break pass;
+          const read = this.#documents.read(chunk);
+          if (read.kind === 'text') chunks.push({ chunk, text: read.text });
+          else unavailable.set(chunk.key, { key: chunk.key, digest: chunk.digest, reason: read.reason });
+        }
         position = chunk;
-        if (text === null) continue;
-        chunks.push({ chunk, text });
         if (chunks.length === CHUNKS_PER_REQUEST) break pass;
       }
       if (page.length < MISSING_PAGE_CHUNKS) {
@@ -365,43 +392,59 @@ class IndexSemanticSearch implements SemanticSearch {
         break;
       }
     }
-    if (ended && chunks.length === 0) this.#cursor = null;
-    return { chunks, position, began, ended };
+    return { chunks, unavailable: [...unavailable.values()], position, ended };
   }
 
-  /** The one request of chunks of a step, and the storing of its vectors. */
+  /** The one request of chunks of a step, and the storing of its vectors. One request holds as many of the chunks
+   *  as the client's configuration lets it: the rest stays for the next step. */
   private async requested(bound: Bound, planned: Planned, signal: AbortSignal): Promise<RequestOutcome> {
     let made: Float32Array[];
     try {
-      made = await bound.embedder.documents(planned.chunks.map((chunk) => chunk.text), signal);
+      made = await bound.embedder.documentsInOneRequest(planned.chunks.map((chunk) => chunk.text), this.requestSignal(signal));
     } catch (error) {
-      if (error instanceof EmbeddingError && error.reason.kind === 'input' && error.reason.index !== null) {
+      if (!(error instanceof EmbeddingError)) throw error;
+      if (this.ended(signal)) return { kind: 'cancelled' };
+      // The request was ended because this object began to hold while it was out.
+      if (this.#hold !== null) return { kind: 'held' };
+      const failure = error.reason;
+      if (failure.kind === 'cancelled') return { kind: 'cancelled' };
+      this.#documents.record(planned.unavailable);
+      if (failure.kind === 'input' && failure.index !== null) {
         // The client refuses this text before it sends anything: no later request can hold it either.
-        const refused = planned.chunks[error.reason.index];
+        const refused = planned.chunks[failure.index];
         if (refused === undefined) throw new Error('the embedding client refused a text that it was not given');
-        this.#documents.markUnavailable(refused.chunk, 'refused');
+        this.#documents.record([{ key: refused.chunk.key, digest: refused.chunk.digest, reason: 'refused' }]);
         return { kind: 'refused' };
       }
-      if (error instanceof EmbeddingError && error.reason.kind === 'stamp') {
+      if (failure.kind === 'stamp') {
         // The service answers under another identity than the adopted one.
-        this.#hold = { kind: 'another-identity', stamp: error.reason.stamp };
+        this.held({ kind: 'another-identity', stamp: failure.stamp });
         return { kind: 'held' };
       }
-      return { kind: this.requestFailed(error) };
+      this.requestFailed(failure);
+      return { kind: 'failed' };
     }
-    if (this.#closed) return { kind: 'cancelled' };
+    if (this.ended(signal)) return { kind: 'cancelled' };
     // A search held this object while the request was out: it replaces nothing any more.
     if (this.#hold !== null) return { kind: 'held' };
-    if (made.length !== planned.chunks.length) throw new Error('the bound embedder gave another number of vectors than it was given texts');
-    const stored = this.stored(bound, planned.chunks.map(({ chunk }, at) => ({ chunk, vector: made[at] as Float32Array })));
+    const sent = planned.chunks.slice(0, made.length);
+    if (made.length < 1 || sent.length !== made.length) throw new Error('the bound embedder gave no vector, or more vectors than it was given texts');
+    const stored = this.stored(bound, sent.map(({ chunk }, at) => ({ chunk, vector: made[at] as Float32Array })));
+    if (stored === null) return { kind: 'held' };
+    this.#documents.record(planned.unavailable);
     this.requestSucceeded();
-    this.#cursor = planned.ended ? null : planned.position;
+    // Where one request did not hold every chunk, the pass goes on after the last one it held. A pass that came
+    // to the last chunk is over: the next one begins at the first chunk, and sees what was put meanwhile.
+    const last = sent.at(-1);
+    if (last !== undefined && sent.length < planned.chunks.length) this.#cursor = last.chunk;
+    else this.#cursor = planned.ended ? null : planned.position;
     return { kind: 'stored', ...stored };
   }
 
   /** Stores the vectors, those of one document at a time: a document that was replaced or removed while its text
-   *  was embedded loses its own vectors and no others. */
-  private stored(bound: Bound, vectors: readonly ChunkVector[]): { readonly embedded: number; readonly superseded: number } {
+   *  was embedded loses its own vectors and no others. null, and nothing stored, where the index has adopted
+   *  another manifest while the request was out: that is looked at in the transaction that stores. */
+  private stored(bound: Bound, vectors: readonly ChunkVector[]): { readonly embedded: number; readonly superseded: number } | null {
     const documents: ChunkVector[][] = [];
     for (const vector of vectors) {
       const last = documents.at(-1);
@@ -409,9 +452,10 @@ class IndexSemanticSearch implements SemanticSearch {
       if (last !== undefined && first !== undefined && first.chunk.key === vector.chunk.key && first.chunk.digest === vector.chunk.digest) last.push(vector);
       else documents.push([vector]);
     }
-    let embedded = 0;
-    let superseded = 0;
-    this.#index.transaction(() => {
+    return this.#index.transaction(() => {
+      if (this.supersededNow(bound)) return null;
+      let embedded = 0;
+      let superseded = 0;
       for (const ofDocument of documents) {
         try {
           bound.vectors.put(ofDocument);
@@ -421,19 +465,26 @@ class IndexSemanticSearch implements SemanticSearch {
           superseded += ofDocument.length;
         }
       }
+      return { embedded, superseded };
     });
-    return { embedded, superseded };
   }
 
-  /** Removes the vectors of every other space. Nothing is removed by an object that the index has superseded:
-   *  that is looked at inside the transaction that removes, so that no other object adopts in between. */
-  private removeOtherSpaces(bound: Bound): void {
-    this.#index.transaction(() => {
-      if (this.supersededNow(bound)) return;
-      for (const other of vectorSpaces(this.#index)) {
-        if (other.space.id !== bound.adoption.space.id) dropVectorSpace(this.#index, other.space.id);
+  /** Whether, in one state of the store, every chunk without a vector in the adopted space belongs to a document
+   *  that is unavailable. Where that is so, the vectors of every other space are removed in the same transaction,
+   *  once: the adopted space lacks no chunk that can be embedded, and nothing was put between the look and the
+   *  removal. An object that the index has superseded removes nothing. */
+  private nothingToEmbed(bound: Bound): boolean {
+    return this.#index.transaction(() => {
+      if (this.supersededNow(bound)) return true;
+      const all = bound.vectors.counts(EVERYWHERE);
+      if (all.chunks - all.withVector !== this.unavailableChunks(bound)) return false;
+      if (!this.#othersRemoved) {
+        for (const other of vectorSpaces(this.#index)) {
+          if (other.space.id !== bound.adoption.space.id) dropVectorSpace(this.#index, other.space.id);
+        }
+        this.#othersRemoved = true;
       }
-      this.#othersRemoved = true;
+      return true;
     });
   }
 
@@ -472,13 +523,13 @@ class IndexSemanticSearch implements SemanticSearch {
     // The word leg says what it refuses of a query before the query is sent anywhere.
     if (mode === 'hybrid') this.wordLeg(() => wordExpression(query));
     const direction = await this.queryVector(bound, query, signal);
-    this.requireOpen();
     return this.#store.reading(() => {
       // A step may have held this object while the query was out, and another object may have adopted.
       this.refuseHeld(bound);
       const words = mode === 'hybrid' ? this.wordLeg(() => this.#index.words(query, scope, { limit: LEG_WINDOW, offset: FIRST_PAGE_OFFSET }).hits) : null;
       const counts = bound.vectors.counts(scope);
-      const nearest = bound.graph.nearest(direction, LEG_WINDOW, scope);
+      // Only vectors that the graph holds are ranked, also in a scope of few keys: the rest is counted.
+      const nearest = bound.graph.nearestHeld(direction, LEG_WINDOW, scope);
       const byVectors: JoinedHit[] = nearest.hits.map((hit) => ({ key: hit.chunk.key, start: hit.chunk.start, length: hit.chunk.length, score: hit.score }));
       const vectorLeg: readonly LegHit[] = byVectors;
       const ranked = words === null ? byVectors : joinedByReciprocalRank([words, vectorLeg]).slice(0, LEG_WINDOW);
@@ -495,20 +546,29 @@ class IndexSemanticSearch implements SemanticSearch {
     if (this.supersededNow(bound) && this.#hold !== null) refuse({ kind: 'held', hold: this.#hold });
   }
 
-  /** The query as a vector of the adopted space: one request, whatever the background waits for. */
+  /** The query as a vector of the adopted space: one request, whatever the background waits for. A call that was
+   *  cancelled, or whose object was closed, ends so whatever its request came to, and changes nothing. */
   private async queryVector(bound: Bound, query: string, signal: AbortSignal): Promise<Float32Array> {
+    let vector: Float32Array;
     try {
-      return await bound.embedder.query(query, signal);
+      vector = await bound.embedder.query(query, this.requestSignal(signal));
     } catch (error) {
       if (!(error instanceof EmbeddingError)) throw error;
+      if (signal.aborted) return refuse({ kind: 'cancelled' });
+      this.requireOpen();
+      // The request was ended because this object began to hold while it was out.
+      if (this.#hold !== null) return refuse({ kind: 'held', hold: this.#hold });
       const failure = error.reason;
       if (failure.kind === 'cancelled') return refuse({ kind: 'cancelled' });
       if (failure.kind === 'stamp') {
-        this.#hold = { kind: 'another-identity', stamp: failure.stamp };
-        return refuse({ kind: 'held', hold: this.#hold });
+        this.held({ kind: 'another-identity', stamp: failure.stamp });
+        return refuse({ kind: 'held', hold: { kind: 'another-identity', stamp: failure.stamp } });
       }
       return refuse({ kind: 'embedding-failed', failure });
     }
+    if (signal.aborted) return refuse({ kind: 'cancelled' });
+    this.requireOpen();
+    return vector;
   }
 
   /** Runs a part of the word leg; what the word search refuses is the refusal of the hybrid search. */
