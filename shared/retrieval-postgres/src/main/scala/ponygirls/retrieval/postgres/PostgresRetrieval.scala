@@ -98,16 +98,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   def initialize(c: Connection): Unit = {
     transaction(c)
     if(controlsIndexing) IndexingPreferenceSql.initialize(c)
-    exec(c,"SELECT pg_advisory_xact_lock(71393722)")
-    exec(c,"CREATE EXTENSION IF NOT EXISTS vector")
-    exec(c,"CREATE TABLE IF NOT EXISTS pony_retrieval_migrations(version integer PRIMARY KEY,digest text NOT NULL)")
-    Schema.migrations.foreach { (version,ddl) =>
-      val digest=RetrievalChecks.hash(ddl)
-      one(c,"SELECT digest FROM pony_retrieval_migrations WHERE version=?",version)(_.getString(1)) match {
-        case Some(value) => RetrievalChecks(value==digest,"config","retrieval migration checksum mismatch")
-        case None => Using.resource(c.createStatement())(_.execute(ddl)); exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,digest)
-      }
-    }
+    Schema.migrate(c)
     profile.foreach { p =>
       exec(c,"INSERT INTO pony_retrieval_profiles(namespace,id,space,descriptor,policy) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",ns,p.id,p.space.id,p.space.json.noSpaces,bytes(p.policy))
       RetrievalChecks(one(c,"SELECT space=? AND descriptor=? AND policy=? FROM pony_retrieval_profiles WHERE namespace=? AND id=?",p.space.id,p.space.json.noSpaces,bytes(p.policy),ns,p.id)(_.getBoolean(1)).contains(true),"config","immutable retrieval profile mismatch")
@@ -486,6 +477,23 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     }
   }
 }
+object PostgresRetrieval {
+  /** The adapter's schema on `c`, without an index and without a profile: the statements [[PostgresRetrieval.initialize]]
+    * brings the tables up to date with, and no other mechanism. Under the adapter's advisory lock, which lasts until the
+    * transaction ends, it applies each migration that the ledger `pony_retrieval_migrations` does not hold, in their
+    * order; a migration the ledger holds with another checksum is `config`. Afterwards every table of the adapter
+    * exists, so [[PostgresManifestLedger]] can be read and written before an index is constructed; an `initialize` in
+    * the same transaction or a later one finds the migrations applied and adds what belongs to its index (the
+    * preferences' table of an account-controlled index, the profile's row and its vector index).
+    *
+    * `c` is the caller's transaction (`config` in autocommit). `initialize` of an account-controlled index takes the
+    * preferences' lock before the adapter's: a caller that will initialize such an index in this transaction calls
+    * `IndexingPreferenceSql.initialize` before this, so that every transaction takes the two locks in one order. */
+  def migrate(c: Connection): Unit = {
+    RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
+    Schema.migrate(c)
+  }
+}
 
 /** The reads of the index on `c`: each call is the method of the same name on `c`. Under read committed each statement
   * reads the state at its own start; the calls of a claim lock the rows they read until the transaction ends, so they
@@ -540,5 +548,24 @@ ALTER TABLE pony_retrieval_generations ADD COLUMN owner_keys text[] NOT NULL DEF
 ALTER TABLE pony_retrieval_jobs ADD COLUMN preference_epoch bigint;
 CREATE TABLE pony_retrieval_parked_chunks(namespace text NOT NULL,source_id text NOT NULL,ordinal integer NOT NULL,chunk_id text NOT NULL,body bytea NOT NULL,provenance bytea NOT NULL,token_text text NOT NULL,PRIMARY KEY(namespace,source_id,ordinal),FOREIGN KEY(namespace,source_id) REFERENCES pony_retrieval_sources(namespace,id));
 """
-  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3)
+  /** The manifests the index of a namespace was built with, a row for each adoption ([[PostgresManifestLedger]]). */
+  val v4 = """
+CREATE TABLE pony_retrieval_manifests(namespace text NOT NULL,ordinal bigint NOT NULL,id text NOT NULL,document text NOT NULL,source text NOT NULL,adopted_at timestamptz NOT NULL,PRIMARY KEY(namespace,ordinal));
+"""
+  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4)
+  /** Brings the adapter's tables up to date on `c`, a transaction of the caller: one advisory lock until the
+    * transaction ends, one ledger of checksummed migrations. */
+  def migrate(c: Connection): Unit = {
+    import Jdbc.*
+    exec(c,"SELECT pg_advisory_xact_lock(71393722)")
+    exec(c,"CREATE EXTENSION IF NOT EXISTS vector")
+    exec(c,"CREATE TABLE IF NOT EXISTS pony_retrieval_migrations(version integer PRIMARY KEY,digest text NOT NULL)")
+    migrations.foreach { (version,ddl) =>
+      val digest=RetrievalChecks.hash(ddl)
+      one(c,"SELECT digest FROM pony_retrieval_migrations WHERE version=?",version)(_.getString(1)) match {
+        case Some(value) => RetrievalChecks(value==digest,"config","retrieval migration checksum mismatch")
+        case None => Using.resource(c.createStatement())(_.execute(ddl)); exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,digest)
+      }
+    }
+  }
 }
