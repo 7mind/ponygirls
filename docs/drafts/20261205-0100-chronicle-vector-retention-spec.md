@@ -329,8 +329,8 @@ deployment would then remove that source's existing parts at once, unpaced, in a
 *Tests:* `StorageMaintenanceContract` (`StorageMaintenanceTest.scala:233`), the case "the worker's retirement
 completes its own source's alone" extended: after `worker.once` the job's `acceptedParts(job, Embedding)` is 0 and its
 `acceptedParts(job, Annotation)` is unchanged; an ended run of another job, of the same source or of another, keeps
-its parts until the maintenance's `retire`. `StoreFailureContract`: the kept state of a Complete job is `(1,0)`, not `(1,2)`
-(`StoreFailureTest.scala:275`, `:406`).
+its parts until the maintenance's `retire`. `StoreFailureContract`: the kept state of a Complete job is `(1,0)`,
+not `(1,2)` (`StoreFailureTest.scala:275`, `:406`).
 
 **E1.R6. The maintenance removes every ended run's parts, a bounded amount a pass.** `PostgresMaintenance.retire`
 (`PostgresMaintenance.scala:63-66`) runs, after its three existing parts, at most `statementsPerPass` statements of
