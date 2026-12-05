@@ -197,20 +197,20 @@ final class ClearUnservedVectorsTest extends munit.FunSuite {
     def of(found: Ruled): List[Stored] = f.chunks(found.generation).filter(row => found.ordinals.contains(row.ordinal))
     val held=classes.filter(_.held).flatMap(of).map(_.id).toSet
     val expected=classes.filterNot(_.held).flatMap(of).map(_.id).toSet
-    assertEquals((held.size,expected.size),(58,67))
+    assertEquals((held.size,expected.size),(60,67))
     // What a view of each published generation reads, and each one's own chunks, say the same.
     assertEquals(f.db.transaction(publishedPieces),held)
     assertEquals(f.db.transaction(clearable).map(_.id).toSet,expected)
     val before=f.chunks
     // The three sources' first generations, which nothing publishes now, have their search rows: nine chunks.
     val preflight=psql(f.config)
-    assertEquals((preflight.exit,counts.map(preflight.value)),(0,List(before.size,9,f.chunks(staged).size,0,67,58,0).map(_.toString)),preflight.all)
+    assertEquals((preflight.exit,counts.map(preflight.value)),(0,List(before.size,9,f.chunks(staged).size,0,67,60,0).map(_.toString)),preflight.all)
     val ran=applied(f.config)
     assertEquals((ran.last,ran.value("UNSERVED.cleared"),ran.value("UNSERVED.passed_over")),("UNSERVED.result|cleared","67","0"),ran.all)
     assertEquals(f.chunks,before.map(row => if(expected(row.id)) row.unserved else row))
     classes.foreach(found => assert(of(found).forall(_.vector.nonEmpty==found.held),found.what))
     val after=psql(f.config)
-    assertEquals((after.exit,counts.drop(3).map(after.value)),(0,List("67","0","58","0")),after.all)
+    assertEquals((after.exit,counts.drop(3).map(after.value)),(0,List("67","0","60","0")),after.all)
     assertEquals(f.broken,Nil)
   }}
   test("E2.R18: the first state of the review: chunks of a replaced generation, their search rows gone, that another source's published generation holds through an open piece segment are not counted as to clear, and are counted as held without a search row; an apply clears the generation's other chunks and none of them") { archive { f =>

@@ -43,17 +43,17 @@ object PassageStorage {
     * parameter, after the parameters of `todo`.
     *
     * The rule of every erasure (E2.R18): on the statement's snapshot, nothing of a chunk is changed while its
-    * generation is staged, or while a source's published generation holds it. `holding` are the ordinals [lo, hi) of
-    * the unit's generation that published generations hold, read once a statement as a reader reaches a piece: from
-    * the sources' `published` pointers to their generations, then to the piece segments of each one's lineage that are
-    * valid at its version and name the unit's generation as their origin (found through ch_lineage_segments (origin,
-    * ...)), and to each one's own chunks (every ordinal an integer can be, where a `published` names the unit's
-    * generation). Nothing is assumed of the source that a generation, the origin of a segment or a published
-    * generation belongs to: `ch_sources.published` has no foreign key, and a segment names any two generations.
-    * `kept` are the chunks of `todo` that the rule holds back. The statement does not lock them, and they keep their
-    * search rows and their vectors. The server queues a retirement only for what a switch replaced, so `kept` is empty
-    * unless a retirement was queued for what it must not name: the unit erases nothing for that, and the call that ran
-    * it returns the retirement and the number (`Kept`).
+    * generation is staged, or while a source's published generation holds it: as its own chunk (a source's `published`
+    * names the unit's generation), or through a piece segment of its lineage. `holding` are the ordinals [lo, hi) of
+    * the unit's generation that published generations hold through segments, read once a statement as a reader reaches
+    * a piece: from the sources' `published` pointers to their generations, then to the piece segments of each one's
+    * lineage that are valid at its version and name the unit's generation as their origin (found through
+    * ch_lineage_segments (origin, ...)). Nothing is assumed of the source that a generation, the origin of a segment or
+    * a published generation belongs to: `ch_sources.published` has no foreign key, and a segment names any two
+    * generations. `kept` are the chunks of `todo` that the rule holds back. The statement does not lock them, and they
+    * keep their search rows and their vectors. The server queues a retirement only for what a switch replaced, so
+    * `kept` is empty unless a retirement was queued for what it must not name: the unit erases nothing for that, and
+    * the call that ran it returns the retirement and the number (`Kept`).
     *
     * `held` are the other chunks of `todo` that the statement could lock, `taken` the search rows of the held chunks
     * that it could lock, `free` the held chunks that then have no search row (theirs is taken, or they had none). The
@@ -66,9 +66,9 @@ object PassageStorage {
     * neither is not in `todo`, and is neither locked nor written. */
   private val unserve = """holding AS MATERIALIZED(SELECT m.lo,m.hi FROM ch_sources s JOIN ch_generations p ON p.id=s.published
         JOIN ch_lineage_segments m ON m.lineage=p.lineage AND m.kind='piece' AND m.since<=p.lineage_version AND (m.until IS NULL OR m.until>p.lineage_version)
-      WHERE m.origin=?
-      UNION ALL SELECT -2147483648,2147483648 FROM ch_sources s WHERE s.published=?),
+      WHERE m.origin=?),
     kept AS MATERIALIZED(SELECT t.id FROM todo t WHERE EXISTS(SELECT 1 FROM ch_staged_generations st WHERE st.generation=?)
+      OR EXISTS(SELECT 1 FROM ch_sources s WHERE s.published=?)
       OR EXISTS(SELECT 1 FROM holding h WHERE t.ordinal>=h.lo AND t.ordinal<h.hi)),
     held AS MATERIALIZED(SELECT ch.id FROM ch_chunks ch JOIN todo t ON t.id=ch.id WHERE NOT EXISTS(SELECT 1 FROM kept k WHERE k.id=ch.id) FOR NO KEY UPDATE OF ch SKIP LOCKED),
     taken AS MATERIALIZED(SELECT s.id FROM ch_search_chunks s JOIN held h ON h.id=s.id FOR UPDATE OF s SKIP LOCKED),
