@@ -29,8 +29,8 @@ class NearestTest extends FunSuite {
   }
   private def index(ids: String*): Scripted = new Scripted(ids.toVector.map(hit(_, 1L)), ids.length.toLong, Vector(0L))
   private def text(query: String): SearchText = FindPlan.of(query, Parser.parseUnified(query)).texts.head
-  private val every: Vector[ItemKey] => Vector[ContextVerdict] = _.map(_ => ContextVerdict.Passes)
-  private def read(index: RetrievalReads, bounds: FindBounds, verdicts: Vector[ItemKey] => Vector[ContextVerdict] = every): NearestSet =
+  private val every: Vector[PublishedRevision] => Vector[ContextVerdict] = _.map(_ => ContextVerdict.Passes)
+  private def read(index: RetrievalReads, bounds: FindBounds, verdicts: Vector[PublishedRevision] => Vector[ContextVerdict] = every): NearestSet =
     Nearest.read(index, text("rollback"), vector, includeArchived = false, now, bounds, verdicts)
   private def keys(set: NearestSet): Vector[String] = set.members.map(_.key.qualified)
   private def offsets(index: Scripted): Vector[Int] = index.asked.map(_._1.offset)
@@ -49,7 +49,7 @@ class NearestTest extends FunSuite {
   test("N1: records that fail the context take no place, and the reading goes on for the ones that pass") {
     val seven = index("p:a", "p:b", "p:c", "p:d", "p:e", "p:f", "p:g")
     var askedOf = Vector.empty[Vector[ItemKey]]
-    val set = read(seven, FindBounds(3, 2), keys => { askedOf :+= keys; keys.map(key => if (Set("b", "c", "d")(key.item)) ContextVerdict.Fails else ContextVerdict.Passes) })
+    val set = read(seven, FindBounds(3, 2), entries => { askedOf :+= entries.map(_.key); entries.map(entry => if (Set("b", "c", "d")(entry.key.item)) ContextVerdict.Fails else ContextVerdict.Passes) })
     assertEquals(keys(set), Vector("p:a", "p:e", "p:f"))
     assertEquals(set.members.map(_.rank), Vector(1, 2, 3))
     assertEquals(offsets(seven), Vector(0, 2, 4))
@@ -74,7 +74,7 @@ class NearestTest extends FunSuite {
   test("N1: a record the index repeats is taken once and asked about once") {
     val repeated = index("p:a", "p:b", "p:a", "p:c", "p:b", "p:d")
     var askedOf = Vector.empty[ItemKey]
-    val set = read(repeated, FindBounds(4, 2), keys => { askedOf ++= keys; every(keys) })
+    val set = read(repeated, FindBounds(4, 2), entries => { askedOf ++= entries.map(_.key); every(entries) })
     assertEquals(keys(set), Vector("p:a", "p:b", "p:c", "p:d"))
     assertEquals(set.members.map(_.rank), Vector(1, 2, 3, 4))
     assertEquals(askedOf.map(_.item), Vector("a", "b", "c", "d"))
@@ -98,24 +98,50 @@ class NearestTest extends FunSuite {
     Nearest.read(unfiltered, text("deploy OR archived:all"), vector, includeArchived = false, now, FindBounds(2, 2), every)
     assertEquals(unfiltered.asked.map(sent => (sent._1.filters, sent._1.includeArchived, sent._1.text)), Vector((Vector.empty, false, "deploy")))
   }
-  test("N1: a member's revision is the one its publication was built from") {
-    val scripted = new Scripted(Vector(hit("p:a", 3L), hit("a%3Ab:%252F", 12L)), 2L, Vector(0L))
-    assertEquals(read(scripted, FindBounds(3, 2)).members.map(member => (member.key, member.revision)), Vector((ItemKey("p", "a"), 3L), (ItemKey("a:b", "%2F"), 12L)))
+  test("N1: a member's revision is the one its publication was built from, and the store is asked about that revision") {
+    val scripted = new Scripted(Vector(hit("p:a", 3L), hit("a%3Ab:%252F", 12L), hit("p:last", 2147483647L)), 3L, Vector(0L))
+    var askedOf = Vector.empty[PublishedRevision]
+    val set = read(scripted, FindBounds(3, 3), entries => { askedOf ++= entries; every(entries) })
+    assertEquals(set.members.map(member => (member.key, member.revision)), Vector((ItemKey("p", "a"), 3L), (ItemKey("a:b", "%2F"), 12L), (ItemKey("p", "last"), 2147483647L)))
+    assertEquals(askedOf, Vector(PublishedRevision(ItemKey("p", "a"), 3L), PublishedRevision(ItemKey("a:b", "%2F"), 12L), PublishedRevision(ItemKey("p", "last"), 2147483647L)))
   }
+  /** A store that holds these current revisions and whose every record passes the context. */
+  private def holding(current: (String, Long)*): Vector[PublishedRevision] => Vector[ContextVerdict] =
+    _.map(entry => if (current.exists((item, revision) => item == entry.key.item && revision >= entry.revision)) ContextVerdict.Passes else ContextVerdict.Absent)
   test("N1: a hit whose key no current item has fails the answer") {
     val scripted = index("p:a", "p:gone", "p:c")
-    identity(read(scripted, FindBounds(3, 3), keys => keys.map(key => if (key.item == "gone") ContextVerdict.Absent else ContextVerdict.Passes)))
-    identity(read(index("p:a", "p:b", "p:gone"), FindBounds(1, 3), keys => keys.map(key => if (key.item == "gone") ContextVerdict.Absent else ContextVerdict.Passes)))
+    identity(read(scripted, FindBounds(3, 3), holding("a" -> 1L, "c" -> 1L)))
+    identity(read(index("p:a", "p:b", "p:gone"), FindBounds(1, 3), holding("a" -> 1L, "b" -> 1L)))
+  }
+  test("N1: a hit whose revision is above the item's current one fails the answer, one of an earlier revision does not") {
+    val published = new Scripted(Vector(hit("p:a", 1L), hit("p:b", 2L)), 2L, Vector(0L))
+    assertEquals(keys(read(published, FindBounds(3, 3), holding("a" -> 4L, "b" -> 2L))), Vector("p:a", "p:b"))
+    identity(read(published, FindBounds(3, 3), holding("a" -> 4L, "b" -> 1L)))
+  }
+  test("N1: a version whose revision is 0 or above 2147483647 is a malformed identity, and the store is not asked about it") {
+    for (version <- Vector("0/" + policy, "2147483648/" + policy, "9223372036854775807/" + policy, "9223372036854775808/" + policy)) {
+      var askedOf = 0
+      identity(read(new Scripted(Vector(hit("p:a", 1L).copy(version = version)), 1L, Vector(0L)), FindBounds(3, 3), entries => { askedOf += 1; every(entries) }))
+      assertEquals(askedOf, 0, version)
+    }
+  }
+  test("N1: the whole window is read for a record on its last page, and no page is asked for at its end") {
+    val window = (0 until 1000).toVector.map(n => hit(f"p:r$n%04d", 1L))
+    val scripted = new Scripted(window, 1000L, Vector(0L))
+    val set = Nearest.read(scripted, text("rollback"), vector, includeArchived = false, now, FindBounds.Production,
+      _.map(entry => if (entry.key.item == "r0950") ContextVerdict.Passes else ContextVerdict.Fails))
+    assertEquals(set.members.map(member => (member.key.item, member.rank)), Vector(("r0950", 1)))
+    assertEquals(offsets(scripted), (0 until 1000 by 100).toVector)
   }
   test("N1: a hit whose id is no qualified key or whose version names no revision fails the answer") {
     identity(read(index("p:a", "no-colon"), FindBounds(3, 3)))
     identity(read(index("p:a:b"), FindBounds(3, 3)))
     identity(read(new Scripted(Vector(hit("p:a", 1L).copy(version = "x/" + policy)), 1L, Vector(0L)), FindBounds(3, 3)))
-    identity(read(new Scripted(Vector(hit("p:a", 1L).copy(version = "0/" + policy)), 1L, Vector(0L)), FindBounds(3, 3)))
     identity(read(new Scripted(Vector(hit("p:a", 1L).copy(version = "3")), 1L, Vector(0L)), FindBounds(3, 3)))
   }
   test("N1: a callback that answers another number of verdicts than keys is refused") {
     intercept[IllegalArgumentException](read(index("p:a", "p:b"), FindBounds(3, 3), _ => Vector(ContextVerdict.Passes)))
+    intercept[IllegalArgumentException](read(index("p:a", "p:b"), FindBounds(3, 3), _ => Vector.empty))
     intercept[IllegalArgumentException](read(index("p:a"), FindBounds(3, 3), _ => Vector(ContextVerdict.Passes, ContextVerdict.Fails)))
   }
 }

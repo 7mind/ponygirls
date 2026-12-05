@@ -672,6 +672,11 @@ where it is sent to `analyze` today, so that an invalid one is not applied **[C 
 change: the change is announced and the reader applies it. A column-ordered list behaves as today **[C
 `haystack/web/src/Browse.tsx`: an untouched first page reloads in place]**. An automatic reload of a hybrid query would
 call the embedding endpoint at every change of any record and reorder the list under the reader.
+What is announced (ruled on 2026-12-05 on a question of H2): a change of a record; and a resynchronisation of the
+live connection only when changes can have been missed, that is when the connection was not live at some time after it
+had been live since the answer arrived. A replacement of a connection that stayed live, and the connection's first
+establishment after the page's load, announce nothing: in Chromium such a replacement follows a change of the
+network estimate, in a headless run about 0.7 s after every load.
 
 **R43 (editing the query).** In every query the unified language accepts, the directive is exactly the one top-level
 term that matches `mode:(lexical|semantic|hybrid)` without case, and no such term is anything else. Terms are
