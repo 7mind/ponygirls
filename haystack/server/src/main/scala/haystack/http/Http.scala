@@ -24,7 +24,7 @@ import java.nio.file.{Files,Path}
 
 /** Transport owns credentials and bounded decoding only. All mutation and
   * search semantics live in the application/repository shared with MCP. */
-final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option[Path],retrieval:haystack.retrieval.HaystackRetrieval,accounts:AccountService) {
+final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option[Path],retrieval:haystack.retrieval.HaystackRetrieval,accounts:AccountService,models:Option[haystack.ServingModels]) {
   private val limiter=new RateLimiter
   private val finder=new FindService(service.find,retrieval.modes,retrieval.embedding,haystack.query.FindBounds.Production,IO.realTimeInstant)
   /** The principal a route authenticated for the response it returns. The access log labels its row with it and looks
@@ -143,8 +143,31 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     clientAddress=clientAddress,admitted=a=>limiter.check(AccountService.principal(a.authority),getAuth().config.rateLimit),
     delivered=(response,a)=>response.withAttribute(authenticatedPrincipal,AccountService.principal(a.authority)),bodyTimeout=Http.BodyTimeout,
     retryAfterOn503=true))
+  /** The answer to a refusal of the models' plane, in Haystack's own codes: a path or a method the plane does not
+    * have is no operation of this server; a query string is what every route refuses (`version` refuses it first, at
+    * the admission); a store that failed and an answer that failed otherwise are both `unavailable`, as every failure
+    * that is no refusal is answered here (`failure`). The plane has told the log of the second. */
+  private def modelsRefused(code:String):Response[IO]=failure(code match {
+    case "not-found"=>Fault("not-found","unknown API operation")
+    case "invalid"=>Fault("bad-envelope","query parameters are not supported")
+    case "unavailable"|"internal"=>Fault("unavailable","models unavailable")
+  })
+  /** The shared plane of the dashboard's Models view (`/api/models/`), on a store that keeps the models' readings;
+    * without one the path is no operation of this server, and the routes answer it as any unknown one.
+    *
+    * Who reads: every signed-in user of the dashboard, and nobody else. The plane's own `authorized` admits whatever
+    * it is given, because it is given only what [[modelsRoute]] admitted. */
+  private val modelsPlane=models.map(_.plane(ponygirls.retrieval.ModelsPlaneSettings(authorized=_=>IO.unit,respond=json,refused=modelsRefused,report=line=>IO.println("haystack: "+line))))
+  /** A request under `/api/models/` as every handler of Haystack that waits takes its caller (`authed`): the
+    * admission first (the version, the host, no query, one credential, the rate limit), and before delivery the
+    * caller is checked again, so one revoked while the readings were read is `unauthorized` whatever was read. Between
+    * the two only a browser session passes: a bearer token is refused before the plane is asked, having read nothing
+    * of the readings, as the live socket serves a session only. */
+  private val modelsRoute:PartialFunction[Request[IO],IO[Response[IO]]]=modelsPlane.fold(PartialFunction.empty[Request[IO],IO[Response[IO]]]) { plane=>
+    { case r if plane.routes.isDefinedAt(r)=>handled(authed(r) { a=>if(a.cookie) plane.routes(r) else IO.raiseError(Fault("unauthorized","browser session required")) }) }
+  }
   def routes(ws:WebSocketBuilder2[IO]):HttpRoutes[IO]={
-    val core=HttpRoutes.of[IO](accountPlane.routes.orElse {
+    val core=HttpRoutes.of[IO](accountPlane.routes.orElse(modelsRoute).orElse {
     case GET -> Root / "api" / "versions" =>IO.pure(ok(api.VersionInfo.codecJson,Wire.versions))
     case GET -> Root / "api" / "v1" / "health" =>IO.pure(ok(api.Ack.codecJson,api.Ack(true)))
     case r @ POST -> Root / "api" / "v1" / "login" =>handled {
@@ -224,7 +247,7 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
       val start=System.nanoTime()
       core(request).semiflatMap { response=>
         val path=request.uri.path.renderString
-        val label=if(path=="/mcp") "mcp" else if(path.startsWith("/api/")) AccountPlane.label(request.method,path).orElse(path.split("/").lastOption.filter(Set("login","logout","whoami","get","put","search","find","find-analyze","history","analyze","complete","values","live","retrieve","capabilities","health","versions"))).getOrElse("unknown") else "static"
+        val label=if(path=="/mcp") "mcp" else if(path.startsWith("/api/")) AccountPlane.label(request.method,path).orElse(Option.when(modelsRoute.isDefinedAt(request))("models")).orElse(path.split("/").lastOption.filter(Set("login","logout","whoami","get","put","search","find","find-analyze","history","analyze","complete","values","live","retrieve","capabilities","health","versions"))).getOrElse("unknown") else "static"
         // A refused sign-in costs no lookup: a client the sign-in window refused may send any number of them.
         val unlabelled=if(response.attributes.lookup(AccountPlane.WindowRefusal).nonEmpty) IO.pure(None) else accounts.resolve(headers(request),mcp=label=="mcp").attempt.map(_.toOption.map(_.principal))
         response.attributes.lookup(authenticatedPrincipal).fold(unlabelled)(principal=>IO.pure(Some(principal))).flatMap { principal=>
@@ -243,8 +266,8 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     }.flatMap {
       case None=>IO.pure(json(Status.NotFound,Json.Null))
       case Some(file)=>
-        // Fixed account and shared-ui entrypoints cannot use normalized mtime/size as content identity.
-        val fixedEntry=Set("account.js","account-client.js","account.css").contains(file.getFileName.toString) || r.uri.path.renderString.startsWith("/ui/")
+        // Fixed account, models and shared-ui entrypoints cannot use normalized mtime/size as content identity.
+        val fixedEntry=Http.FixedEntries.contains(file.getFileName.toString) || r.uri.path.renderString.startsWith("/ui/")
         StaticFile.fromPath(fs2.io.file.Path.fromNioPath(file),if(fixedEntry)None else Some(r)).getOrElseF(IO.pure(json(Status.NotFound,Json.Null))).map(_.putHeaders(Header.Raw(CIString("Referrer-Policy"),"no-referrer"),Header.Raw(CIString("Cache-Control"),if(file.getFileName.toString.matches("[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8,}\\.(js|css|woff2?|svg|png|jpg|webp)")) "public, max-age=31536000, immutable" else "no-store")))
     }
   }
@@ -372,6 +395,9 @@ object Http {
     case StorageFailureClass.UnitTooLarge=>"too-large"
     case StorageFailureClass.UnitTooLong|StorageFailureClass.OutcomeUnknown|StorageFailureClass.ConflictWithWriter=>"unavailable"
   }
+  /** The files of the two shared web modules, the account pages' and the Models view's, which the dashboard loads
+    * under fixed names: each is served whole at every request, whatever validators the request carries. */
+  private val FixedEntries=Set("account.js","account-client.js","account.css","models.js","models-client.js","models.css")
   /** How long a request body may take to arrive. */
   private val BodyTimeout=30.seconds
   /** Bucket of requests without a socket peer: they share one client address, which is stricter, never weaker. */

@@ -122,8 +122,9 @@ final class ClickHouseMainTest extends munit.FunSuite {
 
       server.terminate()
       assertEquals((server.exited(ExitBound), server.errors(Serving)), (Some(0), Nil))
-      // Besides the access log, one JSON object for each request, the server said that it was ready and nothing else.
-      assertEquals(server.output.linesIterator.filterNot(_.startsWith("{")).toList, List("haystack: ready"))
+      // Besides the access log, one JSON object for each request, the server said that it has no Models view on this
+      // store and that it was ready, and nothing else.
+      assertEquals(server.output.linesIterator.filterNot(_.startsWith("{")).toList, List("haystack: " + Main.ModelsViewAbsent, "haystack: ready"))
     } finally server.close()
   }
 

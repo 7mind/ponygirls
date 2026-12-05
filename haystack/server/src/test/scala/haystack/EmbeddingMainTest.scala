@@ -57,6 +57,15 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
     /** What the store holds of an opened index: the names of what the unit that opens one writes besides an
       * adoption. */
     def opened: IO[List[String]]
+    /** What a server on this store says at its start of its Models view: nothing where the store keeps the models'
+      * readings, and that it has none where the store keeps none. */
+    def modelsViewSaid: List[String]
+    /** What a request without a credential is answered at `/api/models/v1`: refused as every route refuses it
+      * where the server has the view, no operation of the server where it has none. */
+    def modelsViewUnasked: (Int, String)
+    /** What the store holds of the models' readings, asked while no server runs on it: the writers that wrote, and
+      * for each series the sum of what the minutes hold of it; none on a store that keeps no readings. */
+    def readings: IO[Option[(Int, Map[String, Long])]]
   }
   protected def held: Resource[IO, Held]
 
@@ -66,6 +75,12 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
       .header("Content-Type", "application/json").header("Authorization", "Bearer " + AliceToken).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
     val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
     answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)
+  }
+  /** A request without a credential, as nobody's browser sends it: the status and the code of the failure. */
+  private def unasked(port: Int, path: String): (Int, String) = {
+    val answer = client.send(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(30)).header("Accept", "application/json").GET().build(),
+      HttpResponse.BodyHandlers.ofString())
+    answer.statusCode -> Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)).code
   }
   private def put(port: Int, key: String, title: String): Int =
     post(port, "/api/v1/put", Wire.encode(api.PutRequest.codecJson, api.PutRequest(key, api.DocumentPayload(TestSupport.doc(title)), 0, java.util.UUID.fromString(TestSupport.requestId()))))._1
@@ -156,7 +171,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
       assertEquals(serving(dir, adopting) { _ =>
         assertEquals(both.map(key => put(first, key, key.drop(2) + " notes")), List(200, 200))
         eventually("both items are embedded and found")(Option.when(found(first, First))(()))
-      }, List("haystack: " + ManifestEvent.Adopted(None, First).line, "haystack: ready"))
+      }, List("haystack: " + ManifestEvent.Adopted(None, First).line) ++ store.modelsViewSaid ++ List("haystack: ready"))
       assertEquals(service.documents.sorted, List("d", "d", "harbour notes", "meadow notes"))
       assertEquals(store.adoptions.unsafeRunSync(), List(First -> ManifestSource.Reported))
 
@@ -169,7 +184,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
         eventually("the server says that it holds")(Option.when(said(server).contains("haystack: " + ManifestEvent.Changed(First.id, Revised).line))(()))
         assertEquals(retrieve(second, api.RetrievalMode.Hybrid), (503, Left("query embedding failed")))
         assertEquals(retrieve(second, api.RetrievalMode.Lexical), (200, Right((List("p:harbour" -> None), 0L))))
-      }, List("haystack: " + ManifestEvent.Kept(First.id).line, "haystack: ready", "haystack: " + ManifestEvent.Changed(First.id, Revised).line))
+      }, List("haystack: " + ManifestEvent.Kept(First.id).line) ++ store.modelsViewSaid ++ List("haystack: ready", "haystack: " + ManifestEvent.Changed(First.id, Revised).line))
       // Kept: no vector was computed by the second server.
       assertEquals(service.documents.sorted, List("d", "d", "harbour notes", "meadow notes"))
       assertEquals(store.adoptions.unsafeRunSync(), List(First -> ManifestSource.Reported))
@@ -177,7 +192,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
       val (again, third) = configuration()
       assertEquals(serving(dir, again) { _ =>
         eventually("both items are embedded again and found")(Option.when(found(third, Revised))(()))
-      }, List("haystack: " + ManifestEvent.Adopted(Some(First.id), Revised).line, "haystack: " + EmbeddingStart.EmbeddedAgain, "haystack: ready"))
+      }, List("haystack: " + ManifestEvent.Adopted(Some(First.id), Revised).line, "haystack: " + EmbeddingStart.EmbeddedAgain) ++ store.modelsViewSaid ++ List("haystack: ready"))
       assertEquals(service.documents.sorted, List("d", "d", "d", "d", "harbour notes", "harbour notes", "meadow notes", "meadow notes"))
       assertEquals(store.adoptions.unsafeRunSync(), List(Revised -> ManifestSource.Reported, First -> ManifestSource.Reported))
 
@@ -189,6 +204,32 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
         (Some(1), List("haystack failure stage=embedding code=conflict error=RetrievalError message=\"conflict\""), ""))
       finally overtaken.close()
       assertEquals(store.adoptions.unsafeRunSync(), List(Third -> ManifestSource.Reported, Revised -> ManifestSource.Reported, First -> ManifestSource.Reported))
+    } } }.unsafeRunSync() }
+  }
+
+  test(s"the Models view as Main composes it: where the store keeps the models' readings a request without a session is refused at /api/models/v1 as every route refuses it, and a server that is told to stop writes the minute in progress under one writer, with the calls its worker and its queries made; where the store keeps none the server says so at its start, the path is no operation of it whoever asks, and nothing is recorded [$label]") {
+    directory { dir => held.use { store => IO.blocking { Using.resource(new ControlledEmbedding) { service =>
+      service.serve(First)
+      val (path, port) = configured(dir, store, service)
+      val both = List("p:harbour", "p:meadow")
+      val said = serving(dir, path) { _ =>
+        assertEquals(both.map(key => put(port, key, key.drop(2) + " notes")), List(200, 200))
+        eventually("both items are embedded and found")(retrieve(port, api.RetrievalMode.Semantic) match {
+          case (200, Right((sources, 0L))) if sources.map(_._1).sorted == both => Some(())
+          case (200, Right(_)) => None
+          case other => fail(s"a semantic query was answered $other")
+        })
+        assertEquals(List("/api/models/v1", "/api/models/v1/history/1h").map(unasked(port, _)).distinct, List(store.modelsViewUnasked))
+      }
+      assertEquals(said, List("haystack: " + ManifestEvent.Adopted(None, First).line) ++ store.modelsViewSaid ++ List("haystack: ready"))
+      store.readings.unsafeRunSync() match {
+        case None => assertEquals(store.modelsViewUnasked, (404, "not-found"))
+        case Some((writers, sums)) =>
+          assertEquals(store.modelsViewUnasked, (401, "unauthorized"))
+          // Each item is one request of its two chunks; the queries are as many as the case asked until both were found.
+          assertEquals((writers, sums.get("embedding/documents/completed"), sums.get("embedding/documents/texts")), (1, Some(2L), Some(4L)))
+          assert(sums.get("embedding/queries/completed").exists(_ >= 1L) && sums.get("recorder/minute").exists(_ >= 1L), sums.toString)
+      }
     } } }.unsafeRunSync() }
   }
 }
@@ -218,6 +259,14 @@ final class PostgresEmbeddingMainTest extends EmbeddingMain("postgres") {
         def texts(sql: String): List[String] = Using.resource(c.createStatement())(statement => Using.resource(statement.executeQuery(sql)) { rows =>
           Iterator.continually(rows).takeWhile(_.next()).map(_.getString(1)).toList })
         texts("SELECT 'profile ' || id FROM pony_retrieval_profiles") ++ texts("SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'pony_retrieval_hnsw_d%'")
+      }
+      val modelsViewSaid: List[String] = Nil
+      val modelsViewUnasked: (Int, String) = (401, "unauthorized")
+      def readings: IO[Option[(Int, Map[String, Long])]] = database.transaction { c =>
+        def rows[A](sql: String)(read: java.sql.ResultSet => A): List[A] = Using.resource(c.createStatement())(statement => Using.resource(statement.executeQuery(sql)) { rows =>
+          Iterator.continually(rows).takeWhile(_.next()).map(read).toList })
+        Some(rows("SELECT count(DISTINCT writer) FROM pony_retrieval_model_minutes")(_.getInt(1)).head ->
+          rows("SELECT series, sum(value) FROM pony_retrieval_model_minutes GROUP BY series")(row => row.getString(1) -> row.getLong(2)).toMap)
       }
     }
   }
@@ -251,6 +300,9 @@ final class ClickHouseEmbeddingMainTest extends EmbeddingMain("clickhouse") {
       // none before a first page committed, and none after one that was refused.
       def opened: IO[List[String]] = IO.blocking(db.rows(
         s"SELECT concat(kind, ' ', key) AS line FROM control WHERE kind IN (${ponygirls.retrieval.clickhouse.ClickHouseRetrieval.Kinds.filterNot(_ == LayoutKind).map("'" + _ + "'").mkString(", ")}) ORDER BY kind, key, seq").map(_.text("line")).toList)
+      val modelsViewSaid: List[String] = List("haystack: " + Main.ModelsViewAbsent)
+      val modelsViewUnasked: (Int, String) = (404, "not-found")
+      val readings: IO[Option[(Int, Map[String, Long])]] = IO.pure(None)
     }
   }
 }
