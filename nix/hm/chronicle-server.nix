@@ -21,7 +21,14 @@ let
   stringValue = value: if builtins.isString value then value else null;
   # Master switch on without an explicit key file: setup provisions one.
   provisionAccountsKey = accountsView.enable && !(accountSettings ? keyFile);
-  settings = cfg.settings // {
+  # The server takes a key that is present for a stated one, and a manifestUrl whose value is null states nothing:
+  # it is not written. (The value of the NixOS module's embedding option, which a deployment may give here, holds it
+  # for a declared block.) Every other key of the block is written as given.
+  embeddingSettings = if builtins.isAttrs (cfg.settings.embedding or null) then cfg.settings.embedding else { };
+  withoutNullManifestUrl = lib.optionalAttrs (embeddingSettings ? manifestUrl && embeddingSettings.manifestUrl == null) {
+    embedding = builtins.removeAttrs embeddingSettings [ "manifestUrl" ];
+  };
+  settings = cfg.settings // withoutNullManifestUrl // {
     jdbcUrl = "jdbc:postgresql://127.0.0.1:${toString cfg.database.port}/${cfg.database.name}";
     databaseUser = cfg.database.user;
     databasePasswordFile = cfg.database.passwordFile;
@@ -122,7 +129,7 @@ in {
     setupDependencies = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; description = "External units that provision runtime credentials; wanted, not required."; };
     serverDependencies = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; description = "Additional managed user units, for example an independently configured embedding server."; };
     restartTriggers = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; description = "Nonsecret revision files whose changes require a server restart."; };
-    settings = lib.mkOption { type = lib.types.attrsOf json.type; description = "Chronicle server settings, excluding the database connection supplied below. All credentials must be runtime file references. They are written to the server's file as given: embedding is the server's own block, which states its identity either by model, revision, dimensions, sendDimensions, queryPrefix and documentPrefix (declared) or by manifestUrl alone, where the embedding server publishes its manifest (reported); the server refuses a block of both kinds or of neither at its start."; };
+    settings = lib.mkOption { type = lib.types.attrsOf json.type; description = "Chronicle server settings, excluding the database connection supplied below. All credentials must be runtime file references. They are written to the server's file as given, except that a manifestUrl of embedding whose value is null is not written: the server takes a key that is present for a stated one. embedding is the server's own block, which states its identity either by model, revision, dimensions, sendDimensions, queryPrefix and documentPrefix (declared) or by manifestUrl alone, where the embedding server publishes its manifest (reported); the server refuses a block of both kinds or of neither at its start. A reported block is written out here key by key. The value of the NixOS module's embedding option can be given here for a declared block only: of a reported one it holds the unset identity options as nulls and sendDimensions with its default, which would be written."; };
     passwords = lib.mkOption {
       default = { };
       type = lib.types.attrsOf (lib.types.submodule {
