@@ -1070,19 +1070,27 @@ run can still present a claim.
 - **The apply** needs `-v apply_irreversible=yes -v confirm_database=<the database's name>`: it destroys vectors that
   only the embedding model can make again. It takes the generations in the order of their ids from `from_generation`
   (default: the first), and of each its clearable chunks in the order in which their publication wrote them,
-  `batch_rows` a statement (default 2,500, at most 10,000), each statement a transaction of its own that sets
+  `batch_rows` a statement (default 2,500, at most 10,000), each statement in a transaction of its own that sets
   `embedding` to NULL and writes nothing else. Every generation takes at least one statement, also one that has
-  nothing to clear. A statement holds ROW EXCLUSIVE on `ch_chunks`, ACCESS SHARE on the five tables it reads and the
-  row locks of the chunks it clears, all of them to its commit: 0.1 to 0.4 s for 2,500 chunks on the measurement's
-  rows. No read of a row waits for them, and no write but one of a chunk that the statement holds. The script asks
-  for its locks under a `lock_timeout` of 5 s and holds none while it waits `pause_seconds`. For each statement psql
-  shows a notice as it comes,
+  nothing to clear, and after its statements a count of what it has left. A statement's transaction asks for ROW
+  EXCLUSIVE on `ch_chunks` first (`LOCK TABLE`), then takes ACCESS SHARE on the five tables its statement reads and
+  the row locks of the chunks it clears, and holds all of them to its commit; a count's transaction holds ACCESS SHARE
+  on `ch_chunks` and on those tables. On the measurement's rows a statement of 2,500 chunks took 0.2 to 0.5 s in a
+  generation of up to 50,000 chunks and up to 1.7 s in one of 100,000, a statement that found nothing 0.03 to 0.6 s,
+  and the count of a generation of 100,000 chunks 0.5 to 1.1 s: a statement may read all that its generation has left,
+  and the count reads the generation once. No read of a row waits for these locks, and no write but one of a chunk
+  that the statement holds. The start of a process does: it asks for `ch_chunks` exclusively and waits for as long as
+  such a transaction runs. So a transaction of the apply that locks `ch_chunks` has a bound: the script sets a
+  `transaction_timeout` of 60 s for each of them, and for it alone (the waits between statements are not counted), and
+  PostgreSQL ends one that takes longer (below). The script asks for its locks under a `lock_timeout` of 5 s and holds
+  none while it waits `pause_seconds`. For each statement psql shows a notice as it comes,
   `UNSERVED.batch|<n>|generation=<id>|rows=<chunks cleared>|wal_bytes=<w>|ms=<t>`: the write-ahead log that the whole
-  cluster wrote and the time taken, from before the statement to after its commit. Each time the script has cleared
-  `batch_rows` chunks since its last wait, counted across generations, it waits `pause_seconds` (default 5), after a
-  commit and holding no lock. `max_batches` ends a run after that many statements. It ends with the totals
-  `UNSERVED.cleared`, `UNSERVED.batches`, `UNSERVED.waits`, `UNSERVED.passed_over`, `UNSERVED.wal_bytes` and
-  `UNSERVED.seconds` (of its statements; its waits are not counted), and one outcome:
+  cluster wrote and the time taken, from before the transaction's request for `ch_chunks` to after its commit. Each
+  time the script has cleared `batch_rows` chunks since its last wait, counted across generations, it waits
+  `pause_seconds` (default 5), after a commit and holding no lock. `max_batches` ends a run after that many
+  statements. It ends with the totals `UNSERVED.cleared`, `UNSERVED.batches`, `UNSERVED.waits`,
+  `UNSERVED.passed_over`, `UNSERVED.wal_bytes` and `UNSERVED.seconds` (of its statements; its waits are not counted),
+  and one outcome:
   - `cleared`: it reached the last generation and passed over nothing;
   - `incomplete`: it reached the last generation and passed over chunks that another transaction held (a retirement,
     a purge): run it again;
@@ -1097,17 +1105,27 @@ run can still present a claim.
   `refused-missing-tables` (the service's tables do not resolve in the session: wrong database, schema or role);
   `refused-not-nullable` (the column is still `NOT NULL`: start this release first); `refused-invalid-variable`
   (`batch_rows` is 1 to 10000, `pause_seconds` a number from 0 on, `max_batches` an integer from 1 on,
-  `from_generation` a UUID); `refused-unconfirmed` (an apply without its two confirmations). `canceling statement due
-  to lock timeout` (no result line, exit 3): a statement waited more than 5 s for a table's lock, behind a start or
-  another statement that locks a whole table; every earlier statement stays committed, and the script is run again.
+  `from_generation` a UUID); `refused-unconfirmed` (an apply without its two confirmations).
+  `canceling statement due to lock timeout` (no result line, exit 3): a statement waited more than 5 s for a table's
+  lock, behind a start or another statement that locks a whole table; every earlier statement stays committed, and the
+  script is run again. `FATAL: terminating connection due to transaction timeout`, after which psql reports that the
+  connection to the server was lost and exits 2 (no totals, no result line): a transaction of the apply took more than
+  60 s, and PostgreSQL ended it by ending the script's session. That transaction is rolled back and none of its chunks
+  is changed; every earlier statement stays committed. Run the script again with
+  `-v from_generation=<the generation of the last UNSERVED.batch line>`; without it the run begins at the first
+  generation again, which is as correct and takes longer. On the measurement's rows the longest transaction took
+  1.7 s, in a generation of 100,000 chunks, more than any generation of the archive held when it was read on
+  2026-12-05. If a run ends so twice at one generation, do not go on: report that generation and the
+  `UNSERVED.batch` lines to the owner of the archive.
 - **Beside the serving release.** A statement locks the chunks it clears and passes over a chunk that another
   transaction holds, so it never waits for a row lock while it holds one and is in no cycle of row locks with a
   statement of the server. A publication's chunks are of a staged generation until its switch, and are published
   pieces with their search rows from it on: the script takes none of them. A chunk that a retirement's unit holds is
   passed over; a chunk that the script holds is passed over by the unit, whose retirement stays queued and whose next
-  call finds the chunk cleared. Each statement is a transaction of its own that asks for `ch_chunks` first: beside
-  the start of another process it waits holding no table, and goes on when the start has committed. It holds no lock
-  while it waits `pause_seconds`.
+  call finds the chunk cleared. Each transaction of the apply asks for `ch_chunks` first, by a `LOCK TABLE` before its
+  statement: beside the start of another process it waits holding no table, and goes on when the start has committed
+  (or ends at its `lock_timeout` when the start takes longer than 5 s). It holds no lock while it waits
+  `pause_seconds`.
 - **What the one-time removal does to the table.** None of this is measured; it is computed from the sizes read on
   2026-12-05 (`ch_chunks`: 19.2 GiB of heap, 107.9 GiB out of line, three indexes of 2.86 GiB together).
   - Rows cleared: about 11.5 million of 17.45 million. PostgreSQL does not change a row in place: each cleared row
@@ -1134,9 +1152,9 @@ run can still present a claim.
 
   The first slice of a production run (`-v max_batches=<n>`) is the measurement that this lacks: the script prints
   the seconds and the write-ahead log of its statements, and the operator sets `pause_seconds` from them. On the
-  measurement's rows (those of a retirement's units, above) a statement of 2,500 chunks right after a checkpoint
-  took 0.1 to 0.4 s and wrote 39 to 46 MB where the chunks are of production's sizes, and 35 to 62 MB where they
-  are narrow rows spread over the table (the page of each row and the page that takes its new version).
+  measurement's rows (those of a retirement's units, above) a statement of 2,500 chunks took 0.2 to 1.7 s, by the
+  size of its generation (above), and wrote 34 to 50 MB where the chunks are of production's sizes, and 35 to 62 MB
+  where they are narrow rows spread over the table (the page of each row and the page that takes its new version).
 - **Afterwards.** To make the space reusable at once: `VACUUM (VERBOSE, TRUNCATE FALSE) ch_chunks;`.
   - What it does: it reads the changed heap pages, the three indexes whole and the changed pages of the table's TOAST
     relation, and writes the pages it cleans and their write-ahead log. On the measurement cluster (2.9 GiB of heap
