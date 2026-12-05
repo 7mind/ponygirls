@@ -2,9 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import { api, AuthError, type Principal } from "./api";
 import { Login } from "./Login";
 import { Browse } from "./Browse";
-import { browseHash, DEFAULT_SORT, PRESETS } from "./browse-state";
+import { DEFAULT_SORT, isLegacyHash, PRESETS, SEARCH_VIEW, viewHash, type View as RouteView } from "./browse-state";
 import { RecordPage } from "./Record";
-import { Retrieve } from "./Retrieve";
 import { LiveProvider, useLiveUpdates } from "./Live";
 import { Masthead, SignedOutMasthead, type Identity, type NavState } from "./Masthead";
 import { adoptItem, closeEdit, isAccountHash, leaveItem, originOf, parseRoute, pushEdit, pushItem, type Origin, type Route } from "./router";
@@ -19,7 +18,7 @@ interface Position { scrollY: number; focus: Element | null }
  * scroll and focus (spec §5 rule 2); routes of the same preset that the list showed before are kept by the list.
  */
 interface ListEntry { id: number; route: ListRoute; position: Position | null }
-/** The one Search view, retained like a list; it shows every search route itself. */
+/** The one Search view (the cards), retained like a list; it shows every search route itself. */
 interface SearchEntry { route: SearchRoute; position: Position | null }
 interface View { route: Route; lists: readonly ListEntry[]; shown: number | null; search: SearchEntry | null }
 /** What the next layout pass does with the document scroll. */
@@ -29,17 +28,18 @@ const INBOX_COUNT_LIMIT = 100;
 const ACCOUNT_PROFILE_PATH = "/api/account/v1/profile";
 
 function routeKey(route: Route): string {
-  return route.name === "item" ? `item:${route.key}:${route.edit}:${route.origin}` : `${route.name}:${route.hash}`;
+  if (route.name === "item") return `item:${route.key}:${route.edit}:${route.origin}`;
+  // A link of the earlier Search is another arrival than the route of its query, to which its address is rewritten.
+  return route.name === "search" ? `search:${route.hash}:${route.earlierText}` : `list:${route.hash}`;
 }
 
 /** Reads the current non-account route; legacy URL filters are rewritten to their canonical expression. */
 function currentRoute(): Route {
   const route = parseRoute(location.hash, history.state);
-  if (route.name !== "list") return route;
-  const start = route.hash.indexOf("?");
-  const params = new URLSearchParams(start === -1 ? "" : route.hash.slice(start + 1));
-  if (route.state.migrationError !== null || !["project", "tag", "archive"].some((field) => params.has(field))) return route;
-  const hash = browseHash(route.state, route.preset);
+  if (route.name === "item") return route;
+  const shown: RouteView = route.name === "search" ? SEARCH_VIEW : { presentation: "list", preset: route.preset };
+  if (route.state.migrationError !== null || !isLegacyHash(route.hash, shown)) return route;
+  const hash = viewHash(route.state, shown);
   history.replaceState(history.state, "", hash);
   return { ...route, hash };
 }
@@ -281,12 +281,14 @@ function Workspace({ identity, notice, onAuthLost }: { identity: Identity; notic
         <PendingWriteNotice />
         {notice !== "" && <p role="status" className="notice">{notice}</p>}
         {view.lists.map((entry) => <div key={entry.id} hidden={route.name !== "list" || entry.id !== view.shown} data-list={entry.route.preset} data-list-entry={entry.id}>
-          <Browse preset={entry.route.preset} initial={entry.route.state} active={!accountOpen && route.name === "list" && entry.id === view.shown}
+          <Browse view={{ presentation: "list", preset: entry.route.preset }} initial={entry.route.state} earlierSearchText={false} active={!accountOpen && route.name === "list" && entry.id === view.shown}
             userId={identity.userId} activityProjectId={identity.activityProjectId}
             onOpen={openItem} onAuthLost={onAuthLost} />
         </div>)}
         {view.search !== null && <div hidden={route.name !== "search"} data-search-entry="">
-          <Retrieve initial={view.search.route.state} onOpen={openItem} onAuthLost={onAuthLost} />
+          <Browse view={SEARCH_VIEW} initial={view.search.route.state} earlierSearchText={view.search.route.earlierText} active={!accountOpen && route.name === "search"}
+            userId={identity.userId} activityProjectId={identity.activityProjectId}
+            onOpen={openItem} onAuthLost={onAuthLost} />
         </div>}
         {route.name === "item" && <RecordPage key={route.key} itemKey={route.key} edit={route.edit} origin={originOf(route.origin)} onAuthLost={onAuthLost}
           onBack={leaveItem}
