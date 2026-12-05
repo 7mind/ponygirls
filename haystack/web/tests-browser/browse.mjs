@@ -879,6 +879,34 @@ try {
     await done();
   });
 
+  await check("Include archived is offered when the server's default leaves archived records out of the applied query, also when the text archived: stands in a term's value; a query with status:archived finds archived records by itself and gets no such offer", async () => {
+    const { page, done } = await open();
+    const input = query(page);
+    const include = list(page).getByRole("button", { name: "Include archived", exact: true });
+    const none = list(page).getByRole("heading", { name: "No matching records", exact: true });
+    // The archived record matches, and the server leaves it out: the default applies to this query.
+    const typed = '"buried memory" -tag:"archived:no"';
+    await input.fill(typed);
+    await searchButton(page).click();
+    await none.waitFor();
+    assert.equal(await include.count(), 1, "the text archived: in a tag's value is no archive selector");
+    await include.click();
+    await list(page).getByRole("button", { name: "ui:old", exact: true }).waitFor();
+    assert.equal(await input.inputValue(), `(${typed}) archived:"all"`);
+    // status:archived is a selector to the server: it finds the archived record without archived:all.
+    const answered = page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && response.request().postDataJSON().query === "buried status:archived");
+    await input.fill("buried status:archived");
+    await searchButton(page).click();
+    await answered;
+    await waitRows(page, 1);
+    assert.deepEqual(await rowKeys(page), ["ui:old"]);
+    await input.fill("hello status:archived");
+    await searchButton(page).click();
+    await none.waitFor();
+    assert.equal(await include.count(), 0, "the query selects by archive state already");
+    await done();
+  });
+
   await check("inaccessible server keeps the list, reports a connection failure and opens the connection details", async () => {
     const { page, done } = await open();
     await list(page).getByRole("button", { name: "ui:note", exact: true }).waitFor();

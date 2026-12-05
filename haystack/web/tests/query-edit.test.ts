@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  appendField, appendFilter, completionEdit, completionRange, conjoinTerms, DIRECTIVE_FIELD, directiveOf, directiveValueRange, directiveValues, hasConjunct, NO_SUGGESTION, replaceDirective,
+  appendField, appendFilter, completionEdit, completionRange, conjoinTerms, DIRECTIVE_FIELD, directiveOf, directiveValueRange, directiveValues, hasArchiveSelector, hasConjunct, NO_SUGGESTION, replaceDirective,
   suggestionDetail, suggestionList, toggleConjunct, withDirectivePrefix,
 } from "../src/query-edit.ts";
 
@@ -341,6 +341,33 @@ test("J1: a mode: token is the directive only between the lexer's white space or
   assert.deepEqual(directiveOf("(a) mode:lexical (b)"), { mode: "lexical", start: 4, end: 16 });
   assert.deepEqual(directiveOf('"a"\tmode:hybrid\n"b"'), { mode: "hybrid", start: 4, end: 15 });
   assert.deepEqual(directiveOf("(a)mode:lexical b mode:hybrid"), { mode: "hybrid", start: 18, end: 29 }, "the token beside the parenthesis is none");
+});
+
+// The server leaves archived records out unless the expression holds an archive selector (Query.hasArchiveSelector,
+// haystack/server/src/main/scala/haystack/query/Model.scala): an archived: predicate or status:archived, anywhere.
+test("an archive selector is what the server reads as one: an archived: predicate or status:archived at any depth, not the text archived: in a string or in another term's value", () => {
+  const selects: readonly string[] = [
+    "archived:true", "archived:false", "ARCHIVED:all", "type:fact archived:all", "-archived:true", "NOT archived:true", "(deploy OR archived:all)", "a OR(-archived:true)",
+    '"x"archived:true', "archived:true(deploy)", 'archived:"all"', "archived: all", 'archived:\t"true"',
+    "status:archived", "STATUS:archived", "deploy status:archived", "NOT status:archived", "(a OR (b status:archived))", 'status:"archived"', "status: archived", 'status:\n"archived"',
+    'status:"\\u0061rchived"',
+  ];
+  for (const query of selects) assert.equal(hasArchiveSelector(query), true, query);
+  const applies: readonly string[] = [
+    "", " ", "deploy", "archived", "archived true", "status archived", "type:fact",
+    // The text in a string, and in the value of another term.
+    '"archived: yes"', '"archived:true"', 'tag:"archived:true"', `tag:x${NBSP}archived:true`, "tag:archived:true", "tag: archived:true", 'project: "status:archived"', "type: status:archived",
+    "tag: status: archived", 'tag:"status:archived"',
+    // Another status, and a value that only contains the word: the status is compared exactly.
+    "status:actual", "status:Archived", "status:archived2", 'status:"archived "', "status:archived-old", "status:archived:x", `status:archived${NBSP}`, "xstatus:archived", "my-archived-notes",
+  ];
+  for (const query of applies) assert.equal(hasArchiveSelector(query), false, JSON.stringify(query));
+});
+
+test("the value of a term ends at each character at which the server's lexer ends a word, also inside parentheses and brackets", () => {
+  // All fourteen characters of the lexer's `wordEnd`: before each of them `status:archived` is that term.
+  for (const end of [" ", "\t", "\n", "\r", "(", ")", '"', "[", "]", ",", "=", "<", ">", "!"]) assert.equal(hasArchiveSelector(`(status:archived${end}`), true, JSON.stringify(end));
+  for (const end of ["-", ":", ".", "/", NBSP, "x"]) assert.equal(hasArchiveSelector(`(status:archived${end}`), false, JSON.stringify(end));
 });
 
 test("the token being completed ends where the server's lexer ends it: the directive is not completed inside a tag's value", () => {

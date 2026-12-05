@@ -175,7 +175,9 @@ the live socket itself (the socket stand-in answers pings and sends the changes 
 own connection manager runs). It checks what the list and the cards ask for each interaction and what they draw
 from an answer: relevance and column order with the Result order control, the mode line and notices, the evidence
 under a row and on a card, the List and Cards switch (one group exposed at every width; at 390 pixels in the
-shortcut row), the completion of `mode:`, a refused mode and a refused later page, what a changed record, a replaced
+shortcut row), the completion of `mode:`, a refused mode, a refused later page and a refused cursor, the counter at
+the end of a chain whose last page names more records than were loaded, the offer to include archived records on an
+empty result, what a changed record, a replaced
 connection and a lost connection do to a relevance-ordered answer, the one limit of a reloaded chain, and an old
 Search link. It needs no server and establishes no server or protocol acceptance. It also runs in `test:browser`.
 
