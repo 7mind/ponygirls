@@ -176,27 +176,34 @@ half drops every table whose name does not.
 ## The graph
 
 ```ts
-import { openVectorGraph } from '@ponygirls/pi-search';
+import { nodeGraphFiles, openVectorGraph } from '@ponygirls/pi-search';
 
-const graph = openVectorGraph(index, vectors, { clock: performance });
+const graph = openVectorGraph(index, vectors, { clock: performance, files: nodeGraphFiles });
 while (graph.advance({ vectors: 256, milliseconds: 50 }) > 0) await nextTurn();   // builds in slices
-graph.nearest(queryVector, 10, { kind: 'all' });      // { hits, lacking, method: 'graph' }
+graph.nearest(queryVector, 10, { kind: 'all' });                                  // { hits, lacking, method: 'graph' }
 graph.save(false);
 graph.close();
 ```
 
 **What it is.** A USearch graph (HNSW) over the stored vectors of one space, in the memory of the process that
 opened it. The vectors are in the store and the graph is derived from them: its keys are vector ids, it is built
-by `advance` from `Vectors.read`, and it can always be built again. `vectors` must be the vectors of `index`. The
-settings are those of the measurement in the proposal's section 4.3 and are not options: inner product over the
-stored unit vectors, 2-byte floats, connectivity 32 (`GRAPH_CONNECTIVITY`), 256 candidates at insertion
-(`GRAPH_EXPANSION_ADD`), search effort 1,024 (`GRAPH_EXPANSION_SEARCH`). Insertion and search run on one thread:
-with more, the addon leaves inserted vectors unreachable
-(`docs/drafts/20261205-1815-local-search-engine/usearch-addon-facts.md`).
+by `advance` from `Vectors.read`, and it can always be built again. `vectors` must be the vectors of `index`.
+`openVectorGraph`, `nearest` and `advance` refuse a space that the index holds with other dimensions, as the
+vectors refuse it (`space-of-other-dimensions`). The settings are those of the measurement in the proposal's
+section 4.3 and are not options: inner product over the stored unit vectors, 2-byte floats, connectivity 32
+(`GRAPH_CONNECTIVITY`), 256 candidates at insertion (`GRAPH_EXPANSION_ADD`), search effort 1,024
+(`GRAPH_EXPANSION_SEARCH`). Insertion and search run on one thread: with more, the addon leaves inserted vectors
+unreachable (`docs/drafts/20261205-1815-local-search-engine/usearch-addon-facts.md`).
 
 **The addon** is the flake package `usearch-node`, linked as `node_modules/usearch` of the built package. It is
 loaded by `openVectorGraph` and by nothing else, so the rest of the package works where it cannot load; there,
 `openVectorGraph` throws `VectorGraphUnavailable` with the loader's error as its cause.
+
+**What a graph is given.** Besides the store and the addon a graph touches a clock and the files of the index's
+directory, and both are passed to `openVectorGraph`: `clock` (`now()` in milliseconds; only differences are used)
+and `files` (`GraphFiles`: the names in a directory, the SHA-256 of a file, renaming, removing, and a name part
+that no other writer uses). `nodeGraphFiles` is the file system of the process. The graph file itself is read and
+written by the addon, by its path.
 
 **`nearest(query, k, scope)`** gives the `k` chunks in scope nearest to the query. The query is checked and brought
 to unit length, and `k` bounded (1 to 100), as `Vectors.exact` does it, with the same refusals. Every key the graph
@@ -219,16 +226,17 @@ insertions or when `budget.milliseconds` have passed on the clock given to `open
 when it begins and once before each insertion. It returns how many live vectors of the space the graph still lacks.
 A budget that is not a whole number of vectors from 1 and a time above 0 is refused.
 
-**Keys of vectors that are gone.** A document replaced or removed deletes its vector rows; their keys stay in the
-graph until `nearest` meets them, drops them from the answer and takes them out of the graph. When more than a
-quarter of the keys of a graph (`STALE_KEYS_SHARE`) belong to rows that are gone, the next `advance` discards the
-graph and begins to build it again; until it is built, `nearest` answers from what is there and `lacking` counts the
-rest.
+**Keys of vectors that are not live.** A document replaced or removed deletes its vector rows; their keys stay in
+the graph until `nearest` meets them, drops them from the answer and takes them out of the graph. When more than a
+quarter of the keys of a graph (`STALE_KEYS_SHARE`) belong to vectors that are not live, the next `advance`
+discards the graph and begins to build it again; until it is built, `nearest` answers from what is there and
+`lacking` counts the rest.
 
 **Vectors that are not live for a time.** After the text half was emptied for other versions the vector rows are
-there and not live until their documents are put again (Vectors, above). A graph drops such a key when `nearest`
-meets it and `advance` does not add such a row, but both remember the id: when the document is put again the vector
-is counted in `lacking`, and the next `advance` adds it.
+there and not live until their documents are put again (Vectors, above). A graph loaded from its file then holds
+their keys, and they count for the share above. `nearest` takes such a key out when it meets it and `advance` does
+not add such a row, but both remember the id: when the document is put again the vector is counted in `lacking`,
+and the next `advance` adds it.
 
 **`agreement(queries, k)`** is the share of the `k` nearest by `Vectors.exact`, over all the queries and scope
 `all`, that `nearest` returns; 1 where `exact` returns nothing. It measures the graph as it is, a graph that lacks
@@ -236,28 +244,34 @@ vectors included.
 
 **The file** is a cache of the graph for the next start, and only an index in a directory has one (`save` of a
 graph of an index in memory answers `in-memory`). It is `graph-<space>-<generation>.usearch` in the index's
-directory, `<space>` being the number of the space in the store. The store records, per space, the generation that
-is current, the last vector id and the number of keys the file holds, the file's size in bytes, and what the graph
-was built under (the settings above, the dimensions, and the version of this code's way of building,
-`GRAPH_FORM_VERSION`).
+directory, `<space>` being the number of the space in the store; a space dropped and held again has another
+number. The store records, per space, the generation that is current, the greatest vector id and the number of keys
+the file holds, the SHA-256 of the file's bytes, and what the graph was built under (the settings above, the
+dimensions, and the version of this code's way of building, `GRAPH_FORM_VERSION`).
 
-- **Open.** The graph starts from the file when the store names one, it was built under the same settings, it is
-  there with the recorded size, the addon loads it, and it then has the recorded number of keys, the dimensions of
-  the space and the connectivity above. Otherwise the graph starts empty and `advance` builds it. A graph file in
-  the directory that no record names is removed.
+- **Open.** The graph starts from the file when the store names one, it was built under the same settings, the
+  file is there and has the recorded SHA-256, the addon loads it, and it then has the recorded number of keys, the
+  dimensions of the space and the connectivity above. A file of other bytes is not given to the addon. Otherwise
+  the graph starts empty and `advance` builds it. A graph file in the directory that no record names is removed.
 - **`save(force)`** writes the graph under a temporary name. Then, in one write transaction of the store: if the
-  recorded generation is still the one this graph started from or last recorded, the file is renamed to the name of
-  the next generation and recorded, and the graph files that no record names, the one of the generation before
-  among them, are removed; if another graph recorded a generation in between, the temporary file is removed,
+  space still has the number it had when this graph was built from it, and its recorded generation is still the one
+  this graph started from or last recorded, the file is renamed to the name of the next generation and recorded.
+  If the space was dropped, or another graph recorded a generation in between, the temporary file is removed,
   nothing else changes, and this and every later `save` of this graph answers `superseded`. Because a file gets
   the name of a generation only inside that transaction, two savers never write one name, and a graph file without
-  a record is never a save under way. A temporary file of another process may be one, and is never removed.
-- **When.** Unforced, `save` writes when at least 512 vectors (`SAVE_MIN_VECTORS`) were added since the graph was
-  loaded or last written, and at least a quarter (`SAVE_SHARE`) of the number of keys of that file; otherwise it
-  answers `below-threshold`. Forced, it writes when any vector was added; `nothing-new` otherwise.
-- **The record goes with the vectors.** `dropVectorSpace` deletes the record of the space, and versions that remove
-  the vectors remove every record. The file is then one that no record names. A graph that was open on a dropped
-  space goes on answering from the table, and its `save` answers `superseded`.
+  a record is never a save under way. When the record is committed, and not before, the graph files that no
+  record names, the one of the generation before among them, are removed in a write transaction of its own. A
+  temporary file of another process may be a save under way, and is never removed.
+- **A graph is of the space it was built from**: the one the index held when the graph was opened, or, for a graph
+  opened before the space was held, the one whose vectors `advance` first read.
+- **When.** `save` counts the keys that the graph holds and its file does not: those added since the graph was
+  loaded or last written, or built again, and not taken out since. Unforced, it writes when they are at least 512
+  (`SAVE_MIN_VECTORS`) and at least a quarter (`SAVE_SHARE`) of the number of keys of the file; otherwise it answers
+  `below-threshold`. Forced, it writes when there is one; `nothing-new` otherwise.
+- **The record goes with the vectors.** The record of a space is deleted with the space, by whatever code deletes
+  it (`ON DELETE CASCADE`), and versions that remove the vectors remove every record. The file is then one that no
+  record names. A graph that was open on a dropped space goes on answering from the table, and its `save` answers
+  `superseded`.
 
 **Several graphs** on one index, in one process or in several, each have their own graph in memory. A vector put
 through one connection is added by the `advance` of another's graph, and a document removed through one is not
@@ -270,9 +284,12 @@ it put is counted in `lacking`; the graph itself is not changed there, since the
 
 **Limits.**
 
-- A graph of 20,000 vectors of 768 dimensions, on a busy host: `advance` took 1 ms a vector (19 s in all; 2 ms a
-  vector was measured for vectors without clusters), `nearest` under scope `all` 2.5 ms, under a scope of 5,000
-  keys 19 ms, a small scope ranked exactly 40 ms; `save` 26 ms for a file of 35 MB; opening from the file 66 ms.
+- A graph of 20,000 vectors of 768 dimensions, on a busy host: `advance` took 1 ms a vector (20 s in all; 2 ms a
+  vector was measured for vectors without clusters) and 4.5 ms when there was nothing to add, `nearest` under scope
+  `all` 2.5 ms, under a scope of 5,000 keys 19 ms, a small scope ranked exactly 40 ms; `save` 60 ms for a file of
+  35 MB; opening from the file 100 to 160 ms. Saving and opening read the whole file once more for its SHA-256.
+- A graph from a file that holds keys of vectors that are not live for a time counts the live vectors up to the
+  last one it holds at every `advance`, about 1.3 µs a vector, until none of its keys is of such a vector.
 - A graph is loaded whole into memory by every process that opens it, beside the store.
 - `lacking` is a count in the store at each call. While the graph is far behind it reads every live vector after
   the last one held (43 ms for 20,000 with an empty graph); when the graph has caught up it reads next to nothing.
@@ -285,8 +302,6 @@ it put is counted in `lacking`; the graph itself is not changed there, since the
 - A graph opened at the instant another process saves may find the file of the generation it read removed; it then
   starts empty.
 - The temporary file of a saver that died while writing stays in the directory.
-- Only the size of the file is compared with the record before the addon is given it. A file of that size that is
-  no graph is refused by the addon, which may first make room for the number of vectors such a file claims.
 
 ## Where the fold differs from `TextFold`
 
@@ -338,4 +353,5 @@ directory. The exact ranking is held to a plain loop in the tests over vectors w
 out themselves. The tests of the graph run the real addon, which the check links as `node_modules/usearch`, over
 seeded vectors in clusters; they hold every hit to the scores of `Vectors.exact`, and the graph's agreement with the
 exact ranking to a bound (0.97; observed 0.99867 over 300 queries on 6,000 vectors of 64 dimensions). One test
-runs a copy of the sources from which the addon cannot be resolved.
+runs a copy of the sources from which the addon cannot be resolved. Saves that end part-way, and a space dropped
+while its graph is being saved, are made by the file operations that the tests pass to the graph.

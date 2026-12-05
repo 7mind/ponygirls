@@ -3,7 +3,7 @@
 import type { StatementSync } from 'node:sqlite';
 import { IN_SCOPE, integer, scopeJson, storeOf, text, unstorable, type Row, type Scope, type SearchIndex, type Store } from '../search-index.ts';
 import { VectorRefusal } from './errors.ts';
-import { DELETE_GRAPH_RECORD_OF_SPACE, LIVE_CHUNK, LIVE_VECTORS } from './schema.ts';
+import { LIVE_CHUNK, LIVE_VECTORS } from './schema.ts';
 import { dot, requireLittleEndian, storedBytes, storedComponents, unit } from './stored-form.ts';
 
 /** An embedding space: the id that its manifest gives it, and the length of its vectors. */
@@ -109,7 +109,6 @@ export function dropVectorSpace(index: SearchIndex, spaceId: string): void {
   const store = storeOf(index);
   if (unstorable(spaceId) !== null) return;
   store.writing(() => {
-    store.database.prepare(DELETE_GRAPH_RECORD_OF_SPACE).run(spaceId);
     store.database.prepare('DELETE FROM vector WHERE space IN (SELECT id FROM vector_space WHERE name = ?)').run(spaceId);
     store.database.prepare('DELETE FROM vector_space WHERE name = ?').run(spaceId);
   });

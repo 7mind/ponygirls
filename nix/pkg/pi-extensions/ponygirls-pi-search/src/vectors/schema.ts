@@ -10,16 +10,15 @@ export const VECTOR_FORM_VERSION = 1;
 export const VECTOR_TABLE_PREFIX = 'vector';
 
 /** The table that records, for a space, the file that caches its graph: the generation that names the file, the
- *  last vector id and the number of keys the file holds, its size in bytes, and what the graph was built under. Its
- *  name has the prefix of the vector tables, so it goes when they go. */
+ *  greatest vector id and the number of keys the file holds, the SHA-256 of its bytes, and what the graph was built
+ *  under. Its name has the prefix of the vector tables, so it goes when they go; a row goes with its space, also
+ *  where the space is deleted by code that does not know this table. */
 export const VECTOR_GRAPH_TABLE = 'vector_graph';
 export const VECTOR_GRAPH_SCHEMA = `
   CREATE TABLE ${VECTOR_GRAPH_TABLE}(
-    space INTEGER PRIMARY KEY REFERENCES vector_space(id), generation INTEGER NOT NULL, last_id INTEGER NOT NULL, keys INTEGER NOT NULL,
-    bytes INTEGER NOT NULL, built TEXT NOT NULL) STRICT;
+    space INTEGER PRIMARY KEY REFERENCES vector_space(id) ON DELETE CASCADE, generation INTEGER NOT NULL, last_id INTEGER NOT NULL,
+    keys INTEGER NOT NULL, digest TEXT NOT NULL, built TEXT NOT NULL) STRICT;
 `;
-/** A space dropped takes the record of its graph file with it. */
-export const DELETE_GRAPH_RECORD_OF_SPACE = `DELETE FROM ${VECTOR_GRAPH_TABLE} WHERE space IN (SELECT id FROM vector_space WHERE name = ?)`;
 
 // Ids are never used again (AUTOINCREMENT): a graph index built from them must not take a later vector for an
 // earlier one. `chunk_start` finds the chunk a vector names without reading every chunk of its document.
