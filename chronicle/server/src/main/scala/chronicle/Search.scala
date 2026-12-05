@@ -318,8 +318,8 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * row's generation, session, revision and profile and the chunk's ordinal beside the list), rewritten term by term
     * as the lists are cut ([[WordRule.websearch]]). Lexical mode reads the lists alone. In hybrid a candidate's
     * `document` is its list: the nearest pieces are joined to theirs, and the lexical leg takes its best pieces from
-    * the lists and joins the search rows for their vectors. Semantic mode reads no list.
-    * `ch` is the row a leg selects by: a search row in a semantic leg, a list row where the text selects.
+    * the lists and joins the search rows for their vectors. Semantic mode reads no list, and its candidates have no
+    * `document`. `ch` is the row a leg selects by: a search row in a semantic leg, a list row where the text selects.
     *
     * The empty query in lexical mode (the typed text empty) has no word to start from and reads no list: every
     * search row is a candidate, of the score `ts_rank_cd` gives an empty query, so that a scope reaches its pieces
@@ -342,7 +342,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       val dimensions=SearchPolicy.dimensions(config)
       val queryVector=SearchPolicy.vector(vector.getOrElse(throw DomainError("unavailable","query embedding unavailable")),config)
       val hybrid=q.mode==SearchMode.Hybrid
-      val fields=if(hybrid) "ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding" else s"$listed,ch.document,ch.embedding"
+      val fields=if(hybrid) "ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding" else s"$listed,NULL::tsvector AS document,ch.embedding"
       val (nearest,annArgs)=pass match {
         case LegPass.Index =>
           (s"SELECT $fields FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}",
