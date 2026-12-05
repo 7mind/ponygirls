@@ -371,8 +371,8 @@ after 10 seconds, a second one in a row after 20 seconds, and from the third on 
 evidence is pending and Historian is on. A validated and committed attempt or applied settings end the streak. A
 failure is notified when it starts a streak or differs from the failure before it; a repeated one updates the status
 only. The status text reads `failed attempts in a row: N; next attempt in 2m14s`, and the error row keeps the message
-of the last failure. An attempt whose receipt cannot be stored schedules no retry: the error row shows the storage
-error, and applied settings or a restart resume.
+of the last failure. An attempt whose receipt cannot be stored ends the session's attempts: the error row keeps the
+storage error, applied settings do not resume, and a restart of the session does.
 
 ## Evidence and limitations
 

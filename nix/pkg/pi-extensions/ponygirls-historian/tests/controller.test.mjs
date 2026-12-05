@@ -555,7 +555,7 @@ function paced(t, run) {
   let now = Math.ceil(performance.now()); t.mock.method(performance, 'now', () => now);
   const controller = f.make(); t.after(() => controller.dispose());
   const pass = async elapsedMs => { now += elapsedMs; await controller.reconcile(); await new Promise(resolve => setImmediate(resolve)); };
-  return { controller, entries: f.entries, notices, pass };
+  return { controller, entries: f.entries, notices, pass, preferences: f.preferences, defaults: f.defaults, make: f.make };
 }
 
 for (const code of ['output-truncated', 'output-limit', 'context-capacity']) test(`a batch whose answer does not fit (${code}) is halved at once and is no failure in a row; each commit doubles the limit`, async t => {
@@ -682,6 +682,8 @@ test('a request that runs into the deadline is a failure in a row and keeps the 
   await pass(9999); assert.deepEqual(sizes, [10]); await pass(1); assert.deepEqual(sizes, [10, 10]);
 });
 
+const PROVIDER_ERROR = 'Historian provider returned an error; response body not retained';
+
 test('a commit that the store rejects is a failure of the attempt, paced like any other, and no configuration fault', async t => {
   const answers = ['no such episode', 'no such episode', 'valid']; let calls = 0;
   const { controller, entries, notices, pass } = paced(t, async batch => {
@@ -707,4 +709,26 @@ test('a commit that the store rejects is a failure of the attempt, paced like an
   await pass(20000);
   assert.deepEqual(shown(), { calls: 3, failures: 0, nextAttemptInMs: null, error: null, pending: 0, coverageNotices, notices: first.notices });
   assert.match(controller.journal(), /Synthetic episode/);
+});
+
+test('after a receipt that cannot be finished the session attempts nothing more and notifies nothing more, whatever the settings do, until it is restarted', async t => {
+  let calls = 0;
+  const { controller, entries, notices, pass, preferences, defaults, make } = paced(t, async () => { calls++; throw new WorkerFailure('provider-error', NO_METRICS); });
+  const finishing = t.mock.method(JournalStore.prototype, 'finishAttempt', () => { throw new Error('Synthetic receipt storage failure'); });
+  await pass(0); entries.push(userEntry('receipt'));
+  await pass(0); finishing.mock.restore();
+  const shown = () => { const status = controller.statusSnapshot(); return { calls, error: status.error, nextAttemptInMs: status.nextAttemptInMs, notices: [...notices] }; };
+  const blocked = { calls: 1, error: 'Synthetic receipt storage failure', nextAttemptInMs: null, notices: ['Historian: Synthetic receipt storage failure'] };
+  assert.deepEqual(shown(), blocked);
+  await controller.settingsChanged(); await pass(TEN_MINUTES_MS); await pass(TEN_MINUTES_MS);
+  assert.deepEqual(shown(), blocked, 'applied settings do not resume');
+  preferences.write({ ...defaults, enabled: false }); await pass(0);
+  assert.deepEqual(shown(), blocked, 'the error stays shown while Historian is off');
+  preferences.write(defaults); await pass(0); await pass(TEN_MINUTES_MS);
+  assert.deepEqual(shown(), blocked, 'off and on again from elsewhere does not resume');
+  await controller.dispose();
+  const restarted = make(); t.after(() => restarted.dispose());
+  await restarted.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2, 'a restarted session reopens the journal and attempts again');
+  assert.equal(restarted.statusSnapshot().error, PROVIDER_ERROR);
 });

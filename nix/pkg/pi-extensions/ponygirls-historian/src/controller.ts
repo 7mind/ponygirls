@@ -76,6 +76,11 @@ export class HistorianController {
   private attachmentBaseline = true;
   private failures = 0;
   private failureMessage: string | null = null;
+  /**
+   * The storage error of an attempt whose receipt could not be finished. That receipt stays `running` in the journal,
+   * which admits one running attempt per session: nothing can be admitted until a restarted session reopens the journal.
+   */
+  private receiptFault: string | null = null;
   private retryAt = 0;
   private batchLimit = MAX_BATCH_EVENTS;
   private error: string | null = null;
@@ -182,7 +187,7 @@ export class HistorianController {
         if (prior !== null && prior.enabled) this.store.capture(this.owner, false, prior.cursors, [], [`${new Date().toISOString()}: Capture disabled: this interval is not backfilled`]);
         this.projectMarkdown(this.store);
       }
-      this.error = null; return;
+      this.error = this.receiptFault; return;
     }
     const model = config.model;
     if (model === null) throw new Error('Configure /historian model PROVIDER MODEL THINKING before enabling');
@@ -249,7 +254,7 @@ export class HistorianController {
       store.capture(this.owner, true, [...cursors].map(([sourceId, offset]): SourceCursor => ({ sourceId, offset })), evidence, gaps);
       this.configurationFence.captured(key);
       this.attachmentBaseline = false;
-      if (this.working === null && !this.worker.busy && performance.now() >= this.retryAt) {
+      if (this.receiptFault === null && this.working === null && !this.worker.busy && performance.now() >= this.retryAt) {
         const batch = store.batch(this.owner, this.batchLimit);
         if (batch !== null) {
           const recent = store.recent(RECENT_EPISODES);
@@ -296,8 +301,10 @@ export class HistorianController {
                 const failure = error instanceof WorkerFailure ? error : new WorkerFailure('runtime-error', { responseChars: null, usage: null });
                 reported = failure;
                 try { finish({ outcome: failure.code === 'cancelled' ? 'cancelled' : 'failed', failure: failure.code, ...failure.metrics }); }
-                // A receipt that could not be finished stays running and blocks the next admission, so no retry is scheduled.
-                catch (storageError) { this.failures++; this.retryAt = Number.POSITIVE_INFINITY; this.fault(storageError, true); return; }
+                catch (storageError) {
+                  this.failures++; this.receiptFault = storageError instanceof Error ? storageError.message : String(storageError);
+                  this.fault(storageError, true); return;
+                }
               }
               if (this.disposed || request.signal.aborted) return;
               // The receipt records it; the smaller batch is due at once, as the wait before this attempt has passed.
@@ -312,7 +319,7 @@ export class HistorianController {
         }
       }
     });
-    if (this.failures === 0) this.error = null;
+    if (this.failures === 0 || this.receiptFault !== null) this.error = this.receiptFault;
     this.projectMarkdown(store);
   }
   chronicleConfiguration(): ChroniclePreferencesValue { return this.chroniclePreferences.read(); }
@@ -426,7 +433,7 @@ export class HistorianController {
   /** The wait of the retry after a failure, while Historian is on; null when no retry is waiting. */
   private retryWaitMs(enabled: boolean): number | null {
     const wait = this.retryAt - performance.now();
-    return enabled && this.failures > 0 && wait > 0 && Number.isFinite(wait) ? wait : null;
+    return enabled && this.failures > 0 && wait > 0 ? wait : null;
   }
   async settingsChanged(): Promise<void> {
     this.request?.abort(); this.failures = 0; this.retryAt = 0; this.batchLimit = MAX_BATCH_EVENTS;
