@@ -4,6 +4,7 @@ import cats.effect.{Deferred,IO,Ref,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import org.http4s.*
+import org.http4s.client.Client
 import org.http4s.ember.server.EmberServerBuilder
 import org.typelevel.ci.CIString
 import com.comcast.ip4s.*
@@ -378,7 +379,7 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
   for {
     (body,text,own) <- unreadable
     (stamping,stamps,code) <- List(("without the stamp",Nil,"model-identity"),("with another stamp",List(other.id),"model-identity"),("with the bound stamp",List(bound.id),own))
-  } test(s"Bound: an answer $stamping whose body is $body fails $code: the stamp is checked before the body is read") {
+  } test(s"Bound: an answer $stamping whose body is $body fails $code: the stamp decides first") {
     scenario(beyondTheCase) { (server,_,service) => for {
       _ <- server.manifest(reports(bound)) *> server.embedding(stamped(text,stamps*))
       result <- service.bind(bound,true).use(_.client(1,0,EmbeddingTelemetry.noop).flatMap(_.query("fixture").attempt))
@@ -451,6 +452,96 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
       assertEquals(asked,Nil)
       assertEquals(failure(limits).code,"config")
     } }
+  }
+
+  /** A caller that makes the embedding request itself, as the contract of [[EmbeddingGuard]] says: `before` when its
+    * call begins and again immediately before the request, after its own `admission`; `answer` as the check of the
+    * answer's headers. What it gives is the answer's text; `decoded` counts the answers it was given. */
+  private def ownRequest(http: Client[IO],server: Served,guard: EmbeddingGuard,admission: IO[Unit],decoded: Ref[IO,Int]): IO[String] =
+    guard.before *> admission *> guard.before *>
+      JsonHttp.postCheckedF(http,server.operationUrl,"",3.seconds,maxResponseBytes,Json.obj("input"->Json.arr(Json.fromString("fixture"))))(guard.answer)(json => decoded.update(_+1).as(json.noSpaces))
+  test("Guard: a caller that makes its request itself gets its value for a stamped answer, model-identity and nothing of an answer without the bound stamp, wakes the watch by it, and is held while the binding is Changed") {
+    scenario(beyondTheCase) { (server,told,service) => JsonHttp.client(5.seconds).use { http => for {
+      _ <- server.manifest(reports(bound)) *> server.embedding(stamped(vector,bound.id))
+      _ <- service.bind(bound,true).use { binding => for {
+        decoded <- Ref.of[IO,Int](0)
+        own = ownRequest(http,server,binding.guard,IO.unit,decoded)
+        accepted <- own
+        handed <- decoded.get
+        _ <- server.embedding(stamped(vector))
+        unstamped <- own.attempt
+        _ <- eventually("the watch has asked and was answered")(binding.state.map(_!=IdentityState.Verified(reading(0))))
+        confirmed <- binding.state
+        _ <- server.manifest(reports(other)) *> server.embedding(stamped(vector,other.id))
+        stampedOtherwise <- own.attempt
+        _ <- eventually("the binding is Changed")(binding.state.map(reportsOf(_).nonEmpty))
+        changed <- binding.state
+        sent <- server.embeddings
+        questions <- server.manifests
+        held <- own.attempt
+        unsent <- server.embeddings
+        refused <- decoded.get
+        events <- told.all
+      } yield {
+        assertEquals(accepted,io.circe.parser.parse(vector).toOption.get.noSpaces)
+        assertEquals(handed,1)
+        List(unstamped,stampedOtherwise,held).foreach(result => assertEquals(failure(result).code,"model-identity"))
+        assertEquals(confirmed,IdentityState.Verified(reading(1)))
+        assertEquals(changed,IdentityState.Changed(other,reading(2)))
+        assertEquals(questions.size,2)
+        assertEquals(sent.size,3)
+        assertEquals(unsent.size,3)
+        assertEquals(refused,1)
+        assertEquals(events,List(ManifestEvent.Changed(bound.id,other)))
+      } }
+    } yield () } }
+  }
+  test("Guard: a caller whose own admission ends after the binding became Changed is held at its second question: no request") {
+    scenario(shortInterval) { (server,_,service) => JsonHttp.client(5.seconds).use { http => for {
+      _ <- server.manifest(reports(bound)) *> server.embedding(stamped(vector,bound.id))
+      _ <- service.bind(bound,true).use { binding => for {
+        decoded <- Ref.of[IO,Int](0)
+        entered <- Deferred[IO,Unit]
+        release <- Deferred[IO,Unit]
+        waiting <- ownRequest(http,server,binding.guard,entered.complete(()) *> release.get,decoded).attempt.start
+        _ <- eventually("the caller is in its own admission")(entered.tryGet.map(_.nonEmpty))
+        _ <- server.manifest(reports(other))
+        _ <- eventually("the binding is Changed")(binding.state.map(reportsOf(_).nonEmpty))
+        _ <- release.complete(())
+        held <- waiting.joinWithNever
+        sent <- server.embeddings
+      } yield {
+        assertEquals(failure(held).code,"model-identity")
+        assertEquals(sent,Nil)
+      } }
+    } yield () } }
+  }
+  test("Guard: a declared binding's guard is EmbeddingGuard.none: an unstamped answer passes and nothing is asked") {
+    served.use { server => (HttpEmbeddingService.declared(transport(server,emptyCredential).endpoint(bound.space)),JsonHttp.client(5.seconds)).tupled.use { (service,http) => for {
+      _ <- server.manifest(reports(other)) *> server.embedding(stamped(vector))
+      decoded <- Ref.of[IO,Int](0)
+      current <- service.current
+      result <- service.bind(current,true).use(binding => ownRequest(http,server,binding.guard,IO.unit,decoded).map(_->binding.guard))
+      asked <- server.all
+    } yield {
+      assertEquals(result._1,io.circe.parser.parse(vector).toOption.get.noSpaces)
+      assert(result._2 eq EmbeddingGuard.none)
+      assertEquals(asked.map(seen => (seen.method,seen.uri.path.renderString)),List((Method.POST,OperationPath)))
+    } } }.unsafeRunSync()
+  }
+  test("JsonHttp.postCheckedF: the accepted value is postF's: a callback that outlasts the deadline is not interrupted, and its value is the call's") {
+    val deadline=100.millis
+    (for {
+      accepted <- Ref.of[IO,Boolean](false)
+      released <- Ref.of[IO,Boolean](false)
+      checked <- Ref.of[IO,Boolean](false)
+      http = Client[IO](_ => Resource.make(IO.pure(Response[IO](Status.Ok).withEntity("{}")))(_ => released.set(true)))
+      result <- JsonHttp.postCheckedF(http,"http://127.0.0.1/fixture","",deadline,1024,Json.obj())(_ => checked.set(true))(_ => IO.sleep(deadline*3) *> accepted.set(true).as("candidate")).attempt
+      state <- (checked.get,accepted.get,released.get).tupled
+    } yield {
+      assertEquals(result,Right("candidate"))
+      assertEquals(state,(true,true,true))
+    }).unsafeRunSync()
   }
 
   test("Watch: events are told once for each transition, with the ids of the bound and the reported manifest, and none while nothing changes") {

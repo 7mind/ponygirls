@@ -58,11 +58,16 @@ object JsonHttp {
     */
   def postCancelableF[A](client: Client[IO],endpoint: String,credential: String,deadline: FiniteDuration,maxBytes: Int,payload: Json)(decode: Json => IO[A]): IO[A] =
     postAccepted(client,endpoint,credential,deadline,maxBytes,payload)(decode)(identity)
-  /** [[post]] with a check of the answer's headers: `check` is given the headers of an answer of a successful status
-    * before its body is read. A check that fails fails the call with its own error, and nothing of the body is decoded.
+  /** [[postF]] with a check of the answer's headers: `check` is given the headers of an answer of a successful status
+    * and decides first. A check that fails fails the call with its own error, whatever the body holds (a body that is
+    * no JSON or beyond its bound included), and nothing of the answer is given to `decode`. The accepted value is
+    * [[postF]]'s: captured before the response's resources are released, and not cancellable.
     */
+  def postCheckedF[A](client: Client[IO],endpoint: String,credential: String,deadline: FiniteDuration,maxBytes: Int,payload: Json)(check: Headers => IO[Unit])(decode: Json => IO[A]): IO[A] =
+    exchange(client,endpoint,credential,deadline,maxBytes,Some(payload))(posted)(check)(decode)(effect => IO.uncancelable(_ => effect))
+  /** [[postCheckedF]] with a pure decoder. */
   def postChecked[A](client: Client[IO],endpoint: String,credential: String,deadline: FiniteDuration,maxBytes: Int,payload: Json)(check: Headers => IO[Unit])(decode: Json => A): IO[A] =
-    exchange(client,endpoint,credential,deadline,maxBytes,Some(payload))(posted)(check)(json => IO(decode(json)))(effect => IO.uncancelable(_ => effect))
+    postCheckedF(client,endpoint,credential,deadline,maxBytes,payload)(check)(json => IO(decode(json)))
   /** A GET of `endpoint` whose answer is JSON: no body is sent; the credential, the bounds and the failure codes are
     * those of [[post]]. Only a status of 200 to 299 is an answer: every other is `model-http`, a redirect too, and
     * the transport ([[client]]) follows none.
@@ -143,22 +148,12 @@ object EmbeddingClient {
   def resource(config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): Resource[IO,EmbeddingClient] =
     JsonHttp.client(config.deadline).evalMap(client => make(client,config,maxConcurrent,maxQueued,telemetry))
   def make(client: Client[IO],config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): IO[EmbeddingClient] =
-    guarded(client,config,maxConcurrent,maxQueued,telemetry,unguarded)
-  /** What [[guarded]] adds to every call of a client beside [[make]]'s own checks. */
-  private[retrieval] trait Guard {
-    /** Asked when a call begins, and again when the call holds its running slot and its credential, immediately before
-      * the caller's `admit`: a failure fails the call there; `admit` does not run and nothing is sent. */
-    def before: IO[Unit]
-    /** Given the headers of an answer of a successful status before its body is read: a failure fails the call, and
-      * no vector of the answer is given. */
-    def answer(headers: Headers): IO[Unit]
-  }
-  private val unguarded: Guard = new Guard {
-    def before: IO[Unit] = IO.unit
-    def answer(headers: Headers): IO[Unit] = IO.unit
-  }
-  /** [[make]]'s client whose calls pass `guard`. */
-  private[retrieval] def guarded(client: Client[IO],config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry,guard: Guard): IO[EmbeddingClient] = for {
+    guarded(client,config,maxConcurrent,maxQueued,telemetry,EmbeddingGuard.none)
+  /** [[make]]'s client whose calls pass `guard` in the two places [[EmbeddingGuard]] names. `before` is asked when a
+    * call begins, and again when the call holds its running slot and its credential, immediately before the caller's
+    * `admit`: a failure fails the call there; `admit` does not run and nothing is sent. `answer` is the check of the
+    * answer's headers ([[JsonHttp.postChecked]]): a failure fails the call, and no vector of the answer is given. */
+  private[retrieval] def guarded(client: Client[IO],config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry,guard: EmbeddingGuard): IO[EmbeddingClient] = for {
     _ <- IO { config.validate(); RetrievalChecks(maxConcurrent>0 && maxQueued>=0,"config","invalid model admission limits") }
     running <- Semaphore[IO](maxConcurrent.toLong)
     admitted <- Semaphore[IO](maxConcurrent.toLong+maxQueued.toLong)
