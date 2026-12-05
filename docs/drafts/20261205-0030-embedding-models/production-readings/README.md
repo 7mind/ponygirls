@@ -106,3 +106,21 @@ sample's did**: the sample's finding is not an artefact of how the sample's inde
   the queries' vectors were the stored 2-byte copies.
 - The server prepares the statement through its driver and may reach a generic plan; the reading planned each
   execution with its values.
+
+### `32`, `33`: the registered profiles and the jobs under them (13:42 to 13:43 UTC; owner's answer Q443)
+
+Two more statements of counts through the same wrapper (restart counts zero before and after).
+
+| File | What | Answer |
+|---|---|---|
+| `32-registered-profiles` | the profile registry | 4 profiles on **1 embedding space**; 4 annotation identities (policy and descriptor), **none with more than one space**; 1 profile is the target of every owner, the profile of every published session and of every search row; jobs exist under 5 profile ids |
+| `33-jobs-by-profile-kind` | jobs by the kind of their profile (the owners' target; registered and no owner's target; not registered), state, and whether at their source's head. The profiles are numbered in the order of their ids; no id is printed | the target: 12,704 `Complete` at the head (27,430 below), 41 `Failed` at the head (18,758 below), 5 `Queued`, 4 `Running`; three registered profiles that are no owner's target: 684 `Complete` and 1,024 `Failed` at the head together; one profile id that no row registers: 227 `Failed` jobs |
+
+What follows:
+
+- No second embedding space of any annotation identity is registered: by the specification of a change of the
+  embedding space (its section 3.2), installing that unit on this database is an ordinary release that can be rolled
+  back, and the one-way step is the first start under another manifest.
+- Of the 1,286 jobs `Failed` at their source's head (`22`, `23`), 41 are under the owners' target; the others are
+  of earlier annotation identities (the `obsolete-owner-target` and `explicit-rebuild-superseded` jobs of `23`),
+  whose sessions are published under the target.
