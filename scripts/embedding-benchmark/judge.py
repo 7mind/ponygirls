@@ -26,6 +26,53 @@ import store
 BATCH = 2000
 
 
+def checked_store(data, run, earlier):
+    """The identity of the judge's prompt, after the checks a store of grades must pass before a pair of a run is
+    graded into it: it holds grades of this prompt only, and it is bound to the exports the run was made on (the
+    binding is written with the first grading). `earlier`: the store's lines."""
+    prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
+    exports = store.read_json(os.path.join(run, "prepare.json"))["exports"]
+    exports_path = os.path.join(data, "judge", "exports.json")
+    if any(line["prompt"] != prompt for line in earlier):
+        raise SystemExit("refused: the store holds grades of another prompt")
+    if not earlier and not os.path.exists(exports_path):
+        store.write_json(exports_path, exports)
+    if not os.path.exists(exports_path) or store.read_json(exports_path) != exports:
+        raise SystemExit("refused: the store of grades was made on other exports than this run's")
+    return prompt
+
+
+def lacking(run, slices, earlier):
+    """(how many pairs the store holds an answer for, the pooled pairs of the slices of a run that it holds none
+    for: each once, in the pool's order)."""
+    graded = {(line["query_id"], line["piece_id"]) for line in earlier}
+    todo, seen = [], set()
+    for name in slices:
+        for pair in store.read_lines(os.path.join(run, "pool", name + ".jsonl")):
+            key = (pair["query_id"], pair["piece_id"])
+            if key not in graded and key not in seen:
+                seen.add(key)
+                todo.append(pair)
+    return len(graded), todo
+
+
+def grade_into(model, pairs, grades, prompt):
+    """Asks the judge the pairs in batches and appends each answer to the open file `grades`, flushed to the disk
+    after every batch. Returns the number of answers without a grade."""
+    without = 0
+    for start in range(0, len(pairs), BATCH):
+        batch = pairs[start:start + BATCH]
+        answers = model.answers([benchmark_eval.judge_message(pair["query"], pair["passage"], pair["summary"]) for pair in batch], benchmark_eval.JUDGE_SAMPLING)
+        for pair, answer in zip(batch, answers):
+            grade = benchmark_eval.parse_grade(answer)
+            without += 1 if grade is None else 0
+            grades.write(json.dumps({"prompt": prompt, "query_id": pair["query_id"], "piece_id": pair["piece_id"], "grade": grade, "answer": answer}) + "\n")
+        grades.flush()
+        os.fsync(grades.fileno())
+        print("graded %d of %d" % (start + len(batch), len(pairs)), flush=True)
+    return without
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--data-dir", required=True)
@@ -38,43 +85,19 @@ def main():
     data = store.require_data_dir(arguments.data_dir)
     run = os.path.join(data, "runs", arguments.run)
     os.makedirs(os.path.join(data, "judge"), mode=0o700, exist_ok=True)
-    prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
-    exports = store.read_json(os.path.join(run, "prepare.json"))["exports"]
-    exports_path = os.path.join(data, "judge", "exports.json")
     earlier, grades = store.open_appended(os.path.join(data, "judge", "grades.jsonl"))
-    if any(line["prompt"] != prompt for line in earlier):
-        raise SystemExit("refused: the store holds grades of another prompt")
-    if not earlier and not os.path.exists(exports_path):
-        store.write_json(exports_path, exports)
-    if not os.path.exists(exports_path) or store.read_json(exports_path) != exports:
-        raise SystemExit("refused: the store of grades was made on other exports than this run's")
-    graded = {(line["query_id"], line["piece_id"]) for line in earlier}
-    todo, seen = [], set()
-    for name in arguments.slices.split(","):
-        for pair in store.read_lines(os.path.join(run, "pool", name + ".jsonl")):
-            key = (pair["query_id"], pair["piece_id"])
-            if key not in graded and key not in seen:
-                seen.add(key)
-                todo.append(pair)
+    prompt = checked_store(data, run, earlier)
+    graded, todo = lacking(run, arguments.slices.split(","), earlier)
     started = time.monotonic()
     record = {"run": arguments.run, "slices": arguments.slices, "prompt": prompt, "sampling": benchmark_eval.JUDGE_SAMPLING,
-              "model": local_llm.identity(arguments.model_dir), "options": options, "pairs_already_graded": len(graded), "pairs_sent": len(todo), "answers_without_grade": 0}
+              "model": local_llm.identity(arguments.model_dir), "options": options, "pairs_already_graded": graded, "pairs_sent": len(todo), "answers_without_grade": 0}
     if todo:
         model = local_llm.LocalModel(arguments.model_dir, options)
         record["vllm"] = model.version
         record["load_seconds"] = round(time.monotonic() - started, 1)
         started = time.monotonic()
         with grades:
-            for start in range(0, len(todo), BATCH):
-                batch = todo[start:start + BATCH]
-                answers = model.answers([benchmark_eval.judge_message(pair["query"], pair["passage"], pair["summary"]) for pair in batch], benchmark_eval.JUDGE_SAMPLING)
-                for pair, answer in zip(batch, answers):
-                    grade = benchmark_eval.parse_grade(answer)
-                    record["answers_without_grade"] += 1 if grade is None else 0
-                    grades.write(json.dumps({"prompt": prompt, "query_id": pair["query_id"], "piece_id": pair["piece_id"], "grade": grade, "answer": answer}) + "\n")
-                grades.flush()
-                os.fsync(grades.fileno())
-                print("graded %d of %d" % (start + len(batch), len(todo)), flush=True)
+            record["answers_without_grade"] = grade_into(model, todo, grades, prompt)
     else:
         grades.close()
     record["grade_seconds"] = round(time.monotonic() - started, 1)
