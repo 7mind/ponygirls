@@ -12,6 +12,7 @@
 let
   accounts = import ../lib/service-account-options.nix { inherit lib; };
   store = import ../lib/service-clickhouse-options.nix { inherit lib; };
+  embeddingIdentity = import ../lib/embedding-identity.nix { inherit lib; };
   runtimePath =
     path:
     path != null
@@ -78,6 +79,9 @@ let
   maxSourceChunks = 100000;
   bodyChunks = 2 * (blabber.limits.bodyBytes / (blabber.retrieval.maxChunkBytes + 1)) + 1;
   embedding = blabber.retrieval.embedding;
+  # The sizes below follow from the prefixes and the dimensions, which a declared identity alone states here: a
+  # reported one is held against them by the server at start, with the manifest it goes on with.
+  declared = embedding != null && embeddingIdentity.isDeclared embedding;
   # The sizes the server's check-config computes (blabber.Config.EmbeddingSizes), counted the same way: a JSON string's
   # serialised bytes, six bytes per escaped control character, three UTF-8 bytes per UTF-16 unit of a query.
   escapedByteBytes = 6;
@@ -122,15 +126,17 @@ let
       (assertThat (blabber.live.socketsPerAccount >= blabber.live.socketsPerSession) "blabber.live.socketsPerAccount must be at least socketsPerSession: a session's sockets are its account's.")
       (assertThat (blabber.database.limits.maxQueued >= blabber.limits.participantsPerRoom) "blabber.database.limits.maxQueued must hold a full room's waiting pulls: at least limits.participantsPerRoom.")
       (assertThat (bodyChunks <= maxSourceChunks) "blabber.retrieval.maxChunkBytes is too small for limits.bodyBytes: a body would need more than ${toString maxSourceChunks} chunks.")
+      (assertThat (embeddingIdentity.holds embedding) "blabber.retrieval.embedding ${embeddingIdentity.rule}")
       (assertThat (embedding == null || blabber.retrieval.batchSize <= embedding.maxBatch) "blabber.retrieval.batchSize must not exceed retrieval.embedding.maxBatch.")
-      (assertThat (embedding == null || blabber.retrieval.maxChunkBytes + builtins.stringLength embedding.documentPrefix <= embedding.maxInputBytes) "blabber.retrieval.maxChunkBytes with the document prefix must fit retrieval.embedding.maxInputBytes.")
+      (assertThat (!declared || blabber.retrieval.maxChunkBytes + builtins.stringLength embedding.documentPrefix <= embedding.maxInputBytes) "blabber.retrieval.maxChunkBytes with the document prefix must fit retrieval.embedding.maxInputBytes.")
       (assertThat (embedding == null || embedding.maxBatch <= maxEmbeddingBatch) "blabber.retrieval.embedding.maxBatch must be at most ${toString maxEmbeddingBatch}.")
       (assertThat (embedding == null || (embedding.model != "" && embedding.revision != "")) "blabber.retrieval.embedding.model and revision must not be empty.")
-      (assertThat (embedding == null || worstDocumentRequest <= embedding.maxRequestBytes) "blabber.retrieval.embedding.maxRequestBytes must hold the largest document request (batchSize chunks of maxChunkBytes escaped characters after the document prefix).")
-      (assertThat (embedding == null || worstQueryInput <= embedding.maxInputBytes) "blabber.retrieval.embedding.maxInputBytes must hold the largest query (${toString maxQueryUnits} UTF-16 units of three bytes after the query prefix).")
-      (assertThat (embedding == null || worstQueryRequest <= embedding.maxRequestBytes) "blabber.retrieval.embedding.maxRequestBytes must hold the largest query request (every unit escaped).")
-      (assertThat (embedding == null || smallestAnswer <= embedding.maxResponseBytes) "blabber.retrieval.embedding.maxResponseBytes must hold the smallest answer to a full batch.")
+      (assertThat (!declared || worstDocumentRequest <= embedding.maxRequestBytes) "blabber.retrieval.embedding.maxRequestBytes must hold the largest document request (batchSize chunks of maxChunkBytes escaped characters after the document prefix).")
+      (assertThat (!declared || worstQueryInput <= embedding.maxInputBytes) "blabber.retrieval.embedding.maxInputBytes must hold the largest query (${toString maxQueryUnits} UTF-16 units of three bytes after the query prefix).")
+      (assertThat (!declared || worstQueryRequest <= embedding.maxRequestBytes) "blabber.retrieval.embedding.maxRequestBytes must hold the largest query request (every unit escaped).")
+      (assertThat (!declared || smallestAnswer <= embedding.maxResponseBytes) "blabber.retrieval.embedding.maxResponseBytes must hold the smallest answer to a full batch.")
       (assertThat (embedding == null || blabberRules.operationUrl.admits embedding.operationUrl) blabberRules.operationUrl.message)
+      (assertThat (embedding == null || embedding.manifestUrl == null || blabberRules.manifestUrl.admits embedding.manifestUrl) blabberRules.manifestUrl.message)
       (assertThat (blabberRules.jdbcUrl.admits blabber.database.jdbcUrl) blabberRules.jdbcUrl.message)
       (assertThat (blabberRules.origin.admits cfg.urls.blabber) blabberRules.origin.message)
       (assertThat ((pool.requestConnections == null) == (pool.backgroundConnections == null)) "blabber.database.limits.requestConnections and backgroundConnections must be set together.")
@@ -146,6 +152,8 @@ in
   (assertThat (!cfg.manure.enable || (runtimePath cfg.manure.dataDirectory && (cfg.manure.migrationReceiptDirectory == null || runtimePath cfg.manure.migrationReceiptDirectory))) "Manure payload/control roots must be explicit absolute runtime paths, independent of existing credentials.")
   (assertThat (!cfg.manure.enable || runtimePath cfg.manure.database.passwordFile) "Manure database credentials must be runtime file references.")
   (assertThat (!cfg.haystack.enable || cfg.haystack.database == null || runtimePath cfg.haystack.database.passwordFile) "Haystack database credentials must be runtime file references.")
+  (assertThat (!cfg.haystack.enable || embeddingIdentity.holds cfg.haystack.retrieval.embedding) "haystack.retrieval.embedding ${embeddingIdentity.rule}")
+  (assertThat (!cfg.manure.enable || embeddingIdentity.holds cfg.manure.embedding) "manure.embedding ${embeddingIdentity.rule}")
   (assertThat pkgs.stdenv.hostPlatform.isLinux "user servers require Linux.")
   (assertThat (runtimePath cfg.stateDirectory) "stateDirectory must be an absolute runtime path outside the Nix store, without whitespace or config metacharacters.")
   (assertThat (runtimePath cfg.crawl4ai.tokenFile) "crawl4ai.tokenFile must be an absolute runtime path outside the Nix store.")

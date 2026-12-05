@@ -9,6 +9,7 @@ let
   cfg = config.smind.services.haystack;
   accounts = import ../lib/service-account-options.nix { inherit lib; };
   indexingPolicy = import ../lib/service-indexing-options.nix { inherit lib; };
+  embeddingIdentity = import ../lib/embedding-identity.nix { inherit lib; };
   store = import ../lib/service-clickhouse-options.nix { inherit lib; };
   heap = import ../lib/native-heap-options.nix { inherit lib; };
   onClickhouse = store.selected cfg;
@@ -70,7 +71,7 @@ let
     webRoot = "${cfg.package}/share/haystack/web";
     authReloadMs = 1000;
     auth = authSettings // { insecureHttpOrigins = [ ]; };
-    retrieval = cfg.retrieval // { embedding = if cfg.retrieval.embedding == null then null else cfg.retrieval.embedding // { credentialFile = "$CREDENTIALS_DIRECTORY/embedding-key"; }; };
+    retrieval = cfg.retrieval // { embedding = if cfg.retrieval.embedding == null then null else embeddingIdentity.render cfg.retrieval.embedding // { credentialFile = "$CREDENTIALS_DIRECTORY/embedding-key"; }; };
   } // lib.optionalAttrs (cfg.database != null) {
     database = {
       inherit (cfg.database) jdbcUrl user limits;
@@ -293,6 +294,7 @@ in
         origin = cfg.publicUrl;
       } ++ [
         { assertion = lib.all (p: lib.hasPrefix "/" p && !(lib.hasPrefix "/nix/store/" p)) (lib.optional (cfg.database != null) cfg.database.passwordFile ++ lib.concatMap (u: map (t: t.tokenHashFile) (builtins.attrValues u.tokens)) (builtins.attrValues cfg.users) ++ lib.optional (cfg.retrieval.embedding != null) cfg.retrieval.embedding.credentialFile); message = "smind.services.haystack: credentials must be absolute runtime paths, never source/store files."; }
+        { assertion = embeddingIdentity.holds cfg.retrieval.embedding; message = "smind.services.haystack: retrieval.embedding ${embeddingIdentity.rule}"; }
 
         {
           assertion = cfg.listenAddress == "127.0.0.1" || cfg.listenAddress == "::1" || cfg.allowPublicListen;
