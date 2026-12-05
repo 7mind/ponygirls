@@ -693,6 +693,10 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     val place=cards(s,"a",card("zinc")).evidence.find(_.sessionId==second).get.matches.head
     assertEquals((place.kind,place.span.messageId,new String(long.getBytes(UTF_8).slice(place.span.start,place.span.end),UTF_8)),(ArchiveMatchKind.Literal,"m0","zinc"))
     assert(place.span.start>Fragments.maxBytes,place.toString)
+    // A published session whose title holds a word that no piece of it holds: the word of the title gives it no place.
+    // Its one piece is in the operand's window, as every piece of a corpus smaller than a window is: a semantic piece.
+    val noted=publish(s,"a",source(List("an unrelated note")).copy(metadata=Fixtures.snapshot().metadata.copy(title="pulsar notes")))
+    assertEquals(cards(s,"a",card("pulsar")).evidence.find(_.sessionId==noted).map(_.matches.map(found => (found.kind,found.view))),Some(List((ArchiveMatchKind.Semantic,s.archive.session("a",noted).view))))
     // A head that only a metadata value selects has no evidence.
     val titled=s.archive.ingest("a",source(List("unrelated")).copy(metadata=Fixtures.snapshot().metadata.copy(title="quartz ledgerbook"))).sessionId
     val byTitle=cards(s,"a",card("quartz"))
