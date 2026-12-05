@@ -255,7 +255,8 @@ room at its message, or "Back to results" when retention removed it).
   open the search page with the draft `room:<id> ` and the caret after it (choice 10, view 9b; "/" in the composer or
   any other editable control, or inside a dialog, types or does what it does there); a search page shown without a
   search made has the focus in its field (after the room's menu and "/", and when the address or a refused submission
-  from the masthead's field opens it), while an accepted submission from the masthead's field leaves the focus there.
+  from the masthead's field opens it); where the focus is after an accepted submission from the masthead's field is
+  not guaranteed.
   Checks before sending: the dialect's refusals, then the contract's fixed bounds (a search text of 1 to 2,048 UTF-16
   units, without NUL; `limit` 20 of at most 50; an offset below the mode's remembered `rankingLimit`; the mode and the
   kind offered by `capabilities`, read first when they are not fresh); a refused search sends nothing and changes
