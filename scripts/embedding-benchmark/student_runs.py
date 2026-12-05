@@ -5,8 +5,9 @@ benchmark's data directory is written to (the plan's section 5 and amendment A5 
     adopt     makes <student-dir>/runs/<run> of the benchmark's run of that name: its tables, its query tables, its
               vectors and prepare.json by links, its rankings by copies (a pool is the union of the ranking files
               a run holds, and the unit's models join them), and a copy of the store of grades with its exports
-              (<student-dir>/judge/), to which the unit's grades are appended. The harness's scripts then take
-              --data-dir <student-dir>.
+              (<student-dir>/judge/), from which the store of the judge that made them starts (student_judge.py:
+              a store of its own for each judge). The harness's embed, rank and pool then take --data-dir
+              <student-dir>; its judge and measure take a judge's view.
     reserved  makes <student-dir>/runs/<to> of an adopted run: the same tables by links, and the query tables with
               candidates restricted to the reserved corpus (the corpus's sessions of families none of whose
               sessions was trained on: chronicle/kept.json and list.json). A query of R or T is scored when at
