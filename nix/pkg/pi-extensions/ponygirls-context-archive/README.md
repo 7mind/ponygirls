@@ -177,17 +177,23 @@ and listed again every time. On the session measured in
 more than half of the journal and over nine tenths of the objects Pi copies
 before each request.
 
-While the archive is ON, the `context` handler therefore leaves an answer's
-thinking blocks out of the request when
+While the archive is ON, its handler of Pi's `context_with_system` event
+therefore leaves an answer's thinking blocks out of the request when, in the
+part of the branch that Pi builds the context from (from the entry the latest
+compaction keeps first),
 
-- a context edit after the answer changed an earlier message of the context
-  (an edit of the answer's own entry does not count),
+- a context edit after the answer changed a message entry that stands before
+  the answer (an edit of the answer's own entry does not count),
 - a compaction came after the answer, or
 - the answer or a later one carries the API's report of a dropped thinking
   block (`anthropic_input_transformations` with a `thinking_dropped` item).
 
-Only the request changes: the session keeps every block, and an answer's text
-and tool calls are sent as they are.
+This is a rule, not the API's own check: by its third clause the blocks
+written up to the latest report are left out even if the API would still
+accept some of them; the model then no longer sees that older reasoning.
+
+No message of the request or of the session is changed: the request gets
+copies of the stripped answers, with their text and tool calls as they are.
 
 - It applies only while the archive is ON: `/context-archive off` sends every
   thinking block again, and so does a settings fault.
@@ -195,11 +201,16 @@ and tool calls are sent as they are.
   tool result or system message) and the last answer are never touched. After
   a pass in the middle of a turn the API therefore still reports the blocks of
   that turn, in short lists, until the turn ends.
+- An answer that would keep neither a tool call nor text keeps its blocks: Pi
+  sends nothing of an answer without either, and holds a system update that
+  stands before it back until the next answer it sends. The API goes on
+  reporting the blocks of such an answer, and by the third clause every
+  earlier block then counts as stale.
+- Only what Pi sends as a thinking block is left out: a redacted item, or one
+  with a signature. An unsigned thinking item is not touched: Pi sends one
+  with text as visible text, and leaves a blank one out itself.
 - For any other cause (a changed system message, for one) it acts one request
   late: after the API's first report.
-- The blocks written up to the latest report are left out even if the API
-  would still accept some of them; the model then no longer sees that older
-  reasoning.
 - Only answers of the `anthropic-messages` API are concerned.
 
 ## Disable, compaction and failures
