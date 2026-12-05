@@ -73,6 +73,11 @@ class IndexedSearchTest extends munit.FunSuite {
     }
   }
   private val haystackTemplate=1
+  // The fixture's classes: one session in `targetEvery` holds `targetterm`; of `ownerClasses` sessions one is `a`'s, one `b`'s.
+  private val targetEvery=61
+  private val ownerClasses=100
+  private val ownerA=0
+  private val ownerB=1
   private val needleTemplate=37
   // Production backfill projects one template revision per project class and the rest are copied (identical snapshots);
   // the HNSW index is dropped so that Database.initialize() builds it in one pass instead of one insert per row.
@@ -87,7 +92,7 @@ class IndexedSearchTest extends munit.FunSuite {
       Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published) SELECT sid,owner,i::text,1,gid FROM fixture")
       Sql.exec(c,s"$revision WHERE $templates",snapshot)
       Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format) SELECT gid,sid,1,?,'ContextAwareProblems' FROM fixture",config.profile)
-      Sql.exec(c,s"INSERT INTO ch_chunks SELECT cid,gid,?::jsonb || jsonb_build_object('id',cid,'sessionId',sid),to_tsvector('english',CASE WHEN i%61=0 THEN 'targetterm synthetic' ELSE 'commonterm synthetic' END),(SELECT array_agg(sin(i*d*0.031)+cos(i*d*0.017))::vector FROM generate_series(1,${config.embedding.dimensions})d),0 FROM fixture",chunk)
+      Sql.exec(c,s"INSERT INTO ch_chunks SELECT cid,gid,?::jsonb || jsonb_build_object('id',cid,'sessionId',sid,'text',CASE WHEN i%61=0 THEN 'targetterm synthetic' ELSE 'commonterm synthetic' END),to_tsvector('english',CASE WHEN i%61=0 THEN 'targetterm synthetic' ELSE 'commonterm synthetic' END),(SELECT array_agg(sin(i*d*0.031)+cos(i*d*0.017))::vector FROM generate_series(1,${config.embedding.dimensions})d),0 FROM fixture",chunk)
       Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=2")
       Sql.exec(c,s"DROP INDEX ch_search_hnsw_d${config.embedding.dimensions}")
       val ab=UUID.randomUUID(); val bc=UUID.randomUUID()
@@ -132,13 +137,26 @@ class IndexedSearchTest extends munit.FunSuite {
       val lexical=query(SearchMode.Lexical)
       val lexicalPage=index.pageStatement(index.statement("c",lexical,None),lexical)
       val gin=explain(c,lexicalPage); println("PRODUCTION NATURAL GIN\n"+gin)
-      assert(gin.contains("ch_search_fts"),gin)
+      // Lexical mode reads the word lists alone: their index, and neither the search rows nor the old index.
+      assert(gin.contains("ch_search_words_fts"),gin); assert(!gin.contains("ch_search_fts") && !gin.contains("ch_search_chunks"),gin)
+      val hybrid=query(SearchMode.Hybrid)
+      val hybridPlan=explain(c,index.pageStatement(index.statement("c",hybrid,embedding),hybrid)); println("PRODUCTION NATURAL HYBRID\n"+hybridPlan)
+      assert(hybridPlan.contains("ch_search_hnsw_d32") && hybridPlan.contains("ch_search_words_fts") && !hybridPlan.contains("ch_search_fts"),hybridPlan)
+      // The empty lexical query under a scope has no word to start from: it reaches the scope's pieces through the
+      // index of their sessions and reads no list. Planned, not executed: the subject is the planner's choice.
+      val scope=Sql.rows(c,"SELECT id FROM ch_sources WHERE owner='c' ORDER BY id LIMIT 3")(_.getObject(1,classOf[UUID])).mkString("{",",","}")
+      val browse=SearchQuery("",SearchMode.Lexical,emptyFilter,resultSize,0)
+      val scopedPage=index.pageStatement(index.statement("c",browse,None,LegPass.Index,Some(scope)),browse)
+      val scoped=Sql.rows(c,"EXPLAIN "+scopedPage.sql,scopedPage.args*)(_.getString(1)).mkString("\n"); println("PRODUCTION SCOPED EMPTY LEXICAL\n"+scoped)
+      assert(scoped.contains("ch_search_session") && !scoped.contains("ch_search_words"),scoped)
       val generic=genericExplain(c,page)
       println("PRODUCTION GENERIC HNSW\n"+generic); assert(generic.contains("ch_search_hnsw_d32"),generic)
       val genericGin=genericExplain(c,lexicalPage)
-      println("PRODUCTION GENERIC GIN\n"+genericGin); assert(genericGin.contains("ch_search_fts"),genericGin)
+      println("PRODUCTION GENERIC GIN\n"+genericGin); assert(genericGin.contains("ch_search_words_fts") && !genericGin.contains("ch_search_fts"),genericGin)
       Sql.exec(c,"SET LOCAL enable_indexscan = off"); Sql.exec(c,"SET LOCAL enable_bitmapscan = off")
-      val disabled=explain(c,page); println("PRODUCTION INDEX-DISABLED CONTROL\n"+disabled)
+      // Planned, not executed: the control asserts the shape of the plan, and without its indexes the statement runs
+      // for 19 to 24 s under the 30 s statement deadline.
+      val disabled=Sql.rows(c,"EXPLAIN "+page.sql,page.args*)(_.getString(1)).mkString("\n"); println("PRODUCTION INDEX-DISABLED CONTROL\n"+disabled)
       assert(!disabled.contains("ch_search_hnsw_d32"),disabled)
       assert(disabled.contains("Seq Scan on ch_search_chunks"),disabled)
     }
@@ -162,6 +180,8 @@ class IndexedSearchTest extends munit.FunSuite {
     }
     val lexical=index.search("a",query(SearchMode.Lexical),None)
     assertEquals(lexical.countScope,SearchCountScope.ExactMatches); assertEquals(lexical.rankingLimit,None)
+    // The sessions whose piece holds the term, of the owners reader `a` reads: its own and those of `b`.
+    assertEquals(lexical.total,(1 to corpusSize).count(i => i%targetEvery==0 && (i%ownerClasses==ownerA || i%ownerClasses==ownerB)))
     val hybrid=index.search("a",query(SearchMode.Hybrid),Some(vector(100,testDimensions)))
     assertEquals(hybrid.countScope,SearchCountScope.CandidateWindow); assertEquals(hybrid.rankingLimit,Some(SearchPolicy.rankingLimit(SearchMode.Hybrid)))
     val bounded=index.search("b",query(SearchMode.Semantic),Some(vector(101,testDimensions)))

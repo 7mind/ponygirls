@@ -269,6 +269,32 @@ def file_payload(rng: random.Random, kind: str, base: str):
     raise ValueError(kind)
 
 
+# The report set of the search-unification mockups (scene `su` of capture.mjs): every artifact is tagged "report".
+def report_files(prefix: str, count: int, named: str) -> dict[str, bytes]:
+    files = {f"{prefix}/part-{index:02}.csv": b"quarter,value\n" for index in range(count - 1)}
+    files[named] = b"quarter,value\nq3,1\n"
+    return files
+
+
+REPORTS = [
+    dict(owner="alice", name="Quarterly numbers 2026-Q3", kind="dir", visibility="public", tags=["report", "finance", "q3", "quarterly"],
+         hostname="build-host", project_path="/work/project", expires_in_s=12 * 86400, files=report_files("reports/2026-q3", 12, "reports/2026-q3/numbers.csv")),
+    dict(owner="bob", name="numbers-summary.pdf", kind="file", visibility="internal", tags=["report", "summary"], files={"numbers-summary.pdf": pdf(2)}),
+    dict(owner="alice", name="Board report, third quarter", kind="dir", visibility="external", tags=["report", "board", "finance", "quarterly", "2026"],
+         hostname="build-host", project_path="/work/board-report", expires_in_s=26 * 86400, files=report_files("tables", 7, "tables/numbers-by-region.xlsx")),
+    dict(owner="bot", name="q3-export", kind="dir", visibility="internal", tags=["report", "export"],
+         hostname="build-host", project_path="/work/project", expires_in_s=40 * 86400, files=report_files("export/quarterly", 46, "export/quarterly/numbers-raw.parquet")),
+    dict(owner="bob", name="Annual figures, draft", kind="file", visibility="public", tags=["report", "draft"], files={"annual-figures.md": b"# Annual figures\n"}),
+    dict(owner="alice", name="sales-by-quarter.csv", kind="file", visibility="internal", tags=["report"], files={"sales-by-quarter.csv": b"quarter,sales\nq3,1\n"}),
+]
+
+
+def seed_reports(fix, users: dict) -> None:
+    for report in REPORTS:
+        fields = dict(report)
+        upload(types.SimpleNamespace(http=fix.http, api_base=fix.api_base), users[fields.pop("owner")]["token"], **fields)
+
+
 def seed(fix, users: dict, count: int, log) -> dict:
     """Upload the corpus and the named showcase artifacts. Returns a manifest of ids by role."""
     rng = random.Random(RNG_SEED)

@@ -132,7 +132,7 @@ class Server:
                       maxBodyBytes=268435456, maxFileBytes=268435456, maxMessages=100000)
         for kind, path in (('annotation', '/v1/chat/completions'), ('embedding', '/v1/embeddings')):
             config[kind].update(endpoint=stub_origin + path, credentialFile=str(root / 'empty'), model=f'stub-{kind}', revision='ann-budget', timeoutSeconds=60)
-        config['annotation'].update(requestPolicy='strict-json-schema', maxResponseBytes=1048576)
+        config['annotation'].update(maxResponseBytes=1048576)
         config['embedding'].update(dimensions=DIMENSIONS, sendDimensions=False, maxResponseBytes=16 * 1024 * 1024, queryPrefix='query: ', documentPrefix='passage: ')
         (root / f'{label}.json').write_text(json.dumps(config))
         log = (root / f'{label}.log').open('w')
@@ -267,7 +267,8 @@ INSERT INTO ch_problem_passages(generation,id,ordinal,initial_summary,value,span
   FROM ann_map m, ch_problem_passages p WHERE p.generation=:'tgen';
 INSERT INTO ch_generation_tags(generation,tag) SELECT m.generation,t.tag FROM ann_map m, ch_generation_tags t WHERE t.generation=:'tgen';
 INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
-  SELECT md5(m.n||':'||c.id)::uuid,m.generation,jsonb_set(jsonb_set(c.value,'{{id}}',to_jsonb(md5(m.n||':'||c.id)::uuid::text)),'{{sessionId}}',to_jsonb(m.session::text)),
+  SELECT md5(m.n||':'||c.id)::uuid,m.generation,jsonb_set(jsonb_set(jsonb_set(c.value,'{{id}}',to_jsonb(md5(m.n||':'||c.id)::uuid::text)),'{{sessionId}}',to_jsonb(m.session::text)),
+      '{{text}}',to_jsonb((c.value->>'text')||' '||coalesce('topic'||m.topic,'notopic'))),
     c.document||to_tsvector('english',coalesce('topic'||m.topic,'notopic')),
     CASE WHEN m.topic IS NULL THEN v.r ELSE t.c + v.r*array_fill(0.03::real,ARRAY[{DIMENSIONS}])::vector END,c.ordinal
   FROM ann_map m CROSS JOIN ch_chunks c LEFT JOIN ann_topics t ON t.name=m.topic
@@ -294,7 +295,8 @@ def hold_invisible():
 BEGIN;
 INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id)
   SELECT md5('invisible-{k}')::uuid,md5('invisible')::uuid,1,profile,'ContextAwareProblems',0,gen_random_uuid() FROM ch_index_profiles LIMIT 1;
-INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT md5('invisible-{k}-'||i)::uuid,md5('invisible-{k}')::uuid,'{{}}'::jsonb,to_tsvector('english','topicalpha'),
+INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT md5('invisible-{k}-'||i)::uuid,md5('invisible-{k}')::uuid,
+    jsonb_build_object('id',md5('invisible-{k}-'||i)::uuid,'sessionId',md5('invisible')::uuid,'text','topicalpha','summary','','tags','[]'::jsonb,'spans','[]'::jsonb,'score',0),to_tsvector('english','topicalpha'),
   t.c + (SELECT array_agg(random()*2-1)::vector FROM generate_series(1,{DIMENSIONS}) WHERE i>0)*array_fill(0.003::real,ARRAY[{DIMENSIONS}])::vector,i
   FROM generate_series(1,{per}) i, ann_topics t WHERE t.name='alpha';
 INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding)

@@ -17,7 +17,7 @@ const origin = `http://127.0.0.1:${address.port}`, PAGE = 'tests-browser/goal50.
 const browser = await chromium.launch({ headless: true }), errors = [];
 const DESKTOP = { width: 1440, height: 900 }, WIDE = { width: 1280, height: 900 }, LAPTOP = { width: 1024, height: 700 }, PHONE = { width: 390, height: 844 };
 // Application constants the cases depend on (Archive.tsx, archive-refresh.ts, ExpressionInput.tsx) and the shared token heights (tokens.css).
-const PAGE_SIZE = 50, DEBOUNCE_MS = 350, REFRESH_MS = 20_000, REFRESH_READ_MULTIPLE = 9, HINT_DEBOUNCE_MS = 180, MASTHEAD_H = 48, VIEWBAR_H = 56;
+const PAGE_SIZE = 50, DEBOUNCE_MS = 350, REFRESH_MS = 20_000, REFRESH_READ_MULTIPLE = 9, HINT_DEBOUNCE_MS = 180, MASTHEAD_H = 48, VIEWBAR_H = 56, GUTTER_PHONE = 12;
 const SCROLL_TOLERANCE = 2, MAX_APPENDS = 20, QUIESCE_TASKS = 20;
 
 async function sceneAt(viewport, scheme, configure) {
@@ -45,6 +45,7 @@ const button = (page, name) => main(page).getByRole('button', { name, exact: tru
 const listState = (page, state) => main(page).locator(`[data-list-state="${state}"]`);
 const counter = page => main(page).getByRole('status', { name: 'Archive status', exact: true });
 const orderToggle = page => main(page).getByRole('group', { name: 'Result order', exact: true });
+const presentation = page => main(page).getByRole('group', { name: 'Presentation', exact: true });
 const relevance = page => orderToggle(page).getByRole('button', { name: 'Relevance', exact: true });
 const pill = page => button(page, 'Updates available · show latest');
 const navLink = (page, name) => page.getByRole('navigation', { name: 'Main navigation', exact: true }).getByRole('link', { name, exact: true });
@@ -118,6 +119,16 @@ try {
       assert.deepEqual(await scrollers(page), [], `${where}: no inner vertical scroller`);
       assert.ok(await page.evaluate(() => document.documentElement.scrollHeight > innerHeight), `${where}: the document scrolls`);
       assert.equal(await horizontalOverflow(page), false, `${where}: no sideways document overflow`);
+      const viewbar = await main(page).locator('.viewbar').boundingBox(), group = await presentation(page).boundingBox(), status = await counter(page).boundingBox();
+      assert.ok(group.x >= viewbar.x && group.x + group.width <= viewbar.x + viewbar.width && group.y >= viewbar.y && group.y + group.height <= viewbar.y + viewbar.height, `${where}: the presentation switch lies inside the view bar`);
+      assert.ok(await counter(page).evaluate(element => element.scrollWidth <= element.clientWidth), `${where}: the counter's text fits its box`);
+      const parts = await main(page).locator('.viewbar > *').evaluateAll(items => items.map(item => { const box = item.getBoundingClientRect(); return { left: box.left, right: box.right, top: box.top, bottom: box.bottom }; }));
+      assert.ok(parts.every((part, index) => parts.slice(index + 1).every(other => part.right <= other.left || other.right <= part.left || part.bottom <= other.top || other.bottom <= part.top)), `${where}: no part of the view bar overlaps another: ${JSON.stringify(parts)}`);
+      if (viewport === PHONE) {
+        const refresh = await button(page, 'Refresh archive').boundingBox(), options = await button(page, 'Conversations table options').boundingBox();
+        assert.ok(status.y + status.height <= group.y && status.width > group.width, `${where}: the counter has a row of its own above the switch`);
+        assert.ok(group.x === viewbar.x + GUTTER_PHONE && group.x + group.width <= refresh.x && refresh.x + refresh.width <= options.x && Math.round(options.x + options.width) === viewport.width - GUTTER_PHONE && refresh.y === group.y && options.y === group.y, `${where}: the switch at the left, Refresh and table options at the right of one row`);
+      } else { assert.equal(viewbar.height, VIEWBAR_H, `${where}: the view bar is one row`); assert.ok(status.x + status.width <= group.x, `${where}: the counter ends before the switch`); }
       await page.evaluate(() => window.scrollTo(0, 1500));
       const geometry = await page.evaluate(() => {
         const masthead = document.querySelector('header').getBoundingClientRect(), viewbar = document.querySelector('form[role="search"]').parentElement.getBoundingClientRect();
