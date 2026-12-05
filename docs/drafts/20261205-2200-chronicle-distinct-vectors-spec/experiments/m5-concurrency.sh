@@ -79,6 +79,33 @@ before=$(q -c "SELECT pg_relation_filenode('c_default'), count(DISTINCT xmin::te
 q -c "ALTER TABLE c_default ADD COLUMN vector_form text NOT NULL DEFAULT 'piece' CHECK (vector_form IN ('piece', 'text'))" >/dev/null
 after=$(q -c "SELECT pg_relation_filenode('c_default'), count(DISTINCT xmin::text), pg_relation_size('c_default') FROM c_default")
 echo "C7 file|distinct xmin|bytes of a table before and after ADD COLUMN ... NOT NULL DEFAULT: $before and $after; every row reads $(q -c "SELECT string_agg(DISTINCT vector_form, ',') FROM c_default")"
+
+# C8 (SV.R19, condition 3): a reference committed after an erasing unit's transaction began and before the unit
+# locked the vector row. At READ COMMITTED the unit's second statement has a snapshot of its own; at REPEATABLE READ
+# it has the transaction's.
+unit() { # $1: the isolation level; $2: the key; $3: the chunk of the reference that commits meanwhile
+  q -c "INSERT INTO c_vectors VALUES($(key "$2"), $(vec 5)) ON CONFLICT DO NOTHING" >/dev/null
+  { q -c "BEGIN ISOLATION LEVEL $1" -c "SELECT count(*) FROM c_pieces" -c "SELECT pg_sleep(2)" \
+      -c "SELECT 1 FROM c_vectors WHERE text_key = $(key "$2") FOR UPDATE SKIP LOCKED" \
+      -c "DELETE FROM c_vectors v WHERE text_key = $(key "$2") AND NOT EXISTS (SELECT 1 FROM c_pieces r WHERE r.text_key = v.text_key)" -c "COMMIT" >/dev/null 2>"$scratch/unit" \
+      && echo "the unit committed" || echo "the unit failed: $(grep -o 'violates foreign key constraint\|could not serialize access[a-z ]*' "$scratch/unit" | head -1)"; } >"$scratch/unit-result" &
+  sleep 0.5; q -c "INSERT INTO c_pieces VALUES($3, $(key "$2"))" >/dev/null; wait
+  echo "C8 at $1, a reference committed between the unit's first statement and its lock: $(cat "$scratch/unit-result"); the vector row exists: $(q -c "SELECT count(*) FROM c_vectors WHERE text_key = $(key "$2")"); its references: $(q -c "SELECT count(*) FROM c_pieces WHERE text_key = $(key "$2")")"
+}
+unit "READ COMMITTED" f 6
+unit "REPEATABLE READ" g 7
+
+# C9 (SV.R6, statements 2 and 3): a key committed by another writer after a writer's transaction began.
+writer() { # $1: the isolation level; $2: the key
+  { q -c "BEGIN ISOLATION LEVEL $1" -c "SELECT count(*) FROM c_pieces" -c "SELECT pg_sleep(2)" \
+      -c "INSERT INTO c_vectors VALUES($(key "$2"), $(vec 7)) ON CONFLICT (text_key) DO NOTHING" \
+      -c "SELECT 'locked ' || count(*) FROM (SELECT 1 FROM c_vectors WHERE text_key = $(key "$2") FOR KEY SHARE) l" -c "COMMIT" 2>"$scratch/writer" | grep locked \
+      || echo "failed: $(grep -o 'could not serialize access[a-z ]*' "$scratch/writer" | head -1)"; } >"$scratch/writer-result" &
+  sleep 0.5; q -c "INSERT INTO c_vectors VALUES($(key "$2"), $(vec 6))" >/dev/null; wait
+  echo "C9 at $1, a key committed by another writer after the transaction began: the insertion that does nothing on a conflict, then SV.R6's lock: $(cat "$scratch/writer-result")"
+}
+writer "READ COMMITTED" h
+writer "REPEATABLE READ" i
 rm -rf "$scratch"
 q -c "DROP TABLE c_log, c_pieces, c_chunks, c_vectors, c_default CASCADE" -c "DROP FUNCTION c_row(), c_statement()" >/dev/null
 echo "# $(date -u +%Y-%m-%dT%H:%M:%SZ) done; load $(cut -d' ' -f1-3 /proc/loadavg)"
