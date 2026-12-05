@@ -19,7 +19,7 @@ try {
   const { LiveProvider } = await vite.ssrLoadModule("/src/Live.tsx");
   const browse = (view) => renderToStaticMarkup(createElement(LiveProvider, { onAuthLost() {} }, createElement(Browse, {
     initial: { query: "", order: { kind: "relevance" }, migrationError: null },
-    view, active: true, userId: "op", activityProjectId: "agent-activity", onOpen() {}, onAuthLost() {},
+    view, earlierSearchText: false, active: true, userId: "op", activityProjectId: "agent-activity", onOpen() {}, onAuthLost() {},
   })));
   const html = browse({ presentation: "list", preset: "browse" });
   assert.doesNotMatch(html, />Next<|>Back</, "cursor pagination must not be exposed as pages");

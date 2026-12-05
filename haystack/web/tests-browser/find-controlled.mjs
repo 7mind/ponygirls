@@ -58,6 +58,7 @@ const vite = await createServer({ root, optimizeDeps: { include: ["react", "reac
         api.find = async (request) => {
           const answer = await window.controlledFind(request);
           if ('refusal' in answer) throw new RetrievalUnavailable(answer.refusal);
+          if ('outage' in answer) throw new NetworkError();
           if ('diagnostics' in answer) throw new ApiError(400, {code:'invalid-query', message:'invalid query', spans:answer.diagnostics});
           return answer;
         };
@@ -116,6 +117,9 @@ try {
   /** Settled with `rows` rows or cards. */
   const settled = (page, rows) => page.waitForFunction((count) => [...document.querySelectorAll("section.browse, section.retrieve")].some((view) =>
     view.getClientRects().length > 0 && view.getAttribute("aria-busy") === "false" && view.querySelectorAll("tbody tr[data-row-id], li[data-hit-key]").length === count), rows);
+  /** The view shown is settled on `query`: its field holds it and nothing is in flight. */
+  const showing = (page, query) => page.waitForFunction((text) => [...document.querySelectorAll("section.browse, section.retrieve")].some((view) =>
+    view.getClientRects().length > 0 && view.getAttribute("aria-busy") === "false" && view.querySelector('input[role="combobox"]').value === text), query);
   /**
    * A page on `hash`. `find`, `analyze` and `complete` answer the view's requests, which are recorded as the view made
    * them (`cursor` null: a first page); `change` sends a live change, `inbox` counts the reads that follow one.
@@ -264,6 +268,13 @@ try {
     await input(page).fill("mo");
     await options.nth(2).waitFor();
     assert.deepEqual(await options.allInnerTexts(), ["modified-by:", "modified-at", "mode:"], "mode: joins the server's field names for a beginning of it");
+    await input(page).fill("deploy MODE:Hybrid");
+    // The suggestions of the token at the caret lie over the shortcut row: they are dismissed first.
+    await options.nth(2).waitFor();
+    await input(page).press("Escape");
+    await shown(page).getByRole("button", { name: "Add mode filter", exact: true }).click();
+    assert.equal(await input(page).inputValue(), "deploy MODE:Hybrid", "a draft that holds a directive gets no second one");
+    assert.deepEqual(await input(page).evaluate((element) => [element === document.activeElement, element.selectionStart, element.selectionEnd]), [true, 12, 18], "the value of its directive is selected");
     await done();
   });
 
@@ -336,6 +347,7 @@ try {
     await settled(page, 2);
     assert.deepEqual([analysed, requests], [["rollback of a failed deploy"], [first("rollback of a failed deploy")]]);
     assert.equal(hash(page), searchHash("rollback of a failed deploy"));
+    assert.equal(await notice(page, "earlier-search").count(), 0);
     assert.equal(await counter(page).innerText(), "All 2 records loaded");
     assert.equal(await modeLine(page).innerText(), "Mode hybrid (default) · records containing every word, and the 100 nearest in meaning");
     assert.equal(await orderGroup(page).count(), 0, "the cards have no column order");
@@ -387,12 +399,12 @@ try {
     assert.equal(await modeLine(page).count(), 0);
     assert.equal(await shown(page).getByText("Records could not be loaded").count(), 0, "a refusal is no outage");
     await frames(page);
-    assert.deepEqual(requests, [first(text)], "no other mode is asked for");
+    assert.ok(requests.every((request) => isDeepStrictEqual(request, first(text))), "no other mode is asked for");
     await refusal.getByRole("button", { name: "Search lexically instead", exact: true }).click();
     await settled(page, 3);
     assert.equal(await input(page).inputValue(), "mode:lexical rollback of a failed deploy");
     assert.equal(hash(page), listHash({ q: "mode:lexical rollback of a failed deploy" }));
-    assert.deepEqual(requests.at(-1), first("mode:lexical rollback of a failed deploy"));
+    await asked(requests, first("mode:lexical rollback of a failed deploy"));
     assert.equal(await modeLine(page).innerText(), "Mode lexical (chosen) · records containing every word");
     assert.equal(await refusal.count(), 0);
     assert.deepEqual(analysed, []);
@@ -503,6 +515,88 @@ try {
     }
   });
 
+  await check("a view without an answer: a retained answer shown again counts only the events that qualify; an announcement of a pending first page goes when the page fails; a failed view asks again at every live event; invalid-query on a later page or a reload clears the result", async () => {
+    const few = (answer) => ({ ...answer, total: answer.relevanceOrdered ? 3 : undefined, cursor: undefined, records: several(0, 3, (n) => found(n, [MEANING], answer.relevanceOrdered)) });
+    {
+      const { page, requests, live, done } = await open(listHash({ q: "harbour" }), { find: () => few(HYBRID) });
+      await showing(page, "harbour");
+      await input(page).fill("other");
+      await input(page).press("Enter");
+      await asked(requests, first("other"));
+      await showing(page, "other");
+      // The answer for "harbour" is retained. A connection that stayed live is replaced meanwhile.
+      await live.replace();
+      await page.goBack();
+      await showing(page, "harbour");
+      assert.equal(requests.length, 2, "the retained answer is shown without asking again");
+      assert.equal(await pill(page).count(), 0, "no change was missed while it was retained");
+      await page.goForward();
+      await showing(page, "other");
+      await live.change();
+      await pill(page).waitFor();
+      await page.goBack();
+      await showing(page, "harbour");
+      await pill(page).waitFor();
+      assert.equal(requests.length, 2, "a record changed while it was retained: announced, not reloaded");
+      await done();
+    }
+    {
+      let fail;
+      const pending = new Promise((resolve) => { fail = () => resolve({ outage: true }); });
+      const { page, live, done } = await open(listHash({ q: "harbour" }), { find: () => pending });
+      await shown(page).locator("[data-skeleton]").waitFor();
+      await live.change();
+      await pill(page).waitFor();
+      fail();
+      await shown(page).getByText("Records could not be loaded").waitFor();
+      assert.equal(await pill(page).count(), 0, "the announcement goes with the first page that failed");
+      await done();
+    }
+    {
+      let refuse = true;
+      const { page, requests, live, done } = await open(listHash({ q: "mode:semantic harbour" }), { find: () => refuse ? { refusal: NOT_CONFIGURED } : few({ ...HYBRID, mode: "Semantic", defaulted: false }) });
+      await notice(page, "unavailable").waitFor();
+      let before = requests.length;
+      await live.replace();
+      await until(() => requests.length > before, "a failed view asks again on a resynchronisation");
+      before = requests.length;
+      await live.change();
+      await until(() => requests.length > before, "and on a changed record");
+      assert.equal(await pill(page).count(), 0);
+      assert.equal(await notice(page, "unavailable").count(), 1);
+      refuse = false;
+      await live.change();
+      await settled(page, 3);
+      assert.equal(await notice(page, "unavailable").count(), 0, "the answer arrives without the reader asking");
+      await done();
+    }
+    {
+      const spans = [{ message: "a semantic or hybrid query has at most 8 search texts; use mode:lexical for more", start: 0, end: 7 }];
+      let invalid = false;
+      const { page, requests, live, done } = await open(listHash({ q: "harbour" }), { find: (request) => request.cursor !== null || invalid ? { diagnostics: spans }
+        : { ...HYBRID, total: 200, cursor: "second", records: several(0, PAGE, (n) => found(n, [MEANING], true)) } });
+      await settled(page, PAGE);
+      await toEnd(page);
+      const failure = shown(page).getByRole("alert").filter({ hasText: "Invalid search query." });
+      await failure.waitFor();
+      assert.match(await failure.innerText(), /position 1: a semantic or hybrid query has at most 8 search texts/);
+      assert.equal(await failure.locator(".diag-span").innerText(), "harbour", "the span is drawn on the applied text");
+      assert.equal((await keys(page)).length, 0, "the result is cleared");
+      assert.equal(await counter(page).innerText(), "Query not applied");
+      assert.equal(await shown(page).locator(".list-foot").count(), 0, "and its continuation");
+      await shown(page).getByRole("button", { name: "Search", exact: true }).click();
+      await settled(page, PAGE);
+      invalid = true;
+      await live.change();
+      await pill(page).click();
+      await failure.waitFor();
+      assert.equal((await keys(page)).length, 0, "a reload that is refused clears the result too");
+      assert.equal(await pill(page).count(), 0);
+      assert.equal(await modeLine(page).count(), 0);
+      await done();
+    }
+  });
+
   await check("an old Search link becomes one visible query, once: the old text in parentheses, project, archived and the mode as terms; one that cannot be composed runs nothing and says so", async () => {
     const migrated = "(harbour notes) project:ops archived:all mode:semantic";
     {
@@ -510,10 +604,27 @@ try {
         { find: () => ({ ...HYBRID, mode: "Semantic", defaulted: false, total: 1, cursor: undefined, records: [found(0, [MEANING], true)] }) });
       await settled(page, 1);
       assert.equal(hash(page), searchHash(migrated), "the address is rewritten to the route of the query");
+      assert.equal(await notice(page, "earlier-search").count(), 1);
       assert.equal(await input(page).inputValue(), migrated);
       assert.deepEqual(requests, [first(migrated)]);
       assert.equal(await modeLine(page).innerText(), "Mode semantic (chosen) · the 100 nearest in meaning");
       assert.equal(await shown(page).getByRole("group", { name: "Search mode" }).count() + await shown(page).getByRole("checkbox").count(), 0, "no control beside the field");
+      await done();
+    }
+    {
+      // The text was words to the earlier Search and is an attribute term to the query language: the view says so.
+      const { page, requests, done } = await open("#/search?q=type%3Atodo&mode=lexical", { find: () => ({ ...NO_TEXT, cursor: undefined, records: [found(0, [], false)] }) });
+      await settled(page, 1);
+      assert.equal(await input(page).inputValue(), "(type:todo) mode:lexical");
+      assert.equal(hash(page), searchHash("(type:todo) mode:lexical"));
+      assert.deepEqual(requests, [first("(type:todo) mode:lexical")], "shown and run as the query it now is");
+      const told = notice(page, "earlier-search");
+      assert.match(await told.innerText(), /made for the earlier Search[\s\S]*now read as a query/);
+      await input(page).fill("type:fact");
+      await input(page).press("Enter");
+      await asked(requests, first("type:fact"));
+      await showing(page, "type:fact");
+      assert.equal(await told.count(), 0, "a query the reader applies is the reader's own");
       await done();
     }
     {

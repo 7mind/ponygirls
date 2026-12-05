@@ -34,9 +34,8 @@ export function appendFilter(query: string, field: string, value: string): strin
     (field === "tag" && (value.length === 0 || value.length > 128 || value.includes("\u0000"))) ||
     (field === "archived" && !["true", "false", "all"].includes(value.toLowerCase())) ||
     /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value)) return null;
-  const split = withoutDirectives(query);
-  if (split === null) return null;
-  const next = [...(split.body === "" ? [] : [`(${split.body})`]), `${field}:${JSON.stringify(value)}`, ...split.directives].join(" ");
+  const body = query.trim();
+  const next = directiveOf(query) !== null ? afterDirectiveQuery(query, `${field}:${JSON.stringify(value)}`) : `${body ? `(${body}) ` : ""}${field}:${JSON.stringify(value)}`;
   return next.length <= MAX_QUERY ? next : null;
 }
 
@@ -86,13 +85,12 @@ function topLevelTerms(query: string): string[] {
 /** Negation of the following term: `NOT` or a standalone unary minus. */
 const NEGATION = /^(?:NOT|-)$/i;
 const COMPARISON = /^(?:!=|<=|>=|=|<|>)$/;
-const CONJUNCTION = /^AND$/i;
 
 /** The search modes the directive `mode:<value>` names. */
 export type DirectiveMode = "lexical" | "semantic" | "hybrid";
 /** The directive of an expression: its mode and its term's place (UTF-16 offsets, the end exclusive). */
 export interface Directive { readonly mode: DirectiveMode; readonly start: number; readonly end: number }
-const DIRECTIVE_FIELD = "mode";
+export const DIRECTIVE_FIELD = "mode";
 const DIRECTIVE_PREFIX = `${DIRECTIVE_FIELD}:`;
 const DIRECTIVE = /^mode:(lexical|semantic|hybrid)$/i;
 /** The directive's values in the order the completion offers them, each with what the list says of it. */
@@ -117,23 +115,15 @@ function directiveMode(term: string): DirectiveMode | null {
 }
 
 /**
- * Indices of the directives among `terms`. In every expression the server accepts, the directive is exactly the one
- * top-level term that matches `mode:(lexical|semantic|hybrid)` without case. A matching term under a negation or
- * beside a comparison is none: the server refuses that expression, and an edit leaves it as it is.
+ * The directive of `query`, null when it has none. In every expression the server accepts, the directive is exactly
+ * the one top-level term that matches `mode:(lexical|semantic|hybrid)` without case.
  */
-function directiveIndices(terms: readonly Term[]): number[] {
-  return terms.flatMap((term, index) => directiveMode(term.text) !== null &&
-    (index === 0 || !(NEGATION.test(terms[index - 1]!.text) || COMPARISON.test(terms[index - 1]!.text))) &&
-    (index + 1 === terms.length || !COMPARISON.test(terms[index + 1]!.text)) ? [index] : []);
-}
-
-/** The directive of `query`, null when it has none. */
 export function directiveOf(query: string): Directive | null {
-  const terms = termsBetween(query, lexerSpace);
-  const index = directiveIndices(terms)[0];
-  if (index === undefined) return null;
-  const term = terms[index]!;
-  return { mode: directiveMode(term.text)!, start: term.start, end: term.end };
+  for (const term of termsBetween(query, lexerSpace)) {
+    const mode = directiveMode(term.text);
+    if (mode !== null) return { mode, start: term.start, end: term.end };
+  }
+  return null;
 }
 
 /** `query` with the value of its `directive` replaced by `mode`; null past the query limit. */
@@ -142,24 +132,19 @@ export function replaceDirective(query: string, directive: Directive, mode: Dire
   return next.length <= MAX_QUERY ? next : null;
 }
 
+/** Where the value of the directive of `query` stands, for the `mode:` inserter to select it; null when the query has none. */
+export function directiveValueRange(query: string): { start: number; end: number } | null {
+  const directive = directiveOf(query);
+  return directive === null ? null : { start: directive.start + DIRECTIVE_PREFIX.length, end: directive.end };
+}
+
 /**
- * `query` without its directives, and those as typed: an edit that puts the body into parentheses keeps them outside,
- * where alone the server accepts one. A directive leaves with one adjacent AND, as a removed conjunct does. null when
- * what is left is no complete expression.
+ * `term` conjoined with a query that holds a directive: after the query, one space between. An edit never moves or
+ * removes the directive and changes no other text for its sake. A query the server accepts that holds a directive has
+ * no top-level OR, so nothing needs parentheses; a draft that has one is refused before and after the edit.
  */
-function withoutDirectives(query: string): { body: string; directives: string[] } | null {
-  const terms = termsBetween(query, lexerSpace);
-  const found = directiveIndices(terms);
-  const removed = new Set<number>();
-  const and = (at: number) => at >= 0 && at < terms.length && !removed.has(at) && CONJUNCTION.test(terms[at]!.text);
-  for (const index of found) {
-    removed.add(index);
-    if (and(index - 1)) removed.add(index - 1);
-    else if (and(index + 1)) removed.add(index + 1);
-  }
-  // A kept term stays with the white space that follows it.
-  const body = terms.map((term, index) => removed.has(index) ? "" : query.slice(term.start, index + 1 === terms.length ? query.length : terms[index + 1]!.start)).join("").trim();
-  return completeBody(body) ? { body, directives: found.map((index) => terms[index]!.text) } : null;
+function afterDirectiveQuery(query: string, term: string): string {
+  return `${query} ${term}`;
 }
 
 /** Index of `term` as an unnegated conjunct of a complete expression without a top-level OR, else -1. */
@@ -186,14 +171,10 @@ export function toggleConjunct(query: string, term: string): string | null {
   let next: string;
   if (index === -1) {
     const body = query.trim();
-    if (body === "") next = term;
-    else if (terms.some((candidate) => /^OR$/i.test(candidate))) {
-      const split = withoutDirectives(query);
-      if (split === null) return null;
-      next = [`(${split.body})`, term, ...split.directives].join(" ");
-    } else next = `${body} ${term}`;
+    next = body === "" ? term : directiveOf(query) !== null ? afterDirectiveQuery(query, term)
+      : terms.some((candidate) => /^OR$/i.test(candidate)) ? `(${body}) ${term}` : `${body} ${term}`;
   } else {
-    const and = (at: number) => at >= 0 && at < terms.length && CONJUNCTION.test(terms[at]!);
+    const and = (at: number) => at >= 0 && at < terms.length && /^AND$/i.test(terms[at]!);
     const from = and(index - 1) ? index - 1 : index;
     const to = from === index && and(index + 1) ? index + 2 : index + 1;
     next = [...terms.slice(0, from), ...terms.slice(to)].join(" ");

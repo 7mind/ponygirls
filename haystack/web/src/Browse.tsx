@@ -4,13 +4,15 @@ import {
   BY_RELEVANCE, DEFAULT_SORT, otherPresentationHash, PRESETS, readViewState, sameBrowseState, viewHash, viewLabel,
   type BrowseState, type ListOrder, type Preset, type View,
 } from "./browse-state";
-import { afterRefusal, findQuery, lexicalNotice, liveChange, loadedCounter, modeLine, PAGE_SIZE, pendingNotice, records, refreshLimit, shownSort } from "./find-state";
+import {
+  afterRefusal, changedSince, findQuery, lexicalNotice, liveChange, loadedCounter, modeLine, PAGE_SIZE, pendingNotice, records, refreshLimit, shownSort, type LiveCounts,
+} from "./find-state";
 import { RecordCard, RecordRow } from "./Found";
 import { useConnection, useLiveUpdates } from "./Live";
 import { connectionLabel } from "./connection";
 import { UiIcon } from "./Masthead";
 import { QueryInput } from "./QueryInput";
-import { appendField, appendFilter, directiveOf, filterTerm, hasConjunct, replaceDirective, toggleConjunct, type DirectiveMode } from "./query-edit";
+import { appendField, appendFilter, DIRECTIVE_FIELD, directiveOf, directiveValueRange, filterTerm, hasConjunct, replaceDirective, toggleConjunct, type DirectiveMode } from "./query-edit";
 
 // One query in two presentations (`POST /api/v1/find`): the list of a preset and the cards of Search. Both have the
 // same query editor; the search mode is a term of the query (`mode:lexical`, `mode:semantic`, `mode:hybrid`).
@@ -54,11 +56,12 @@ type Diagnostic = { message: string; start: number; end: number };
  * changes were pending, and where the reader was; `failed` — the initial search failed, with its
  * error and diagnostics exactly as shown. A route left while its initial search was in flight is not kept: it
  * searches again on return. Returning (Back, Forward, an address or link) restores a kept route without searching;
- * an explicit Search or sort runs anew. `version` is the live-update count when kept: later changes are announced.
+ * an explicit Search or sort runs anew. `counts` are the live connection's event counts when kept: later changes are
+ * announced (`changedSince`).
  */
 type Kept =
   | { tag: "complete"; found: FoundRecord[]; continuation: Continuation | undefined; answer: FindAnswer | null; failure: Failure | null; changesPending: boolean;
-      version: number; pageTop: number; focus: Element | null }
+      counts: LiveCounts; pageTop: number; focus: Element | null }
   | { tag: "failed"; failure: Failure; diagnostics: Diagnostic[]; pageTop: number; focus: Element | null };
 /** Settlement of the initial search of the route shown: only a settled route may be kept. */
 type Phase = "loading" | "settled" | "failed";
@@ -92,7 +95,7 @@ const toggles = (userId: string): ReadonlyArray<{ label: string; term: string }>
 const ACTIVITY_PRESETS: ReadonlySet<Preset> = new Set(["upstream", "skills"]);
 const FIELD_INSERTERS: ReadonlyArray<{ field: string; hide: "" | "hide-md" }> = [
   { field: "type", hide: "" }, { field: "project", hide: "" }, { field: "tag", hide: "" }, { field: "status", hide: "" },
-  { field: "importance", hide: "" }, { field: "modified-by", hide: "hide-md" }, { field: "created-by", hide: "hide-md" }, { field: "mode", hide: "" },
+  { field: "importance", hide: "" }, { field: "modified-by", hide: "hide-md" }, { field: "created-by", hide: "hide-md" }, { field: DIRECTIVE_FIELD, hide: "" },
 ];
 /** The first page of a list: its records at their revisions, and whether more follow. */
 const firstPage = (found: readonly FoundRecord[], more: boolean) =>
@@ -168,10 +171,12 @@ function PresentationSwitch({ view, applied, place }: { view: View; applied: Bro
   </div>;
 }
 
-export function Browse({ initial, view, active, userId, activityProjectId, onOpen, onAuthLost }: {
+export function Browse({ initial, view, earlierSearchText, active, userId, activityProjectId, onOpen, onAuthLost }: {
   initial: BrowseState;
   /** The list of a preset, or the cards of Search. */
   view: View;
+  /** The route came from a link of the earlier Search view with a text, which is now read as a query. */
+  earlierSearchText: boolean;
   /** This list is the view shown: not hidden behind another route or covered by the account page. */
   active: boolean;
   /** The signed-in user: "Modified by me". */
@@ -331,8 +336,9 @@ export function Browse({ initial, view, active, userId, activityProjectId, onOpe
       const refusal = err instanceof RetrievalUnavailable ? afterRefusal(state.query, next !== undefined) : null;
       // A later page of a query that names no mode was refused: the first page again, so that rankings are not mixed.
       if (refusal !== null && refusal.kind === "restart") { void run(state, { kind: "first", recheck: null }); return; }
-      // A failed first search fails the route; a failed append or refresh keeps the settled rows and shows the error.
-      if (load.kind === "first") phase.current = "failed";
+      // A failed first search fails the route, and an announcement raised while it was pending goes with it; a failed
+      // append or refresh keeps the settled rows and shows the error.
+      if (load.kind === "first") { phase.current = "failed"; setChanged(false); }
       // A failed refresh of shown rows announces the change again; a failed route offers Retry instead.
       if (load.kind === "refresh") { refreshing.current = false; if (phase.current === "settled") setChanged(true); }
       if (err instanceof AuthError) {
@@ -340,8 +346,15 @@ export function Browse({ initial, view, active, userId, activityProjectId, onOpe
         return;
       }
       if (err instanceof ApiError && err.code === "invalid-query") {
+        // Whatever page was asked for: the applied text is refused, so nothing is shown as its result and nothing continues it.
+        phase.current = "failed";
+        setChanged(false);
+        setFound([]);
+        setAnswer(null);
+        following.current = undefined;
+        setContinuation(undefined);
         setDiagnostics(err.spans ?? []);
-        setFailure({ load: load.kind, message: INVALID_QUERY, refusal: null });
+        setFailure({ load: "first", message: INVALID_QUERY, refusal: null });
         return;
       }
       if (err instanceof RetrievalUnavailable && refusal !== null && refusal.kind === "refused") {
@@ -374,7 +387,7 @@ export function Browse({ initial, view, active, userId, activityProjectId, onOpe
       kept.current.delete(key);
       // `continuation` is the settled one: an append in flight has not replaced it, so the next append can follow.
       if (phase.current === "settled") kept.current.set(key, { tag: "complete", found, continuation, answer, failure, changesPending: changed || refreshing.current,
-        version: live.version, pageTop: top, focus });
+        counts: { version: live.version, changes: live.changes }, pageTop: top, focus });
       else if (phase.current === "failed" && failure !== null) kept.current.set(key, { tag: "failed", failure, diagnostics, pageTop: top, focus });
       if (kept.current.size > MAX_KEPT_ROUTES) kept.current.delete(kept.current.keys().next().value!);
     }
@@ -406,7 +419,7 @@ export function Browse({ initial, view, active, userId, activityProjectId, onOpe
     setContinuation(back.continuation);
     setAnswer(back.answer);
     setDiagnostics([]);
-    setChanged(back.changesPending || back.version !== live.version);
+    setChanged(back.changesPending || changedSince(back.answer, back.counts, { version: live.version, changes: live.changes }));
   }, [initial.query, initial.migrationError, orderKey(initial.order), run]);
 
   // A live change never resets a list: an untouched first page in column order reloads in place; a list the reader
@@ -509,6 +522,15 @@ export function Browse({ initial, view, active, userId, activityProjectId, onOpe
     changeDraft(next);
   }
 
+  /** A field inserter: the field's prefix as the next term of the draft; for a draft that holds a directive, `mode:` inserts nothing and selects its value. */
+  function insertField(field: string) {
+    const held = field === DIRECTIVE_FIELD ? directiveValueRange(query) : null;
+    if (held === null) { editDraft(appendField(query, field)); return; }
+    if (queryInput.current === null) return;
+    queryInput.current.focus({ preventScroll: true });
+    queryInput.current.setSelectionRange(held.start, held.end);
+  }
+
   function retry(load: Failure["load"]) {
     if (load === "first") void run(applied.current, { kind: "first", recheck: null });
     else if (load === "refresh") void refresh();
@@ -594,7 +616,7 @@ export function Browse({ initial, view, active, userId, activityProjectId, onOpe
         disabled={migration} onClick={() => editDraft(toggleConjunct(query, term))}>{label}</button>)}
       <span className="filter-divider hide-sm" aria-hidden="true" />
       {FIELD_INSERTERS.map(({ field, hide }) => <button key={field} type="button" className={`filter filter-field ${hide}`} aria-label={`Add ${field} filter`}
-        disabled={migration} onClick={() => editDraft(appendField(query, field))}>{field}:</button>)}
+        disabled={migration} onClick={() => insertField(field)}>{field}:</button>)}
       <div className="sortline">
         {preset !== null && ACTIVITY_PRESETS.has(preset) && <span className="chip" title="Upstream activity and skill drafts are written to this project">namespace {activityProjectId}</span>}
         {/* Shown while the answer names a mode: without search text there is no relevance to order by. */}
@@ -628,6 +650,9 @@ export function Browse({ initial, view, active, userId, activityProjectId, onOpe
     </div>}
     <ConnectionNotice />
     <div className="retrieve-notices">
+      {earlierSearchText && !migration && <div className="notice notice-row" role="status" data-notice="earlier-search"><UiIcon name="info" /><div className="grow">
+        This link was made for the earlier Search. Its text is now read as a query, which can read it otherwise than that Search did:
+        what has the form of a term of the query language is one.</div></div>}
       {answer !== null && answer.fallbackReason !== undefined &&
         <div className="notice notice-warn notice-row" role="status" data-notice="lexical"><UiIcon name="alert" /><div className="grow">{lexicalNotice(answer.fallbackReason)}</div></div>}
       {answer !== null && answer.pending > 0 &&

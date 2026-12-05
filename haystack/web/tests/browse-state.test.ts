@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  browseHash, BY_RELEVANCE, DEFAULT_SORT, isLegacyHash, otherPresentationHash, readBrowseState, readViewState, sameBrowseState, SEARCH_VIEW, viewHash,
+  browseHash, BY_RELEVANCE, carriesEarlierSearchText, DEFAULT_SORT, isLegacyHash, otherPresentationHash, readBrowseState, readViewState, sameBrowseState, SEARCH_VIEW, viewHash,
   type BrowseState, type ListOrder, type View,
 } from "../src/browse-state.ts";
 
@@ -49,8 +49,8 @@ test("legacy URL scopes migrate into the whole Boolean body with exact quoted li
   assert.equal(readBrowseState("#/browse?archive=show", "browse").query, 'archived:"all"');
   assert.equal(readBrowseState("#/browse?archive=only", "browse").query, 'archived:"true"');
   assert.equal(readBrowseState("#/inbox?project=example", "inbox").query, '(human-attention:required) project:"example"');
-  assert.equal(readBrowseState(`#/browse?${new URLSearchParams({ q: "deploy mode:lexical", project: "ops" })}`, "browse").query, '(deploy) project:"ops" mode:lexical',
-    "the directive stays outside the parentheses");
+  assert.equal(readBrowseState(`#/browse?${new URLSearchParams({ q: "deploy mode:lexical", project: "ops", archive: "show" })}`, "browse").query,
+    'deploy mode:lexical project:"ops" archived:"all"', "a query that holds a directive is not put into parentheses: the terms follow it");
   assert.equal(isLegacyHash(`#/browse?${params}`, BROWSE), true);
   assert.equal(isLegacyHash(browseHash(state, "browse"), BROWSE), false);
 });
@@ -120,6 +120,19 @@ test("J1: an old Search link migrates once into a visible query: the old text in
   // The old text was web-search syntax. It is never rewritten: what the unified language refuses gets the server's diagnostics.
   assert.equal(readViewState(old({ q: "mode:lexical harbour", mode: "semantic" }), SEARCH_VIEW).query, "(mode:lexical harbour) mode:semantic");
   assert.equal(readViewState(old({ q: "migration -draft", mode: "lexical" }), SEARCH_VIEW).query, "(migration -draft) mode:lexical");
+});
+
+// R44: the old text was web-search syntax and is never run in another meaning silently.
+test("J1: a link of the earlier Search that carries a text is told from a route of the query", () => {
+  const reviewed = "#/search?q=type%3Atodo&mode=lexical";
+  assert.equal(readViewState(reviewed, SEARCH_VIEW).query, "(type:todo) mode:lexical", "shown and run as a query");
+  assert.equal(carriesEarlierSearchText(reviewed), true, "its text was words to the earlier Search and is an attribute term now");
+  assert.equal(carriesEarlierSearchText("#/search?q=harbour&mode=bogus"), true, "also where no term was added");
+  assert.equal(carriesEarlierSearchText("#/search?q=harbour&archived=true"), true);
+  assert.equal(carriesEarlierSearchText("#/search?mode=lexical"), false, "no text");
+  assert.equal(carriesEarlierSearchText("#/search?q=+&project=ops"), false, "a blank text");
+  assert.equal(carriesEarlierSearchText("#/search?q=type%3Atodo"), false, "a route of the query");
+  assert.equal(carriesEarlierSearchText(viewHash(readViewState(reviewed, SEARCH_VIEW), SEARCH_VIEW)), false, "the rewritten route says it once");
 });
 
 test("J1: an old Search link that cannot be composed runs nothing and says so", () => {

@@ -130,6 +130,15 @@ export function viewHash(state: BrowseState, view: View): string {
   return view.presentation === "cards" ? searchHash(state) : browseHash(state, view.preset);
 }
 
+/**
+ * Whether `hash` is a link of the earlier Search view that carries a text. That text was web-search syntax; it is now
+ * read as a query, which can read it otherwise, and the view says so.
+ */
+export function carriesEarlierSearchText(hash: string): boolean {
+  const params = paramsOf(hash);
+  return LEGACY_SEARCH_PARAMS.some((name) => params.has(name)) && (params.get("q") ?? "").trim() !== "";
+}
+
 /** Whether `hash` has members of an earlier form of the view's route, which `readViewState` reads into the query. */
 export function isLegacyHash(hash: string, view: View): boolean {
   const params = paramsOf(hash);
