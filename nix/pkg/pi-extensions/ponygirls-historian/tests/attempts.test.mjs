@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { JournalStore } from '../src/store.ts';
+import { MAX_BATCH_EVENTS } from '../src/model.ts';
 import { digest, evidenceFromEntry } from '../src/evidence.ts';
 
 const model = { provider: 'fixture', id: 'scripted', thinking: 'off' };
@@ -17,7 +18,7 @@ function fixture(t, memory) {
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const e = evidenceFromEntry('native', 'root', { type: 'message', id: 'e1', parentId: null, timestamp: '2026-11-06T17:59:00Z', message: { role: 'user', content: 'PRIVATE_EVIDENCE', timestamp: 1 } });
   store.capture('root', true, [], [e], []);
-  return { store, path, batch: store.batch('root') };
+  return { store, path, batch: store.batch('root', MAX_BATCH_EVENTS) };
 }
 
 for (const memory of [true, false]) {
@@ -60,11 +61,11 @@ test('file receipts persist across reopening and schema-1 migration preserves ex
   store.close();
   const legacy = new DatabaseSync(path); legacy.exec('DROP TABLE attempts; DROP TABLE chronicle_outbox; DROP TABLE chronicle_heads; ALTER TABLE identity DROP COLUMN journal; PRAGMA user_version=1;'); legacy.close();
   const upgraded = new JournalStore(path, '/repo/.git'); t.after(() => upgraded.close());
-  assert.deepEqual(upgraded.batch('root'), batch);
+  assert.deepEqual(upgraded.batch('root', MAX_BATCH_EVENTS), batch);
   const first = upgraded.beginAttempt(batch, model, 'v1', context);
   upgraded.finishAttempt(first.id, completion); upgraded.close();
   const reopened = new JournalStore(path, '/repo/.git'); t.after(() => reopened.close());
   assert.equal(reopened.attemptSummary('root').failed, 1);
   assert.equal(reopened.attempts('root', 1)[0].id, first.id);
-  assert.deepEqual(reopened.batch('root'), batch);
+  assert.deepEqual(reopened.batch('root', MAX_BATCH_EVENTS), batch);
 });

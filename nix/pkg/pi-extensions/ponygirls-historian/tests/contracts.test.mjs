@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { evidenceFromEntry } from '../src/evidence.ts';
 import { JournalStore } from '../src/store.ts';
-import { validateProposals, MAX_BATCH_CHARS } from '../src/model.ts';
+import { validateProposals, MAX_BATCH_CHARS, MAX_BATCH_EVENTS } from '../src/model.ts';
 
 const entry = (id, text) => ({ type: 'message', id, parentId: null, timestamp: '2026-11-06T13:00:00Z', message: { role: 'user', content: text, timestamp: 1 } });
 const evidence = (id, text) => evidenceFromEntry('native', 'root', entry(id, text));
@@ -23,32 +23,32 @@ for (const memory of [true, false]) {
   test(`journal contract (${memory ? 'memory SQLite' : 'filesystem SQLite'}): atomic progress and idempotent commit`, t => {
     const { store } = fixture(t, memory); const e = evidence('e1', 'Reproduce the failure');
     store.capture('root', true, [{ sourceId: 'main', offset: 1 }], [e], []);
-    const batch = store.batch('root'); assert.equal(batch.evidence.length, 1);
+    const batch = store.batch('root', MAX_BATCH_EVENTS); assert.equal(batch.evidence.length, 1);
     const p = proposal(e.ref);
     const result = store.commit(batch, [p], { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null });
-    assert.equal(result.length, 1); assert.equal(store.batch('root'), null);
+    assert.equal(result.length, 1); assert.equal(store.batch('root', MAX_BATCH_EVENTS), null);
     assert.deepEqual(store.commit(batch, [p], { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null }), result);
     assert.equal(store.recent(10).length, 1);
     assert.deepEqual(store.state('root').cursors, [{ sourceId: 'main', offset: 1 }]);
   });
   test(`journal contract (${memory}): OFF fences publication, preserves pending evidence`, t => {
     const { store } = fixture(t, memory); const e = evidence('e1', 'Attempt');
-    store.capture('root', true, [], [e], []); const batch = store.batch('root');
+    store.capture('root', true, [], [e], []); const batch = store.batch('root', MAX_BATCH_EVENTS);
     store.capture('root', false, [], [], ['disabled interval']);
     assert.throws(() => store.commit(batch, [proposal(e.ref)], { provider: 'f', model: 'm', thinking: 'off', objective: 'v1', usage: null }), /disabled|epoch/);
-    store.capture('root', true, [], [], []); assert.equal(store.batch('root').evidence.length, 1);
+    store.capture('root', true, [], [], []); assert.equal(store.batch('root', MAX_BATCH_EVENTS).evidence.length, 1);
   });
   test(`journal contract (${memory}): empty batch result is a committed receipt`, t => {
     const { store } = fixture(t, memory); store.capture('root', true, [], [evidence('e1', 'ls')], []);
-    store.commit(store.batch('root'), [], { provider: 'f', model: 'm', thinking: 'off', objective: 'v1', usage: null });
-    assert.equal(store.batch('root'), null); assert.deepEqual(store.recent(10), []);
+    store.commit(store.batch('root', MAX_BATCH_EVENTS), [], { provider: 'f', model: 'm', thinking: 'off', objective: 'v1', usage: null });
+    assert.equal(store.batch('root', MAX_BATCH_EVENTS), null); assert.deepEqual(store.recent(10), []);
   });
   test(`journal contract (${memory}): changed evidence and foreign references rejected`, t => {
     const { store } = fixture(t, memory); const e = evidence('e1', 'First');
     store.capture('root', true, [], [e], []);
     assert.throws(() => store.capture('root', true, [], [evidence('e1', 'Changed')], []), /integrity/);
-    assert.throws(() => store.commit(store.batch('root'), [proposal('foreign')], { provider: 'f', model: 'm', thinking: 'off', objective: 'v1', usage: null }), /evidence/);
-    assert.equal(store.batch('root').evidence.length, 1);
+    assert.throws(() => store.commit(store.batch('root', MAX_BATCH_EVENTS), [proposal('foreign')], { provider: 'f', model: 'm', thinking: 'off', objective: 'v1', usage: null }), /evidence/);
+    assert.equal(store.batch('root', MAX_BATCH_EVENTS).evidence.length, 1);
   });
 }
 
@@ -57,11 +57,11 @@ test('shared project: concurrent sessions append and stale episode updates canno
   const e1 = evidence('e1', 'First'); const e2 = evidence('e2', 'Second');
   store.capture('one', true, [], [e1], []); second.capture('two', true, [], [e2], []);
   const meta = { provider: 'f', model: 'm', thinking: 'off', objective: 'v1', usage: null };
-  const [first] = store.commit(store.batch('one'), [proposal(e1.ref)], meta);
+  const [first] = store.commit(store.batch('one', MAX_BATCH_EVENTS), [proposal(e1.ref)], meta);
   const update = { ...proposal(e2.ref), episodeId: first.episodeId, expectedRevision: 1 };
-  second.commit(second.batch('two'), [update], meta);
+  second.commit(second.batch('two', MAX_BATCH_EVENTS), [update], meta);
   store.capture('one', true, [], [evidence('e3', 'Third')], []);
-  assert.throws(() => store.commit(store.batch('one'), [{ ...proposal(evidence('e3', 'Third').ref), episodeId: first.episodeId, expectedRevision: 1 }], meta), /revision/);
+  assert.throws(() => store.commit(store.batch('one', MAX_BATCH_EVENTS), [{ ...proposal(evidence('e3', 'Third').ref), episodeId: first.episodeId, expectedRevision: 1 }], meta), /revision/);
   assert.equal(store.recent(10)[0].revision, 2);
   assert.equal(statSync(path).mode & 0o777, 0o600);
 });
@@ -69,7 +69,7 @@ test('shared project: concurrent sessions append and stale episode updates canno
 test('capture coverage gaps accompany worker batches and the published journal even with no episodes', t => {
   const { store } = fixture(t, true); const e = evidence('e1', 'ls');
   store.capture('root', true, [], [e], ['Unobserved offline interval omitted']);
-  const batch = store.batch('root'); assert.deepEqual(batch.gaps, ['Unobserved offline interval omitted']);
+  const batch = store.batch('root', MAX_BATCH_EVENTS); assert.deepEqual(batch.gaps, ['Unobserved offline interval omitted']);
   store.commit(batch, [], { provider: 'f', model: 'm', thinking: 'off', objective: 'v1', usage: null });
   assert.match(store.render(), /Unobserved offline interval omitted/);
 });
@@ -78,14 +78,14 @@ test('processed mechanical bodies are not retained in evidence or duplicated in 
   const { store, path } = fixture(t, false);
   const selected = evidence('selected', 'SELECTED_PROCEDURE'); const omitted = evidence('omitted', 'UNSELECTED_MECHANICAL_STDOUT');
   store.capture('root', true, [], [selected, omitted], []);
-  store.commit(store.batch('root'), [proposal(selected.ref)], { provider: 'f', model: 'm', thinking: 'off', objective: 'v1', usage: null });
+  store.commit(store.batch('root', MAX_BATCH_EVENTS), [proposal(selected.ref)], { provider: 'f', model: 'm', thinking: 'off', objective: 'v1', usage: null });
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     assert.equal(db.prepare('SELECT body FROM evidence WHERE ref=?').get(omitted.ref).body, null);
     assert.match(db.prepare('SELECT body FROM evidence WHERE ref=?').get(selected.ref).body, /SELECTED_PROCEDURE/);
     assert.doesNotMatch(db.prepare('SELECT body FROM commits').get().body, /SELECTED_PROCEDURE|UNSELECTED_MECHANICAL_STDOUT/);
   } finally { db.close(); }
-  store.capture('root', true, [], [omitted], []); assert.equal(store.batch('root'), null, 'digest identity still deduplicates pruned entries');
+  store.capture('root', true, [], [omitted], []); assert.equal(store.batch('root', MAX_BATCH_EVENTS), null, 'digest identity still deduplicates pruned entries');
   assert.throws(() => store.capture('root', true, [], [evidence('omitted', 'changed')], []), /integrity/);
   assert.match(store.render(), /Reproduce the failure/);
 });
@@ -111,11 +111,22 @@ test('redaction covers quoted credentials and structured tool arguments before s
 test('serialized evidence respects batch bounds even with quote-heavy content', t => {
   const { store } = fixture(t, true); const e = evidence('quotes', '"'.repeat(50000));
   store.capture('root', true, [], [e], []);
-  assert.ok(store.batch('root').evidence.reduce((n, item) => n + JSON.stringify(item).length, 0) <= MAX_BATCH_CHARS);
+  assert.ok(store.batch('root', MAX_BATCH_EVENTS).evidence.reduce((n, item) => n + JSON.stringify(item).length, 0) <= MAX_BATCH_CHARS);
 });
 
 test('proposal validation rejects unsupported shapes and evidence-free claims', () => {
   assert.deepEqual(validateProposals([], new Set()), []);
   assert.throws(() => validateProposals([{ ...proposal('e'), status: 'probably' }], new Set(['e'])), /status/);
   assert.throws(() => validateProposals([{ ...proposal('e'), claims: [{ section: 'outcome', basis: 'observed', text: 'All done', evidence: [] }] }], new Set()), /evidence/);
+});
+
+test('a batch holds at most the given number of events, oldest first, and the limit is checked', t => {
+  const { store } = fixture(t, true);
+  const events = Array.from({ length: 5 }, (_, n) => evidence(`e${n}`, `Event ${n}`));
+  store.capture('root', true, [], events, []);
+  assert.deepEqual(store.batch('root', 2).evidence.map(e => e.ref), events.slice(0, 2).map(e => e.ref));
+  assert.equal(store.batch('root', 1).evidence.length, 1);
+  assert.equal(store.batch('root', MAX_BATCH_EVENTS).evidence.length, 5);
+  assert.notEqual(store.batch('root', 2).id, store.batch('root', MAX_BATCH_EVENTS).id);
+  for (const limit of [0, -1, 1.5, MAX_BATCH_EVENTS + 1, undefined]) assert.throws(() => store.batch('root', limit), /Invalid batch limit/);
 });
