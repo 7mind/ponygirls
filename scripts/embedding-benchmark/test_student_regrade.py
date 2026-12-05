@@ -18,6 +18,12 @@ class WithoutGrade(unittest.TestCase):
         self.assertEqual(student_regrade.without_grade([line("q1", "a", None, prompt="other"), line("q1", "b", None)], "p"), [("q1", "b")])
 
 
+class Answers(unittest.TestCase):
+    def test_a_pair_s_answers_are_counted_over_every_call_under_the_prompt(self):
+        lines = [line("q1", "a", None), line("q1", "a", None), line("q1", "b", 2), line("q1", "a", None, prompt="other")]
+        self.assertEqual(student_regrade.answers_of(lines, "p"), {("q1", "a"): 2, ("q1", "b"): 1})
+
+
 class SameUnderEveryGrade(unittest.TestCase):
     def metrics(self, value, other):
         return {"slices": {"R+T": {"all": {"ndcg": {"arm-256": {"difference": 0.5, "low": 0.1}, "arm-768": {"difference": value, "low": other}}}}, "S": {"recall": {"arm-256": {"difference": 0.25}}}}}

@@ -4,7 +4,8 @@ such; this asks such a pair again, a bounded number of times, with the judge's p
 appends every answer to the judge's own store (the store keeps the earlier answers; its readers take a pair's last
 line). A pair that has a grade is never asked again.
 
-    again    asks the pooled pairs of a run whose last stored answer holds no grade, at most --attempts times each,
+    again    asks the pooled pairs of a run whose last stored answer holds no grade, at most --attempts times each
+             (counted over every call: a pair of two runs' pools is not asked more often for that),
              and stops asking a pair at its first answer with a grade. The model is loaded by the loading options
              of the judge's view, as for its grading. Needs vLLM and the GPUs the options ask for.
     figures  for a run in which a pair still has no grade: measures the run in scratch copies of the judge's view
@@ -41,6 +42,16 @@ def without_grade(lines, prompt):
     return [key for key, grade in last.items() if grade is None]
 
 
+def answers_of(lines, prompt):
+    """{pair: how many answers the store holds for it under the prompt} (the first and every further one)."""
+    counts = {}
+    for line in lines:
+        if line["prompt"] == prompt:
+            key = (line["query_id"], line["piece_id"])
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def pooled(run, slices):
     """{(query id, piece id): the pool's line} over the slices of a run."""
     return {(pair["query_id"], pair["piece_id"]): pair for name in slices for pair in store.read_lines(os.path.join(run, "pool", name + ".jsonl"))}
@@ -53,7 +64,10 @@ def again(arguments):
     prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
     path = os.path.join(view, "judge", "grades.jsonl")
     pool = pooled(os.path.join(view, "runs", arguments.run), arguments.slices.split(","))
-    todo = [key for key in without_grade(store.read_lines(path), prompt) if key in pool]
+    lines = store.read_lines(path)
+    asked = answers_of(lines, prompt)
+    # A pair has one first answer and at most --attempts further ones, however many calls ask it.
+    todo = [key for key in without_grade(lines, prompt) if key in pool and asked[key] <= arguments.attempts]
     if not os.path.exists(student_judge.options_path(view)):
         raise SystemExit("refused: the judge's view has no loading options (give them with student_judge.py options)")
     options = local_llm.read_options(student_judge.options_path(view))
@@ -64,21 +78,20 @@ def again(arguments):
         model = local_llm.LocalModel(arguments.model_dir, options)
         record["vllm"] = model.version
         record["load_seconds"] = round(time.monotonic() - started, 1)
-        for attempt in range(2, arguments.attempts + 2):
-            if not todo:
-                break
+        while todo:
             answers = model.answers([benchmark_eval.judge_message(pool[key]["query"], pool[key]["passage"], pool[key]["summary"]) for key in todo], benchmark_eval.JUDGE_SAMPLING)
             still = []
             for key, answer in zip(todo, answers):
                 grade = benchmark_eval.parse_grade(answer)
-                store.append_line(path, {"prompt": prompt, "query_id": key[0], "piece_id": key[1], "grade": grade, "answer": answer, "attempt": attempt})
+                asked[key] += 1
+                store.append_line(path, {"prompt": prompt, "query_id": key[0], "piece_id": key[1], "grade": grade, "answer": answer, "attempt": asked[key]})
                 record["requests"] += 1
-                if grade is None:
-                    still.append(key)
-                else:
+                if grade is not None:
                     record["pairs_graded_now"] += 1
+                elif asked[key] <= arguments.attempts:
+                    still.append(key)
             todo = still
-    record["pairs_still_without_grade"] = len(todo)
+    record["pairs_still_without_grade"] = sum(1 for key in without_grade(store.read_lines(path), prompt) if key in pool)
     store.append_line(os.path.join(view, "judge", "runs.jsonl"), record)
     print(json.dumps(record))
 
