@@ -12,6 +12,11 @@ search against three approximate libraries on the benchmark's real vectors); the
 version said that an approximate index was not needed at local sizes; the measurement of 4.3 confirms it and adds
 that on these vectors such an index loses more than assumed.
 
+**Decided by the owner, 19:00 UTC (Q458): "SQLite for text, USearch (HNSW) for the vectors from the start."** The
+assistant had recommended exact search (4.4, first part); the owner chose otherwise with 4.3 before him. Section
+4.5 says how the engine uses USearch under that decision; where another section still says "exact" for the vector
+search, 4.5 holds.
+
 Provenance marks: **[C]** read in the code, the file named; **[M]** measured for this document on this host on
 2026-12-05; **[B]** a figure of the embedding campaign's benchmark (`docs/drafts/20261205-0030-embedding-models/`),
 not measured again; **[W]** read on the page named in section 14 on 2026-12-05; **[I]** an inference, with its basis.
@@ -33,9 +38,12 @@ The owner, 2026-12-05:
 
 ## 2. Answer in short
 
-- **What to build on: SQLite, which the Node of the Pi extensions has built in.** One file per corpus with three
-  structures: an FTS5 trigram index for literal search, an FTS5 word index for ranked word search, and the vectors as
-  2-byte floats in a table, searched exactly. No new dependency.
+- **What it is built on (decided, Q458): SQLite for text, USearch for the vectors.** One SQLite file per corpus
+  with an FTS5 trigram index for literal search, an FTS5 word index for ranked word search and the vectors as 2-byte
+  floats; beside it a USearch HNSW index over those vectors, which answers the vector search (4.5). USearch's Node
+  addon loads in the extensions' Node as published **[M]**.
+- The assistant's recommendation had been exact search without an approximate index; the next bullets are the
+  measurement behind it and stay as the record of what the choice costs.
 - **Exact vector search is the right tool at these sizes, by measurement.** On the benchmark's real vectors, 100,000
   of them at 768 dimensions (the size of the largest session here), an exact scan takes 3 ms with a BLAS routine and
   about 100 ms in plain JavaScript. HNSW, in three implementations, returns 78 to 80 % of the true ten nearest at
@@ -322,7 +330,7 @@ What it shows:
 4. **Where an approximate index would pay** is therefore later than "about a million": at 128 dimensions a million
    vectors are 8 ms of an exact native scan.
 
-### 4.4 Decision of the assistant
+### 4.4 What the assistant recommended (not taken)
 
 **SQLite for the text indices and for storing the vectors; exact vector search; the search behind a port.** The
 port is "the best `k` of these chunks for this vector, under this space". Its first implementation is the scan in
@@ -347,6 +355,59 @@ which section 11 leaves to Chronicle), or a measurement on real session archives
 | An embedded vector database (zvec, LanceDB, libSQL, DuckDB) | A second store or another engine; none has the literal index; 4.2 |
 | The Scala core as a local process | One implementation of the rules, but a process to start and find, and the archive's originals live in the Pi process: every search would ship text across, and the hash check stays in the extension anyway |
 | Chronicle | Sees only what was uploaded and indexed (minutes behind; its vectors cover problem passages only), needs the network; the archive's `find` must answer offline and exactly, now |
+
+### 4.5 Decision of the owner: USearch from the start, and how the engine uses it
+
+Q458, 2026-12-05: "SQLite for text, USearch (HNSW) for the vectors from the start." What follows is the assistant's
+design under that decision; each point can be struck.
+
+**The addon.** The package `usearch` 2.26.5 on npm carries prebuilt Node-API addons for Linux and macOS on x64 and
+arm64. The Linux one needs only the C and C++ runtime libraries and loads in the extensions' Node (v24.22.3) on
+this host unchanged **[M]**: 20,000 vectors were inserted, searched, saved (34 MB in 24 ms at 768 dimensions) and
+opened again memory-mapped (`view`, 3 ms, the same answers). The Nix package takes the published archive by its
+hash; a build from source (the pinned nixpkgs has the C++23 compiler it wants) is the alternative if a prebuilt
+binary is not wanted in the flake.
+
+**What the published JavaScript interface has, and has not** (read in its type declarations):
+
+- `Index` with `add`, `search(vector, k, threads)`, `remove`, `contains`, `save`, `load`, `view`; keys are 64-bit
+  integers; storage as 2-byte floats (`f16`) among others; the three graph parameters are given when an index
+  object is made.
+- **No filter in a search.** A scope (the archive: what is archived on the current branch) cannot be given to the
+  graph walk. The engine asks for more results than wanted and drops those outside the scope, asking again for
+  more while too few are left; a scope that is the whole corpus, the common case, needs none of it.
+- No exact mode on an index. `exactSearch` takes the vectors as an array and was slower than the plain JavaScript
+  scan here (50 ms against 20 ms for 20,000 vectors of 768 dimensions).
+
+**Settings, from 4.3** (chosen above the usual ones, since a tool call can wait 10 ms). Connectivity 32, 256 candidates at insertion, search effort 1,024, 2-byte floats: 98.0 % of
+the exact ten nearest at 100,000 vectors of 768 dimensions in 8 ms, 98.7 % at 128 dimensions in 2 ms; at 10,000
+vectors 98.5 %. Lower settings answer sooner than anyone needs and worse: the usual ones (16, 128, 64) return
+78.5 %. Not 8-bit storage.
+
+**The vectors stay in SQLite; the USearch file is derived from them.** Embedding is the slow part (3.4), so a
+vector must not exist only in a file that is written outside the database's transactions.
+
+- The table `vector` (chunk, space, 2-byte floats) is written in the transaction that records an embedding.
+- The index file is `vectors-<space>-<generation>.usearch` beside the database. A writer adds the new vectors to
+  its index in memory, saves it under the next generation's name (to a temporary name, then renamed), and then
+  records that generation and the chunks it holds in SQLite. A file whose generation the database does not name is
+  an orphan and is deleted; a database whose named file is missing or fails to open builds the index again from
+  the table (minutes for the largest session on one thread **[I]**: 0.9 ms a vector was measured at lighter
+  settings than those chosen above).
+- Readers open the named file with `view`. One process writes an index at a time (the archive: the session's own
+  process; Historian: the session that holds the index database's write lock adds what is new and saves, the
+  others read).
+- The price is the vectors twice: 154 MB and 181 MB for the largest session at 768 dimensions, 9 MB and 10 MB for
+  a session of the common large size.
+
+**The exact scan stays as a measuring instrument, not as an answer.** With the vectors in SQLite the engine can
+compare its index with an exact scan over a sample of queries: in the tests, and as a figure in the status pane
+("the index returned 98 % of the exact ten nearest for the last N queries checked"). A search is answered by the
+index alone.
+
+What this adds to the units of section 10: a unit before the others that packages the addon, and in the embedding
+unit the index file's protocol with its tests (a crash between the file and the database, an orphan, a missing
+file, two processes).
 
 ## 5. The embedding model and its geometry
 
@@ -403,8 +464,7 @@ again is cheap:* a server that was swapped by mistake then replaces nothing.
 - **Stored form: 2-byte floats** (measured to rank as 4-byte ones, 3.5 and 4.3): 1,536 bytes a chunk at 768, 256
   at 128. Not 8-bit integers: on our vectors they cost 4 to 18 points of recall in the one implementation measured
   (4.3).
-- **No index over a prefix, no second stage.** Those save an approximate index's size; an exact scan of the full
-  stored width has nothing to save at these sizes.
+- **No index over a prefix, no second stage.** The USearch index is built over the full stored width (4.5).
 - **Prefixes: the manifest's**, `task: search result | query: ` before a query and `title: none | text: ` before a
   document under today's manifest. A claim's episode title goes into the text, not into the prefix's title place:
   the prefix is part of the space.
@@ -430,17 +490,21 @@ TypeScript, depending on Node's own modules only.
 | `words` (FTS5, contentless) | one row a chunk: its words and parts under the word rule |
 | `space` | the manifests adopted, with their times |
 | `vector` | chunk, space, the vector as 2-byte floats |
+| `generation` | per space: the generation of the USearch file that is current, and the chunks it holds |
+
+Beside the file: the USearch index of each space (4.5), derived from `vector`.
 
 - **The index keeps no text.** It answers with keys and positions; the text of a hit comes from the consumer's
   source, which checks it (the archive: the hashed original). The index is still as private as the text, since its
   tokens are the text's words: it lives beside its source with the source's file mode.
 - **Legs.** `literal`: the documents that hold every trigram of the query, then the consumer's own search of those
   (a query shorter than three units scans). `words`: the query cut by the word rule, every word required, ranked by
-  BM25. `semantic`: the query embedded, exact cosine over the chunks in scope. `hybrid`: `words` and `semantic`
-  joined by reciprocal rank with constant 60; a chunk without a word match takes its rank from the vector leg only,
-  as in `Fusion.rank`.
+  BM25. `semantic`: the query embedded, the nearest chunks from the USearch index (4.5). `hybrid`: `words` and
+  `semantic` joined by reciprocal rank with constant 60; a chunk without a word match takes its rank from the vector
+  leg only, as in `Fusion.rank`.
 - **Scope** is a set of document keys the consumer gives with a query (the archive: what is archived on the current
-  branch). An exact scan takes a scope for free: it reads the vectors in scope and no others.
+  branch). The text legs filter by it in SQLite; the vector leg asks the index for more and drops what is outside
+  (4.5).
 - **No silent change of mode.** A request names its mode. `semantic` and `hybrid` without a usable model are refused
   with `not-configured` or `embedding-failed`. Each tool's default mode is `hybrid` when a model is bound and `words`
   when none is, and the answer names the mode it used.
@@ -516,7 +580,7 @@ model and is built either way.
 
 | | Question | State |
 |---|---|---|
-| D1 | The base of the vector search (inbox Q458) | Open. The assistant's default: exact search in SQLite behind a port (4.4); USearch only if a corpus of several million vectors appears |
+| D1 | The base of the vector search (inbox Q458) | **Decided: SQLite for text, USearch (HNSW) for the vectors from the start** (4.5). The assistant had recommended exact search (4.4) |
 | D2 | Archived tool output: embedded from the start, after an experiment, or never (Q459) | **Decided: after an experiment** (section 8) |
 | D3 | The embedding service's credential and manifest (Q460) | **Answered: the assistant finds them itself.** Found and read (3.4). Left open by what was found: the service on port 47412 is a temporary run of another campaign, so the extensions still need a service that stays, and its address |
 | D4 | Historian: are the retained evidence bodies searchable | The assistant's default: not in the first step (7.2) |
@@ -526,15 +590,16 @@ model and is built either way.
 
 | Unit | Content | Checked by |
 |---|---|---|
+| S0 | The USearch addon as a Nix package linked for the extensions | A check that loads it in the pinned Node, inserts, searches, saves and views |
 | S1 | The package: store, word rule, chunks, `literal` and `words`, scope | Contract cases on a file and in memory; `literal` through the index equal to a scan on generated texts (Unicode, escapes, surrogates); answers independent of how much is indexed; the word rule against the specification's examples |
-| S2 | Manifest and space id in TypeScript, the HTTP service with stamp and bounds, adoption and hold, background embedding, `semantic` (exact), `hybrid` | The Scala examples for the id; a scripted service and a local fake server; one live run against a real service; the scan's answers equal to a reference on real vectors |
+| S2 | Manifest and space id in TypeScript, the HTTP service with stamp and bounds, adoption and hold, background embedding, the USearch index with its file protocol (4.5), `semantic`, `hybrid` | The Scala examples for the id; a scripted service and a local fake server; one live run against a real service; the index against an exact scan on real vectors, with the share it returns stated; a crash between file and database, an orphan file, a missing file, a reader beside a writer |
 | S3 | `historian_recall` | The tool on real journals of two sessions at once; a held-out set of questions about recorded episodes for `words` against `hybrid` |
 | S4 | `find` on the index, `mode: words` | The archive's suites unchanged for `literal`; the count of hashes and serialisations per call as the suites count them today; real-SDK cases |
 | S5 | The experiment of section 8 | Its rule |
 | S6 | Home Manager options, a status pane and the `/pony` entry | Module evaluation; a mockup before the pane is built |
 
 Later, and only when asked: Cuckoo's `cuckoo_search` on the same package (its embedding client is the second copy of
-this responsibility); a faster exact routine; an approximate index.
+this responsibility).
 
 ## 11. Not proposed
 
@@ -550,7 +615,9 @@ this responsibility); a faster exact routine; an approximate index.
 - The approximate libraries from Node: 4.3 called them from Python. Their cores are the same; what a Node binding
   adds per call is not measured. Other graph parameters than those of 4.3, and other index families (IVF, DiskANN),
   were not run.
-- The JavaScript scan with real vectors, and its memory in a session that also holds a 1.5 GB journal.
+- USearch from Node beyond the first trial of 4.5: insertion in batches and on several threads, whether an index
+  opened with `view` takes its search effort from the object or from the file, the addon on macOS, and its memory
+  in a session that also holds a 1.5 GB journal.
 - The embedding service's speed without the other load on the host, and with chunks as they really are.
 - FTS5's contentless tables under deletion (`contentless_delete`); the design appends only.
 - The word rule in JavaScript against the JDK's tables: both use Unicode properties, of versions that may differ.
