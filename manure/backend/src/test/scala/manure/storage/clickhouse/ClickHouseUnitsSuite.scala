@@ -281,7 +281,15 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
           val found = unit.rows.read(asked,Vector(KeyRange(Password,"z",None,10,reverse = false)))
           (found.map(_.map(_.key)),unit.rows.all(asked).map(_.map(_.body)))
         })
+        fenced <- sent(wire)(units.transaction { unit =>
+          // The first read of a unit that may write: 254 keys beside the fence's two, and the four that the range returns.
+          val asked = keys.take(254) ++ beyond.map(Password -> _)
+          val found = unit.rows.read(asked,Vector(KeyRange(Password,"z",None,10,reverse = false)))
+          (found.map(_.map(_.key)),unit.rows.all(asked).map(_.map(_.body)))
+        })
       yield
+        assertEquals(fenced,((Vector(beyond),expected.take(254) ++ beyond.map(key => Option("body of " + key))),2),
+          "the opening read and one call of the fence's two rows and 254 keys with the range: a second call was made for keys whose rows the range had returned")
         assertEquals(alone,((Vector("k000","k003","k006"),Option("body of k003"),Vector(Option("body of k000"),Option("body of k006"))),2),
           "the opening read and the range: a row that the range returned was asked for again by its key")
         assertEquals(judged,((Vector("k000","k003","k006"),Option("body of k006")),3),"the opening read, the fence's two rows and the range")
@@ -295,18 +303,24 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
-  test("a first read whose rows measure more than one call is answered reads the fence's two rows first, by themselves, and judges them: where the fence holds, the keys are then read one by one, and once a root-identity migration began the unit fails root-binding-changed with no other row read") {
+  test("a first read whose rows measure more than one call is answered reads the fence's two rows first, by themselves, and judges them: where the fence holds, the ranges and then the keys are read one by one, no key whose row a range returned among them, and once a root-identity migration began the unit fails root-binding-changed with no other row read") {
     recorded(None).use { (s,wire) =>
       // Two such rows measure more than a call of several keys is answered: a sixth of the engine's answer bound of 64 MiB.
       val large = "x" * 6000000
       val keys = Vector(Password -> "large-1",Password -> "large-2")
       def sizes(unit: WritingUnit): Vector[Option[Int]] = unit.rows.all(keys).map(_.map(_.body.length))
+      /** The two rows by their keys and a range that returns the first of them, in one read; then the two again. */
+      def overlapping(rows: UnitRows): (Vector[Vector[String]],Vector[Option[Int]]) =
+        val found = rows.read(keys,Vector(KeyRange(Password,"large-1",None,1,reverse = false)))
+        (found.map(_.map(_.key)),rows.all(keys).map(_.map(_.body.length)))
       for
         process <- started(s,true)
         units = process._1
         _ <- units.transaction(unit => keys.foreach((_,key) => unit.rows.put(row(key,large))))
         first <- sent(wire)(units.transaction(sizes))
         later <- sent(wire)(units.transaction { unit => unit.rows.get(Password,"a"); sizes(unit) })
+        mixed <- sent(wire)(units.read(unit => overlapping(unit.rows)))
+        mixedFirst <- sent(wire)(units.transaction(unit => overlapping(unit.rows)))
         _ <- begin(s)
         // The first unit after another engine's commit reads what that engine added to the chain.
         _ <- failed(units.transaction(_.rows.get(Password,"a")))
@@ -315,10 +329,13 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
         assertEquals(first,(Vector(Option(large.length),Option(large.length)),5),"the opening read, the call that is not answered, the fence's two rows, and the two keys one by one")
         assertEquals(later,(Vector(Option(large.length),Option(large.length)),5),"the opening read, the first read with the fence's rows, the call that is not answered, and the two keys one by one")
         assertEquals(refused,(changed: Throwable,3),"the opening read, the call that is not answered and the fence's two rows: a row was read for a unit that the fence refuses")
+        val both = (Vector(Vector("large-1")),Vector(Option(large.length),Option(large.length)))
+        assertEquals(mixed,(both,4),"the opening read, the call that is not answered, the range, and the one key whose row the range did not return")
+        assertEquals(mixedFirst,(both,5),"the same after the fence's two rows: the row that the range returned was asked for again by its key")
     }.unsafeRunSync()
   }
 
-  test("the bound of a unit covers the work of a unit that may write: a work that returns within it commits, and one that outlasts it fails the unit unit-too-long, the engine's failure as it is, with no block sent") {
+  test("the bound of a unit is on its reads and on its commit: a work that wrote and returns within it commits, and one that wrote and outlasts it fails the unit unit-too-long, the engine's failure as it is, with no block sent; and a work that wrote nothing, whose reads were made in time, is answered however late it returns") {
     val pace = new ManualPace
     recorded(Some(pace)).use { (s,wire) =>
       val bound = Engines.Units.duration
@@ -331,9 +348,12 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
         // The whole bound passes inside the work, after it wrote.
         late <- failed(units.transaction { unit => unit.rows.put(row("a","beyond the bound")); pace.advance(bound) })
         after <- (IO(wire.commits.size),committed(s,"a")).tupled
+        // The engine fails no unit that wrote nothing, whatever its age: this one read in time, and its work outlasts the bound.
+        idle <- sent(wire)(units.transaction { unit => val read = unit.rows.get(Password,"a").map(_.body); pace.advance(bound); (read,"returned late") })
       yield
         assertEquals((bound,within,late),(60.seconds,"committed",StorageFailure(StorageFailureClass.UnitTooLong,None)))
         assertEquals(after,(blocks,Option("within the bound")),"a unit beyond its bound sent a block")
+        assertEquals(idle,((Option("within the bound"),"returned late"),2),"the opening read and the row with the fence's two")
     }.unsafeRunSync()
   }
 

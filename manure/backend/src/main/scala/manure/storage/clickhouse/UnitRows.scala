@@ -9,7 +9,8 @@ import scala.collection.mutable
   * rows are the unit's own: they are held by this object, which is made for one unit and not used after it.
   *
   * A point read is one statement; several keys and ranges are one (`ReadView.getAll`), and where their rows measure
-  * more than one such call may be answered, the same keys and ranges are read one by one. The rows that a range
+  * more than one such call may be answered, the same ranges and keys are read one by one, the ranges first and then
+  * the keys whose rows no range returned. The rows that a range
   * returned are the unit's as the rows of keys are, whether the range was read with keys or by itself: none of them
   * is asked of the store again by its key. A range itself is never answered from what the unit holds: asked again,
   * it is a statement again. So what a unit holds grows with what it reads, and a unit that pages through a kind
@@ -50,9 +51,13 @@ private[clickhouse] final class UnitRows private (reads: ReadView,writes: Option
     asked.zip(found.rows).foreach((key,row) => known(key) = row)
     found.ranges.foreach(_.foreach(row => known((row.kind,row.key)) = Some(row)))
     found.ranges
-  /** The keys and the ranges one by one, a statement each: where their rows measure more than one call is answered. */
+  /** The ranges and the keys one by one, a statement each: where their rows measure more than one call is answered.
+    * The ranges first, and then the keys that the unit does not hold: none whose row a range has returned. */
   private def single(asked: Vector[(String,String)],ranged: Vector[KeyRange]): Vector[Vector[Row]] =
-    keep(asked,Found(asked.map((kind,key) => reads.get(kind,key)),ranged.map(reads.range)))
+    val ranges = keep(Vector.empty,Found(Vector.empty,ranged.map(reads.range)))
+    val rest = asked.filterNot(known.contains)
+    keep(rest,Found(rest.map((kind,key) => reads.get(kind,key)),Vector.empty))
+    ranges
   /** One statement: the keys and the ranges as the engine reads them, kept. */
   private def one(asked: Vector[(String,String)],ranged: Vector[KeyRange]): Vector[Vector[Row]] =
     if asked.size == 1 && ranged.isEmpty then single(asked,ranged)
