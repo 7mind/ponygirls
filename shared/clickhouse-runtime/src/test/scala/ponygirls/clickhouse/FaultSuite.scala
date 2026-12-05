@@ -553,7 +553,7 @@ final class FaultSuite extends ServerSuite {
   // last two cases, with the server held between a block's constraints and its part.
 
   private val Window = 3
-  /** Two engines over a `control` with a deduplication window of [[Window]] blocks, where the token of a slot leaves
+  /** Two engines over a `control` with a deduplication window of [[Window]] entries, where the token of a slot leaves
     * the window once that many later blocks have landed: the first behind a proxy, the second straight to the server.
     * The window is the engines' own (`Engines.narrow`): production's is no configuration. `through`: what the first
     * engine's wire to the proxy is wrapped in, for a case that keeps what that wire was answered. */
@@ -705,7 +705,7 @@ final class FaultSuite extends ServerSuite {
     assertEquals((slot(db, 2), headers(db)), (Vector.empty, Vector((1L, 0L, 0L), (3L, 1L, 0L), (4L, 3L, 0L), (5L, 4L, 0L))))
   }
 
-  // The kept schedule of the independent review's finding 1, on a window of three blocks beside a bound of 60 s. The
+  // The kept schedule of the independent review's finding 1, on a window of three entries beside a bound of 60 s. The
   // void header landed in the passed slot, two headers named one `prev`, and the first writer's next unit and a
   // fresh writer failed `store-fault`: the read of the head could not fence a block that was already on its way, and
   // the token was all that stood against it. The server's own check of the head refuses it.
@@ -863,7 +863,7 @@ final class FaultSuite extends ServerSuite {
     })
   }
 
-  // What the relation of `ControlTable.covers` is still for, shown where it is broken: a window of three blocks. No
+  // What the relation of `ControlTable.covers` is still for, shown where it is broken: a window of three entries. No
   // case of a correction, and what the server's check of the head does not close: it is a check when a block is
   // judged, and the token of the block's slot is all that the server asks when it publishes the block.
   // Real time: the server's own, over the held block's part.
