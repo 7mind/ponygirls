@@ -56,6 +56,10 @@ the query limit, migration fails closed: no search runs, the original link is
 retained, and an error explains how to reset using **Browse** or repair the
 original URL. The migration gate is conservative: valid keyword-shaped values
 such as `project:OR` may require quoting in the original link (`project:"OR"`).
+The same gate stands before the dashboard's other edits: on an empty result
+**Include archived** is offered when the applied query passes the gate and the
+server reads no archive selector in it, so a query such as `tag:OR` or
+`tag: OR` gets no such offer although its archived records were left out.
 Ordinary query diagnostics remain server-authoritative.
 
 ## 2. Built-in predicates

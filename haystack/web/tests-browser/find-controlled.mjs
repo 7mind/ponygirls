@@ -803,7 +803,7 @@ try {
     }
   });
 
-  await check("an empty result offers Include archived exactly when the server's default for archived records applies to the applied query: the text archived: in a string or in another term's value does not hide it; an archived: predicate or status:archived, at any depth, does", async () => {
+  await check("an empty result of a query the structural gate accepts offers Include archived exactly when the server's default for archived records applies to the query: the text archived: in a string or in another term's value does not hide it; an archived: predicate or status:archived, at any depth, does", async () => {
     const { page, requests, done } = await open(listHash({ q: "harbour" }), { find: () => ({ ...NO_TEXT, cursor: undefined, records: [] }) });
     const state = shown(page).locator('[data-empty="no-matches"]');
     /** The buttons of the empty result of `query`, applied through the field. */
