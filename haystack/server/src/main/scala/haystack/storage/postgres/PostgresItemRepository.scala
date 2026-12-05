@@ -45,7 +45,7 @@ final class PostgresProjection(val policy: ProjectionPolicy, val index: Postgres
 
 /** The items in PostgreSQL. A commit is one transaction: the item, its revision, its links, the derived search rows, the
   * projection into the shared retrieval index (where `projection` is given) and the recorded outcome. `indexingPolicy`
-  * binds the free-text atoms of `search` to the accounts' indexing preferences in the same database. */
+  * binds the free-text atoms of `search` and of `find` to the accounts' indexing preferences in the same database. */
 final class PostgresItemRepository(database: JdbcDatabase, projection: Option[PostgresProjection] = None, indexingPolicy: Option[IndexingPolicy] = None) extends ItemRepository {
   import Sql.*
   private val columns = "project_id,item_id,revision,document_text,created_at,created_by,modified_at,modified_by"
@@ -86,8 +86,21 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
     haystack.query.Search.completeChoices(fragment,observed,ids)
   }
   def allCurrent(): IO[Vector[StoredItem]] = database.transaction(c => rows(c, s"SELECT $columns FROM items")(stored))
+  /** One transaction that only reads at one snapshot: its first statement makes it that, so the nearest sets, the page,
+    * its total and its evidence are of the state the next statement sees, whatever commits meanwhile. */
+  def find(input: haystack.query.FindInput): IO[haystack.query.FindPage] = database.transaction { c =>
+    update(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    PostgresFind.find(c, input, projection.map(_.index.reads(c)), indexingPolicy)
+  }
 
-  def initializeProjection():IO[Unit]=projection.fold(IO.unit) { shared=>
+  def initializeProjection():IO[Unit]=openProjection(_=>()).flatten
+  /** `initializeProjection` in two parts. The effect is the transaction that initializes the index. It first makes
+    * sure, under the schema lock, that the database is still a server's to write (`Migrations.serverOwned`: one that
+    * was retired since `migrate` is refused as `migrate` refuses it, and nothing of the index is opened); then the
+    * index is initialized; then `opened` runs, on the transaction's connection (the transaction holds the index
+    * adapter's lock by then), and what it throws rolls the transaction back. The answer is the rest: every item in
+    * key order, each in a transaction of its own. */
+  def openProjection(opened:Connection=>Unit):IO[IO[Unit]]=projection.fold(IO.pure(IO.unit)) { shared=>
     def batch(after:Option[ItemKey]):IO[Vector[ItemKey]]=database.transaction { c=>
       val where=after.fold("")(_=>"WHERE (project_id COLLATE \"C\",item_id COLLATE \"C\") > (?::text COLLATE \"C\",?::text COLLATE \"C\")")
       val params=after.fold(Seq.empty[Any])(key=>Seq(key.project,key.item))
@@ -104,7 +117,7 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
         }
       }} *> (if(keys.isEmpty)IO.unit else loop(keys.lastOption))
     }
-    database.transaction(c=>shared.index.initialize(c)) *> loop(None)
+    database.transaction { c=>Migrations.serverOwned(c);shared.index.initialize(c);opened(c) }.as(loop(None))
   }
 
   def commit(op: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] = database.transaction { c =>

@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.concurrent.duration.*
 
@@ -111,8 +112,34 @@ class ArchiveLiteralWitnessTest extends munit.FunSuite {
     cases.foreach { (parsed,expected) =>
       val result=s.index.sourceSearch("a",query(parsed),parsed,Nil,ReadBudget.unrestricted)
       assertEquals(result.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(_.span.messageId)).toMap,expected,parsed.textOperands)
-      val scanned=s.db.transaction(c => result.page.rows.map(row => ArchiveSearchEvidence(row.head.id,ArchiveSearchWitnesses.read(c,s.archive,"a",row,parsed,Nil,Map.empty,true,ReadMaterialization.unrestricted))))
+      val scanned=s.db.transaction(c => result.page.rows.map(row => ArchiveSearchEvidence(row.head.id,ArchiveSearchWitnesses.read(c,s.archive,"a",row,parsed,Nil,Map.empty,Nil,true,ReadMaterialization.unrestricted))))
       assertEquals(result.evidence,scanned,parsed.textOperands)
     }
+  }}
+  test("specified: in hybrid the evidence of a literal is the place of its words in a published piece, the exact bytes; a head that is not published has none, and mode:lexical keeps the heads' messages") { database { s =>
+    // Sessions of another owner, read by that owner: the cases above read the first owner's alone.
+    val text="ünïcode İ prefix, then Quokka-Zephyr and ArchiveIndex.scala"
+    val request=snapshot(List(text))
+    val published=s.archive.ingest("b",request).sessionId
+    val claim=s.archive.claim(Set(s.config.profile),ClaimScope.Owner("b"),300).get
+    assertEquals(claim.sessionId,published)
+    assert(s.archive.publish(claim,Fragments.split(request.messages).map(chunk => IndexedChunk(chunk.copy(sessionId=published),List(1.0,0.0,0.0)))))
+    val view=s.archive.session("b",published).view
+    val head=s.archive.ingest("b",snapshot(List("quokka zephyr and archive index, not published"))).sessionId
+    def search(mode: SearchMode,operand: String): ArchiveSearchResult = {
+      val parsed=ParsedArchiveExpression(ArchiveExpression.Text(operand),mode,List(operand),ArchiveExpression.True)
+      s.index.sourceSearch("b",query(parsed),parsed,if(mode==SearchMode.Lexical) Nil else List(ArchiveVector(operand,List(1.0,0.0,0.0))),ReadBudget.unrestricted)
+    }
+    def marked(found: ArchiveSourceMatch): String = new String(text.getBytes(UTF_8).slice(found.span.start,found.span.end),UTF_8)
+    List(rare -> "Quokka-Zephyr","archive_index" -> "ArchiveIndex","ArchiveIndex.scala" -> "ArchiveIndex.scala").foreach { (operand,bytes) =>
+      val hybrid=search(SearchMode.Hybrid,operand)
+      assertEquals(hybrid.page.rows.map(row => row.head.id -> row.matchedView),List(published -> Option(view)),operand)
+      val found=hybrid.evidence.head.matches
+      assertEquals(found.map(_.copy(span=Span("m0",0,0))),List(ArchiveSourceMatch(view,Span("m0",0,0),ArchiveMatchKind.Literal,operand,None)),operand)
+      assertEquals(marked(found.head),bytes,operand)
+    }
+    val lexical=search(SearchMode.Lexical,rare)
+    assertEquals(lexical.page.rows.map(_.head.id),List(head))
+    assertEquals(lexical.evidence.head.matches,List(ArchiveSourceMatch(ContentView(1,None),Span("m0",0,rare.length),ArchiveMatchKind.Literal,rare,None)))
   }}
 }

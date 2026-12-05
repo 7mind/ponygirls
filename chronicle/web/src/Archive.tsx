@@ -192,7 +192,7 @@ export function Archive({ connection, requests, stats, user, draft, setDraft, ar
   const counter = pending !== null ? <span data-state="pending">{pending}</span>
     : results.loading ? 'Loading conversations…' : total === null ? 'Not loaded' : total === 0n ? archive.submitted === '' ? 'No conversations' : 'No matches'
     : <><strong>{total.toLocaleString()}</strong> conversation{total === 1n ? '' : 's'} · {results.hasMore ? `${results.items.length.toLocaleString()} loaded` : 'all loaded'}</>;
-  const boundedHelp = results.meta?.textScope === ArchiveTextScope.BoundedCandidateSets ? <p>This result uses up to {results.meta.annChunkLimitPerOperand} authorized published chunks per distinct text operand before session deduplication, not a row limit. Its total is exact under those bounded candidate sets.</p> : null;
+  const boundedHelp = results.meta?.textScope === ArchiveTextScope.BoundedCandidateSets ? <p>This result uses up to {results.meta.annChunkLimitPerOperand} authorized published chunks per distinct text operand before session deduplication, not a row limit. Its total is exact under those bounded candidate sets. Text also matches whole words in published passages and metadata.</p> : null;
   const remaining = total === null ? 0 : Math.min(ARCHIVE_PAGE_SIZE, Number(total) - results.items.length);
   const now = Date.now();
   return <main className="archive-view" aria-label="Archive" ref={main}>

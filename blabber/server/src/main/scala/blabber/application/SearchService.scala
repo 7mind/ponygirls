@@ -150,21 +150,22 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
     * No client makes a unit of it again, and each is the same when it is made twice (a batch stores the projections
     * its messages have under the policy of this start): one that the store refused for another writer is made again
     * at once ([[StoreFailures.repeated]]). A store that goes on refusing, and any other failure of the store, ends
-    * the start with that failure. */
-  def reproject: IO[Unit] = StoreFailures.repeated(background.read { transaction =>
+    * the start with that failure. Answers how many sources it gave the index, one for each retained Chat message:
+    * under a profile that none of them was projected for before, each of them is queued to be embedded. */
+  def reproject: IO[Long] = StoreFailures.repeated(background.read { transaction =>
     transaction.chatMessagesOf(ProjectionLimit.smallestRefusable(policy.maxChunkBytes)).iterator.map(m => MessageProjection.chunkCount(m.body, policy.maxChunkBytes))
       .find(_ > MessageProjection.MaxSourceChunks).foreach { chunks =>
         throw ConfigFault(s"retrieval.maxChunkBytes: a retained message needs $chunks chunks, at most ${MessageProjection.MaxSourceChunks}")
       }
-  }) *> StoreFailures.repeated(background.read(_.roomIds)).flatMap(_.traverse_ { id =>
-    def batch(after: Int): IO[Unit] = StoreFailures.repeated(background.transaction { transaction =>
+  }) *> StoreFailures.repeated(background.read(_.roomIds)).flatMap(_.foldLeftM(0L) { (before, id) =>
+    def batch(after: Int, projected: Long): IO[Long] = StoreFailures.repeated(background.transaction { transaction =>
       transaction.lockRoom(id).flatMap { room =>
         val messages = transaction.chatMessages(room.id, None, after, ProjectionBatch)
-        indexer.reproject(transaction, room, messages)
-        messages.lastOption.map(_.seq)
+        val sources = indexer.reproject(transaction, room, messages)
+        messages.lastOption.map(last => (last.seq, sources))
       }
-    }).flatMap(_.traverse_(batch))
-    batch(0)
+    }).flatMap(_.fold(IO.pure(projected))((last, sources) => batch(last, projected + sources)))
+    batch(0, before)
   })
 }
 

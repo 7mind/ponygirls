@@ -1,0 +1,107 @@
+{
+  "page" : {
+    "rows" : [
+      {
+        "head" : {
+          "view" : {
+            "revision" : 1,
+            "generationId" : null
+          },
+          "id" : "00000000-0000-4000-8000-000000000001",
+          "ownerId" : "a",
+          "revision" : 1,
+          "indexedRevision" : 1,
+          "metadata" : {
+            "title" : "metadata-only-token",
+            "project" : "project",
+            "workdir" : null,
+            "gitRemote" : null,
+            "gitBranch" : "main",
+            "gitCommit" : null,
+            "producer" : "pi",
+            "model" : "model",
+            "startedAt" : "2026-01-01T00:00:00Z",
+            "endedAt" : null,
+            "tags" : [
+              "synthetic"
+            ]
+          },
+          "source" : {
+            "collectorNamespace" : "00000000-0000-4000-8000-000000000002",
+            "discoveryRootId" : "native",
+            "format" : "Pi",
+            "producerSessionId" : "session",
+            "subagentId" : null
+          },
+          "completion" : "Quiescent",
+          "redacted" : false
+        },
+        "publishedView" : {
+          "revision" : 1,
+          "generationId" : "00000000-0000-4000-8000-000000000003"
+        },
+        "matchedView" : {
+          "revision" : 1,
+          "generationId" : "00000000-0000-4000-8000-000000000003"
+        },
+        "lastTimestamp" : "2026-01-01T00:00:00Z",
+        "messageCount" : 2,
+        "tags" : [
+          "synthetic"
+        ],
+        "headJob" : {
+          "id" : "00000000-0000-4000-8000-000000000004",
+          "sessionId" : "00000000-0000-4000-8000-000000000001",
+          "revision" : 1,
+          "state" : "Complete",
+          "attempts" : 1,
+          "error" : null,
+          "completedWindows" : 0,
+          "totalWindows" : null,
+          "failureStage" : null
+        },
+        "publishedFormat" : "ContextAwareProblems"
+      }
+    ],
+    "total" : "1",
+    "nextCursor" : null,
+    "textScope" : "BoundedCandidateSets",
+    "annChunkLimitPerOperand" : 1000,
+    "relevanceOrdered" : true
+  },
+  "evidence" : [
+    {
+      "sessionId" : "00000000-0000-4000-8000-000000000001",
+      "matches" : [
+        {
+          "view" : {
+            "revision" : 1,
+            "generationId" : "00000000-0000-4000-8000-000000000003"
+          },
+          "span" : {
+            "messageId" : "m1",
+            "start" : 7,
+            "end" : 13
+          },
+          "kind" : "Literal",
+          "operand" : "copper",
+          "summary" : null
+        },
+        {
+          "view" : {
+            "revision" : 1,
+            "generationId" : "00000000-0000-4000-8000-000000000003"
+          },
+          "span" : {
+            "messageId" : "m0",
+            "start" : 0,
+            "end" : 9
+          },
+          "kind" : "Semantic",
+          "operand" : "copper",
+          "summary" : "a passage"
+        }
+      ]
+    }
+  ]
+}

@@ -183,11 +183,11 @@ MCP get_session/get_chunks/get_messages accept optional `revision` and `generati
 
 ## Indexed search and count scope (1.1)
 
-`SearchResult{hits,total,countScope:SearchCountScope,rankingLimit:i32|null}` adds `SearchCountScope` (`ExactMatches` or `CandidateWindow`). Lexical search uses an indexable `document @@ websearch_to_tsquery` GIN predicate, exact authorized matching-session `total`, `ExactMatches`, and null rankingLimit; an empty query browses eligible published sessions.
+`SearchResult{hits,total,countScope:SearchCountScope,rankingLimit:i32|null}` adds `SearchCountScope` (`ExactMatches` or `CandidateWindow`). Lexical search uses an indexable `words @@ websearch_to_tsquery` GIN predicate over the pieces' word lists; each typed term and phrase is cut into words first (`gateway_deploy.py` is the phrase `gateway deploy py`), exact authorized matching-session `total`, `ExactMatches`, and null rankingLimit; an empty query browses eligible published sessions.
 
 Semantic search obtains at most1000 authorized, filtered chunk candidates through HNSW. Hybrid unions that ANN leg with at most1000 independently authorized lexical candidates, then applies RRF(k=60). Both modes exactly rerank retained candidates using their original full-precision PostgreSQL vector cosine distances; candidate discovery remains approximate. `total` is the exact number of distinct sessions in that candidate window, NOT the global eligible-session/match count. `countScope=CandidateWindow` and `rankingLimit=1000` (semantic) or2000 (hybrid) expose this boundary. rankingLimit bounds chunk candidates before session deduplication, not the number of hits or an assurance that the window fills. Offset must be smaller than rankingLimit; otherwise `invalid`. Pages still return at most100 sessions and offsets beyond the actual candidate-session total return empty. Search pages are not a frozen search snapshot across requests; live ACL/publication changes may change membership/order. Facets remain exact distinct-session counts over their authorized filtered published corpus, not the ANN window.
 
-Exact ties (equal cover density, equal distance, equal fused score) are ordered by session, the chunk's place in its session (unknown for rows published before it: last), then chunk ID, in every mode. Current Hybrid recomputes lexical and full-vector ranks over the candidate union, then selects each session's best fused chunk. A candidate receives lexical RRF credit only when its document satisfies the full `@@ websearch_to_tsquery('english', query)` predicate; a positive cover-density score alone is insufficient. Nonmatching ANN candidates remain eligible for the vector term, but receive zero lexical score before lexical rank assignment. In particular, lexical exclusions are not hard semantic filters.
+Exact ties (equal cover density, equal distance, equal fused score) are ordered by session, the chunk's place in its session (Hybrid's ranking and lexical leg, and Lexical with a text, read it from the chunk's word list; a semantic leg's exact pass, Semantic and the empty Lexical query read the search row's, unknown for rows published before it: last), then chunk ID, in every mode. Current Hybrid recomputes lexical and full-vector ranks over the candidate union, then selects each session's best fused chunk. A candidate receives lexical RRF credit only when its word list satisfies the full `@@ websearch_to_tsquery('english', …)` predicate of the word-cut query; a positive cover-density score alone is insufficient. Nonmatching ANN candidates remain eligible for the vector term, but receive zero lexical score before lexical rank assignment. In particular, lexical exclusions are not hard semantic filters.
 
 Live ACLs, owner/reader enabled state, profile identity, published-generation equality and all structured filters apply before EACH candidate LIMIT. pgvector strict iterative scanning continues beyond rejected tuples (ef_search200, max_scan_tuples200000, scan_mem_multiplier4), and every rejected index entry spends that budget: other owners' or filtered-out rows, and rows of generations being published or retired and not yet vacuumed. A semantic leg (Search, each Archive operand) that returns fewer chunks than min(1000, its visible set) is short: the server counts the visible set (bounded) only then and runs the leg again in the same snapshot — ranked exactly by full-precision distance when the visible set holds at most20000 chunks, otherwise by a wider iterative scan (max_scan_tuples1000000, scan_mem_multiplier64, at most5s). A leg still short then fails the request with `unavailable` and the message `semantic candidates incomplete: …` (retry later, narrow the filters or use lexical mode); Hybrid fails as a whole, never a silently partial or lexical-only window. A full leg remains approximate. There is no unbounded application postfilter of a global topK and no unauthorized count contribution. Full vectors remain `vector`; HNSW uses normalized `halfvec(dimensions)` expression indexing, including2048-dimensional models. Literal dimension and partial-index predicates match even under generic prepared plans.
 
@@ -287,9 +287,16 @@ Archive is all authorized live raw HEADs, not the published-only Search corpus.
 Empty/metadata-only browsing never requires annotation, embeddings or an available
 semantic profile. Default mode is Hybrid; initial browsing sort is LastTimestamp Desc.
 The explicit relevance preference is described below.
-Text membership is exact normalized HEAD literal matching in Lexical, bounded
-published ANN membership in Semantic, and the UNBOUNDED exact lexical union with
-bounded ANN in Hybrid. annChunkLimitPerOperand=1000 bounds chunks before session
+Text membership is exact normalized HEAD literal matching in Lexical and bounded
+published ANN membership in Semantic. In Hybrid it is that ANN membership or a
+word match: a piece of the published generation, or a metadata value of the HEAD,
+holds the operand's words as a phrase under the store's word rule. The word match
+has no candidate bound. On PostgreSQL the rule cuts at every character that is
+not a letter or a digit, also at a change of case while keeping the compound, and
+stems with the `english` configuration (`WordRule`,
+`docs/drafts/20261204-2000-chronicle-word-search-spec.md`). A HEAD that is not
+published, and text newer than its publication, match in Hybrid only by metadata;
+Lexical finds them. annChunkLimitPerOperand=1000 bounds chunks before session
 deduplication, not Archive rows. A short ANN operand is completed or fails `unavailable` as in
 Indexed search. NOT excludes the retrieved set, not a proof of
 semantic unrelatedness. Mode directives must be outer conjuncts; operators,
@@ -329,25 +336,31 @@ alone do not reject an absent or incorrectly typed field.
 
 Boolean membership, HEAD substring fragments, published ANN candidate sets,
 authorization and `matchedView` provenance are unchanged. For every distinct
-positive text operand, Lexical/Hybrid literal membership contributes `1/61`.
+positive text operand, Lexical literal membership and Hybrid word membership
+contribute `1/61`.
 Semantic/Hybrid contributes `1/(60+rank)`, where SQL `rank()` orders sessions by
 their nearest original full-vector cosine distance among that operand's same
 bounded ANN candidates. Chunks are deduplicated into sessions before ranking;
 equal distances share a rank. Sum contributions as PostgreSQL numeric, then order
 by score descending, last message time descending with nulls last, and UUID
 ascending. Negative operands contribute nothing; rows admitted only through
-metadata/negative branches remain with score zero. Literal HEAD membership stays
-unbounded, including stale or unindexed heads beyond the ANN chunk limit.
+metadata/negative branches remain with score zero. Lexical literal membership
+stays unbounded, including stale or unindexed heads; Hybrid word membership is
+unbounded over published pieces and HEAD metadata.
 
 Literal evidence is binary, not a graded full-text score. Lexical AND matches
 can all tie and therefore retain recency order; OR can reward matching more
 operands. Semantic noise is ordered, not removed. RRF scores are not confidence
-and have no acceptance threshold. Dashboard HEAD substring/per-operand retrieval
-remains distinct from MCP's published-passage websearch/RRF algorithm.
+and have no acceptance threshold. Dashboard Lexical substring retrieval remains
+distinct from MCP's published-passage websearch/RRF algorithm; Dashboard Hybrid
+and MCP read the same word lists.
 
-Column ordering retains version2 opaque cursors. Relevance uses version3 with
-exact numeric score text and nullable timestamp, binding the exact expression,
-reader, requested column tuple and UUID. Mixed ordering versions and malformed
+Column ordering retains version2 opaque cursors. Relevance uses version4 with
+the name of the store's ranking (`postgres-words-1`), exact numeric score text
+and nullable timestamp, binding the exact expression, reader, requested column
+tuple and UUID. A relevance cursor of another ranking, or the unnamed version3
+cursor of a release before the word search, fails `invalid`: the page is asked
+again from its start. Mixed ordering versions and malformed
 numeric positions fail before embedding calls. Counts retain their existing
 retrieved-set scope. These are live keysets, not search snapshots: publication,
 ACL, ANN or query-vector changes can shift ranks and cause duplicates or omissions
@@ -435,7 +448,7 @@ Archive and Activity job expressions accept `yolo-profile:<name>` as an ordinary
 
 This is a **recorded source-root claim**, not proof of auto-discovery, original launch profile or host identity. Explicit collector roots and authenticated ingestion clients can supply such IDs; copied sessions retain their bytes under a different storage root. The dashboard labels it “Recorded yolo profile”. Existing archives expose it without rewriting tags, payloads, raw digests, source keys, revisions or receipts. No wire schema/API change, re-ingestion or backfill is involved. This display/filter helper is not a collector upload-admission policy.
 
-MCP `search_sessions` retains its existing structured filters and PostgreSQL websearch query contract, not the Archive expression DSL: `yolo-profile:` is not an MCP filter or an added structured argument. `get_session` exposes the recorded `source.discoveryRootId` for inspection. Selected-history message Find still searches only normalized message text, not this attribute.
+MCP `search_sessions` retains its existing structured filters and PostgreSQL websearch query contract, applied to the word-cut terms, not the Archive expression DSL: `yolo-profile:` is not an MCP filter or an added structured argument. `get_session` exposes the recorded `source.discoveryRootId` for inspection. Selected-history message Find still searches only normalized message text, not this attribute.
 
 ## Selected-history message find (1.6)
 
@@ -548,25 +561,29 @@ REPEATABLE READ transaction for page selection and evidence. The selected page
 transaction-local relation; admission does not rerun candidate retrieval.
 
 Each `ArchiveSourceMatch{view,span,kind,operand,summary}` has its own immutable
-view and exact normalized-source UTF8 byte span. Literal evidence selects actual
-HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never metadata
-fragments or a fabricated first chunk. Whole-field folded character coordinates
+view and exact normalized-source UTF8 byte span. In Lexical, literal evidence
+selects actual HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never
+metadata fragments or a fabricated first chunk. Whole-field folded character coordinates
 are mapped to original scalar boundaries by bounded binary search over lengths
 of PostgreSQL-lowercased original prefixes, then converted to UTF8 byte offsets.
 Under pinned `pg_unicode_fast` default Unicode lower, U+0130 expands, while
 contextual sigma changes character value but not length; prefix lengths remain
 strictly monotone. Matches inside an expansion round outward to the original
 scalar. SQL checks the enclosing prefix-length inequalities; a violated
-projection invariant fails rather than returning an unrelated preview.
+projection invariant fails rather than returning an unrelated preview. In
+Hybrid, `Literal` evidence is a word match: the published view and the bytes
+where the operand's words stand in the lowest matching piece's text as typed,
+else that piece's whole span (a match by stem, or in the piece's summary or
+tags).
 
 Semantic evidence comes only from retained positive-operand ANN candidate IDs,
 ordered deterministically by original full distance, operand order, the chunk's
 place in its session and chunk ID. The selected chunk is fetched without
 retrieval or model calls, after validating
 its exact same-session generation/revision pin. At most two representative
-matches are returned: when both kinds exist, one literal span and one semantic
-span; otherwise up to two literals, or the first real spans from at most two
-selected candidate chunks. Representatives are bounded, not exhaustive and not
+matches are returned: word or literal places first (in Hybrid one a positive
+operand, in the operands' order), then semantic chunks not already shown, two in
+all. Representatives are bounded, not exhaustive and not
 proof of every Boolean term. Negated operands do not supply evidence (double
 negation is positive). Metadata-only, negative-only and metadata-text-only rows
 may have no evidence. HEAD and older published matches can coexist without
@@ -589,7 +606,7 @@ changes retrieval membership nor silently falls back. PostgreSQL may inspect
 full stored message bodies internally; these limits bound application transfer,
 not independent database CPU. Lexical/Hybrid text execution sets transaction-local
 `work_mem` to at least16MB (preserving a higher inherited setting) to reduce lossy
-trigram bitmap rechecks, without forcing GIN or correlated scans for every query. PostgreSQL applies this budget per plan node,
+bitmap rechecks, without forcing GIN or correlated scans for every query. PostgreSQL applies this budget per plan node,
 not per request or process; it is not a global memory cap. Ordinary Archive browse
 shares this memory policy, retaining unrestricted materialization and its existing
 page-size contract.

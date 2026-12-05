@@ -77,6 +77,13 @@ retrieval is `POST /api/v1/retrieve` using generated `RetrieveRequest`;
 lexical-only; requesting semantic/hybrid is typed unavailable (503, fixed reason
 message). The HTTP route never substitutes a mode; the MCP `retrieve` tool and the
 CLI default to hybrid when offered and fall back visibly (see `../docs/api.md`).
+The third read operation is the unified search, `POST /api/v1/find` using generated
+`FindRequest` (`../docs/query.md` §7, `../docs/api.md` "Unified search"): the browse
+language with the directive `mode:`, whose search texts match by words, by meaning
+or by either. For a query with search text and no directive the server itself
+chooses the mode of the first page: hybrid when it offers it, and lexical, with the
+reason in the answer, when it offers none or a query embedding fails. A mode that a
+directive or a cursor names is served or typed unavailable as above, never replaced.
 `includeMetadata` explicitly approves title/description/tags.
 `approvedFieldPrefixes` are RFC6901 pointers rooted at fields; `[]` approves no
 field leaves, `[""]` deliberately approves all string leaves. Do not approve
@@ -84,18 +91,130 @@ password/token/credential/sensitive paths. Arrays/objects are traversed only to
 string values; numbers/booleans/null are not embedded. Prefix matching is on
 decoded segments, and provenance uses escaped pointers and UTF16 spans. Chunking
 is byte-bounded, never truncates or splits Unicode scalars. Policy identity covers
-all approvals and chunk bounds. Model/profile changes require explicit rebuild;
-old publication survives until a complete compatible replacement publishes.
+all approvals and chunk bounds. A change of the corpus policy or of the embedding
+model needs no operator step: the next start projects every item under the new
+profile and the worker embeds it again. What was published under the earlier
+profile stays until its source is published again, and is never ranked under the
+new one ("The embedding identity" below).
 
-Non-null embedding object requires `operationUrl`, `model`, immutable `revision`,
-`dimensions`1..4000, `sendDimensions`, `documentPrefix`, `queryPrefix`,
-`normalization:"cosine"`, `credentialFile`, `deadlineMs`, `maxResponseBytes`,
-`maxBatch`, `maxInputBytes`, `maxRequestBytes`. Full operation URL, explicit
-credential file and bounded admission are mandatory. Chunk bytes plus document
-prefix must fit maxInputBytes; batchSize must fit maxBatch. No provider is invoked
+A non-null embedding object says how the embedding operation is reached and bounded:
+`operationUrl`, `credentialFile`, `deadlineMs`, `maxResponseBytes`, `maxBatch`,
+`maxInputBytes`, `maxRequestBytes`. Full operation URL, explicit credential file and
+bounded admission are mandatory; batchSize must fit maxBatch. It also says where the
+identity of what the operation serves comes from, in one of two ways, and never both:
+
+- **Declared.** The object states the embedding space: `model`, immutable `revision`,
+  `dimensions`1..4000, `sendDimensions`, `documentPrefix`, `queryPrefix`,
+  `normalization:"cosine"`, all seven. For an endpoint that reports nothing of itself.
+  The values are within a manifest's bounds: model and revision of at most 512
+  characters, prefixes of at most 1 024, no character of U+007F to U+009F.
+- **Reported.** The object states `manifestUrl` and none of those seven: the embedding
+  service publishes its manifest there (`embedding-manifest-v1`: the same seven values
+  and a description of the model) and stamps every embedding answer with the manifest's
+  id (`X-Embedding-Space`). The manifest URL has the scheme, host and port of the
+  operation URL, since the operation's credential is sent to it.
+
+Chunk bytes plus document prefix must fit maxInputBytes: of a declared prefix this is
+checked where the configuration is read, of a reported one at the start that learns it,
+with the same fault. No provider is invoked
 by writes or metadata browsing. Approved projections and durable shared index jobs
 are written in the unit of work of the item write (in PostgreSQL the authoritative JDBC
 transaction); worker calls are outside it.
+
+### The embedding identity
+
+The identity of an embedding model is its embedding space: the seven values above, whose hash is the id every hit
+names (`embeddingSpace`). Vectors of one id are comparable; vectors of different ids never are. A *manifest* is that
+space as an embedding service states it. The server keeps a record of the manifests its index was built with, in the
+order of their adoption, in its own store (PostgreSQL: the shared retrieval table `pony_retrieval_manifests`;
+ClickHouse: rows of the kind `retrieval.manifest`), and its start compares the last one with what its service says.
+
+**The configuration is refused where it is read** (`check-config`, `migrate` and `serve`, stage `config`):
+
+| Object | Line |
+|---|---|
+| `manifestUrl` beside any of the seven, or neither | `haystack failure stage=config code=config error=Fault message="retrieval.embedding has either manifestUrl or all of model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix, normalization: never both and never neither"` |
+| declared, with one of the seven missing or of another type | `… code=config error=Fault message="invalid service configuration"`, as every malformed member |
+| declared, outside a manifest's bounds | `… code=model-identity error=RetrievalError message="model-identity"` |
+| a manifest URL that is no full HTTP URL or of another origin than the operation's; bounds of the operation outside their own | `… code=config error=RetrievalError message="config"` |
+
+No line holds a value of the object. One kind never stands in for the other: a reported identity whose service
+cannot be asked is not replaced by anything the file says.
+
+**At a start**, `serve` decides on the identity before it opens its index (stage `embedding`, after `migrate` and
+before `accounts` and `projection`); `migrate`, `check-config`, `migrate-store` and `revert-store` ask nothing of the
+embedding service and adopt nothing.
+
+1. The index's own tables are brought up to date and the last adopted manifest is read, in one unit of work.
+2. The embedding service is asked for its manifest, with no unit of work open: a GET of `manifestUrl` with the
+   operation's credential, bounded by 10 s and 16 KiB. A declared identity answers by itself.
+3. The two are compared:
+
+   | Saved | The service | The start | Line, once the index is open |
+   |---|---|---|---|
+   | the same id | reports it | keeps it, records nothing | `haystack: embedding manifest kept id=<id>` |
+   | another id, or nothing | reports a manifest | adopts it and records the adoption with its source (`reported` or `declared`) and the time | `haystack: embedding manifest adopted id=<id> model="…" revision="…" dimensions=<n> replaced=<id or none>` |
+   | a manifest | cannot be asked: no answer, an HTTP error, an answer that is no valid manifest | goes on with the saved manifest, unverified | `haystack: embedding manifest unverified id=<id> code=<code>: the saved manifest stays bound` |
+   | nothing | cannot be asked | fails at once: the server does not come up, with or without semantic search | `haystack failure stage=embedding code=model-identity-unknown error=RetrievalError message="model-identity-unknown"`, exit 1 |
+
+   A credential file that cannot be read fails the start whatever is saved (`stage=embedding code=config`).
+4. The index is opened under the profile of that manifest and the corpus policy (stage `projection`), and **the
+   decision is recorded in the unit of work that opens it**: on PostgreSQL the transaction that initializes the
+   index, on ClickHouse the unit of the projection's first page. That unit first makes sure once more that the store
+   is a server's to write, as `migrate` did before the service was asked: on PostgreSQL it reads the ledger of
+   migrations under the schema lock, which a retirement takes too, so a retirement has either committed and is read
+   or waits until the index is open; on ClickHouse it reads the layout's row. A store that was retired, is in the
+   middle of a migration or was laid out by another build in between is refused with the code and the text of
+   `migrate`'s refusal (`haystack failure stage=projection code=config error=Fault message="the store was migrated
+   to … and retired: …"`, or `"unknown database migration"`), before anything of the index is written. A start that
+   fails or is refused in that unit leaves the record as it was. The record must still
+   hold the adoption the decision was made on: where another process adopted while the service was asked, the unit
+   writes nothing and the start ends
+   `haystack failure stage=embedding code=conflict error=RetrievalError message="conflict"`, exit 1; the next start
+   decides on what it finds. When that unit has ended the start prints its line of the table, on standard output,
+   and after an adoption that replaced another manifest
+   `haystack: embedding manifest replaced: what the index holds under the earlier embedding space is embedded again`.
+   Model and revision are printed as their publisher wrote them, as JSON strings of printable ASCII; no line holds
+   the address or the credential of the embedding service, or a prefix.
+5. The rest of the projection at start runs as at every start: an item whose source targets another profile gets a
+   new job, and nothing else decides what is embedded again. So a start that kept its manifest, or went on with it
+   unverified, queues nothing; a start that adopted another one queues every item, at the cost "A start that the
+   index refuses" gives for a corpus policy of another name: lexical queries find every item as soon as the server
+   is ready, semantic and hybrid queries find an item once the worker has embedded it again and count the others as
+   `pending`. No vector of the earlier manifest is ranked under the new one. What the earlier profile left in the
+   store is not collected.
+6. The service is bound to the manifest for the life of the process; the worker and the queries embed through that
+   binding, under `maxConcurrent` and `maxQueued` as before.
+
+A declared identity goes through the same steps: its adoption is recorded too, and a file that declares other values
+is adopted in its place at the next start. **A deployment that switches from declared to reported, with a service
+whose manifest has the same seven values, embeds nothing**: the id is the same, so the start keeps the manifest. The
+first start of this release on a store of an earlier one makes the first adoption; where the adopted space is the
+one the index was built under, nothing is embedded again either.
+
+**While the server runs**, a reported identity is asked again every 30 s, and every embedding answer must carry the
+stamp of the bound manifest: an answer without it, or with another one, gives no vector. When the service reports
+another manifest the server **holds** and says so once:
+
+    haystack: embedding service reports another manifest bound=<id> reported=<id> model="…" revision="…" dimensions=<n>: embedding is held; restart to adopt
+
+- Nothing is sent to the embedding operation any more. An indexing attempt fails `model-identity` and is returned
+  with its back-off (`haystack: retrieval indexing attempt failed … code=model-identity`), again at every retry.
+- Semantic and hybrid requests answer `503` `unavailable` with the reason of a failed query embedding
+  (`query embedding failed`); the MCP tool and the CLI, which default to hybrid, fall back to lexical with their
+  notice as they do for any failed query embedding. Lexical requests, browse and writes are unaffected.
+- What is published stays as it is. When the service reports the bound manifest again, the server prints
+  `haystack: embedding manifest verified again id=<id>` and indexing and queries go on, without a restart: a model
+  server replaced by mistake costs nothing once the earlier one is back.
+- A restart adopts the manifest the service then reports, and embeds everything again.
+
+A binding whose service stops answering while it was verified says
+`haystack: embedding manifest unverified id=<id> code=<code>: the saved manifest stays bound` once and goes on: calls
+still go to the service and are held to the stamp. A declared identity is neither asked nor checked for a stamp.
+
+On ClickHouse a store that holds an adoption and nothing else is not empty for `migrate-store`: an import begins
+only on a database without any row of the storage's kinds, the adoptions' among them. No start leaves such a store
+(`migrate` writes the layout's row before a start adopts).
 
 ### A start that the index refuses
 
@@ -151,10 +270,19 @@ database, a connection or SQL. `haystack.storage.HaystackStorage` is the storage
 
 | Member | Port | Content |
 |---|---|---|
-| `items` | `haystack.storage.ItemRepository` | items, revisions and recorded writes; a commit and its index projection are one unit of work; the free-text atoms of `search` follow the accounts' indexing preferences |
+| `items` | `haystack.storage.ItemRepository` | items, revisions and recorded writes; a commit and its index projection are one unit of work; the free-text atoms of `search` follow the accounts' indexing preferences; `find`, one page of the unified search, reads the items and the index of the same store in one unit that only reads |
 | `accounts` | `ponygirls.auth.AccountStorage` (`shared/service-auth`) | sessions, issued tokens, the declared directory's fingerprints, imperative accounts and indexing preferences; its transactions also see the identities the items name, as retained names |
 | `index`, `background` | `ponygirls.retrieval.RetrievalStore` (`shared/model-http`) | the account-controlled index of namespace `haystack`, for queries and for the indexing worker (capacity of its own where the backend has one) |
 | `migrate`, `initializeProjection` | | start-up: the store's layout and its activity project; then every current item projected under the corpus policy and profile, and publications without owners attributed |
+
+Beside it, for a serving start, `haystack.storage.IndexManifests`, which the PostgreSQL and the ClickHouse storage
+give: the embedding manifests the store's index was built with, the shared ledger of the namespace `haystack`
+(`ponygirls.retrieval.ManifestLedger`). `saved` reads the last adoption; `openIndex(record)` is
+`initializeProjection` in two parts, the first of which ends with the unit of work that opens the index and gives
+`record` the ledger inside that unit, so that what a start records is durable with the opening of its index or not at
+all ("The embedding identity"; `haystack.EmbeddingStart`). Its suites are `EmbeddingStartContract`, the start and the
+server over it against a controlled embedding service on both stores, and `EmbeddingMain`, the same through `Main` in
+a child JVM.
 
 Beside it, for a migration, two ports that a storage gives where it can (`haystack.storage.StoreTransfer.scala`):
 
@@ -230,10 +358,15 @@ Suites that state behaviour of the service are written once, as an abstract clas
 class: the item
 repository, the application service and the browse grammar (`RepositoryContract`, `ServiceContract`,
 `SearchRepositoryContractTest`, `ReviewedQueryContract`, on the bare repositories), the storage itself
-(`StorageContract`), retrieval (`RetrievalCorpusContract`, `IndexingPreferencesContract`, `PointerDomainContract`) and
+(`StorageContract`), retrieval (`RetrievalCorpusContract`, `IndexingPreferencesContract`, `PointerDomainContract`),
+the unified search through the port (`FindContract`, over records the production worker published with scripted
+vectors) and
 the HTTP surface (`AccountHttpContract`, `HttpAuthenticationCountContract`, `HttpAuthorityLifetimeContract`,
 `LoginAttemptsHttpContract`, `QueryRequestHttpContract`, `StaticAssetsHttpContract`, `RetrievalSurfaceContract`,
-`StoreFailureHttpContract`). `FailingStorage` (`src/test/scala/haystack/storage/FailingStorage.scala`) wraps any
+`FindHttpContract`, `StoreFailureHttpContract`). What the unified search decides without a store is held by suites
+of `haystack.query` that need none: the language (`FindLanguageTest`), the search texts, their contexts and filters
+(`FindPlanTest`), the scores and the relevance order (`FindScoreTest`), the cursors (`FindCursorTest`), the reading of
+a nearest set (`NearestTest`), the evidence (`FindEvidenceTest`) and the kernel's refusals (`FindKernelTest`). `FailingStorage` (`src/test/scala/haystack/storage/FailingStorage.scala`) wraps any
 storage, or with `FailingItems` any item repository, and makes the next call of a chosen operation fail with a chosen
 failure, refused or after its commit: `StoreFailureHttpContract` and a case of `ServiceContract` state with it what the
 routes, the account service and the item service do for each class of the stores' vocabulary and for today's
@@ -252,6 +385,89 @@ needs a store; `ClickHouseMainTest` starts it on ClickHouse; `RefusedProjectionS
 ClickHouse, on a store whose index refuses start-up's projection ("A start that the index refuses"). What a commit
 and start-up project of one revision is held by `StorageContract` on the three stores, also for generated documents
 (`GeneratedDocuments`), and by `GeneratedProjectionTest` without a store.
+
+### The unified search on PostgreSQL
+
+`find` (`ItemRepository.find`, the route `POST /api/v1/find`) is one transaction of `PostgresItemRepository.find`
+whose first statement, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, sets the transaction's mode:
+the statements after it read one snapshot, so the nearest sets, the selection, the order, `total`, `pending` and the
+evidence of an answer are of one state, and nothing is asked again at delivery. `PostgresFind`, which has the
+statements, refuses a connection whose transaction is neither repeatable read nor serializable (`PostgresFindTest`,
+case X1); it does not check that the transaction only reads. The values of a query,
+the keys and contributions of the nearest sets and a cursor's position are bound values of closed templates. Its
+statements:
+
+- for a semantic or hybrid answer, for each page of 100 hits of each search text: the index's own statements on the
+  same connection (`PostgresRetrieval.reads(c)`: a bounded count that decides between the exact and the approximate
+  scan, then the semantic page, before which the approximate scan sets its four `hnsw` settings for the
+  transaction), and at most one statement that says of the page's records whether the
+  store holds the revision of each hit and whether the record's current revision passes the search text's context;
+- one statement for the page. The nearest sets are joined to the items as bound arrays; a search text is true by
+  its words, by its join or by either; everything else of the query is compiled as `PostgresSearch` compiles it for
+  `search`. In relevance order it scores, counts and orders the whole selection and returns one page of summaries; in
+  a column order it is the statement of `search` over that selection;
+- with evidence, unless the page is empty, one statement over the page's records only: the beginning of each
+  description, and the stored text of those that matched by their words. No other statement reads a description or
+  a stored text.
+
+A query without search text and a lexical one run the page's statement (and the evidence's) alone and call no member
+of the index. **How many pages** a nearest set takes is as on ClickHouse ("The unified search" below): one where
+the index filters the whole context itself, otherwise until 100 records pass or the ranking of at most 1 000 records
+ends.
+
+**Measured** once, on 2026-12-05 (commit `d214a6f8d` and a harness that is not committed): through the port
+(`storage.items.find` and `search`, so without HTTP and without the query embedding), an owned PostgreSQL 18.7 on
+this shared host at a load average of 67 to 130 on its 128 processors, synthetic records of three types in equal
+shares, one in twenty archived, with two or three chunks each (title, description, a tag on half of them: 2 500 and
+50 000 published chunks), synthetic vectors of four dimensions, `limit` 20. Milliseconds, the median of 25 rounds after 4 warm-up rounds;
+`deploy` is a word of three records in ten:
+
+| Operation | Query | Order | 1 000 records | 20 000 records |
+|---|---|---|---|---|
+| `search` | `type:decision` | column | 2.3 | 12.9 |
+| `find` | `type:decision` | column | 2.4 | 13.4 |
+| `find`, evidence | `type:decision` | column | 2.6 | 13.5 |
+| `search` | `type:decision deploy` | column | 4.7 | 47.7 |
+| `find` | `mode:lexical type:decision deploy` | column | 5.0 | 49.3 |
+| `find`, evidence | `mode:lexical type:decision deploy` | column | 6.2 | 50.2 |
+| `find` | `mode:lexical type:decision deploy` | relevance | 6.0 | 68.5 |
+| `find` | `type:decision deploy` (hybrid) | relevance | 62 | 1 233 |
+| `find`, evidence | `type:decision deploy` (hybrid) | relevance | 66 | 1 180 |
+| `find` | `type:decision deploy` (hybrid) | column | 68 | 1 141 |
+| `find` | `mode:semantic type:decision deploy` | relevance | 61 | 1 155 |
+| `find` | `tag:ops deploy` (hybrid) | relevance | 213 | 291 |
+| `search` | `deploy` | column | 8.8 | 167 |
+| `find`, evidence | `mode:lexical deploy` | relevance | 13.9 | 184 |
+| `find`, evidence | `deploy` (hybrid) | relevance | 68 | 378 |
+| `find`, evidence | `(deploy type:decision) OR (release tag:nix)` (hybrid) | relevance | 295 | 1 510 |
+| `search` | the empty query | column | 3.1 | 24.2 |
+| `find`, evidence | the empty query | column | 3.6 | 23.2 |
+
+What the figures show:
+
+- **The statements of `find` itself cost what `search` costs.** Attribute terms and a lexical query in column order
+  are within 8 % of `search`; relevance order, which scores and counts the whole selection, took 68.5 ms against
+  49.3 ms in column order for the same call (`mode:lexical type:decision deploy`, 20 000 records); evidence added at
+  most about 1 ms.
+- **A semantic or hybrid find costs the index's statements.** One pass with every statement timed by `auto_explain`
+  (instrumented, so slower than the table), `type:decision deploy` at 20 000 records: the index's bounded count 554 ms,
+  its semantic page by the exact scan 548 ms, the verdicts 0.45 ms, the page's statement 48.7 ms. At 1 000 records
+  the same four took 29, 31, 0.4 and 2.7 ms.
+- **A context the index cannot filter multiplies them by its pages.** `tag:ops deploy` at 1 000 records read four
+  pages of the ranking, each with the index's two statements and the verdicts (213 ms against 62 ms). Two search
+  texts read the pages of both (295 ms at 1 000 records, 1.5 s at 20 000).
+- **Above the exact scan's bound the index answers approximately, and with fewer hits.** At 20 000 records a query
+  without an attribute filter has 50 000 published chunks in its scope, above the index's bound of 20 000 for the
+  exact scan, and the index's approximate scan (HNSW) returned 45 hits in the instrumented pass, a short page: the
+  nearest set of that search text held at most 45 records although 20 000 were published, and the find read one page
+  (291 ms for `tag:ops deploy`, less than with the attribute filter that keeps the scan exact). This is the behaviour of the
+  index's approximate scan over these vectors (`shared/retrieval-postgres/README.md`, "Worker and queries");
+  `../docs/query.md` §7.4 states it as a limit of a nearest set.
+
+Not measured: vectors of a model's dimensions;
+whether the approximate scan returns as few hits over a model's vectors; a query of eight search texts with ten
+pages each, the most a find reads; `find` through the route, with the query embeddings; concurrent requests; a store
+above 20 000 records.
 
 ## Storage on ClickHouse
 
@@ -359,6 +575,7 @@ robustness spec §3 and R-c); the codes are this store's.
 | `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `haystack database-wait code=<code>` once and `haystack database-wait ready seconds=<n>` after a wait | at the bound `code=<what the last attempt met> … message="database-wait-timeout"`: `clickhouse-unreachable` (no answer), `clickhouse-unreadable` (an answer that is not the server's), `clickhouse-http-502`…`504`. At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-<exception code>` (516 a user the server does not know, 194 a wrong password, 81 no such database), `clickhouse-http-<status>`. At once too, with a line of its own, `haystack failure stage=database-wait code=credential-file error=RuntimeFailure message="credential-file"`: the password file cannot be read, or its password cannot be an HTTP header value |
 | `database` | the process's one engine is made (`ClickHouseEngine.resource(EngineConfig.production(endpoint))`); it sends nothing before its first statement, where PostgreSQL's pool opens its connections here | |
 | `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout, the activity project, the account layout | `code=config` for a store of another layout or project; `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
+| `embedding` | as for PostgreSQL, through the ports ("The embedding identity"): the last adoption is read in a unit that only reads, and the decision is recorded by the stage `projection`, in the unit of its first page | `code=model-identity-unknown` and `code=config` as on PostgreSQL; `code=conflict` when another process adopted while the embedding service was asked (start again); the engine's codes |
 | `accounts`, `projection`, `wiring`, `bind` | as for PostgreSQL, through the ports | the engine's codes (`store-unavailable`, `store-fault`), the four classes, the queue's (`admission-timeout`); in `projection` also a refusal of the index by its code, as on PostgreSQL (`code=conflict`: "A start that the index refuses") |
 | `serve` | as for PostgreSQL, and the process ends by itself when the engine raises its fault (`ClickHouseEngine.faulted`), after which every unit fails and nothing is to be continued from this engine, whichever unit met it, a request's or the reload's. The fault has two causes: the log contradicts itself (a broken chain of headers, a head that moved back, two headers in a slot); or something was thrown inside the engine after a unit's block was sent, so that the engine cannot say what became of that unit (its caller was told `outcome-unknown`) and lets no unit follow it | `haystack failure stage=serve code=store-fault error=ClickHouseFailure message="store-fault"`, exit 1, for both causes. The supervisor starts the service again. After the second cause the new process serves: the unit is whole in the log or absent, as after a crash of the process, and a new engine reads the head and goes on. After the first the next start fails with the same code until the store is repaired |
 
@@ -370,7 +587,8 @@ names from `ClickHouseStart.known`.
 A refusal of the index or of the embedding client (`RetrievalError`) is named by its own code on both stores, since
 owner decision Q274; before, such a start ended `code=internal error=RetrievalError message="unexpected failure"`.
 An invalid `retrieval.embedding` ends `check-config` and a start
-`haystack failure stage=config code=config error=RetrievalError message="config"`, and a projection that the index
+`haystack failure stage=config code=config error=RetrievalError message="config"` (the other lines of that object are
+in "The embedding identity"), and a projection that the index
 refuses ends `serve` `haystack failure stage=projection code=conflict error=RetrievalError message="conflict"`
 (`code=invalid` for a projection beyond the index's bounds, more than 100 000 chunks of one item; `code=config` on
 PostgreSQL for retrieval tables that another version of the index laid out). The text of such a refusal is never
@@ -512,8 +730,10 @@ the contract cases run on such stores, and an import refuses one as a store that
     statements of its unit take 60 s together (a statement may take 20 s on the server; an item commit is ten). A
     read that is too slow by what it reads is answered `unavailable` each time, as a statement that always times
     out is on PostgreSQL: `search`, `complete` and `values`, in the routes and the MCP tool, on a store whose current
-    items, with their history until old versions are collected, take 60 s to read. Every page is read in the one
-    unit, at 24 ms for 1 000 items of 940 bytes here, so about 2.5 million such items; the heap is short long before.
+    items, with their history until old versions are collected, take 60 s to read; `find`, in its route, on such a
+    store too, and a semantic or hybrid one also by its pages of the index ("The unified search"). Every page of
+    items is read in the one unit, at 24 ms for 1 000 items of 940 bytes here, so about 2.5 million such items; the
+    heap is short long before.
 - **`complete` and `observedValues` are computed from all current items**, as the in-memory repository computes them:
   PostgreSQL takes the first 100 values and the first 20 ids in SQL before it filters.
 - **Refused in addition**: a principal whose user id or token id UTF-8 cannot encode (the engine keeps text as
@@ -711,6 +931,109 @@ and a commit one item. The modules give the bound with `maxHeapMb` ("From the Ni
 executable under `-Xmx128m` answered sixteen searches, eight at once, on such a store, while under `-Xmx64m` it
 ended with an out-of-memory error ("The native executable").
 
+### The unified search
+
+`find` (`ItemRepository.find`, the route `POST /api/v1/find`) is one unit of the engine that only reads
+(`ClickHouseItemRepository.find`), in which `haystack.query.FindKernel`, the definition the in-memory repository
+answers by, has three things of the one state the unit opened at:
+
+- every current item, read as the exact search reads them (`ItemRow.all`);
+- for a semantic or hybrid answer, the index's ranking for each search text, through the index's view of the unit
+  (`ClickHouseRetrieval.reads(view)`): one statement for each page of 100 hits of a nearest set;
+- the indexing preferences of the accounts the items name, once for each account, where a search text is matched by
+  its words or the query negates a text atom.
+
+So the nearest sets, the selection, the order, `total`, `pending` and the evidence of an answer are of one head, and
+nothing is asked again at delivery. `ClickHouseFindTest` counts it on the engine's wire (case X2): one opening read
+and no block, the statements `search` sends for the same items and accounts, and one statement of the index for
+each page.
+
+**How many pages.** One for a search text whose context the index filters by itself: `project:`, `type:`, `status:`,
+`importance:`, `human-attention:` and the archive default. With any other term beside the text (a tag, a date, an
+author, a link, a field, a negated word, an `OR` of predicates) the kernel reads on until 100 records pass or the
+index's ranking ends, which is at most 1 000 records: 10 pages for a search text, and 80 for a find, which has at
+most eight search texts in these modes. `mode:lexical` and a query without search text read no page.
+
+**Measured** on this host on 2026-12-05 (commit `c53a96a85`), the server and the bounds of "The exact search", the
+same items of about 940 bytes, each projected as five chunks (title, description, three tags; `maxChunkBytes` 8 192)
+and published by the production worker with vectors of 768 dimensions, the bounds of a nearest set production's
+(100 nearest, pages of 100). The host's 1-minute load was 51 to 73 where it was 10 to 18 for the tables above (the
+first search took 44 ms there and 80 ms here), so these figures compare with each other and not with those. At the
+port, a page of 20 records, median and 90th percentile of 20 calls in milliseconds, the statements of a call counted
+on the wire:
+
+| 1 000 current items, all published | ms | Statements |
+|---|---|---|
+| `search`: `tag:t7 AND status:actual` by `modified-at` | 80 (102) | 3: the opening read, the weights, the items |
+| `search`: `word123` by `modified-at` | 89 (121) | 4: and the preference of the one account |
+| `find`: `tag:t7 AND status:actual` | 56 (76) | 3 |
+| `find`: `mode:lexical word123` | 89 (100) | 4 |
+| `find`: `mode:lexical word123`, with evidence | 89 (109) | 4 |
+| `find`: `mode:semantic word123`, with evidence | 221 (279) | 4: no preference, one page of the index |
+| `find`: `word123` (hybrid) | 222 (271) | 5: the preference and one page |
+| `find`: `word123`, with evidence | 233 (264) | 5 |
+| `find`: `word123`, with evidence, 100 records | 219 (237) | 5 |
+| `find`: `word123 type:fact`, with evidence | 199 (219) | 5 |
+| `find`: `word123 tag:t7`, with evidence | 1 051 (1 201) | 11: seven pages (667 of the items are not archived) |
+| `find`: `word123 OR word200`, with evidence | 402 (442) | 6: two search texts, a page each |
+| `find`: `tag:t7 (` eight words joined by `OR` `)`, with evidence, 5 calls | 7 891 (8 365) | 60: eight search texts, seven pages each |
+
+| 20 000 current items, none projected (load 52 to 60) | ms | Statements |
+|---|---|---|
+| `search`: `word123` by `modified-at` | 904 (985) | 8: the opening read, the weights and the items of each of three pages, the preference |
+| `find`: `mode:lexical word123` | 869 (948) | 8 |
+| `find`: `mode:lexical word123`, with evidence | 932 (1 075) | 8 |
+
+- A find without search text and a lexical find cost what `search` costs for the same query: the read and the
+  decoding of every current item. Relevance order, `total` and the evidence of a page add nothing that these figures
+  show.
+- A semantic or hybrid find costs that and its pages. A page was not timed by itself: by the difference between
+  the medians above and the lexical find's, over the pages read, it is about 110 to 160 ms here, at 1 000 published
+  records of five chunks. The page is the index's statement, which grows with the index's rows
+  (`shared/retrieval-clickhouse/README.md`, "Measured"). A find at 20 000 published records was not measured: the
+  production worker took 545 ms a record to publish the 1 000, and at 20 000 the run was stopped by hand during the
+  publication, when its log stood at 2 500 of the worker's rounds (a round is one record's job).
+- A context the index cannot filter is what makes a find slow: seven pages where one would do, for each search text.
+
+**Limits.**
+
+- **The snapshot's 60 s** ("Where it differs from PostgreSQL"). It is no deadline of a find from its beginning to
+  its end. Each read of the unit checks, on the server's clock and when its statement runs, that the snapshot the
+  unit opened at is no older than that; a read that meets an expired snapshot fails `unit-too-long`, which the routes
+  answer `503 unavailable`. So a find that still reads 60 s after its opening read fails, and fails again while it is
+  that slow; one whose last statement passed the check just before the expiry ends after it, by as long as that
+  statement runs and the process then takes to answer. The find of eight search texts above, 56 pages, took 7.9 s
+  in all; how a page grows with the index was not measured.
+- **A page of a nearest set is one answer of the engine**, at most 64 MiB. It carries the text of each hit's chunk,
+  a control character as six bytes, and beside it the hit's id, its provenance, its scores and the framing of its
+  row. Measured for 100 records whose nearest chunk is control characters alone, short ids and pointers, the median
+  of 5 finds:
+  - chunks of 8 192 bytes (the modules' default `maxChunkBytes`): the page is 4.95 MB, by the difference between
+    the answers of the semantic and of the lexical find of the same records, and the find took 387 ms;
+  - the longest description a document may have, 65 536 characters, under the largest `maxChunkBytes` a policy
+    admits (262 144): the page is 39.4 MB and the find took 1.7 s;
+  - an approved field of 115 000 such characters under `maxChunkBytes` 131 072: the text alone is 69 MB, and the
+    semantic find failed `store-unavailable`, where the lexical find of the same records was answered.
+
+  While the policy approves no field (`approvedFieldPrefixes` is empty) no embedded string is longer than a
+  description, so the second example has the heaviest text a page of such a policy can carry, taking six bytes for a
+  control character as the most the server writes for one unit of text (not checked for every character). Where it
+  approves fields a chunk can be as long as `maxChunkBytes`, and the text of 100 chunks of control characters alone
+  fills the answer at 111 848 bytes a chunk (64 MiB over 100 hits of six bytes a byte). That is the ceiling of the
+  text, not a safe setting: the ids, the provenance (the pointer of an approved field can be long whatever the chunk's
+  size), the scores and the framing come on top, and how much they take was not measured. While the page is unchanged,
+  every semantic and hybrid find that reaches a page beyond the bound is answered `503 unavailable`. Not bounded here:
+  the page is the index adapter's, and `retrieve` meets the same bound at a page of its own size.
+- **Heap.** A find holds what a search holds ("Heap" above: every current item, decoded) and, until it has answered,
+  the hits of its nearest sets with their chunks' text, 100 for a search text, beside the page being decoded.
+  It is a unit that only reads, one of the eight an engine with production's bounds runs at once.
+- **A hit without its item** (a published source whose key no current item has, or whose revision is above the
+  item's) fails the find `unavailable`, as on the other stores; an index without a profile refuses a semantic or
+  hybrid find as not configured.
+
+Raw output and the probe (not part of the suites): `.local/search-unification-20261204/evidence/H1c/` of the main
+checkout, outside git.
+
 ### Measured through the routes
 
 The same run, the routes in process (`Http` over `ServerUnderTest`), a configured API token, the index lexical-only,
@@ -870,7 +1193,7 @@ back"); it carries nothing.
 |---|---|
 | **Carried exactly** | Every revision of every item: its text byte for byte, the item's creation, the revision's time, author and token id, and which revision is current. The ledger of recorded writes: the identity (user, token, request id), the operation's digest, the outcome (accepted with its revision, or the final refusal with its code, message and revision found) and its time, so a request retried across the cut-over answers its recorded outcome. The account rows: the fingerprints of the declared directory (tombstones of removed users among them), browser sessions and issued tokens (revoked ones too: users stay signed in, agents' tokens stay valid, a revoked token stays revoked), imperative accounts with their password hashes, sealed TOTP secrets, last steps and failure counters with the time of the last failure (a lock lasts as long as it would have; the secrets open with the same key file), pending invitations and resets, and the indexing preferences of Haystack's accounts with their epochs. The activity project |
 | **Rebuilt, not copied** | What a commit derives: each item's weight row, the identities the items name. PostgreSQL's derived tables (`item_links`, `item_search`, `item_tag_values`) have no counterpart on ClickHouse, whose search reads the documents. The retrieval index: the first start on ClickHouse projects every current item (`initializeProjection`), and the worker embeds again; until an item is published, semantic search counts it as `pending` |
-| **Not carried** | Index jobs, leases and attempt counters, publications and vectors; the rate-limit windows and sign-in gates (they live in the process); the notes of the old contract cut-over (`haystack_contract_cutovers`); the indexing preferences of other services in the same table |
+| **Not carried** | Index jobs, leases and attempt counters, publications and vectors, and the record of the embedding manifests the index was built with (the first start on ClickHouse makes its first adoption: "The embedding identity"); the rate-limit windows and sign-in gates (they live in the process); the notes of the old contract cut-over (`haystack_contract_cutovers`); the indexing preferences of other services in the same table |
 
 **Before.**
 
@@ -1026,7 +1349,11 @@ waits for the service. A first start that is interrupted loses nothing: the unit
 next start reads their items and projects the rest ("The projection at a start"). Then every read and write
 answers as before, sessions and tokens are valid, and a request that is sent again under its id answers its
 recorded outcome. A lexical `retrieve` answers from the start; with an embedding endpoint the worker embeds every
-item again, and a semantic or hybrid query counts the items not yet published as `pending`. The `database` section
+item again, and a semantic or hybrid query counts the items not yet published as `pending`. With a reported
+embedding identity that first start makes the ClickHouse store's first adoption, since the record of manifests is
+not carried: it needs its embedding service to answer, and ends `stage=embedding code=model-identity-unknown`
+otherwise, where a start on the PostgreSQL store would have gone on unverified with its saved manifest; with a
+declared identity nothing is asked. The `database` section
 may stay in the file: a server uses the selected store only.
 
 **Going back** is a command, `haystack-server revert-store CONFIG.json`, with the same file of both sections and

@@ -13,8 +13,9 @@ import scala.util.Using
   * every other migration run in the database by the ledger's advisory lock. None sets an isolation level: each runs
   * at the session's default, READ COMMITTED unless the deployment changed it, so `observe`'s reads are separate
   * snapshots, and an `adopt` beside another waits for it at the primary key and then reads what it committed.
-  * `initialize` runs `work`, then the bootstrap of the retrieval index and `manure.search_versions` and of the
-  * account tables, in that one transaction; the ledger's migrations are not part of it.
+  * `initialize` runs `work`, then the record of the start's embedding manifest and the bootstrap of the retrieval
+  * index under it ([[PostgresSearch.initialize]]), of `manure.search_versions` and of the account tables, in that one
+  * transaction; the ledger's migrations are not part of it.
   */
 final class PostgresRootBinding(database: JdbcDatabase,transactions: JdbcTransactions,search: PostgresSearch) extends RootBindingStore:
   private def schema: String =
