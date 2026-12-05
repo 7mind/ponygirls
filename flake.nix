@@ -410,6 +410,8 @@
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
             EMBEDDING_MANIFEST_CASES = "${./shared/retrieval-core/src/test/resources/embedding-manifest-cases.json}";
+            # The settings files that the evaluation of programs.pi.search.embedding produced, for the engine's reader.
+            PI_SEARCH_SETTINGS_FILES = "${self.checks.${system}.pi-search-hm-eval}";
           } ''
             export HOME=$TMPDIR
             cp -r ${./nix/pkg/pi-extensions/ponygirls-pi-search} ponygirls-pi-search
