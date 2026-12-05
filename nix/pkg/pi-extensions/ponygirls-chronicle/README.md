@@ -78,7 +78,11 @@ one sentence why there is no status. The pane has no action keys.
   collect it again. Nothing is deleted on the server. `include` says so when
   a directory above the project is still excluded and names that directory.
 
-Each control answers with one sentence, or with the collector's failure code.
+Each control answers with a notice that says what the collector did, or with
+the collector's failure code. A notice claims no more than was read: it says
+so when something else excludes the project as well (a directory above it, the
+collector's configuration, which no command lifts), and when the collector's
+state could not be read after the control.
 
 "This project" is the main checkout of the session's repository (the directory
 that holds its `.git` directory), also when the session works in a linked
