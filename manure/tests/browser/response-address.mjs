@@ -307,24 +307,30 @@ await check("a further page discarded because an artifact was opened from a row 
 
 await check("an answer discarded because the address left the list settles nothing: on return the list, and a ranked query that the reader had submitted, are requested again, once", async (page) => {
   const upload = () => page.getByRole("heading", { name: "Upload", exact: true }).waitFor();
-  // What the list shows after Back from the Upload view, and the requests that the return made.
+  const handled = () => page.evaluate(() => window.__answers.records.filter((record) => record.hashchange !== undefined).length);
+  // What the list shows after Back to its address, and the requests that the return made.
   const onReturn = async (request, what) => {
     const requests = await sent(page, request);
+    const before = await handled();
     await page.goBack();
+    await settled(page, "the list's address, handled", page.waitForFunction((count) => window.__answers.records.filter((record) => record.hashchange !== undefined).length > count, before));
     await idleList(page, "artifacts");
     return `${what}: ${await statusText(page)}, ${(await names(page)).length} artifacts, ${await sent(page, request) - requests} requests on return`;
   };
-  // Leaves the list for the Upload view in the task that completes the held answer, and comes back.
-  const leaveAndReturn = async (request, expression) => {
+  // Leaves the list in the task that completes the held answer, for an address that shows `elsewhere`, and comes back.
+  const leaveAndReturn = async (request, expression, next, elsewhere, where) => {
     await hold(page, request);
     await apply(page, expression);
     await held(page);
-    await releaseAt(page, "#/upload");
-    await upload();
+    await releaseAt(page, next);
+    await elsewhere();
     const withoutMatches = (await records(page)).some((record) => record.address === "#/upload" && record.empty);
-    return await onReturn(request, expression) + (withoutMatches ? ", after a list without matches was shown" : "");
+    return await onReturn(request, `${expression}, left for ${where}`) + (withoutMatches ? ", after a list without matches was shown" : "");
   };
-  const outcomes = [await leaveAndReturn("ListArtifacts", "mode:catalogue alpha"), await leaveAndReturn("Search", "mode:lexical alpha")];
+  const outcomes = [await leaveAndReturn("ListArtifacts", "mode:catalogue alpha", "#/upload", upload, "the Upload view"),
+    await leaveAndReturn("Search", "mode:lexical alpha", "#/upload", upload, "the Upload view"),
+    await leaveAndReturn("Search", "mode:lexical alpha", address("artifacts", OTHER), () => listed(page, BETA), "another expression"),
+    await leaveAndReturn("Search", "mode:lexical alpha", artifactAddress(BETA_ID), () => artifactShown(page, BETA_NAME), "an artifact's page")];
   // A ranked expression that only arrived by an address was never run: it waits for Search, before and after the visit.
   await page.evaluate((hash) => { location.hash = hash; }, address("artifacts", "mode:lexical beta"));
   await settled(page, "a ranked address", page.waitForFunction(() => document.querySelector("#list-status").textContent === "Not searched"));
@@ -340,8 +346,11 @@ await check("an answer discarded because the address left the list settles nothi
   await upload();
   await page.evaluate(() => window.__answers.release());
   outcomes.push(await onReturn("Search", "a ranked query left before its answer"));
-  assert.deepEqual(outcomes, [`mode:catalogue alpha: All ${ALPHA.length} artifacts loaded, ${ALPHA.length} artifacts, 1 requests on return`,
-    `mode:lexical alpha: ${ALPHA.length} hits · lexical, ${ALPHA.length} artifacts, 1 requests on return`,
+  const answered = `${ALPHA.length} hits · lexical, ${ALPHA.length} artifacts, 1 requests on return`;
+  assert.deepEqual(outcomes, [`mode:catalogue alpha, left for the Upload view: All ${ALPHA.length} artifacts loaded, ${ALPHA.length} artifacts, 1 requests on return`,
+    `mode:lexical alpha, left for the Upload view: ${answered}`,
+    `mode:lexical alpha, left for another expression: ${answered}`,
+    `mode:lexical alpha, left for an artifact's page: ${answered}`,
     "a ranked address that was not run: Not searched, 0 artifacts, 0 requests on return",
     "a ranked query left before its answer: Not searched, 0 artifacts, 0 requests on return"]);
 });
