@@ -440,7 +440,16 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
     assertEquals((references.keySet,accepted(second.jobId),stored(db)),(Set((IndexingStage.Annotation,0,0),(IndexingStage.Annotation,1,0),(IndexingStage.Embedding,1,0)),(0,4),(parts+4,1)))
     // The first run has ended: its part of window 1 goes, whose decision the second run names at (1,0); the part that
     // the second run's reference at (1,0) names stays, and so does that reference.
-    assertEquals(unit(db),IndexCheckpoints.Removed(parts-1,0,0))
+    // A unit locks the parts it selects and the references that name them, and no row of a run that has not ended:
+    // while its transaction is open, another session locks the second run's references and parts, and the part that
+    // run names, without waiting.
+    db.maintenance.transaction { c =>
+      assertEquals(IndexCheckpoints.removeEnded(c,None,PostgresMaintenance.partsPerStatement),IndexCheckpoints.Removed(parts-1,0,0))
+      assertEquals(db.transaction { other =>
+        (Sql.rows(other,"SELECT 1 FROM ch_index_checkpoint_refs WHERE job_id=? FOR UPDATE NOWAIT",second.jobId)(_ => ()).size,
+          Sql.rows(other,"SELECT 1 FROM ch_index_checkpoints WHERE job_id=? OR (job_id=? AND stage='Embedding' AND window_ordinal=0 AND part=1) FOR UPDATE NOWAIT",second.jobId,first.jobId)(_ => ()).size)
+      },(3,4+1))
+    }
     assertEquals((left,store.references(second.jobId),stored(db)),(List((0,1)),references,(1+4,1)))
     removal(earlier)
     assertEquals((left,store.references(second.jobId),stored(db)),(List((0,1)),references,(1+4,1)))
@@ -584,12 +593,24 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
       SELECT ?,?,'Embedding',1000+i,0,repeat('0',64),repeat('0',64),'[[1.0]]' FROM generate_series(1,?) i""",receipt.jobId,run(db,receipt.jobId),planted),planted) }
     receipt.jobId
   }
+  /** The statements that deleted from ch_index_checkpoints while `body` ran, counted where each ends. */
+  private def deletions(db: Database)(body: => Unit): Int = {
+    db.transaction { c =>
+      Sql.exec(c,"CREATE SEQUENCE ch_test_statements")
+      Sql.exec(c,"CREATE FUNCTION ch_test_count() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('ch_test_statements'); RETURN NULL; END $$")
+      Sql.exec(c,"CREATE TRIGGER ch_test_count AFTER DELETE ON ch_index_checkpoints FOR EACH STATEMENT EXECUTE FUNCTION ch_test_count()")
+    }
+    try { body; count(db,"SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM ch_test_statements") }
+    finally db.transaction { c => Sql.exec(c,"DROP FUNCTION ch_test_count() CASCADE"); Sql.exec(c,"DROP SEQUENCE ch_test_statements") }
+  }
   test("a pass removes at most statementsPerPass statements of at most partsPerStatement parts and later passes remove the rest") { database(Fixtures.config()) { (s,db) => import s.*
     val job=ended(s,db,0)
     val maintenance=new PostgresMaintenance(db.maintenance,logstage.IzLogger(),3,2)
-    def pass(): Int = { maintenance.retire.unsafeRunSync(); accepted(job)._2 }
-    // Two statements of three parts a pass; the third pass's first statement removes the last part and ends the pass.
-    assertEquals(List(pass(),pass(),pass(),pass()),List(parts-6,parts-12,0,0))
+    /** One pass: the parts left after it, and the removal statements it made. */
+    def pass(): (Int,Int) = { val statements=deletions(db)(maintenance.retire.unsafeRunSync()); (accepted(job)._2,statements) }
+    // Two statements of three parts a pass. The third pass's first statement removes the last part, fewer than its
+    // bound, and ends the pass; the fourth's first removes none and ends it.
+    assertEquals(List(pass(),pass(),pass(),pass()),List((parts-6,2),(parts-12,2),(0,1),(0,1)))
     assertEquals(accepted(job),(windows,0))
   }}
 
@@ -613,18 +634,8 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
     assertEquals(db.maintenance.transaction(IndexCheckpoints.removeEnded(_,Some((switched.jobId,switched.runId)),3)),IndexCheckpoints.Removed(3,0,0))
     assertEquals(db.maintenance.transaction(IndexCheckpoints.removeEnded(_,Some((switched.jobId,UUID.randomUUID())),3)),IndexCheckpoints.Removed(0,0,0),"of another run, nothing")
     assertEquals(accepted(receipt.jobId),(5,272-3))
-    // The statements that delete from the table, counted where they end.
-    db.transaction { c =>
-      Sql.exec(c,"CREATE SEQUENCE ch_test_statements")
-      Sql.exec(c,"CREATE FUNCTION ch_test_count() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('ch_test_statements'); RETURN NULL; END $$")
-      Sql.exec(c,"CREATE TRIGGER ch_test_count AFTER DELETE ON ch_index_checkpoints FOR EACH STATEMENT EXECUTE FUNCTION ch_test_count()")
-    }
-    try {
-      archive.retire(switched)
-      assertEquals(accepted(receipt.jobId),(5,0))
-      // Of the 269 parts left a statement removes 256, its bound, and the next one the other 13, which ends the removal.
-      assertEquals(count(db,"SELECT last_value FROM ch_test_statements"),2)
-    } finally db.transaction { c => Sql.exec(c,"DROP FUNCTION ch_test_count() CASCADE"); Sql.exec(c,"DROP SEQUENCE ch_test_statements") }
+    // Of the 269 parts left a statement removes 256, its bound, and the next one the other 13, which ends the removal.
+    assertEquals(deletions(db) { archive.retire(switched); assertEquals(accepted(receipt.jobId),(5,0)) },2)
   }}
 
   test("a pass that removed parts logs their number once, a pass that removed none logs nothing; a statement that fails changes nothing, fails the pass after what it removed is logged, and is not made again in that pass") { database(whole) { (s,db) => import s.*
