@@ -68,6 +68,26 @@ test('Summary answers that there is no collector state without creating any: no 
   } finally { rmSync(dir, { recursive: true }); }
 });
 
+test('Summary refuses an endpoint that --status refuses, with the same error and without printing it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chronicle-summary-endpoint-'));
+  try {
+    const refused: [string, string][] = [['https://user:SYNTHETIC_ENDPOINT_SECRET@chronicle.example', 'endpoint-credentials-forbidden'], ['https://chronicle.example/?key=SYNTHETIC_ENDPOINT_SECRET', 'endpoint-credentials-forbidden'], ['http://chronicle.example', 'insecure-endpoint']];
+    const forms = [['--summary', dir], ['--summary', dir, '--json']];
+    for (const [index, [endpoint, code]] of refused.entries()) {
+      const state = join(dir, `state-${index}`), config = join(dir, `config-${index}.json`), absent = join(dir, `absent-${index}`), absentConfig = join(dir, `absent-${index}.json`);
+      writeFileSync(config, JSON.stringify(settings(dir, state, { endpoint }))); writeFileSync(absentConfig, JSON.stringify(settings(dir, absent, { endpoint })));
+      new SqliteSpool(state).close();
+      const failure = { status: 1, stdout: '', stderr: `{"code":"${code}"}\n` };
+      const ended = async (selected: string, ...args: string[]): Promise<unknown> => { const { status, stdout, stderr } = await command(selected, dir, args); return { status, stdout, stderr }; };
+      assert.deepEqual(await ended(config, '--status'), failure, endpoint);
+      for (const form of forms) assert.deepEqual(await ended(config, ...form), failure, `${endpoint} ${form.join(' ')}`);
+      // Without a state too, as --status, which checks the endpoint whatever the state holds.
+      for (const form of forms) assert.deepEqual(await ended(absentConfig, ...form), failure, `${endpoint} ${form.join(' ')}, no state`);
+      assert.equal(existsSync(absent), false);
+    }
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
 const pending = (sourceKey: string, status: Pending['status']): Pending => ({ requestId: randomUUID(), sourceKey, sourceDigest: hash(sourceKey), payload: 'synthetic', payloadDigest: hash('synthetic'), expectedRevision: 0, policyDigest: 'policy', attempts: status === 'pending' ? 0 : 8, nextAt: 0, status, error: status === 'pending' ? null : `synthetic-${status}` });
 // Without a working directory: no git metadata is looked up.
 const session = (id: string): string => `{"type":"session","version":3,"id":"${id}","timestamp":"2026-01-01T00:00:00Z"}\n{"type":"message","id":"m","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"synthetic summary source"}]}}\n`;

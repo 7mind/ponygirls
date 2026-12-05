@@ -9,7 +9,7 @@ import { CollectorError } from './domain.ts';
 import { coveringExclusion } from './controls.ts';
 import { FileSecretReader } from './runtime-privacy.ts';
 import { HttpProgressReporter } from './progress.ts';
-import { HttpIngester } from './ingest.ts';
+import { endpointURL, HttpIngester } from './ingest.ts';
 import { HttpUploader } from './uploads.ts';
 import { Collector, COLLECTION_PAUSED_TEXT, POLICY_CHANGED } from './collector.ts';
 import { LocalGitMetadata } from './git.ts';
@@ -140,6 +140,8 @@ async function main(): Promise<void> {
   try {
     // --summary and the dry run of --clear-policy-tombstones create, initialise and chmod nothing.
     const summary = arguments_.operation === 'summary';
+    // The check that building the ingester runs for the other commands: an endpoint they refuse is not printed either.
+    if (summary) endpointURL(config.endpoint, config.trustedHTTP);
     const dryRun = arguments_.operation === 'clear-policy-tombstones' && !arguments_.apply;
     spool = summary ? readOnlySpool(config.stateDir, SUMMARY_BUSY_TIMEOUT_MS) : dryRun ? readOnlySpool(config.stateDir) : new SqliteSpool(config.stateDir);
     if (spool === null) {
