@@ -228,7 +228,8 @@ object IndexState {
 }
 
 /** One adoption of a manifest, as a manifest ledger gives it ([[AdoptedManifest]]): the manifest's id and the time of
-  * the adoption. A manifest that was adopted, replaced and adopted anew has two adoptions, of two keys. */
+  * the adoption. A manifest that was adopted, replaced and adopted anew has two adoptions, of two keys unless both
+  * were recorded at the same microsecond: then they are one key, and what is recorded under it is of both. */
 final case class AdoptionKey(manifestId: String,adoptedAt: Instant) {
   /** Whether the key is one a ledger gives: an id of 64 lowercase hexadecimal digits ([[EmbeddingManifest.id]]) and a
     * time of whole microseconds from [[ManifestLedger.FirstTime]] to [[ManifestLedger.LastTime]]. */
