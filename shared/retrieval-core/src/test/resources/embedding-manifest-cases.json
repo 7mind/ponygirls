@@ -115,6 +115,20 @@
     "normalization": "cosine"
    },
    "id": "3d6cec48fadbdf57d9b93685ac5572a56f23e0defcb03a3378e883962f85a19d"
+  },
+  {
+   "name": "control characters below U+0020 (escaped as \\b \\f \\n \\r or \\u00xx in lower case), a solidus (never escaped), a character beyond the basic plane and a no-break space (both written as they are)",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/controls",
+    "revision": "r1",
+    "dimensions": 4,
+    "sendDimensions": false,
+    "queryPrefix": "q\u001f\u001b\n\r\b\f/",
+    "documentPrefix": "d😀  ",
+    "normalization": "cosine"
+   },
+   "id": "7795440afaa91b281896c437204c2949f4dfc89822c10cd49c8bf98facac4c9c"
   }
  ],
  "refused": [
@@ -474,6 +488,142 @@
       256,
       128
      ]
+    }
+   }
+  },
+  {
+   "name": "a text with an unpaired surrogate, which UTF-8 cannot encode",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/model",
+    "revision": "r1",
+    "dimensions": 4,
+    "sendDimensions": false,
+    "queryPrefix": "q\ud800",
+    "documentPrefix": "",
+    "normalization": "cosine"
+   }
+  },
+  {
+   "name": "a whole number written with a fraction",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/model",
+    "revision": "r1",
+    "dimensions": 4.0,
+    "sendDimensions": false,
+    "queryPrefix": "",
+    "documentPrefix": "",
+    "normalization": "cosine",
+    "details": {
+     "name": "Synthetic",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "runtime 1",
+     "dtype": "float32",
+     "pooling": "mean",
+     "maxInputTokens": 512,
+     "nativeDimensions": 4,
+     "matryoshka": [
+      4
+     ]
+    }
+   }
+  },
+  {
+   "name": "a whole number written with an exponent",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/model",
+    "revision": "r1",
+    "dimensions": 4e0,
+    "sendDimensions": false,
+    "queryPrefix": "",
+    "documentPrefix": "",
+    "normalization": "cosine",
+    "details": {
+     "name": "Synthetic",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "runtime 1",
+     "dtype": "float32",
+     "pooling": "mean",
+     "maxInputTokens": 512,
+     "nativeDimensions": 4,
+     "matryoshka": [
+      4
+     ]
+    }
+   }
+  },
+  {
+   "name": "a truth value where a whole number belongs",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/model",
+    "revision": "r1",
+    "dimensions": true,
+    "sendDimensions": false,
+    "queryPrefix": "",
+    "documentPrefix": "",
+    "normalization": "cosine",
+    "details": {
+     "name": "Synthetic",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "runtime 1",
+     "dtype": "float32",
+     "pooling": "mean",
+     "maxInputTokens": 512,
+     "nativeDimensions": 4,
+     "matryoshka": [
+      4
+     ]
+    }
+   }
+  },
+  {
+   "name": "a detail's whole number written with a fraction",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/model",
+    "revision": "r1",
+    "dimensions": 4,
+    "sendDimensions": false,
+    "queryPrefix": "",
+    "documentPrefix": "",
+    "normalization": "cosine",
+    "details": {
+     "name": "Synthetic",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "runtime 1",
+     "dtype": "float32",
+     "pooling": "mean",
+     "maxInputTokens": 512.0,
+     "nativeDimensions": 4,
+     "matryoshka": [
+      4
+     ]
+    }
+   }
+  },
+  {
+   "name": "a Matryoshka width written with a fraction",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/model",
+    "revision": "r1",
+    "dimensions": 4,
+    "sendDimensions": false,
+    "queryPrefix": "",
+    "documentPrefix": "",
+    "normalization": "cosine",
+    "details": {
+     "name": "Synthetic",
+     "weights": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "runtime": "runtime 1",
+     "dtype": "float32",
+     "pooling": "mean",
+     "maxInputTokens": 512,
+     "nativeDimensions": 4,
+     "matryoshka": [4.0]
     }
    }
   },
