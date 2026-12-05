@@ -351,7 +351,8 @@ validation still cannot prove entailment.
 
 The worker sets no output limit of its own. A response is sized as for every other Pi request: by the model's own
 maximum, within what the context window leaves after the input. A batch whose estimated input leaves less than 8,192
-tokens of the context window is refused as `context-capacity` before any request. A response that the provider ends at
+tokens of the context window (or less than the model's own maximum, when that is smaller) is refused as
+`context-capacity` before any request. A response that the provider ends at
 its output limit fails as `output-truncated`. The answer (text, and any block that is not reasoning) is bounded by
 48,000 characters while it streams and at completion; exceeding that cancels the request as `output-limit`. Reasoning
 is not bounded by characters. A request that takes longer than 600 seconds is cancelled as `deadline`.

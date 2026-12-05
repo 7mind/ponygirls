@@ -8,7 +8,7 @@ import { attemptUsage, WorkerFailure, type AttemptMetrics, type FailureCode } fr
 export interface WorkerModel { provider: string; id: string; thinking: ThinkingLevel }
 export interface WorkerResult { proposals: Proposal[]; meta: ReceiptMeta; metrics: AttemptMetrics }
 export const WORKER_DEADLINE_MS = 600000;
-/** What the input must leave of the context window. The output limit itself is the SDK's: the worker sends none. */
+/** What the input must leave of the context window, or the model's own maximum when that is smaller. The output limit itself is the SDK's: the worker sends none. */
 export const ANSWER_ROOM_TOKENS = 8192;
 export const OBJECTIVE_VERSION = 'historian-v2';
 export const OBJECTIVE = `You are Historian, a journal-only subagent. Maintain a concise evidence-linked project lab notebook.
@@ -48,7 +48,7 @@ export class HistorianWorker {
     const systemPrompt = `${OBJECTIVE}\nUser-configured journal focus: ${focus}`;
     const payload = JSON.stringify({ evidence: batch.evidence, coverageGaps: batch.gaps, recentEpisodes: recent, contextCoverage: 'Only these recent episode revisions are supplied; no access to unrelated raw histories.' });
     const message = { role: 'user' as const, content: payload, timestamp: Date.now() };
-    if (estimateTokens(message) + estimateTokens({ role: 'system', content: systemPrompt, timestamp: Date.now() }) + ANSWER_ROOM_TOKENS > model.contextWindow) throw failure('context-capacity');
+    if (estimateTokens(message) + estimateTokens({ role: 'system', content: systemPrompt, timestamp: Date.now() }) + Math.min(ANSWER_ROOM_TOKENS, model.maxTokens) > model.contextWindow) throw failure('context-capacity');
     const schema = model.provider === 'openai-codex' && model.id === 'gpt-6.1-sol' && model.api === 'openai-codex-responses';
     const agent = new Agent({ initialState: { model, systemPrompt, tools: [], messages: [], thinkingLevel: config.thinking },
       streamFn: (selected, context, options) => this.registry.streamSimple(selected, context, { ...options, ...(schema ? { transport: 'sse', onPayload: constrainOutput } : {}) }),
