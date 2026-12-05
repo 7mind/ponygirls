@@ -125,6 +125,21 @@ export function formatRoute(route: Route): string {
 }
 export function sameRoute(left: Route, right: Route): boolean { return formatRoute(left) === formatRoute(right); }
 
+// The submitted expression of a list view's route (Archive, Search); a route without the parameter has none.
+export const EXPRESSION_PARAM = 'q';
+/** The addresses of the two presentations of one conversation query: Archive's table (list) and Search's cards. */
+export interface PresentationLinks { readonly list: string; readonly cards: string }
+/**
+ * The List / Cards links for one applied expression (null or empty: none). List is Archive's route with Archive's own
+ * retained parameters (`archive`: its order), of which only the expression is replaced; Cards is Search's route, whose only
+ * parameter is the expression. Drafts and Search's state are not parameters.
+ */
+export function presentationLinks(archive: RouteParams, expression: string | null): PresentationLinks {
+  const carried: readonly (readonly [string, string])[] = expression === null || expression === '' ? [] : [[EXPRESSION_PARAM, expression]];
+  const order = archive.entries().filter(([name]) => name !== EXPRESSION_PARAM);
+  return { list: formatRoute(viewRouteWith('archive', new RouteParams([...order, ...carried]))), cards: formatRoute(viewRouteWith('search', new RouteParams(carried))) };
+}
+
 function historyIndex(state: unknown): number | null {
   if (state === null || typeof state !== 'object' || !(HISTORY_INDEX_KEY in state)) return null;
   const value = (state as Record<typeof HISTORY_INDEX_KEY, unknown>)[HISTORY_INDEX_KEY];
