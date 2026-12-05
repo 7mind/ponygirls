@@ -14,3 +14,5 @@ export { MAX_LITERAL_UNITS } from './literal.ts';
 export { fold, parts, runs, spaced, wordCharacter, words } from './word-rule.ts';
 export * from './embedding/index.ts';
 export * from './vectors/index.ts';
+export * from './graph/index.ts';
+export * from './semantic/index.ts';
