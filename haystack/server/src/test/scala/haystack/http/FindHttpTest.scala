@@ -232,16 +232,19 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       held<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
       _<-IO { embeddings.asked.clear(); embeddings.events.clear(); embeddings.during.set(text=>if(text=="rollback deploy") held.complete(()).void *> release.get else IO.unit) }
       answer<-(for {
-        ws<-WebSocketBuilder2[IO]
+        ws<-Resource.eval(WebSocketBuilder2[IO])
         body=Wire.encode(api.FindRequest.codecJson,api.FindRequest("(rollback deploy) OR \"flake lock\"",20,None,Newest,true,false))
-        fiber<-surface().configured.routes(ws).orNotFound(request("/api/v1/find",body,bearer=true)).start
+        answering<-surface().configured.routes(ws).orNotFound(request("/api/v1/find",body,bearer=true)).background
+        // On every exit, and before the request's fiber is ended: a wait that times out leaves no call held.
+        _<-Resource.onFinalize(release.complete(()).void)
+      } yield answering).use { answering=>for {
         _<-held.get.timeout(5.seconds)
         // The first call is held: time for a second call to begin, if one were made beside it.
         _<-IO.sleep(500.millis)
         whileHeld<-IO(embeddings.asked.asScala.toList)
         _<-release.complete(())
-        response<-fiber.joinWithNever.timeout(10.seconds)
-      } yield (whileHeld,response.status)).guarantee(IO(embeddings.during.set(_=>IO.unit)))
+        response<-answering.flatMap(_.embedNever).timeout(10.seconds)
+      } yield (whileHeld,response.status) }.guarantee(IO(embeddings.during.set(_=>IO.unit)))
     } yield answer)
     assertEquals(observed,(List("rollback deploy"),Status.Ok))
     assertEquals(embeddings.events.asScala.toList,List("asked rollback deploy","answered rollback deploy","asked flake lock","answered flake lock"))
@@ -406,15 +409,21 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       delivered<-server.http.routes(ws).orNotFound(asked)
       shown<-delivered.as[String]
       _=assertEquals((delivered.status,shown.contains(secret)),(Status.Ok,true))
-      fiber<-server.routes(new ItemService(delayed,(_,_)=>IO.unit),server.retrieval).routes(ws).orNotFound(asked).start
-      _<-entered.get.timeout(2.seconds)
-      _<-accounts.revoke(owner,issued.token.id,Vector(ponygirls.auth.AccountJson.actor("alice")))
-      _<-release.complete(())
-      response<-fiber.joinWithNever.timeout(5.seconds)
-      text<-response.as[String]
+      (response,text)<-(for {
+        held<-server.routes(new ItemService(delayed,(_,_)=>IO.unit),server.retrieval).routes(ws).orNotFound(asked).background
+        // On every exit, and before the request's fiber is ended: a wait that times out or a revocation that fails leaves no find held.
+        _<-Resource.onFinalize(release.complete(()).void)
+      } yield held).use { held=>for {
+        _<-entered.get.timeout(2.seconds)
+        _<-accounts.revoke(owner,issued.token.id,Vector(ponygirls.auth.AccountJson.actor("alice")))
+        _<-release.complete(())
+        response<-held.flatMap(_.embedNever).timeout(5.seconds)
+        text<-response.as[String]
+      } yield (response,text) }
     } yield {
-      assertEquals((response.status,Wire.decode(api.Failure.codecJson,io.circe.parser.parse(text).fold(throw _,identity)).code),(Status.Unauthorized,"unauthorized"))
+      assertEquals(response.status,Status.Unauthorized)
       assert(!text.contains(secret))
+      assertEquals(Wire.decode(api.Failure.codecJson,io.circe.parser.parse(text).fold(throw _,identity)).code,"unauthorized")
     } })
   } }
   check("R38: the access-log rows of the two routes carry their own labels") {
