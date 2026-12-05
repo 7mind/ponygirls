@@ -114,6 +114,9 @@ function expressionInput(input, list, change, compositionChange) {
   var capabilityGeneration = 0;
   var searchPage = null;
   var submittedKey = null;
+  // The submission whose request was sent and whose answer was refused for the route (pumpRead): leaving its list keeps
+  // that submission, so that the request is made again when the list is shown. A request for it clears the mark.
+  var refusedKey = null;
   var composing = false;
   var pointerCompositionBlocked = false;
   var nextCursor = null;
@@ -443,7 +446,7 @@ function expressionInput(input, list, change, compositionChange) {
     listGeneration++; pendingPage = null; queuedRead = null;
     if (observer !== null) { observer.disconnect(); }
     if (pendingReset) { loadedKey = ""; pendingReset = false; }
-    if (state.mode !== "catalogue" && searchPage === null) { submittedKey = null; }
+    if (state.mode !== "catalogue" && searchPage === null && refusedKey !== appliedKey()) { submittedKey = null; }
   }
   function suspendForDetail() { leaveCatalogue(); }
   // Keeps the applied query's loaded rows, scroll position, focused row and unsent draft (spec §5 rule 2).
@@ -585,7 +588,7 @@ function expressionInput(input, list, change, compositionChange) {
     listView = listOf(readRoute()) === null ? "catalogue" : listOf(readRoute());
     listAddresses = Object.assign({}, LIST_ROUTES);
     updateControls();
-    summaries = []; searchPage = null; submittedKey = null; queuedRead = null; loadedKey = ""; nextCursor = null; listError = false;
+    summaries = []; searchPage = null; submittedKey = null; refusedKey = null; queuedRead = null; loadedKey = ""; nextCursor = null; listError = false;
     listPlace = null; detailFromList = false; view = null; listCache.clear();
     if (observer !== null) { observer.disconnect(); }
     $("artifact-list").textContent = ""; $("retrieval-results").textContent = ""; $("result-cards").textContent = ""; $("result-summary").textContent = "";
@@ -984,6 +987,7 @@ function expressionInput(input, list, change, compositionChange) {
       summaries = []; searchPage = null; nextCursor = null;
       loadedKey = listKey(intent.view, intent.value);
       listCache.delete(loadedKey);
+      if (refusedKey === loadedKey) { refusedKey = null; }
       window.scrollTo(0, 0);
       setCounter(state.mode === "catalogue" ? "Loading artifacts…" : "Searching metadata and manifest paths…");
     }
@@ -1005,6 +1009,7 @@ function expressionInput(input, list, change, compositionChange) {
     function stale() {
       if (epoch !== ctx.sessionEpoch || generation !== listGeneration) { return true; }
       if (routeIs(function (route) { return route.error === null && route.view === intent.view && serializeExpression(route.state) === serializeExpression(value); })) { return false; }
+      if (value.mode !== "catalogue") { refusedKey = listKey(intent.view, value); }
       invalidateNavigation();
       return true;
     }

@@ -295,22 +295,45 @@ await check("a further page discarded because an artifact was opened from a row 
   await continues(page);
 });
 
-await check("an answer discarded because the address left the list settles nothing: the list loads when it is shown again", async (page) => {
+await check("an answer discarded because the address left the list settles nothing: on return the list, and a ranked query that the reader had submitted, are requested again, once", async (page) => {
+  const upload = () => page.getByRole("heading", { name: "Upload", exact: true }).waitFor();
+  // What the list shows after Back from the Upload view, and the requests that the return made.
+  const onReturn = async (request, what) => {
+    const requests = await sent(page, request);
+    await page.goBack();
+    await idleList(page, "artifacts");
+    return `${what}: ${await statusText(page)}, ${(await names(page)).length} artifacts, ${await sent(page, request) - requests} requests on return`;
+  };
   // Leaves the list for the Upload view in the task that completes the held answer, and comes back.
-  const leaveAndReturn = async (command, expression) => {
-    await hold(page, command);
+  const leaveAndReturn = async (request, expression) => {
+    await hold(page, request);
     await apply(page, expression);
     await held(page);
     await releaseAt(page, "#/upload");
-    await page.getByRole("heading", { name: "Upload", exact: true }).waitFor();
+    await upload();
     const withoutMatches = (await records(page)).some((record) => record.address === "#/upload" && record.empty);
-    await page.goBack();
-    await idleList(page, "artifacts");
-    return `${expression}: ${await statusText(page)}, ${(await names(page)).length} artifacts${withoutMatches ? ", after a list without matches was shown" : ""}`;
+    return await onReturn(request, expression) + (withoutMatches ? ", after a list without matches was shown" : "");
   };
-  // A ranked query whose answer was discarded waits for Search, as one that was left before its answer came.
-  assert.deepEqual([await leaveAndReturn("ListArtifacts", "mode:catalogue alpha"), await leaveAndReturn("Search", "mode:lexical alpha")],
-    [`mode:catalogue alpha: All ${ALPHA.length} artifacts loaded, ${ALPHA.length} artifacts`, "mode:lexical alpha: Not searched, 0 artifacts"]);
+  const outcomes = [await leaveAndReturn("ListArtifacts", "mode:catalogue alpha"), await leaveAndReturn("Search", "mode:lexical alpha")];
+  // A ranked expression that only arrived by an address was never run: it waits for Search, before and after the visit.
+  await page.evaluate((hash) => { location.hash = hash; }, address("artifacts", "mode:lexical beta"));
+  await settled(page, "a ranked address", page.waitForFunction(() => document.querySelector("#list-status").textContent === "Not searched"));
+  await page.evaluate(() => { location.hash = "#/upload"; });
+  await upload();
+  outcomes.push(await onReturn("Search", "a ranked address that was not run"));
+  // A ranked query that the reader left before its answer came waits for Search as well: its answer was not refused
+  // for the route, it came after the list had been left.
+  await hold(page, "Search");
+  await apply(page, "mode:lexical beta");
+  await held(page);
+  await page.evaluate(() => { location.hash = "#/upload"; });
+  await upload();
+  await page.evaluate(() => window.__answers.release());
+  outcomes.push(await onReturn("Search", "a ranked query left before its answer"));
+  assert.deepEqual(outcomes, [`mode:catalogue alpha: All ${ALPHA.length} artifacts loaded, ${ALPHA.length} artifacts, 1 requests on return`,
+    `mode:lexical alpha: ${ALPHA.length} hits · lexical, ${ALPHA.length} artifacts, 1 requests on return`,
+    "a ranked address that was not run: Not searched, 0 artifacts, 0 requests on return",
+    "a ranked query left before its answer: Not searched, 0 artifacts, 0 requests on return"]);
 });
 
 await check("an artifact's page is not rendered under the address of another artifact or of the list", async (page) => {
