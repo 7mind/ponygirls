@@ -138,7 +138,7 @@ test('a failed Chronicle settings read is reported; `project on` is not a comman
   const directory = mkdtempSync(join(tmpdir(), 'historian-dialog-upload-'));
   const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = directory;
   const handlers = new Map(), header = {}, notices = []; let command;
-  const pi = { registerCommand(_name, spec) { command = spec; }, on(name, handler) { handlers.set(name, handler); }, events: { emit() {}, on: () => () => {} }, appendEntry() {} };
+  const pi = { registerCommand(_name, spec) { command = spec; }, registerTool() {}, on(name, handler) { handlers.set(name, handler); }, events: { emit() {}, on: () => () => {} }, appendEntry() {} };
   extension(pi);
   const ctx = { cwd: directory, mode: 'tui', hasUI: true, isProjectTrusted: () => false,
     sessionManager: { getSessionId: () => 'dialog-root', getHeader: () => header, getEntryCount: () => 0, getEntries: () => [] }, modelRegistry: {}, ui: { notify(value) { notices.push(value); }, setWidget() {} } };
@@ -156,7 +156,7 @@ test('`Enable uploads` in the Chronicle settings dialog switches uploads on and 
   const directory = mkdtempSync(join(tmpdir(), 'historian-dialog-enable-'));
   const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = directory;
   const handlers = new Map(), header = {}, notices = [], asked = []; let command;
-  extension({ registerCommand(_name, spec) { command = spec; }, on(name, handler) { handlers.set(name, handler); }, events: { emit() {}, on: () => () => {} }, appendEntry() {} });
+  extension({ registerCommand(_name, spec) { command = spec; }, registerTool() {}, on(name, handler) { handlers.set(name, handler); }, events: { emit() {}, on: () => () => {} }, appendEntry() {} });
   const unexpected = kind => () => { throw new Error(`Unexpected ${kind}`); };
   const ctx = { cwd: directory, mode: 'tui', hasUI: true, isProjectTrusted: () => false,
     sessionManager: { getSessionId: () => 'dialog-root', getHeader: () => header, getEntryCount: () => 0, getEntries: () => [] }, modelRegistry: {},
