@@ -176,12 +176,16 @@ test('of the embedding service the pane shows the host name and nothing else: no
   for (const secret of NEVER_SHOWN) assert.equal(shown.includes(secret), false, secret);
   await session.shutdown();
 
-  // Settings that are refused, and none: the next reading keeps no host of the one before.
-  writeFileSync(join(agentDir, SEARCH_SETTINGS_FILE), '{"version":1,"embedding":');
-  await session.start();
-  assert.equal(semantic.host(), null);
-  const refused = await paneOf(session);
-  assert.equal(refused.facts.Hybrid, `unavailable · ${REFUSED}`);
-  for (const secret of [...NEVER_SHOWN, HOST]) assert.equal([...refused.frames.flat(), ...refused.details].join('\n').includes(secret), false, secret);
-  await session.shutdown();
+  // Settings that are refused: the next reading keeps no host of the one before, and the reason holds nothing of an address.
+  for (const [content, reason] of [['{"version":1,"embedding":', REFUSED],
+    [SERVICE.replaceAll(`https://${HOST}`, `https://USERNAME7:USERSECRET@${HOST}`), 'the search settings are refused: the embedding client refuses the configuration (configuration: operation-url)']]) {
+    writeFileSync(join(agentDir, SEARCH_SETTINGS_FILE), content);
+    await session.start();
+    assert.equal(semantic.host(), null);
+    const refused = await paneOf(session);
+    assert.equal(refused.facts.Hybrid, `unavailable · ${reason}`);
+    const text = [...refused.frames.flat(), ...refused.details, await session.status()].join('\n');
+    for (const secret of [...NEVER_SHOWN, 'USERSECRET', 'USERNAME7', HOST]) assert.equal(text.includes(secret), false, secret);
+    await session.shutdown();
+  }
 });

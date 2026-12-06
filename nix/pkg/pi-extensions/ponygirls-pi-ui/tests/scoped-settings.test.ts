@@ -238,7 +238,7 @@ test('no key and no click changes a closed row, and each still changes an open o
       closed: { project: 'Set by the host.' } },
     upload: { ...scopedBooleanField('Upload', 'Sends what was recorded.'), closed: { project: ELSEWHERE } },
   };
-  const snapshot: ScopedSettingsSnapshot<StoredValues> = { defaults: { capture: false, model: 'none', upload: false }, managed: {}, global: {}, project: { upload: true, model: 'here' }, session: {},
+  const snapshot: ScopedSettingsSnapshot<StoredValues> = { defaults: { capture: false, model: 'none', upload: false }, managed: {}, global: {}, project: { upload: true, model: 'a-long-model-name' }, session: {},
     projectTrusted: true, targets: { global: '/agent/settings.json', project: '/project/.pi/settings.json', session: 'session-one' } };
   const controller = new ScopedSettingsController<StoredValues>({ fields, order: storedOrder, inactive: () => '', adapter: { read: () => snapshot, apply() {}, applied() {} } });
   const p = new ScopedSettingsPanel({ title: 'Fixture settings', controller, theme: PLAIN_THEME, keys, requestRender() {}, runAction: action => { actions.push(action); }, cancel() {} });
@@ -250,6 +250,8 @@ test('no key and no click changes a closed row, and each still changes an open o
     assert.deepEqual(controller.pending('project'), [], row); assert.equal(actions.length, 0, row);
     assert.equal(controller.state().scopes.some(scope => scope.dirty), false);
   }
+  // The value that a closed row has in the scope is not shown, and takes no room: the HERE column keeps its least width.
+  assert.equal(at('project', 'capture').lines[1].trimEnd(), STORED_HEAD[1]);
   at('session', 'upload'); p.handleInput(' ');
   assert.deepEqual(controller.pending('session'), [{ key: 'upload', op: 'set', value: false }]);
   at('session', 'model'); p.handleInput('e');
