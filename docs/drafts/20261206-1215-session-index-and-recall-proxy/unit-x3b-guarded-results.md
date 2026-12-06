@@ -1,6 +1,6 @@
 # Unit X3b: the session index leaves guarded tool results alone
 
-## Amendment of 6 December 2026, 21:35 UTC: the guard is withdrawn, the count's clause stays
+## Amendment of 6 December 2026, 21:32 UTC: the guard is withdrawn, the count's clause stays
 
 The owner decided to drop the guards (inbox Q498: "I guess we should drop all these fucking guards.
 Bullshit."). Of this brief only the third point of "What is fixed" remains, with the fifth as its bound:
