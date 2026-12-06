@@ -781,11 +781,14 @@ to twenty seconds.** A deployment's processor and a cold cache change the figure
 
 ## Where the build stands (kept current at every commit)
 
-- Committed and run: S0 to S9. S9's four gated things are done, each once: the scratch cluster with the load, run
-  (a), the native build, run (b); the scratch cluster is removed.
-- **Next: S10.** `git merge main` (D8), then the texts (CC.R19 with the count's length from S9, CC.R20's sentence,
-  D9's sentence), then the count's suites, U7's and the fast list; then, on the coordinator's word, the whole lane
-  once and the native build of the merged tree with the small native run beside the JVM's lines. The coordinator
-  holds native builds and timed runs from 15:37 UTC until a further message.
-- This unit's `/tmp` cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it); it holds the suites' database
-  and the trial's.
+- Committed and run: S0 to S9. **S10 is in hand**: `main` is merged (`54d2e743c`, `main` at `b96d03b19`: of
+  Chronicle it brought unit U7t's operations text and nothing of the server, so the correction of the start's read
+  of the saved adoption is not there and the command's calls are as S7 left them); the texts are written
+  (`chronicle/docs/operations.md`: precondition 1, the new part "The count before a change (precondition 1)", step
+  2 of the order, one sentence of "The two job errors of a change"), each printed line copied from a run of the
+  native executable of S9 on the trial's database (the evidence directory's `texts/`).
+- Still to do of S10: the count's suites, U7's and the fast list on the merged tree; this log's section; then, on
+  the coordinator's word, the whole lane once, and the native artifact evaluated again with the small native run
+  beside the JVM's lines. The coordinator holds native builds and timed runs from 15:37 UTC until a further message.
+- This unit's `/tmp` cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it); it holds the suites' database,
+  the trial's (`u7c_trial`) and an empty one (`u7c_empty`).
