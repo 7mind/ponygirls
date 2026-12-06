@@ -80,15 +80,14 @@ test('what the two sets of rules redact reaches no index and no text read back; 
 
 test('the identity of the rules is that of their sources: another byte in any of them is another identity', () => {
   const sources = OWN_RULE_SOURCES.map((source) => readFileSync(new URL(source, new URL('../src/redaction.ts', import.meta.url))));
-  // The rule for guarded tool results is one of them: an index built without it is of another identity.
-  assert.deepEqual(OWN_RULE_SOURCES, ['../../ponygirls-historian/src/evidence.ts', './redaction.ts', './parts.ts', './guarded.ts']);
+  assert.deepEqual(OWN_RULE_SOURCES, ['../../ponygirls-historian/src/evidence.ts', './redaction.ts', './parts.ts']);
   const identity = repositoryRedaction().identity;
   assert.equal(identity, identityOf(SOURCES_SHA256, sources), 'the identity in use is made of the collector\'s digest and of the files as they are');
   assert.match(SOURCES_SHA256, /^[0-9a-f]{64}$/);
   const others = new Set([identity, identityOf(`${SOURCES_SHA256.slice(1)}0`, sources)]);
   for (const at of sources.keys()) others.add(identityOf(SOURCES_SHA256, sources.map((source, index) => index === at ? Buffer.concat([source, Buffer.from(' ')]) : source)));
   // A byte moved from the end of one source to the beginning of the next is another identity too.
-  others.add(identityOf(SOURCES_SHA256, [sources[0]!.subarray(0, -1), Buffer.concat([sources[0]!.subarray(-1), sources[1]!]), ...sources.slice(2)]));
+  others.add(identityOf(SOURCES_SHA256, [sources[0]!.subarray(0, -1), Buffer.concat([sources[0]!.subarray(-1), sources[1]!]), sources[2]!]));
   assert.equal(others.size, sources.length + 3);
 });
 
