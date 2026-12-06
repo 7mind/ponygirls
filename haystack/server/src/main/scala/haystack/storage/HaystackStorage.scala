@@ -2,7 +2,8 @@ package haystack.storage
 
 import cats.effect.IO
 import ponygirls.auth.AccountStorage
-import ponygirls.retrieval.{AdoptedManifest, ManifestLedger, RetrievalStore}
+import ponygirls.retrieval.{AdoptedManifest, AdoptionHistory, IndexProbe, ManifestLedger, ModelReadingsStore, RetrievalStore}
+import java.time.Instant
 
 /** The storage of one Haystack server, whatever keeps it: its items, its accounts and its retrieval index as views of one
   * state, opened for one server configuration (the corpus policy, the embedding profile if any, the accounts' indexing
@@ -110,4 +111,31 @@ trait IndexManifests {
     *
     * The answer is the rest: every item not yet projected, as `initializeProjection` projects it. */
   def openIndex(record: ManifestLedger => Unit): IO[IO[Unit]]
+}
+
+/** What a serving process asks of a storage for the Models view of the dashboard (`ponygirls.retrieval.ModelsPlane`,
+  * `ponygirls.retrieval.ModelReadingsWriter`; [[haystack.ServingModels]] composes them): where the readings of the
+  * server's model calls and of its index are kept, the history of the index's ledger, and the state of the index.
+  * The contracts are those of the shared types the members answer with.
+  *
+  * Only the storage of a store that keeps the readings gives it: PostgreSQL's. The readings' store on the ClickHouse
+  * engine is not built, so the ClickHouse storage does not give it, and a server on that store has no Models view
+  * (`Main` says so where it opens the store). The failures of the store are those [[HaystackStorage]] states of every
+  * unit of work. */
+trait ModelMeasurements {
+  /** The stored readings for the answers of the view: units of work that only read, on the capacity requests share. */
+  def readings: ModelReadingsStore
+  /** The same readings for the loop that writes them, once a minute: its units of work run on the capacity of the
+    * indexing worker ([[HaystackStorage.background]]), so that no request waits for capacity behind them. */
+  def recording: ModelReadingsStore
+  /** The adoptions of the index's ledger ([[IndexManifests]]), the last one first, in a unit of work that only
+    * reads. */
+  def adoptions: AdoptionHistory
+  /** The state of the index for the loop, at the instant `clock` gives: the records the index is to hold (those
+    * whose creator and last author both allow indexing, whatever profile they were last projected for), those of
+    * them whose current revision is published under the storage's profile, those returned by a failed attempt and
+    * those that wait. It runs on the worker's capacity, and the store ends its statement at the loop's own wait
+    * (`ModelReadingsWriter.ProbeDeadline`). Of a storage opened under a profile only (else `config`): a lexical-only
+    * server has no loop to give it to. */
+  def probe(clock: IO[Instant]): IndexProbe
 }

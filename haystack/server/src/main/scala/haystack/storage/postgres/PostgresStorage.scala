@@ -2,12 +2,13 @@ package haystack.storage.postgres
 
 import cats.effect.IO
 import haystack.retrieval.ProjectionPolicy
-import haystack.storage.{ExportView, HaystackStorage, IndexManifests, PieceBounds, Retirement, StoreExport, StoreRetirement, StoreStanding}
+import haystack.storage.{ExportView, HaystackStorage, IndexManifests, ModelMeasurements, PieceBounds, Retirement, StoreExport, StoreRetirement, StoreStanding}
 import ponygirls.auth.{AccountStorage, ConnectionTransactions, IdentityHistory, IndexingPolicy, IndexingPreferenceSql, IndexingService, SharedAccountStorage}
-import ponygirls.retrieval.{AdoptedManifest, CandidatePolicy, ManifestLedger, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresRetrieval, RetrievalTransactions, SemanticScan}
+import ponygirls.retrieval.{AdoptedManifest, AdoptionHistory, CandidatePolicy, IndexProbe, ManifestLedger, ModelReadingsStore, ModelReadingsWriter, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresModelReadings, PostgresRetrieval, RetrievalTransactions, SemanticScan}
 import ponygirls.runtime.JdbcDatabase
 import java.sql.Connection
+import java.time.Instant
 import scala.util.Using
 
 /** Retained identities (design §4.1.3 rule 3): fingerprint rows, live or tombstoned, and every author or
@@ -32,7 +33,7 @@ private final class HaystackIdentityHistory(c:Connection,fingerprints:IdentityHi
   * `retrieval`: the index of the database that commits project into under `policy`. `indexing`: the policy that binds
   * the free-text atoms of the item search to the accounts' preferences; none leaves them unbound. */
 final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, retrieval: PostgresRetrieval, indexing: Option[IndexingPolicy])
-    extends HaystackStorage with StoreExport with StoreRetirement with IndexManifests {
+    extends HaystackStorage with StoreExport with StoreRetirement with IndexManifests with ModelMeasurements {
   private def units(transactions: JdbcDatabase): RetrievalStore = retrieval.units(new RetrievalTransactions {
     def transaction[A](run: Connection => A): IO[A] = transactions.transaction(run)
   })
@@ -61,6 +62,23 @@ final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, re
     * transaction's connection after the index is initialized, under the adapter's lock, which makes starts run one
     * after another, and under the ledger's own once it adopts. */
   def openIndex(record: ManifestLedger => Unit): IO[IO[Unit]] = items.openProjection(c => record(PostgresStorage.manifests.on(c)))
+  private def transactions(of: JdbcDatabase): RetrievalTransactions = new RetrievalTransactions {
+    def transaction[A](run: Connection => A): IO[A] = of.transaction(run)
+  }
+  /** The models' readings are the rows of the adapter's own three tables (`PostgresModelReadings.AdapterTables`,
+    * the adapter's fifth migration, which the transaction that opens the index applies), under the index's
+    * namespace. The view reads them on the request admission of the pool, the loop writes them on its background
+    * admission, as the worker's units of work run. */
+  val readings: ModelReadingsStore = PostgresStorage.modelReadings.units(transactions(database))
+  val recording: ModelReadingsStore = PostgresStorage.modelReadings.units(transactions(database.background))
+  /** One transaction that reads the rows of the ledger's table, on the request admission of the pool. */
+  val adoptions: AdoptionHistory = new AdoptionHistory {
+    def last(limit: Int): IO[List[AdoptedManifest]] = database.transaction(c => PostgresStorage.manifests.on(c).history(limit))
+  }
+  /** The adapter's own probe of the index (`PostgresRetrieval.probe`): one statement in a transaction of its own on
+    * the background admission, whose statement timeout is the loop's wait for it. `config` for a storage opened
+    * without a profile. */
+  def probe(clock: IO[Instant]): IndexProbe = retrieval.probe(transactions(database.background), clock, ModelReadingsWriter.ProbeDeadline)
   /** One transaction of `database` that only reads, at one snapshot, for as long as `work` runs ([[PostgresExport]]):
     * it holds one connection of the pool and changes nothing, neither a row nor the layout. */
   def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] = PostgresExport.open(database, bounds, items.decodeOutcome)(work)
@@ -77,6 +95,8 @@ object PostgresStorage {
     new PostgresStorage(database, policy, new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)), Some(indexing))
   /** The ledger of the manifests adopted for Haystack's index: the adapter's own table, the index's namespace. */
   private val manifests = new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, HaystackStorage.IndexNamespace)
+  /** The models' readings of Haystack's index: the adapter's own tables, the index's namespace. */
+  private val modelReadings = new PostgresModelReadings(PostgresModelReadings.AdapterTables, HaystackStorage.IndexNamespace)
   /** The shared account tables in Haystack's transactions, with Haystack's retained identities. Reuses the
     * application's connection admission and transaction owner. */
   def accounts(database: JdbcDatabase): AccountStorage =

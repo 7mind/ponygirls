@@ -689,7 +689,10 @@ E1.R9**]**).
 **U7.R7.** In place of the unconditional statement the start reads the
 index's state (`valid`, `invalid` or `missing`, from `pg_index`, as `PostgresLifecycle.scala:64` reads the candidate
 index's) and `bytes`, which is `pg_table_size('ch_search_chunks')`: the heap and the out-of-line values without the
-indexes, 0 when the table does not exist. Then:
+indexes, 0 when the table does not exist. It reads them twice, in the start's own schema: before the start's first
+migration, and again immediately before the statement that builds the index; the rule below is applied at each,
+so an index dropped or left invalid, or a table grown across the bound, between the two refuses the start at the
+second (section 14, B7). Then:
 
 - `invalid`, at any size: the start is refused `migration-required`, "index ch_search_hnsw_d`<d>` is invalid (an
   interrupted concurrent build); before starting this release, in psql as the table's owner (the serving release
@@ -1488,7 +1491,7 @@ indexing is on, no tombstone). It answers four values:
 - `waiting`: the sources published by a generation of a registered profile of another space that are not pending.
 
 The read is refused `unavailable` when `unknown` holds, with today's text, and when `pending` is above 0, with the
-text of U7.R22. The first two checks of 6.1 and the check of the configured space stay as they are. The
+text of U7.R22; where both hold, with today's text (B9). The first two checks of 6.1 and the check of the configured space stay as they are. The
 statement in reference form is `refusal.sql`.
 
 The predicate is of the reader's whole view, for a search under a scope of sessions and for one without, as
@@ -1961,8 +1964,8 @@ What each leaves for this unit: E1 the runs of U7.R4; E2 nothing, this unit reli
   U7.R19 and U7.R20; the read of U7.R23 is added.
 - The memory model implements the same rules, since the contract suites run on it: the lookup in the order of
   U7.R11 and the reference's check (`MemoryPublications.scala:40-66`), the runs that a run continues, the parent's
-  rule, which already compares the profile (`:163-169`), the search's refusal (`MemorySearch.scala:83`), and the
-  lifecycle's retargeting with its record.
+  rule, which already compares the profile (`:163-169`), the search's refusal (`MemorySearch.scala:83`) with the
+  check of the reader's own target against the registry (B11), and the lifecycle's retargeting with its record.
 - ClickHouse: left unbuilt, on purpose. That store has no publications
   (`storage/clickhouse/UnbuiltPorts.scala:13-17`), so no session there is published under another space and no
   job has an earlier publication; U6 gave it no ledger (U6's design note, section 4). A start of that store leaves
@@ -2089,10 +2092,12 @@ that column and casts a parameter to `vector` **[C]**:
 | the second ranking of the candidates, `embedding <=> ?::vector` | `CandidateSql.scala:23-28`; `Search.scala:362-364` |
 | the clearing of a vector | `E2:PassageStorage.scala:51`, `:413-415`, `:444-446` |
 
-The building unit gives the stored form one name, `StoredVector`: the column, the type a parameter is cast to, the
+The building unit gives the stored form one name, `StoredVector`: the column, the
 function that reads a value's dimensions, and the vector index's name and definition for a number of dimensions.
-The index statement and the refusal's command of U7.R7 and every statement that this unit writes or changes take
-them from it. In U7 it has one value, today's, and changes no statement's text. With it the owner's answer to Q439
+The index statement and the refusal's command of U7.R7 take them from it. The type to which a statement casts a
+vector that it is given as a parameter is not a value of it: no statement that this unit writes or changes casts
+one, and the statements of the table above keep that type in their own texts, which the unit that changes the
+stored form changes with this object (section 14, B8). In U7 it has one value, today's, and changes no statement's text. With it the owner's answer to Q439
 (O5) changes that one definition and the statements of the table, not the requirements: U7.R7 (which index, and
 what its creation reads), U7.R16 (how a new vector is written), U7.R17 (which column a retirement clears) and
 U7.R21 (which column is tested and ranked) are stated over "the stored vector" and hold for either form.
@@ -2270,7 +2275,7 @@ the taking itself, and M25 the removal of the restriction where the published de
 | S7 | an unregistered profile does not refuse | N18 |
 | S8 | a search under a scope is not refused | N13 under a scope |
 | S9 | the two numbers of the detail are exchanged, or the second is the count of all visible sessions | U7.R22's numbers half way |
-| S10 | the restriction to a profile of the configured space is removed from one statement of U7.R21, each in turn | N17 |
+| S10 | the restriction to a profile of the configured space is removed from one statement of U7.R21, each in turn | N17; for the archive's exact leg, N17 with a short first pass on PostgreSQL (B10) |
 | S11 | the word legs of the archive search's Hybrid mode take the condition on the profile | N16, the Hybrid mode |
 
 *The start.*
@@ -2861,7 +2866,8 @@ found sixteen differences; two change a sentence here, and no requirement:
 | B1 | The plan's D10: cases of three contracts (their ClickHouse legs too) and 18 test doubles call `windowWork` with a decision's key and expect today's reuse, and `WindowReuseContract` is to hold unchanged (10.2) | U7.R11's sentence on `windowWork`: it is not changed for any key; the decision's read is a member beside it |
 | B2 | The plan's D14: a failed job's lane waits the failure back-off | 8.2 lists it |
 
-**During the build** (2026-12-05; slices S3, the start that retargets, and S4, the read of a window's decision).
+**During the build** (2026-12-05; slices S3, the start that retargets, S4, the read of a window's decision, and
+S5, the job).
 Sentences that said of the existing code what it does not do, or left a reading open; cases of the slices observed
 them, and no requirement changes:
 
@@ -2871,6 +2877,17 @@ them, and no requirement changes:
 | B4 | U7.R13's line: the parenthesis on `verified` could be read as "the named decision's input hash matched", whatever job the decision is of. Slice S4 built `named` as "the named decision is verified for the input" (U7.R10's three conditions): a reference to a decision of another session or annotation identity whose hash matches, a state that only a fixture writes, reads `input` | The parenthesis says what each value means, as built. The other reading would cost two more joins in the read of a reference for a state no writer makes |
 | B5 | U7.R13's line did not say what it prints where the published chain is not whole | `governingVersion=none stored=none verified=none`: no version governs, nothing was compared |
 | B6 | U7.R11, step 4, gave the candidate's content key as a hash of the input for every key. Slice S4 asks the lookup only for a key that carries a content hash, as `windowWork` does; the two agree for every key the worker builds | Step 4 says so |
+| B7 | U7.R7 said that the start reads the index's state and the table's size, once. After unit G1 (the start gates of migrations 017 and 038, from the review of group 1) the gate of the vector index is asked twice, in the start's own schema: before the first migration and immediately before the build. The build log of slice S5 has what holds the table between the second ask and the build (the locks of migrations 002 and 028, observed) | U7.R7's first paragraph says so; a table that grows across the bound between the two asks is refused at the second, which is a stated behaviour the first version did not have |
+| B8 | U7.R29 listed "the type a parameter is cast to" among what `StoredVector` holds. Group 1 built it; no statement of the unit read it, and by the coordinator's ruling for the end of slice S5 it was removed | U7.R29 says what the object holds, and that the type of a parameter's cast stays in the statements' own texts until the unit that changes the stored form |
+
+**During the build, the third group** (2026-12-06; slice S6, search during the change). As above: what a case of
+the slice observed, and the sentence that now says it; no requirement changes.
+
+| | What it is | What changed |
+|---|---|---|
+| B9 | U7.R19 names two refusals of the read (`unknown`, with today's text; `pending` above 0, with the text of U7.R22) and no order between them. Slice S6 built the check of `unknown` first (`IndexProfiles.scala`, the two checks in that order; case N18 at a moment when a session is also pending) | U7.R19 says so: where both hold, the refusal is `unknown`'s. Waiting does not end that state, and the two numbers of U7.R22 would tell the reader that it does |
+| B10 | In a store too small for a short first pass the archive's exact leg does not run, so in the contract's N17 the mutation S10 on that leg's statement changed nothing. Slice S6 added a PostgreSQL case in which two hidden sessions hold `CandidatePolicy.efSearch` pieces each and the first pass is of one batch | 10.3's row of S10 names what fails for each statement: N17, and for the archive's exact leg N17 with a short first pass (PostgreSQL), the only case that fails there |
+| B11 | U7.R27's sentence on the memory model named the search's third check alone. Its second check, of the reader's own target, asked the process's catalog ("a profile that this process executes") where PostgreSQL asks the registry: the same set until a store could start under another configuration (slice S3). An owner whose own target is a registered profile of another space was then answered on PostgreSQL and refused in memory, against U7.R20. Slice S6 made the memory model ask its registry (N16's case asks as that owner) | U7.R27's sentence names the check of the reader's own target with the refusal. No rule of a store changes. Not changed and said here: the memory search still takes the dimensions of a query and of a piece from the first configuration; every space of the memory legs' fixtures has 3 |
 
 The other differences are rulings on the build and on the test fixtures and change no sentence of this document:
 the citations are read by their text (the lines moved); the fixtures of the PostgreSQL suites kept the profile

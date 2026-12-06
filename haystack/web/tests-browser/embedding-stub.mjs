@@ -7,6 +7,8 @@ import path from "node:path";
 import { writeFile } from "node:fs/promises";
 
 export const STUB_DIMENSIONS = 16;
+/** The model the stub's block declares: what a view shows of the server's embedding model. */
+export const STUB_MODEL = "controlled-stub";
 export const DOCUMENT_PREFIX = "DOC: ";
 export const QUERY_PREFIX = "QUERY: ";
 const SYNONYMS = new Map([["automobile", "car"], ["vehicle", "car"], ["boat", "ship"]]);
@@ -30,7 +32,7 @@ export function stubVector(text) {
 export async function stubEmbeddingConfig(stub, dir) {
   const credentialFile = path.join(dir, "embedding-key");
   await writeFile(credentialFile, "", { mode: 0o600 });
-  return { operationUrl: stub.url, model: "controlled-stub", revision: "hashed-bag-of-words-v1", dimensions: STUB_DIMENSIONS, sendDimensions: false,
+  return { operationUrl: stub.url, model: STUB_MODEL, revision: "hashed-bag-of-words-v1", dimensions: STUB_DIMENSIONS, sendDimensions: false,
     documentPrefix: DOCUMENT_PREFIX, queryPrefix: QUERY_PREFIX, normalization: "cosine", credentialFile, deadlineMs: 5000,
     maxResponseBytes: 1048576, maxBatch: 16, maxInputBytes: 16384, maxRequestBytes: 262144 };
 }

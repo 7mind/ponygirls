@@ -1,0 +1,4 @@
+SELECT now() AT TIME ZONE 'utc' AS read_at_utc,
+       (SELECT string_agg(m::text, ',' ORDER BY m) FROM (SELECT (to_jsonb(t) ->> (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = 'ch_schema_migrations'::regclass AND a.attnum = 1))::int AS m FROM ch_schema_migrations t) x) AS applied_migrations,
+       (SELECT string_agg(r || '=' || (to_regclass(r) IS NOT NULL)::text, ' ' ORDER BY r) FROM unnest(ARRAY['ch_search_chunks','ch_index_profiles','ch_sources','ch_revision_info','ch_generations','ch_lineage_segments','ch_users','ch_members','ponygirls_indexing_preferences','ch_search_words','ch_embedding_manifests']) r) AS relations,
+       (SELECT string_agg(c.relname || ':' || (x.indisvalid)::text || ':' || pg_relation_size(c.oid)::text, ' ' ORDER BY c.relname) FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid WHERE x.indrelid = to_regclass('ch_search_chunks')) AS search_chunk_indexes;

@@ -1,0 +1,28 @@
+{
+ "preparedAt": "2026-12-06T02:18:24.236Z",
+ "archived": 300,
+ "recent": 6,
+ "planningRounds": 5,
+ "entries": 1214,
+ "passages": 2263,
+ "sessions": {
+  "V": {
+   "file": "session-V.jsonl",
+   "sha256": "385a895c187efa330c9b389866e3a89b7de19fa9c137ed02fe82f1dece313007",
+   "entries": 1214
+  },
+  "C": {
+   "file": "session-C.jsonl",
+   "sha256": "b0fa1716b1e48d0e9a761460d60a2228dc3d979e879ef47c988ebcb7974bbe54",
+   "entries": 1215
+  }
+ },
+ "index": {
+  "directory": "index-embedded",
+  "fillCalls": 26,
+  "steps": 143,
+  "embeddingSeconds": 14.677226267999998,
+  "secondsUntilReady": 14.814499982000001
+ },
+ "loadAverage": 34.76
+}

@@ -120,7 +120,7 @@ in {
   haystackClickhouseProvisionedJvmTests = backendSource "haystack-clickhouse-provisioned-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
     "haystack/scripts/test-clickhouse-provisioned.sh" "nix/tests/with-provisioned-clickhouse.py" "nix/clickhouse/provider.py" "scripts/junit-gate.py" ]);
-  haystackBrowserTests = backendSource "haystack-browser-tests-source" (common ++ shared ++ [ "haystack" "shared/account-web" "shared/ui-web" ]);
+  haystackBrowserTests = backendSource "haystack-browser-tests-source" (common ++ shared ++ [ "haystack" "shared/account-web" "shared/models-web" "shared/ui-web" ]);
   manureTargetTests = backendSource "manure-target-tests-source" (common ++ shared ++ [
     "manure/tests" "manure/manure" "manure/web" "manure/models" "manure/generated/typescript"
     # The runner, and the launcher and tool pins that test_current_target_harness.py reads.
