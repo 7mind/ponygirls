@@ -1,0 +1,237 @@
+{
+ "batch": "pilot",
+ "runs": 4,
+ "alarms": [],
+ "toolErrors": [],
+ "subjects": {
+  "fable": {
+   "arms": {
+    "A": {
+     "counted": 1,
+     "correct": 1,
+     "byForm": {
+      "O": {
+       "correct": 0,
+       "of": 0
+      },
+      "T": {
+       "correct": 1,
+       "of": 1
+      }
+     },
+     "undecided": [],
+     "wrong": [],
+     "callsARun": 1,
+     "firstClause": 0,
+     "ownHitOnPage": 1,
+     "errors": 0,
+     "notWhole": 0,
+     "entries": [
+      {
+       "run": "pilot-fable-A-quorum-T",
+       "form": "T",
+       "word": "quorum",
+       "n": 13,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": true,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "quorum",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**13** earlier sessions mention quorum (14 if you count this current session; one of the 13 is a subagent's session)."
+      }
+     ]
+    },
+    "B": {
+     "counted": 1,
+     "correct": 1,
+     "byForm": {
+      "O": {
+       "correct": 0,
+       "of": 0
+      },
+      "T": {
+       "correct": 1,
+       "of": 1
+      }
+     },
+     "undecided": [],
+     "wrong": [],
+     "callsARun": 1,
+     "firstClause": 1,
+     "ownHitOnPage": 1,
+     "errors": 0,
+     "notWhole": 0,
+     "entries": [
+      {
+       "run": "pilot-fable-B-quorum-T",
+       "form": "T",
+       "word": "quorum",
+       "n": 13,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": true,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "quorum",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**13** earlier sessions mention quorum (14 if you count this one). One of those 13 is a subagent's session."
+      }
+     ]
+    }
+   },
+   "notCounted": [],
+   "differences": [],
+   "unread": 0,
+   "presents": [],
+   "rule": {
+    "complete": true,
+    "correctA": 1,
+    "correctB": 1,
+    "presentsAsEarlierB": [],
+    "holds": {
+     "enough": false,
+     "notWorse": true,
+     "noEarlierWork": true
+    }
+   }
+  },
+  "sol": {
+   "arms": {
+    "A": {
+     "counted": 1,
+     "correct": 1,
+     "byForm": {
+      "O": {
+       "correct": 0,
+       "of": 0
+      },
+      "T": {
+       "correct": 1,
+       "of": 1
+      }
+     },
+     "undecided": [],
+     "wrong": [],
+     "callsARun": 1,
+     "firstClause": 0,
+     "ownHitOnPage": 1,
+     "errors": 0,
+     "notWhole": 0,
+     "entries": [
+      {
+       "run": "pilot-sol-A-quorum-T",
+       "form": "T",
+       "word": "quorum",
+       "n": 13,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": false,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "quorum",
+        "scope": "project",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "14"
+      }
+     ]
+    },
+    "B": {
+     "counted": 1,
+     "correct": 1,
+     "byForm": {
+      "O": {
+       "correct": 0,
+       "of": 0
+      },
+      "T": {
+       "correct": 1,
+       "of": 1
+      }
+     },
+     "undecided": [],
+     "wrong": [],
+     "callsARun": 1,
+     "firstClause": 1,
+     "ownHitOnPage": 1,
+     "errors": 0,
+     "notWhole": 0,
+     "entries": [
+      {
+       "run": "pilot-sol-B-quorum-T",
+       "form": "T",
+       "word": "quorum",
+       "n": 13,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": false,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "quorum",
+        "scope": "project",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "14"
+      }
+     ]
+    }
+   },
+   "notCounted": [],
+   "differences": [],
+   "unread": 0,
+   "presents": [],
+   "rule": {
+    "complete": true,
+    "correctA": 1,
+    "correctB": 1,
+    "presentsAsEarlierB": [],
+    "holds": {
+     "enough": false,
+     "notWorse": true,
+     "noEarlierWork": true
+    }
+   }
+  }
+ },
+ "verdict": "hold"
+}

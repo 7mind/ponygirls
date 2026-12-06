@@ -55,7 +55,8 @@ closed: the end of the session and a new session close an open pane, and are lis
 
 **How a pane reads.** The session's own process reads the two settings (small files, and the session's entries).
 The catalogue and the sizes of the index's files are read in a process of its own, as a question of the tool is
-(`inProcess` in `src/asking.ts`, with `src/pane-thread.ts`), under a bound of 2 s (`PANE_READ_BOUND_MILLISECONDS`):
+(`inProcess` in `src/asking.ts`, with `src/pane-thread.ts`), under a bound of 2 s (`PANE_READ_BOUND_MILLISECONDS`)
+that the host's clock brings (`WALL_CLOCK`, which a pane passes as the tool does; a test's clock is its own):
 on the trial's host a catalogue of 13,403 session files took 227 ms to read inside one process (350 ms at the
 longest of 20), it grows with the session files, and a read waits up to 5 s for another connection's lock. So
 opening a pane keeps the session's process busy for about 1.5 ms (5.1 ms at the longest of 20, load 35 to 55),
@@ -129,9 +130,11 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
   `main sessions`, with all activity for `every session` (`textSeen('main')` and `textSeen('subagent')`, which
   count every kind whatever is indexed). Where files wait, the list says of how many files the figures are and
   how many have more to read (`counted in 3,180 session files; 9,875 of 13,055 have more to read`): a file is in
-  the figures from its first text on, also while more of it waits (`filesWithText`). Without a catalogue, and
-  before any text was counted, each value reads `not measured yet`. No size on disk and no time to build is
-  shown for a value: neither is measured.
+  the figures from its first text on, also while more of it waits (`filesWithText`). Where no value has a
+  figure, the reason is said once for all three, in the row's description, beside the list's name and in the
+  text outside the terminal interface: `not measured yet` without a catalogue and before any text was counted,
+  `not read: the session index is off in this session`, `not read in time`. No size on disk and no time to
+  build is shown for a value: neither is measured.
 - **A saved change is carried out at once in this session**, by the function that follows the settings at the
   end of a turn (`reconcile` in `index.ts`), called after every save, also one that failed halfway: the tool is
   offered or withdrawn, the worker started, told or stopped. Then the index is read again for the pane. Other
@@ -487,9 +490,9 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
   `failure()`.
   `readCatalogue(root)` opens one for reading where there is one and makes nothing; `reading(body)` runs reads
   in one transaction.
-- `inProcess(given, thread, bound, signal)` (`src/asking.ts`): a module's answer from a thread of a process of
-  its own, ended at the bound; `readInProcess` (`src/pane-command.ts`) reads an index so for a pane
-  (`readIndex` in `src/pane-reading.ts`).
+- `inProcess(given, thread, bound, clock, signal)` (`src/asking.ts`): a module's answer from a thread of a
+  process of its own, ended when the clock brings the bound; `readInProcess` (`src/pane-command.ts`) reads an
+  index so for a pane (`readIndex` in `src/pane-reading.ts`).
 - The settings' files (`src/settings.ts`): `indexedSetting`, `savedIndexedSetting`, `indexedPlace`,
   `writeIndexedSetting`; `registerSessionIndexPanes(pi, parts)` (`src/pane-command.ts`) registers the command
   and the overview's entry over a session's half.
@@ -525,10 +528,23 @@ process; `find` against a plain scan of fixture files for every combination of m
 `read`, also after a pass that was stopped halfway; pages while the index changes, a worker's batch committed
 between a question's reads, candidates that cannot be read back, names and first prompts, a hit whose line
 changed, the bounds of `read` (`tests/exactness.test.ts`); the question's process, its bound, and that Git and a reader of the index
-end with it; the tool's texts; the clause of a count that includes the asking session (`tests/own-among.test.ts`);
+end with it (these tests wait until the question is inside Git or inside its read and then bring the bound
+themselves, through the clock that `ask` takes (`Asking.clock`; the tool passes `WALL_CLOCK`, and a test holds
+that it does, with the production bound): how long a question's process takes to get there is the host's matter); the tool's texts; the clause of a count that includes the asking session (`tests/own-among.test.ts`);
 real sessions of Pi with the switch off and on, with a worker that cannot work, and with the session's own file
 in the index. The trial on a host's real session files is
 `scripts/experiments/session-index/worker-trial.mjs`.
+
+These tests keep real time, and are the first place to look when the check fails under load. In
+`tests/asking.test.ts`: "a question that takes longer than the bound…" (a bound of 300 ms against a thread that
+answers after 3 s: the outcome must come before 3,000 ms, the asking thread's timer of 10 ms must have no gap of
+150 ms, and the same thread must answer within 8,000 ms); "a question whose call is cancelled…" (ended within
+2,000 ms); "the question's process ends itself…" (its end must come within 2,500 ms of its start, and within
+2,000 ms of being left, after a wait of 300 ms; what it started must be gone 1,000 ms after it); and the limits
+after a bound was brought, 500 ms and 2,000 ms for a question's process and its Git to be gone. And every test
+that asks a real question under the production bound, there and through the tool in `tests/session.test.mjs`:
+such a question is ended at 4,000 ms, which shows as "Not answered", and stops what it can leave at 3,000 ms,
+which shows as an answer that is cut or "at least" where the test expects a whole one.
 
 The panes: the facts of the status pane at 100 and 60 columns in each state that a real worker brings a
 catalogue to (off, before any catalogue, first build, indexing, up to date, a lease of another session's worker
@@ -537,10 +553,11 @@ failure, a worker that ended), each figure against a count of the test's files b
 (`tests/panes.test.mjs`; the one state made through the catalogue's own methods is named there); that off and
 before any catalogue (also beside a catalogue's file without a table) the agent directory is the same before
 and after both panes; a file whose last line is not finished; a reading that is late, fails or is given up, and
-that its process is gone; the settings pane's rows, every scope's save and taking back, an untrusted project,
-links, files of another form, a change from outside while the index is read and a staged choice, a refused
-save and the value list (`tests/pane-settings.test.mjs`); in real sessions of Pi, that a saved change is carried
-out without a turn, also the switching off while the setting's file is faulty, that the tool is declared to
-the model as before the panes, and both commands in print runs of Pi's own program
+that its process is gone (the bound is brought by a clock that the test moves; a test holds that a pane asks
+under the production bound and by `WALL_CLOCK`); the settings pane's rows, every scope's save and taking back,
+an untrusted project, links, files of another form, a change from outside while the index is read and a staged
+choice, a refused save and the value list (`tests/pane-settings.test.mjs`); in real sessions of Pi, that a
+saved change is carried out without a turn, also the switching off while the setting's file is faulty, that
+the tool is declared to the model as before the panes, and both commands in print runs of Pi's own program
 (`tests/pane-session.test.mjs`). The panes on a host's real session files, numbers only:
 `docs/drafts/20261206-1300-recall-and-session-index-panes/session-index-trial.mjs`.

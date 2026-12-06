@@ -2,7 +2,7 @@
 // `Activity indexed`, which is a file of its own. Nothing of this file runs in a session whose pane is not opened.
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { SCOPED_SETTINGS_SCOPES, ScopedSettingsController, resolveScopedSetting, scopedBooleanField, type ScopedSettingsScope, type ScopedSettingsSnapshot, type ScopedSettingsState, type SharedScopedToggleConfiguration } from '@ponygirls/pi-settings';
-import { changeLeft, countedIn, measured, settingNote, valueLines, VALUE_WORDS, type PaneState } from './panes.ts';
+import { changeLeft, countedIn, measured, settingNote, unmeasured, valueLines, VALUE_WORDS, type Measured, type PaneState } from './panes.ts';
 import { DEFAULT_SETTING, isSetting, type Setting } from './setting.ts';
 import { INDEXED_FILE, SWITCH_DEFAULT, type IndexedPlace } from './settings.ts';
 
@@ -48,10 +48,18 @@ export interface SettingsPorts {
   gather(ctx: ExtensionContext, signal: AbortSignal): Promise<PaneState>;
 }
 
-/** The title of the value list: the row's name, and of how many files the figures are where files still wait. */
+/** What stands beside the name of the value list: why no value has a figure, or of how many files the figures
+ *  are where files still wait; empty where the figures are of every file. */
+function besideValues(measure: Measured): string {
+  const why = unmeasured(measure);
+  const counted = countedIn(measure);
+  return why !== '' ? why : counted === '' ? '' : `text ${counted}`;
+}
+
+/** The title of the value list: the row's name, and what stands beside it. */
 export function valueListTitle(state: PaneState): string {
-  const counted = countedIn(measured(state.index));
-  return counted === '' ? INDEXED_LABEL : `${INDEXED_LABEL} · text ${counted}`;
+  const beside = besideValues(measured(state.index));
+  return beside === '' ? INDEXED_LABEL : `${INDEXED_LABEL} · ${beside}`;
 }
 
 /** The description of the row: what the file's fault is, what is left of a change, what the values differ in
@@ -62,10 +70,12 @@ export function indexedDescription(state: PaneState, ofSetting: boolean): string
   const faulty = fault === '' ? '' : `${fault} `;
   const doing = ofSetting && state.index.kind === 'read' ? changeLeft(state.index.reading) : '';
   const measure = measured(state.index);
+  const why = unmeasured(measure);
   const counted = countedIn(measure);
-  const figures = valueLines(measure).map(({ line }) => line).join('; ');
+  const figures = why !== '' ? `On this host the text of each value is ${why}.`
+    : `On this host${counted === '' ? '' : ` (${counted})`}: ${valueLines(measure).map(({ line }) => line).join('; ')}.`;
   return `${faulty}${doing}The conversation of every session is always indexed. This sets whose activity is indexed too: thinking, tool calls and tool results. ` +
-    `On this host${counted === '' ? '' : ` (${counted})`}: ${figures}. A change is carried out by the worker of the session that keeps the index.`;
+    `${figures} A change is carried out by the worker of the session that keeps the index.`;
 }
 
 /** Where the row cannot be set, and why: everywhere but on the global tab, and there too where the path is a link. */
@@ -175,8 +185,9 @@ export function settingsText(ports: SettingsPorts, ctx: ExtensionContext, state:
     });
     const fault = settingFault(place());
     if (fault !== '') lines.push(fault);
-    const counted = countedIn(measured(state.index));
-    lines.push(`Values of ${INDEXED_LABEL}${counted === '' ? '' : ` (text ${counted})`}:`, ...valueLines(measured(state.index)).map(({ line }) => `- ${line}`));
+    const measure = measured(state.index);
+    const beside = besideValues(measure);
+    lines.push(`Values of ${INDEXED_LABEL}${beside === '' ? '' : ` (${beside})`}:`, ...valueLines(measure).map(({ line }) => `- ${line}`));
     return lines.join('\n');
   } finally {
     controller.dispose();

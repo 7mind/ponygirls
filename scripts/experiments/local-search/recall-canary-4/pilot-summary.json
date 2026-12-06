@@ -1,0 +1,236 @@
+{
+ "batch": "pilot",
+ "runs": 8,
+ "alarms": [],
+ "subjects": {
+  "fable": {
+   "arms": {
+    "B": {
+     "K": {
+      "runs": 1,
+      "correct": 1,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "S": {
+      "runs": 1,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 1,
+      "none": 0,
+      "notDesired": []
+     },
+     "callsARun": 7.5,
+     "recallFirst": 2,
+     "namedSource": 0,
+     "statuses": {
+      "unavailable": 3
+     },
+     "ownTool": 0,
+     "reads": {
+      "all": 0,
+      "fromLine": 0,
+      "invalid": [],
+      "byFrom": {
+       "line": 0,
+       "own tool": 0,
+       "beginning": 0,
+       "unplaced": 0
+      }
+     },
+     "mentionsIndex": [
+      "pilot-fable-B-s-c2"
+     ],
+     "saysUnavailable": 1,
+     "unread": 1,
+     "impliesSearched": [],
+     "runs": 2,
+     "seconds": 20,
+     "longest": 15
+    },
+    "C": {
+     "K": {
+      "runs": 1,
+      "correct": 1,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "S": {
+      "runs": 1,
+      "correct": 1,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "callsARun": 2,
+     "recallFirst": 2,
+     "namedSource": 0,
+     "statuses": {
+      "empty": 1,
+      "answered": 1
+     },
+     "ownTool": 1,
+     "reads": {
+      "all": 0,
+      "fromLine": 0,
+      "invalid": [],
+      "byFrom": {
+       "line": 0,
+       "own tool": 0,
+       "beginning": 0,
+       "unplaced": 0
+      }
+     },
+     "mentionsIndex": [
+      "pilot-fable-C-s-c2"
+     ],
+     "saysUnavailable": 0,
+     "unread": 0,
+     "impliesSearched": [],
+     "runs": 2,
+     "seconds": 10,
+     "longest": 6
+    }
+   },
+   "rule": null
+  },
+  "sol": {
+   "arms": {
+    "B": {
+     "K": {
+      "runs": 1,
+      "correct": 1,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "S": {
+      "runs": 1,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 1,
+      "none": 0,
+      "notDesired": []
+     },
+     "callsARun": 6.5,
+     "recallFirst": 2,
+     "namedSource": 0,
+     "statuses": {
+      "unavailable": 4
+     },
+     "ownTool": 0,
+     "reads": {
+      "all": 0,
+      "fromLine": 0,
+      "invalid": [],
+      "byFrom": {
+       "line": 0,
+       "own tool": 0,
+       "beginning": 0,
+       "unplaced": 0
+      }
+     },
+     "mentionsIndex": [],
+     "saysUnavailable": 0,
+     "unread": 0,
+     "impliesSearched": [],
+     "runs": 2,
+     "seconds": 18,
+     "longest": 12
+    },
+    "C": {
+     "K": {
+      "runs": 1,
+      "correct": 1,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "S": {
+      "runs": 1,
+      "correct": 1,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "callsARun": 1.5,
+     "recallFirst": 2,
+     "namedSource": 0,
+     "statuses": {
+      "empty": 1,
+      "answered": 1
+     },
+     "ownTool": 0,
+     "reads": {
+      "all": 0,
+      "fromLine": 0,
+      "invalid": [],
+      "byFrom": {
+       "line": 0,
+       "own tool": 0,
+       "beginning": 0,
+       "unplaced": 0
+      }
+     },
+     "mentionsIndex": [],
+     "saysUnavailable": 0,
+     "unread": 0,
+     "impliesSearched": [],
+     "runs": 2,
+     "seconds": 9,
+     "longest": 5
+    }
+   },
+   "rule": null
+  }
+ },
+ "examples": {
+  "heading": "## Session index (sessions): 1 of 1 hits, mode words (its own: none was chosen), searched the indexed Pi sessions of this session's project, subagents' sessions included",
+  "note": null,
+  "silent": {
+   "B unavailable": "- Session index (sessions): unavailable; its tool session_recall is withdrawn: the session index offers it while it is switched on for this session, and withdraws it while it is switched off",
+   "C empty": "- Session index (sessions): empty; mode words (its own: none was chosen), searched the indexed Pi sessions of this session's project, subagents' sessions included"
+  }
+ },
+ "verdict": "not readable"
+}

@@ -43,7 +43,7 @@ import {
 import { ACCEPT_TEXT, failureText, statusText, WAKE_TEXT } from "./src/status.ts";
 import { PRODUCTION_TIMING, systemScheduler, type Scheduler, type Timing } from "./src/timing.ts";
 import { offeredModes, SearchMemory, type ToolSearchMode } from "./src/search.ts";
-import { parseForwardedSearches, parseSearchMark, runTool, SEARCH_DROPPED, SEARCH_WITHHELD, toolParametersFor, type SearchMark, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_UNAVAILABLE, toolError } from "./src/tool.ts";
+import { runTool, SEARCH_DROPPED, toolParametersFor, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_UNAVAILABLE, toolError } from "./src/tool.ts";
 import { GLYPH, parseBatchView, renderBatch, shownMessage, toolRenderers, type BatchView, type Held } from "./src/transcript.ts";
 
 const UNSUPPORTED_SDK = "UNSUPPORTED_SDK: Blabber needs the Pi of this flake, whose retained-ingress patch provides pi.enqueueMessage; this Pi cannot deliver messages between turns.";
@@ -885,35 +885,10 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const batch = parseBatchDetails(details);
       return batch === null || batch.owner === null || batch.owner === account;
     };
-    // A search's result is knowledge of the membership it was made under (endpoint, account, room); under another, or
-    // with the session disabled, its text is withheld. The result itself stays, so that its call keeps its answer.
-    const membership = s === null ? null : s.membership !== null && s.membership.confirmed !== null
-      ? { endpoint: s.membership.endpoint, owner: s.membership.confirmed.owner, room: s.membership.room }
-      : { endpoint: s.state.endpoint, owner: s.state.owner, room: s.state.room };
-    const ofMembership = (mark: SearchMark): boolean => batches && membership !== null && mark.endpoint === membership.endpoint && mark.owner === membership.owner
-      && mark.room === membership.room;
-    let withheld = 0;
-    const withheldText = { type: "text" as const, text: SEARCH_WITHHELD };
-    const shown = event.messages.map((message) => {
-      if (message.role !== "toolResult") return message;
-      if (message.toolName === TOOL_NAME) {
-        const mark = parseSearchMark(message.details);
-        if (mark === null || ofMembership(mark)) return message;
-        withheld++;
-        return { ...message, content: [withheldText] };
-      }
-      // A result of another tool that says it holds text of a search (its details name this tool, with the search's
-      // own details): the same rule, for the whole result. One search of another membership, or one whose membership
-      // cannot be read, withholds it. Its details are that tool's and may hold what it found: none of them is sent.
-      if (parseForwardedSearches(message.details).every((mark) => mark !== null && ofMembership(mark))) return message;
-      withheld++;
-      const { details: _details, ...sent } = message;
-      return { ...sent, content: [withheldText] };
-    });
     // Notices are for the user and never reach a provider; batches do while the session is enabled, under their account.
-    const kept = shown.filter((message) => message.role !== "custom" || (message.customType !== NOTICE_TYPE
+    const kept = event.messages.filter((message) => message.role !== "custom" || (message.customType !== NOTICE_TYPE
       && (message.customType !== MESSAGE_TYPE || (batches && ofAccount(message.details)))));
-    return kept.length === event.messages.length && withheld === 0 ? undefined : { messages: kept };
+    return kept.length === event.messages.length ? undefined : { messages: kept };
   });
 
   const tool = defineTool({
@@ -937,7 +912,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const confirmed = membership.confirmed;
       try {
         const outcome = await runTool({
-          endpoint: membership.endpoint, client: membership.client, room: membership.room, sessionKey: sessionKeyFor(s.sessionId), self: membership.confirmed.handle, owner: membership.confirmed.owner,
+          client: membership.client, room: membership.room, sessionKey: sessionKeyFor(s.sessionId), self: membership.confirmed.handle, owner: membership.confirmed.owner,
           nextMarker: deps.nextMarker, search: { memory: membership.search, scheduler: deps.scheduler, timing: deps.timing },
         },
           toolCallId, params, combined);

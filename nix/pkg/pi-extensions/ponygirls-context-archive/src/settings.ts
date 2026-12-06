@@ -111,7 +111,7 @@ export function createArchiveSettingsControllerWith(configuration: ArchiveSettin
       read(): ScopedSettingsSnapshot<ArchivePaneValues> {
         const own = configuration.read(ctx);
         place = hybrid.panes.place();
-        // A file that says on or off is the global value; a faulty file and no file say nothing. A link is the host's, whatever it leads to.
+        // A file that says on or off is the global value; a faulty file and no file say nothing. A link is not the pane's, whatever it leads to.
         const said = place.present && place.read.kind !== 'faulty' ? { hybrid: place.read.kind === 'on' } : {};
         return { defaults: { ...own.defaults, hybrid: false }, managed: place.link ? { hybrid: place.read.kind === 'on' } : {}, global: place.link ? own.global : { ...own.global, ...said },
           project: own.project, session: own.session, projectTrusted: own.projectTrusted, targets: own.targets };

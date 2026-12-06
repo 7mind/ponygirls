@@ -8,7 +8,7 @@ import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { Key, matchesKey } from "@earendil-works/pi-tui";
+import { Key, matchesKey, visibleWidth } from "@earendil-works/pi-tui";
 import { SEARCH_SETTINGS_FILE, VectorGraphUnavailable } from "@ponygirls/pi-search";
 import { PLAIN_THEME } from "@ponygirls/pi-ui";
 import { registerContextArchiveOf, registerContextArchiveWithPanes } from "../index.ts";
@@ -357,14 +357,14 @@ test("a symbolic link at the path is shown as managed and is never replaced, rem
     const settings = await instance.settings();
     const row = settings.row();
     assert.deepEqual([row.box, row.here, row.effective], [said.kind === "on" ? "[x]" : "[ ]", "·", effective], String(content));
-    assert.ok(settings.lines().includes(`Set by the host's configuration: ${HYBRID_SWITCH_FILENAME} is a link into the Nix store and is not written here.`));
+    assert.ok(settings.lines().includes(`${HYBRID_SWITCH_FILENAME} is a link, set by the host's configuration or by hand, and is not written here.`));
     assert.equal(settings.lines().at(-1), "↑↓ select  tab scope  esc close", "no key that changes the row");
     assert.equal(settings.lines().some((line) => line.startsWith("Saved to")), false);
     // No key stages anything, so nothing can be saved; and the write itself refuses, for a value and for the removal.
     for (const key of [SPACE, "\r", INHERIT, "e", SAVE]) settings.pane().handleInput(key);
     await settled();
     assert.deepEqual([watch.writes, instance.views.length], [[], 1]);
-    for (const enabled of [true, false, null]) assert.throws(() => watch.ports.write(enabled), /is a symbolic link, which the host's configuration sets: it is not written/);
+    for (const enabled of [true, false, null]) assert.throws(() => watch.ports.write(enabled), /^Error: context-archive-hybrid\.json was not written; the row Hybrid search \(experiment\) says why on the global tab$/);
     assert.deepEqual(listing(directory), before);
     assert.equal(lstatSync(path).isSymbolicLink(), true);
     assert.equal(readlinkSync(path), target);
@@ -373,7 +373,7 @@ test("a symbolic link at the path is shown as managed and is never replaced, rem
     await instance.close(settings.showing);
     // The status pane says whose the switch is, and does not say that the settings pane switches on what it cannot write.
     assert.equal((await instance.facts()).Hybrid, `${said.kind === "on" ? "on · the embedding has not begun in this session" : said.kind === "off" ? "off"
-      : `off · ${HYBRID_SWITCH_FILENAME} is faulty: ${said.reason}`} · set by the host's configuration`);
+      : `off · ${HYBRID_SWITCH_FILENAME} is faulty: ${said.reason}`} · set by the host's configuration or by hand`);
     instance.shutdown();
   }
 
@@ -389,9 +389,9 @@ test("a symbolic link at the path is shown as managed and is never replaced, rem
     if (content !== null) writeFileSync(target, content);
     symlinkSync(target, path);
     await instance.save();
-    assert.match(settings.text(), /Apply did not complete: Error: context-archive-hybrid\.json is a symbolic link, which the host's configuration sets: it is not written\./);
+    assert.match(settings.text(), /Apply did not complete: Error: context-archive-hybrid\.json was not written; the row Hybrid search \(experiment\) says why on the global tab\. Saved state was refreshed\./);
     assert.deepEqual(settings.row(), { box: "[ ]", here: "· •", effective: "off · managed", note: content === null ? "switch file faulty" : "" }, String(content));
-    assert.ok(settings.lines().includes(`Set by the host's configuration: ${HYBRID_SWITCH_FILENAME} is a link into the Nix store and is not written here.`));
+    assert.ok(settings.lines().includes(`${HYBRID_SWITCH_FILENAME} is a link, set by the host's configuration or by hand, and is not written here.`));
     assert.deepEqual(watch.writes, [true], "the one write, which was refused");
     assert.equal(lstatSync(path).isSymbolicLink(), true);
     assert.equal(readlinkSync(path), target);
@@ -400,6 +400,33 @@ test("a symbolic link at the path is shown as managed and is never replaced, rem
     assert.deepEqual(readdirSync(directory).sort(), [HYBRID_SWITCH_FILENAME, SEARCH_SETTINGS_FILE, "store"]);
     await instance.close(settings.showing); instance.shutdown();
   }
+});
+
+test("at 100 and 60 columns: a refused save gives its reason once, in the line of the row; that line calls a link a link; and the fact of the service is its host", async (t) => {
+  const directory = agentDirectory(t, { [SEARCH_SETTINGS_FILE]: SERVICE }), path = join(directory, HYBRID_SWITCH_FILENAME), target = join(directory, "by-hand.json");
+  const instance = tuiInstance(SessionManager.inMemory(), systemHybrid(directory), watchedPanes(directory).ports);
+  const settings = await instance.settings();
+  settings.pane().handleInput(SPACE);
+  // A link made by hand, to a file beside it: nothing of it is of the Nix store.
+  writeFileSync(target, ON);
+  symlinkSync(target, path);
+  await instance.save();
+  const { pane, showing } = await instance.opened("status");
+  for (const width of [100, 60]) {
+    /** What a pane shows at this width as one text, the wrapped lines joined. */
+    const shown = (lines) => { for (const line of lines) assert.ok(visibleWidth(line) <= width, line); return lines.map((line) => line.trim()).join(" "); };
+    const text = shown(settings.pane().render(width));
+    const count = (part) => text.split(part).length - 1;
+    assert.equal(count("Apply did not complete: Error: context-archive-hybrid.json was not written; the row Hybrid search (experiment) says why on the global tab. Saved state was refreshed."), 1, text);
+    assert.equal(count("context-archive-hybrid.json is a link, set by the host's configuration or by hand, and is not written here."), 1, text);
+    assert.deepEqual([count("link"), count("Nix store")], [1, 0], text);
+    assert.equal(pane.render(width).map((line) => line.trimEnd()).filter((line) => line.includes("Embedding")).join("|"), `  Embedding   ${HOST}`, String(width));
+    // The fact of the switch says of the link what the row says.
+    const facts = shown(pane.render(width));
+    assert.ok(facts.includes("off in this session · on after /reload and in new sessions · set by the host's configuration or by hand Embedding"), facts);
+  }
+  pane.handleInput(ESCAPE); await ended(showing, "the status pane closes");
+  await instance.close(settings.showing); instance.shutdown();
 });
 
 test("a faulty file is shown with the reader's own reason, the mode is off, and a saved value replaces the file", async (t) => {
@@ -505,7 +532,7 @@ test("the note of the row is the one of its state, for every state of the switch
 });
 
 /** The fact `Embedding` for the fixture's settings, and what it adds in a session that has read its settings already. */
-const NAMED = `${SEARCH_SETTINGS_FILE} names ${HOST}`, KEPT = "this session keeps its earlier reading until /reload";
+const NAMED = HOST, KEPT = "this session keeps its earlier reading until /reload";
 
 test("the facts of the status pane say what the switch, the session's half and the service have come to, each from its own values", async (t) => {
   const embedded = (status) => /\nHybrid search: on; (\d+) of (\d+) passages embedded, (\d+) of them ready to rank/.exec(status).slice(1).map(Number);
@@ -569,7 +596,7 @@ test("the facts of the status pane say what the switch, the session's half and t
     assert.equal((await instance.facts()).Embedding, `${NAMED} · ${KEPT} · this session's last request failed (status)`);
     // The settings file comes to name another host: the fact says what the file names, and whose the failed request was.
     writeFileSync(join(directory, SEARCH_SETTINGS_FILE), SERVICE.replaceAll(HOST, "other.example.net"));
-    assert.equal((await instance.facts()).Embedding, `${SEARCH_SETTINGS_FILE} names other.example.net · ${KEPT} · this session's last request failed (status)`);
+    assert.equal((await instance.facts()).Embedding, `other.example.net · ${KEPT} · this session's last request failed (status)`);
     instance.shutdown();
   }
   // Held: the service answers under another identity than the adopted one, and the mode is refused for the session.

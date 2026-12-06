@@ -25,7 +25,7 @@ const options = namedArguments(process.argv.slice(2), ['extensions', 'out'], 'us
 const faults = questionFaults();
 if (faults.length > 0) throw new Error(`the questions do not fit the fixture: ${faults.join('; ')}`);
 const from = (file) => import(join(options.extensions, EXTENSION, 'src', file));
-const [{ openSessionIndex }, { repositoryRedaction }, { startWorker }, { ask, QUESTION_THREAD }] = await Promise.all([from('session-index.ts'), from('redaction.ts'), from('worker-host.ts'), from('asking.ts')]);
+const [{ openSessionIndex }, { repositoryRedaction }, { startWorker }, { ask, QUESTION_THREAD, WALL_CLOCK }] = await Promise.all([from('session-index.ts'), from('redaction.ts'), from('worker-host.ts'), from('asking.ts')]);
 const READY_MS = 120_000;
 const QUESTION_MS = 4_000;
 
@@ -74,7 +74,7 @@ index.close();
 const first = { limit: 20, offset: 0, view: null, ownFile: null, setting: INDEXED };
 const filter = { project: null, session: null, after: null, before: null };
 const found = async (query, mode, scope) => {
-  const outcome = await ask({ root, question: { kind: 'find', query, mode, filter, ...first }, projectOf: scope === 'project' ? projects[OWN_PROJECT] : null, bound: QUESTION_MS, thread: QUESTION_THREAD, signal: new AbortController().signal });
+  const outcome = await ask({ root, question: { kind: 'find', query, mode, filter, ...first }, projectOf: scope === 'project' ? projects[OWN_PROJECT] : null, bound: QUESTION_MS, thread: QUESTION_THREAD, signal: new AbortController().signal, clock: WALL_CLOCK });
   if (outcome.kind !== 'answered' || outcome.answer.kind !== 'found' || !outcome.answer.exact) throw new Error(`find ${query}: ${JSON.stringify(outcome).slice(0, 300)}`);
   return outcome.answer;
 };

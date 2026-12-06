@@ -204,6 +204,7 @@ in
         description = "Chronicle agent session archive and search";
         wantedBy = [ "multi-user.target" ];
         after = [ "network-online.target" "chronicle-migrate.service" ];
+        wants = [ "network-online.target" ];
         requires = [ "chronicle-migrate.service" ];
         serviceConfig = {
           User = "chronicle";

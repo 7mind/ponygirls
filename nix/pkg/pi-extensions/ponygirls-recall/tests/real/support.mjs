@@ -143,7 +143,7 @@ export function checkoutIdentity() {
  * one tool from inside another tool, through `ctx.executeTool`, and gives the outcome as recall's adapters get it;
  * `recall` is one call of the tool by the model.
  */
-export async function piSession({ extensions = [], prepare }) {
+export async function piSession({ extensions = [], prepare, sessionsIn }) {
   let calls = 0, api = null;
   const recorder = pi => { api = pi; pi.registerTool({
     name: 'record_call', label: 'Record', description: 'Runs one tool from inside a tool and returns its outcome.',
@@ -151,10 +151,12 @@ export async function piSession({ extensions = [], prepare }) {
     // As recall says of itself: pi then waits for the MCP servers a call may reach.
     reachesTools: () => 'all',
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      return { content: [{ type: 'text', text: 'recorded' }], details: outcomeOf(await ctx.executeTool(params.tool, params.args)) };
+      const began = performance.now();
+      const outcome = outcomeOf(await ctx.executeTool(params.tool, params.args));
+      return { content: [{ type: 'text', text: 'recorded' }], details: { outcome, ms: Math.round(performance.now() - began) } };
     },
   }); };
-  const f = await realSession(lifetime, { extensions: ['ponygirls-recall', ...extensions], beside: [sdk.createMcpExtension(), recorder], prepare });
+  const f = await realSession(lifetime, { extensions: ['ponygirls-recall', ...extensions], beside: [sdk.createMcpExtension(), recorder], prepare, ...(sessionsIn === undefined ? {} : { sessionsIn }) });
   const turn = async (name, args) => {
     const [message] = await f.turn([{ id: `call-${calls++}`, name, arguments: args }]);
     return message;
@@ -166,13 +168,20 @@ export async function piSession({ extensions = [], prepare }) {
     async call(tool, args) {
       const message = await turn('record_call', { tool, args });
       assert.equal(message.isError, false, message.content[0].text);
+      return message.details.outcome;
+    },
+    /** As `call`, with how long the nested call took, in milliseconds: `{ outcome, ms }`. */
+    async timed(tool, args) {
+      const message = await turn('record_call', { tool, args });
+      assert.equal(message.isError, false, message.content[0].text);
       return message.details;
     },
+    /** Every tool of these names as the session has it registered now, with its exposure. */
+    exposed: names => api.getAllTools().filter(tool => names.includes(tool.name)).map(({ name, exposure }) => ({ name, exposure })),
     async recall(args) {
       const message = await turn('recall', args);
       assert.equal(message.isError, false, message.content[0].text);
-      // An answer with a source under its tool's guard has that source's text in a block of its own.
-      return message.content.map(part => part.text).join('');
+      return message.content[0].text;
     },
   };
 }
