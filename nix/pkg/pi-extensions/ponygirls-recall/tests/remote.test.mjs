@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { answerOf, answerText } from '../src/answer.ts';
 import { DEFAULT_BOUNDS, REMOTE_SOURCE_BOUND_MS, UNREADABLE_BEGINNING_CHARS, recall } from '../src/call.ts';
+import { BLABBER } from '../src/blabber.ts';
 import { CHRONICLE, CHRONICLE_LONGEST_PROJECT, CHRONICLE_LONGEST_QUERY, CHRONICLE_SEARCH } from '../src/chronicle.ts';
 import { HAYSTACK, HAYSTACK_LONGEST_QUERY, HAYSTACK_RETRIEVE, haystackProject } from '../src/haystack.ts';
 import { MANURE, MANURE_LONGEST_TEXT, MANURE_SEARCH } from '../src/manure.ts';
