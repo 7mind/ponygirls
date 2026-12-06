@@ -95,8 +95,10 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     * release has registered a space of a form that this release does not know, this release would, as that
     * specification reads its code (SV.R23, read and not observed), answer semantic searches from the vectors of its
     * own form alone, with no failure, and write vectors that nothing refers to. So a start refuses a database in
-    * which a space of a form outside [[StoredVector.forms]] is registered, whatever the form's name, and names the
-    * forms that it found: the only values of the database in its text, a release's own words.
+    * which a space is registered whose row names a form outside [[StoredVector.forms]], whatever the name, or names
+    * none (a NULL, which the column as specified excludes and a release that this one knows nothing of may allow):
+    * it accepts exactly the forms that this release knows. Its text names what it found: the forms' names, which are
+    * the only values of the database in it and a release's own words, and fixed words for a row that names none.
     *
     * Asked once, as the first statement after the start lock, before the first gate and the first migration: the
     * start that it refuses has run no statement of a migration and has asked for no other table, and its
@@ -114,7 +116,8 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val recorded=Sql.one(c,"SELECT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_class r ON r.oid=a.attrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema() AND a.attname=?)",table,column)(_.getBoolean(1)).contains(true)
     if(recorded) {
       val known=StoredVector.forms
-      val unknown=Sql.rows(c,s"SELECT DISTINCT $column::text FROM $table WHERE $column::text NOT IN(${known.map(_ => "?").mkString(",")})",known*)(_.getString(1)).sorted
+      val unrecorded="no form recorded"
+      val unknown=Sql.rows(c,s"SELECT DISTINCT $column::text FROM $table WHERE $column IS NULL OR $column::text NOT IN(${known.map(_ => "?").mkString(",")})",known*)(r => Option(r.getString(1)).getOrElse(unrecorded)).sorted
       Check(unknown.isEmpty,"migration-required",s"this database holds an embedding space whose vectors are stored in a form that this release does not know (${unknown.mkString(", ")}); start the release that registered it, or a later one")
     }
   }

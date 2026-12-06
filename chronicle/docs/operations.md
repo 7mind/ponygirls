@@ -1999,9 +1999,9 @@ vectors will have an index of their own, also at the dimensions of the earlier s
   has changed anything, with the one line `chronicle failure stage=migrate code=migration-required error=DomainError
   message="this database holds an embedding space whose vectors are stored in a form that this release does not know
   (text); start the release that registered it, or a later one"`, which names in its brackets the forms that it found
-  (here `text`) and says what to start instead. A release older than this one has no such check, and no release
-  registers such a space yet: the unit that gives a new space's vectors their stored form (precondition 5) is not
-  built.
+  (here `text`; `no form recorded` for a space whose row names none) and says what to start instead. A release older
+  than this one has no such check, and no release registers such a space yet: the unit that gives a new space's
+  vectors their stored form (precondition 5) is not built.
 
 Chronicle's storage on ClickHouse retargets nobody: it has no publications, and a start there leaves an owner of
 another embedding space as it is.

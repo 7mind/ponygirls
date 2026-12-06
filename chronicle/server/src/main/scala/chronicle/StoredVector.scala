@@ -20,8 +20,8 @@ object StoredVector {
     * space's vectors in `ch_embedding_spaces.vector_form`. No release makes that column yet: the unit that gives the
     * spaces registered from then on another stored form adds it
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1), with `piece` for the form of this object.
-    * A start refuses a database in which a space of a form that is not listed here is registered
-    * ([[PostgresLifecycle]]); a release that serves a further form lists its name here. */
+    * A start refuses a database in which a space of a form that is not listed here, or of no recorded form, is
+    * registered ([[PostgresLifecycle]]); a release that serves a further form lists its name here. */
   val forms: List[String] = List("piece")
   /** The function that answers the number of dimensions of a stored value. */
   val dimensionsOf = "vector_dims"
