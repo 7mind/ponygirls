@@ -17,7 +17,7 @@ export interface IndexReading {
   readonly at: number;
   /** The session files that have a row. */
   readonly files: number;
-  /** Those of them that the worker never read as far as their last whole line. */
+  /** Those of them that the worker has not settled yet: `seen` is null. */
   readonly neverRead: number;
   /** Those of them that have text in `text`: also files of which more waits to be read. */
   readonly withText: number;

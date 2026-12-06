@@ -195,7 +195,7 @@ function errors(state: PaneState): Fact[] {
   return facts;
 }
 
-/** `first build` exactly while no pass has begun or no file was ever read as far as its last whole line. */
+/** `first build` exactly while no pass has begun or no file was settled yet. */
 function firstBuild(reading: IndexReading): boolean {
   return reading.progress.setting === null || reading.files === reading.neverRead;
 }
@@ -211,10 +211,9 @@ function workerFact(state: PaneState): Fact {
     return { label: 'Worker', value: [{ text: `the lease of pid ${lease.pid} has expired`, state: 'attention' }, { text: `renewed ${ago(lease.renewed, reading.at)}` }, { text: 'the next worker that looks takes it' }] };
   }
   const value: FactSegment[] = [lease.pid === half.worker ? { text: `this session's worker holds the lease (pid ${lease.pid})`, state: 'ok' } : { text: `another session's worker holds the lease (pid ${lease.pid})` }];
-  const readOnce: FactSegment = { text: `${formatCount(reading.files - reading.neverRead)} of ${sessionFiles(reading.files)} read once to the last whole line` };
   if (lease.doing === DOING_WAITING) value.push({ text: 'idle' });
-  else if (firstBuild(reading)) value.push({ text: 'first build', state: 'running' }, readOnce);
-  else if (lease.doing === DOING_INDEXING) value.push({ text: 'indexing', state: 'running' }, readOnce);
+  else if (firstBuild(reading)) value.push({ text: 'first build', state: 'running' });
+  else if (lease.doing === DOING_INDEXING) value.push({ text: 'indexing', state: 'running' });
   else {
     const words = DOING_WORDS.get(lease.doing);
     value.push({ text: words === undefined ? shown(lease.doing) : words, state: 'running' });
@@ -250,7 +249,7 @@ export function statusFacts(state: PaneState): { readonly state: FactsState; rea
     { label: 'State', value: [{ text: `on (${source} setting)`, state: 'ok' },
       state.half.offered ? { text: 'session_recall is offered' }
         // A session reads its settings again at the end of a turn, and follows them only where it can read both.
-        : faulty !== null ? { text: `session_recall is not offered: this session does not follow the switch while ${INDEXED_FILE} is faulty`, state: 'attention' }
+        : faulty !== null ? { text: `session_recall is not offered: while ${INDEXED_FILE} is faulty this session keeps its tool and its worker as they are`, state: 'attention' }
         : { text: 'session_recall is offered from the end of this session\'s next turn', state: 'attention' }] }];
   if (state.index.kind === 'read') {
     const { reading } = state.index;

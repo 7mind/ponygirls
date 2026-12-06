@@ -12,7 +12,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream, getCurrentTools } from '@earendil-works/pi-ai';
-import { PLAIN_THEME } from '@ponygirls/pi-ui';
+import { PLAIN_THEME, collectPonyEntries } from '@ponygirls/pi-ui';
 import { ROOT_NAME } from '../index.ts';
 import { readCatalogue } from '../src/catalogue.ts';
 import { INDEXED_FILE, SWITCH_ENTRY, SWITCH_FILE } from '../src/settings.ts';
@@ -48,9 +48,9 @@ async function realSession(t, prepare) {
   prepare(agentDir, cwd, directory);
   const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = agentDir;
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
-  const held = { pi: null };
+  const held = { pi: null, ctx: null };
   const loader = new sdk.DefaultResourceLoader({ cwd, agentDir, settingsManager: settings, additionalExtensionPaths: [EXTENSION],
-    extensionFactories: [pi => { held.pi = pi; }], noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
+    extensionFactories: [pi => { held.pi = pi; pi.on('session_start', (_event, ctx) => { held.ctx = ctx; }); }], noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
   await loader.reload(); assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await sdk.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
   const replies = [], declared = [];
@@ -114,7 +114,7 @@ async function realSession(t, prepare) {
   const exposure = () => held.pi.getAllTools().find(tool => tool.name === RECALL_TOOL).exposure;
   const lease = () => { const catalogue = readCatalogue(join(agentDir, ROOT_NAME)); if (catalogue === null) return null; try { return catalogue.lease(); } finally { catalogue.close(); } };
   const indexed = () => { const catalogue = readCatalogue(join(agentDir, ROOT_NAME)); if (catalogue === null) return null; try { return catalogue.setting(); } finally { catalogue.close(); } };
-  return { directory, agentDir, cwd, session, manager, replies, declared, errors, notices, panes, selections, choice, held, open, pane, act, exposure, lease, indexed, end, root: join(agentDir, ROOT_NAME) };
+  return { directory, agentDir, cwd, session, manager, replies, declared, errors, notices, panes, selections, choice, held, context: () => held.ctx, open, pane, act, exposure, lease, indexed, end, root: join(agentDir, ROOT_NAME) };
 }
 const rows = pane => pane.render(WIDE).map(line => line.trimEnd());
 
@@ -158,13 +158,19 @@ test('a change saved in the settings pane is carried out at once, without a turn
   f.pane().handleInput(ESCAPE);
   await ended(settings.showing, 'the command of the settings pane ends');
 
-  // The status pane: this session's worker, by its process id.
+  // What the panes are given of this session's half: the switch as it was last read, the saved value, and the
+  // worker by its process id, which is the one that holds the lease. Read from the overview's entry, which reads
+  // no file and waits for no process. The status pane says the same of the switch and of the setting; what it
+  // says of the index depends on a reading under a bound, which this test does not wait on.
+  const [entry] = collectPonyEntries(f.held.pi.events);
+  assert.deepEqual(entry.summary(f.context()).facts[0].map(fact => [fact.label, fact.value.map(segment => segment.text).join(' · ')]), [
+    ['State', 'on (session setting) · session_recall is offered'],
+    ['Indexes', 'the conversation of every session · the activity of every session'],
+    ['Worker', `this session's worker runs (pid ${worker})`]]);
   const status = await f.open('/session-index');
   const facts = factsOf(rows(status.pane));
   assert.equal(facts.State, 'on (session setting) · session_recall is offered');
   assert.equal(facts.Indexes, 'the conversation of every session · the activity of every session');
-  assert.match(facts.Worker, new RegExp(`^this session's worker holds the lease \\(pid ${worker}\\) · `));
-  assert.match(facts.Indexed, /^2 of 2 session files in full · \d+ B of text counted for this setting$/);
   status.pane.handleInput(ESCAPE);
   await ended(status.showing, 'the command of the status pane ends');
 
@@ -179,6 +185,46 @@ test('a change saved in the settings pane is carried out at once, without a turn
   await ended(again.showing, 'the command of the settings pane ends');
   assert.equal(f.declared.length, 0, 'the model was not asked once: no turn was needed');
   assert.deepEqual(f.notices, []);
+  assert.deepEqual(f.errors, []);
+});
+
+test('while the file of the setting is faulty, a session that has the switch on is switched off at once by a save, and is not switched on by one', async t => {
+  const f = await realSession(t, (agentDir, _cwd, directory) => {
+    const corpus = new Corpus(directory);
+    write(corpus.mainPath('--p--', 'one'), [header('one', directory), user(1, `${MARKER} a prompt`)]);
+    writeFileSync(join(agentDir, SWITCH_FILE), JSON.stringify({ version: 2, enabled: true }));
+  });
+  assert.equal(f.exposure(), 'direct');
+  await until('the worker of this session to hold the lease', () => { const lease = f.lease(); return lease !== null && alive(lease.pid); });
+  const worker = f.lease().pid;
+  // The file becomes faulty while the session has its tool and its worker.
+  writeFileSync(join(f.agentDir, INDEXED_FILE), '{ not JSON');
+  const settings = await f.open('/session-index settings');
+  assert.ok(rows(f.pane()).join(' ').includes('switching off is carried out at once.'));
+  // Off, for this session, saved with the file still faulty: carried out at once.
+  f.pane().handleInput(SPACE);
+  await f.act(SAVE);
+  assert.equal(readFileSync(join(f.agentDir, INDEXED_FILE), 'utf8'), '{ not JSON');
+  assert.equal(f.exposure(), 'hidden');
+  await until('the worker to have ended', () => !alive(worker));
+  assert.equal(f.lease(), null);
+  // On again, with the file still faulty: the session keeps what it has, which is neither.
+  f.pane().handleInput(SPACE);
+  await f.act(SAVE);
+  assert.deepEqual(f.manager.getEntries().filter(entry => entry.type === 'custom' && entry.customType === SWITCH_ENTRY).map(entry => entry.data.enabled), [false, true]);
+  assert.equal(f.exposure(), 'hidden');
+  assert.equal(f.lease(), null);
+  // A value saved for the setting repairs the file, and the session follows.
+  f.pane().handleInput(TAB); f.pane().handleInput(TAB); f.pane().handleInput(DOWN);
+  f.choice.at = 0;
+  await f.act(ENTER);
+  await f.act(SAVE);
+  assert.equal(readFileSync(join(f.agentDir, INDEXED_FILE), 'utf8'), '{"version":1,"indexed":"conversation-and-main-activity"}\n');
+  assert.equal(f.exposure(), 'direct');
+  await until('a worker of this session to hold the lease again', () => { const lease = f.lease(); return lease !== null && alive(lease.pid) && lease.pid !== worker; });
+  f.pane().handleInput(ESCAPE);
+  await ended(settings.showing, 'the command of the settings pane ends');
+  assert.equal(f.declared.length, 0);
   assert.deepEqual(f.errors, []);
 });
 

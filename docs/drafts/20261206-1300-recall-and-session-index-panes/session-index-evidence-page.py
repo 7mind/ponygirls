@@ -29,9 +29,9 @@ STEPS = [
     ("07-setting-closed", None, "The same row on the session tab: closed, with the reason in place of the storage line."),
     ("08-saved-on", None, "The switch set on the global tab and saved with <code>^S</code>. The session follows at once: the tool is offered "
      "and its worker runs. (The script holds the worker still from here, so that the next state stays for its capture.)"),
-    ("09-first-build", None, "<code>/session-index</code> a second after the save: <em>first build</em>, while no file was read through. "
+    ("09-first-build", None, "<code>/session-index</code> a second after the save: <em>first build</em>, while no file was settled yet. "
      "<em>Waiting</em> is what the catalogue's progress has: files and bytes to read, and the main sessions whose activity is still to add."),
-    ("10-indexing", None, "The worker has read its first file: <em>indexing</em>, with the count of files read once to the last whole line."),
+    ("10-indexing", None, "The worker has read its first file: <em>indexing</em>. <em>Indexed</em> carries the numbers."),
     ("11-setting-indexing", None, "The settings row meanwhile: its note says what is left to read."),
     ("12-value-list-part", "Activity indexed", "The value list while files wait: each value with the text it indexes of what was read so "
      "far, and the title says in how many files text was counted and how many have more to read. (The second file, of which a part is read, "

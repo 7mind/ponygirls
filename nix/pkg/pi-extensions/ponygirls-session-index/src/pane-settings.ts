@@ -1,7 +1,7 @@
 // The settings pane of the session index: the switch with its three scopes, and the account's setting
 // `Activity indexed`, which is a file of its own. Nothing of this file runs in a session whose pane is not opened.
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { SCOPED_SETTINGS_SCOPES, ScopedSettingsController, scopedBooleanField, type ScopedSettingsScope, type ScopedSettingsSnapshot, type ScopedSettingsState, type SharedScopedToggleConfiguration } from '@ponygirls/pi-settings';
+import { SCOPED_SETTINGS_SCOPES, ScopedSettingsController, resolveScopedSetting, scopedBooleanField, type ScopedSettingsScope, type ScopedSettingsSnapshot, type ScopedSettingsState, type SharedScopedToggleConfiguration } from '@ponygirls/pi-settings';
 import { changeLeft, countedIn, measured, settingNote, valueLines, VALUE_WORDS, type PaneState } from './panes.ts';
 import { DEFAULT_SETTING, isSetting, type Setting } from './setting.ts';
 import { INDEXED_FILE, SWITCH_DEFAULT, type IndexedPlace } from './settings.ts';
@@ -16,16 +16,20 @@ const SWITCH_DESCRIPTION = 'Offers the tool session_recall to this session: a se
   'Nothing leaves the host. ';
 const FOLLOWED = 'A saved change applies to this session at once; other sessions follow at the end of their next turn.';
 
-/** What the account's file of the setting has wrong, in the reader's words; empty where it is read. A link is not
- *  replaced by a save. */
+/** What a faulty file of the setting does to a session: one whose switch is on cannot read its settings and leaves
+ *  both as they are; one whose switch goes off does not read the file. */
+export const WHILE_FAULTY = `While the file of ${INDEXED_LABEL} is faulty, a session whose switch is on keeps its tool and its worker as they are ` +
+  'until the file is repaired or a value is saved; switching off is carried out at once.';
+
+/** What the account's file of the setting has wrong, in the reader's words, and what follows from it; empty where
+ *  it is read. */
 export function settingFault(place: IndexedPlace): string {
-  return place.read.kind !== 'faulty' ? ''
-    : `${INDEXED_FILE} is faulty (${place.read.reason}): the tool and the worker stay as they are${place.link ? '' : '; saving a value here replaces it'}.`;
+  return place.read.kind !== 'faulty' ? '' : `${INDEXED_FILE} is faulty (${place.read.reason}). ${WHILE_FAULTY}`;
 }
 
-/** The description of the switch's row. A session follows its settings only where it can read both of them. */
+/** The description of the switch's row. */
 export function switchDescription(place: IndexedPlace): string {
-  return `${SWITCH_DESCRIPTION}${place.read.kind === 'faulty' ? `While ${INDEXED_FILE} is faulty, a session that has the switch on does not follow a saved change.` : FOLLOWED}`;
+  return `${SWITCH_DESCRIPTION}${place.read.kind === 'faulty' ? WHILE_FAULTY : FOLLOWED}`;
 }
 
 /** The values of the pane: the switch, and what the account has the index hold. */
@@ -85,9 +89,10 @@ function settingsPane(ports: SettingsPorts, ctx: ExtensionContext, first: PaneSt
   // The account's file as the pane's last reading of its settings found it; the controller reads them before it shows a row.
   let place = first.place;
   const shownState = (): PaneState => ({ ...state, place });
-  // The index was read for the setting of `state`. Where the account's file says another value by now (it was
-  // changed from outside since), the counts of activity to add and to remove are not of the value the row shows.
-  const ofSetting = (): boolean => place.read.kind !== 'faulty' && (place.read.kind === 'set' ? place.read.value : DEFAULT_SETTING) === state.setting;
+  // The index was read for the setting of `state`. Where the row shows another value (the file was changed from
+  // outside since, or a choice is staged on the selected tab), the counts of activity to add and to remove are
+  // not of the value the row shows.
+  const ofSetting = (): boolean => place.read.kind !== 'faulty' && resolveScopedSetting(controller.preview(), 'indexed', 'effective').value === state.setting;
   const controller = new ScopedSettingsController<PaneValues>({
     fields: {
       enabled: { ...scopedBooleanField(SWITCH_LABEL, ''), get description(): string { return switchDescription(place); } },

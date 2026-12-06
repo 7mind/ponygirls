@@ -35,7 +35,7 @@ mutation 'a save is not followed by reconcile' src/pane-settings.ts \
   's.replace("          ports.reconcile(ctx);\n", "")' tests/pane-settings.test.mjs
 mutation 'a save is not followed by reconcile, in a real session' src/pane-settings.ts \
   's.replace("          ports.reconcile(ctx);\n", "")' tests/pane-session.test.mjs
-mutation 'first build while fewer than half of the files were read to their end' src/panes.ts \
+mutation 'first build while fewer than half of the files were settled' src/panes.ts \
   's.replace("reading.files === reading.neverRead;", "reading.neverRead * 2 > reading.files;")' tests/panes.test.mjs
 mutation 'a link at the path of the setting is written through' src/settings.ts \
   's.replace("if (status !== undefined && status.isSymbolicLink()) throw new Error(`${INDEXED_FILE} is a symbolic link, which", "if (false) throw new Error(`${INDEXED_FILE} is a symbolic link, which")' tests/pane-settings.test.mjs
@@ -55,6 +55,6 @@ mutation 'counts of another value are shown with the row' src/pane-settings.ts \
   's.replace("const ofSetting = (): boolean => place.read.kind !== \x27faulty\x27 &&", "const ofSetting = (): boolean => true ||")' tests/pane-settings.test.mjs
 mutation 'the text outside the terminal leaves the reason of a faulty file out' src/pane-settings.ts \
   's.replace("    if (fault !== \x27\x27) lines.push(fault);\n", "")' tests/pane-settings.test.mjs
-mutation 'a setting is read whatever is at its path' src/settings.ts \
-  's.replace("if (!status.isFile()) throw new Error(`${path} is not a regular file`);", "if (!status.isFile()) return readFileSync(path, \x27utf8\x27);").replace("import { closeSync,", "import { readFileSync, closeSync,")' tests/pane-settings.test.mjs
+mutation 'a session reads the setting also when its switch goes off' index.ts \
+  's.replace("indexed = wanted ? indexedSetting(agentDirectory) : setting;", "indexed = indexedSetting(agentDirectory);")' tests/pane-session.test.mjs
 [ "$survived" -eq 0 ] || { echo "$survived changes left every test passing" >&2; exit 1; }

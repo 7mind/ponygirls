@@ -2,13 +2,12 @@
 // setting `Activity indexed` with its file, a link and a faulty file, the closed row, and that every save is
 // followed by the one function that carries a change out.
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ACCOUNT_ONLY } from '../src/pane-settings.ts';
+import { ACCOUNT_ONLY, WHILE_FAULTY } from '../src/pane-settings.ts';
 import { readIndex } from '../src/pane-reading.ts';
-import { INDEXED_FILE, SETTINGS_FILE_MAX_BYTES, SWITCH_ENTRY, SWITCH_FILE, indexedPlace, indexedSetting, savedIndexedSetting, writeIndexedSetting } from '../src/settings.ts';
+import { INDEXED_FILE, SWITCH_ENTRY, SWITCH_FILE, indexedPlace, indexedSetting, savedIndexedSetting, writeIndexedSetting } from '../src/settings.ts';
 import { DEFAULT_SETTING, SETTINGS } from '../src/setting.ts';
 import { holdingBench, withScratch } from './support.ts';
 import { DAY, DOWN, ENTER, ESCAPE, INHERIT, NARROW, SAVE, SPACE, TAB, WIDE, corpusOf, ended, harness, listing } from './pane-support.mjs';
@@ -246,7 +245,6 @@ test('the account\'s file of the setting as a link: shown as the host\'s, closed
       h.keys(...tab.global, DOWN);
       assert.deepEqual(rows(h).indexed, { selected: true, box: '✎', name: 'Activity indexed', here: '·', effective, note: faulty ? 'settings file faulty' : '' }, String(content));
       assert.ok(below(h).includes(`Set by the host's configuration: ${INDEXED_FILE} is a symbolic link and is not written here.`), below(h));
-      assert.equal(below(h).includes('saving a value here replaces it'), false);
       assert.equal(below(h).startsWith(`${INDEXED_FILE} is faulty (`), faulty);
       h.keys(ENTER, INHERIT, 'e', SAVE);
       assert.equal(h.selections.length, 0, 'the value list is not opened');
@@ -276,7 +274,7 @@ test('the account\'s file of the setting in another form: the reader\'s reason i
       const { showing } = await h.settings();
       h.keys(...tab.global, DOWN);
       assert.deepEqual(rows(h).indexed, { selected: true, box: '✎', name: 'Activity indexed', here: 'inherit', effective: 'main sessions · default', note: 'settings file faulty' }, content);
-      assert.ok(below(h).startsWith(`${INDEXED_FILE} is faulty (${read.reason}): the tool and the worker stay as they are; saving a value here replaces it. The conversation of every session`), below(h));
+      assert.ok(below(h).startsWith(`${INDEXED_FILE} is faulty (${read.reason}). ${WHILE_FAULTY} The conversation of every session`), below(h));
       // Nothing to take back, and nothing to save: the file is as it was.
       h.keys(INHERIT, SAVE);
       assert.equal(rows(h).indexed.here, 'inherit');
@@ -321,51 +319,6 @@ test('a save that is refused says so, changes nothing, and the session is still 
   });
 });
 
-test('a settings file that cannot be read in a bounded step (a pipe, an overlong file) is refused at once: no pane waits for it', async () => {
-  await withScratch(async (scratch) => {
-    // A pipe without a writer holds a plain read for ever: the readers are first run in a process of their own,
-    // which is killed where they do not return.
-    const piped = join(scratch, 'piped');
-    mkdirSync(piped);
-    for (const name of [INDEXED_FILE, SWITCH_FILE]) execFileSync('mkfifo', [join(piped, name)]);
-    const script = `
-      import { indexedPlace, sessionIndexSwitch } from ${JSON.stringify(new URL('../src/settings.ts', import.meta.url).href)};
-      const header = { type: 'session', id: 'fixture' };
-      const context = { cwd: ${JSON.stringify(piped)}, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'fixture', getHeader: () => header, getEntries: () => [], getEntryCount: () => 0 } };
-      let switched;
-      try { sessionIndexSwitch({ appendEntry() {} }, ${JSON.stringify(piped)}).read(context); switched = 'read'; } catch (error) { switched = error.message; }
-      console.log(JSON.stringify({ place: indexedPlace(${JSON.stringify(piped)}), switched }));`;
-    const run = await new Promise(done => execFile(process.execPath, ['--input-type=module', '-e', script], { timeout: 30_000, killSignal: 'SIGKILL' }, (error, stdout) => done({ error, stdout })));
-    assert.equal(run.error, null, 'the readers returned');
-    assert.deepEqual(JSON.parse(run.stdout), { place: { read: { kind: 'faulty', reason: `${join(piped, INDEXED_FILE)} is not a regular file` }, link: false }, switched: `${join(piped, SWITCH_FILE)} is not a regular file` });
-
-    // The panes over such files, and over files that are too long to be a setting.
-    const { h, indexedFile, switchFile, agentDir } = fixture(scratch);
-    execFileSync('mkfifo', [indexedFile]);
-    const { showing } = await h.settings();
-    h.keys(...tab.global, DOWN);
-    assert.deepEqual(rows(h).indexed, { selected: true, box: '✎', name: 'Activity indexed', here: 'inherit', effective: 'main sessions · default', note: 'settings file faulty' });
-    assert.ok(below(h).startsWith(`${INDEXED_FILE} is faulty (${indexedFile} is not a regular file): the tool and the worker stay as they are; saving a value here replaces it. `), below(h));
-    await h.close(showing);
-    await h.status();
-    rmSync(indexedFile);
-    writeFileSync(indexedFile, `{"version":1,"indexed":"everything"${' '.repeat(SETTINGS_FILE_MAX_BYTES)}}`);
-    assert.deepEqual(indexedPlace(agentDir).read, { kind: 'faulty', reason: `${indexedFile} is longer than ${SETTINGS_FILE_MAX_BYTES} bytes` });
-    writeFileSync(indexedFile, `{"version":1,"indexed":"everything"${' '.repeat(SETTINGS_FILE_MAX_BYTES - 40)}}`);
-    assert.deepEqual(indexedPlace(agentDir).read, { kind: 'set', value: EVERY }, 'a file of the bound\'s length is read');
-    for (const make of [() => execFileSync('mkfifo', [switchFile]), () => writeFileSync(switchFile, `{"version":2${' '.repeat(SETTINGS_FILE_MAX_BYTES)}}`)]) {
-      make();
-      for (const args of ['', 'settings']) {
-        await ended(h.command(args), 'the command ends');
-        assert.equal(h.notices.at(-1).level, 'error');
-        assert.match(h.notices.at(-1).message, /^Session index: .*session-index\.json is (not a regular file|longer than 65536 bytes)$/);
-      }
-      rmSync(switchFile);
-    }
-    assert.equal(h.state.reconciled, 0);
-  });
-});
-
 test('the setting changed from outside while the pane\'s reading of the index ran: the row shows the file\'s value and no count of another value\'s activity', async () => {
   await withScratch(async (scratch) => {
     const { corpus, files } = corpusOf(scratch, 2, 2, 10);
@@ -402,6 +355,23 @@ test('the setting changed from outside while the pane\'s reading of the index ra
       h.keys(DOWN);
       assert.deepEqual(rows(h).indexed.note, `activity to add: ${files.length} session files`);
       assert.ok(below(h).startsWith(`The activity of ${files.length} session files is still to be indexed. The conversation of every session`), below(h));
+      // A choice staged on the global tab: the row shows `main sessions`, for which nothing was read, and says
+      // nothing of what is left. The other tabs show the saved value, with what is left under it.
+      h.keys(...tab.global);
+      assert.deepEqual(rows(h).indexed.note, `activity to add: ${files.length} session files`);
+      h.state.choose = 0;
+      await h.act(ENTER);
+      assert.deepEqual(rows(h).indexed, { selected: true, box: '✎', name: 'Activity indexed', here: 'main sessions •', effective: 'main sessions · global', note: '' });
+      assert.equal(below(h).includes('still to be'), false, below(h));
+      assert.ok(below(h).startsWith('The conversation of every session is always indexed.'));
+      h.keys(TAB);
+      assert.deepEqual(rows(h).indexed, { selected: true, box: '✎', name: 'Activity indexed', here: '·', effective: 'every session · global', note: `activity to add: ${files.length} session files` });
+      assert.ok(below(h).startsWith(`The activity of ${files.length} session files is still to be indexed. `));
+      // Taken back to the value that was read for, the staged row says again what is left.
+      h.keys(TAB, TAB);
+      h.state.choose = 1;
+      await h.act(ENTER);
+      assert.deepEqual(rows(h).indexed.note, `activity to add: ${files.length} session files`);
       await h.close(second.showing);
     } finally {
       made.close();
@@ -415,7 +385,9 @@ test('a faulty file of the setting, outside the terminal interface and on the sw
     writeFileSync(indexedFile, '{ not JSON');
     const reason = indexedPlace(h.agentDir).read.reason;
     assert.match(reason, /^Invalid session index setting in .*session-index-activity\.json: SyntaxError: /);
-    const fault = `${INDEXED_FILE} is faulty (${reason}): the tool and the worker stay as they are; saving a value here replaces it.`;
+    assert.equal(WHILE_FAULTY, 'While the file of Activity indexed is faulty, a session whose switch is on keeps its tool and its worker as they are ' +
+      'until the file is repaired or a value is saved; switching off is carried out at once.');
+    const fault = `${INDEXED_FILE} is faulty (${reason}). ${WHILE_FAULTY}`;
     for (const context of [{ ...h.ctx, mode: 'print', hasUI: false }, { ...h.ctx, mode: 'rpc', hasUI: true }]) {
       await h.command('settings', context);
       const said = context.hasUI ? h.notices.at(-1).message : h.written.at(-1).trimEnd();
@@ -427,7 +399,7 @@ test('a faulty file of the setting, outside the terminal interface and on the sw
     }
     // In the pane, the switch's row does not say that a saved change applies at once.
     const { showing } = await h.settings();
-    assert.ok(below(h).includes(`Nothing leaves the host. While ${INDEXED_FILE} is faulty, a session that has the switch on does not follow a saved change. Applies to this session only.`), below(h));
+    assert.ok(below(h).includes(`Nothing leaves the host. ${WHILE_FAULTY} Applies to this session only.`), below(h));
     assert.equal(below(h).includes('applies to this session at once'), false);
     h.keys(DOWN);
     assert.ok(below(h).startsWith(fault));

@@ -33,7 +33,7 @@ tool is withdrawn with the session. A worker that ended by itself is started aga
 read, three times a session at most (`WORKER_RESTARTS`): a worker ends by itself where it cannot work (a root
 that is refused, a catalogue of another form), and would again. What it said is shown as a warning where the
 session has a user interface, and the tool's answer says why it has none. Settings that cannot be read (a file
-that is no JSON, is no regular file or is longer than 64 KiB) leave the tool and the worker as they are.
+that is no JSON) leave the tool and the worker as they are.
 
 **Subagents.** The extension is not loaded in a subagent's worker: that process loads no extension at all
 (`noExtensions: true` in `../ponygirls-subagents/src/worker.ts`), so it has no `session_recall` of its own; its
@@ -54,10 +54,6 @@ Nothing of the panes runs before a command or the overview asks, and nothing sta
 closed: the end of the session and a new session close an open pane, and are listened for only while one is open.
 
 **How a pane reads.** The session's own process reads the two settings (small files, and the session's entries).
-A settings file is read in one bounded step, here and wherever a session reads its settings: a path that is no
-regular file (a pipe would hold a read for ever) and a file longer than 64 KiB (`SETTINGS_FILE_MAX_BYTES`) are
-refused as faulty, and nothing of them is read. For the two files of the switch that is a check before the
-shared reader reads the path, which is not one step with it.
 The catalogue and the sizes of the index's files are read in a process of its own, as a question of the tool is
 (`inProcess` in `src/asking.ts`, with `src/pane-thread.ts`), under a bound of 2 s (`PANE_READ_BOUND_MILLISECONDS`):
 on the trial's host a catalogue of 13,403 session files took 227 ms to read inside one process (350 ms at the
@@ -90,8 +86,9 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
   however old (its age is said), until a worker takes the lease.
 - `State`: the switch as the session's entry, the project's file and the account's file say now, with the scope
   that decides; then whether this session is offered the tool. A session follows the files at the end of its
-  next turn: until then the fact says so. While the setting's file is faulty a session does not follow (it
-  cannot read its settings), and the fact says that instead.
+  next turn: until then the fact says so. While the file of `Activity indexed` is faulty, a session whose
+  switch is on keeps its tool and its worker as they are until the file is repaired or a value is saved;
+  switching off is carried out at once. The fact says the first of these where the session has no tool.
 - `Indexes`: what the account has the index hold. Where the worker last began a pass under another value, that
   is said: the holder of the lease may be another session's worker, which follows at the end of that session's
   next turn. Where the setting's file is faulty, its fault, and the value that this session last gave its worker.
@@ -105,8 +102,8 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
 - `Worker`: whose worker holds the lease (this session's, by its process id, or another session's), or that
   nobody does, or that the lease was not renewed for 30 s; what the holder was doing at its last renewal, and
   when that was. `idle` is the worker's `waiting`. `first build` stands exactly while no pass has begun or no
-  file was ever read as far as its last whole line, `indexing` afterwards, both with the count of files read
-  that far once: the catalogue records the setting when a pass begins and nothing when one ends.
+  file was settled yet, `indexing` afterwards: the catalogue records the setting when a pass begins and nothing
+  when one ends. The fact has no count of its own: `Indexed` carries the numbers.
 - `Index`: the directory, and the sizes of the files under it added up.
 
 **The settings pane** is the shared pane of three scopes (`ScopedSettingsView`).
@@ -116,15 +113,17 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
   project that Pi does not trust the project tab is closed and the project's file is not opened. Where the
   switch cannot be read (a file that is no JSON or of another form, a trusted project's file that is a link),
   neither pane opens, and the command says the reader's reason. The row's description says that a saved change
-  applies to this session at once, or, while the setting's file is faulty, that a session does not follow.
+  applies to this session at once, or, while the setting's file is faulty, the sentence above on what a session
+  then keeps.
 - `Activity indexed` is the account's setting, a row that is closed on the tabs session and project. Enter opens
   Pi's selection dialog with the three values. A save writes `session-index-activity.json`; taking the value
   back removes the file. A file that is a symbolic link is the host's: its value is shown as managed, the row
   is closed on the global tab too, and nothing writes it. A file that cannot be read or is of another form is
   shown with the reader's reason, in the pane and in the text outside the terminal interface, and stays as it
   is until a value is chosen and saved, which replaces it. The row's note and description give what is left of
-  a change as `progress` has it for the value the row shows; where the file was changed from outside after the
-  index was read, the counts of another value's activity are left out.
+  a change as `progress` has it, and only where the value the row shows, a choice staged on the selected tab
+  included, is the value the index was read for: after a change of the file from outside, and for a staged
+  choice, they say nothing of what is left.
 - **The figures of the value list are counted on the host.** Each value shows the text it indexes of what the
   worker has seen: the conversation of every session for `none`, with the activity of the main sessions for
   `main sessions`, with all activity for `every session` (`textSeen('main')` and `textSeen('subagent')`, which
@@ -539,9 +538,9 @@ failure, a worker that ended), each figure against a count of the test's files b
 before any catalogue (also beside a catalogue's file without a table) the agent directory is the same before
 and after both panes; a file whose last line is not finished; a reading that is late, fails or is given up, and
 that its process is gone; the settings pane's rows, every scope's save and taking back, an untrusted project,
-links, files of another form, a pipe and an overlong file at a setting's path, a change from outside while
-the index is read, a refused save and the value list (`tests/pane-settings.test.mjs`); in real sessions of Pi,
-that a saved change is carried out without a turn, that the tool is declared to the model as before the panes,
-and both commands in print runs of Pi's own program
+links, files of another form, a change from outside while the index is read and a staged choice, a refused
+save and the value list (`tests/pane-settings.test.mjs`); in real sessions of Pi, that a saved change is carried
+out without a turn, also the switching off while the setting's file is faulty, that the tool is declared to
+the model as before the panes, and both commands in print runs of Pi's own program
 (`tests/pane-session.test.mjs`). The panes on a host's real session files, numbers only:
 `docs/drafts/20261206-1300-recall-and-session-index-panes/session-index-trial.mjs`.

@@ -43,11 +43,9 @@ nothing waiting, the worker `waiting` with its lease renewed 0.7 s before the re
 
 The catalogue that units X2 and X3 built holds less than the mockup assumed; the coordinator confirmed each.
 
-1. **`first build`** stands exactly while no pass has begun or no file was ever read as far as its last whole
-   line, then `indexing`, both with the count of files `read once to the last whole line`. The catalogue
-   records the setting when a pass begins and nothing when one ends, so "before any pass has ended" cannot be
-   read; and a file whose last line is not finished has bytes that wait, so it is not said to be read to its
-   end.
+1. **`first build`** stands exactly while no pass has begun or no file was settled yet, then `indexing`. The
+   catalogue records the setting when a pass begins and nothing when one ends, so "before any pass has ended"
+   cannot be read. The Worker fact has no count of its own: `Indexed` carries the numbers.
 2. **`Error`** reads `failed 4m ago: <reason>`, not `indexing stopped …`: the catalogue keeps its last failure
    only, never clears it, and records one for a single file too, after which the worker goes on. It is shown
    while nobody holds the lease or it is not older than the present holder's taking of the lease. A second
@@ -76,8 +74,10 @@ The catalogue that units X2 and X3 built holds less than the mockup assumed; the
    a process of their own, under a bound of 2 s.
 10. **The description of `Activity indexed`** does not say what answers say meanwhile: the tool answers under
     the value that its session last read, which need not be the one the pane shows. It says what is left
-    (`The activity of N session files is still to be removed.`).
-11. **`State` with a faulty file of the setting** reads `session_recall is not offered: this session does not
-    follow the switch while session-index-activity.json is faulty`, and the switch's description then says
-    that a session does not follow a saved change: a session that cannot read both settings leaves its tool
-    and its worker as they are.
+    (`The activity of N session files is still to be removed.`), and only where the value the row shows, a
+    staged choice included, is the value the index was read for.
+11. **A faulty file of the setting.** The descriptions of both rows say: `While the file of Activity indexed is
+    faulty, a session whose switch is on keeps its tool and its worker as they are until the file is repaired
+    or a value is saved; switching off is carried out at once.` `State` of a session that has no tool then
+    reads `session_recall is not offered: while session-index-activity.json is faulty this session keeps its
+    tool and its worker as they are`.
