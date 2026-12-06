@@ -285,7 +285,8 @@ object IndexCheckpoints {
       def named: Option[PublishedDecisions.Stored] = PublishedDecisions.decision(row.getObject("source_job",classOf[UUID]),row.getObject("source_run",classOf[UUID]),row.getString("source_stage"),
         row.getInt("source_window"),row.getInt("source_part"),row.getString("named_input"))
       Check(Option(row.getString("output_hash")).contains(row.getString("accepted")) &&
-        PublishedDecisions.names(key,Option(row.getString("content_hash")),PublishedDecisions.secondSpace(c,claim.profile),named.exists(PublishedDecisions.verified(c,claim,_,key.input))),
+        PublishedDecisions.names(key,Option(row.getString("content_hash")),PublishedDecisions.secondSpace(c,claim.profile),
+          named.exists(PublishedDecisions.verified(PublishedDecisions.asking(c),claim.sessionId,claim.profile,PublishedDecisions.noCandidates,_,key.input))),
         "internal","checkpoint reference does not name its accepted output")
       verified(row)
     }
@@ -353,7 +354,7 @@ object IndexCheckpoints {
     * `windowWork` would not write in the same state. Where one is registered the read is that module's. */
   private[chronicle] def decision(c: Connection,claim: Claim,key: CheckpointKey,published: Boolean): WindowDecision = {
     Check(key.stage==IndexingStage.Annotation && key.part==0,"internal","a window's decision is read by a decision's key")
-    if(PublishedDecisions.secondSpace(c,claim.profile)) PublishedDecisions.read(c,claim,key,published)
+    if(PublishedDecisions.secondSpace(c,claim.profile)) PublishedDecisions.read(c,claim,key,published,PublishedDecisions.noCandidates)
     else read(c,claim,key).map(WindowDecision.Accepted(_)).orElse(reuse(c,claim,key).map(WindowDecision.Reused(_))).getOrElse(WindowDecision.Undecided)
   }
   /** A corrupt part is a fault, never discarded with the rest. */

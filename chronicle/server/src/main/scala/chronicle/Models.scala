@@ -484,7 +484,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
       def hasNext: Boolean = next.nonEmpty
       def step(): (Int,ProblemPassages.Window,ProblemPassages.Delta) = {
         val value=next.get
-        val input=Json.arr(value.sourceJson,state.carry.map(ProblemPassages.carryJson).getOrElse(Json.Null))
+        val input=ProblemPassages.input(value,state.carry)
         val decision=ProblemPassages.decode(value,state.carry.nonEmpty,accepted(IndexCheckpoints.annotation(claim,index,input)))
         val delta=ProblemPassages.accept(state,value,decision)
         val result=(index,value,delta)
@@ -641,7 +641,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
           } else logger.info(s"windows accepted jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total reusedDecisions=$decisions")
         }
       case Some(window) =>
-        val input=Json.arr(window.sourceJson,state.carry.map(ProblemPassages.carryJson).getOrElse(Json.Null))
+        val input=ProblemPassages.input(window,state.carry)
         val key=IndexCheckpoints.annotation(claim,index,input)
         windows.decision(key,window,state,index,published.exists(_.covers(window))).flatMap { (value,attempt) =>
           IO(ProblemPassages.accept(state,window,value)).handleErrorWith(_ => IO.raiseError(DomainError("internal","invalid accepted annotation state"))).flatMap { delta =>
