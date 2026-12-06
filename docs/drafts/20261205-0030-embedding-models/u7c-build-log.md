@@ -504,8 +504,75 @@ The suite's own first run with the two cases passed.
 | `20261206T135722Z-s6-count-u7.log` | `EmbeddingChangeCountTest` 17, U7's twelve suites 163: 13 suites, 180 cases, none failed | 36.51 |
 | `20261206T140239Z-s6-fast.log` | `test-fast.sh`: 85 suites, none failed (a first try was not started: the load was 84.97) | 49.19 |
 
+## Slice S7: the command (CC.R1; CC.N2, CC.N11, CC.N15)
+
+### What was built, and where
+
+- `Main.scala:39-47`: the case `"count-embedding-change"::path::candidates`. In this order: the candidates are
+  judged in the stage `count-embedding-change` (`EmbeddingChangeCount.candidates`), the file is read in the stage
+  `config`, the identity is resolved by `identified` as `migrate` and `reseed-claim-order` resolve it, the archive
+  of a command is opened by `command` in the stage `database`, and the count runs in the stage
+  `count-embedding-change`, each line to standard output by `System.out.println`. The status is success where the
+  count answers that it is complete, and a failure otherwise. `:53`: the usage line names the command.
+- `PostgresLifecycle.scala:352`, `:358`: `Command` has `count`, the count on the command's pool for the candidates
+  that it is given, with the reader that holds what it read for its unit (`EmbeddingChangeCount.once`).
+- `EmbeddingChangeCount.candidates` (`:269`): each a profile id of 64 lower-case hexadecimal digits, none twice;
+  `invalid` otherwise. `listed` (`:98-103`): before anything of the archive is read, the list's unit refuses
+  `migration-required` where the ledger of migrations has no row 33, with the reseed's two statements and its
+  message (`ClaimOrderSeed.scala:28-30`), and without its start lock.
+- The suite: CC.N2, CC.N11, CC.N15, by `Main.run` in process (`IdentityCases.command`, as the suites of `migrate`
+  and of the reseed run a command).
+
+### The changed lines of `Main.scala` and `PostgresLifecycle.scala` (the coordinator's notices of 2026-12-06)
+
+`Main.scala`: nine lines added (the case) and the usage line changed; `identified`, `command`, `start`, `reseed`
+and the failure's line are as they were. `PostgresLifecycle.scala`: the constructor of `Command` and its one call
+changed, two lines of its comment added. **The command opens no runtime of its own:** it goes through
+`identified` and `command` as `reseed-claim-order` does, so the sessions of the database that it opens are that
+command's (the wait's probe; for a declared block the identity stage's read of the saved adoption, which today is
+on a pool of its own, `EmbeddingIdentity.scala:54-57`; the command's pool), and the count's units run on the
+command's pool alone. When the correction of the start's read is on `main`, the case's two calls follow what it
+left (ruling of 2026-12-06).
+
+### What differs from the plan, and from the specification's letter
+
+- **The candidates are judged before the configuration is read**, which is before the database is read (CC.R1): a
+  refusal needs no file. CC.N15 gives a file whose database does not answer.
+- **An incomplete count's status is a failure without the line of a failed command.** CC.R13 says of it only the
+  last line and the status; the line of a failed command (`Main.scala:67-71`) is of a command that ended by a
+  failure, and an incomplete count ended by its last line.
+- **The floor of migration 033 is the list's unit's second and third statement**, after the unit's own check, and
+  before the observer's first moment: a refused count has begun one unit and no other (CC.N11: "no unit after the
+  check").
+- **CC.N11 drops and restores.** The two tables of migration 040 and its row of the ledger are dropped by SQL; the
+  case puts them back, whatever it found, by the migration's own file, which is idempotent, and row 33 by an insert.
+- **CC.N2's "each unit reported read-only at repeatable read"** is read by the walk's observer in a second count
+  of the same archive by the function, since a command has no observer; the ten tables are compared again after it.
+
+### What failed first
+
+| | The mutation as made | Cases failed | Log |
+|---|---|---|---|
+| X1 | the walk inserts a reference for each decision that it takes | CC.N2 and every case with a verified window (PostgreSQL refuses the write, `25006`, and the count ends by it) | `20261206T141157Z-mut-X1.log` |
+| X19 | the count records the resolution's adoption before its list | CC.N2, CC.N11 | `20261206T141245Z-mut-X19.log` |
+| X22 | the count registers the catalog's profile before its list | CC.N2 | `20261206T141506Z-mut-X22.log` |
+
+The suite's own first run with the three cases passed.
+
+### What the next slice must know
+
+- The command is not yet in a native executable that was run: that is S9's and S10's, on the coordinator's word.
+- `chronicle/docs/operations.md` does not name the command yet (S10, after the merge of `main`).
+
+### Runs
+
+| Log | Result | Load before |
+|---|---|---|
+| `20261206T140909Z-s7-count.log` | the suite, 20 cases, none failed | 50.53 |
+| `20261206T141647Z-s7-around.log` | `EmbeddingChangeCountTest` 20, `EmbeddingIdentityStartTest` 15, `StartFailureLineTest` 2, `ClaimOrderMigrationTest` 6, `ArchiveLifecyclePostgresTest` 11, the three pins' suites 65: 8 suites, 119 cases, none failed | 40.91 |
+| `20261206T142032Z-s7-fast.log` | `test-fast.sh`: 85 suites, none failed | 25.87 |
+
 ## Where the build stands (kept current at every commit)
 
-- Committed and run: S0 to S6. **S7 (the command) is in hand:** `Main`'s case, `PostgresLifecycle.Command.count`, the candidates' judgment, the floor of migration 033 and the three cases (CC.N2, CC.N11, CC.N15) are committed as work in progress and pass (`EmbeddingChangeCountTest`, 20 cases); its mutations (X1, X19, X22), the suites around `Main`, `test-fast.sh` and its section of this log are still to do.
-- S8 is in progress, committed apart (`7bd1a6a6a`): the script and the pinned vector, run by hand only; its suite is a draft outside the tree (`.local/embedding-models-20261205/evidence/U7c-build/drafts/EmbeddingProfileIdsTest.scala.draft`), and the script's line in `nix/pkg/chronicle/source.nix` and the suite's in `fast-suites.txt` are not written.
+- Committed and run: S0 to S7. **S8 (the script of the profile ids and its suite) is next.** The script and the pinned vector are committed (`7bd1a6a6a`), run by hand only; its suite is a draft outside the tree (`.local/embedding-models-20261205/evidence/U7c-build/drafts/EmbeddingProfileIdsTest.scala.draft`), and the script's line in `nix/pkg/chronicle/source.nix` and the suite's in `fast-suites.txt` are not written.
 - Then: the line for the word for S9 (the measurement and the native build), the merge of `main` before the texts (D8), S10. This unit's cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it).
