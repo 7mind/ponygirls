@@ -110,14 +110,20 @@ function planFor(source: RecallSource, query: RecallQuery, tools: ToolsNow): Una
   return { kind: 'planned', query: asked, modeChosen: query.mode !== null, tool: plan.call.tool, args: plan.call.args, searched: plan.searched };
 }
 
+function callBoundReason(bounds: RecallBounds): string {
+  return `no answer within the ${bounds.callMs} ms of the whole call`;
+}
+
 /**
- * One source's call: it ends with the tool's outcome, at the source's bound, or when `ended` is aborted with its
- * reason, whichever is first. The nested call is ended whenever the source is given up.
+ * One source's call, in a call of `recall` that began at `started`: it ends with the tool's outcome, at the source's
+ * bound, or when `ended` is aborted with its reason, whichever is first. An outcome that comes at or after a bound is
+ * a timeout though the timer of that bound has not run yet: the event loop may have been held. No nested call is made
+ * once `ended` is aborted, and the one that is out is ended whenever the source is given up.
  */
-function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: RecallTimers, bounds: RecallBounds, ended: AbortSignal): Promise<SourceResult> {
-  const started = timers.now();
+function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: RecallTimers, bounds: RecallBounds, started: number, ended: AbortSignal): Promise<SourceResult> {
   const nested = new AbortController();
   const own = source.place === 'local' ? bounds.localSourceMs : bounds.remoteSourceMs;
+  const ownReason = `no answer within its ${own} ms`;
   return new Promise(resolve => {
     let settled = false;
     const settle = (outcome: AskedOutcome) => {
@@ -130,18 +136,25 @@ function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: Rec
     };
     const failed = (reason: string) => settle({ status: 'failed', reason: beginning(reason, REASON_MAX_CHARS) });
     const givenUp = (reason: string) => { settle({ status: 'timed-out', reason }); nested.abort(); };
-    const cancelOwn = timers.after(own, () => givenUp(`no answer within its ${own} ms`));
+    /** Whether a bound has passed; then the source is given up for the bound that came first. */
+    const overdue = (): boolean => {
+      if (timers.now() - started < Math.min(own, bounds.callMs)) return false;
+      givenUp(own <= bounds.callMs ? ownReason : callBoundReason(bounds));
+      return true;
+    };
+    const cancelOwn = timers.after(own, () => givenUp(ownReason));
     const atEnd = () => givenUp(String(ended.reason));
+    if (ended.aborted) { atEnd(); return; }
     ended.addEventListener('abort', atEnd, { once: true });
     (async () => host.execute(planned.tool, planned.args, nested.signal))().then(outcome => {
-      if (settled) return;
+      if (settled || overdue()) return;
       const reading = source.read(outcome, planned.query);
       if (reading.kind === 'failed') failed(reading.reason);
       else if (reading.kind === 'unreadable') failed(`its answer could not be read; it begins: ${beginning(outcome.text, UNREADABLE_BEGINNING_CHARS)}`);
       else if (reading.hits.length === 0) settle({ status: 'empty', partial: reading.partial });
       // A source that returns more than was asked for is cut to what was asked.
       else settle({ status: 'answered', hits: reading.hits.slice(0, planned.query.limit), total: reading.total, partial: reading.partial });
-    }).catch((error: unknown) => failed(error instanceof Error ? error.message : String(error)));
+    }).catch((error: unknown) => { if (!settled && !overdue()) failed(error instanceof Error ? error.message : String(error)); });
   });
 }
 
@@ -158,7 +171,8 @@ export async function recall(sources: readonly RecallSource[], query: RecallQuer
   const plans = named.map(source => ({ source, plan: planFor(source, query, tools) }));
   // Aborted with the reason that the sources still out are given up for: the call's own bound, or the caller's signal.
   const ended = new AbortController();
-  const cancelBound = timers.after(bounds.callMs, () => ended.abort(`no answer within the ${bounds.callMs} ms of the whole call`));
+  const started = timers.now();
+  const cancelBound = timers.after(bounds.callMs, () => ended.abort(callBoundReason(bounds)));
   let onCancel = () => {};
   const cancelled = new Promise<never>((_resolve, reject) => {
     onCancel = () => { ended.abort(CANCELLED); reject(new Error(CANCELLED)); };
@@ -167,7 +181,7 @@ export async function recall(sources: readonly RecallSource[], query: RecallQuer
   try {
     return await Promise.race([cancelled, Promise.all(plans.map(({ source, plan }): Promise<SourceResult> => plan.kind === 'unasked'
       ? Promise.resolve({ id: source.id, title: source.title, status: plan.status, reason: plan.reason })
-      : ask(source, plan, host, timers, bounds, ended.signal)))]);
+      : ask(source, plan, host, timers, bounds, started, ended.signal)))]);
   } finally {
     cancelBound();
     signal.removeEventListener('abort', onCancel);

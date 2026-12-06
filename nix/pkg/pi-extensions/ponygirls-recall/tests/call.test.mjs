@@ -152,6 +152,44 @@ test('a source that answers one millisecond before its bound is kept', async () 
   assert.equal(timers.waiting(), 0);
 });
 
+test('an answer that comes after a bound is a timeout, also where the timer of the bound has not run yet', async () => {
+  // The event loop was held past the bound, as by a source that blocks it: the clock is beyond the bound, the timer
+  // has not been delivered, and the late answer is the first thing that runs.
+  for (const [bounds, late, reason] of [
+    [DEFAULT_BOUNDS, LOCAL_SOURCE_BOUND_MS + 100, `no answer within its ${LOCAL_SOURCE_BOUND_MS} ms`],
+    [DEFAULT_BOUNDS, LOCAL_SOURCE_BOUND_MS, `no answer within its ${LOCAL_SOURCE_BOUND_MS} ms`],
+    [{ localSourceMs: 900, remoteSourceMs: 900, callMs: 400 }, 450, 'no answer within the 400 ms of the whole call'],
+  ]) {
+    for (const answer of [hitsOf('slow', 1), { text: 'a late refusal', isError: true }]) {
+      const timers = manualTimers();
+      const slow = held(answer);
+      const host = scriptedHost({ quick_tool: answering('quick'), slow_tool: slow });
+      const call = recall([scriptedSource('quick'), scriptedSource('slow')], plainQuery(), host, timers, bounds, NEVER);
+      await settled();
+      timers.time = late;
+      slow.release();
+      const results = await finished(call);
+      assert.deepEqual(statuses(results), { quick: 'answered', slow: 'timed-out' }, `${late} ms`);
+      assert.deepEqual([results[1].reason, results[1].durationMs, slow.signal.aborted], [reason, late, true]);
+      assert.equal(results[0].hits.length, 2, 'the hits of the source that answered in time are kept');
+      assert.equal(timers.waiting(), 0);
+    }
+  }
+});
+
+test("a caller's signal that ends the call while the sources are being called leaves the rest uncalled", async () => {
+  const timers = manualTimers();
+  const caller = new AbortController();
+  // The first source's call ends the caller's signal before it returns, as a handler of its start can in pi.
+  const first = { signal: null, answer: (_args, signal) => { first.signal = signal; caller.abort(); return new Promise(() => {}); } };
+  const host = scriptedHost({ a_tool: first, b_tool: held(hitsOf('b', 1)), c_tool: held(hitsOf('c', 1)) });
+  const call = recall(['a', 'b', 'c'].map(id => scriptedSource(id)), plainQuery(), host, timers, DEFAULT_BOUNDS, caller.signal);
+  await assert.rejects(finished(call), /^Error: recall was cancelled$/);
+  assert.equal(first.signal.aborted, true, 'the nested call that was out is ended');
+  assert.deepEqual(host.calls.map(each => each.tool), ['a_tool'], 'no source is called after the signal');
+  assert.equal(timers.waiting(), 0, 'no timer is left behind');
+});
+
 test("the call's own bound ends every source that is still out, at that bound and not before", async () => {
   const timers = manualTimers();
   // A call whose bound is shorter than a source's: the defaults never meet this way, the mechanism is the same.
