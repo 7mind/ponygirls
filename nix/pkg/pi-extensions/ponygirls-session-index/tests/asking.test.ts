@@ -2,7 +2,7 @@
 // takes longer than the bound is ended and answered as such, with all that it started, and the thread that asked
 // is not held meanwhile.
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
+import { fork, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
@@ -197,6 +197,9 @@ function endAll(pids: readonly number[]): void {
 const GONE_AFTER_THE_ASKER_MILLISECONDS = OWN_END_GRACE_MILLISECONDS / 2;
 const READER_GONE_MILLISECONDS = 2_000;
 const STARTED_GONE_MILLISECONDS = 1_000;
+/** How often a test looks whether a process is there, and by how much an ordinary timer may be early. */
+const LOOK_MILLISECONDS = 10;
+const TIMER_TOLERANCE_MILLISECONDS = 5;
 /** The numbers in a file that a process of the test wrote, once it has written them all. */
 function numbersIn(path: string, count: number): number[] | null {
   if (!existsSync(path)) return null;
@@ -289,38 +292,57 @@ test('the question\'s process ends itself, at its own bound and when the process
   await withScratch(async (scratch) => {
     const asked = { root: join(scratch, 'index'), question: LIST, projectOf: null, checkUntil: Date.now() + 60_000 };
     const QUESTION_PROCESS = fileURLToPath(new URL('../src/question-process.ts', import.meta.url));
-    const start = () => fork(QUESTION_PROCESS, [], { detached: true, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-    const ended = (child: ReturnType<typeof start>) => new Promise<string | null>((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
-    // Nobody ends it: the slow thread would answer after three seconds.
-    const bounded = start();
-    const began = performance.now();
-    bounded.send({ asked, thread: SLOW_THREAD.href, bound: SHORT_BOUND_MILLISECONDS, heapMegabytes: 64 });
-    assert.equal(await ended(bounded), 'SIGKILL');
-    assert.ok(performance.now() - began < 2_500);
-    // The channel to the process that asked closes, as it does when that process ends.
-    const orphan = start();
-    orphan.send({ asked, thread: SLOW_THREAD.href, bound: 60_000, heapMegabytes: 64 });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const left = performance.now();
-    orphan.disconnect();
-    assert.equal(await ended(orphan), 'SIGKILL');
-    assert.ok(performance.now() - left < 2_000);
+    // Every process of the test is known from the moment it is started: whatever the test then waits for in
+    // vain, its end leaves no process, none of a process's group, and no open channel.
+    const forked: ChildProcess[] = [];
     const started: number[] = [];
+    const forkQuestion = (execArgv: string[], env: NodeJS.ProcessEnv | undefined): ChildProcess => {
+      const child = fork(QUESTION_PROCESS, [], { detached: true, execArgv, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], ...(env === undefined ? {} : { env }) });
+      forked.push(child);
+      return child;
+    };
+    const start = () => forkQuestion([], undefined);
+    /** How a process ended and when this test saw it end. */
+    const ended = (child: ChildProcess) => new Promise<{ signal: string | null; at: number }>((resolve) => child.once('exit', (_code, signal) => resolve({ signal, at: performance.now() })));
     try {
-      // At its own bound it takes with it what it started. The process that it started is there before it is given
-      // its question, and with the question its bound: so the bound comes with that process running, however long
-      // anything took. The thread never answers: nothing but the bound ends this one.
+      // Nobody ends it: the slow thread would answer after three seconds.
+      const bounded = start();
+      const began = performance.now();
+      bounded.send({ asked, thread: SLOW_THREAD.href, bound: SHORT_BOUND_MILLISECONDS, heapMegabytes: 64 });
+      assert.equal((await ended(bounded)).signal, 'SIGKILL');
+      assert.ok(performance.now() - began < 2_500);
+      // The channel to the process that asked closes, as it does when that process ends.
+      const orphan = start();
+      orphan.send({ asked, thread: SLOW_THREAD.href, bound: 60_000, heapMegabytes: 64 });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const left = performance.now();
+      orphan.disconnect();
+      assert.equal((await ended(orphan)).signal, 'SIGKILL');
+      assert.ok(performance.now() - left < 2_000);
+      // At its own bound, and not before, it ends and takes with it what it started. The process that it started is
+      // there before it is given its question, and with the question its bound: so the bound comes with that
+      // process running, however long anything took. The thread never answers: nothing but the bound ends this one.
       const tellStarted = join(scratch, 'started-before');
-      const withStarted = fork(QUESTION_PROCESS, [], { detached: true, execArgv: ['--import', new URL('./started-before.ts', import.meta.url).href], stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-        env: { PATH: process.env['PATH'], SESSION_INDEX_TEST_STARTED: tellStarted } });
+      const withStarted = forkQuestion(['--import', new URL('./started-before.ts', import.meta.url).href], { PATH: process.env['PATH'], SESSION_INDEX_TEST_STARTED: tellStarted });
       const atItsBound = ended(withStarted);
       await until('the question\'s process to have started a process', () => numbersIn(tellStarted, 2) !== null);
       const [itself, before] = numbersIn(tellStarted, 2) as [number, number];
       started.push(itself, before);
       assert.equal(itself, withStarted.pid);
       assert.ok(alive(before));
+      // The process's timer begins when it has the question, which is after the question was sent. So, by this
+      // test's own clock: whenever the test looks before the bound has passed since it sent, the process is there;
+      // and the test sees it end no earlier than the bound after it sent. Neither can fail because the host is
+      // slow: a late look says nothing, and a late end is still an end after the bound.
+      const sent = performance.now();
       withStarted.send({ asked, thread: new URL('./still-thread.ts', import.meta.url).href, bound: SHORT_BOUND_MILLISECONDS, heapMegabytes: 64 });
-      assert.equal(await within(atItsBound, 'the question\'s process to end at its own bound'), 'SIGKILL');
+      const looks: Array<{ at: number; there: boolean }> = [];
+      const looking = setInterval(() => { const there = alive(itself); looks.push({ at: performance.now() - sent, there }); }, LOOK_MILLISECONDS);
+      const end = await within(atItsBound, 'the question\'s process to end at its own bound').finally(() => clearInterval(looking));
+      assert.equal(end.signal, 'SIGKILL');
+      assert.ok(end.at - sent >= SHORT_BOUND_MILLISECONDS - TIMER_TOLERANCE_MILLISECONDS, `not before its bound: it ended ${end.at - sent} ms after its question was sent`);
+      // A look is stamped after it was taken: one stamped before the bound was taken before it.
+      assert.deepEqual(looks.filter((look) => look.at < SHORT_BOUND_MILLISECONDS - TIMER_TOLERANCE_MILLISECONDS && !look.there), [], 'it was there at every look before its bound');
       await until('the process that it had started to be gone', () => !alive(before), STARTED_GONE_MILLISECONDS);
 
       // And when its asker is gone it takes with it the Git that it started and that does not return. It is left
@@ -328,18 +350,22 @@ test('the question\'s process ends itself, at its own bound and when the process
       const [bin, told] = [join(scratch, 'bin'), join(scratch, 'git-started')];
       mkdirSync(bin);
       writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$$" > '${told}'\nexec sleep 600\n`, { mode: 0o755 });
-      const withGit = fork(QUESTION_PROCESS, [], { detached: true, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { PATH: `${bin}:${process.env['PATH']}` } });
+      const withGit = forkQuestion([], { PATH: `${bin}:${process.env['PATH']}` });
       const gone = ended(withGit);
-      if (withGit.pid !== undefined) started.push(withGit.pid);
       withGit.send({ asked: { ...asked, projectOf: scratch }, thread: QUESTION_THREAD.href, bound: HELD_BOUND_MILLISECONDS, heapMegabytes: 64 });
       await until('the question to have started Git', () => numbersIn(told, 1) !== null);
       const [git] = numbersIn(told, 1) as [number];
       started.push(git);
       assert.ok(alive(git));
       withGit.disconnect();
-      assert.equal(await within(gone, 'the question\'s process to end when it is left'), 'SIGKILL');
+      assert.equal((await within(gone, 'the question\'s process to end when it is left')).signal, 'SIGKILL');
       await until('Git to be gone', () => !alive(git), STARTED_GONE_MILLISECONDS);
     } finally {
+      for (const child of forked) {
+        if (child.connected) child.disconnect();
+        // Its group: the process leads one of its own.
+        if (child.pid !== undefined) endAll([-child.pid, child.pid]);
+      }
       endAll(started);
     }
   });
