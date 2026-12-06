@@ -558,7 +558,7 @@ the block.
 **The case**, `T/ModelMarksTest.scala`, "a call whose caller cancels it is a cancelled call…" (`:170-204`): the marks
 the embedder is given are the recorder's, of which a query's `queued` also completes a signal of the case; the
 case cancels the query when that signal has come, and sleeps for nothing (the file has no wait left, and no
-import of durations). Its two assertions are as they were.
+import of durations). Its assertions are as they were.
 
 **Failed first** (`C/c4-failfirst.log`): the case as it was, with its 200 ms, and the query's fiber delayed by
 500 ms before its marks are opened (one line by hand, a delay such as a scheduler can impose): 1 failed of 7, the
@@ -578,3 +578,28 @@ most the probe's 5 s); "`index`", which is the last reading under the adoption a
 with no fresh reading (the sentence of this log that said otherwise is replaced there); and "A token and a
 query", refused 400 before 403. The same section's sentences on `embedding.rebuilding` and on the tokens say what
 C2 and C5 changed.
+
+### What group 2 must take
+
+**Signatures that changed** (all in `S/`; nothing of `shared/`, no migration, no configuration):
+- `McpTestModel.complete(owner, request, tools, used)`: a fourth parameter, the ids of the tool calls of the run's
+  earlier rounds. `McpTestRuns` gives its own; any other caller of a model's client gives the ids it has, or
+  `Set.empty`. `McpToolModelCodec.fresh(reply, used)` is new.
+- `ModelCall` has a fifth mark, `refused(refusal)`: an implementation of the trait outside `ModelMarks` needs it
+  (the test tree's `ModelFixtures.unmarked` has it).
+- In the test tree: `ProviderStub.chatReply`; `ModelsMountCases.BrowserSocket`, `ModelsMountCases.mcpTest` and
+  `Minutes.readings`.
+
+**Behaviour that changed**, both in the answers of `/api/models/v1`:
+- `embedding.rebuilding` is absent while the process's identity is held: a summary has the hold
+  (`identity.state` `changed`) or the notice, not both (but in the moment the state changes: C2's limit). The page
+  needs no case of both.
+- In `history`, a reply of the MCP test's model that the run refuses for a tool call id of an earlier round is a
+  call under `failed`/`model-output`, without tokens; it was a completed call with its tokens. So "the tokens of an
+  answer that Chronicle refused are in no sum" (Q5) holds of every such answer, and the text needs no exception.
+
+**For the texts**: the three points of C1, in "What group 2 needs of group 1".
+
+**Unchanged**: the route's statuses and their table, every other member of the answers, the loop and what it
+writes, the store's statements (`IndexProfiles.archive`, `rebuilding`), `ModelMeasurements`, `ModelsTiming`, the
+mount, the migration, the log's lines.
