@@ -115,10 +115,10 @@ and the seconds of each part go to standard error. Third run, 17:31 UTC, 120 s (
 | Literal queries: the same | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 |
 | Hits compared; of them not asked of the tool | 10,405; 9,978 | 740; 200 | 522; 300 | 78; 0 | 46; 0 | 46; 0 |
 | Cases whose tool pages were not compared (journal changed) | 2 | 0 | 0 | 0 | 0 | 0 |
-| Words, first page, ms, median / longest: index | 103 / 1,696 | 43 / 58 | 8.5 / 33 | 0.8 / 1.6 | 0.4 / 0.5 | 0.6 / 1.1 |
-| The same: scan | 128 / 158 | 53 / 69 | 11 / 20 | 0.5 / 1.2 | 0.2 / 0.3 | 0.3 / 0.5 |
-| Literal, the same: index | 97 / 121 | 38 / 58 | 7.9 / 12 | 0.7 / 0.9 | 0.2 / 0.3 | 0.5 / 0.6 |
-| Claim hits whose `read` at `readOffset` begins with the claim | 181 of 181 | 235 of 235 | 137 of 137 | 71 of 71 | 26 of 26 | 41 of 41 |
+| Words, first page, median / longest, ms | 103 / 1,696 | 43 / 58 | 8.5 / 33 | 0.8 / 1.6 | 0.4 / 0.5 | 0.6 / 1.1 |
+| The same without the index | 128 / 158 | 53 / 69 | 11 / 20 | 0.5 / 1.2 | 0.2 / 0.3 | 0.3 / 0.5 |
+| Literal, through the index | 97 / 121 | 38 / 58 | 7.9 / 12 | 0.7 / 0.9 | 0.2 / 0.3 | 0.5 / 0.6 |
+| Claim hits that `read` shows at `readOffset`, of those asked | 181 / 181 | 235 / 235 | 137 / 137 | 71 / 71 | 26 / 26 | 41 / 41 |
 
 276 of 276 whole answers equal in all three runs; no call threw; `list` joined on every journal.
 
@@ -134,10 +134,11 @@ and the seconds of each part go to standard error. Third run, 17:31 UTC, 120 s (
 | 5 | 0.5 | 1 / 14 | 0 | 1 | 7 | 1 | 1 |
 | 6 | 0.2 | 2 / 5 | 0 | 1 | 8 | 1 | 1 |
 
-The finds by words are of two drawn words; the first finds fill the index (64 episodes a call: the first three finds of journals 1
-and 2 each put 64). Journal 1 needed 28 more finds and 5.4 s to hold every episode, the longest 263 ms; with a full
-index a find by two words took 134 ms and by a literal 114 ms. Nothing failed to end. The slow call is a find for
-one common word on journal 1: 0.84 to 1.0 s for 2,797 hits, and 1.7 s for the widest word that a replay drew.
+The finds by words are of two drawn words. The first finds fill the index, 64 episodes a call: the first three
+finds of journals 1 and 2 each put 64. Journal 1 needed 28 more finds and 5.4 s to hold every episode, the longest
+263 ms; with a full index a find by two words took 134 ms and by a literal 114 ms. Nothing failed to end. The slow
+call is a find for one common word on journal 1: 0.84 to 1.0 s for 2,797 hits, and 1.7 s for the widest word that
+a replay drew.
 
 **Where a find's time goes** (journal 1, a full index, a word with 2,797 hits, 837 ms): 665 ms in 28 calls of
 `SearchIndex.words`, 66 ms in 13,329 calls of `digestOf`, 19 ms in `JournalStore.latest`.
