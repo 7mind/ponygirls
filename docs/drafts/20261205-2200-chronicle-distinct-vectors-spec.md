@@ -899,7 +899,8 @@ stored 2-byte vectors and the query's vector as SV.R15 converts it. The benchmar
 their order for 40 more (`benchmark-index-prefix.md`, section 7). Five sentences of `CONTRACT.md` change (`:188`,
 `:190`, `:192` twice, `:342`; section 13).
 
-**P3. A purged session's last vectors: by the next pass, not at the purge's commit.** *Open.* Today a purge
+**P3. A purged session's last vectors: by the next pass, not at the purge's commit.** *Decided by the owner as
+recommended (Q481; section 17, A8).* Today a purge
 removes a session's vectors at its commit, with its rows. In a `text` space a vector belongs to an owner's text,
 and the vectors of the texts that only the purged session had are erased by the maintenance.
 
@@ -912,7 +913,8 @@ and the vectors of the texts that only the purged session had are erased by the 
 text that its owner already has is discarded. The question that Q469 answered had named about 15 % fewer
 characters embedded at a change as a benefit: **this unit does not give it** (section 11).
 
-**P5. The one-way step, and what guards it.** *Open.* Once a start has registered a `text` space, and so on a
+**P5. The one-way step, and what guards it.** *Decided by the owner: G2 (Q481; section 17, A6).* Once a start has
+registered a `text` space, and so on a
 new database from its first start, a release before this unit must not be started on the database. What it
 would do depends on its guards and on the state of the change (SV.R23's table, read and not yet observed): it
 is refused at its start (its index over the search rows invalid, at any size of the table, or missing on a table
@@ -929,7 +931,8 @@ start with this unit waits for open reads of three tables, up to its statement t
 Recommended: **G2**, if it can go into U7's release, which is not finished (SV.R23): it is the least that turns the
 silent case into a refusal. G1 where the owner wants the same for later steps too. Otherwise G0 with the backup.
 
-**P6. A return to a space registered before this unit.** *Open.* [U7] 7.2 lets an operator return the service to
+**P6. A return to a space registered before this unit.** *Decided by the owner as recommended (Q481; section 17,
+A8).* [U7] 7.2 lets an operator return the service to
 the earlier manifest; the sessions that the change had replaced are then embedded again.
 
 | | (a) The space keeps its form (as specified; recommended) | (b) Two forms inside one space |
@@ -1005,7 +1008,7 @@ The build's plan (`docs/drafts/20261205-0030-embedding-models/sv1-build-plan.md`
 document against the code as it is on `main` after the model-change unit landed whole (`1936d9ca7`) and found
 nineteen places where the two differ (its F1 to F19) and six questions. The rulings are the campaign's
 (`unit-SV1-rulings.md`); what they change of this document's letter is here. No requirement's purpose changes. The
-owner's questions Q480 and Q481 were not answered when this was written; the specified form stays the working form.
+owner answered Q480 and Q481 on 2026-12-06 at 10:19 and 10:20 UTC: A6 to A8 are those answers.
 
 **A1. Where a space's form is read (SV.R1, SV.R21; the plan's F2, F3).** SV.R1's "for the configured space once,
 in the start's transaction" is replaced. **Every transaction whose statements depend on a space's form reads the
@@ -1058,12 +1061,52 @@ on the tree to be rolled out.
 Chronicle's Models view (the tables of the models' readings), which lands first. A start applies its migrations by
 the list in `PostgresLifecycle`, and the numbers of a database need not be contiguous.
 
-**A6. How the unit reaches `main`, and the guard before it (SV.R23; P5).** The unit lands whole, in one landing:
-until its last change of production code no start registers a `text` space (the plan's order: the registration is
-its slice 7), and no build between "before the unit" and "the unit" is on `main`, so "a release before this unit"
-is one thing. **Which guard stands before the one-way step is the owner's open question** (Q481, its second point;
-P5's G0, G1 or G2), and nothing of a guard is built before the answer: the step is this unit's slice 7, so the
-answer is needed before that slice lands and not before the slices that precede it. If the answer is the
-recommended G2, it is a unit of its own that reaches `main` before this one: a start of a release before this unit
-that finds the column `ch_embedding_spaces.vector_form` and a row of the value `text` is refused,
-`migration-required`; this unit then removes that check where its start learns to serve the form.
+**A6. How the unit reaches `main`, and the guard before it (SV.R23; P5; the owner's answer Q481, point 2).** The
+unit lands whole, in one landing: until its last change of production code no start registers a `text` space (the
+plan's order: the registration is its slice 7), and no build between "before the unit" and "the unit" is on
+`main`, so "a release before this unit" is one thing. **The guard is P5's G2, decided by the owner**: "the check in
+an earlier release". It is a unit of its own (SVG) that reaches `main` before this one: at its start, after the
+start lock and before any gate or migration, a release looks in its own schema whether `ch_embedding_spaces` has
+the column `vector_form` and, if so, whether a row has a form that the release does not know (it knows `piece`); if
+one has, the start is refused, `migration-required`, with the forms found, and nothing was changed. This unit adds
+`text` to the forms that the gate knows, in the place that owns a vector's stored form (`StoredVector`), where its
+start learns to serve the form; the gate itself stays, for a form of a still later release.
+**What the guard does not cover, as the owner was told with the question:** a release older than the gate. On a
+deployment, the release that is rolled back to must be one that has the gate; so a release that has the gate is
+rolled out before a release that has this unit, or the rule "no release before this unit after a `text` space is
+registered" rests on the operations text and the backup alone for that deployment (P5's G0). The operations text
+says which (SV.R27).
+
+**A7. One index for a space, every owner's entries in it (section 1; SV.R9 to SV.R15; the owner's answer Q480).**
+Decided: "Option 1 now, and option 2 as a later unit of its own if a deployment with many owners needs it. The
+stored rows already carry their owner, so that unit would build indexes and convert no stored vector." So the
+specified form stands as written: one vector for each distinct text of an owner, all owners' entries in one index
+for the space. The sentence of Q475 is read as section 1 has it: no vector is used across owners; an owner's
+publication, purge and erasure read and lock that owner's rows alone; a search returns, ranks and counts only
+pieces that the reader may see. **Stated limits of this form, not defects of the unit:** the approximate scan
+passes other owners' entries, which spend its budget, so its reach and its time are shared between owners as they
+are today; a text that more than about 320 owners each hold can bring the short window back for a search that
+arrives there (section 9's measurement on synthetic vectors). **On record as a later unit, built only when a
+deployment with many owners needs it:** one index for each owner in a space. It builds indexes over the rows this
+unit stores, which carry their owner, and converts no stored vector; what a search then costs for a reader who
+sees the sessions of many owners is not known and is that unit's to measure.
+
+**A8. The three other points put to the owner (section 15's P3, P6 and P8; the owner's answer Q481).** Decided: "All
+four as recommended: erased by the next maintenance pass; the check in an earlier release; an earlier space keeps
+its form on a return; the narrow-filter remedy decided after the build's rehearsal." So, each as this document
+already specifies it:
+- **A purged session's last vectors are erased by the next maintenance pass** (SV.R17 to SV.R20, SV.R29), not in
+  the purge's transaction. From the purge's commit on no statement returns the vector; what stays until the pass
+  is a row of the owner's id, the text's key and the vector. No time is promised: the pass can be put off, and an
+  erasing unit is passed over for as long as the same owner's batches outlast its wait (SV.R29's rows 4 to 6). A
+  publication of the same text by the same owner before the pass keeps the vector. The contract's sentence on a
+  purged source's stored content is weakened accordingly (SV.R27).
+- **An earlier space keeps its form on a return** (SV.R1, SV.R22): the sessions that a return embeds again under a
+  `piece` space are written as that space's other rows are, 4-byte vectors in rows, against the letter of Q439 for
+  those rows alone. No space holds two forms.
+- **The narrow-filter remedy is decided after the build's rehearsal** (P8; SV.R13's figures of section 9's M2): the
+  unit builds
+  the search statement as specified, the rehearsal times a leg under the service's real predicate on the archive
+  with a fiftieth of the sessions visible, and the figures go to the owner with the remedy that was prepared
+  (2.06 to 2.40 times today's on the stand-in) before a change is first performed. Nothing of a remedy is built
+  with the unit.
