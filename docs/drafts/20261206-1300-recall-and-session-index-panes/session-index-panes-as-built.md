@@ -1,0 +1,68 @@
+# The panes `/session-index` and `/session-index settings`: as built (unit X4, 2026-12-06)
+
+The design is section 4 of `../20261206-1300-recall-and-session-index-panes.md`, confirmed by the owner with the
+figures of the value list counted on the host. The code is `nix/pkg/pi-extensions/ponygirls-session-index/`
+(`src/panes.ts`, `src/pane-settings.ts`, `src/pane-command.ts`, `src/pane-reading.ts`); its README, section
+"The panes", says what each fact reads.
+
+## Evidence
+
+The real panes, driven as a user in a fixture account with a real worker over invented session files, at 100
+and 60 columns: the Manure artifact `46e64bbd59a10782553ae32cf8fc21c2` (public, no expiry; tags `evidence` and
+`series=session-index-pane`; `manure info 46e64bbd59a10782553ae32cf8fc21c2` prints its address). It was made at
+commit `46ba480e7` by:
+
+- `session-index-evidence.sh HELPERS OUT` (with `session-index-evidence-fixture.mjs` and `crop.py`): 24 steps a
+  width, each as a picture and as text, an RPC run and two print runs;
+- `session-index-evidence-page.py OUT SITE TRIAL.txt`: the page.
+
+The author read the text of every capture and could not look at the pictures.
+
+## The trial on the host's own session files
+
+`session-index-layout.sh DIR`, then `session-index-trial.mjs build` and `measure` (numbers only; the index stood
+in a private directory under `$XDG_RUNTIME_DIR` and was removed). The real worker built the index of 13,338
+session files under the default setting in about 27 minutes at its lowest priority (load 30 to 95).
+
+| | counted by the worker | census (`session-census-results.md`) |
+|---|---|---|
+| `none`: the conversation of every session | 0.50 GB | about 0.5 GB |
+| `main sessions`: with the activity of main sessions | 2.13 GB | about 2.1 GB |
+| `every session`: with all activity | 10.00 GB | about 10 GB |
+
+Opening a pane, 20 rounds at load 55 to 70: the session's own process was busy for 1.5 ms (median; 4.6 ms at
+the longest); the pane had its facts after 417 ms (674 ms at the longest), of which the reading's own process is
+nearly all. The same reading inside one process, which the panes do not do, took 199 ms (245 ms at the longest).
+The status facts as numbers: 13,338 of 13,338 session files read, nothing waiting, the worker `waiting` with its
+lease renewed 1.4 s before the reading, no failure recorded, 2.46 GB on disk.
+
+## Where the words differ from the note, and why
+
+The catalogue that units X2 and X3 built holds less than the mockup assumed; the coordinator confirmed each.
+
+1. **`first build`** stands exactly while no pass has begun or no file was ever read to its end, then
+   `indexing`, both with the count of files read to their end. The catalogue records the setting when a pass
+   begins and nothing when one ends, so "before any pass has ended" cannot be read.
+2. **`Error`** reads `failed 4m ago: <reason>`, not `indexing stopped …`: the catalogue keeps its last failure
+   only, never clears it, and records one for a single file too, after which the worker goes on. It is shown
+   while nobody holds the lease or it is not older than the present holder's taking of the lease. A second
+   `Error` is a worker of this session that ended by itself, with whether another is started. After a failed
+   pass the worker gives the lease up and tries again by itself: no `stopped after a failure · tries again
+   when a session starts`.
+3. **A change of the setting** has no `changed from …`: the catalogue does not hold the earlier value. `Indexes`
+   says where the worker's last pass began under another value; `Waiting` and the settings row's note give
+   what `progress` has: files and bytes to read, files whose activity is to add (with the bytes to read again)
+   or to remove. No `3.1 GB of 7.7 GB left`.
+4. **Freshness** is `lease renewed 2s ago` in every state; `looked at the session files 2s ago` is not recorded.
+   A lease not renewed for 30 s reads as expired.
+5. **`this session's worker holds the lease (pid N)`** and `another session's worker …`, not `this process` and
+   `another Pi process`: the holder is a worker, a child of a session's process. Rows are `session files`, not
+   `sessions`: two files can carry one session id.
+6. **The value list** has no time to build and no size on disk: nothing on the host measures either for a
+   value that is not the current one. Its figures are the worker's counts; with the switch off for the session
+   it reads `not read: the session index is off in this session`, since off reads nothing.
+7. **`Indexed`** ends in `… of text counted for this setting`: the figure is what the setting indexes of the text
+   seen, which is what the index holds only while no activity waits to be added or removed.
+8. **Sizes** are in the shared binary units (`GiB`, `MiB`), as the other panes show them.
+9. **A reading that is late** shows `not read in time` in place of the facts: both panes read the catalogue in
+   a process of their own, under a bound of 2 s.

@@ -92,8 +92,8 @@ the value list counted on the host. Nothing here is of a real session: the sessi
 <h2>Without a terminal interface</h2>
 <p>An RPC client gets each command's rows as a notification:</p>
 <pre>{rpc}</pre>
-<p>A print run of Pi's own program says them on the standard error (the last account of the run above; its worker had not taken the lease
-again when the pane read, so the last failure of the catalogue stands):</p>
+<p>A print run of Pi's own program says them on the standard error (in the account of the last run above, where the default value stands
+again after a value without activity: each run's own worker has just started when its pane reads):</p>
 <pre>{printed}</pre>
 {trial}
 <h2>Limits</h2>
