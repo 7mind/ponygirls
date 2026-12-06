@@ -9,7 +9,7 @@ import { answerText } from '../src/answer-text.ts';
 import { ask, QUESTION_THREAD, WALL_CLOCK } from '../src/asking.ts';
 import { QUESTION_BOUND_MILLISECONDS, type Filter, type Ranked, type Refused } from '../src/question.ts';
 import { nodeMeaning } from '../src/ranked.ts';
-import { againstOracle, ranked, withScene } from './hybrid.test.ts';
+import { againstOracle, ranked, withScene } from './hybrid-support.ts';
 import { clientOf, conversationParts, writeSettings } from './meaning-support.ts';
 import { RECALL_FIRST_LINE } from '../../ponygirls-recall/src/answer.ts';
 import { Corpus, NO_REDACTION, RUNNING, append, holdingBench, user, withScratch, write } from './support.ts';
@@ -189,7 +189,7 @@ test('through the question\'s own process: a hybrid question makes one request, 
       const outcome = await ask({ ...asking, question });
       assert.ok(outcome.kind === 'answered' && outcome.answer.kind === 'ranked', JSON.stringify(outcome));
       assert.deepEqual([outcome.answer.hits[0]!.session.session, outcome.answer.hits[0]!.excerpt, outcome.answer.sessions], ['two', 'golf and hotel', 2], 'the passage that means the query stands first, though it shares no word with it');
-      assert.deepEqual(service.asked.slice(asked), [{ kind: 'query', texts: ['the fairway of the lodging'] }], 'one request, the query\'s: no manifest is asked for and no passage is sent');
+      assert.deepEqual(service.asked.slice(asked), [{ kind: 'query', texts: ['the fairway of the lodging'], revision: 'r1' }], 'one request, the query\'s: no manifest is asked for and no passage is sent');
       // An account whose settings name no service: the same index refuses the mode and still answers by words.
       const elsewhere = join(scratch, 'no-settings');
       const refused = await ask({ ...asking, question: { ...question, agentDirectory: elsewhere } });
