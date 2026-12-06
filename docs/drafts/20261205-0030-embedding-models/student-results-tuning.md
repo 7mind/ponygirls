@@ -736,5 +736,9 @@ Private, under the unit's directory `student/` beside the benchmark's data (mode
 
 In the repository, branch `agent/em-b3`: `scripts/embedding-benchmark/student_*.py` and `final_prepare.py` with
 their tests (165 pass: `python3 -m unittest discover -s scripts/embedding-benchmark -p 'test_*.py'`; one more
-needs the harness's environment and passes there), and `student-env/`, the launchers as they ran. The trainer is
-the neighbouring embedding repository's, at its local branch `b3-domain-stage` (one commit, `1461738`, not pushed).
+needs the harness's environment and passes there), and `student-env/`, the launchers as they ran. The whole suite
+runs in the harness's environment (the benchmark's `env/python.sh quality` with the same arguments); under plain
+`python3` that one case is skipped, because the function it tests imports numpy
+(`test_student_runs.Reserved.test_the_reserved_run_s_synthetic_vectors_are_the_rows_its_table_kept`). The trainer
+is the neighbouring embedding repository's, at its local branch `b3-domain-stage` (one commit, `1461738`, not
+pushed).
