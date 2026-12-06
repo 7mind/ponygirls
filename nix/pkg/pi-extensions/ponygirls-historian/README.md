@@ -748,7 +748,8 @@ Objective v3 keeps the model's part small: it reads plain text, writes plain tex
 journal's bookkeeping is done in code. Every model gets the same request.
 
 **What the model reads.** The recent episodes come first, each as a line
-`E1 | kind | status | title` with its claims indented under it; then the coverage gaps; then
+`E1 | kind | status | title` with its claims indented under it, each under the type name that
+an answer uses (`OBSERVATION: ...`); then the coverage gaps; then
 the batch, each event as a line `e1 | time | actor` with the recorded message indented under
 it. A string of a message is written as it is, so a command or a pattern can be copied
 character for character without unescaping. Recorded content never begins a line at the left
@@ -783,7 +784,9 @@ STATUS: ongoing
 An entry is an `EPISODE` line (`new`, or the id of an episode of the request) and the lines up
 to the next one, in any order. A claim is its type (`OBJECTIVE`, `PROCEDURE`, `OBSERVATION`,
 `OUTCOME`, `HYPOTHESIS`, `LEARNING`, `DECISION`), the ids of the events that it rests on, a
-colon and a statement of one line. `STATUS` is required. `TITLE` and `KIND` are required for a
+colon and a statement of one line. The type is read in any case, because a model on real
+batches often writes `Observation e3:`; the names of the fields and the ids are read as they
+are shown. `STATUS` is required. `TITLE` and `KIND` are required for a
 new episode; an update that omits them keeps the episode's (a stored title that redaction made
 longer than the bound is kept as far as the bound, without a split character). An answer
 without entries is the word `NOTHING`. The bounds are 12 entries, 30 claims in an entry, 300
