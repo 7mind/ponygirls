@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   nodeGraphFiles, openSearchIndex, openVectorGraphReader, openVectorGraphWriter, openVectors,
-  type GraphClock, type GraphFiles, type Nearest, type Scope, type SearchIndex, type VectorGraphReader, type VectorGraphWriter, type VectorSpace, type Vectors,
+  type GraphFiles, type Nearest, type Scope, type SearchIndex, type VectorGraphReader, type VectorGraphWriter, type VectorSpace, type Vectors,
 } from '../src/index.ts';
 import { STOPPED_CLOCK, nameOf } from './graph-support.ts';
 
@@ -58,12 +58,6 @@ export function connect(place: Place, space: VectorSpace): Connection {
 
 export function writerOf(place: Place, connection: Connection, files: GraphFiles): VectorGraphWriter {
   return openVectorGraphWriter(connection.index, connection.vectors, place.graph, { clock: STOPPED_CLOCK, files });
-}
-
-/** A clock that a test sets. */
-export class SetClock implements GraphClock {
-  time = 0;
-  now(): number { return this.time; }
 }
 
 export function readerOf(place: Place, connection: Connection): VectorGraphReader {
