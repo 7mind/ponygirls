@@ -725,3 +725,44 @@ removed. The last: each PostgreSQL suite in a run of its own on a cluster of its
   16, `ReindexCohortTest` 10, `VectorRetentionTest` 30, `EmbeddingPartRetirementTest` 47. 13 suites, 223 cases,
   none failed or ignored. No whole-backend run, no `test.sh clickhouse`, no heap measurement and no native
   acceptance were made for the corrections.
+
+## Group 2: the final runs on the merged head
+
+Author's task run of 2026-12-05 and 2026-12-06 (UTC), in the worktree of `agent/em-u7-g2c` at **`709308e32`**: the
+unit's branch with the corrections after the review of the group, slice S5's correction `f61e61acc`, and the
+campaign's line (local `main` with this campaign's landing 8). Four runs, one after another and nothing of the
+author's beside them; the 1-minute load is given at the start and at the end of each. Outputs:
+`/tmp/em-u7-g2f.KM0soP`.
+
+| Run | From, to (UTC) | Load | Result |
+|---|---|---|---|
+| `nix build .#chronicle.nativeArtifact`, at nice 10 | 23:54:38 to 23:57:14, 156 s | 57.21, 43.70 | exit 0; `/nix/store/s89qn4j3xg0s4115n9xi56dlriklzinl-chronicle-native-development-artifact-0.1.0` |
+| D6's measurement, `measure-index-heap.sh 25:768 145:768`, on that artifact, once | 23:57:38 to 00:07:15, 577 s | 37.07, 17.89 | exit 0; 18 of 18 assertions ok; no probe answer of 1 s or more |
+| the native indexing-recovery acceptance (`chronicle/tests/indexing-recovery.test.ts`) on that artifact | 00:07:35 to 00:07:55, 19 s | 17.28, 20.08 | exit 0; 1 of 1 passed |
+| `chronicle/scripts/test.sh backend` | 00:08:09 to 00:16:24, 495 s | 21.33, 38.17 | PASS: 16 groups, 255 suites, 2,833 cases, none failed or ignored |
+
+**The heap measurement**, as two more rows of D6's table (above, under slice S5):
+
+| Run | Session | Windows | Pieces | Peak live in job | Fitted growth a window | A piece | Job heap / E | Probe, max |
+|---|---|---|---|---|---|---|---|---|
+| final, `709308e32` | 25 MB, 768 d | 131 | 8,191 | 24.25 MiB | −0.0011 MiB (16 points) | −18 B | 0.092 | 170 ms |
+| final, `709308e32` | 145 MB, 768 d | 738 | 46,544 | 25.63 MiB | −0.0002 MiB (90 points) | −4 B | 0.018 | 459 ms |
+
+The rule, written by the coordinator before the run (ruling D6 as amended): the measurement holds if the script
+exits 0 with all its assertions, the 145 MB session's fitted growth a window is at most 0.001 MiB in magnitude, and
+neither session's peak is more than 1.78 MiB (the largest difference between two runs of one binary) above the
+highest of the three earlier runs for that session: at most 24.53 MiB for the 25 MB session and 30.19 MiB for the
+145 MB session. Otherwise it is a finding; one repeat only if the load was above 100 at the run's end.
+
+**Outcome: it holds.** Exit 0 with 18 of 18 assertions. The 145 MB session's fitted growth a window is −0.0002 MiB.
+Its peak, 25.63 MiB, is below all three earlier runs (27.7, 26.63, 28.41). The 25 MB session's peak, 24.25 MiB, is
+the highest of the four runs: 1.50 MiB above the highest earlier one (22.75) and 0.28 MiB under the bound. The idle
+live heap before that session's ingest was 7.51 MiB in this run and 6.51 MiB in slice S5's first run (read from that
+run's output); before the 145 MB session's, 6.76 and 6.51 MiB. No repeat was made: the load at the run's end was
+17.89.
+
+What the corrections changed in the lookup by content hash (S5's point 11) is not in these figures either way: the
+script indexes new sessions with one embedding space registered, so none of its windows reaches that lookup.
+
+Nothing failed in the four runs. No PostgreSQL of these runs was left running, and the measurement's directory
+under `/tmp` was removed at its end.
