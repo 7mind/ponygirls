@@ -322,8 +322,9 @@ test('nothing of a query, a hit or a reason is in what the pane holds, draws or 
 });
 
 test('at 60 columns the Sources tab is a record a source and the Stats tab drops whole columns and names them', async () => {
-  // A tool of an MCP server has a long name: with it the table of the Sources tab is wider than 60 columns.
-  const long = 'mcp__chronicle__search_sessions';
+  // A name as long as an MCP tool's makes the table of the Sources tab wider than 60 columns. It is not an MCP tool's,
+  // so that the words for one, which are the call's and are tried where the states are, do not decide the wrapping here.
+  const long = 'long_chronicle__search_sessions';
   const remote = scriptedSource('docs', { tools: [long], plan: query => ({ kind: 'call', call: { tool: long, args: { ...query } }, searched: 'the docs' }) });
   const narrow = harness([remote, scriptedSource('one')], { one_tool: direct(emptyAnswer) });
   const sources = narrow.open().pane;
