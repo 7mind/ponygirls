@@ -5,8 +5,12 @@ names, and in the five steps that are bound to a setting (the queries, the draw,
 the scoring), which a rehearsal takes from student_rehearsal.py and the final test from final_prepare.py and
 student_rule.py. Each of those refuses the other's directories, so a list started on the wrong ones stops.
 
-Usage: stage3_jobs.py <out.json> final <instances of the judge of another family>
-       stage3_jobs.py <out.json> rehearsal <the rehearsal's directory> <instances of the judge of another family>
+Usage: stage3_jobs.py final <instances of the judge of another family>
+       stage3_jobs.py rehearsal <the rehearsal's directory> <instances of the judge of another family>
+
+The list is written once, to one place a run: <student>/final.jobs.json, or <the rehearsal's directory>/jobs.json.
+A list that is there is not written again (it is removed by hand, when no queue runs it, to make another), and
+gpu_queue.py claims a list while it runs it: one list and one queue a run.
 
 The steps, in the order the jobs' dependencies fix:
 
@@ -54,13 +58,13 @@ import final_prepare  # noqa: E402
 import local_llm  # noqa: E402
 import student_judge  # noqa: E402
 
-if len(sys.argv) == 4 and sys.argv[2] == "final":
-    REHEARSAL, INSTANCES = None, int(sys.argv[3])
+if len(sys.argv) == 3 and sys.argv[1] == "final":
+    REHEARSAL, INSTANCES = None, int(sys.argv[2])
     STUDENT, DATA, SETTING, PREFIX = S, B, final_prepare.FINAL, "final"
-elif len(sys.argv) == 5 and sys.argv[2] == "rehearsal":
+elif len(sys.argv) == 4 and sys.argv[1] == "rehearsal":
     sys.path.insert(0, W)
     import student_rehearsal  # noqa: E402
-    REHEARSAL, INSTANCES = sys.argv[3], int(sys.argv[4])
+    REHEARSAL, INSTANCES = sys.argv[2], int(sys.argv[3])
     here = student_rehearsal.places(REHEARSAL)
     STUDENT, DATA, SETTING, PREFIX = here["student"], here["data"], here["setting"], "rehearsal-%s" % here["setting"].rehearsal
 else:
@@ -168,6 +172,11 @@ for number, (role, name, _, options_file) in enumerate(final_prepare.JUDGES, sta
 # 7. The scoring and its tables.
 scored = job("score", 0, "plain", bound("score", [W + "/student_rule.py", "final", "--student-dir", S], []), read)
 job("tables", 0, "plain", [W + "/student_final_tables.py", "--result", "%s/final/%s" % (STUDENT, SETTING.result)], [scored])
-json.dump(jobs, open(sys.argv[1], "w"), indent=1)
-print(json.dumps({"of": final_prepare.kind_of(SETTING), "jobs": len(jobs), "gpu_jobs": sum(1 for entry in jobs if entry["gpu"]), "most_gpus_of_a_job": max(entry.get("gpus", 1) for entry in jobs if entry["gpu"]),
+LIST = "%s/final.jobs.json" % S if REHEARSAL is None else "%s/jobs.json" % REHEARSAL
+try:
+    with open(LIST, "x") as handle:
+        json.dump(jobs, handle, indent=1)
+except FileExistsError:
+    sys.exit("refused: %s is there; a run has one list of jobs. To make another, remove it by hand when no queue runs it" % LIST)
+print(json.dumps({"list": LIST, "of": final_prepare.kind_of(SETTING), "jobs": len(jobs), "gpu_jobs": sum(1 for entry in jobs if entry["gpu"]), "most_gpus_of_a_job": max(entry.get("gpus", 1) for entry in jobs if entry["gpu"]),
                   "models": [model for model, _, _, _ in MODELS], "judges": [name for _, name, _, _ in final_prepare.JUDGES], "instances_of_the_judge_of_another_family": INSTANCES}))

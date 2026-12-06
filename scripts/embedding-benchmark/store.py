@@ -6,7 +6,9 @@ tree; a file whose length on reading back is not the length written is an error,
 
 import json
 import os
+import socket
 import stat
+import time
 
 # JSON is written with every character beyond ASCII escaped: a transcript can hold half of a surrogate pair, which
 # has an escape and no UTF-8 encoding.
@@ -91,6 +93,31 @@ def counted_lines(path, count, said_by):
     if not isinstance(count, int) or isinstance(count, bool) or len(lines) != count:
         raise SystemExit("refused: %s holds %d lines and %s says %s" % (path, len(lines), said_by, count))
     return lines
+
+
+def claim(path, what):
+    """Makes an exclusive claim, or refuses. The claim is a directory that this call creates, and the creation
+    fails if the directory exists: one operation of the file system, also of the shared one the benchmark's data is
+    on, so that of several processes that try, one makes it. The claim says who made it (owner.json: what for, the
+    host, the process, the time). A claim that exists is never taken over, by whatever process made it or left it:
+    the refusal names it and what to check before it is removed by hand."""
+    try:
+        os.mkdir(path)
+    except FileExistsError:
+        try:
+            owner = read_json(os.path.join(path, "owner.json"))
+        except (OSError, ValueError):
+            owner = {}  # the claim was made this instant, or its maker died before it wrote who it is
+        raise SystemExit("refused: %s is claimed (%s; process %s on host %s, since %s). If the job that made the claim died, check that that process is gone and that what the claim "
+                         "protects is whole, then remove the claim's directory; a live job's claim is not removed" % (
+                             path, owner.get("what", "its owner is not written"), owner.get("pid", "?"), owner.get("host", "?"), owner.get("at", "?")))
+    write_json(os.path.join(path, "owner.json"), {"what": what, "host": socket.gethostname(), "pid": os.getpid(), "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+
+def release(path):
+    """Ends a claim that this process made."""
+    os.remove(os.path.join(path, "owner.json"))
+    os.rmdir(path)
 
 
 def open_appended(path):

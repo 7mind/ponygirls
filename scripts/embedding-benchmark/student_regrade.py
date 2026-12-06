@@ -53,11 +53,29 @@ def pooled(run, slices):
     return {(pair["query_id"], pair["piece_id"]): pair for name in slices for pair in store.required_lines(os.path.join(run, "pool", name + ".jsonl"))}
 
 
-def again(arguments):
+def store_claim(view):
+    """The claim of a judge's store while a job reads it to append to it (store.claim)."""
+    return os.path.join(view, "judge", "writing.claim")
+
+
+def asked_again(student_dir, model_dir, run, slices):
+    """Asks again, under an exclusive claim of the judge's store: the count of a pair's requests is read from the
+    store, and two passes that read it side by side would each take the same remaining requests. The claim is
+    made before the store is read and ends with the call. Returns the record appended to the store's log."""
+    student = store.require_data_dir(student_dir)
+    view = student_judge.checked_view(student, model_dir)
+    store.claim(store_claim(view), "asking again for run %s" % run)
+    try:
+        return asked_under_the_claim(view, model_dir, run, slices)
+    finally:
+        store.release(store_claim(view))
+
+
+def asked_under_the_claim(view, model_dir, run, slices):
+    """The re-asking itself; its caller holds the claim of the judge's store (store_claim)."""
     import judge
     import local_llm
-    student = store.require_data_dir(arguments.student_dir)
-    view = student_judge.checked_view(student, arguments.model_dir)
+    arguments = argparse.Namespace(model_dir=model_dir, run=run, slices=slices)
     prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
     path = os.path.join(view, "judge", "grades.jsonl")
     pool = pooled(os.path.join(view, "runs", arguments.run), arguments.slices.split(","))
@@ -91,7 +109,11 @@ def again(arguments):
             todo = still
     record["pairs_still_without_grade"] = sum(1 for key in without_grade(store.required_lines(path), prompt) if key in pool)
     store.append_line(os.path.join(view, "judge", "runs.jsonl"), record)
-    print(json.dumps(record))
+    return record
+
+
+def again(arguments):
+    print(json.dumps(asked_again(arguments.student_dir, arguments.model_dir, arguments.run, arguments.slices)))
 
 
 def main():

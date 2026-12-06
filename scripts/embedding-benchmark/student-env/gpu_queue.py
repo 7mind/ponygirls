@@ -5,13 +5,22 @@ A GPU job takes one GPU, or as many as its "gpus" says (a model that is loaded o
 env/gpu.sh or env/cpu.sh, which write logs/<name>.log and logs/<name>.status. A failed job stops the queue:
 running jobs finish, nothing new starts. The queue's own lines go to <status file>.
 
-Usage: gpu_queue.py <jobs.json> <gpus: 1,2,...> <status file> [<most CPU jobs at once>]
+The queue claims its list before it reads a job's status: <jobs.json>.claim is a directory that the queue creates,
+and a queue that finds it refuses (the creation fails if the directory exists, so of two queues started together one
+runs the list). The claim ends when the queue ends, which is after the last job it started has ended; a queue that
+was killed leaves its claim, and the claim is removed by hand after checking that no queue and no job of the list is
+running. A run has one list at one place (stage3_jobs.py writes it there once), so the claim of the list is the
+claim of the run.
+
+Usage: gpu_queue.py <jobs.json> <gpus: 1,2,...> <status file> <most CPU jobs at once>
 jobs.json: [{"name": ..., "gpu": true|false, "gpus": optional number, "venv": "quality"|"vllm"|"plain", "cwd": optional, "after": [names], "argv": [script, arguments...]}]
 A job whose status file already says "exit 0" is taken as done (a restarted queue goes on where it stopped).
 A GPU can be added while the queue runs: write its number on a line of <status file>.gpus (the coordinator frees a
 GPU; the queue then uses it from its next look, about five seconds later). A GPU is never taken away this way."""
+import atexit
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -21,7 +30,27 @@ S = "/mnt/jade-locust/pshirshov/ponygirls-embedding-benchmark/student"
 jobs = json.load(open(sys.argv[1]))
 gpus = sys.argv[2].split(",")
 status_path = sys.argv[3]
-most_cpu = int(sys.argv[4]) if len(sys.argv) > 4 else 4
+most_cpu = int(sys.argv[4])
+claim = sys.argv[1] + ".claim"
+try:
+    os.mkdir(claim)
+except FileExistsError:
+    try:
+        owner = open(os.path.join(claim, "owner")).read().strip()
+    except OSError:
+        owner = "its owner is not written"
+    sys.exit("refused: %s is claimed (%s): a queue runs this list, or one was killed while it ran it. Check that that process is gone and that no job of the list is running "
+             "(the jobs' .status files and the processes), then remove the claim's directory; a live queue's claim is not removed" % (claim, owner))
+with open(os.path.join(claim, "owner"), "w") as handle:
+    handle.write("gpu_queue.py, process %d on host %s, since %s\n" % (os.getpid(), socket.gethostname(), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+
+
+def release():
+    os.remove(os.path.join(claim, "owner"))
+    os.rmdir(claim)
+
+
+atexit.register(release)
 lock = threading.Lock()
 done, failed, running = set(), set(), {}
 free_gpus = list(gpus)

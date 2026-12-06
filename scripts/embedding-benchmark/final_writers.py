@@ -16,6 +16,9 @@ Unit J2's tools (judge_parts.py, judge.py, student_judge.py) are called as they 
     again   the pairs without a grade asked again (student_regrade.py again); what the store's file gained goes
             into the final run's record with, for each answer, its pair and the number of its request.
 
+A merge and a re-asking claim the judge's store while they read and append to it (store.claim): two of them never
+run on one store side by side.
+
 The record is <student-dir>/final/appended/<the judge's key>.jsonl, one line a merge or a re-asking: the judge's
 key, its model's identity and loading options, the run, the kind, the bytes [start, end) of the store's file and
 their SHA-256, and nothing else (a record is a function of the store's bytes and of the job). The store is
@@ -31,6 +34,7 @@ import os
 import local_llm
 import store
 import student_judge
+import student_regrade
 
 GRADING, AGAIN = "grading", "again"
 
@@ -107,26 +111,36 @@ def merge(arguments):
             raise SystemExit("refused: %s is not the part %d of %d that this judge's grading of run %s wrote" % (part, place, len(files), arguments.run))
         parts.append({"part": place, "sha256": written["sha256"]})
     path = store_path(view)
-    start = whole_size(path)
     expected = "".join(json.dumps(line) + "\n" for line in judge_parts.interleaved([store.required_lines(part) for part in files])).encode("ascii")
-    judge_parts.merge(argparse.Namespace(data_dir=view, run=arguments.run, slices=arguments.slices, parts=arguments.parts))
-    data = gained(path, start)
-    if data != expected:
-        raise SystemExit("refused: what the store of %s gained is not the parts' answers; nothing is recorded of it" % student_judge.judge_key(identity))
-    record = write_record(student, view, arguments.model_dir, arguments.run, GRADING, start, data, {"parts": parts})
+    # The store is claimed from before its size is read until what it gained is recorded: nothing else appends
+    # between, and the records of a store are in the order of its bytes.
+    store.claim(student_regrade.store_claim(view), "the merge of a grading of run %s" % arguments.run)
+    try:
+        start = whole_size(path)
+        judge_parts.merge(argparse.Namespace(data_dir=view, run=arguments.run, slices=arguments.slices, parts=arguments.parts))
+        data = gained(path, start)
+        if data != expected:
+            raise SystemExit("refused: what the store of %s gained is not the parts' answers; nothing is recorded of it" % student_judge.judge_key(identity))
+        record = write_record(student, view, arguments.model_dir, arguments.run, GRADING, start, data, {"parts": parts})
+    finally:
+        store.release(student_regrade.store_claim(view))
     print(json.dumps({name: record[name] for name in ("judge", "run", "kind", "start", "end", "lines", "sha256")}))
 
 
 def again(arguments):
-    import student_regrade
     student = store.require_data_dir(arguments.student_dir)
     view = student_judge.checked_view(student, arguments.model_dir)
     path = store_path(view)
-    start = whole_size(path)
-    student_regrade.again(argparse.Namespace(student_dir=student, run=arguments.run, slices=arguments.slices, model_dir=arguments.model_dir))
-    data = gained(path, start)
-    requests = [[line["query_id"], line["piece_id"], line["attempt"]] for line in (json.loads(raw) for raw in data.splitlines())]
-    record = write_record(student, view, arguments.model_dir, arguments.run, AGAIN, start, data, {"requests": requests})
+    # The store is claimed from before its size is read until what it gained is recorded, as in a merge.
+    store.claim(student_regrade.store_claim(view), "asking again for run %s" % arguments.run)
+    try:
+        start = whole_size(path)
+        print(json.dumps(student_regrade.asked_under_the_claim(view, arguments.model_dir, arguments.run, arguments.slices)))
+        data = gained(path, start)
+        requests = [[line["query_id"], line["piece_id"], line["attempt"]] for line in (json.loads(raw) for raw in data.splitlines())]
+        record = write_record(student, view, arguments.model_dir, arguments.run, AGAIN, start, data, {"requests": requests})
+    finally:
+        store.release(student_regrade.store_claim(view))
     print(json.dumps({name: record[name] for name in ("judge", "run", "kind", "start", "end", "lines", "sha256")}))
 
 
