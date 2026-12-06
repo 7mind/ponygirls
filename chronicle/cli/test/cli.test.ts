@@ -239,6 +239,73 @@ test('embedding-held never substitutes a named mode, no text of a failure is a f
   // The code is the server's refusal of one search; it settles no mutation's outcome.
   assert.equal(definiteFailure('embedding-held'), false);
 });
+// Specified (U7b, the change): the server refuses a semantic or hybrid search with the code `embedding-change` while a session that its reader may read
+// is embedded again after a change of the embedding model; its sentence says how far that is. A defaulted hybrid search falls back on that code alone
+// and shows the sentence as it was sent, with its numbers.
+const change = (embedded: number, pending: number): string => `semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: ${embedded} of ${embedded + pending} sessions that you can read are embedded; word search is not affected`;
+const CHANGE_WORDS = 'the archive is embedded again after a change of the embedding model';
+test('a defaulted hybrid search refused embedding-change falls back to lexical with the server\'s sentence and its numbers in its notice, through the socket and through the MCP tool', async () => {
+  for (const bearer of [false, true]) {
+    let failure: Record<string, unknown> | null = null; let lexical: Record<string, unknown> | null = null;
+    const server = await searchServer(bearer, mode => mode === 'lexical' ? lexical : failure);
+    // One search without --mode: its lexical search is answered only once exactly `shown` is on standard error.
+    const fallback = async (args: string[], shown: string): Promise<{ code: number; stdout: string; stderr: string }> => {
+      const result = await server.run(args, shown);
+      assert.deepEqual(server.seen, ['hybrid', 'lexical']); assert.ok(server.heldUntilNotice(), 'the notice was on standard error while the lexical search was unanswered');
+      return result;
+    };
+    try {
+      // The server's message as the client shows every server text: the request's secret masked, one terminal-safe line.
+      failure = { code: 'embedding-change', message: `refused ${server.secret}\u001b\tpart\nnext` };
+      const shown = notice('refused [credential]\\u001b\\u0009part\\u000anext [embedding-change]');
+      for (const json of [false, true]) {
+        const result = await fallback(['search', 'x', ...(json ? ['--json'] : [])], shown);
+        assert.equal(result.code, 0, result.stderr); assert.equal(result.stderr, shown);
+        if (json) assert.deepEqual(JSON.parse(result.stdout), SEARCH_PAGE); else { assert.ok(result.stdout.startsWith('mode: lexical\n')); assert.ok(!result.stdout.includes('embedding-change')); }
+      }
+      // The server's own sentence at two moments of a change, and a sentence of another form: the notice holds each as sent, with its numbers.
+      for (const message of [change(0, 7), change(3, 4), 'the index is rebuilt: 5 sessions of 12 remain']) {
+        failure = { code: 'embedding-change', message };
+        assert.equal((await fallback(['search', 'x'], notice(`${message} [embedding-change]`))).stderr, notice(`${message} [embedding-change]`));
+      }
+      // A longer text than the client shows of any server text: its first characters and an ellipsis.
+      failure = { code: 'embedding-change', message: 'm'.repeat(SERVER_TEXT_CHARACTERS + 100) };
+      const cut = notice(`${'m'.repeat(SERVER_TEXT_CHARACTERS)}… [embedding-change]`);
+      assert.equal((await fallback(['search', 'x'], cut)).stderr, cut);
+      // No message to show: the client's own words for the code. A socket's failure has a text, which can be empty; a tool error's is read as sent.
+      for (const empty of bearer ? [{ code: 'embedding-change' }, { code: 'embedding-change', message: '' }, { code: 'embedding-change', message: 7 }] : [{ code: 'embedding-change', message: '' }]) {
+        failure = empty; const result = await fallback(['search', 'x'], notice(`${CHANGE_WORDS} [embedding-change]`));
+        assert.equal(result.code, 0, result.stderr); assert.equal(result.stderr, notice(`${CHANGE_WORDS} [embedding-change]`));
+      }
+      // The lexical search's own failure follows the notice and decides the status.
+      failure = { code: 'embedding-change', message: change(3, 4) }; lexical = { code: 'forbidden', message: 'no' };
+      const both = await fallback(['search', 'x'], notice(`${change(3, 4)} [embedding-change]`));
+      assert.equal(both.code, 3); assert.equal(both.stdout, '');
+      assert.ok(both.stderr.startsWith(notice(`${change(3, 4)} [embedding-change]`)) && both.stderr.slice(notice(`${change(3, 4)} [embedding-change]`).length).includes('forbidden'), both.stderr);
+    } finally { await server.close(); }
+  }
+});
+test('embedding-change never substitutes a named mode, and the change\'s sentence under another code is no fallback', async () => {
+  for (const bearer of [false, true]) {
+    let failure: Record<string, unknown> = { code: 'embedding-change', message: change(3, 4) };
+    const server = await searchServer(bearer, () => failure);
+    try {
+      // A named mode: asked once, refused as the server refused it.
+      for (const mode of ['hybrid', 'semantic']) {
+        const result = await server.run(['search', 'x', '--mode', mode], null);
+        assert.equal(result.code, 6); assert.deepEqual(server.seen, [mode]); assert.equal(result.stdout, '');
+        assert.equal(result.stderr, `chronicle: unavailable: Service temporarily unavailable; no automatic mutation retry was attempted. Server embedding-change: ${change(3, 4)}\n`);
+      }
+      // The change's sentence under another code is no fallback: the client reads the code alone.
+      failure = { code: 'unavailable', message: change(3, 4) };
+      const byText = await server.run(['search', 'x'], null);
+      assert.equal(byText.code, 6); assert.deepEqual(server.seen, ['hybrid']); assert.equal(byText.stdout, '');
+      assert.equal(byText.stderr, `chronicle: unavailable: Service temporarily unavailable; no automatic mutation retry was attempted. Server unavailable: ${change(3, 4)}\n`);
+    } finally { await server.close(); }
+  }
+  // The code is the server's refusal of one search; it settles no mutation's outcome.
+  assert.equal(definiteFailure('embedding-change'), false);
+});
 // Specified: automatic selection uses configured bearer authority only on supported read tools.
 test('configured token file selects bearer for supported commands without a human session or fallback', async () => {
   const token = 'synthetic-token-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEF'; let calls = 0;

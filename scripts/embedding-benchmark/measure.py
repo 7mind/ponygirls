@@ -170,7 +170,7 @@ def synthetic_slice(run):
     queries = [query["id"] for query in table]
     return {"queries": len(queries), "recall": comparisons(found, queries, False), "mrr": comparisons(reciprocal, queries, False),
             "recall_direct": direct(found, queries), "mrr_direct": direct(reciprocal, queries),
-            "kept_share_of_the_baseline_top": {arm: sum(values.values()) / len(values) for arm, values in kept.items()}}, found, reciprocal
+            "kept_share_of_the_baseline_top": {arm: sum(values.values()) / len(values) if values else None for arm, values in kept.items()}}, found, reciprocal
 
 
 def main():
@@ -180,7 +180,7 @@ def main():
     parser.add_argument("--slices", required=True, help="comma-separated, of R,T,H,S")
     arguments = parser.parse_args()
     data = store.require_data_dir(arguments.data_dir)
-    run = os.path.join(data, "runs", arguments.run)
+    run = os.path.join(data, "runs", store.run_name(arguments.run))
     slices = arguments.slices.split(",")
     prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
     if store.read_json(os.path.join(run, "prepare.json"))["exports"] != store.read_json(os.path.join(data, "judge", "exports.json")):
@@ -215,9 +215,15 @@ def main():
             per_query.append({"slice": "S", "id": query, "found": {arm: values[query] for arm, values in found.items()},
                               "reciprocal_rank": {arm: values[query] for arm, values in reciprocal.items()}})
     if all(name in result["slices"] for name in ("R+T", "S", "H")):
-        primary, confirming, guard = result["slices"]["R+T"]["all"]["ndcg"], result["slices"]["S"]["recall"], result["slices"]["H"]["all"]["ndcg"]
-        result["rule"] = {"widths": benchmark_eval.rule(primary, confirming, guard, [arm for arm in WIDTH_ORDER if arm in primary]),
-                          "two_stage": benchmark_eval.rule(primary, confirming, guard, [arm for arm in TWO_STAGE_ORDER if arm in primary])}
+        # A measure of which no query has a value (nothing relevant in any pool of the slice, or no scored query) has
+        # no comparison of any arm: the rule then yields nothing, it does not end the measure.
+        primary, confirming, guard = result["slices"]["R+T"]["all"].get("ndcg", {}), result["slices"]["S"]["recall"], result["slices"]["H"]["all"].get("ndcg", {})
+
+        def compared(order):
+            return [arm for arm in order if arm in primary and arm in confirming and arm in guard]
+
+        result["rule"] = {"widths": benchmark_eval.rule(primary, confirming, guard, compared(WIDTH_ORDER)),
+                          "two_stage": benchmark_eval.rule(primary, confirming, guard, compared(TWO_STAGE_ORDER))}
     os.makedirs(os.path.join(run, "results"), mode=0o700, exist_ok=True)
     store.write_json(os.path.join(run, "results", "metrics.json"), result)
     store.write_lines(os.path.join(run, "results", "per-query.jsonl"), per_query)
