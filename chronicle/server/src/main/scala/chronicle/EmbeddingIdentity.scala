@@ -2,11 +2,11 @@ package chronicle
 
 import cats.effect.{IO,Resource}
 import cats.syntax.all.*
-import java.sql.Connection
+import java.sql.{Connection,SQLException}
 import java.time.OffsetDateTime
 import ponygirls.retrieval.{AdoptedManifest,Adoption,EmbeddingGuard,EmbeddingManifest,EmbeddingService,EmbeddingTransport,HttpEmbeddingService,IdentityState,ManifestEvent,ManifestSource,RetrievalError}
 import ponygirls.retrieval.postgres.PostgresManifestLedger
-import ponygirls.runtime.{BlockingJdbcDatabase,JdbcConfig,JdbcLimits,JdbcPoolSizing}
+import ponygirls.runtime.{JdbcFailure,JdbcLimits,ServerTimeout}
 import scala.concurrent.duration.*
 
 /** What a start of the archive is told of the embedding identity its process is built under. `saved`: the adoption
@@ -48,12 +48,29 @@ object EmbeddingLedger {
     * read (`IllegalStateException`), and with it the start, until it is corrected by hand. */
   def saved(c: Connection): Option[AdoptedManifest] =
     if(Sql.one(c,"SELECT EXISTS(SELECT 1 FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema())",table)(_.getBoolean(1)).contains(true)) translated(ledger.on(c).current) else None
-  /** [[saved]] before the process has a pool: one transaction on a pool of its own, which opens one connection and is
-    * closed with it. It is not the process's service pool, so the pool of the graph, opened later, is the process's
-    * only one. A failure of the database leaves as a StorageFailure, as from every unit of the PostgreSQL adapters. */
-  def saved(jdbc: JdbcConfig,limits: JdbcLimits): Option[AdoptedManifest] = {
-    val runtime=new BlockingJdbcDatabase(jdbc,JdbcPoolSizing.compatible(limits),Database.controlConnections)
-    try PostgresFailures.boundary(runtime.transaction(saved)) finally runtime.close()
+  /** [[saved]] before the process has a pool, on `connection`: the one on which the start's wait for the database was
+    * answered (`DatabaseWait.connection`), so that the read opens no pool and no session of its own. The connection is
+    * the caller's, which closes it whatever the read's outcome: nothing here closes it or rolls back on it, and a read
+    * that failed is not made again.
+    *
+    * The read is bounded as a unit of the pool is. First the statement by which the pool's reset tightens a session's
+    * statement, lock and idle-in-transaction timeouts (`ServerTimeout.tightenSession`; without the reset's
+    * `DISCARD ALL`, a session that ran the wait's probe alone having nothing to discard), with the three bounds of
+    * `limits`: none is set above what the role or the database gives the session. The connection's socket timeout is
+    * the configured one, as the wait hands it over, and bounds every read of an answer. Then one transaction, which
+    * changes nothing: [[saved]] and its COMMIT.
+    *
+    * A failure of the database leaves as a StorageFailure, as from every unit of the PostgreSQL adapters: the driver's
+    * failure of any of these statements, under the code and with the SQLSTATE that the pool gives a failed statement
+    * of a unit. A row that the ledger did not write fails the read as it fails [[saved]]. */
+  def saved(connection: Connection,limits: JdbcLimits): Option[AdoptedManifest] = PostgresFailures.boundary {
+    try {
+      Sql.rows(connection,ServerTimeout.tightenSession(ServerTimeout.Statement,ServerTimeout.Lock,ServerTimeout.IdleInTransaction),limits.statementTimeout.toMillis,limits.lockTimeout.toMillis,limits.idleTransactionTimeout.toMillis)(_ => ())
+      connection.setAutoCommit(false)
+      val found=saved(connection)
+      connection.commit()
+      found
+    } catch { case error: SQLException => throw JdbcFailure("database-unavailable",Option(error.getSQLState).filter(_.matches("[A-Z0-9]{5}"))) }
   }
   /** What a start settled with the ledger: the decision it recorded, and after an adoption the owners whose target is
     * a profile of another embedding space than the adopted manifest's once the start has retargeted
@@ -151,13 +168,14 @@ object EmbeddingIdentity {
     * whether the service reported the manifest just now. */
   final case class Resolved(config: Config,resolution: EmbeddingResolution,verified: Boolean)
   /** Resolves the identity of `file`, whose block is reported, before anything is built from it: reads the adoption
-    * saved last ([[EmbeddingLedger.saved]]); then, with no transaction open, asks `service` what it serves, bounded by
-    * the watch's deadline; decides (`Adoption.decide`: the reported manifest, or the saved one while the service
-    * cannot be asked; with neither, `model-identity-unknown`); and gives the configuration under the decided manifest
-    * ([[ConfigFile.resolved]]). It writes nothing: the archive's start records the decision
-    * ([[EmbeddingLedger.record]]). */
-  def resolve(file: ConfigFile,service: EmbeddingService): IO[Resolved] = for {
-    saved <- IO.blocking(EmbeddingLedger.saved(file.jdbcConfig,file.databaseLimits))
+    * saved last ([[EmbeddingLedger.saved]]) on `connection`, the connection on which the start's wait for the database
+    * was answered, which is open for that read alone; then, with it closed, so with no transaction open and no session
+    * of the database held, asks `service` what it serves, bounded by the watch's deadline; decides (`Adoption.decide`:
+    * the reported manifest, or the saved one while the service cannot be asked; with neither,
+    * `model-identity-unknown`); and gives the configuration under the decided manifest ([[ConfigFile.resolved]]). It
+    * writes nothing: the archive's start records the decision ([[EmbeddingLedger.record]]). */
+  def resolve(file: ConfigFile,connection: Resource[IO,Connection],service: EmbeddingService): IO[Resolved] = for {
+    saved <- connection.use(open => IO.blocking(EmbeddingLedger.saved(open,file.databaseLimits)))
     answer <- asked(service)
     adoption <- IO(EmbeddingLedger.translated(Adoption.decide(saved,answer)))
     config <- IO(file.resolved(adoption.manifest))
