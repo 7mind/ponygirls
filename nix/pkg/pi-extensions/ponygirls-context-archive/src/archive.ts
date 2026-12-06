@@ -66,6 +66,13 @@ export interface ArchiveMatch {
   readOffset: number;
   readLimit: number;
 }
+/** A find by words and by meaning together. It is no `RecallRequest`: only a session with the hybrid switch on can make one. */
+export interface HybridFindRequest { action: "find"; mode: "hybrid"; query: string; offset: number; limit: number }
+/**
+ * `pending`: the passages of the branch that could not take part in the ranking by meaning, because they are not
+ * embedded yet; `unindexed`: the archives of the branch that the text index does not hold, as in a word find.
+ */
+export interface HybridResponse { warning: string; hits: ArchiveWordHit[]; pending: number; unindexed: number; nextOffset: number | null }
 /** A chunk of archived text that a word search ranked; the coordinates are those of a literal match. */
 export interface ArchiveWordHit {
   entryId: string;
@@ -80,6 +87,7 @@ export type RecallResponse =
   | { warning: string; matches: ArchiveMatch[]; nextOffset: number | null }
   /** `total`: the chunks that match; `unindexed`: the archives of the branch that no word search can reach yet. */
   | { warning: string; hits: ArchiveWordHit[]; total: number; unindexed: number; nextOffset: number | null }
+  | HybridResponse
   | { warning: string; entryId: string; sha256: string; payload: string; totalChars: number; nextOffset: number | null };
 
 function json(value: unknown): string {
@@ -473,12 +481,18 @@ function firstAsked(chunk: string, asked: ReadonlySet<string>): Origin | null {
   return first;
 }
 
-function findWords(archives: Archive[], verifier: Verifier, index: FindIndex, query: string, offset: number, limit: number) {
-  const page = index.ranked(archives, query, offset, limit);
-  const asked = askedWords(query);
+/** Where the excerpt of a ranked passage that holds no asked word stands: it is the passage's beginning, as long as the two contexts of a match. */
+const WITHOUT_ASKED_WORD: Origin = { start: FIND_CONTEXT_CHARS, end: FIND_CONTEXT_CHARS };
+
+/**
+ * The hits of ranked chunks: each with a bounded excerpt around the first word the query asks for, and the
+ * coordinates with which `read` returns that excerpt. `withoutWord` is where the excerpt of a chunk without such a
+ * word stands; null where the ranking is by words, so that such a chunk shows an index that is not of its original.
+ */
+function rankedHits(verifier: Verifier, chunks: readonly RankedChunk[], asked: ReadonlySet<string>, withoutWord: Origin | null): ArchiveWordHit[] {
   // An original that several hits come from is serialised and hashed once in the call.
   const originals = new Map<Archive, { payload: string; source: ArchivedSource }>();
-  const hits = page.chunks.map(({ archive, path, start: chunkStart, length, score }): ArchiveWordHit => {
+  return chunks.map(({ archive, path, start: chunkStart, length, score }): ArchiveWordHit => {
     let original = originals.get(archive);
     if (original === undefined) {
       const payload = verifiedPayload(archive, verifier);
@@ -491,7 +505,8 @@ function findWords(archives: Archive[], verifier: Verifier, index: FindIndex, qu
     const chunkEnd = chunkStart + length;
     if (selected === undefined || chunkEnd > selected.text.length) throw new Error(`Context archive index does not match its original: ${archive.record.entryId}`);
     const { text } = selected;
-    const occurrence = firstAsked(text.slice(chunkStart, chunkEnd), asked);
+    const found = firstAsked(text.slice(chunkStart, chunkEnd), asked);
+    const occurrence = found === null ? withoutWord : found;
     if (occurrence === null) throw new Error(`Context archive index does not match its original: ${archive.record.entryId}`);
     let start = Math.max(chunkStart, chunkStart + occurrence.start - FIND_CONTEXT_CHARS);
     let end = Math.min(chunkEnd, chunkStart + occurrence.end + FIND_CONTEXT_CHARS);
@@ -504,8 +519,49 @@ function findWords(archives: Archive[], verifier: Verifier, index: FindIndex, qu
     if (!payload.startsWith(encoded, readOffset)) throw new Error(`Context archive excerpt mismatch: ${archive.record.entryId}`);
     return { entryId: archive.record.entryId, sha256: archive.record.sha256, score, excerpt, readOffset, readLimit: encoded.length };
   });
+}
+
+function findWords(archives: Archive[], verifier: Verifier, index: FindIndex, query: string, offset: number, limit: number) {
+  const page = index.ranked(archives, query, offset, limit);
+  const hits = rankedHits(verifier, page.chunks, askedWords(query), null);
   const next = offset + hits.length;
   return { warning: HISTORY_WARNING, hits, total: page.total, unindexed: page.unindexed, nextOffset: next < page.total ? next : null };
+}
+
+/** The chunks of the branch's archives that a ranking by words and by meaning together put first, within the engine's window. */
+export interface HybridRankedPage {
+  readonly chunks: readonly RankedChunk[];
+  /** How many chunks the ranking holds; a page lies within them. */
+  readonly ranked: number;
+  readonly pending: number;
+  readonly unindexed: number;
+}
+/** The semantic half of the engine under `find`, for the archives it is given: those of the branch, in branch order. */
+export interface HybridIndex {
+  /** Rejects where the engine refuses the request or cannot answer, with the reason. */
+  rankedByMeaning(archives: readonly Archive[], query: string, offset: number, limit: number, signal: AbortSignal): Promise<HybridRankedPage>;
+}
+
+/** `find` in mode hybrid. The branch is verified and the request checked as for the other modes, before anything is asked. */
+export async function recallArchiveHybrid(verifier: Verifier, index: HybridIndex, branch: SessionEntry[], request: HybridFindRequest, signal: AbortSignal): Promise<HybridResponse> {
+  requireRange(request.offset, request.limit, MAX_FIND_ITEMS);
+  requireQuery(request.query);
+  const archives = archivesOnBranch(branch, verifier);
+  const page = await index.rankedByMeaning(archives, request.query, request.offset, request.limit, signal);
+  const hits = rankedHits(verifier, page.chunks, askedWords(request.query), WITHOUT_ASKED_WORD);
+  const next = request.offset + hits.length;
+  return { warning: HISTORY_WARNING, hits, pending: page.pending, unindexed: page.unindexed, nextOffset: next < page.ranked ? next : null };
+}
+
+function requireRange(offset: number, limit: number, maximum: number): void {
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > maximum) {
+    throw new Error(`Invalid context archive range (limit 1..${maximum})`);
+  }
+}
+function requireQuery(query: string): void {
+  if (typeof query !== "string" || query.length > MAX_FIND_QUERY_CHARS || !query.trim()) {
+    throw new Error(`Expected a nonblank context archive query of at most ${MAX_FIND_QUERY_CHARS} UTF-16 code units`);
+  }
 }
 
 // Without a ledger every original is hashed at each call. A ledger must return or throw the same.
@@ -528,13 +584,8 @@ export function recallArchiveWith(verifier: Verifier, branch: SessionEntry[], re
 }
 
 export function recallArchiveThrough(verifier: Verifier, index: FindIndex, branch: SessionEntry[], request: RecallRequest): RecallResponse {
-  const maximum = request.action === "list" ? MAX_LIST_ITEMS : request.action === "find" ? MAX_FIND_ITEMS : MAX_READ_CHARS;
-  if (!Number.isSafeInteger(request.offset) || request.offset < 0 || !Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > maximum) {
-    throw new Error(`Invalid context archive range (limit 1..${maximum})`);
-  }
-  if (request.action === "find" && (typeof request.query !== "string" || request.query.length > MAX_FIND_QUERY_CHARS || !request.query.trim())) {
-    throw new Error(`Expected a nonblank context archive query of at most ${MAX_FIND_QUERY_CHARS} UTF-16 code units`);
-  }
+  requireRange(request.offset, request.limit, request.action === "list" ? MAX_LIST_ITEMS : request.action === "find" ? MAX_FIND_ITEMS : MAX_READ_CHARS);
+  if (request.action === "find") requireQuery(request.query);
   if (request.action === "find" && request.mode !== undefined && request.mode !== "literal" && request.mode !== "words") {
     throw new Error('Expected the context archive find mode "literal" or "words"');
   }
