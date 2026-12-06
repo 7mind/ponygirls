@@ -51,13 +51,17 @@ const listing = (directory) => Object.fromEntries(readdirSync(directory).sort().
 /** The extension's own panes on a directory, with a count of what is asked of them. A test breaks one by setting `failure`. */
 function watchedPanes(directory) {
   const real = systemHybridPanes(directory);
-  const watch = { places: 0, writes: [], readings: 0, failure: () => null };
+  /** `held`: while it is a promise, a reading of the search settings does not answer before it settles. `reading`: the last one, which settles with it. */
+  const watch = { places: 0, writes: [], readings: 0, failure: () => null, held: null, reading: Promise.resolve() };
   const breaking = (name) => { const error = watch.failure(name); if (error !== null) throw error; };
   watch.ports = {
     path: real.path,
     place: () => { watch.places += 1; breaking("place"); return real.place(); },
     write: (enabled) => { watch.writes.push(enabled); breaking("write"); real.write(enabled); },
-    embedding: async () => { watch.readings += 1; breaking("embedding"); return real.embedding(); },
+    embedding: () => {
+      watch.reading = (async () => { watch.readings += 1; breaking("embedding"); if (watch.held !== null) await watch.held; return real.embedding(); })();
+      return watch.reading;
+    },
   };
   return watch;
 }
@@ -65,6 +69,18 @@ function history(manager) {
   manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
   for (let at = 0; at < 8; at++) toolGroup(manager, `call-${at}`, at % 4 === 0 ? LARGE_PAYLOAD_CHARS : 0);
   recentTurns(manager);
+}
+/** How long a test waits for what must happen at once, before it fails instead of waiting for ever. */
+const PROMPT_MILLISECONDS = 10_000;
+/** Waits for `promise`, and fails where it does not settle: a pane that was closed and whose command has not ended. */
+async function ended(promise, what) {
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(resolve, PROMPT_MILLISECONDS, "late"); });
+  try {
+    assert.notEqual(await Promise.race([promise, late]), "late", what);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 const answered = async (run) => { try { return { value: await run() }; } catch (error) { return { error: String(error) }; } };
 
@@ -160,12 +176,12 @@ function tuiInstance(manager, hybridSource, panes, searchPorts = watchedPorts(st
       assert.notEqual(record, null, "the pane is open again after the save");
       await record.mounted;
     },
-    close: async (showing) => { settingsPane().handleInput(ESCAPE); await showing; },
+    close: async (showing) => { settingsPane().handleInput(ESCAPE); await ended(showing, "the command of the settings pane ends when the pane is closed"); },
     /** The facts of the status pane, by label, each value on one line; the pane is closed again. */
     facts: async () => {
       const { pane, showing } = await opened("status");
       const lines = pane.render(WIDE).map((line) => line.trimEnd());
-      pane.handleInput(ESCAPE); await showing;
+      pane.handleInput(ESCAPE); await ended(showing, "the command of the status pane ends when the pane is closed");
       return Object.fromEntries(lines.flatMap((line) => { const fact = /^ {2}(\S+) {2,}(.*)$/.exec(line); return fact === null ? [] : [[fact[1], fact[2]]]; }));
     },
   };
@@ -689,4 +705,66 @@ test("a registration without the switch in its panes has the panes of before: tw
   pane.handleInput(ESCAPE); await showing;
   assert.deepEqual(Object.keys(await instance.facts()), ["State", "Context", "Thresholds", "Settings"]);
   instance.shutdown();
+});
+
+test("what a pane holds is released when it closes, when the session ends and when another starts; a reading that ends after its session opens no pane", async (t) => {
+  const directory = agentDirectory(t, { [SEARCH_SETTINGS_FILE]: SERVICE, [HYBRID_SWITCH_FILENAME]: ON });
+  const before = listing(directory);
+  const watch = watchedPanes(directory);
+  const { semantic } = switchedPorts();
+  const instance = tuiInstance(archivedSession(), SWITCHED_ON(semantic.ports), watch.ports);
+  await settled();
+  const held = () => process.getActiveResourcesInfo().sort();
+  const atStart = held();
+  /** A pane that was closed from outside: its command has ended, it is disposed, and no key does anything to it. */
+  const released = async (record, showing, what) => {
+    assert.equal(record.closed, true, what);
+    await ended(showing, `${what}: the command of the pane ends`);
+    const views = instance.views.length;
+    for (const key of [SPACE, INHERIT, SAVE, "d", "\r"]) record.component.handleInput(key);
+    await settled();
+    assert.deepEqual([instance.views.length, watch.writes, listing(directory)], [views, [], before], what);
+  };
+
+  // A settings pane with a change that is staged and not saved: the session ends, then another one starts.
+  for (const end of [() => instance.shutdown(), () => instance.start()]) {
+    const settings = await instance.settings();
+    settings.pane().handleInput(SPACE);
+    assert.equal(settings.row().here, "off •");
+    const record = instance.views.at(-1);
+    end();
+    await released(record, settings.showing, "a settings pane whose session is over");
+    instance.start();
+  }
+  // The status pane, the same.
+  for (const end of [() => instance.shutdown(), () => instance.start()]) {
+    const { showing } = await instance.opened("status");
+    const record = instance.views.at(-1);
+    end();
+    await released(record, showing, "a status pane whose session is over");
+    instance.start();
+  }
+
+  // The search settings are still being read for a pane when another session starts: the pane of the session that is over does not open in it.
+  for (const args of ["settings", "status"]) {
+    let release;
+    watch.held = new Promise((resolve) => { release = resolve; });
+    const [views, places, readings] = [instance.views.filter((view) => view.component !== null).length, watch.places, watch.readings];
+    const showing = instance.command(args);
+    await settled();
+    assert.equal(watch.readings, readings + 1, `${args}: the reading is out`);
+    instance.start();
+    watch.held = null; release();
+    await ended(showing, `${args}: the command ends`);
+    await watch.reading;
+    await settled();
+    assert.equal(instance.views.filter((view) => view.component !== null).length, views, `${args}: no pane got a component`);
+    assert.equal(instance.views.every((view) => view.closed), true, `${args}: nothing is left open`);
+    if (args === "settings") assert.equal(watch.places, places, "the switch was not read for a pane that does not open");
+  }
+  assert.deepEqual(instance.notifications.filter(({ level }) => level === "error"), []);
+  instance.shutdown();
+  await settled();
+  assert.deepEqual(held(), atStart, "no timer, watcher or handle is left of the panes");
+  assert.deepEqual(listing(directory), before);
 });
