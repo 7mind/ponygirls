@@ -817,18 +817,8 @@ membership's token (`src/search.ts`; the comments of `SearchRequest`,
   offset 0. A second refusal ends the call. The search route's `unavailable`
   answers (a mode not served, a query that could not be embedded, R44) cannot
   be told apart without the message, so they are not.
-- **Bound to the membership.** A search's details record the membership it
-  was made under (`v`, `endpoint`, `owner`, `room`, as a delivered batch's
-  do). The `context` handler gives the provider a search result whose
-  membership is not the session's now (another account, room or endpoint), or
-  any while the session is disabled, with its text replaced by a line that says
-  it is withheld; the result itself stays, so its tool call keeps its answer. A
-  search whose membership changed while it ran fails and returns nothing.
-  **What the extension cannot take back:** Pi keeps the original result in the
-  session journal and the transcript (ctrl+o shows it); a compaction summary,
-  or the model's own later messages written while the result was current, may
-  repeat what it found, and the handler sees only the results themselves.
-  Results of `read` and `who` are not withheld.
+- **Bound to the membership.** A search whose membership changed while it ran
+  fails and returns nothing.
 - **A search wakes nobody**: it delivers nothing, moves no cursor, writes no
   journal entry and changes neither the wake budget nor a hold.
 
