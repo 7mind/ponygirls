@@ -1342,6 +1342,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       // The gate after the first step, both ways and as the product has it: with 0 every text with a row below
       // the window is dense and takes the second step; with the largest number none is.
       val densities=List(0,SearchPolicy.rankedDensity,Int.MaxValue)
+      // The corpora met under and over the line of their size, by mode and by whether a filter stood.
+      val sized=scala.collection.mutable.Map.empty[(SearchMode,Boolean,Boolean),Int].withDefaultValue(0)
       var compared=0
       for((reader,mode,filter,within) <- List[(String,SearchMode,SearchFilter,List[UUID])](
         ("a",SearchMode.Lexical,unfiltered,Nil),("a",SearchMode.Lexical,alphaOnly,Nil),("a",SearchMode.Lexical,unfiltered,scope),("a",SearchMode.Lexical,alphaOnly,scope),("c",SearchMode.Lexical,unfiltered,Nil),
@@ -1355,14 +1357,19 @@ final class SearchManyMatchesTest extends munit.FunSuite {
         // session's pieces; a window above every ordinal.
         for((session,ordinals) <- List((pieces,window),(1,1),(pieces,SearchPolicy.rankedWindow),(Int.MaxValue,window),(pieces+1,RankedSearches.wide))) {
           val (lower,all)=stepped(corpus,words,hybridMode,session,ordinals)
-          // On both sides of what the two steps find, and of the pieces.
-          for(ranked <- List(0,lower-1,lower,all-1,all).filter(_>=0).distinct) {
+          // The line under which a corpus makes no step through the index: its sessions times the window are no
+          // more than the pieces ranked whole.
+          val line=corpus.size.toLong*ordinals
+          // On both sides of what the two steps find, and of the pieces; and on both sides of that line: at it the
+          // corpus is under it, with one piece fewer ranked whole it is over it.
+          for(ranked <- (List(0,lower-1,lower,all-1,all)++(if(line>=1 && line<=Int.MaxValue) List(line.toInt,line.toInt-1) else Nil)).filter(_>=0).distinct) {
             val said=s"$clue: $words words, $ranked ranked whole, $session a session, a window of $ordinals"
             val result=searches.through(reader,q,sessionScope,vector)(LexicalRanking(ranked,session,-1,ordinals),said,densities).toOption.get
             compared+=1
             // With the gate at 0 a text with a row below the window is dense, and the two steps are made.
             val dense=corpus.flatMap(_.rows).exists(row => holds(row,words) && row.ordinal<ordinals && (row.compatible || !hybridMode))
-            if(within.isEmpty && dense) decided((mode,words,if(ranked<lower) "the two steps" else if(ranked<all) "counted, more" else "every piece"))+=1
+            if(within.isEmpty && dense && line>ranked) decided((mode,words,if(ranked<lower) "the two steps" else if(ranked<all) "counted, more" else "every piece"))+=1
+            if(within.isEmpty) sized((mode,filter.project.isDefined,line>ranked))+=1
             if(!hybridMode && words==1) {
               val (total,hits)=searches.shown(result)
               assertEquals((total,hits.map((id,piece,_) => (id,piece))),ruled(corpus,ranked,session),said)
@@ -1384,8 +1391,10 @@ final class SearchManyMatchesTest extends munit.FunSuite {
         }
       }
       // Each way of deciding was met for each text, in lexical and in hybrid mode (with the gate at 0, where a text
-      // with a piece below the window takes both steps).
+      // with a piece below the window takes both steps), for a corpus over the line of its size.
       for(mode <- List(SearchMode.Lexical,SearchMode.Hybrid); (words,_) <- wordTexts; way <- List("the two steps","counted, more","every piece")) assert(decided((mode,words,way))>0,s"$clue: $mode, $words words, $way: $decided")
+      // A corpus under the line and one over it were met in each mode, with a filter and without.
+      for(mode <- List(SearchMode.Lexical,SearchMode.Hybrid); filtered <- List(false,true); over <- List(false,true)) assert(sized((mode,filtered,over))>0,s"$clue: $mode, a filter $filtered, over the line $over: $sized")
       assert(compared>=400,s"$clue: $compared searches")
     }}
   }
@@ -1484,6 +1493,9 @@ final class SearchManyMatchesTest extends munit.FunSuite {
 
   test("specified: the pieces that the two steps through the index find decide the count where they number more than a search ranks; else every matching row is read and decides as before; the steps' pieces are picked whenever there are more") { database { (store,searches) =>
     val s=probed(store)
+    // Three sessions without the word beside the fixture's four: 7 sessions times a window of three ordinals are
+    // more than the 20 pieces ranked whole below, so that the corpus makes its steps through the index.
+    List.tabulate(3)(n => session(store,"a",s"probe-bare-$n",List("nothing 0","nothing 1")))
     // Two pieces a session and a window of three ordinals. The reader's 19 pieces: 6 below the window, and from it
     // on the 6 of the two sessions with fewer than two below it. The two steps find 12.
     assertEquals((s.below+s.beyond,s.pieces),(12,19))
@@ -1511,7 +1523,10 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       // generation are tested for the count of the 19 pieces. More than are ranked: the two steps' pieces are picked.
       List(12,18).foreach(ranked => assertEquals(read(ranked,lexical(word),generic),(byTwo,List(1.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 11L)),s"$ranked ranked whole, generic plan $generic"))
       // 19 and more: every piece is ranked.
-      List(19,20,SearchPolicy.rankedPieces).foreach(ranked => assertEquals(read(ranked,lexical(word),generic),(whole,List(1.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 11L)),s"$ranked ranked whole, generic plan $generic"))
+      List(19,20).foreach(ranked => assertEquals(read(ranked,lexical(word),generic),(whole,List(1.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 11L)),s"$ranked ranked whole, generic plan $generic"))
+      // With the product's number the corpus is under the line of its size: no step through the index is made and
+      // nothing of one is tested; every matching row is read, and every piece ranked.
+      assertEquals(read(SearchPolicy.rankedPieces,lexical(word),generic),(whole,List(1.0),Map("win" -> 0L,"rest" -> 0L,"whole" -> 11L)),s"the product's number, generic plan $generic")
       // Hybrid's leg alike: what is read and tested.
       assertEquals(read(11,hybrid(word),generic) match { case (_,matched,probes) => (matched,probes) },(List(0.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 0L)),s"hybrid, generic plan $generic")
       assertEquals(read(12,hybrid(word),generic) match { case (_,matched,probes) => (matched,probes) },(List(1.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 11L)),s"hybrid, generic plan $generic")
@@ -2091,5 +2106,95 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       val (_,sent)=few.sent(few.product.search("a",hybrid(word),scope,Some(east),ReadBudget.unrestricted))
       assertEquals(sent.tail.map(text => (text.sliding(scopeNow.length).count(_==scopeNow),text.contains(RankedSearches.manyMatches))),List((1,false)))
     } finally few.close()
+  }}
+
+  // A corpus too small for the window to prove the count (unit U10, correction B2): its sessions times the window
+  // are no more than the pieces ranked whole.
+
+  /** Of an executed plan of the statement through the index without a scope: how often the plan of each of the
+    * three reads of the lists read a table at all (the largest number of executions of a node that reads one). */
+  private def fences(plan: String): Map[String,Double] = RankedSearches.placed(plan).collect { case (relation,node) if Set("below","beyond","matched")(relation) && node.hcursor.get[String]("Relation Name").toOption.nonEmpty =>
+    relation -> node.hcursor.get[Double]("Actual Loops").toOption.get }.groupMapReduce(_._1)(_._2)(math.max)
+
+  test("specified: a corpus whose sessions times the window are no more than the pieces ranked whole makes no step through the index: every matching row is read once; one session more, or one piece fewer ranked whole, and the first step is made") { database { (store,searches) =>
+    val s=probed(store)
+    List.tabulate(3)(n => session(store,"a",s"probe-bare-$n",List("nothing 0","nothing 1")))
+    // 7 sessions, a window of three ordinals: the line is at 21 pieces ranked whole. The text is dense wherever
+    // the first step is made (the gate at 0), and has 20 matching rows and 19 pieces: with 20 and more ranked
+    // whole every piece is ranked, whichever way.
+    def piece(count: Int,place: String): (String,Double) = (holding(count,place),density(count))
+    val whole=Map(s.done -> piece(8,"done 7"),s.open -> piece(5,"open 5"),s.mixed -> piece(5,"mixed 4"),s.late -> piece(3,"late 5"))
+    def read(ranked: Int,q: SearchQuery,generic: Boolean): Map[String,Double] = {
+      val index=searches.index(LexicalRanking(ranked,2,-1,3,dense=0))
+      val vector=Option.when(q.mode==SearchMode.Hybrid)(east)
+      val statement=index.pageStatement(index.statement("a",q,vector,LegPass.Index,None,Ranked.Placed),q)
+      val (result,sent)=searches.sent(index.search("a",q,vector))
+      assertEquals(sent.tail.head,statement.sql,s"$ranked ranked whole")
+      if(q.mode==SearchMode.Lexical) assertEquals(result.hits.map(hit => hit.session.id -> (hit.chunks.head.text,hit.score)).toMap,whole,s"$ranked ranked whole")
+      else assertEquals(searches.shown(result),searches.answered(searches.product.pageStatement(searches.manyBefore("a",q,vector,None,LexicalRanking(ranked,2,-1,RankedSearches.wide)),q)),s"$ranked ranked whole")
+      fences(executed(store,statement,generic))
+    }
+    // Meant to catch a first step that is made for a corpus under the line (a count of `below` that is evaluated
+    // although the corpus' size has answered), the line compared the wrong way or on its wrong side, and a product
+    // of the sessions and the window that overflows.
+    val under=Map("below" -> 0.0,"beyond" -> 0.0,"matched" -> 1.0)
+    // Over the line the two steps are made; they find 12 pieces, no more than are ranked whole, and every matching row is read too.
+    val over=Map("below" -> 1.0,"beyond" -> 1.0,"matched" -> 1.0)
+    for(q <- List(lexical(word),hybrid(word)); generic <- plans) {
+      val clue=s"${q.mode}, generic plan $generic"
+      // 7 times 3 are more than 20; they are not more than 21, nor than the product's number or the largest.
+      assertEquals(read(20,q,generic),over,s"$clue: 20 ranked whole")
+      List(21,22,SearchPolicy.rankedPieces,Int.MaxValue).foreach(ranked => assertEquals(read(ranked,q,generic),under,s"$clue: $ranked ranked whole"))
+    }
+    // One session more: 8 times 3 are more than 21 and 23, and not more than 24.
+    session(store,"a","probe-bare-more",List("nothing 0"))
+    for(q <- List(lexical(word),hybrid(word)); generic <- plans) {
+      val clue=s"${q.mode}, generic plan $generic, 8 sessions"
+      List(21,23).foreach(ranked => assertEquals(read(ranked,q,generic),over,s"$clue: $ranked ranked whole"))
+      assertEquals(read(24,q,generic),under,s"$clue: 24 ranked whole")
+    }
+    // A window above every ordinal with the largest number of pieces ranked whole: 8 times 2,147,483,647 are more.
+    val wide=searches.index(LexicalRanking(Int.MaxValue,2,-1,RankedSearches.wide,dense=0))
+    assertEquals(fences(executed(store,wide.pageStatement(wide.statement("a",lexical(word),None,LegPass.Index,None,Ranked.Placed),lexical(word)),false)).get("below"),Some(1.0))
+  }}
+
+  test("specified: for a corpus under the line the statement through the index asks neither index for a step: no node of either step is executed, every matching row is read once through the word index, and after the read it joins nothing") { database { (store,searches) =>
+    val s=crowd(store)
+    // Meant to catch a first step that is executed for a corpus under the line, whatever it then does with its
+    // rows, and a read of every matching row that is not the other statement's.
+    // 90 sessions and the product's window: the line is at 5,760 pieces ranked whole. The reader's 7,320 pieces
+    // are more: the steps over `matched` pick 360.
+    val line=s.own.size*SearchPolicy.rankedWindow
+    assert(line<s.matching)
+    val after=Set("whole","many","read_head","read_unfinished","picked")
+    for(mode <- List(SearchMode.Lexical,SearchMode.Hybrid); generic <- plans) {
+      val q=SearchQuery(word,mode,unfiltered,100,0); val vector=Option.when(mode==SearchMode.Hybrid)(east)
+      val clue=s"$mode, generic plan $generic"
+      val index=searches.index(LexicalRanking(line,8,-1,SearchPolicy.rankedWindow,dense=0))
+      val statement=index.pageStatement(index.statement("a",q,vector,LegPass.Index,None,Ranked.Placed),q)
+      val plan=executed(store,statement,generic)
+      // Both steps are planned as one intersection each, and no node of either was executed.
+      val never=List(("Bitmap Heap Scan",List(Database.wordIndex -> Some(0.0),Database.placeIndex -> Some(0.0)),Some(0L)))
+      assertEquals((reads(plan,"below"),reads(plan,"beyond")),(never,never),clue)
+      val steps=RankedSearches.placed(plan).collect { case (relation,node) if Set("below","beyond")(relation) => node }
+      assertEquals(steps.map(_.hcursor.get[Double]("Actual Loops").toOption.get).distinct,List(0.0),clue)
+      assertEquals(steps.flatMap(node => List("Exact Heap Blocks","Lossy Heap Blocks").flatMap(node.hcursor.get[Long](_).toOption)).filter(_>0),Nil,clue)
+      // Every matching row is read once, through the word index alone; the index of a list's place is not asked.
+      assertEquals(reads(plan,"matched"),List(("Bitmap Heap Scan",List(Database.wordIndex -> Some(1.0)),Some(s.listed.toLong))),clue)
+      val asked=RankedSearches.nodes(plan).flatMap(node => node.hcursor.get[String]("Index Name").toOption.filter(Set(Database.wordIndex,Database.placeIndex)).map(_ -> node.hcursor.get[Double]("Actual Loops").toOption.get)).filter(_._2>0)
+      assertEquals(asked.groupMapReduce(_._1)(_._2)(_+_),Map(Database.wordIndex -> 1.0),clue)
+      // After the read nothing joins.
+      val nodes=RankedSearches.placed(plan).collect { case (relation,node) if after(relation) => node }
+      assertEquals(nodes.map(kind).filter(name => name.contains("Join") || name=="Nested Loop"),Nil,clue)
+      // The lists ranked are the picked pieces', and the answer is the one of the statement that reads every matching row.
+      val every=searches.answered(index.pageStatement(index.statement("a",q,vector,LegPass.Index,None,true),q))
+      assertEquals(searches.answered(statement),every,clue)
+      // One piece fewer ranked whole and the corpus is over the line: the first step is one intersection, and the
+      // answer the same.
+      val made=searches.index(LexicalRanking(line-1,8,-1,SearchPolicy.rankedWindow,dense=0))
+      val through=made.pageStatement(made.statement("a",q,vector,LegPass.Index,None,Ranked.Placed),q)
+      assertEquals(reads(executed(store,through,generic),"below"),intersection(s.below),clue)
+      assertEquals(searches.answered(through),every,clue)
+    }
   }}
 }
