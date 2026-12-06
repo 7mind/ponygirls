@@ -188,6 +188,8 @@ private[clickhouse] object Units {
   val AcceptAnnotation = "acceptAnnotation"
   val Checkpoint = "checkpoint"
   val WindowWork = "windowWork"
+  /** The unit of `windowDecision` that records the run's reference to a decision of another run. */
+  val WindowDecision = "windowDecision"
   val DiscardCheckpoints = "discardCheckpoints"
   val CollectorReport = "collectorReport"
   /** A publication's units: its start, the record of a part of the passages and of the pieces, the removal of the
@@ -251,9 +253,15 @@ private[clickhouse] trait StorageUnits {
   * ([[PublicationPorts]]: `publishProblems`, `publicationParent`, `retire`), of [[SessionReads]] the description of a
   * session, its messages, its chunks, its passages and their spans, where a message stands, Find within a session,
   * the context of a message and the status page, the upkeep of what publications leave ([[maintenance]]), and the
-  * search index over what is published ([[SearchPorts]], slice A4b-1; the archive index is A4b-2's). Of
-  * those two ports no member is left that raises [[NotBuilt]] ([[UnbuiltPorts]]); the two counts of imperative
-  * accounts of [[ArchiveLifecycle]] do, until slice A5. No configuration selects it.
+  * search index over what is published ([[SearchPorts]], slice A4b-1; the archive index is A4b-2's). What
+  * a job reads of its source's publication and a window's decision ([[CheckpointPorts]], slice A3-3) are built for
+  * the state in which one embedding space of a claim's annotation identity is registered: where a second one is,
+  * `windowDecision` raises [[NotBuilt]] (slice A3-4). A start registers the profile that it declares, and a start
+  * under another embedding space retargets nobody here yet, so after such a start a job of that annotation identity
+  * that reaches an annotation window ends at the read of its first window's decision, until that slice; a job
+  * without windows (an empty source) reads no decision and does not meet the refusal. Beside it one member of
+  * those ports raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3), and so do the
+  * two counts of imperative accounts of [[ArchiveLifecycle]], until slice A5. No configuration selects it.
   *
   * '''One state.''' Every operation of a port is one unit of `engine`: its reads are of the state at the head it
   * opened at, and what it writes is one block of the log or nothing. An operation that only reads is a unit that only

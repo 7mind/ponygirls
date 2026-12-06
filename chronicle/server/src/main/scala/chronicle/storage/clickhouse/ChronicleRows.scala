@@ -5,7 +5,7 @@ import chronicle.api.{IndexingFailureStage, IngestReceipt, IngestRequest, JobInf
 import io.circe.{Json, JsonObject}
 import io.circe.parser.parse
 import java.util.UUID
-import ponygirls.clickhouse.{Columns, Row, WriteView}
+import ponygirls.clickhouse.{Columns, KeyRange, ReadView, Row, WriteView}
 
 /** A stored row that this code cannot read is a broken invariant of the store, never a default: a storage failure of
   * the class `Fault`, whose state names the kind. */
@@ -107,6 +107,14 @@ private[clickhouse] object SpaceRow {
   def same(row: Row, profile: IndexProfile): Boolean = parse(row.body).getOrElse(Stored.broken(kind)) == profile.embedding.json
 }
 
+/** A registered profile as the store keeps it: its name, the id of its embedding space, its policy and its
+  * descriptor. A profile's ''annotation identity'' is its policy and its descriptor: registered profiles of one
+  * annotation identity differ in the embedding space alone (`IndexCheckpoints.windowDecision`). */
+private[clickhouse] final case class StoredProfile(profile: String, space: String, policy: String, descriptor: Json) {
+  /** Whether `other` is of this profile's annotation identity: the descriptors compared as JSON values, as a
+    * registration compares them ([[ProfileRow.same]]). */
+  def identifies(other: StoredProfile): Boolean = policy == other.policy && descriptor == other.descriptor
+}
 /** A registered profile ([[ChronicleKinds.Profile]]): its embedding space, its policy and its descriptor. Immutable as
   * a space is. */
 private[clickhouse] object ProfileRow {
@@ -118,6 +126,31 @@ private[clickhouse] object ProfileRow {
     val body = fields(kind, row.body)
     body.text(kind, "space") == profile.embedding.id && body.text(kind, "policy") == profile.policy.toString && body.json(kind, "descriptor") == profile.descriptor
   }
+  def value(row: Row): StoredProfile = {
+    val body = fields(kind, row.body)
+    StoredProfile(text(kind, row.key), body.text(kind, "space"), body.text(kind, "policy"), body.json(kind, "descriptor"))
+  }
+}
+
+/** The registry of profiles as a unit reads it: every profile that a start registered on this store
+  * ([[ChronicleKinds.Profile]]), of this deployment or of another. A start writes a row for a profile that the store
+  * does not know and nothing ever removes one, so the registry grows with what deployments declare (one profile a
+  * configuration) and never with the archive. */
+private[clickhouse] final case class Registry(profiles: Vector[StoredProfile]) {
+  private def of(profile: String): Option[StoredProfile] = profiles.find(_.profile == profile)
+  /** Whether a profile of `profile`'s annotation identity is registered on another embedding space than `profile`'s
+    * (PostgreSQL's `PublishedDecisions.secondSpace`). A second profile of the identity on the same space is none, and
+    * a profile that is not registered has none. */
+  def secondSpace(profile: String): Boolean = of(profile).exists(own => profiles.exists(other => other.identifies(own) && other.space != own.space))
+}
+private[clickhouse] object Registry {
+  /** The first page of the registry, [[Users.PageRows]] (1,000) rows at the most: a range that a unit asks in its one
+    * statement of several reads, beside the rows it reads anyway. */
+  val page: KeyRange = ChronicleKinds.Profile.page()(None, Users.PageRows)
+  /** The registry in the unit's state, given its first page. A first page that is not full is the whole registry,
+    * and no statement is sent. A full page is followed by a statement for the next one, until a page is not full:
+    * a statement more for each further page, and for a full last page the probe of the empty next one. */
+  def read(view: ReadView, first: Vector[Row]): Registry = Registry(Users.rest(view, ChronicleKinds.Profile, first).map(ProfileRow.value))
 }
 
 /** The engine's measure of a row, in an answer of several reads and in a block: 512 bytes and the row's text in UTF-8,
