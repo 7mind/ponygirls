@@ -182,9 +182,11 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   def unnamed(removed: Set[Slot]): Unit = { references.filterInPlace((_,reference) => !removed(reference.source)); contents--=removed }
   /** The accepted work of other runs that the job's current run took by reference: its coordinates (stage, window, part)
     * and the job, window and part of the checkpoint each names (ContractStore.references). */
-  def referencesOf(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = archive.job(job).fold(Map.empty) { current =>
-    references.iterator.collect { case (referrer,reference) if referrer._1==job && referrer._2==current.run => (referrer._3,referrer._4,referrer._5) -> (reference.source._1,reference.source._4,reference.source._5) }.toMap
-  }
+  def referencesOf(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = archive.job(job).fold(Map.empty)(current => referencesOf(job,current.run))
+  /** The same of the run `run` of the job, whether or not it is the job's run now: a run's references stay when it
+    * has ended. */
+  def referencesOf(job: UUID,run: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] =
+    references.iterator.collect { case (referrer,reference) if referrer._1==job && referrer._2==run => (referrer._3,referrer._4,referrer._5) -> (reference.source._1,reference.source._4,reference.source._5) }.toMap
 
   // Search entries (ch_search_chunks) and the tags of what is published (ch_lineage_tags, ch_generation_tags).
   /** The pieces that can be searched: a piece's chunk id with the generation that wrote it (its origin). A piece of a

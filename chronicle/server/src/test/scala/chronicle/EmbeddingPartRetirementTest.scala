@@ -146,11 +146,29 @@ abstract class EmbeddingPartRetirementContract(adapter: StoreAdapter) extends mu
     vectors.failAfter(5)
     assertEquals(calls(assert(stopping.once.unsafeRunSync(),"no job to claim")),(0,5))
     assertEquals((middle.job(second).state,middle.references(second),accepted(unfinished.jobId),accepted(second)),(JobState.Queued,taken(unfinished.jobId),(2,5),(0,5)))
+    val held=middle.run(second)
     removal()
     assertEquals((accepted(unfinished.jobId),accepted(second)),((2,0),(0,5)),"the first run has ended, and the second has not")
     val last=store.under(EmbeddingSpaceCases.space(config,"space-3"))
     removal()
     assertEquals((accepted(unfinished.jobId),accepted(second)),((2,0),(0,0)))
+    // U7.R14: the run of the second profile's job ended at the second start, and the removal took its embedding
+    // parts. Its references to the first run's decisions stay, as those decisions do: they are of a run that is no
+    // job's any more, and the job of the third profile reads them through the run that it continues. The read of
+    // each of the two windows under a claim of that job, as a worker makes it for a window that is not of published
+    // content, takes the first run's decision.
+    assert(last.run(second)!=held,"the job of the second profile has another run")
+    assertEquals((last.references(second,held),last.references(second)),(taken(unfinished.jobId),Map.empty[(IndexingStage,Int,Int),(UUID,Int,Int)]))
+    val reading=ArchiveStateFixtures.claim(last,"a")
+    PublishedDecisionCases.inputs(messages(0,202),"goal").take(2).zipWithIndex.foreach { case ((_,input),index) =>
+      last.archive.windowDecision(reading,IndexCheckpoints.annotation(reading,index,input),false) match {
+        case WindowDecision.Reused(_) => ()
+        case other => fail(s"the decision of window $index was to be taken through the runs that the job continues: $other")
+      }
+    }
+    assertEquals(last.references(reading.jobId),taken(unfinished.jobId))
+    // The claim's lease ends: the worker takes the job under the same run.
+    last.advance(301.seconds)
     // The job of the third profile continues the second profile's run, which continues the first's.
     val next=ModelFixtures.worker(last.archive,annotator,vectors,last.config,new WorkerLog().logger)
     assertEquals(calls(assert(next.once.unsafeRunSync(),"no job to claim")),(2,13),"the two windows that no run had decided, and every embedding part")

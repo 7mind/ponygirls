@@ -293,6 +293,10 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   /** The accepted work of other runs that the job's current run took by reference (IndexCheckpoints.windowWork): at its
     * own coordinates (stage, window, part) the job, window and part of the checkpoint it names. */
   def references(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)]
+  /** The same of the run `run`, which the job has now or had ([[run]]): the references of a run that has ended stay
+    * with its job, for the runs that continue it
+    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R14, U7.R30). */
+  def references(job: UUID,run: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)]
   /** The generation that the job's current run has staged and not switched to, which no reader selects. */
   def staged(job: UUID): Option[UUID]
   /** The resume hint the job's next claim hands to its attempt (ClaimAttempt), in the store's own words: None when the
@@ -444,6 +448,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def failureStage(job: UUID): Option[IndexingStage] = value.failureStage(job)
   def acceptedParts(job: UUID,stage: IndexingStage): Int = value.acceptedParts(job,stage)
   def references(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = value.referenceRecords(job)
+  def references(job: UUID,run: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = value.referenceRecords(job,run)
   def staged(job: UUID): Option[UUID] = value.stagedGeneration(job)
   def resumeHint(job: UUID): Option[String] = value.resumeHint(job)
   def evidence(job: UUID): WorkerEvidence = value.workerEvidence(job)

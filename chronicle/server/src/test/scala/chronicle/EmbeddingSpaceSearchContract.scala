@@ -216,8 +216,11 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
     changed.purge(theirs)
     asked(changed,"a",without,"the pending session is purged")
     // U7.R20: the owner of another annotation identity is answered as well, its own target being a registered profile
-    // of another embedding space; what it finds is of the deployment's space, which its own session is not.
-    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(answered(hits(changed.search.search("b",asking(mode),Some(near)))).map(_-kept),Right(Set.empty[UUID]),mode.toString))
+    // of another embedding space. It reads a's sessions too (on PostgreSQL already, through the group that shares
+    // its own with a; the memory archive shares one way), and finds the one of them that is of the deployment's
+    // space: not its own session, which is published under another space, and no waiting one.
+    changed.share("a","b")
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(answered(hits(changed.search.search("b",asking(mode),Some(near)))),Right(Set(kept)),mode.toString))
   }}
 
   test("N17: with equal dimensions in both spaces, the piece of a waiting session that is nearer to the query than every embedded piece is returned, ranked and counted by no semantic leg, through the index or under a scope that names its session, and is in no answer of the search's hybrid mode") { store { s =>

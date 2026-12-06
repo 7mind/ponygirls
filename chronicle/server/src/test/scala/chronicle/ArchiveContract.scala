@@ -728,6 +728,7 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   def stagedGeneration(job: UUID): Option[UUID] = synchronized(publications.stagedBy(job))
   def resumeHint(job: UUID): Option[String] = synchronized(jobs(job).range.map(_.toString))
   def referenceRecords(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = synchronized(publications.referencesOf(job))
+  def referenceRecords(job: UUID,run: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = synchronized(publications.referencesOf(job,run))
   private def publishGeneration(c: Claim,generation: UUID,chunks: List[IndexedChunk],policy: IndexPolicy,format: PassageFormat,problems: Option[ProblemsPublication]): Boolean = synchronized {
     if(!valid(c)) false else {
       Check(catalog.resolve(c.profile).policy==policy,"invalid","publication payload does not match profile policy")
