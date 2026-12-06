@@ -108,12 +108,17 @@ object Fixtures {
   }
   // PBKDF2 at the production iteration count costs ~150 ms: once per JVM, not once per config().
   private lazy val syntheticPasswordHash = Password.hash("synthetic".toCharArray)
+  /** The fixtures' configuration. Its JDBC URL is the one that the runner names for this JVM, refused unless the
+    * runner's marker names it (PostgresAdapter.named: the fixtures' safety interlock, asked here because every
+    * database that a suite opens is named by a configuration made here); outside a runner, a fixed URL for the
+    * suites that open no database. */
   def config(): Config = {
+    val jdbcUrl = PostgresAdapter.named().getOrElse("jdbc:postgresql://127.0.0.1:55438/postgres")
     val dir = Files.createTempDirectory("chronicle-test-")
     val credential = dir.resolve("secret"); Files.writeString(credential,"")
     val databaseCredential = dir.resolve("database-password"); Files.writeString(databaseCredential,databasePassword+"\n")
     val hash = dir.resolve("password"); Files.writeString(hash,syntheticPasswordHash)
-    Config("127.0.0.1",8448,"http://127.0.0.1:8448",false,sys.env.getOrElse("CHRONICLE_TEST_JDBC","jdbc:postgresql://127.0.0.1:55438/postgres"),"postgres",databaseCredential.toString,List("a","b","c").map(id => UserConfig(id,id,hash.toString,true,false)),8388608,16,4194304,10000,43200,ModelConfig("http://127.0.0.1:1/chat","model","v1",credential.toString,1,65536,AnnotationRequestPolicy("strict-json-schema:responseTokens2048",2048,io.circe.Json.obj())),EmbeddingConfig("http://127.0.0.1:1/embedding","embed","v1",credential.toString,1,65536,3,"query: ","passage: ",false),false,Nil,IndexingCapacity.defaults,databaseLimits,None,8388608,Config.defaultIndexingBudgetBytes,None)
+    Config("127.0.0.1",8448,"http://127.0.0.1:8448",false,jdbcUrl,"postgres",databaseCredential.toString,List("a","b","c").map(id => UserConfig(id,id,hash.toString,true,false)),8388608,16,4194304,10000,43200,ModelConfig("http://127.0.0.1:1/chat","model","v1",credential.toString,1,65536,AnnotationRequestPolicy("strict-json-schema:responseTokens2048",2048,io.circe.Json.obj())),EmbeddingConfig("http://127.0.0.1:1/embedding","embed","v1",credential.toString,1,65536,3,"query: ","passage: ",false),false,Nil,IndexingCapacity.defaults,databaseLimits,None,8388608,Config.defaultIndexingBudgetBytes,None)
   }
   def snapshot(): IngestRequest = {
     val raw = """{"type":"session","id":"session","version":3}

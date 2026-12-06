@@ -194,6 +194,10 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       val archive=new ForwardingArchive(s.archive) {
         override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] =
           if(kinds(step.get)=="database") throw transientFailure else super.windowWork(c,key)
+        override def publishedContent(c: Claim): Option[PublishedContent] =
+          if(kinds(step.get)=="database") throw transientFailure else super.publishedContent(c)
+        override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision =
+          if(kinds(step.get)=="database") throw transientFailure else super.windowDecision(c,key,published)
       }
       s.stub.chat=_ => 429
       val id=s.ingest("a"); val w=s.worker(archive)
@@ -418,6 +422,8 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       val off=s.config.copy(indexing=s.config.indexing.copy(providerBackoff=false))
       val failing=new ForwardingArchive(s.archive) {
         override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw transientFailure
+        override def publishedContent(c: Claim): Option[PublishedContent] = throw transientFailure
+        override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw transientFailure
       }
       assert(s.claim(s.worker(failing,off),off))
       val row=s.row(id)

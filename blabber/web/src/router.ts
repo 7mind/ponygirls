@@ -1,5 +1,8 @@
 /**
  * Fragment routes (design 9.2). `#account…` belongs to the shared account module and is never a route of the page.
+ * `#models…` belongs to the shared Models view, whatever follows the prefix, on a server that has the view and until
+ * the server has said whether it has one: the page then reads nothing of it (`isForeignHash`). Once the server is
+ * known to have no Models view such a fragment is as any other that is no route.
  * The search page (U18) is `#/search` alone: its query string stays in the page's memory, never in the address.
  */
 export type Route =
@@ -14,6 +17,16 @@ const SEQUENCE = /^[1-9][0-9]{0,9}$/;
 const I32_MAX = 2_147_483_647;
 
 export function isAccountHash(hash: string): boolean { return hash.startsWith("#account"); }
+export function isModelsHash(hash: string): boolean { return hash.startsWith("#models"); }
+
+/** Whether the server has a Models view; `null` until it has answered. */
+export type ModelsView = boolean | null;
+
+/** Whether a fragment is another module's: the page reads nothing of it and leaves the address as it is. An account
+ * fragment always; a models fragment unless the server is known to have no Models view (`modelsView` false). */
+export function isForeignHash(hash: string, modelsView: ModelsView): boolean {
+  return isAccountHash(hash) || (modelsView !== false && isModelsHash(hash));
+}
 
 /** The route of a fragment; `null` for one that is no route (the page replaces it with the default). */
 export function parseRoute(hash: string): Route | null {

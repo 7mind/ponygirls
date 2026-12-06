@@ -72,7 +72,9 @@ final case class ClaimOrderReseed(rows: Int,bulk: Int) {
   *    stay as they are, and so does every job of a head;
   *  - every unfinished job that has no time since which it waits, or no class, is given the missing one (JobClaims,
   *    ''The store's clock''): it waits from this phase's one time; it is bulk work when it is a member of its owner's
-  *    current rebuild or was retried, else fresh work. A value a job has is not changed;
+  *    current rebuild, when it was retried, or when its source has an earlier publication (its published generation is
+  *    of a registered profile of the policy and descriptor of the job's profile on another embedding space: the job
+  *    embeds a published session again), else fresh work. A value a job has is not changed;
   *  - the partial answers kept for jobs that ended superseded are removed;
   *  - the declaration's profiles are registered. A registered profile or embedding space is immutable: a declaration
   *    that describes one of the same name otherwise is refused, `config`;
@@ -93,7 +95,27 @@ final case class ClaimOrderReseed(rows: Int,bulk: Int) {
   *    that an issued token has;
   *  - the browser sessions of every disabled user and every session past its end are deleted;
   *  - every user without an owner target gets the declaration's preferred profile as its target, at epoch 0. A target
-  *    that exists is not changed.
+  *    that exists is not changed, but by the next point;
+  *  - the owners of another embedding space are retargeted
+  *    (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R1 to U7.R6, U7.R30). An owner whose
+  *    target is a registered profile of the preferred profile's policy and descriptor on another embedding space gets
+  *    the preferred profile as its target, at its next epoch: a claim taken under the earlier target writes nothing
+  *    afterwards. An owner whose target is of another policy or descriptor, or is no registered profile, keeps it.
+  *    Of the live sources of the retargeted owners: every unfinished job of another profile than the preferred one
+  *    ends Failed `embedding-space-superseded` under a new fence, without a lease and a failure stage, with another
+  *    run, and its partial answers are removed; every job of another profile that is Failed at its source's head gets
+  *    another run and is otherwise unchanged; Complete jobs and jobs Failed below their source's head stay as they
+  *    are. A source whose head has a job under its owner's earlier target, and that is not published under the
+  *    preferred profile at its head, gets the job of that head under the preferred profile, a job that exists
+  *    written again under a new fence with another run. In the place of an unfinished job: Queued, no attempt
+  *    charged, waiting since when that job waited and in its class. In the place of a Complete or a Failed one,
+  *    where the head revision is published under a registered profile of the preferred profile's policy and
+  *    descriptor: Queued, no attempt charged, bulk work that waits from the phase's time. In the place of a Failed
+  *    one where it is not: Failed, with that job's error, failure stage and attempts, for its owner to retry. In the
+  *    place of a Complete one where it is not: none. The run of a job written in the place of an unfinished or a
+  *    Failed one continues the run which that job had, and the store keeps which. The store records the
+  *    retargeting with its time and counts; with no owner to retarget nothing of this is written. A store without
+  *    publications retargets nobody.
   * '''The later phases''' are each backend's own, for what an earlier release left in the store (PostgreSQL: the
   * projection of the revisions stored without one, or under another lexical version, written batch by batch; then
   * the index of the head's literal-search candidates). On a store that this release wrote they find nothing to do and
@@ -121,7 +143,9 @@ trait ArchiveLifecycle {
     * whatever values it has, waits from one time, this call's, and is filed bulk or fresh as a start's first phase
     * files a job without a class. One atomic unit, exclusive with the first and the last phase of a start as those
     * are with each other. It converges: a second call files every job as the first did and changes nothing but the time. It changes no
-    * job's state, fence, run or attempts. `migration-required` on a store that no start of this release prepared. */
+    * job's state, fence, run or attempts. `migration-required` on a store that no start of this release prepared.
+    * A job that a start queued as fresh work in the place of an unfinished job of a session published under another
+    * embedding space has an earlier publication, so this files it as bulk work. */
   def reseedClaimOrder(): ClaimOrderReseed
   /** How many imperative accounts are active: suspended while the deployment's imperative accounts are switched off. */
   def activeImperativeAccounts(): Int

@@ -78,6 +78,8 @@ final class PoolWiringTest extends munit.FunSuite {
             override def defer(c: Claim,total: Int): Boolean = observed(super.defer(c,total))
             override def progress(c: Claim,done: Int,total: Int): Boolean = observed(super.progress(c,done,total))
             override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = observed(super.windowWork(c,key))
+            override def publishedContent(c: Claim): Option[PublishedContent] = observed(super.publishedContent(c))
+            override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = observed(super.windowDecision(c,key,published))
             override def reserveAnnotation(c: Claim,key: CheckpointKey): AnnotationReservation = observed(super.reserveAnnotation(c,key))
             override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = observed(super.holdTransient(c,stage,deadline))
           }
@@ -142,6 +144,8 @@ final class PoolWiringTest extends munit.FunSuite {
             override def defer(c: Claim,total: Int): Boolean = observed(super.defer(c,total))
             override def progress(c: Claim,done: Int,total: Int): Boolean = observed(super.progress(c,done,total))
             override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = observed(super.windowWork(c,key))
+            override def publishedContent(c: Claim): Option[PublishedContent] = observed(super.publishedContent(c))
+            override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = observed(super.windowDecision(c,key,published))
             override def reserveAnnotation(c: Claim,key: CheckpointKey): AnnotationReservation = observed(super.reserveAnnotation(c,key))
             override def loadPartial(c: Claim,key: CheckpointKey): PartialLoad = { chained.incrementAndGet(); observed(super.loadPartial(c,key)) }
             override def reserveAnnotation(c: Claim,key: CheckpointKey,prefix: Boolean): AnnotationReservation = { chained.incrementAndGet(); observed(super.reserveAnnotation(c,key,prefix)) }

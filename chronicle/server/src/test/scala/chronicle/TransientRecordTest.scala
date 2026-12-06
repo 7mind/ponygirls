@@ -102,6 +102,8 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     val log=new WorkerLog; val tries=new AtomicInteger(0)
     val wrapper=new ForwardingArchive(f.archive) {
       override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+      override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+      override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
       override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = {
         if(tries.incrementAndGet()==1) {
           // Meanwhile the lease ended and another lane claimed the job.
@@ -132,6 +134,8 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
         val wrapper=new ForwardingArchive(f.archive) {
           override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = { claimed.compareAndSet(null,Deadline.now); super.claim(profiles,scope,lease,large) }
           override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+          override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+          override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
           override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = {
             tries.add(Deadline.now)
             if(Deadline.now<claimed.get+backAfter) throw unavailable else super.holdTransient(c,stage,deadline)
@@ -236,6 +240,8 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     val log=new WorkerLog; val tries=new AtomicInteger(0)
     val wrapper=new ForwardingArchive(f.archive) {
       override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw stateless
+      override def publishedContent(c: Claim): Option[PublishedContent] = throw stateless
+      override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw stateless
       override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome =
         if(tries.incrementAndGet()==1) throw stateless else super.holdTransient(c,stage,deadline)
     }
@@ -257,6 +263,8 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     val log=new WorkerLog; val tries=new AtomicInteger(0); val claimed=new AtomicReference[Claim]; val left=new AtomicReference[JobRecord]
     val wrapper=new ForwardingArchive(f.opened()) {
       override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+      override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+      override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
       override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = {
         if(tries.incrementAndGet()==2) { claimed.set(c); second(c); left.set(f.job(c.jobId)) }
         super.holdTransient(c,stage,deadline)
@@ -293,6 +301,8 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     val log=new WorkerLog; val tries=new AtomicInteger(0); val left=new AtomicReference[JobRecord]
     val wrapper=new ForwardingArchive(f.archive) {
       override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+      override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+      override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
       override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = tries.incrementAndGet() match {
         case 1 => super.holdTransient(c,stage,deadline); throw cut
         case _ => f.advance(1.second); left.set(f.job(c.jobId)); super.holdTransient(c,stage,deadline)
@@ -314,6 +324,8 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     val wrapper=new ForwardingArchive(f.archive) {
       override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = { claimed.compareAndSet(null,Deadline.now); super.claim(profiles,scope,lease,large) }
       override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+      override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+      override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
       // The store takes no record: every try is refused at once.
       override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = { tries.add((Deadline.now,deadline)); throw connectionLost }
     }
@@ -344,6 +356,8 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
       val log=new WorkerLog; val entered=new CountDownLatch(1); val release=new CountDownLatch(1); val tries=new AtomicInteger(0)
       val wrapper=new ForwardingArchive(f.archive) {
         override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+        override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+        override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
         // A try is refused by a failure after which a record is tried again; the one in flight once the cancellation is asked for.
         override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = { tries.incrementAndGet(); entered.countDown(); if(inFlight) release.await(); throw unavailable }
       }
@@ -367,6 +381,8 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
       val log=new WorkerLog; val tries=new AtomicInteger(0); val ended=new AtomicReference[JobRecord]
       val wrapper=new ForwardingArchive(f.archive) {
         override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+        override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+        override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
         override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = {
           // The store's clock passes the lease's end while the worker, by its own, has most of the lease left.
           if(tries.incrementAndGet()==1) { f.advance(lease+1.second); ended.set(f.job(c.jobId)) }
@@ -390,6 +406,8 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
       val log=new WorkerLog; val refusals=new ConcurrentLinkedQueue[Option[StorageFailureClass]]
       val wrapper=new ForwardingArchive(f.opened()) {
         override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+        override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+        override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
         override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome =
           try { val outcome=super.holdTransient(c,stage,deadline); refusals.add(None); outcome } catch { case error: Throwable => refusals.add(StorageFailure.classOf(error)); throw error }
       }
@@ -406,6 +424,8 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     val log=new WorkerLog; val tries=new AtomicInteger(0)
     val wrapper=new ForwardingArchive(f.opened()) {
       override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+      override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+      override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
       override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = { tries.incrementAndGet(); super.holdTransient(c,stage,deadline) }
     }
     assert(lane(wrapper,f.config,log.logger,Worker.Leases.production).once.unsafeRunSync())

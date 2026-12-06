@@ -11,7 +11,7 @@ final class EpochReadDifferentialTest extends munit.FunSuite {
   private def database(f: (Config,Database) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val config=Fixtures.config().copy(maxFileBytes=16*1024*1024); val db=new Database(config,IndexProfileCatalog.current(config)); db.initialize()
-    def reset(): Unit = db.transaction { c => Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_ingest_receipts CASCADE"); Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile) }
+    def reset(): Unit = db.transaction { c => Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_ingest_receipts CASCADE"); Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile); PostgresAdapter.unregistered(c,config) }
     try { reset(); f(config,db) } finally { reset(); db.close() }
   }
   private def time(second: Int): String = f"2026-01-01T00:00:$second%02dZ"

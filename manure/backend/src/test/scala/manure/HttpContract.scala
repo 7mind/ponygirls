@@ -41,7 +41,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
     new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      new AccountPlane(metadata,auth,accounts,gate,hasher,f.clock,config.loginRatePerMinutePerIp))
+      new AccountPlane(metadata,auth,accounts,gate,hasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
   /** The adapter over accounts and artifacts that count the metadata transactions they start (on PostgreSQL each one
     * pooled database transaction); `afterCommit` follows the commit of the n-th of them. */
   private final class Counted(val http: Http,transactions: AtomicInteger):
@@ -387,8 +387,9 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         java.nio.file.Files.createDirectories(directory)
         java.nio.file.Files.writeString(directory.resolve("favicon.svg"),svg)
         java.nio.file.Files.writeString(directory.resolve("private.txt"),"not a dashboard asset")
-        Vector("account.js","account-client.js","common.js","overlays.js","detail.js","upload.js").foreach(name => java.nio.file.Files.writeString(directory.resolve(name),"export {};"))
+        Vector("account.js","account-client.js","models.js","models-client.js","common.js","overlays.js","detail.js","upload.js").foreach(name => java.nio.file.Files.writeString(directory.resolve(name),"export {};"))
         java.nio.file.Files.writeString(directory.resolve("account.css"),"dialog { display: block; }")
+        java.nio.file.Files.writeString(directory.resolve("models.css"),"svg { display: block; }")
         java.nio.file.Files.writeString(directory.resolve("upload.css"),"dialog { display: block; }")
         java.nio.file.Files.createDirectories(directory.resolve("ui/fonts"))
         java.nio.file.Files.writeString(directory.resolve("ui/tokens.css"),":root { --text: #000; }")
@@ -406,7 +407,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         Vector("default-src 'self'","script-src 'self'","object-src 'none'","base-uri 'none'","frame-ancestors 'none'","form-action 'self'")
           .foreach(directive => assert(policy.contains(directive),policy))
       }
-      _ <- Vector("/account.js","/account-client.js","/account.css","/upload.css","/common.js","/overlays.js","/detail.js","/upload.js").traverse_(path => h.app.run(request(Method.GET,path)).flatMap(r => IO {
+      _ <- Vector("/account.js","/account-client.js","/account.css","/models.js","/models-client.js","/models.css","/upload.css","/common.js","/overlays.js","/detail.js","/upload.js").traverse_(path => h.app.run(request(Method.GET,path)).flatMap(r => IO {
         assertEquals(r.status.code,200,path)
         assertEquals(r.headers.headers.find(_.name == CIString("Cache-Control")).map(_.value),Some("no-store"),path)
       }))
@@ -1496,7 +1497,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val search = new Search(faults.search(f.backend.stores(config).search),f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
     (faults,new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp)))
+      new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
   }
   test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file, the unit in which the file is opened included; nothing of a refused unit is stored") { leg.resource.use { f => failingApp(f).flatMap { (faults,h) =>
     /** The status, the failure's code and the Retry-After of `r` when the unit `skip` units on of `port` fails. */

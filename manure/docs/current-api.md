@@ -20,6 +20,15 @@ through `X-Account-Actor`, validated inside the session mutation transaction.
 Domain logout still invalidates browser sessions and bound grants without
 revoking bearer tokens or requiring the account actor header.
 
+## Models view boundary
+
+`GET /api/models/v1` and `GET /api/models/v1/history/<range>` are the shared answers of the dashboard's Models view
+(`shared/model-http/README.md`, "The answer"), for a browser session only; they are no part of this API. No command,
+result, error code or member of `Capabilities` was added for them. A refusal is the `ServerEnvelope` of this API with
+the nil request id, as for every management path that is no operation: `Unauthorized` for a bearer token and for no
+credential, `Forbidden` for an `Origin` that is not the management origin, `NotFound`, `BadEnvelope` for a query
+string, `Unavailable`. Details: [`../backend/README.md`](../backend/README.md), "The Models view".
+
 ## Transport
 
 * Management: `POST /api/current`, `Content-Type: application/json`.

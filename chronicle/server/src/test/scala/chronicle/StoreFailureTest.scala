@@ -79,7 +79,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
   // The units of an attempt that every job makes, in the order the attempt first makes them. A refused read of a
   // checkpoint fails the publication that asked for it, which is the unit the worker makes again.
   private val attemptUnits: List[(PortOperation,PortOperation)] =
-    List(Claim,PublicationParent,Progress,WindowWork,ReserveAnnotation,CheckpointWrite,AuthorizeModelDispatch,PublishProblems,Retire).map(unit => unit -> unit):+(CheckpointRead -> PublishProblems)
+    List(Claim,PublicationParent,Progress,PublishedContent,WindowDecision,ReserveAnnotation,CheckpointWrite,WindowWork,AuthorizeModelDispatch,PublishProblems,Retire).map(unit => unit -> unit):+(CheckpointRead -> PublishProblems)
   RaisedAs.values.foreach { as => on(StorePart.Content,StorePart.Jobs,StorePart.Publications)(s"a unit of a claimed job that the store refuses for another writer, once and twice, is made again within the attempt: the job completes in its one attempt, charged once, never held, and no model is called again; each repeat has its line (raised $as)") { withStore { f =>
     attemptUnits.foreach { (refused,madeAgain) => List(1,2).foreach { times =>
       val lane=new Lane(f,f.config)
@@ -125,7 +125,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
   }}
 
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a unit that the store goes on refusing for another writer is made again a bounded number of times; then the attempt ends and the job is held with back-off, its attempt not charged, and the next attempt completes it") { withStore { f =>
-    List[(PortOperation,Option[IndexingStage])](WindowWork -> None,ReserveAnnotation -> Some(IndexingStage.Annotation),CheckpointWrite -> None,Progress -> None,PublishProblems -> Some(IndexingStage.Publication)).foreach { (refused,stage) =>
+    List[(PortOperation,Option[IndexingStage])](PublishedContent -> None,WindowDecision -> None,ReserveAnnotation -> Some(IndexingStage.Annotation),CheckpointWrite -> None,Progress -> None,PublishProblems -> Some(IndexingStage.Publication)).foreach { (refused,stage) =>
       val lane=new Lane(f,f.config)
       val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
       val before=lane.failures.asked(refused)
@@ -190,7 +190,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a hold's record whose outcome the store could not tell, after it took effect, is tried again after the back-off, and the try is answered with the record: the job is held once") { withStore { f =>
     val lane=new Lane(f,f.config)
     val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
-    lane.failures.refuse(WindowWork,() => StorageFailure(StorageFailureClass.Unavailable,None,new StoreRefusal(StorageFailureClass.Unavailable)),1)
+    lane.failures.refuse(WindowDecision,() => StorageFailure(StorageFailureClass.Unavailable,None,new StoreRefusal(StorageFailureClass.Unavailable)),1)
     lane.failures.lose(HoldTransient,() => CommonFailure(CommonClass.OutcomeUnknown,None))
     assert(lane.once())
     val held=f.job(job)
@@ -247,7 +247,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
       val lane=new Lane(f,f.config)
       val job=f.archive.ingest(owner,Fixtures.snapshot()).jobId
       // The attempt fails transiently: the store cannot be reached when it asks for the window's work.
-      lane.failures.refuse(WindowWork,() => StorageFailure(StorageFailureClass.Unavailable,None,new StoreRefusal(StorageFailureClass.Unavailable)),1)
+      lane.failures.refuse(WindowDecision,() => StorageFailure(StorageFailureClass.Unavailable,None,new StoreRefusal(StorageFailureClass.Unavailable)),1)
       lane.failures.refuse(HoldTransient,conflict(RaisedAs.Common),refusals)
       assert(lane.once())
       (lane,job)
@@ -534,7 +534,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
       f.purge(receipt.sessionId)
     }
     unrecorded("worker-fault",new Lane(f,f.config,answer=_ => IO.raiseError(new IllegalStateException("synthetic: an attempt's failure that is charged"))))(_.refuse(Fail,raised.raise,raised.times))
-    if(raised.endsRecord) unrecorded(Jobs.transientCode,new Lane(f,f.config)) { failures => failures.refuse(WindowWork,unavailable,1); failures.refuse(HoldTransient,raised.raise,1) }
+    if(raised.endsRecord) unrecorded(Jobs.transientCode,new Lane(f,f.config)) { failures => failures.refuse(WindowDecision,unavailable,1); failures.refuse(HoldTransient,raised.raise,1) }
   }
 
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("the worker's lines of a failure as PostgreSQL's adapter classifies it are what they were, for every class PostgreSQL raises: `job claim failed`, `job failed`, `job held` and `job failure not recorded` name the runtime's failure and its SQLSTATE, and no field more") { withStore { f =>

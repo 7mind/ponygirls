@@ -91,6 +91,91 @@ abstract class EmbeddingPartRetirementContract(adapter: StoreAdapter) extends mu
   protected def scene(config: Config)(run: Scene => Unit): Unit = adapter.store(config)(store => run(new Scene(store)))
   private def scene(run: Scene => Unit): Unit = scene(Fixtures.config())(run)
 
+  test("after a start under another embedding space the job that it ended and the job that had failed at its source's head have another run: the removal takes the embedding parts of their earlier runs and none of their decisions") { scene { s => import s.*
+    // Failed at its head with embedding parts, which are kept while its owner may retry it under the same run.
+    val failed=ingested(messages(0,202)); stoppedAtSixthPart(failed.jobId)
+    archive.fail(claim(),IndexingBudget.exceededCode)
+    // Unfinished, with embedding parts of its run.
+    val unfinished=ingested(messages(0,202)); stoppedAtSixthPart(unfinished.jobId)
+    removal()
+    assertEquals(List(failed,unfinished).map(receipt => (state(receipt.jobId),accepted(receipt.jobId))),List((JobState.Failed,(2,5)),(JobState.Queued,(2,5))))
+    val runs=List(failed,unfinished).map(receipt => store.run(receipt.jobId))
+    // The start (the specification of a change of the embedding space, U7.R4): no claim reads those runs again.
+    val changed=store.under(EmbeddingSpaceCases.space(config,"space-2"))
+    assertEquals(List(failed,unfinished).map(receipt => changed.job(receipt.jobId).error),List(Some(IndexingBudget.exceededCode),Some("embedding-space-superseded")))
+    assert(List(failed,unfinished).map(receipt => changed.run(receipt.jobId)).zip(runs).forall(_!=_),"both jobs have another run")
+    assertEquals(List(failed,unfinished).map(receipt => accepted(receipt.jobId)),List((2,5),(2,5)),"the start removes no accepted work itself")
+    removal()
+    assertEquals(List(failed,unfinished).map(receipt => accepted(receipt.jobId)),List((2,0),(2,0)))
+    // U7.R14, U7.R30: the removal took the embedding parts of the run that the session's new job continues and none
+    // of its decisions. That job takes the two decisions which the ended run had accepted, asks the annotation model
+    // for the other two windows, and embeds every part itself.
+    def taken(from: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = Map((IndexingStage.Annotation,0,0)->(from,0,0),(IndexingStage.Annotation,1,0)->(from,1,0))
+    val next=ModelFixtures.worker(changed.archive,annotator,vectors,changed.config,new WorkerLog().logger)
+    assertEquals(calls(assert(next.once.unsafeRunSync(),"no job to claim")),(2,13))
+    val embedding=EmbeddingSpaceJobCases.job(changed,unfinished.sessionId)
+    assertEquals((changed.job(embedding).state,changed.references(embedding)),(JobState.Complete,taken(unfinished.jobId)))
+    // The failure that the start carried: once its owner retries it, it takes what the failed run had accepted alike.
+    val carried=EmbeddingSpaceJobCases.job(changed,failed.sessionId)
+    changed.retry(carried)
+    assertEquals(calls(assert(next.once.unsafeRunSync(),"no job to claim")),(2,13))
+    assertEquals((changed.job(carried).state,changed.references(carried)),(JobState.Complete,taken(failed.jobId)))
+  }}
+
+  test("N12: a job that embeds a session again under another embedding space reads no embedding part of the run that it continues: it embeds every piece itself and records no reference to a part, and that run's parts stay as they were until the removal takes them") { scene { s => import s.*
+    val unfinished=ingested(messages(0,202)); stoppedAtSixthPart(unfinished.jobId)
+    val changed=store.under(EmbeddingSpaceCases.space(config,"space-2"))
+    assertEquals(accepted(unfinished.jobId),(2,5))
+    val next=ModelFixtures.worker(changed.archive,annotator,vectors,changed.config,new WorkerLog().logger)
+    assertEquals(calls(assert(next.once.unsafeRunSync(),"no job to claim")),(2,13),"the two windows that the ended run had not decided, and every embedding part")
+    val embedding=EmbeddingSpaceJobCases.job(changed,unfinished.sessionId)
+    assertEquals((changed.job(embedding).state,changed.references(embedding).keySet.map(_._1)),(JobState.Complete,Set(IndexingStage.Annotation)))
+    assertEquals(accepted(unfinished.jobId),(2,5),"the parts of the ended run were not touched")
+    removal()
+    assertEquals(accepted(unfinished.jobId),(2,0))
+  }}
+
+  test("U7.R14, U7.R30: a session whose embedding space changed twice before a job of it finished: the removal takes the embedding parts of each run that its job continues, once that run has ended, and none of its decisions; the job of the third profile takes the decisions of the first profile's run, which the second profile's run held by reference, sends no request for them, and embeds every piece itself") { scene { s => import s.*
+    val unfinished=ingested(messages(0,202)); stoppedAtSixthPart(unfinished.jobId)
+    def taken(from: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = Map((IndexingStage.Annotation,0,0)->(from,0,0),(IndexingStage.Annotation,1,0)->(from,1,0))
+    // The job of the second profile stops at its sixth part too: it holds the two decisions by reference, and five
+    // embedding parts of its own.
+    val middle=store.under(EmbeddingSpaceCases.space(config,"space-2"))
+    val second=EmbeddingSpaceJobCases.job(middle,unfinished.sessionId)
+    val stopping=ModelFixtures.worker(middle.archive,annotator,vectors,middle.config,new WorkerLog().logger)
+    vectors.failAfter(5)
+    assertEquals(calls(assert(stopping.once.unsafeRunSync(),"no job to claim")),(0,5))
+    assertEquals((middle.job(second).state,middle.references(second),accepted(unfinished.jobId),accepted(second)),(JobState.Queued,taken(unfinished.jobId),(2,5),(0,5)))
+    val held=middle.run(second)
+    removal()
+    assertEquals((accepted(unfinished.jobId),accepted(second)),((2,0),(0,5)),"the first run has ended, and the second has not")
+    val last=store.under(EmbeddingSpaceCases.space(config,"space-3"))
+    removal()
+    assertEquals((accepted(unfinished.jobId),accepted(second)),((2,0),(0,0)))
+    // U7.R14: the run of the second profile's job ended at the second start, and the removal took its embedding
+    // parts. Its references to the first run's decisions stay, as those decisions do: they are of a run that is no
+    // job's any more, and the job of the third profile reads them through the run that it continues. The read of
+    // each of the two windows under a claim of that job, as a worker makes it for a window that is not of published
+    // content, takes the first run's decision.
+    assert(last.run(second)!=held,"the job of the second profile has another run")
+    assertEquals((last.references(second,held),last.references(second)),(taken(unfinished.jobId),Map.empty[(IndexingStage,Int,Int),(UUID,Int,Int)]))
+    val reading=ArchiveStateFixtures.claim(last,"a")
+    PublishedDecisionCases.inputs(messages(0,202),"goal").take(2).zipWithIndex.foreach { case ((_,input),index) =>
+      last.archive.windowDecision(reading,IndexCheckpoints.annotation(reading,index,input),false) match {
+        case WindowDecision.Reused(_) => ()
+        case other => fail(s"the decision of window $index was to be taken through the runs that the job continues: $other")
+      }
+    }
+    assertEquals(last.references(reading.jobId),taken(unfinished.jobId))
+    // The claim's lease ends: the worker takes the job under the same run.
+    last.advance(301.seconds)
+    // The job of the third profile continues the second profile's run, which continues the first's.
+    val next=ModelFixtures.worker(last.archive,annotator,vectors,last.config,new WorkerLog().logger)
+    assertEquals(calls(assert(next.once.unsafeRunSync(),"no job to claim")),(2,13),"the two windows that no run had decided, and every embedding part")
+    val third=EmbeddingSpaceJobCases.job(last,unfinished.sessionId)
+    assertEquals((last.job(third).state,last.references(third)),(JobState.Complete,taken(unfinished.jobId)))
+  }}
+
   for(stopped <- List("among its windows","in its publication, whose staged generation the maintenance removes meanwhile"))
   test(s"a job that failed at its source's head and may be retried with the same run keeps its embedding parts: stopped $stopped, its retry embeds nothing it had embedded") { scene { s => import s.*
     val receipt=ingested(messages(0,202))
@@ -719,6 +804,15 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
   /** The index of the embedding parts in the schema where the connections of `db` make their relations: whether it is
     * valid, and none where that schema has none. */
   private def own(db: Database): Option[Boolean] = db.transaction(c => Sql.one(c,"SELECT i.indisvalid FROM pg_index i JOIN pg_class r ON r.oid=i.indexrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()",Database.embeddingPartIndex)(_.getBoolean(1)))
+
+  test("N12: where a second embedding space is registered the lookup still refuses an embedding key that carries a content hash, and the read of a window's decision refuses an embedding key") { database(Fixtures.config()) { (s,db) => import s.*
+    val changed=store.under(EmbeddingSpaceCases.space(config,"space-2"))
+    changed.archive.ingest("a",request(messages(0,3)))
+    val taken=ArchiveStateFixtures.claim(changed,"a")
+    val key=IndexCheckpoints.key(taken,IndexingStage.Embedding,0,0,"embedding-part-retirement",Json.fromString("one batch"))
+    assertEquals(intercept[DomainError](changed.archive.windowWork(taken,key.copy(contentHash=Some(IndexCheckpoints.hash(Json.fromString("one batch of texts")))))).code,"internal")
+    assertEquals(intercept[DomainError](changed.archive.windowDecision(taken,key,false)).code,"internal")
+  }}
 
   test("the gate looks where the start builds: an own table above the bound without its index refuses the start, naming its size, although the search path has another archive's valid index of the name behind it") { database(Fixtures.config()) { (s,db) => import s.*
     assertEquals((index(db),count(db,"SELECT pg_relation_size('public.ch_index_checkpoints')::int")),(Some(built),0),"the other archive: its index valid, its table empty")

@@ -4,14 +4,17 @@ The parts of Blabber together as the Home Manager module deploys them, for what 
 `docs/drafts/20261127-1430-blabber-product-design.md`, section 13.3, block "U19."): Chromium and (part B) real Pi
 sessions against the packaged native executable behind the listener the module renders, on an owned database, never
 the owner's instance; and (part C) the module's cutover check, search by meaning with a scripted embedding endpoint,
-and a measurement of the native password sign-in on two CPU targets (the packaged default and the oldest baseline). Not a flake check and not a member of `scripts/verify`: it is run by hand.
+a measurement of the native password sign-in on two CPU targets (the packaged default and the oldest baseline), and
+the dashboard's Models view on what the server's own loop recorded. Not a flake check and not a member of
+`scripts/verify`: it is run by hand.
 
 ```bash
 blabber/integration/run.sh browser                      # every scenario of part A (Chromium and the server)
 blabber/integration/run.sh sessions                     # every scenario of part B (real Pi sessions)
-blabber/integration/run.sh part-c                       # every scenario of part C (cutover, search by meaning, the measurement)
+blabber/integration/run.sh part-c                       # every scenario of part C (cutover, search by meaning, the measurement, the Models view)
 blabber/integration/run.sh full                         # every scenario of the unit
 blabber/integration/run.sh page-through-proxy retention-leaves-no-index-row   # named scenarios
+blabber/integration/run.sh models-view                  # the check of the Models view's mounting, alone
 ```
 
 `run.sh` refuses to start while the first number of `/proc/loadavg` is 60 or more. It prints one line per scenario,
@@ -27,7 +30,10 @@ counts), never the page's text, and an action that types a secret fails with a f
 driver prints how long after its teardown it exited (nothing it started is left to keep it alive). A run takes
 about three minutes for `browser`, of which the heartbeat scenario takes 95 s of real time (the server's 30 s heartbeat
 is its subject), and about 70 s for `sessions`, of which pi-sessions waits about 25 s for the revoked session's long
-poll (the extension's 25 s `waitMs` is its subject), and about a minute for `part-c` (two thirds of it the measurement).
+poll (the extension's 25 s `waitMs` is its subject), and about a minute for `part-c` (two thirds of it the measurement)
+before its last scenario. That one, `models-view`, waits for a minute boundary of the server's clock and so takes
+from a few seconds to about a minute and a quarter, by where in a minute it begins; it runs alone as the check of
+the Models view's mounting (`run.sh models-view`).
 
 ## What it starts
 
@@ -69,7 +75,7 @@ poll (the extension's 25 s `waitMs` is its subject), and about a minute for `par
    recorder passes each request on and its answer back unchanged, and keeps the whole of every request in memory (request
    line, headers, body and every string of the body's JSON, keys included; never printed), in order of arrival, so that
    a scenario can ask which of a message's markers reached the endpoint in a range of arrivals, in any field or chunk. `serve` runs with that rendering only during
-   search-by-meaning (with an endpoint, the dashboard's automatic mode is Hybrid, which sees a message only once it is
+   search-by-meaning and models-view (with an endpoint, the dashboard's automatic mode is Hybrid, which sees a message only once it is
    embedded: the other scenarios keep the rendering without one). `environment.nix` also builds, for the measurement,
    the packaged executable's native artifact again for the oldest baseline, `-march=compatibility`, through the
    packaging's `cpuTarget` parameter (`blabber.nativeArtifact.override { cpuTarget = { march = "compatibility";
@@ -264,7 +270,7 @@ and the profile takes its session cookie (`World.signedInTab`), as the browser w
 | `lib/deadline.ts`, `lib/held.ts` | A deadline on an awaited event (its timer cleared when either side wins); answers held back from the page |
 | `lib/provider.ts`, `lib/pi.ts` | Part B: the scripted model provider; Pi sessions (RPC, terminal in tmux), their slots and ends |
 | `scenarios/index.ts` | Every scenario of U19 in `full`'s order, each with its limit; the conditional one |
-| `scenarios/*.ts` | Part A's scenarios; `sessions.ts` part B's; `cutover.ts`, `meaning.ts`, `measurement.ts` part C's |
+| `scenarios/*.ts` | Part A's scenarios; `sessions.ts` part B's; `cutover.ts`, `meaning.ts`, `measurement.ts`, `models.ts` part C's |
 | `tsconfig.json` | The type check: `node_modules/.bin/tsc -p blabber/integration/tsconfig.json` after a run linked `node_modules` (Node on `PATH`) |
 
 ## Adding a scenario
@@ -414,7 +420,7 @@ server labels only answered requests), so a refusal is attributed by its route, 
   two rooms (bob's to the operator in the session's room, the operator's to bob in the other); neither is a hit and no
   request the provider received holds its marker; nor does a message of a room alice is not in.
 
-Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`):
+Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`, `models.ts`):
 
 - **cutover-port-check.** The port is the run's backend port inside the namespace (the rendered check must name
   `127.0.0.1` and it; never 47333). "A process holding the backend port": a child of the driver (Node) listening there,
@@ -468,3 +474,56 @@ Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`):
   server writes no request line for a sign-in, so no server-side duration exists. Reported per build: median,
   quartiles, range and count; per round also the load at its start and end. It passes when every sign-in of both builds
   was answered 200.
+- **models-view** (unit V6 of the embedding models; no entry of the block). The check of the Models view's mounting:
+  it runs alone, `blabber/integration/run.sh models-view`, by hand and on the landing tree of a change of the
+  mounting; in a whole run it is the last of part C. It is the one place where the page of the view meets a real
+  server's answers: the packaged executable with the scripted endpoint as its declared embedding model (the second
+  rendering, to which the scenario switches `serve` and from which it switches back), its own loop writing at the
+  minute boundaries of its clock, its plane behind its admission and the rendered proxy. The dashboard's Chromium
+  cases answer `/api/models/v1` from example answers of the shared plane (`web/README.md`, "Tests"), and the
+  server's suites have no page. **Setup**, under the environment's bounds and the page's: `serve` switched and
+  ready; without a page, through the proxy, the view's resource answers a request without a credential 401
+  `unauthorized` and alice's issued token 403 `forbidden`; alice's tab opened. **Then one bound in real time**, 90 s
+  (`RECORDED_POINT_MS`), from there to the last check. In alice's tab the user menu's items are Account, Access
+  tokens, Models, Sign out, and the view shows the card of the declared model (`contract-suite-scripted`, in use,
+  "Declared in configuration"). **One round, wholly within one minute of the clock** (the host's, which is the
+  server's): the view's reading of the minute the clock is in, as the page lists it (the Latency chart's data at the
+  range "1 h", a row a minute, the calls chosen as Documents and as Queries; no recorded point before the minute's
+  boundary, unless an earlier server of a whole run stopped in that minute and wrote it then); alice's three messages
+  in a room of her own (`00-models-…`); a barrier message of the operator's in `<room>.index` at the endpoint; her
+  one Semantic search of the room, which finds all of hers with `pending` 0. Where fewer than 8 s are left of the
+  current minute (`ROUND_ALLOWANCE_MS`; a round took 0.6 to 1.0 s on 2026-12-06 at loads of 32 to 58) the scenario
+  waits for the next minute's start first. A round that has not ended before its minute's boundary all the same
+  **fails the scenario**, with the second it began at, how far past the boundary it ended and the host's load: a
+  failure by the host's load, with no second round. **The witness is the point of exactly that minute.** A server
+  writes a minute at the boundary that ends it, and a stopped one writes nothing more; the scenario reopens the view
+  every 2 s, as a reader would, until the page lists the minute's point (recorded, or grown beside what an earlier
+  server left of it), opens the view once more, and requires of that row: of the queries' client exactly one call
+  more than before the round (only a search by meaning calls that client, and only the round searches on the server
+  the scenario started), of the documents' client at least three more (a server just started may embed other
+  messages of a run in that minute), and for all calls a median latency. Beside that row it reads that the Latency
+  chart draws points of the hour (it does not tell which drawn point is that minute's), that the tile of the calls
+  counts at least the minute's, that the index line has its four figures in messages, which add up (embedded,
+  waiting and failed are what the index is to hold), that at least alice's messages are embedded (the index holds
+  every indexed message of a run, so the scenario states no total), and that no element of the view carries a
+  `style` attribute; a violation of the page's content security policy would be a console error, which fails any
+  scenario. **What the bound covers, and what it allows**: each wait of the page is given what is left of it, each
+  read of the page and each request is raced against what is left of it, and its failure names the step and what
+  the page listed at the readings before (it reads nothing more). The scenario states what it allows each part and
+  adds it (`BUDGET`): the entry and the card, a reading of 2.5 s; the wait for the minute's start, below 8 s; from
+  the round's start to the boundary, 60 s; the loop's probe of the index, 5 s (its own deadline), and its wake and
+  write, 3 s; until a reading shows the point, 7 s (a reading under way, the pause of 2 s, the next reading); the
+  last reading, 2.5 s: 88 s. These are allowances, not a server's guarantees: only the minute, the wait (below a
+  round's allowance by construction) and the probe's deadline are fixed; the 3 s and the 2.5 s are the scenario's
+  own figures, above what was measured (a reading 0.3 to 0.4 s; from the boundary to a reading that listed the
+  point 0.4 to 2.4 s in four runs of 2026-12-06 at loads of 15 to 26), and the server gives no bound for either (a
+  pass of its loop writes what waits before the minute, and its first cycle runs its upkeep before its first
+  sleep). A part that takes longer than its allowance on a loaded host makes the scenario fail at the bound, or on
+  the count where the loop's pass at a boundary is so late that calls of the round fall to another minute; both are
+  failures by the host's load and say nothing of the view. No product deadline, and no bound of the driver's was
+  changed for it. The scenario
+  reports the second of the minute its round began at, whether it waited for the minute's start, and how far into
+  the bound its last check came. Lines and failures name counts only. Not shown here: which reading of the index
+  the line is when the loop's probe failed at that boundary (the line is then an earlier reading of the run, or
+  none, and the scenario may fail on it); the other ranges; a hold; a server without an endpoint (the Chromium cases
+  and the server's suites).

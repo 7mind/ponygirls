@@ -81,6 +81,15 @@ export function parseAddress(hash) {
   return { view: match ? "detail" : page ? page[1] : "catalogue", id: match ? match[1] : null,
     params: new URLSearchParams(queryAt === -1 ? "" : hash.slice(queryAt + 1)) };
 }
+// Fragments that begin #models belong to the shared Models view (models.js), whatever follows the prefix, on a server
+// that has the view and until the server has said whether it has one (`modelsView` null): the workspace then reads
+// nothing of them. Once the server is known to have no Models view (false) such a fragment is no module's, and is
+// read as every fragment that names no view is.
+export var MODELS_PREFIX = "#models";
+export function modelsFragment(hash, modelsView) { return modelsView !== false && hash.startsWith(MODELS_PREFIX); }
+// The address the workspace reads for a fragment: nothing of a fragment of the Models view, which is the list without
+// a parameter.
+export function workspaceAddress(hash, modelsView) { return parseAddress(modelsFragment(hash, modelsView) ? "" : hash); }
 
 // ── Connection state ─────────────────────────────────────────────────────
 // Whether the dashboard can currently reach the server, from the outcome of every request it makes (connection.fetch

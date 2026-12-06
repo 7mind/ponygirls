@@ -40,38 +40,131 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     if(archive.accepted(slot(claim,key)).isEmpty) key.contentHash.foreach(content => contents(slot(claim,key))=content)
   }
   /** The checkpoint the run's reference at the key's coordinates names, with the output it accepted
-    * (IndexCheckpoints.referenced). */
+    * (IndexCheckpoints.referenced), under its three checks: the third is PublishedDecisions.names, asked with this
+    * archive's own answers. */
   def referenced(claim: Claim,key: CheckpointKey): Option[Json] = references.get(slot(claim,key)).map { reference =>
     if(reference.inputHash!=key.inputHash) throw new CheckpointInputMismatch
     val stored=archive.accepted(reference.source)
-    Check(stored.exists(value => IndexCheckpoints.hash(value)==reference.outputHash) && key.contentHash.forall(expected => contents.get(reference.source).contains(expected)),"internal","checkpoint reference does not name its accepted output")
+    Check(stored.exists(value => IndexCheckpoints.hash(value)==reference.outputHash) &&
+      PublishedDecisions.names(key,contents.get(reference.source),archive.secondSpace(claim.profile),verified(reference.source,key.input)),"internal","checkpoint reference does not name its accepted output")
     stored.get
+  }
+  /** PublishedDecisions.verified of the accepted work at `named` for `input`, when that is a decision
+    * (PublishedDecisions.decision: of stage Annotation, at part 0; the lookup takes work of any part): its stored
+    * input hash is the one computed again for the run that holds it, from its job's profile and its job's revision.
+    * Of that rule's three conditions this archive decides the third alone: every reference here names work of a job
+    * of the claim's session and annotation identity, since only the lookup records one (`reuse`). A named decision
+    * without its job, of another session or of another annotation identity is a state that this archive does not
+    * have, and nothing is decided of it here. */
+  private def verified(named: Slot,input: Json): Boolean = named._3==IndexingStage.Annotation && named._5==0 && {
+    val job=archive.job(named._1).getOrElse(throw new IllegalStateException("the in-memory archive holds no reference to a decision without its job"))
+    archive.acceptedInput(named).contains(PublishedDecisions.inputHash(named._2,job.profile,job.binding,job.digest,named._4,input))
   }
   /** The run of the lineage's root for a published generation, and whether `run` published a version of that lineage up
     * to the published one (IndexCheckpoints.reusableQuery's `published`). */
   private def publishedLineage(session: UUID): Option[(Version,UUID)] = for {
     published <- archive.published(session); version <- versions.get(published.generation); root <- versions.get(version.lineage)
   } yield (version,root.run)
+  /** The own checkpoints of `stage` that carry a content hash, of jobs of `session` and of runs other than `excluded`,
+    * that `matching` admits by their job and that hash, in the order of IndexCheckpoints.reusableQuery: first what the
+    * published lineage accepted (a run of one of its versions up to the published one, or a checkpoint its root's run
+    * took by reference), then the newest revision's, then by job, run, window and part. */
+  private def candidates(session: UUID,excluded: (UUID,UUID),stage: IndexingStage)(matching: (Queued,String) => Boolean): List[Slot] = {
+    val lineage=publishedLineage(session)
+    def accepted(candidate: Slot): Boolean = lineage.exists { (published,root) =>
+      versions.values.exists(version => version.run==candidate._2 && version.lineage==published.lineage && version.version<=published.version) ||
+        references.exists((referrer,reference) => referrer._2==root && reference.source==candidate)
+    }
+    val found=contents.iterator.collect { case (candidate,hash) if candidate._3==stage && (candidate._1,candidate._2)!=excluded => (candidate,hash) }
+      .flatMap((candidate,hash) => archive.job(candidate._1).filter(job => job.session==session && matching(job,hash)).map(candidate -> _.revision)).toList
+    // PostgreSQL orders uuids by their bytes, as their texts order.
+    found.sortBy { case (candidate,revision) => (!accepted(candidate),-revision,candidate._1.toString,candidate._2.toString,candidate._4,candidate._5) }.map(_._1)
+  }
   /** Phase W on a miss (IndexCheckpoints.reuse): the own checkpoint that another run of the claim's source and profile
     * accepted for the key's content hash and stage, the published lineage's first (a run of one of its versions up to the
     * published one, or a checkpoint its root's run took by reference), then the newest revision's, then by job, run,
     * window and part; recorded as the run's reference at the key's coordinates. A confirmed owner rebuild's run takes none. */
   def reuse(claim: Claim,key: CheckpointKey): Option[Json] = key.contentHash.filterNot(_ => archive.rebuilding(claim)).flatMap { content =>
-    val lineage=publishedLineage(claim.sessionId)
-    def accepted(candidate: Slot): Boolean = lineage.exists { (published,root) =>
-      versions.values.exists(version => version.run==candidate._2 && version.lineage==published.lineage && version.version<=published.version) ||
-        references.exists((referrer,reference) => referrer._2==root && reference.source==candidate)
-    }
-    val candidates=contents.iterator.collect { case (candidate,hash) if hash==content && candidate._3==key.stage && (candidate._1,candidate._2)!=(claim.jobId,claim.runId) => candidate }
-      .flatMap(candidate => archive.job(candidate._1).filter(job => job.session==claim.sessionId && job.profile==claim.profile).map(candidate -> _.revision)).toList
-    // PostgreSQL orders uuids by their bytes, as their texts order.
-    candidates.sortBy { case (candidate,revision) => (!accepted(candidate),-revision,candidate._1.toString,candidate._2.toString,candidate._4,candidate._5) }.headOption.flatMap { (found,_) =>
-      archive.accepted(found).map { value =>
-        references(slot(claim,key))=Reference(key.inputHash,found,IndexCheckpoints.hash(value))
-        value
-      }
+    candidates(claim.sessionId,(claim.jobId,claim.runId),key.stage)((job,hash) => job.profile==claim.profile && hash==content).headOption
+      .flatMap(found => archive.accepted(found).map(recorded(claim,key,found,_)))
+  }
+  /** The run's reference at the key's coordinates to the checkpoint `found`, which holds `value`. */
+  private def recorded(claim: Claim,key: CheckpointKey,found: Slot,value: Json): Json = {
+    references(slot(claim,key))=Reference(key.inputHash,found,IndexCheckpoints.hash(value))
+    value
+  }
+  /** The job and the run of each generation that was published without a lineage (`planted`). */
+  private val unversioned=mutable.Map.empty[UUID,(UUID,UUID)]
+  /** PublishedDecisions.published: what a job reads of its source's publication at the beginning of phase W. */
+  def content(claim: Claim): Option[PublishedContent] = for {
+    published <- archive.published(claim.sessionId)
+    if !archive.rebuilding(claim) && archive.identity(claim.profile).contains(published.profile)
+    (epoch,count) <- revisions.get((claim.sessionId,published.revision)); (claimed,messages) <- revisions.get((claim.sessionId,claim.revision))
+    if published.revision==claim.revision || (epoch.nonEmpty && epoch==claimed && count<=messages)
+  } yield PublishedContent(published.generation,published.revision,count)
+  /** PublishedDecisions.chain of a published generation: its versions in their order, each with its number, the
+    * window at which its run's decisions begin, its job and its run; a generation without a lineage alone, from
+    * window 0. Every chain here is whole: a publication's switch writes a version with its job, its run and its
+    * parent, and nothing takes one away but a purge of the source. So the rule's refusal of a chain that is not whole
+    * is not stated here, and a published generation that this archive holds without its publisher is no state of it. */
+  private def chain(generation: UUID): List[(Int,Int,UUID,UUID)] = versions.get(generation) match {
+    case Some(published) => versions.values.filter(version => version.lineage==published.lineage && version.version<=published.version).toList.sortBy(_.version)
+      .map(version => (version.version,version.first,version.job,version.run))
+    case None => List(unversioned.get(generation).map((job,run) => (0,0,job,run)).getOrElse(throw new IllegalStateException("the in-memory archive holds no published generation without the run that published it")))
+  }
+  /** PublishedDecisions.held: the decision that the run `run` of the job `job` holds for the key's input at the key's
+    * window, or what it has there instead. Its own decision, when that is verified for the input; else, having none,
+    * its reference there, when the reference's input hash is the one computed for the holding run and the input and
+    * the work that it names is a decision verified for the input. That the named work holds the output which the
+    * reference recorded is not compared: a checkpoint here is never changed, and one that differs is no state of this
+    * archive. */
+  private def held(job: UUID,run: UUID,key: CheckpointKey): Either[(UnmatchedDecision.Held,UnmatchedDecision.Matched,Boolean),Slot] = {
+    import UnmatchedDecision.{Held,Matched}
+    val at: Slot=(job,run,IndexingStage.Annotation,key.window,0)
+    if(archive.accepted(at).nonEmpty) { if(verified(at,key.input)) Right(at) else Left((Held.Own,Matched.Nothing,contents.contains(at))) }
+    else references.get(at) match {
+      case None => Left((Held.Nothing,Matched.Nothing,false))
+      case Some(reference) =>
+        val holder=archive.job(job).getOrElse(throw new IllegalStateException("the in-memory archive holds no reference without its job"))
+        val stored=archive.accepted(reference.source).getOrElse(throw new IllegalStateException("the in-memory archive holds no reference without the work it names"))
+        if(IndexCheckpoints.hash(stored)!=reference.outputHash) throw new IllegalStateException("the in-memory archive holds no reference to work of another output")
+        if(reference.inputHash!=PublishedDecisions.inputHash(run,holder.profile,holder.binding,holder.digest,key.window,key.input)) Left((Held.Reference,Matched.Nothing,contents.contains(reference.source)))
+        else if(verified(reference.source,key.input)) Right(reference.source) else Left((Held.Reference,Matched.Input,contents.contains(reference.source)))
     }
   }
+  /** IndexCheckpoints.decision after the run's own accepted work held nothing (DummyArchive.windowDecision): where no
+    * second embedding space of the claim's annotation identity is registered, `reuse` and nothing else; where one is,
+    * PublishedDecisions.read. Nothing for a confirmed owner rebuild's run; else the first of the published
+    * decision (a job of another space: the published generation's profile is a registered profile of the claim's
+    * annotation identity on another embedding space; at every window), the decision of a run that the run continues,
+    * the nearest first, each asked once (a window that is not of published content), and the lookup by content hash
+    * over the registered profiles of the claim's annotation identity (a window that is not expected): a candidate
+    * is a decision (at part 0, where `reuse` takes work of any part), its content hash is the key's for a job of the
+    * claim's profile and the one of the key's input under its own profile for another job, and one of another
+    * profile is taken only when it is verified for the input. What is taken is recorded as the run's reference to
+    * the decision itself. */
+  def decision(claim: Claim,key: CheckpointKey,published: Boolean): WindowDecision =
+    if(!archive.secondSpace(claim.profile)) reuse(claim,key).fold(WindowDecision.Undecided)(WindowDecision.Reused(_))
+    else if(archive.rebuilding(claim)) WindowDecision.Undecided
+    else {
+      val profiles=archive.identity(claim.profile)
+      val compared=archive.published(claim.sessionId).filter(publication => profiles.get(publication.profile).exists(_!=profiles(claim.profile))).map { publication =>
+        val (version,_,job,run)=chain(publication.generation).findLast(_._2<=key.window).getOrElse(throw new IllegalStateException("the in-memory archive holds no chain without a version from window 0"))
+        held(job,run,key).left.map((stored,matched,content) => UnmatchedDecision(publication.generation,Some(version),stored,matched,content))
+      }
+      val expected=published && compared.nonEmpty
+      def continued(from: (UUID,UUID),followed: Set[(UUID,UUID)]): LazyList[(UUID,UUID)] =
+        archive.continued(from._1,from._2).filterNot(followed).fold(LazyList.empty)(next => next #:: continued(next,followed+next))
+      def byContent: Option[Slot] = key.contentHash.flatMap { own =>
+        candidates(claim.sessionId,(claim.jobId,claim.runId),IndexingStage.Annotation)((job,hash) => profiles.contains(job.profile) && hash==(if(job.profile==claim.profile) own else IndexCheckpoints.content(job.profile,key.input)))
+          .find(candidate => candidate._5==0 && (archive.job(candidate._1).exists(_.profile==claim.profile) || verified(candidate,key.input)))
+      }
+      compared.flatMap(_.toOption)
+        .orElse(if(published) None else continued((claim.jobId,claim.runId),Set((claim.jobId,claim.runId))).map((job,run) => held(job,run,key)).collectFirst { case Right(found) => found })
+        .orElse(if(expected) None else byContent)
+        .map(found => WindowDecision.Reused(recorded(claim,key,found,archive.accepted(found).getOrElse(throw new IllegalStateException("the in-memory archive took a decision that it does not hold")))))
+        .getOrElse(compared.flatMap(_.left.toOption).filter(_ => expected).fold(WindowDecision.Undecided)(WindowDecision.Unmatched(_)))
+    }
   /** The run's references of one window and stage removed, and the content hashes of its own checkpoints there
     * (IndexCheckpoints.discard); discarded embedding parts may be what the run's staged pieces were written from, which
     * are then written again (PassageStorage.invalidatePieces). Returns the references removed. */
@@ -89,9 +182,11 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   def unnamed(removed: Set[Slot]): Unit = { references.filterInPlace((_,reference) => !removed(reference.source)); contents--=removed }
   /** The accepted work of other runs that the job's current run took by reference: its coordinates (stage, window, part)
     * and the job, window and part of the checkpoint each names (ContractStore.references). */
-  def referencesOf(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = archive.job(job).fold(Map.empty) { current =>
-    references.iterator.collect { case (referrer,reference) if referrer._1==job && referrer._2==current.run => (referrer._3,referrer._4,referrer._5) -> (reference.source._1,reference.source._4,reference.source._5) }.toMap
-  }
+  def referencesOf(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = archive.job(job).fold(Map.empty)(current => referencesOf(job,current.run))
+  /** The same of the run `run` of the job, whether or not it is the job's run now: a run's references stay when it
+    * has ended. */
+  def referencesOf(job: UUID,run: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] =
+    references.iterator.collect { case (referrer,reference) if referrer._1==job && referrer._2==run => (referrer._3,referrer._4,referrer._5) -> (reference.source._1,reference.source._4,reference.source._5) }.toMap
 
   // Search entries (ch_search_chunks) and the tags of what is published (ch_lineage_tags, ch_generation_tags).
   /** The pieces that can be searched: a piece's chunk id with the generation that wrote it (its origin). A piece of a
@@ -106,8 +201,9 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     * the own tags of a generation without a lineage. */
   def generatedTags(generation: UUID): List[String] = versions.get(generation).fold(ownTags.getOrElse(generation,Nil))(version => tagCounts.getOrElse(version.lineage,Map.empty).keys.toList)
   /** A publication stored without its validation, as a generation without a lineage (ContractStore.storePublication):
-    * its pieces' entries in the place of every entry of the session, and its tags. */
-  def planted(generation: UUID,replaced: Set[UUID],chunks: List[IndexedChunk]): Unit = {
+    * its pieces' entries in the place of every entry of the session, and its tags; `job` and `run` published it. */
+  def planted(generation: UUID,replaced: Set[UUID],chunks: List[IndexedChunk],job: UUID,run: UUID): Unit = {
+    unversioned(generation)=(job,run)
     entries.filterInPlace((_,origin) => !replaced(origin))
     chunks.foreach(indexed => entries(indexed.chunk.id)=generation)
     ownTags(generation)=chunks.flatMap(_.chunk.tags).distinct
@@ -159,7 +255,9 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   def epochOf(session: UUID,revision: Int): Option[UUID] = revisions.get((session,revision)).flatMap(_._1)
 
   // Published generations: lineage, version and cut (ch_generations.lineage, lineage_version; ch_generation_lineage).
-  private final case class Version(session: UUID,run: UUID,lineage: UUID,version: Int,cut: Option[Json],pieces: Int)
+  /** `job` and `run` published it; `first`: the window at which its run's decisions begin (0 for a root, its parent's
+    * last window for a later version). */
+  private final case class Version(session: UUID,job: UUID,run: UUID,lineage: UUID,version: Int,first: Int,cut: Option[Json],pieces: Int)
   private val versions=mutable.Map.empty[UUID,Version]
   /** The latest version of the parent's lineage must be the parent (PassageStorage.latest). */
   private def latest(parent: PublicationParent): Unit =
@@ -227,7 +325,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     val staged=stagings.filter((_,staging) => jobs(staging.job)).keys.toList
     stagings--=staged; staged.foreach(dropped)
     tagCounts--=versions.valuesIterator.filter(_.session==session).map(_.lineage).toSet
-    versions.filterInPlace((_,version) => version.session!=session)
+    versions.filterInPlace((_,version) => version.session!=session); unversioned.filterInPlace((_,publisher) => !jobs(publisher._1))
     references.filterInPlace((referrer,reference) => !jobs(referrer._1) && !jobs(reference.source._1)); contents.filterInPlace((slot,_) => !jobs(slot._1))
     val stored=revisions.keys.filter(_._1==session).toList
     val epochs=stored.flatMap(key => revisions(key)._1).distinct.size
@@ -322,7 +420,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     }
     def written(step: Int)(batch: Vector[ProblemRows.Piece]): Unit = {
       owned(claim,staging)
-      Check(batch.forall(_.vector.size==config.embedding.dimensions),"invalid","publication embedding")
+      Check(batch.forall(_.vector.size==archive.dimensions),"invalid","publication embedding")
       archive.refuse { case StoreOperation.StagePieces(ordinal) => batch.exists(_.ordinal==ordinal); case _ => false }
       batch.foreach(piece => staging.pieces.getOrElseUpdate(piece.ordinal,piece))
       staging.point=staging.point.copy(step=step)
@@ -391,7 +489,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
         val generation=staging.point.generation
         val rows=parent.fold(root(staging))(version(staging,_))
         archive.switch(claim,generation,rows) && {
-          versions(generation)=Version(claim.sessionId,claim.runId,parent.fold(generation)(_.lineage),parent.fold(0)(_.version+1),staging.cut,rows.chunks.size)
+          versions(generation)=Version(claim.sessionId,claim.jobId,claim.runId,parent.fold(generation)(_.lineage),parent.fold(0)(_.version+1),parent.fold(0)(_.cut.window),staging.cut,rows.chunks.size)
           // A lineage's counts at its latest version: the tags of the pieces that version holds.
           tagCounts(parent.fold(generation)(_.lineage))=counts(rows.chunks)
           // A root replaces what was published: the replaced generation is queued for retirement (PostgresArchive.switch).
@@ -405,8 +503,9 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
 object MemoryPublications {
   /** The coordinates of accepted work: job, run, stage, window, part. */
   type Slot=(UUID,UUID,IndexingStage,Int,Int)
-  /** A job as the queue keeps it: its source, profile, revision and current run. */
-  final case class Queued(session: UUID,profile: String,revision: Int,run: UUID)
+  /** A job as the queue keeps it: its source, profile, revision and current run, and of its revision what the key of
+    * its accepted work holds (IndexCheckpoints.key): the revision's binding id and its snapshot's digest. */
+  final case class Queued(session: UUID,profile: String,revision: Int,run: UUID,binding: UUID,digest: String)
   /** A source's published generation: `current`, in a current passage format. */
   final case class Published(generation: UUID,revision: Int,profile: String,retired: Boolean,current: Boolean)
   /** What the publications read and change of the archive that holds them. */
@@ -417,12 +516,25 @@ object MemoryPublications {
     def leased(claim: Claim): Boolean
     /** Fails `invalid` unless the claim's profile publishes passages. */
     def requirePolicy(claim: Claim): Unit
+    /** The dimensions of the embedding space of the archive's process: the width of every piece that a publication
+      * of that process stages (PostgresArchive.writePieces judges a piece by its own process's configuration). */
+    def dimensions: Int
     def job(id: UUID): Option[Queued]
     def published(session: UUID): Option[Published]
     /** The rows of a switched generation that still has them. */
     def content(generation: UUID): Option[ProblemsPublication]
     /** The own checkpoint at the coordinates. */
     def accepted(slot: Slot): Option[Json]
+    /** The input hash with which the own checkpoint at the coordinates was accepted. */
+    def acceptedInput(slot: Slot): Option[String]
+    /** A profile of `profile`'s policy and descriptor is registered on another embedding space than `profile`'s
+      * (PublishedDecisions.secondSpace). */
+    def secondSpace(profile: String): Boolean
+    /** The registered profiles of `profile`'s policy and descriptor (its annotation identity), `profile` among them,
+      * each with its embedding space; none when `profile` is not registered. */
+    def identity(profile: String): Map[String,String]
+    /** The run that the run `run` of the job `job` continues (ch_run_continuations). */
+    def continued(job: UUID,run: UUID): Option[(UUID,UUID)]
     /** The claim's run is a confirmed owner rebuild's (a member of its cohort). */
     def rebuilding(claim: Claim): Boolean
     /** An explicit rebuild would retire the source's earlier generations at the claim's publication. */

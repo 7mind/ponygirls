@@ -6,15 +6,80 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Clock,Instant,ZoneOffset}
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
+import scala.jdk.CollectionConverters.*
 
 /** PostgreSQL through the production adapters, on the database the runner owns (CHRONICLE_TEST_JDBC). The SQL a case needs
   * beside the ports to arrange or observe state is in this file, not in the suites. */
 object PostgresAdapter extends StoreAdapter {
   /** The variable in which a runner names the JDBC URL of the database it owns. */
   private val runnerDatabase = "CHRONICLE_TEST_JDBC"
+  /** How a runner shows which databases are its own, in the form of the ClickHouse fixture's interlock
+    * (ponygirls.clickhouse.OwnedServer): the variable names the runner's root directory, and the file `markerFile` of
+    * that directory names every database that the runner made and serves, one line each, the word `Marker` and the
+    * JDBC URL. chronicle/scripts/test-postgres.sh writes the file beside its clusters. */
+  private val runnerRoot = "PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT"
+  private val markerFile = ".owned-test-only"
+  val Marker = "ponygirls-owned-chronicle-postgres-test-v1"
+  /** The refusal of a database that the runner's marker does not name: the message of the failure that it raises,
+    * which is no [[DomainError]], so that no case takes it for a refusal of the product that it expects. */
+  val unowned = s"refused: no database of this run's own: chronicle/scripts/test-postgres.sh names the databases that it made in the file $markerFile of its root directory ($runnerRoot), and Chronicle's PostgreSQL fixtures, which migrate and empty a database, open no other"
+  /** What a suite of this test tree writes before `jdbc:postgresql://` in a URL that it opens: the prefix of a JDBC
+    * driver that the suite registers in front of PostgreSQL's, and that takes its prefix off before it gives the rest
+    * to PostgreSQL's driver. A closed list, each as its suite states it: SourceProbe's (ReadSourceFixture), and those
+    * of CheckpointSnapshotBudgetTest, IndexedSearchSnapshotTest, AccountHttpCharacterisationTest and
+    * LoginAttemptsHttpTest. */
+  private val wrappers = Set("jdbc:chronicle-source:","jdbc:measure-source:","jdbc:chronicle-snapshot:","jdbc:chronicle-account-characterisation:","jdbc:chronicle-login-attempts:")
+  /** The same of the drivers that a case registers under a name of its own: the text listed here, then
+    * `ownName`. RetryFailedActionsTest's four, OwnerReindexActionsTest's and BrowserWebSocketTest's. */
+  private val ownWrappers = Set("jdbc:chronicle-counted:","jdbc:chronicle-delayed:","jdbc:chronicle-postwrite:","jdbc:chronicle-rollback-failure:","jdbc:owner-actions-","jdbc:heartbeat-")
+  /** A UUID as java.util.UUID prints one, and the colon that ends a prefix. */
+  private val ownName = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:".r
+  /** The names of the parameters that the fixtures of this test tree append to a URL that they open. A closed list:
+    * the schemas of a connection's path (Fixtures.ownSchema, this adapter's fixtures of the activity and of the
+    * hints, RetryFailedJobsTest, EmbeddingIdentityStartTest, IndexProfilesTest), settings of its session
+    * (ArchiveIndexTest, ArchiveSearchTest, ArchiveHeadCandidateTest, EmbeddingIdentityStartTest, EpochSchemaTest),
+    * and the session's name with what the driver is to assume of the server's version (ArchiveHeadCandidateTest).
+    * None is a name by which PostgreSQL's driver takes a host, a port, a database, a service file or a socket
+    * factory. */
+  private val parameters = Set("currentSchema","options","ApplicationName","assumeMinServerVersion")
+  /** The safety interlock, decided in this one place for every fixture: whether a JDBC URL names a database that the
+    * runner of `environment` made. A start migrates a database, and a reset empties it and removes its registry and
+    * its users, so the fixtures open only what the marker file of the runner's root names: without a root, without
+    * the file, and for a URL that no line of the file names, nothing. A URL is taken as a configuration states it or
+    * as a driver reports it of a connection, and it names a database of the runner's only where all three hold.
+    * Before `jdbc:postgresql://` stands nothing, or exactly the prefix of a wrapping driver of this test tree
+    * (`wrappers`, `ownWrappers`). The text from there up to the first `?` is a line of the file. And every parameter
+    * after that `?` has a name of `parameters`: PostgreSQL's driver takes its destination from parameters as well
+    * as from the text before them, under more names than a list of them would hold, so any name outside the list
+    * makes the URL name no database of the runner's, whatever its value. The parameters are read as that driver
+    * reads them: they are divided at `&`, a parameter's name ends at its first `=` or is the whole of it, and names
+    * are compared exactly, letter case included. A parameter with nothing in it, which the driver passes over, has
+    * no name of the list and is refused. Pure, but for reading the file. */
+  private[chronicle] def owned(environment: String => Option[String]): String => Boolean = {
+    val named=environment(runnerRoot).map(java.nio.file.Path.of(_,markerFile)).filter(java.nio.file.Files.isRegularFile(_))
+      .fold(Set.empty[String])(file => java.nio.file.Files.readAllLines(file).asScala.collect { case line if line.startsWith(s"$Marker ") => line.stripPrefix(s"$Marker ") }.toSet)
+    def wrapper(prefix: String): Boolean = wrappers(prefix) || ownWrappers.exists(stated => prefix.startsWith(stated) && ownName.matches(prefix.stripPrefix(stated)))
+    url => {
+      val from=url.indexOf("jdbc:postgresql://")
+      from>=0 && (from==0 || wrapper(url.take(from))) && {
+        val (database,query)=url.substring(from).span(_!='?')
+        named(database) && (query.isEmpty || query.tail.split("&",-1).forall(parameter => parameters(parameter.takeWhile(_!='='))))
+      }
+    }
+  }
+  /** The decision for this JVM: its environment and its runner's marker, read once. */
+  private lazy val own: String => Boolean = owned(sys.env.get)
+  /** Fails the calling case unless `owns` says that the runner made the database that `url` names. */
+  private def admit(owns: String => Boolean,url: String): Unit = if(!owns(url)) throw new IllegalStateException(unowned)
+  /** The JDBC URL of the database that the runner names for this JVM, where a suite first asks for its database: the
+    * fixtures' configuration takes it from here (Fixtures.config, the one place of the test tree where the variable
+    * becomes a URL). None outside a runner. A URL that the runner's marker does not name is refused here: a failure
+    * and never a skip, before anything opens that database. */
+  def named(): Option[String] = { val url=sys.env.get(runnerDatabase); url.foreach(admit(own,_)); url }
   /** Chronicle's convention for a missing database: outside the runners a PostgreSQL case is skipped, explicitly; the
-    * runners set CHRONICLE_REQUIRE_POSTGRES, under which it fails. */
-  def required(): Unit = if(!sys.env.contains(runnerDatabase)) {
+    * runners set CHRONICLE_REQUIRE_POSTGRES, under which it fails. A database that is named and is not the runner's
+    * own fails the case ([[named]]). */
+  def required(): Unit = if(named().isEmpty) {
     Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required")
     munit.Assertions.assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh")
   }
@@ -22,36 +87,95 @@ object PostgresAdapter extends StoreAdapter {
     * sources, epochs, uploads, ingest receipts, rebuild requests, sharing groups, sessions, tokens, mutation receipts and
     * collector reports, with every table that references one of them (CASCADE: revisions, jobs and their checkpoints and
     * annotation ledger, generations and what they publish, members and invitations); the owners' indexing choices; and
-    * every owner target, set to `config`'s profile at epoch 0. What a start writes alike for every case stays: users,
-    * profiles and spaces, the schema ledger, and the security epoch, which only grows. A configured static token goes
-    * with the tokens; a case that needs one starts the database again. Reached through [[database]] only, which has
-    * refused every database but the runner's by then. */
+    * every owner target, set to `config`'s profile at epoch 0; and every registered profile and embedding space but
+    * `config`'s own, with the records of a retargeting, and every user that `config` does not declare
+    * ([[unregistered]]). What a start writes alike for every case stays: the users of `config`, its profile and its
+    * space, the schema ledger, and the security epoch, which only grows.
+    * A configured static token goes with the tokens; a case that needs one starts the database again. Reached through
+    * [[database]] only, which has refused every database but the runner's by then. */
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
     Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ponygirls_account_tokens,ch_mutations,ch_collector_progress CASCADE")
     unchosen(c)
-    Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile); ()
+    Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
+    unregistered(c,config)
+  }
+  /** Removes what starts under other configurations than `config` left for a start and a job of this one to act on:
+    * every registered profile but `config`'s one, every embedding space but that profile's, and the records of a
+    * retargeting (the rows of ch_embedding_space_changes). A start registers the profiles it is given and never
+    * removes one, so a profile of another embedding space that a case registered (a start under another `embedding`
+    * block, a second deployment's start, a planted row) would stay for every case and suite that follows in the
+    * group's database, and what is registered decides what a start and a job do there: whether a second embedding
+    * space of an annotation identity is registered, and whether a retargeting is on record
+    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R1, U7.R8, U7.R11, U7.R31). So a case
+    * finds the registry of its own configuration alone and no record, and one that needs a second space registers it
+    * itself. With them go the users that `config` does not declare ([[undeclared]]): a case begins with the users of
+    * its own configuration alone. Called in the caller's transaction by every reset that follows a start of `config`:
+    * this adapter's ([[empty]]) and that of each suite that has a fixture of its own, where the sources are emptied.
+    * The runs that jobs continue (ch_run_continuations) go with their jobs, where the sources are emptied. Nothing
+    * references a registry row by a foreign key: a target, a job or a generation that is left naming a removed profile
+    * names an unregistered one. Refused before its first statement on a connection of a database that the runner's
+    * marker does not name ([[owned]]): the connection's own URL decides, as its driver reports it, whatever
+    * configuration the caller built and whatever it asked before. */
+  def unregistered(c: java.sql.Connection,config: Config): Unit = { admit(own,c.getMetaData.getURL); registry(c,config); undeclared(c,config) }
+  /** The registry's part of [[unregistered]]: the profiles, the embedding spaces and the records. Alone it is what
+    * this adapter takes back when a case ends, for what the case's starts registered: the case's sources are still
+    * there then, and no user is removed. */
+  private def registry(c: java.sql.Connection,config: Config): Unit = {
+    Sql.exec(c,"DELETE FROM ch_embedding_space_changes")
+    Sql.exec(c,"DELETE FROM ch_index_profiles WHERE profile<>?",config.profile)
+    Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id<>?",EmbeddingSpaceDescriptor.from(config.embedding).id); ()
+  }
+  /** Removes every user that `config` does not declare, with what refers to it. A start writes the users it is given
+    * and never removes one: a user that an earlier case or suite declared (a store whose own configuration has more
+    * users, a start on a pool of a case's own) stays in the group's database, disabled by the next start, with its
+    * owner target, and a later case that counts owners finds it. Which suites share a database follows from the list
+    * of all suites (project/TestGroups.scala), so without this a case passed or failed by the suites that happened to
+    * run before it. An imperative account is no declared user and goes alike, with its projection.
+    *
+    * What refers to a user, and goes here in this order. By a foreign key to ch_users: the members of its rebuild
+    * requests and the requests, its memberships, the invitations to it, its groups (with their members and
+    * invitations), its tokens, mutation receipts, ingest receipts, collector reports, uploads (with their parts) and
+    * its owner target. By the owner's id without a foreign key: its browser sessions, the enrollments of its name and
+    * its imperative account, and its fingerprint in the shared directory (ponygirls_account_users). By a hash of the
+    * owner's id: its indexing choice. Then its row of ch_users. Its sources refer to it too, with everything of
+    * theirs: a reset calls this where the sources are emptied, and a source that is left refuses the removal (the
+    * foreign key). */
+  private def undeclared(c: java.sql.Connection,config: Config): Unit = {
+    val declared=c.createArrayOf("text",config.users.map(_.id).toArray[AnyRef])
+    def removed(statement: String): Unit = scala.util.Using.resource(c.prepareStatement(statement)) { delete => delete.setArray(1,declared); delete.executeUpdate(); () }
+    List("ch_reindex_members" -> "owner","ch_reindex_requests" -> "owner","ch_members" -> "user_id","ch_invites" -> "target","ch_groups" -> "owner","ch_tokens" -> "owner","ch_mutations" -> "owner",
+      "ch_ingest_receipts" -> "owner","ch_collector_progress" -> "owner","ch_uploads" -> "owner","ch_owner_targets" -> "owner","ponygirls_account_sessions" -> "owner",
+      "ponygirls_imperative_enrollments" -> "username","ponygirls_imperative_users" -> "id","ponygirls_account_users" -> "id")
+      .foreach((table,column) => removed(s"DELETE FROM $table WHERE $column<>ALL(?::text[])"))
+    removed(s"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle' AND owner_key NOT IN(SELECT ${ponygirls.auth.IndexingPreferenceSql.ownerKeySql("declared.id")} FROM unnest(?::text[]) declared(id))")
+    removed("DELETE FROM ch_users WHERE id<>ALL(?::text[])")
   }
   /** Removes the owners' indexing choices: every owner's indexing is the configuration's default again. */
   private def unchosen(c: java.sql.Connection): Unit = { Sql.exec(c,"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle'"); () }
   /** The database started with `config` and emptied, for one case; its pool is closed afterwards. The owners' indexing
     * choices that the case made are removed when it ends, as they are before it starts: the suite that follows in the
-    * group's database may have a fixture of its own that does not reset them, and would find an owner's indexing off. */
-  def database(config: Config)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase))(run) }
+    * group's database may have a fixture of its own that does not reset them, and would find an owner's indexing off.
+    * So are the profiles and embedding spaces that the case's starts registered beyond `config`'s own, and the
+    * records that they left of a retargeting ([[registry]]): the suite that follows may not reset them either,
+    * and its first start would act on them. */
+  def database(config: Config)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase),own)(run) }
   /** The refusal of a configuration that names another database than the runner's. */
   val foreignDatabase = s"the configuration's JDBC URL is not the one $runnerDatabase names: this fixture starts and empties only the runner's database"
-  /** [[database]] for a runner that names the JDBC URL `runner` (none: the variable is unset). The safety interlock: a start
-    * migrates and the reset empties, so `config` is refused before its database is opened unless it names that URL exactly,
-    * whatever configuration a caller builds. */
-  private[chronicle] def database(config: Config,runner: Option[String])(run: PostgresStore => Unit): Unit = {
+  /** [[database]] for a runner that names the JDBC URL `runner` (none: the variable is unset) and whose marker
+    * decides `owned` ([[owned]]). The safety interlock: a start migrates and the reset empties, so `config` is refused
+    * before its database is opened unless it names that URL exactly, whatever configuration a caller builds, and
+    * unless the runner made that database. */
+  private[chronicle] def database(config: Config,runner: Option[String],owned: String => Boolean)(run: PostgresStore => Unit): Unit = {
     Check(runner.contains(config.jdbcUrl),"test",foreignDatabase)
+    admit(owned,config.jdbcUrl)
     val catalog=IndexProfileCatalog.current(config); val db=new Database(config,catalog)
     try {
       db.initialize(); empty(db,config)
       val store=new PostgresStore(config,catalog,db)
       // A case of the accounts is taken back to what the database held before it ([[restore]]): not by [[forget]],
       // which deletes a user the case declared whether or not the database had it before. Every other case as before.
-      try run(store) finally { store.close(); store.accountsHeld.fold(forget(db,config,store.declaredBeyond))(held => restore(db,config,held)); db.transaction(unchosen) }
+      try run(store) finally { store.close(); store.accountsHeld.fold(forget(db,config,store.declaredBeyond))(held => restore(db,config,held)); db.transaction { c => unchosen(c); registry(c,config) } }
     } finally db.close()
   }
   /** The tables in which a unit of the account units writes a row that [[empty]] leaves, each with the key of its
@@ -86,14 +210,12 @@ object PostgresAdapter extends StoreAdapter {
     db.transaction(c => accountTables.zip(held.keys).foreach { case ((table,key),keys) => Sql.exec(c,s"DELETE FROM $table WHERE $key NOT IN(SELECT jsonb_array_elements_text(?::jsonb))",keys) })
     db.initialize(); empty(db,config)
   }
-  /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration): the store emptied again,
-    * then each such user deleted with its target, so that the next case and the next suite find the users of their own
+  /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration) when the case ends:
+    * the store emptied again, which removes every user that `config` does not declare ([[undeclared]]), so that a
+    * suite that follows with a fixture of its own, which may not reset the users, finds those of the fixtures'
     * configuration alone. For a case that asked for neither the account units nor an `Auth`; one that did is taken
     * back by [[restore]]. */
-  private def forget(db: Database,config: Config,users: Set[String]): Unit = if(users.nonEmpty) {
-    empty(db,config)
-    db.transaction(c => users.foreach { user => Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner=?",user); Sql.exec(c,"DELETE FROM ch_users WHERE id=?",user) })
-  }
+  private def forget(db: Database,config: Config,users: Set[String]): Unit = if(users.nonEmpty) empty(db,config)
   def store(config: Config)(run: ContractStore => Unit): Unit = database(config)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = ActivitySchema.seeded(seed)(run)
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = HintSchema.seeded(seed)((provided,_) => run(provided))
@@ -111,7 +233,9 @@ extension (archive: PostgresArchive) {
   def headSnapshot(reader: String,id: UUID): IngestRequest = PostgresAdapter.headSnapshot(archive,reader,id)
 }
 /** One emptied database for one case. `db` and `postgres` are for the cases that only PostgreSQL has. */
-final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,val db: Database) extends ContractStore {
+final class PostgresStore private (val config: Config,val catalog: IndexProfileCatalog,val db: Database,shared: PostgresStore.Case) extends ContractStore {
+  /** The store of a case: the process of `config` on the case's database. */
+  def this(config: Config,catalog: IndexProfileCatalog,db: Database) = this(config,catalog,db,new PostgresStore.Case(config))
   val postgres: PostgresArchive = new PostgresArchive(db,config)
   def archive: SessionArchive & SessionReads = postgres
   /** The pool of the Lost faults, once a case asked for one: archives opened afterwards work on it. */
@@ -127,8 +251,26 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
     }
     FaultNames(classOf[ponygirls.runtime.JdbcFailure].getName,PostgresFaults.state(fault))
   }
-  /** Ends the faults: the trigger of a refused one, the pool of a lost one. */
-  def close(): Unit = synchronized { try db.transaction(PostgresFaults.drop) finally lossy.foreach(_._2.close()) }
+  /** Ends the faults: the trigger of a refused one, the pool of a lost one; and the pools of the processes that the
+    * case started beside its store ([[under]]). */
+  def close(): Unit = try ended() finally shared.close()
+  private def ended(): Unit = synchronized { try db.transaction(PostgresFaults.drop) finally lossy.foreach(_._2.close()) }
+  /** ContractStore.under: a store of `declared` on this database, on a pool of its own, its start made. Its faults
+    * and its pool end with the case's store. */
+  def under(declared: Config): PostgresStore = {
+    Check(declared.jdbcUrl==config.jdbcUrl,"test","a process beside a store is one on the store's database")
+    val executed=IndexProfileCatalog.current(declared); val pool=new Database(declared,executed)
+    val process=new PostgresStore(declared,executed,pool,shared)
+    shared.beside(() => try process.ended() finally pool.close())
+    process.lifecycle.start(process.declaration(declared),_ => ())
+    process
+  }
+  def register(declared: Config): Unit = db.transaction(IndexProfileCatalog.current(declared).register)
+  def run(job: UUID): UUID = db.transaction(c => Sql.one(c,"SELECT run_id FROM ch_jobs WHERE id=?",job)(_.getObject(1,classOf[UUID])).get)
+  def continuations: Map[(UUID,UUID),(UUID,UUID)] = db.transaction(c => Sql.rows(c,"SELECT job_id,run_id,ended_job,ended_run FROM ch_run_continuations") { r =>
+    (r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID])) -> (r.getObject(3,classOf[UUID]),r.getObject(4,classOf[UUID]))
+  }.toMap)
+  def spaceChanges: List[EmbeddingSpaceChange.Record] = db.transaction(c => Sql.rows(c,s"SELECT ${EmbeddingSpaceChange.Record.columns} FROM ch_embedding_space_changes ORDER BY id")(EmbeddingSpaceChange.Record.read))
   val reindex: OwnerReindex = new PostgresOwnerReindex(db)
   val collectors: CollectorProgressStore = new PostgresCollectorProgressStore(db)
   val search: PostgresSearch = new PostgresSearch(db,postgres,config)
@@ -170,18 +312,18 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
     def activeImperativeAccounts(): Int = process.activeImperativeAccounts()
     def imperativeAccountsSealedByAnotherKey(keyId: String): Int = process.imperativeAccountsSealedByAnotherKey(keyId)
   }
-  /** The users that declarations of this case named and the store's own configuration does not. */
-  private val beyond=scala.collection.mutable.Set.empty[String]
-  def declaredBeyond: Set[String] = synchronized(beyond.toSet)
-  def declaration(declared: Config): ArchiveDeclaration = synchronized {
+  /** The users that declarations of this case named and the configuration of the case's store does not. */
+  def declaredBeyond: Set[String] = shared.declaredBeyond
+  def declaration(declared: Config): ArchiveDeclaration = {
     // Before the case's first start of a declaration of its own: what the accounts' tables hold now is not the case's.
     baseline()
-    beyond++=declared.users.map(_.id).filterNot(config.users.map(_.id).toSet)
+    shared.declared(declared)
     ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   }
   def leftBehind(source: UUID): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_epochs WHERE session_id=?",source)(_.getInt(1)).get)
   def retirements: Int = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_generation_retirements)+(SELECT count(*) FROM ch_lineage_retirements)+(SELECT count(*) FROM ch_search_retirements)")(_.getInt(1)).get)
   def searchRows: SearchRows = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_search_chunks),(SELECT count(*) FROM ch_lineage_tags)+(SELECT count(*) FROM ch_generation_tags t JOIN ch_generations g ON g.id=t.generation WHERE g.lineage IS NULL)")(r => SearchRows(r.getInt(1),r.getInt(2))).get)
+  def vectorWidths(session: UUID): Set[Int] = db.transaction(c => Sql.rows(c,s"SELECT DISTINCT ${StoredVector.dimensionsOf}(${StoredVector.column}) FROM ch_search_chunks WHERE session_id=?",session)(_.getInt(1)).toSet)
   def activity(view: ActivityClaimOrderView,clock: Clock): ActivityIndex = new PostgresActivity(db,clock,view)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit =
     scala.util.Using.resource(new Database(config,executed))(other => run((view,clock) => new PostgresActivity(other,clock,view)))
@@ -354,11 +496,33 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
       FROM ch_index_checkpoint_refs r JOIN ch_jobs j ON j.id=r.job_id AND j.run_id=r.run_id WHERE r.job_id=?""",job) { r =>
     (IndexingStage.valueOf(r.getString(1)),r.getInt(2),r.getInt(3)) -> (r.getObject(4,classOf[UUID]),r.getInt(5),r.getInt(6))
   }.toMap)
+  def references(job: UUID,run: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = db.transaction(c => Sql.rows(c,"SELECT stage,window_ordinal,part,source_job,source_window,source_part FROM ch_index_checkpoint_refs WHERE job_id=? AND run_id=?",job,run) { r =>
+    (IndexingStage.valueOf(r.getString(1)),r.getInt(2),r.getInt(3)) -> (r.getObject(4,classOf[UUID]),r.getInt(5),r.getInt(6))
+  }.toMap)
   def resumeHint(job: UUID): Option[String] = db.transaction(c => Sql.one(c,"SELECT transient_range::text FROM ch_jobs WHERE id=?",job)(r => Option(r.getString(1))).flatten)
   def staged(job: UUID): Option[UUID] = db.transaction(c => Sql.one(c,"SELECT st.generation FROM ch_staged_generations st JOIN ch_jobs j ON j.id=st.job_id AND j.run_id=st.run_id WHERE st.job_id=?",job)(_.getObject(1,classOf[UUID])))
   def evidence(job: UUID): WorkerEvidence = db.transaction { c =>
     val claims=Sql.one(c,"SELECT attempts FROM ch_jobs WHERE id=?",job)(_.getInt(1)).get
     Sql.one(c,"SELECT count(*),count(rejection_reason) FROM ch_annotation_attempts WHERE job_id=?",job)(r => WorkerEvidence(claims,r.getInt(1),r.getInt(2))).get
+  }
+}
+object PostgresStore {
+  /** What the stores of one case share, the case's own and those of the processes it started beside it
+    * (ContractStore.under): the users that their declarations named beyond the configuration `own` of the case's
+    * store, which the adapter takes back when the case ends; and what ends each of those processes (its faults, its
+    * pool), run when the case's store is closed. */
+  private[chronicle] final class Case(own: Config) {
+    private val beyond=scala.collection.mutable.Set.empty[String]
+    private val endings=scala.collection.mutable.ListBuffer.empty[() => Unit]
+    def declaredBeyond: Set[String] = synchronized(beyond.toSet)
+    def declared(config: Config): Unit = synchronized { beyond++=config.users.map(_.id).filterNot(own.users.map(_.id).toSet); () }
+    def beside(end: () => Unit): Unit = synchronized { endings+=end; () }
+    /** Every process ended, each whatever the one before it raised; the first failure is raised afterwards. */
+    def close(): Unit = {
+      val open=synchronized { val all=endings.toList; endings.clear(); all }
+      val failed=open.flatMap(end => try { end(); None } catch { case failure: Throwable => Some(failure) })
+      failed.headOption.foreach(throw _)
+    }
   }
 }
 /** The faults PostgreSQL raises for a case (ContractStore.failing). A refused one is a row trigger on the table the
