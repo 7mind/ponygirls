@@ -35,20 +35,28 @@ const FILTER_LOOKING = "#models?project=notes";
 const FILTER_READ = 'project:notes';
 /**
  * The bound of the last scenario, the whole of it: from its first step to its last reading of the page, one outer
- * bound (`bounded`). Inside it the scenario reads the view as it is, makes one call of its own through the server (a
- * semantic search), and waits for the one minute boundary of the server's clock after that call, where the loop
- * writes the minute that ended, for the loop's write and for a read of it by the page. Whatever stalls, a wait for
+ * bound (`bounded`). What the scenario establishes inside it: after its baseline read of the view, the real server's
+ * loop wrote at a real minute boundary of the server's clock, and the page showed a recorded point of the hour that
+ * was not there at the baseline read, and a higher Calls figure. What it does not establish: which call the new
+ * figures count. The fixture's own calls of the same minute, or of the earlier of two minutes when the scenario's
+ * search crosses a boundary, are written at the same boundaries and satisfy it as well. That a query through the
+ * server is recorded is the process's case of the mount's suites: test_target_models.py,
+ * test_a_stopped_server_leaves_its_calls_in_the_store_and_its_view_answers_no_token. Whatever stalls, a wait for
  * the page or a read of it that takes no timeout of its own, the scenario ends at this bound, as a failure in its
  * own words made of what it had read until then: nothing is read of the page for the failure's text. It is no
  * product deadline, and nothing else in the script waits for it.
  */
 const RECORDED_POINT_MS = 90000;
 
-/** How long before the page's deadline of its question the scenario of that deadline looks at the page: the real
- * time the page takes from asking to that look is taken to be shorter. */
+/** How long before the page's deadline of its question the scenario of that deadline looks at the page. The page's
+ * clock stands still from before the question (PAUSE_AHEAD_MS), so the look is that long before the deadline. */
 const BEFORE_DEADLINE_MS = 10000;
+/** How far ahead of the time the script reads the page's clock is paused (`clock.pauseAt` moves a clock forward to its
+ * time and stops it there, never back, and the page's clock has gone on since the script read the time). */
+const PAUSE_AHEAD_MS = 60000;
 const MINUTE_MS = 60000;
-/** A semantic search of the fixture's word: one text for the embedding service, so one call of the queries. */
+/** A semantic search of the fixture's word: one text for the embedding service. The last scenario makes it so
+ * that a minute after its baseline read is not empty. */
 const OWN_QUERY = "mode:semantic hayneedle";
 
 /**
@@ -73,14 +81,16 @@ const check = async (name, run) => {
 
 /**
  * A signed-in page on `server` (its origin and the sign-in of its one user) at `route`. `clock`: the page's clock is installed before the dashboard loads (the
- * shared scenario moves it). `view`: who answers a request for the view's summary, the first of which is the
+ * shared scenario moves it); `"paused"`, it is also stopped before the sign-in is sent, so before the page asks its
+ * question, and only the scenario moves it from then on. `view`: who answers a request for the view's summary, the first of which is the
  * dashboard's one question whether the server has the view: `server`, the server itself; `none`, 404, as a server
  * without the view would (every server of Manure has it: this answer exists in the browser only); `refused`, 503;
  * `unreachable`, no answer at all; `held`, the server, once `release` was called; `none-held`, 404, once `release`
  * was called; `unanswered`, nobody, ever: the request stays open. `answered` is that first request's end (null where nobody answers), which the page has seen when this returns unless the answer
  * is held. `asked` lists the resources of the view's API the page asked, in order, `listed` the catalogue requests
- * it sent; `capable` ends when the page has every answer about the server's capabilities that it asked for (it reads
- * its route again when one arrives); `done` asserts that nothing broke the page or its content security policy.
+ * it sent; `sent` (where nobody answers) ends when the page has sent its question; `capabilitiesAnswered` ends when
+ * the page has every answer about the server's capabilities that it asked for, and `capable` when it has also drawn
+ * two frames after that (it reads its route again when such an answer arrives); `done` asserts that nothing broke the page or its content security policy.
  */
 async function open(server, route, { viewport, clock, view }) {
   const context = await browser.newContext({ viewport });
@@ -113,21 +123,25 @@ async function open(server, route, { viewport, clock, view }) {
     else if (command(request, "GetCapabilities")) capabilities.add(request);
   });
   for (const ended of ["requestfinished", "requestfailed"]) page.on(ended, (request) => capabilities.delete(request));
-  const capable = async () => {
+  const capabilitiesAnswered = async () => {
     const deadline = Date.now() + UI_TIMEOUT_MS;
     while (capabilities.size > 0) {
       assert.ok(Date.now() < deadline, "the server's capabilities were answered");
       await new Promise((resolve) => setTimeout(resolve, CAPABLE_POLL_MS));
     }
-    await settled(page);
   };
-  if (clock) await page.clock.install();
+  const capable = async () => { await capabilitiesAnswered(); await settled(page); };
+  if (clock !== false) await page.clock.install();
   // The dashboard asks once, when it knows who is signed in, whether the server has the view.
   const question = (request) => new URL(request.url()).pathname === MODELS_API;
   const answered = view === "unanswered" ? null : view === "unreachable" ? page.waitForEvent("requestfailed", question) : page.waitForResponse((response) => question(response.request()));
   await page.goto(`${server.base}/${route}`, { waitUntil: "domcontentloaded" });
   await page.locator("[data-account-login] input[name=login]").fill(server.login);
   await page.locator("[data-account-login] input[name=password]").fill(server.loginPassword);
+  // The page asks its question when its sign-in is answered. Paused, its clock stands still from before that: only
+  // an advance of the scenario moves it.
+  if (clock === "paused") await page.clock.pauseAt(Date.now() + PAUSE_AHEAD_MS);
+  const sent = view === "unanswered" ? page.waitForRequest(question) : null;
   await page.locator("[data-account-login] button[type=submit]").click();
   await page.getByRole("button", { name: input.userId }).waitFor();
   if (view !== "held" && view !== "none-held" && view !== "unanswered") await answered;
@@ -136,7 +150,7 @@ async function open(server, route, { viewport, clock, view }) {
     assert.deepEqual(await page.evaluate(() => window.modelsViolations), [], "nothing of the page was refused by its content security policy");
     await context.close();
   };
-  return { page, asked, listed, answered, capable, release: gate.resolve, done };
+  return { page, asked, listed, answered, sent, capable, capabilitiesAnswered, release: gate.resolve, done };
 }
 const outlet = (page) => page.locator(OUTLET);
 const userMenu = async (page) => {
@@ -306,22 +320,28 @@ await check("Models, the scenario of the shared module on the real server: opene
   await done();
 });
 
-// Last: it may wait for a minute boundary of the real clock.
 await check("Models, a server that never answers the question whether it has the view: on a link that begins #models the page waits for the view module's own deadline of a request and no longer; the rest of the page is answered meanwhile; then the entry is in the user menu, the outlet is there, and the view is open and says of its own read that it was not answered", async () => {
   assert.equal(MODELS_REQUEST_TIMEOUT_MS, 15000, "the production deadline of a request of the view, which the page's question is given");
-  const { page, asked, capable, done } = await open(input.configured, "#models", { viewport: DESKTOP, clock: true, view: "unanswered" });
-  await capable();
+  const { page, asked, sent, capabilitiesAnswered, done } = await open(input.configured, "#models", { viewport: DESKTOP, clock: "paused", view: "unanswered" });
+  // The question is sent on a clock that stands still, and the rest of the page is answered.
+  await sent;
+  await capabilitiesAnswered();
   // Short of the deadline the question is open, and nothing of the view is offered.
   await page.clock.fastForward(MODELS_REQUEST_TIMEOUT_MS - BEFORE_DEADLINE_MS);
-  await settled(page);
   assert.deepEqual([asked, await outlet(page).count(), await page.locator("#models-menu-item").isHidden()], [["summary"], 0, true]);
-  // Past it the page has given the question up, which is not "no such operation".
+  // At it the page has given the question up, which is not "no such operation".
   await page.clock.fastForward(BEFORE_DEADLINE_MS);
-  await opened(page);
   assert.equal(await outlet(page).count(), 1);
+  // The deadline is behind: the page's clock goes on again, for what the page and the view draw in frames.
+  await page.clock.resume();
+  await opened(page);
   assert.ok((await entries(page)).includes("Models"), "the user menu offers the view");
-  // The view's own read of the summary is not answered either, and the view says so when its own deadline, the
-  // same time on the browser's clock, has passed: a notice of the summary, and no card of a model.
+  // The view's own read of the summary is not answered either, and the view says so when its own deadline has
+  // passed: a notice of the summary, and no card of a model. That deadline is the browser's (`AbortSignal.timeout`
+  // in the view's client), which no clock of the page moves, so this wait is 15 s of real time, under the wait's
+  // own 30 s. It stays here: no other check of the repository shows this notice for a request that is never
+  // answered (shared/models-web/tests/models-client.test.mjs ends such a read as `failed`, without a page;
+  // shared/models-web/tests/browser.mjs shows the notice for an answer of 500).
   const notice = outlet(page).locator('[data-notice^="summary-"]');
   await notice.waitFor();
   assert.deepEqual([await notice.getAttribute("data-notice"), await outlet(page).locator("[data-role]").count()], ["summary-failed", 0]);
@@ -329,9 +349,10 @@ await check("Models, a server that never answers the question whether it has the
   await done();
 });
 
-await check("Models, what the server records while it is watched: the card of the declared model and the index line, every artifact of the fixture embedded; then a semantic search of this scenario's own is one call more at the next minute boundary of the server: the hour's history has a recorded point of the call's minute, which it had not, and the tile of the calls counts more than before", async () => {
+// Last: it waits for a minute boundary of the real clock.
+await check("Models, what the real server's loop writes at a real minute boundary, shown on the page: the card of the declared model; then, after the scenario's baseline read of the view, a recorded point of the hour that was not there before and a higher Calls figure, within one bound of 90 s, with the index line of every artifact of the fixture embedded (which call the new figures count is not established here)", async () => {
   /** The scenario's failure at its bound, from what it had read until then. */
-  const late = (seen) => `within ${RECORDED_POINT_MS / 1000} s (the view as it is, a search of the scenario's own, the minute boundary after it, the loop's write and a read) the hour's history has no recorded point of the minute of the scenario's call. Read until then: ${JSON.stringify(seen)}`;
+  const late = (seen) => `within ${RECORDED_POINT_MS / 1000} s (the baseline read of the view, a search of the scenario's own, a minute boundary, the loop's write and a read) the hour's history has no recorded point, of the minutes of that search, that was not there at the baseline read. Read until then: ${JSON.stringify(seen)}`;
   await bounded(RECORDED_POINT_MS, late, async (seen) => {
     const { page, done } = await open(input.configured, "#/artifacts", { viewport: DESKTOP, clock: false, view: "server" });
     const range = outlet(page).getByRole("group", { name: "Range", exact: true });
@@ -360,7 +381,7 @@ await check("Models, what the server records while it is watched: the card of th
     const leave = async () => { await navLink(page, "Artifacts").click(); await page.waitForFunction(isClosed, OUTLET); };
     const note = (name, reading) => { seen[name] = { calls: reading.calls, points: [...reading.points], index: reading.index }; };
 
-    // The view as it is. The card of the model does not wait for the loop.
+    // The baseline read: the view as it is. The card of the model does not wait for the loop.
     const before = await read();
     note("before", before);
     const card = outlet(page).locator('[data-role="embedding"]');
@@ -370,9 +391,11 @@ await check("Models, what the server records while it is watched: the card of th
     await unstyled(page);
     await leave();
 
-    // One call of the scenario's own, through the server: a semantic search embeds its one text. It ended between
-    // the two readings of the clock, which the server shares, so in one of their minutes, and no point of either is
-    // recorded yet: a minute is written at the boundary that ends it.
+    // The scenario's own search, through the server. Its reason: it embeds one text, so a minute after the baseline
+    // read is not empty, and the loop has a point to write at the boundary that ends that minute. It was made
+    // between the two readings of the clock, which the server shares; neither of their minutes has a recorded point
+    // at the baseline read, since a minute is written at the boundary that ends it. The scenario then waits for a
+    // recorded point of one of them. Which call that point counts it does not establish (RECORDED_POINT_MS).
     const asked = Date.now();
     await page.locator("#filter-text").fill(OWN_QUERY);
     await page.locator("#search-submit").evaluate((button) => button.click());
@@ -380,7 +403,7 @@ await check("Models, what the server records while it is watched: the card of th
     const found = Date.now();
     const minutes = [...new Set([asked, found].map((at) => formatDay(Math.floor(at / MINUTE_MS) * MINUTE_MS)))];
     seen.minutes = minutes;
-    assert.deepEqual(minutes.filter((minute) => before.points.has(minute)), [], "no point of the call's minute before the call");
+    assert.deepEqual(minutes.filter((minute) => before.points.has(minute)), [], "no recorded point of the search's minutes at the baseline read");
 
     // The reader reads again by leaving the view and opening it: both resources are asked at an opening.
     let after = await read();
@@ -391,7 +414,7 @@ await check("Models, what the server records while it is watched: the card of th
       after = await read();
     }
     note("last", after);
-    assert.ok(minutes.some((minute) => after.points.get(minute) >= 1), "the point of the call's minute counts a call");
+    assert.ok(minutes.some((minute) => after.points.get(minute) >= 1), "the recorded point that was not there at the baseline read counts a call");
     assert.ok(after.calls > before.calls, `the tile of the calls counts ${after.calls} after ${before.calls}`);
     assert.deepEqual(after.index, all, "the index as the loop read it at that boundary");
     // Drawn, the plot holds a series: a point alone is a marker, which has no box to be seen by.

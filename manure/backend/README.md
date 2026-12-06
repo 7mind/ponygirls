@@ -329,15 +329,25 @@ or text of a request is in a reading, a stored value, a line or an answer.
   takes the root lease** (`UnleasedTransactions`, which the graph gives `PostgresSearchStore` beside the
   transactions that have the lease): they read and write rows of the shared adapter and count over the index, and
   touch neither the catalogue nor a file of the payload root. So a write of the loop that waits for a lock, or a
-  slow probe, holds up no request of the process, and a body that holds the lease holds up none of the four; what
-  they share with the requests is the pool. A request for the view is admitted by an account read before the plane
-  and another after it, and those two are units under the lease like every account read. What bounds each: a
+  slow probe, makes no request wait for the lease, and a body that holds the lease holds up none of the four. That
+  is true of the lease only: what the four share with the requests is the pool, and where the two admissions share
+  their permits a write that stalls still occupies one, and a request can wait for a permit behind it. A request
+  for the view is admitted by an account read before the plane and another after it, and those two are units
+  under the lease like every account read. What bounds each: a
   statement of a read of the readings is ended by PostgreSQL after 5 s (`ModelsPlane.ReadDeadline`) and the
   probe's one statement after 5 s (`ModelReadingsWriter.ProbeDeadline`), each transaction tightening its statement
   timeout; the read of the ledger's history and the loop's write run under the pool's configured limits
   (`statementTimeoutMs`, `lockTimeoutMs`). At a stop the pool, opened after the lease, closes before it: it takes no
   new unit and waits for those in flight, a write of the loop among them, which therefore neither waits for the
   lease nor is waited for by the lease's close.
+- *What the suites establish of a real minute.* That a query through the server is recorded is the process's case
+  (`manure/tests/test_target_models.py`,
+  `test_a_stopped_server_leaves_its_calls_in_the_store_and_its_view_answers_no_token`): after an upload, a query
+  and TERM the minutes' table holds the completed calls of each purpose. The last check of the browser's script
+  (`manure/tests/browser/models.mjs`) establishes that, after its baseline read of the view, the real server's loop
+  wrote at a real minute boundary and the page showed a recorded point that was not there before and a higher
+  Calls figure, within one bound of 90 s. It does not establish which call the new figures count: the search it
+  makes only guarantees that a minute after the baseline is not empty.
 - *What is not written* is a gap on the page ("not recorded"), never a zero. While the database does not take a
   minute's readings they wait in the server's memory, the ten latest minutes at the most; an older one is dropped,
   and the server says so (`manure model readings: minute dropped …`, on standard error). A server that is killed
