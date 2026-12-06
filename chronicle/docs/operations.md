@@ -85,6 +85,13 @@ does not check it: a start and the one-shot commands find some relations along t
 migration 021 removes, the migrations ledger and the jobs of `reseed-claim-order`, and the word-list index), and
 those would then be the other archive's.
 
+Nor is a search path supported on which a schema that holds an object named as one of PostgreSQL's own (a collation
+`"C"`, a function, a catalogue table) comes before `pg_catalog`. PostgreSQL looks in `pg_catalog` first unless the
+search path names it at a later place; the server's statements and migrations name PostgreSQL's own collations,
+functions and catalogue tables without their schema and would use that other object instead: in the order of every
+page that a statement sorts by a text under such a collation (Activity's, the archive's, the tags'), and in the check
+of a start that refuses a database of a later release's stored form. A start does not check this either.
+
 The backend remains loopback-only. The module does not open firewall ports. Without `proxy.acmeHost`, arrange TLS at the existing edge; the configured `publicUrl` must remain the exact browser Origin. Deliberately trusted private-network HTTP requires `allowInsecureHttp = true` and an `http://` `publicUrl`; it exposes credentials/data on the wire, keeps the backend loopback-only, and does not open firewall ports (see the server README). Standalone server JSON configuration is in `config.example.json`. All model endpoints are **full operation URLs**, not just `/v1` base URLs.
 
 ## Upgrading to the epoch layout
