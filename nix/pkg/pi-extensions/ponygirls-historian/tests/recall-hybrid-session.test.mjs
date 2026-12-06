@@ -23,7 +23,7 @@ const landedSchema = mode => ({ type: 'object', required: ['action'], properties
   offset: { type: 'integer', description: "list: episodes to skip; find: hits to skip; read: UTF-16 offset into the revision's text (default 0)" },
   limit: { type: 'integer', description: 'list: episodes; find: hits (default 10, at most 20)' },
 }, additionalProperties: false });
-const HYBRID_ADDITION = ' With mode=hybrid, find ranks the titles and claims by meaning as well as by words, best first, for a question in your own words; it can miss what the journal holds, so confirm an absence with words or literal. pending counts the passages that are not ranked by meaning yet: while it or unindexed is above 0 the ranking is partial and may change between calls.';
+const HYBRID_ADDITION = ' With mode=hybrid, find instead ranks the titles and claims by meaning as well as by words, best first, for a question in your own words; it can miss what the journal holds, so confirm an absence with words or literal. In that mode alone unindexed counts episodes that were left out of the ranking, and pending counts passages that took no part by meaning or were dropped because the journal changed during the call: while either is above 0 the ranking is partial and may change between calls.';
 const NO_SERVICE = `${JOURNAL_INTERPRETATION}\nfind refused: mode hybrid needs an embedding service, and this host's settings configure none; words and literal answer`;
 const MODEL = { provider: 'fixture', id: 'scripted', thinking: 'off' };
 
@@ -99,7 +99,7 @@ test('with a service the description and the mode\'s text say the mode; no handl
   const found = await session.recall(hybrid('reboot web daemon'));
   assert.deepEqual([found.mode, found.pending, found.unindexed, found.hits[0].episodeId, found.hits[0].claim], ['hybrid', 0, 0, gateway.episodeId, 1]);
   assert.deepEqual([semantic.openings, service.requests], [1, ['current', 'documents', 'query']]);
-  assert.match(await session.status(), / Search by meaning: the last find was ranked with 0 passages pending\.$/);
+  assert.match(await session.status(), / Search by meaning: the last find was ranked with 0 passages pending and 0 episodes unindexed\.$/);
   await session.shutdown();
   assert.equal(semantic.calls.close, 1, 'closed with the session');
   // The next session reads the settings again, and opens nothing before its first find of the mode.

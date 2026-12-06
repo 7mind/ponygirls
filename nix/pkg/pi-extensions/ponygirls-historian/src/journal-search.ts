@@ -48,6 +48,12 @@ function titleKey(episodeId: string): string { return `${TITLE_KEY_PREFIX}${epis
 function claimKey(episodeId: string, position: number): string { return `claim ${position} ${episodeId}`; }
 /** The digest of every document of an episode names the revision they were made from. */
 export function revisionDigest(revision: Revision): string { return `${DOCUMENT_SCHEME}:${revision.revision}`; }
+const DIGEST = /^(\d+):(\d+)$/;
+/** Whether a digest that the index holds names a later revision than `revision`, under this scheme of documents. */
+function ofLaterRevision(digest: string | null, revision: Revision): boolean {
+  const named = digest === null ? null : DIGEST.exec(digest);
+  return named !== null && Number(named[1]) === DOCUMENT_SCHEME && Number(named[2]) > revision.revision;
+}
 /** What a document's key names: an episode's title (`claim` null) or its claim at a position; null for a key that is none of these. */
 export function placeOf(key: string): { readonly episodeId: string; readonly claim: number | null } | null {
   if (key.startsWith(TITLE_KEY_PREFIX)) return { episodeId: key.slice(TITLE_KEY_PREFIX.length), claim: null };
@@ -59,10 +65,10 @@ export function placeOf(key: string): { readonly episodeId: string; readonly cla
 function oneChunk(text: string): boolean { return Buffer.byteLength(text, UTF8) <= MAX_CHUNK_BYTES; }
 
 /** What one run of word characters of a query asks for: its words, or its parts where they are other words. */
-interface RunForms { readonly words: readonly string[]; readonly parts: readonly string[] | null }
+export interface RunForms { readonly words: readonly string[]; readonly parts: readonly string[] | null }
 function withinLimit(word: string): boolean { return Buffer.byteLength(word, UTF8) <= MAX_WORD_BYTES; }
 /** A query as the engine reads it, refused where the engine refuses it. */
-function askedForms(query: string): RunForms[] {
+export function askedForms(query: string): RunForms[] {
   if (query.length > MAX_QUERY_UNITS) throw new SearchRefusal({ kind: 'query-too-long', units: query.length, limit: MAX_QUERY_UNITS });
   const asked = runs(query).map((run): RunForms => {
     const whole = words(run), cut = parts(run);
@@ -230,7 +236,12 @@ export class JournalSearch {
       if (holdsRevision(index, revision)) continue;
       const digest = revisionDigest(revision);
       index.transaction(() => {
-        for (const { key, text } of searchedTexts(revision)) index.put({ key, digest, text });
+        const texts = searchedTexts(revision);
+        // Another session may have read a later revision of the episode than this call did. Its documents are left as
+        // they are: a document of the index never goes back to an earlier revision, so a digest that is the same at
+        // two moments was the same in between.
+        if (texts.some(({ key }) => ofLaterRevision(index.digestOf(key), revision))) return;
+        for (const { key, text } of texts) index.put({ key, digest, text });
         // The revision that was held may have had more claims.
         let position = revision.claims.length;
         while (index.remove(claimKey(revision.episodeId, position))) position++;
@@ -254,6 +265,11 @@ function holdsRevision(index: SearchIndex, revision: Revision): boolean {
 /** The revisions of `latest` that the index holds. Inside a read of the caller's it is of that read's state. */
 export function heldRevisions(index: SearchIndex, latest: readonly Revision[]): ReadonlySet<Revision> {
   return index.read(() => new Set(latest.filter(revision => holdsRevision(index, revision))));
+}
+
+/** Whether the index holds documents of an episode of `latest` that are not all of its latest revision: what a later bringing up to date replaces. */
+export function holdsSuperseded(index: SearchIndex, latest: readonly Revision[]): boolean {
+  return index.read(() => latest.some(revision => !holdsRevision(index, revision) && searchedTexts(revision).some(({ key }) => index.digestOf(key) !== null)));
 }
 
 /** The documents among `keys` that the index finds for a word query: all of them, read in the engine's largest pages. */

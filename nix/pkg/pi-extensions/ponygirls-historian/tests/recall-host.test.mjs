@@ -119,7 +119,7 @@ test('real Pi: with the host\'s settings for an embedding service the model read
   await f.session.prompt('What does the journal say about the gateway?');
   assert.ok(f.described.length > 0);
   for (const tool of f.described) {
-    assert.match(tool.description, / With mode=hybrid, find ranks the titles and claims by meaning as well as by words, /);
+    assert.match(tool.description, / With mode=hybrid, find instead ranks the titles and claims by meaning as well as by words, /);
     assert.equal(tool.parameters.properties.mode.description, 'find: words (default), literal or hybrid');
   }
   assert.equal(f.result('words').isError, false);

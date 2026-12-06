@@ -252,11 +252,14 @@ function wordsVector(text) {
  * An embedding service whose answers a test decides; no socket is opened. `requests` lists every request in order
  * (`current`, `documents` or `query`); every request moves `clock` by `takes` milliseconds, as a request that takes
  * that long, and calls `during` with its kind. `fail(kind, failure, times)` makes the next requests of a kind fail;
- * `wait()` holds every request until `answer()`.
+ * `wait()` holds every request until `answer()`, also one whose caller has given it up where `ignoresAbort` is set.
+ * `perRequest` is how many texts one request of the service's client holds.
  */
 export class ScriptedService {
   serving = MANIFEST;
   takes = 0;
+  perRequest = Number.MAX_SAFE_INTEGER;
+  ignoresAbort = false;
   during = () => {};
   requests = [];
   documentRequests = [];
@@ -273,7 +276,12 @@ export class ScriptedService {
       await this.#answered(kind, signal);
       if (manifestId(this.serving) !== manifestId(manifest)) throw new EmbeddingError({ kind: 'stamp', stamp: 'other' });
     };
-    const requested = async (texts, signal) => { this.documentRequests.push([...texts]); await under('documents', signal); return texts.map(wordsVector); };
+    const requested = async (all, signal) => {
+      const texts = all.slice(0, this.perRequest);
+      this.documentRequests.push(texts);
+      await under('documents', signal);
+      return texts.map(wordsVector);
+    };
     return {
       manifest,
       documents: requested,
@@ -283,9 +291,9 @@ export class ScriptedService {
   }
   async #answered(kind, signal) {
     this.requests.push(kind);
-    if (signal.aborted) throw new EmbeddingError({ kind: 'cancelled' });
+    if (signal.aborted && !this.ignoresAbort) throw new EmbeddingError({ kind: 'cancelled' });
     if (this.#waiting !== null) {
-      const cancelled = new Promise((_resolve, reject) => { signal.addEventListener('abort', () => reject(new EmbeddingError({ kind: 'cancelled' })), { once: true }); });
+      const cancelled = new Promise((_resolve, reject) => { if (!this.ignoresAbort) signal.addEventListener('abort', () => reject(new EmbeddingError({ kind: 'cancelled' })), { once: true }); });
       await Promise.race([this.#waiting, cancelled]);
     }
     this.#clock.time += this.takes;
