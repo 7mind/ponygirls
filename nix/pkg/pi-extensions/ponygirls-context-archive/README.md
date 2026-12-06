@@ -8,6 +8,8 @@
 - `/context-archive settings` — shared staged settings dialog. Tab selects session,
   trusted project or global scope; Space toggles, `e` edits the threshold pair,
   `r` inherits, Ctrl-S applies the selected scope, and Esc cancels unsaved drafts.
+  Its third row, `Hybrid search (experiment)`, is the switch of the hybrid mode; see
+  [The switch in the panes](#the-switch-in-the-panes).
 - `/context-archive project on|off|inherit` and
   `/context-archive project thresholds HIGH LOW|inherit` — trusted-project controls.
   Project settings live in `<cwd>/.pi/context-archive.json` and are ignored when
@@ -48,7 +50,9 @@
   source, the watermarks in tokens, the global default pair, the branch archive
   count, the last boundary result, the effective sources and the full settings
   paths. Outside the TUI (print/RPC) that complete text is printed as a
-  notification, as it is after every command that changes a setting.
+  notification, as it is after every command that changes a setting. Under these
+  facts the pane has a second group, `Hybrid` and `Embedding`, of the hybrid mode;
+  see [The switch in the panes](#the-switch-in-the-panes).
 
 Thresholds are decimal percentages; require `0 <= LOW < HIGH <= 100`.
 The initial global pair is **70 / 50**.
@@ -206,9 +210,11 @@ measured, and it does not exist for a session unless the file `context-archive-h
 what the sections above say; a `find` with `mode: "hybrid"` is refused as any unknown mode is; no object of the
 engine's semantic half is made and no request is sent anywhere. The opening sentence of this README ("no
 summarizer, janitor model, timer, or extra inference request") is true of every session without the file. The
-file is read once when a session starts; there is no command, pane or Home Manager option for it. A file that is
-there and is not the switch (no JSON, another version, another member, no regular file, above 1,024 bytes, a link
-whose target is gone) leaves the mode off, and the last line of the status text says why. `{"version":1,"enabled":false}` is off as well.
+file is read once when a session starts. The settings pane writes it (see
+[The switch in the panes](#the-switch-in-the-panes)); there is no command for print or RPC mode and no Home Manager
+option for it. A file that is there and is not the switch (no JSON, another version, another member, no regular
+file, above 1,024 bytes, a link whose target is gone) leaves the mode off, and the last line of the status text
+says why. `{"version":1,"enabled":false}` is off as well.
 
 **With the file, two things change that a user must know:**
 
@@ -255,6 +261,63 @@ What the mode is, with the switch on:
   of the status text names it, `hybrid` is refused with it for the rest of the session, and no further step is
   started. Archiving, `list`, `read`, and `find` in its two other modes go on as they do without the switch. The
   step in flight is aborted when the session shuts down or another one starts.
+
+#### The switch in the panes
+
+The switch can be set without writing the file by hand, and both panes say how the mode stands. A session whose
+panes are never opened reads, writes and asks nothing for them.
+
+`/context-archive settings` has a third row, `Hybrid search (experiment)`:
+
+- **It is set on the global tab only.** There Space or Enter stages on or off, `r` stages inheritance, and Ctrl-S
+  saves: on writes `{"version":1,"enabled":true}`, off writes `{"version":1,"enabled":false}`, and inheritance
+  removes the file. The file is written beside its path and renamed over it, so the path holds the old content or
+  the whole new one. Nothing else in the agent directory is touched. While the row is selected the pane names the
+  file (`Saved to …`).
+- **On the session and project tabs the row is closed.** It shows the value with `·` under HERE, no key changes it,
+  and the pane says `One switch for the whole account: set it on the global tab.`
+- **A running session does not follow a change.** The switch is read when a session starts, so a change applies
+  after `/reload` and in new sessions. Until then the row's note says `not in this session yet: /reload`, or
+  `this session keeps it until /reload` after it was switched off. It stands after any other note of the row,
+  joined with ` · `.
+- **What the mode needs.** The pane reads `search-defaults.json` when it opens, also while the switch is off; it
+  makes no request. The row's description says which host that file names now, by its host name and nothing else
+  of its configuration. That is not always where a running session sends: a session reads the file once, when it
+  first needs the service, and keeps that reading until `/reload`. With the switch on and no service in the file
+  the note is `needs an embedding service`; with settings that the reader refuses it is `search settings refused`,
+  and the description gives the reader's reason.
+- **A faulty file** leaves the mode off. The note is `switch file faulty`, the description gives the reason, and
+  saving on or off replaces the file. There is no value to inherit away: remove such a file by hand, or save a
+  value first.
+- **A symbolic link at the path** is the host's (Home Manager links files into the Nix store). It is read through
+  and never replaced, removed or written through, whether its target exists or not. The row then shows the value
+  as `managed`, is closed on the global tab too, and says that the host's configuration sets it. If a link
+  appears while a change is staged, the save is refused and says so; the row then shows the link's value, and the
+  staged change stays, unused, until Esc discards it.
+
+`/context-archive` shows a second group of facts under the archive's own:
+
+- `Hybrid`, always, state first. `off · an experiment: /context-archive settings switches it on` is the shipped
+  state. `off · context-archive-hybrid.json is faulty: <reason>` names a faulty file. With the mode on in the
+  session it reads `on · the embedding has not begun in this session`, or the engine's counts
+  (`on · 412 of 530 passages embedded · 380 ready to rank`, with `· N not of this branch or of an original that
+  verifies` when there are such passages, and `530 passages embedded and ready to rank` when nothing is left).
+  `on · mode hybrid is refused` means that no service is configured, `on · mode hybrid is refused: held for this
+  session (<kind>)` that the service changed its identity, and `failed · <reason> · mode hybrid is refused in this
+  session` that the semantic half failed. Where the saved switch and the session differ it reads
+  `off in this session · on after /reload and in new sessions`, or `on in this session · … · off after /reload and
+  in new sessions`. `· set by the host's configuration` stands at the end where the path is a link.
+- `Embedding`, only while the switch is on in the file or in the session: what `search-defaults.json` holds when
+  the pane opens. It reads `search-defaults.json names <host>`, or `not configured · programs.pi.search.embedding
+  names one`, or `settings refused · <reason>`. A session that has read the file already works with that reading,
+  whatever the file holds now: the fact then ends with `· this session keeps its earlier reading until /reload`,
+  and, after a request of the session that failed, with `· this session's last request failed (<kind>)` until one
+  succeeds.
+
+The switch file is read again when the status pane opens, and `search-defaults.json` is read then only while the
+switch is on in the file or in the session. A fault of these readings or of the write is shown in the pane or as
+the notification that the panes already use; archiving and `context_recall` go on. The complete status text behind
+`d`, the `/pony` overview and the pane's title do not change.
 
 For a script that measures the mode (`src/hybrid.ts`): `new ArchiveHybrid(ports, search)` takes the service, the
 engine's opener and the clocks as its ports and the session's `ArchiveSearch`; `step(originals, signal)` runs one
@@ -378,6 +441,9 @@ The hybrid mode is tested off and on: off, a session's calls of Pi, the tool's t
 with those of a registration that knows no such mode and with the strings of the version before it; on, it runs
 over the engine's real store and graph with a scripted embedding service that records what it is sent and can
 fail, wait and change its identity. No test opens a socket.
+The switch in the panes is tested through the panes: each test makes an agent directory, opens the settings pane or
+the status pane as the command does, sends keys, and reads the rows, the facts and the directory afterwards. The
+file that a save leaves is read with the extension's own reader.
 A literal `find` through the index is compared with the scan over generated
 branches and queries (texts with what JSON escapes, code points above U+FFFF,
 unpaired surrogates, duplicates, two branches that archive one entry
