@@ -75,10 +75,10 @@ type Unasked = { readonly kind: 'unasked' } & UnaskedOutcome;
 type Planned = { readonly kind: 'planned'; readonly query: SourceQuery; readonly modeChosen: boolean; readonly tool: string; readonly args: ToolArguments; readonly searched: string };
 
 /** The session's tools as they are when a call begins. */
-interface ToolsNow { readonly registered: ReturnType<ToolHost['registered']>; readonly active: ReadonlySet<string> }
+export interface ToolsNow { readonly registered: ReturnType<ToolHost['registered']>; readonly active: ReadonlySet<string> }
 
 /** Why a source's tools cannot be called now, or null where they can. */
-function presence(source: RecallSource, { registered, active }: ToolsNow): Unasked | null {
+export function presence(source: RecallSource, { registered, active }: ToolsNow): Unasked | null {
   for (const tool of source.tools) {
     const found = registered.find(({ name }) => name === tool);
     if (found === undefined) return { kind: 'unasked', status: 'not-installed', reason: `its tool ${tool} is not registered in this session` };
