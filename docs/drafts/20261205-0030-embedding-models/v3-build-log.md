@@ -276,7 +276,7 @@ added, `E/s4-pass.log`: `ModelsMountTest` 6 cases (17 s), `StaticHttpTest` 29, `
   line. No wiring of this tree is absent (the ClickHouse storage has no server wiring).
 - S1's MCP test is asked of the production graph's own model client (the sixth case of `ModelsMountTest`), not
   through a browser's socket: it holds that the three clients tell the one recorder that the mount's loop drains.
-  Through the server S1 has the three other pairs.
+  Through the server S1 has the three other pairs. (No longer so: S1 has the fourth since the correction C3, below.)
 - S5's "a failed start leaves no row" is a start that PostgreSQL's registry refuses in its first phase (the
   registered embedding space is not the one the profile states); and S5 holds the brief's case of a probe that does
   not answer in time (the probe's table held exclusively: the minute has `recorder/minute` and no `index/` reading,
@@ -474,3 +474,29 @@ before); `ModelFixtures.unmarked` has the mark `refused`; `ProviderStub.chatRepl
 **Runs** (`C/c5-pass.log`): `ModelsMountTest` 8, `ModelMarksTest` 7, `McpTestModelTest` 9, `McpTestRunsTest` 23,
 `McpTestLimitsTest` 11, `BrowserWebSocketTest` 22, `LiveMcpGraphTest` 2, `McpSearchGuidanceTest` 10, `ModelHttpTest`
 6, `InProcessModelAccountingTest` 8, `LoopbackModelAccountingTest` 6: 112 cases, 0 failed.
+
+### C3 (finding 3): S1 holds all four pairs
+
+**The case**, `T/ModelsMountTest.scala`, S1: after the ingest that the worker annotates and embeds and the search by
+meaning, an MCP test is asked through a browser's socket of the same server (`ModelsMountCases.mcpTest`: `Hello`,
+the tools, `StartMcpTest`, and `ReadMcpTest` until the run is over; the stub answers a request with tools as the
+MCP test's model, in words, with the usage of every answer) and ends `Complete`. After the moved minute `history/1h`
+has, beside the three pairs, `annotation/mcp-test`: one completed call, no failure, 11 and 7 tokens, one call with
+usage, one observed total. The case's title says four pairs; its assertions of the three pairs, of the index and of
+the summary are as they were.
+
+**Failed first**, twice, each a line of the production tree changed by hand and restored.
+`C/c3-failfirst.log`, the model's client opening its call under the annotator's purpose
+(`McpTestModel.scala:175`, `AnnotationPurpose.Annotation`): S1 failed
+`no calls of annotation/mcp-test in {"version":1,"range":"1h",…}` after its assertions of the three pairs had
+passed (the call counted among the annotator's satisfies them); the case of the graph failed too, and C5's.
+`C/c3-failfirst-dispatch.log`, the review's own example, a run that takes a made-up reply and never asks its
+model (`McpTestRuns.scala:195`): S1 failed with the same line, and the case of the graph, which asks the model's
+client itself, passed. Before the correction S1 passed under both.
+
+**The change**: the case alone. The case of the graph stays as it was.
+
+**Runs** (`C/c3-pass.log`): `ModelsMountTest` 8; and, for the stub's new member, the suites whose model is the
+stub: `ProviderHoldDummyTest` 52, `ProviderHoldPostgresTest` 57, `ProviderCoolDownDummyTest` 9,
+`ProviderCoolDownPostgresTest` 9, `EmbeddingIdentityStartTest` 15, `EmbeddingHoldTest` 4,
+`EmbeddingGuardRequestTest` 5: 159 cases, 0 failed.

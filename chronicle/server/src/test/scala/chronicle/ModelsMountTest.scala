@@ -162,13 +162,17 @@ final class ModelsMountTest extends munit.FunSuite {
     receipt.sessionId
   }
 
-  test("S1: a session that the worker annotates and embeds and a search by meaning are, a minute later, completed calls of three pairs in the history, with their sizes and tokens; the summary has both models and the index in pieces") { scenario { (config,store,stub) =>
+  test("S1: a session that the worker annotates and embeds, a search by meaning and an MCP test are, a minute later, completed calls of the four pairs in the history, with their sizes and tokens; the summary has both models and the index in pieces") { scenario { (config,store,stub) =>
     stub.usage=Some(Json.obj("prompt_tokens"->Json.fromInt(11),"completion_tokens"->Json.fromInt(7)))
+    // A request with tools is the MCP test's: its model answers it at once, in words. Every other one is the annotator's.
+    stub.chatReply = body => Option.when(Wire.parse(body).hcursor.downField("tools").succeeded)(McpTestFixtures.finalReply("synthetic response").noSpaces)
     val minutes=new Minutes(start)
     timed(declaredFile(config),true,minutes.timing) { running =>
       val receipt=store.postgres.ingest("a",Fixtures.snapshot())
       awaited(s"the job is indexed: ${IdentityCases.job(store.db,receipt.jobId)}")(IdentityCases.job(store.db,receipt.jobId)._1=="Complete")
       assert(running.search(IdentityCases.readToken(store.db,config,"a"),"synthetic",SearchMode.Semantic).isRight)
+      val tested=mcpTest(running.port,config,secret(store,config),"synthetic request")
+      assertEquals((tested.state,tested.failure),(McpTestState.Complete,None),tested.toString)
       minutes.pass()
       val cookie=session(store,config)
       val recorded=minutes.minute-1
@@ -183,6 +187,10 @@ final class ModelsMountTest extends munit.FunSuite {
         assertEquals(calls.hcursor.downField("range").downField("total").get[Long]("count").toOption,Some(total(calls,"completed")),calls.noSpaces)
       }
       assertEquals(total(annotation,"outputTokens"),7L*total(annotation,"completed"))
+      // The MCP test was one request of its model, whose reply was taken: the fourth pair, with that reply's tokens.
+      val tests=entry(past.json,"annotation","mcp-test")
+      assertEquals((total(tests,"completed"),tests.hcursor.downField("range").downField("failed").focus,total(tests,"inputTokens"),total(tests,"outputTokens"),total(tests,"usageCalls"),
+        tests.hcursor.downField("range").downField("total").get[Long]("count").toOption),(1L,Some(Json.obj()),11L,7L,1L,Some(1L)),tests.noSpaces)
       val pieces=store.db.transaction(c => GenerationRows.pieceCount(c,Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",receipt.sessionId)(_.getObject(1,classOf[UUID])).get)).toLong
       assert(pieces>=1L)
       assertEquals(total(documents,"texts"),pieces,"one input a piece")
