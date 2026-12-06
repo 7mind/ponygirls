@@ -26,7 +26,7 @@ const HIGH_SURROGATE = /[\ud800-\udbff]$/;
 const LOW_SURROGATE = /^[\udc00-\udfff]/;
 const WHITE_SPACE = /\s+/gu;
 
-function stateOf(index: SessionIndex, setting: Setting): IndexState {
+export function stateOf(index: SessionIndex, setting: Setting): IndexState {
   const progress = index.catalogue.progress(setting);
   return { built: index.built(), unread: progress.unread, activityMissing: progress.activityMissing, activityToRemove: progress.activityToRemove, retired: progress.retired };
 }
@@ -40,7 +40,7 @@ const NO_KEY = '';
  *  first is asked with the name that the page before it gave, and is given where the files that stand before it
  *  now are those: then it repeats none of them, and every other file that matches now stands on it or after it.
  *  What the worker wrote meanwhile ends the pages only where it moved a file across the page's beginning. */
-function viewOf(files: Iterable<number>): string {
+export function viewOf(files: Iterable<number>): string {
   const hash = createHash('sha256');
   for (const id of [...files].sort((a, b) => a - b)) hash.update(`${id};`);
   return hash.digest('hex').slice(0, VIEW_CHARACTERS);
@@ -48,14 +48,14 @@ function viewOf(files: Iterable<number>): string {
 
 /** Why a page after the first is not given, or null where it goes on after the pages before it. `before`: the
  *  files that stand before the page now. */
-function staleView(asked: { readonly offset: number; readonly view: string | null }, before: readonly number[]): Refused | null {
+export function staleView(asked: { readonly offset: number; readonly view: string | null }, before: readonly number[]): Refused | null {
   if (asked.offset === 0 || (before.length === asked.offset && asked.view === viewOf(before))) return null;
   return { kind: 'refused', reason: asked.view === null ? 'a page after the first needs the view that the page before it gave'
     : 'the sessions that stand before this page are no longer the ones that the earlier pages gave: the index changed since, or the view is not that of the page before; this page would repeat or skip sessions, and the same question from offset 0 gives the pages of the index as it is now' };
 }
 
 /** The live session files that a filter leaves. A bound on the start leaves out a session without one. */
-function sessionsOf(index: SessionIndex, filter: Filter): SessionFile[] {
+export function sessionsOf(index: SessionIndex, filter: Filter): SessionFile[] {
   const files = filter.project === null ? index.catalogue.files() : index.catalogue.filesOfProject(filter.project);
   return files.filter((file) => {
     if (filter.session !== null && file.session !== filter.session) return false;
@@ -67,7 +67,7 @@ function sessionsOf(index: SessionIndex, filter: Filter): SessionFile[] {
 
 /** `width` UTF-16 units of `text` from `lead` units before `at`, with a mark where it was cut. `asWritten`: the
  *  white space is kept, as an exact text needs it; otherwise each run of it is one space, and the excerpt one line. */
-function excerptAt(text: string, at: number, width: number, lead: number, asWritten: boolean): string {
+export function excerptAt(text: string, at: number, width: number, lead: number, asWritten: boolean): string {
   let from = Math.max(0, Math.min(at - lead, text.length - width));
   let to = Math.min(text.length, from + width);
   if (LOW_SURROGATE.test(text.slice(from, from + 1))) from += 1;
@@ -76,7 +76,7 @@ function excerptAt(text: string, at: number, width: number, lead: number, asWrit
   return `${from > 0 ? ELLIPSIS : ''}${asWritten ? piece : piece.replace(WHITE_SPACE, ' ')}${to < text.length ? ELLIPSIS : ''}`;
 }
 /** How far before its passage an excerpt begins. */
-const EXCERPT_LEAD = Math.floor(EXCERPT_CHARACTERS / 3);
+export const EXCERPT_LEAD = Math.floor(EXCERPT_CHARACTERS / 3);
 
 /** The beginning of the first user text of a session file, for a session without a name: found in the file and
  *  given only where it reads back as the text that was indexed under its key. A file that was replaced, or whose
@@ -116,9 +116,9 @@ export function identityOfFile(path: string | null): FileIdentity | null {
 export interface Asking { readonly index: SessionIndex; readonly redaction: Redaction; readonly own: FileIdentity | null }
 
 /** Whether a session file is that of the session that asks. */
-const isOwn = (asking: Asking, file: SessionFile): boolean => asking.own !== null && file.device === asking.own.device && file.inode === asking.own.inode;
+export const isOwn = (asking: Asking, file: SessionFile): boolean => asking.own !== null && file.device === asking.own.device && file.inode === asking.own.inode;
 
-function shown(asking: Asking, file: SessionFile): SessionShown {
+export function shown(asking: Asking, file: SessionFile): SessionShown {
   // A name is what a user typed: it is redacted as every text is, and a name that the rules cannot read is none.
   const name = file.name === null ? null : asking.redaction.text(file.name);
   return {
@@ -149,7 +149,7 @@ interface Search {
   undecided(): number;
 }
 
-const fileOfKey = (key: string): string => {
+export const fileOfKey = (key: string): string => {
   const address = addressOf(key);
   if (address === null) throw new Error('the index holds a key that names no part');
   return groupOf(address.file);
@@ -316,7 +316,7 @@ function literalSearch(index: SessionIndex, literal: string, files: ReadonlyMap<
   };
 }
 
-function refusalOf(error: SearchRefusal): string {
+export function refusalOf(error: SearchRefusal): string {
   switch (error.reason.kind) {
     case 'no-word': return 'the query has no word: a word is a run of letters or digits';
     case 'query-too-long': return `the query is longer than ${error.reason.limit} characters`;
@@ -613,7 +613,7 @@ export function read(asking: Asking, question: Extract<Question, { kind: 'read' 
   }
 }
 
-export function answer(asking: Asking, question: Question, budget: Budget): Answer {
+export function answer(asking: Asking, question: Exclude<Question, { kind: 'rank' }>, budget: Budget): Answer {
   switch (question.kind) {
     case 'find': return find(asking, question, budget);
     case 'list': return list(asking, question);
