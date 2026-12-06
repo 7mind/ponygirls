@@ -831,38 +831,31 @@ membership's token (`src/search.ts`; the comments of `SearchRequest`,
   Results of `read` and `who` are not withheld.
 - **Search results that another tool forwards.** A tool that calls `blabber` from inside its own call and puts
   what a search found into its own result (the tool `recall` of `ponygirls-recall` does) says so in that result's
-  `details`, and the same handler applies the same rule to it: the conditions, the reading of the membership and
-  the line that stands in for the text are the ones of the search's own result. The shape, which is all the two
-  extensions share:
+  `details`, and the same handler applies the same rule to that result as a whole: the conditions, the reading of
+  the membership and the line that stands in for the text are the ones of the search's own result. The shape,
+  which is all the two extensions share:
 
   ```json
   { "forwarded": [ { "tool": "blabber",
-                     "details": { "action": "search", "v": 1, "endpoint": "…", "owner": "…", "room": "…" },
-                     "block": 1,
-                     "sha256": "…" } ] }
+                     "details": { "action": "search", "v": 1, "endpoint": "…", "owner": "…", "room": "…" } } ] }
   ```
 
   `forwarded` is a member of the `details` of any tool's result: a list of parts, each with the name of the tool
-  whose result the text came from, that result's own `details` unchanged, the index of the block of the result's
-  `content` that holds the text and nothing else, and the SHA-256 of that block's text (UTF-8, in hexadecimal).
-  The handler reads the parts whose `tool` is `blabber`:
-  - A part whose membership is the session's now is sent as it is.
-  - A part of another membership, or any while the session is disabled, has its block replaced by the line that
-    says it is withheld. The other blocks of the result stay: what the tool has of other sources is not Blabber's.
-  - A part whose `details` are not those of a search of this version is withheld: a tool that says a block is a
-    search's text and gives no membership for it gives no ground to send it.
-  - The block is known by its text. Pi can edit a result's content in the context afterwards and leaves its
-    `details` as they were, so the index may come to name another block: the block that is withheld is the one
-    the part names where its text still has the part's digest, else every block whose text has it.
-  - Where no block has it (the text was rewritten, cut or joined with its neighbours, the part gives no digest,
-    or the content is no list of blocks, as a damaged session file may hold it), the whole content is withheld:
-    the text may be anywhere in it. The handler does not throw on such a result, and the other results of the
-    request are treated as they would be alone.
+  whose result the text came from and that result's own `details`, unchanged. The handler reads the parts whose
+  `tool` is `blabber`:
+  - While every such part is of the session's membership now, the result is sent as it is.
+  - One part of another membership, or any part while the session is disabled, withholds the result: its whole
+    content is replaced by the one line that says a search is withheld, and its `details` are not sent, whatever
+    they hold. What the tool has of other sources in that result goes with it. No part of the content is cut
+    out or looked for: Pi can edit a result's content afterwards, and the text may be anywhere in it.
+  - A part whose `details` are not those of a search of this version withholds the result too: a tool that says
+    it holds a search's text and gives no membership for it gives no ground to send it.
+  - Under the first membership again the result is sent as it was, with its details: the session keeps it.
   - A part of another tool, and `details` of any other shape, are left alone.
 
-  What the extension cannot take back holds here too. The forwarding tool's `details` are its own: `recall`
-  keeps the text of what a search found out of them, since Pi hands a result's `details` to a provider's adapter
-  with the message.
+  What the extension cannot take back holds here too. The context archive does not take a result that carries
+  such a part, so a forwarded copy is not found again through `context_recall`; a search result of `blabber`
+  itself of 4,096 characters or more is archived as any tool's result is.
 - **A search wakes nobody**: it delivers nothing, moves no cursor, writes no
   journal entry and changes neither the wake budget nor a hold.
 
