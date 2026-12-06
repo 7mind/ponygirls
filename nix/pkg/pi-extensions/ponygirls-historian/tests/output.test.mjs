@@ -136,6 +136,21 @@ test('an update that gives no title keeps the title of the episode, within the b
   assert.equal(parseAnswer('EPISODE: E1\nOUTCOME e1: x\nSTATUS: ongoing', handles(batch, [whole]))[0].title, `${'t'.repeat(MAX_TITLE_CHARS - 2)}\u{1F600}`);
 });
 
+test('a title is changed only where the bound cuts it: what the parser accepts, the journal accepts', () => {
+  const allowed = new Set([asked.ref]);
+  // A title that is half a character, as a provider can send it in a JSON escape: given by the answer, or kept from the episode.
+  for (const claim of ['OUTCOME e1: x', 'outcome e1: x']) {
+    const given = parseAnswer(`EPISODE: new\nTITLE: \uD800\nKIND: discovery\n${claim}\nSTATUS: ongoing`, named);
+    assert.equal(given[0].title, '\uD800'); assert.deepEqual(validateProposals(given, allowed), given);
+  }
+  const kept = parseAnswer('EPISODE: E1\nOUTCOME e1: x\nSTATUS: ongoing', handles(batch, [{ ...existing, title: 'Rows \uD800' }]));
+  assert.equal(kept[0].title, 'Rows \uD800'); assert.deepEqual(validateProposals(kept, allowed), kept);
+  // An episode whose title has nothing within the bound that the journal would accept gives an update no title to keep.
+  refused('EPISODE: E1\nOUTCOME e1: x\nSTATUS: ongoing', 'missing-field', 1, handles(batch, [{ ...existing, title: `${' '.repeat(MAX_TITLE_CHARS)}late` }]));
+  const retitled = parseAnswer('EPISODE: E1\nTITLE: Rows again\nOUTCOME e1: x\nSTATUS: ongoing', handles(batch, [{ ...existing, title: `${' '.repeat(MAX_TITLE_CHARS)}late` }]));
+  assert.equal(retitled[0].title, 'Rows again'); assert.deepEqual(validateProposals(retitled, allowed), retitled);
+});
+
 test('every character that ends a line ends a line of the answer', () => {
   for (const end of ['\r\n', '\r', '\v', '\f', '\u0085', '\u2028', '\u2029']) {
     assert.deepEqual(parseAnswer(ANSWER.replaceAll('\n', end), named), parseAnswer(ANSWER, named), JSON.stringify(end));
@@ -165,6 +180,14 @@ test('the type of a claim is read in any case: on real batches a model often wri
   for (const word of ['OB\u017FERVATION', 'ob\u017Fervation', 'DECI\u017FION']) {
     refused(ANSWER.replace('OBJECTIVE e1: Count the amber rows.', `${word} e1: Count the amber rows.`), 'unknown-line', 3);
     refused(ANSWER.replace('OBJECTIVE e1: Count the amber rows.', `${word}: Count the amber rows.`), 'unknown-line', 3);
+  }
+  // Each of the seven names, in three cases, gives the section and basis of its capitals.
+  const withClaim = line => ['EPISODE: new', 'TITLE: T', 'KIND: blocker', line, 'STATUS: blocked'].join('\n');
+  for (const type of ['OBJECTIVE', 'PROCEDURE', 'OBSERVATION', 'OUTCOME', 'HYPOTHESIS', 'LEARNING', 'DECISION']) {
+    const [{ claims: [expected] }] = parseAnswer(withClaim(`${type} e3: x`), named);
+    for (const written of [type.toLowerCase(), type[0] + type.slice(1).toLowerCase(), [...type].map((c, i) => i % 2 ? c.toLowerCase() : c).join('')]) {
+      assert.deepEqual(parseAnswer(withClaim(`${written} e3: x`), named)[0].claims[0], expected, written);
+    }
   }
   // The fields of an entry keep their case, and a claim still names its evidence.
   refused(ANSWER.replace('EPISODE: E1', 'episode: E1'), 'unknown-line', 1);
