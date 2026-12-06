@@ -1286,3 +1286,45 @@ of them".
 **Not run here:** the module's browser test, whose one assertion changed; it runs in `models-web-browser`, on the
 coordinator's word.
 
+### R6 (findings 6, 7, 8): three sentences of the operations text, and one comment
+
+No case: texts, and a comment of the server. Each sentence was read again in the code that the finding names.
+
+- **"Earlier models"** (finding 6). The text said that "–" stands for every adoption made before this release.
+  `EmbeddingLedger.record` (`S/EmbeddingIdentity.scala:89-92`) writes an adoption only for a manifest that is
+  adopted: "a kept and an unverified manifest write nothing", and `bound` (`:98-99`) answers the saved adoption
+  that the start kept. `ServingModels.recording` (`S/ServingModels.scala:52-57`) writes under that adoption's key.
+  So the adoption that is current when this release first starts under an unchanged manifest gets readings from
+  then on and shows its count once it is replaced; "–" is for an adoption under which no reading of the index
+  was written, as for every adoption that had ended before this release first started. The text says that.
+- **A process that still runs under the earlier manifest** (finding 7). The text said that such a process "has no
+  notice of a change", shows "(with a reported identity, the hold's alert)" and counts as "failed" what the change
+  embedded again. None of the three holds for every such process: its notice of a change follows the sessions that
+  are pending under its own profile (`IndexProfiles.rebuilding`, `S/IndexProfiles.scala:150-155`), which a start of
+  another annotation identity leaves as they are; its hold follows what its own embedding service reports
+  (`S/ServingModels.scala:64`). The text now has what holds for all of them: it answers for itself, its index line
+  counts by its own embedding space, and its page says "Another process of this service took another model into
+  use" where the ledger's current adoption is not of its manifest (`MW/models-client.js:568`); the hold's alert and
+  the notice of a change follow as for any process. The sentence of the preconditions is kept.
+- **What a read waits for before its statement begins** (finding 8), in the text and in the comment of
+  `S/ModelMeasurements.scala:24-39` (the only change of the server's main code; `scripts/sbt.sh compile`: one source
+  compiled, no error, `C2/r6-compile.out`). The text gave the pool's queue timeout as the bound of the wait for a
+  connection. The code has two waits: `BlockingAdmission.admitted` (`BlockingJdbcDatabase.scala:117-131`) refuses at
+  once where the admission holds its active and its queued units (`reserve`, `:99-103`: `admission-full`) and else
+  waits for a permit at most the queue timeout (`admission-timeout`); then `JdbcTransactionEngine.acquire`
+  (`JdbcTransactionEngine.scala:138-164`) borrows a connection and resets it, under one budget for the borrows,
+  the resets and their repetitions, which is the connect timeout in whole seconds (`:34`, `acquisitionBudget`,
+  `:314`), and fails `connection-unavailable` when it runs out. Only then do the unit's statements begin. What a
+  read is answered when either runs out, read and not taken from the text as it was: both failures leave
+  `Database.transaction` as a `StorageFailure` (`S/PostgresFailures.scala:58-61`, the class `Unavailable`,
+  `:39,42`), for which `ModelMeasurements.failureCode` has a code, so the plane refuses `unavailable`
+  (`ModelsPlane.scala:152-153`) and this server answers 503 with `Retry-After: 5` and
+  `{"code":"unavailable","message":"database unavailable"}` (`S/Http.scala:400-401`), the answer that the run of
+  slice 7 saw for a statement at its deadline. For the loop the same failure is a write that waits
+  (`write failed code=admission-timeout waiting=1` in the first run of slice 7) and a minute without a reading of
+  the index.
+
+**Not verified:** no run made a read wait for a permit or for a connection beyond its bound against the route; the
+answer is read from the code (the route's 503 was seen only for a statement that ran out of its 5 s). The stale
+connections of a restarted PostgreSQL were not made.
+
