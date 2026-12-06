@@ -2,8 +2,8 @@
 // never their contents.
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
-import { mcpAnswer, mcpOffered, mcpTool } from './mcp.ts';
-import { errorReason, wholeFrom, type RecallSource, type SourceQuery, type SourceReading } from './source.ts';
+import { failureReason, mcpAnswer, mcpOffered, mcpTool } from './mcp.ts';
+import { wholeFrom, type RecallSource, type SourceQuery, type SourceReading } from './source.ts';
 
 export const MANURE_SEARCH = mcpTool('manure', 'search');
 export const MANURE_GET = mcpTool('manure', 'get_artifact');
@@ -71,7 +71,7 @@ export const MANURE: RecallSource = {
     };
   },
   read(outcome, query) {
-    if (outcome.isError) return { kind: 'failed', reason: errorReason(outcome.text) };
+    if (outcome.isError) return { kind: 'failed', reason: failureReason(outcome.text) };
     const whole = mcpAnswer(outcome);
     return whole === null ? { kind: 'unreadable' } : read(whole.structured, query);
   },

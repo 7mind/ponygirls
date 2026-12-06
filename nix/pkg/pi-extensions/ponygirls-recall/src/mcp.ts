@@ -1,7 +1,7 @@
 // What the adapters of MCP tools share: the server's whole answer as pi hands it to a calling tool.
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
-import type { ToolOutcome } from './source.ts';
+import { errorReason, type ToolOutcome } from './source.ts';
 
 /** The result of an MCP `tools/call` as pi keeps it in a tool's structured content: the blocks as the server sent them, never cut. */
 const callResult = Type.Object({
@@ -21,6 +21,15 @@ export function mcpAnswer(outcome: ToolOutcome): McpAnswer | null {
   if (!Check(callResult, outcome.structured)) return null;
   const text = outcome.structured.content.flatMap(block => block.type === 'text' && block.text !== undefined ? [block.text] : []).join('\n');
   return { text, structured: outcome.structured.structuredContent };
+}
+
+const failure = Type.Object({ code: Type.String(), message: Type.String() });
+/** The reason of an error result: a service's `{code, message}` as "code: message", any other text in one line. */
+export function failureReason(text: string): string {
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); }
+  catch { return errorReason(text); }
+  return Check(failure, parsed) ? `${parsed.code}: ${parsed.message}` : errorReason(text);
 }
 
 /** The tool of an MCP server as pi names it. */
