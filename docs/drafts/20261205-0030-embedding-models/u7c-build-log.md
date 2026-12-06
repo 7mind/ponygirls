@@ -443,8 +443,69 @@ unit followed each other at once.
 | `20261206T111953Z-s5-count-u7.log` | `EmbeddingChangeCountTest` 15, U7's twelve suites 163: 13 suites, 178 cases, none failed | 10.38 |
 | `20261206T112306Z-s5-fast.log` | `test-fast.sh`: 85 suites, none failed | 5.62 |
 
+## Slice S6: candidates (CC.R7; CC.N9, CC.N16)
+
+### What was built, and where
+
+- `EmbeddingChangeCount` takes the candidates, profile ids in the caller's order. Where a walk stops at a window
+  with the reason `own` and a candidate was named, `continuation` walks on from that window with the same reader,
+  the same source and the state that the walk had there: `PublishedDecisions.publishedDecision` with the
+  candidates, each decision decoded and applied as before. `Taken.place` says which profile id verified (0: the
+  job's own; n: the n-th candidate), and the continuation counts the windows by candidate.
+- `Outcome.Unmatched` holds what the continuation gave (`Continued`): `Without`, `Whole(windows by candidate)`,
+  `Short` (a window took no decision under the candidates either), `Unfinished`. It is no part of the class:
+  `unmatched`, its reason and `unmatchedOwnKeyed` are fixed before the continuation begins.
+- `counted` gives `unmatchedOwnCandidate` the sessions whose continuation was whole and
+  `unmatchedOwnCandidateUnfinished` those whose continuation did not end. `Lines.tail` has a line for each
+  candidate after the totals, in the arguments' order, by its place from 1: the sessions of `unmatchedOwnCandidate`
+  in which it verified a decision, and the windows. The first line has the number of candidates.
+- `Moment.Continuing(session,c)`: the beginning of a continuation, inside its savepoint (CC.N16's hook).
+- The suite: CC.N9 (five counts with other candidates over one archive, then the start and the jobs) and CC.N16.
+
+### What differs from the plan, and from the specification's letter
+
+- **The continuation is a savepoint of its own.** CC.R7 says that a statement that runs or waits too long in it
+  "only ends it". A statement that PostgreSQL ended leaves the unit's transaction failed until a rollback, and a
+  failed transaction cannot end as the unit of a session that was classed. So the continuation begins with a
+  savepoint and ends with the rollback to it and its release, whatever it gave; the reads of messages inside it
+  keep their own savepoints. A limit that a statement of the continuation ran into is told from any other failure
+  by `PostgresFailures.statementCancelled` and `lockTimeout`, on the driver's own exception, inside the unit: any
+  other `SQLException` is raised and ends the unit as in the walk before (CC.R11).
+- **A candidate applies to a decision's stored hash, not to a reference's own.** `PublishedDecisions.held` computes
+  a reference's input hash for the holding run with its job's profile alone (S2 left it so); the candidates enter
+  where a decision is verified (`place`), an own decision or the one that a reference names. That is CC.R7's
+  letter ("the stored input hash of a decision").
+- **CC.N9's "decision of another session's job"** is reached through a reference: the session's published run holds
+  window 0 as its own decision under the candidate and window 1 by a reference, recorded for the input, to a
+  decision of a job of another owner's session with the same text, whose stored hash is the one computed for that
+  job's run with the candidate. Under the candidate the continuation stops there (`Short`): the named job is not
+  the session's.
+
+### What failed first
+
+| | The mutation as made | Cases failed | Log |
+|---|---|---|---|
+| X11 | `PublishedDecisions.jobValues` without the condition that the job is the session's | CC.N9, CC.N17 | `20261206T135355Z-mut-X11.log` |
+| X12 | `IndexCheckpoints.decision` passes the fixture's first candidate in the place of `noCandidates` | CC.N9 | `20261206T135436Z-mut-X12.log` |
+| X25 | the continuation without its catch | CC.N16 | `20261206T135517Z-mut-X25.log` |
+
+The suite's own first run with the two cases passed.
+
+### What the next slice must know
+
+- The command validates its candidates before it builds anything (CC.R1): the count takes them as they are.
+- A line never holds a candidate's id; CC.N9 asserts it of every line.
+
+### Runs
+
+| Log | Result | Load before |
+|---|---|---|
+| `20261206T135154Z-s6-count.log` | the suite, 17 cases, none failed | 44.79 |
+| `20261206T135722Z-s6-count-u7.log` | `EmbeddingChangeCountTest` 17, U7's twelve suites 163: 13 suites, 180 cases, none failed | 36.51 |
+| `20261206T140239Z-s6-fast.log` | `test-fast.sh`: 85 suites, none failed (a first try was not started: the load was 84.97) | 49.19 |
+
 ## Where the build stands (kept current at every commit)
 
-- Committed and run: S0 to S5 (`94ca086e5`). **S6 (candidates) is in hand:** the continuation and its two cases (CC.N9, CC.N16) are committed as work in progress and pass (`EmbeddingChangeCountTest`, 17 cases); its mutations (X11, X12, X25), U7's suites, `test-fast.sh` and its section of this log are still to do.
+- Committed and run: S0 to S6. **S7 (the command) is next**; nothing of it is in the tree.
 - S8 is in progress, committed apart (`7bd1a6a6a`): the script and the pinned vector, run by hand only; its suite is a draft outside the tree (`.local/embedding-models-20261205/evidence/U7c-build/drafts/EmbeddingProfileIdsTest.scala.draft`), and the script's line in `nix/pkg/chronicle/source.nix` and the suite's in `fast-suites.txt` are not written.
-- Next: S6's close, S7 (the command; the fewest lines of `Main.scala` and `PostgresLifecycle.scala`, no runtime beyond what a command opens today), S8's suite, then the line for the word for S9. This unit's cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it).
+- Then: the line for the word for S9 (the measurement and the native build), the merge of `main` before the texts (D8), S10. This unit's cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it).
