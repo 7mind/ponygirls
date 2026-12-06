@@ -621,7 +621,8 @@ class Corpus(Laid):
             data = handle.read()
         with open(path, "wb") as handle:
             handle.write(data.replace(b'"t": "', b'"t": "another ', 1) if name.endswith("texts.jsonl") else data + b"!")
-        self.assertNotEqual(open(path, "rb").read(), data)
+        with open(path, "rb") as handle:
+            self.assertNotEqual(handle.read(), data)
 
     def test_a_passage_changed_after_the_manifest_is_a_refusal(self):
         # The review's case: one passage of Chronicle's texts is altered after the manifest is written.
