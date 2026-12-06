@@ -141,6 +141,17 @@ function left(reading: IndexReading): FactSegment[] {
   return segments;
 }
 
+/** What is left of a change of the setting, as the description of the row says it: the tool's answers say the
+ *  same of the same counts. Empty where no activity is to be added or removed. */
+export function changeLeft(reading: IndexReading): string {
+  const { activityMissing, activityToRemove } = reading.progress;
+  const parts = [
+    activityMissing.files > 0 ? `The activity of ${sessionFiles(activityMissing.files)} is still to be indexed` : '',
+    activityToRemove > 0 ? `${activityMissing.files > 0 ? 'the' : 'The'} activity of ${sessionFiles(activityToRemove)} is still to be removed` : '',
+  ].filter((part) => part !== '');
+  return parts.length === 0 ? '' : `${parts.join(', and ')}; answers say until then that the index is being changed. `;
+}
+
 /** The note of the row `Activity indexed`: what the worker still has to do under the saved value. */
 export function settingNote(state: PaneState): string {
   if (state.place.read.kind === 'faulty') return 'settings file faulty';

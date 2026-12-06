@@ -303,12 +303,12 @@ test('a change of the setting being carried out: what the worker still has to ad
       const removing = await facts(h);
       assert.equal(removing.facts.Indexes, 'the conversation of every session · no activity');
       assert.equal(removing.facts.Waiting, 'activity of 6 session files to remove');
-      // The settings pane's row says the same, and its description that the worker is removing.
+      // The settings pane's row says the same, and its description what the answers say meanwhile.
       const { showing } = await h.settings();
       h.keys('\x1b[B');
       const drawn = h.settingsPane().render(WIDE).map(line => line.trimEnd());
       assert.ok(drawn.includes('▌  ✎  Activity indexed  ·        none · global  activity to remove: 6 session files'), drawn.join('\n'));
-      assert.ok(drawn.join(' ').includes('The worker is removing what this value leaves out; answers say until then that the index is being changed. The conversation of every session is always indexed.'));
+      assert.ok(drawn.join(' ').includes('The activity of 6 session files is still to be removed; answers say until then that the index is being changed. The conversation of every session is always indexed.'));
       await h.close(showing);
       assert.equal((await made.pass(NONE)).complete, true);
       assert.equal((await facts(h)).facts.Waiting, 'nothing');
