@@ -695,21 +695,22 @@ marked *. No set was made again.
 - *The pages.* In this publication of the store the find of eight search texts read 73 pages (80 in the store of
   the second table, which was another publication).
 
-*A form that was built, measured and withdrawn*: after the first page of 100 hits, the rest of a search text's ranking
-in one statement of up to 1 000 hits, on PostgreSQL only. In the same two rounds at 20 000 items the find of eight
-search texts took 7 794 (68 to 132)* and 7 531 (104 to 171)* ms where it took 34 068 and 33 720 ms with the two
-corrections, and `word123 tag:t7` 708 (29 to 30) and 714 (169 to 170)* ms where it took 3 353 and 3 509; at 1 000
-items, in one set at a load of 24 to 26, 1 403 and 188 ms against the table's 5 301 and 689. Before it was built, one
-statement of 900 hits took 144 ms (126 to 209) through the index's port where the nine pages it replaces took 1 073 ms
-(888 to 1 487), at a load of 70 to 73; the 900 hits as the adapter returned them held 456 371 bytes of UTF-8 in their
-ids, chunk texts and provenance, which is not what the statement's answer weighs on the wire or in the heap. It was
-not adopted because what one read holds is not bounded by the policy's chunk size: a hit carries its chunk's
-provenance with the field's pointer (`ProjectionPolicy.project`), which can be as long as the keys of a record, up to
-the document's one MiB, and the adapter decodes every row of a read before the find can stop. A find that is answered
-from two small pages could then need more heap for one read than a deployment's bound gives (`maxHeapMb`): 800 hits
-whose pointers have 768 KiB each are 600 MiB (established by reading the code in the unit's review; not run). Raw
-output of all of this, the rounds' table and the scripts: `.local/embedding-models-20261205/evidence/RC1/` of the main
-checkout, outside git.
+*A form that was built, measured and withdrawn*: after the first page of 100 hits, a later read of a search text's
+ranking carried up to 1 000 hits under the default policy's chunks of 8 192 bytes, which is the rest of the ranking in
+one statement, and fewer under larger chunks, down to 100. It was built for PostgreSQL and for the in-memory store and
+measured on PostgreSQL only. In the same two rounds at 20 000 items the find of eight search texts took 7 794 (68 to
+132)* and 7 531 (104 to 171)* ms where it took 34 068 and 33 720 ms with the two corrections, and `word123 tag:t7` 708
+(29 to 30) and 714 (169 to 170)* ms where it took 3 353 and 3 509; at 1 000 items, in one set at a load of 24 to 26, 1
+403 and 188 ms against the table's 5 301 and 689. Before it was built, one statement of 900 hits took 144 ms (126 to
+209) through the index's port where the nine pages it replaces took 1 073 ms (888 to 1 487), at a load of 70 to 73;
+the 900 hits as the adapter returned them held 456 371 bytes of UTF-8 in their ids, chunk texts and provenance, which
+is not what the statement's answer weighs on the wire or in the heap. It was not adopted because what one read holds
+is not bounded by the policy's chunk size: a hit carries its chunk's provenance with the field's pointer
+(`ProjectionPolicy.project`), which can be as long as the keys of a record, up to the document's one MiB, and the
+adapter decodes every row of a read before the find can stop. A find that is answered from two small pages could then
+need more heap for one read than a deployment's bound gives (`maxHeapMb`): 800 hits whose pointers have 768 KiB each
+are 600 MiB (established by reading the code in the unit's review; not run). Raw output of all of this, the rounds'
+table and the scripts: `.local/embedding-models-20261205/evidence/RC1/` of the main checkout, outside git.
 
 Not measured: a model's own vectors (every vector here is synthetic, so how often a model's query vector arrives at
 a group of equal vectors is not known); the deployed service, from which nothing was read; at what size of scope
