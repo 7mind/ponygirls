@@ -13,7 +13,7 @@ import manure.plugins.RuntimeServices
 import munit.FunSuite
 import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{CredentialGate,FastPasswordHasher}
+import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher}
 import ponygirls.retrieval.*
 import ponygirls.runtime.{JdbcDatabase,RuntimeFailure}
 import scala.concurrent.duration.*
@@ -125,8 +125,27 @@ final class ModelsMountPostgresSuite extends FunSuite:
     def signedOut(target: String): IO[Response[IO]] = asked(Method.GET,target)
     /** The session's own request as a page of another origin would send it. */
     def from(origin: String,target: String): IO[Response[IO]] = asked(Method.GET,target,cookie,Header.Raw(CIString("Origin"),origin))
+    private val (sessionName,secret) = { val parts = session.split("=",2); (parts(0),parts(1)) }
     /** Ends the session, as its user's sign-out does. */
-    def signOut: IO[Unit] = accounts.logout(session.split("=",2)(1))
+    def signOut: IO[Unit] = accounts.logout(secret)
+    /** A request with a token the signed-in user issued for themselves, as the account page issues one, and no cookie. */
+    def issued(target: String): IO[Response[IO]] = for
+      user <- accounts.browser(secret).map(_.getOrElse(fail("the session is not the user's")).userId)
+      token <- accounts.issue(secret,"terminal",Vector(AccountJson.actor(user)))
+      response <- asked(Method.GET,target,Header.Raw(CIString("Authorization"),"Bearer " + token.secret))
+    yield response
+    /** A request with the grant cookie of a content host for an artifact of the user, as a redeemed handoff sets it
+      * there, offered to the management host. */
+    def granted(target: String): IO[Response[IO]] = for
+      artifact <- upload("granted")
+      handoff <- services.artifacts.createGrant(producer,artifact.id)
+      (grant,_) <- services.artifacts.redeem(artifact.id,handoff)
+      name = Cookies.grantName(sessionName == Cookies.sessionName(true,false),sessionName == Cookies.sessionName(false,true),artifact.id,world.config.contentMode == "path")
+      response <- asked(Method.GET,target,Header.Raw(CIString("Cookie"),name + "=" + grant))
+    yield response
+    /** A request with the session's cookie under a value that no session has: the session's own with its halves exchanged. */
+    def forged(target: String): IO[Response[IO]] =
+      asked(Method.GET,target,Header.Raw(CIString("Cookie"),sessionName + "=" + secret.drop(secret.length/2) + secret.take(secret.length/2)))
     /** An answer of the view to the signed-in user. */
     def answer(target: String): IO[Json] = signedIn(target).flatMap(response => response.as[String].map { text =>
       assertEquals(response.status.code,200,text)
@@ -297,7 +316,7 @@ final class ModelsMountPostgresSuite extends FunSuite:
     yield ()
   }}
 
-  test("a request without a credential is refused unauthorized before anything is read: no unit of work of the accounts and none of the view's reads is made; a bearer token is refused unauthorized after its own lookup, a token beside the session as two credentials, and the session from a page of another origin as forbidden, the view's reads not made; the session is answered with the one no-store and its cookie renewed") { world { world =>
+  test("a request without a credential is refused unauthorized before anything is read: no unit of work of the accounts and none of the view's reads is made; a bearer token is refused unauthorized after its own lookup, a token beside the session as two credentials, and the session from a page of another origin as forbidden, the view's reads not made; a token the user issued, a content host's grant cookie and a session cookie of a forged value are refused unauthorized, nothing read; the session is answered with the one no-store and its cookie renewed") { world { world =>
     world.service.serve(First) *> serving(world,world.reported).use { server => for
       // The loop has done what it does at its start: nothing of the server moves.
       _ <- waiting(world.time)
@@ -320,6 +339,17 @@ final class ModelsMountPostgresSuite extends FunSuite:
         assertEquals(two,(400,wire.ErrorCode.AmbiguousCredentials,NoStore,false))
         assertEquals(foreign,(403,wire.ErrorCode.Forbidden,NoStore,false))
         assertEquals((mounted.status.isSuccess,server.reads.get),(false,0))
+      }
+      // Three more that are no signed-in user: a token the user issued, a content host's grant, a session's cookie
+      // under a value that no session has.
+      issued <- List(Summary,Hour).traverse(server.issued(_).flatMap(refusal))
+      granted <- List(Summary,Hour).traverse(server.granted(_).flatMap(refusal))
+      forged <- List(Summary,Hour).traverse(server.forged(_).flatMap(refusal))
+      _ <- IO {
+        assertEquals(issued.distinct,List((401,wire.ErrorCode.Unauthorized,NoStore,false)),"an issued token")
+        assertEquals(granted.distinct,List((401,wire.ErrorCode.Unauthorized,NoStore,false)),"a content host's grant cookie")
+        assertEquals(forged.distinct,List((401,wire.ErrorCode.Unauthorized,NoStore,false)),"a forged session cookie")
+        assertEquals(server.reads.get,0,"none of them read the readings or the ledger")
       }
       allowed <- server.signedIn(Summary)
       same <- server.from(Origin,Summary)
