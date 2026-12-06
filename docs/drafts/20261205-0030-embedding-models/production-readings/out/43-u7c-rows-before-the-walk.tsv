@@ -1,0 +1,8 @@
+read_at_utc	owner_target	published_profile	published_at_head	head_job	row_of_u7_r5	sessions	owners
+2026-12-06 01:36:51.494886	registered	none	f	Failed	carriedFailed	33	1
+2026-12-06 01:36:51.494886	registered	none	f	Queued	queued	6	1
+2026-12-06 01:36:51.494886	registered	the target	f	Failed	carriedFailed	8	1
+2026-12-06 01:36:51.494886	registered	the target	f	Queued	queued	9	1
+2026-12-06 01:36:51.494886	registered	the target	f	Running	queued	3	1
+2026-12-06 01:36:51.494886	registered	the target	t	Complete	queued	13008	1
+(6 rows)
