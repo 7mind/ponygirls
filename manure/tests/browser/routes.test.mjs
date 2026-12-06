@@ -1,7 +1,7 @@
 // Specified Behavioral-Active / Blackbox-Atomic: the addresses of the dashboard's views (common.js).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LIST_ROUTES, routeAddress, parseAddress } from '../../web/dashboard/common.js';
+import { LIST_ROUTES, routeAddress, parseAddress, modelsFragment, workspaceAddress } from '../../web/dashboard/common.js';
 
 // Applied expressions with quotes, characters an address must encode, and text beyond the Basic Multilingual Plane.
 const expressions = [
@@ -44,5 +44,26 @@ test('an expression survives List to Cards and back, character for character', (
     assert.equal(cards.view, 'search');
     assert.equal(cards.params.get('query'), expression);
     assert.equal(routeAddress(LIST_ROUTES.catalogue, cards.params.get('query')), list);
+  }
+});
+
+test('a fragment that begins #models is the Models view\'s on a server that has the view and until the server has answered: the workspace reads nothing of it; on a server without the view it is read as every fragment that names no view', () => {
+  for (const hash of ['#models', '#models?project=notes', '#models/anything?query=tag%3Areport', '#modelsx']) {
+    for (const modelsView of [true, null]) {
+      assert.equal(modelsFragment(hash, modelsView), true, hash);
+      const address = workspaceAddress(hash, modelsView);
+      assert.deepEqual([address.view, address.id, [...address.params.keys()]], ['catalogue', null, []], hash);
+    }
+    assert.equal(modelsFragment(hash, false), false, hash);
+  }
+  // Without the view the parameters of such a fragment are the list's, as those of any unknown fragment are.
+  assert.equal(workspaceAddress('#models?project=notes', false).params.get('project'), 'notes');
+  assert.equal(workspaceAddress('#models/anything?query=tag%3Areport', false).params.get('query'), 'tag:report');
+  // Every other fragment is read as it is, whatever the server said.
+  for (const modelsView of [true, false, null]) {
+    assert.equal(modelsFragment('#/search?query=models', modelsView), false);
+    assert.equal(modelsFragment('#account/models', modelsView), false);
+    assert.equal(workspaceAddress('#/search?query=x', modelsView).view, 'search');
+    assert.equal(workspaceAddress('#/artifacts?project=notes', modelsView).params.get('project'), 'notes');
   }
 });

@@ -10,6 +10,10 @@ let
     root = ../../../shared/account-web;
     fileset = lib.fileset.unions [ ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account.css ];
   };
+  modelsWeb = lib.fileset.toSource {
+    root = ../../../shared/models-web;
+    fileset = lib.fileset.unions [ ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models.css ];
+  };
   uiWeb = callPackage ../ui-web.nix { };
   web = lib.cleanSourceWith { src = ../../../manure/web; filter = path: type: lib.cleanSourceFilter path type && !(builtins.elem (baseNameOf path) [ "node_modules" "dist" "test-results" ]); };
 in runCommand "manure-0.2.0" {
@@ -28,6 +32,7 @@ in runCommand "manure-0.2.0" {
   done
   chmod u+w "$out/share/manure/web/dashboard"
   cp --remove-destination ${accountWeb}/account.js ${accountWeb}/account-client.js ${accountWeb}/account.css "$out/share/manure/web/dashboard/"
+  cp --remove-destination ${modelsWeb}/models.js ${modelsWeb}/models-client.js ${modelsWeb}/models.css "$out/share/manure/web/dashboard/"
   rm "$out/share/manure/web/dashboard/ui"
   cp -r ${uiWeb} "$out/share/manure/web/dashboard/ui"
   chmod u+w "$out/share/manure/web/unlock"
