@@ -688,17 +688,20 @@ its own, after the totals and the lines that follow them: a stop that arrives wh
 observed before the last line, and the last line is then not written. The process ends with the status of its
 signal.
 
-**E7. The `faulty` sessions are named (CC.R12, CC.R13, CC.R19; the build's open point).** CC.R4 wants a `faulty`
-session "resolved before a change", and no line said which session it is. After the lines `faulty code=` and
-before the last line the command writes, for each `faulty` session, in the order of the owners' ids and then of
-the sessions' ids:
+**E7. The `faulty` and the `notWalked` sessions are named (CC.R12, CC.R13, CC.R19; the build's open point; the
+review's point D).** CC.R4 wants a `faulty` session "resolved before a change", and no line said which session it
+is; and a session whose unit runs out of its time at every count keeps every count `incomplete`, with no line that
+says which one. After the lines `faulty code=` and before the last line the command writes, in the order of the
+owners' ids and then of the sessions' ids, first a line for each `faulty` session and then one for each
+`notWalked` session:
 
     embedding change count faulty session=<the session's id> owner=<id> code=<code>
+    embedding change count notWalked session=<the session's id> owner=<id> reason=<timeout|lock>
 
-`<code>` is the failure's code and nothing of its detail, which can hold sizes and values. CC.R13's sentence on
-what the lines hold gains "and the ids of `faulty` sessions". No other class has its sessions named: an
-`unmatched` session waits for its owner's rebuild, which is of all the owner's sessions, and a `notWalked` one is
-of an output that decides nothing.
+`<code>` is the failure's code and nothing of its detail, which can hold sizes and values; `<reason>` is the one of
+CC.R11's two reasons under which the session is counted (`notWalkedTimeout`, `notWalkedLock`). CC.R13's sentence
+on what the lines hold gains "and the ids of `faulty` and of `notWalked` sessions". No other class has its
+sessions named: an `unmatched` session waits for its owner's rebuild, which is of all the owner's sessions.
 
 **E8. An owner's id in a line (CC.R12; R3).** An owner's id may hold any character but U+0000
 (`Core.scala:55-62`). In every line an owner's id is written as it is where each of its characters is a printable
