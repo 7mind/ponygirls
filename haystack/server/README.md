@@ -408,11 +408,16 @@ reads is pinned by case X2, in which PostgreSQL refuses a statement of the find 
 the keys and contributions of the nearest sets and a cursor's position are bound values of closed templates. Its
 statements:
 
-- for a semantic or hybrid answer, for each page of 100 hits of each search text: the index's own statements on the
+- for a semantic or hybrid answer, for each read of a search text's ranking: the index's own statements on the
   same connection (`PostgresRetrieval.reads(c)`: a bounded count that decides between the exact and the approximate
   scan, then the semantic page, before which the approximate scan sets its four `hnsw` settings for the
-  transaction), and at most one statement that says of the page's records whether the
-  store holds the revision of each hit and whether the record's current revision passes the search text's context;
+  transaction); and for each 100 hits of a read that the nearest set needs, at most one statement that says of
+  those records whether the store holds the revision of each hit and whether the record's current revision passes
+  the search text's context. The first read asks for 100 hits. A later one asks for as many as the repository's
+  bounds give (`ItemRepository.findBounds`, `FindBounds.weighed`): as many hundreds as carry at most the chunk text
+  of the heaviest page a policy admits, 100 hits of 262 144 bytes each. Under the modules' default `maxChunkBytes`
+  of 8 192 that is the ranking's whole thousand; under chunks above 131 072 bytes it is 100 hits
+  (`PostgresFindTest`, case X5, has the statements of a find under both kinds of bounds);
 - one statement for the page. The nearest sets are joined to the items as bound arrays; a search text is true by
   its words, by its join or by either; everything else of the query is compiled as `PostgresSearch` compiles it for
   `search`. In relevance order it scores, counts and orders the whole selection and returns one page of summaries; in
@@ -422,9 +427,18 @@ statements:
   a stored text.
 
 A query without search text and a lexical one run the page's statement (and the evidence's) alone and call no member
-of the index. **How many pages** a nearest set takes is as on ClickHouse ("The unified search" below): one where
-the index filters the whole context itself, otherwise until 100 records pass or the ranking of at most 1 000 records
-ends.
+of the index. **How many reads** a nearest set takes: one where the index filters the whole context itself (the
+terms are named under "The unified search" of ClickHouse below). Otherwise a second, which under `maxChunkBytes`
+8 192 carries the rest of the ranking of at most 1 000 records; the find takes its hits a hundred at a time until 100
+records pass or the ranking ends, and asks for the verdicts of each hundred it takes. Under larger chunks a later
+read carries fewer hundreds, and the find reads on as long as the set is short, the last read was full and the
+ranking has more. Until unit RC1 (2026-12-05) every read was 100 hits on this store too, as it is on ClickHouse, and
+every figure of this section that is not marked otherwise is of that reading. The nearest set, its `pending` and
+what fails a find are those of the reading of 100 hits at a time, which the test tree keeps as `PagedNearest`
+(`NearestTest`, cases N2; `FindContract`, case X4, on the in-memory store and on PostgreSQL). The index adapter
+itself reads every row of a read it was asked for (`PostgresRetrieval.search` decodes each hit's keys and its
+chunk's provenance): it decodes what it wrote, so a row can fail there only if something else wrote it, and such a
+row now fails a find whose longer read holds it, where before it failed only a find that read its page.
 
 **Measured** twice on 2026-12-05, by harnesses that are not committed: through the port (`storage.items.find` and
 `search`, so without HTTP and without the query embedding), an owned PostgreSQL 18.7 with pgvector 0.8.7 and
@@ -482,7 +496,8 @@ What the figures show:
   attribute filter 48 000 chunks are in scope and the index scans approximately: with 768 dimensions the count,
   which stops at 20 001, took 0.29 to 0.33 s and the page 0.30 to 0.47 s. The count tests `vector_dims(embedding)`
   and so reads every vector it counts, which at this length is stored out of line: by a statement of its own, 0.26
-  to 0.32 s for the 50 000 chunks of 768 dimensions and 0.02 s for those of four.
+  to 0.32 s for the 50 000 chunks of 768 dimensions and 0.02 s for those of four. That is the count of commit
+  `cff132175`; since unit RC1 it reads no vector ("Measured again after three corrections" below).
 - **A context the index cannot filter multiplies them by its pages.** `tag:ops deploy` at 1 000 records read four
   pages of the ranking, each with the index's two statements and the verdicts (213 ms against 62 ms with four
   dimensions, 281 against 73 ms with 768); at 20 000 records with 768 dimensions it read four approximate pages in
@@ -506,7 +521,9 @@ What the figures show:
   statement over 16 001 chunks was tried in psql only, prepared there from the server's log: it kept its values
   through eight executions, and forced, its generic plan took 1.8 s against 0.7 s. Between 3 335 and 16 001 chunks
   in scope nothing was looked at. The cast of four numbers costs nothing that shows. The statement is the index
-  adapter's (`shared/retrieval-postgres`); nothing was changed.
+  adapter's (`shared/retrieval-postgres`); nothing was changed at that commit. Since unit RC1 the adapter binds a
+  vector so that the server's parameter is a `vector`: the server still takes the generic plan, and it no longer
+  costs more ("Measured again after three corrections" below).
 - **Above the exact scan's bound the index answers approximately, and what it then returns depends on the vectors.**
   A query whose scope holds more than 20 000 published chunks (`CandidatePolicy.exactScanChunks`) is answered by a
   scan of the index's HNSW graph, which is asked for 4 000 rows. Established on 2026-12-05 (nothing of the index was
@@ -609,6 +626,93 @@ below):
   took 55.9 s (the median of five calls; 55.4 to 57.4 s).
 - What the approximate pages of this store return is the last case above: the timings are of finds whose pages may
   hold one tag's records.
+
+**Measured again after three corrections** (unit RC1, 2026-12-05; commits `a12ce9fbe`, `4337998be`, `c4dd15e49`).
+The three change what a find costs on PostgreSQL and no answer:
+
+1. *A vector reaches the server as a parameter of type `vector`* (`shared/retrieval-postgres`). The adapter bound a
+   vector as a string, which the driver declares character varying, under the statement's cast `?::vector`; it now
+   binds it without a declared type and the server takes the type from the cast when it parses the statement. The
+   statements' texts are as they were, and the server plans as it did: in the instrumented pass below it still took
+   the generic plan from the sixth execution of the exact scan's statement in a find, and that plan no longer
+   converts the vector's text for every row.
+2. *The count that chooses the scan reads no vector* (`shared/retrieval-postgres`): it is the scope of the
+   approximate scan without the test of `vector_dims(embedding)`. A chunk of a profile has the profile's dimensions
+   (`accept` refuses another size, `publish` writes a job's accepted vectors under the job's profile, a profile's
+   id is a hash of its space with its dimensions); no constraint of the table says so.
+3. *A read of a ranking after the first carries as many hundreds of hits as the chunks' weight allows* ("How many
+   reads" above): under `maxChunkBytes` 8 192, the rest of the ranking.
+
+The harness, the server, the host and the synthetic vectors of 768 dimensions are those of the measurements above;
+through the port, without HTTP and without the query embedding. The host is shared and its load moved during the
+runs, so each figure has the 1-minute load of its own calls beside it.
+
+*At 1 000 records*, each store published once at the base (commit `195b65c44`, the tree before the three) and asked
+again after each correction, one set of calls a state, in the order of the columns: the columns differ by the
+host's load as well as by the correction. Median ms; in brackets the 1-minute load during the calls.
+
+| `find` | Reads of a ranking: before, now | base | after 1 | after 1 and 2 | after all three |
+|---|---|---|---|---|---|
+| `tag:ops deploy` (the first table's records, 2 500 chunks; 25 rounds) | 4, 2 | 282 (45 to 57) | 290 (50 to 58) | 250 (30 to 33) | 155 (27 to 32) |
+| `(deploy type:decision) OR (release tag:nix)`, evidence (the same records) | 7, 3 | 754 | 519 | 431 | 219 |
+| `type:decision deploy` (the same records; one read) | 1, 1 | 72.0 | 76.2 | 65.3 | 63.6 |
+| `mode:semantic word123`, evidence (the second table's items, 5 000 chunks; 20 calls) | 1, 1 | 101 (49 to 52) | 112 (49) | 102 (30) | 85.9 (26 to 27) |
+| `word123 tag:t7`, evidence (20 calls) | 7, 2 | 1 301 (42 to 45) | 720 (50 to 55) | 689 (36 to 43) | 188 (25) |
+| `tag:t7 (` eight words joined by `OR` `)`, evidence (5 calls) | 56, 16 | 21 312 (37 to 43) | 6 126 (48 to 56) | 5 301 (41 to 45) | 1 403 (24 to 26) |
+
+- *The generic plan* (the instrumented pass of each state, every statement timed by `auto_explain`): in the find of
+  eight search texts the first five executions of the exact scan's statement had the call's values and the other 51
+  the generic plan at the base and after the first correction alike; the 51 took 352 to 432 ms each at the base and
+  50 to 73 ms after it, where the five took 48 to 49 ms and 54 to 62 ms. After the third correction the find
+  executes that statement 16 times, 11 of them by the generic plan, 47 to 71 ms each.
+- *The count* at 1 000 items (5 000 chunks in the table, 3 335 counted): the scan of the chunks read 15 503 buffers
+  before the second correction and 503 after it, of the statement's 55 508 and 40 508; the others are the
+  authorization's look at each chunk's source, which the correction does not touch, so the count took 52 to 54 ms
+  before (the medians of the 56 counts of that find at the base and after the first correction) and 47 ms after.
+- *One read of 900 hits against the nine pages it replaces*, measured before the third correction was built, through
+  the index's port in one unit of work (all 1 000 items in scope, 10 rounds, at a load of 70 to 73): 144 ms (126 to
+  209) for the one statement against 1 073 ms (888 to 1 487) for the nine, 109 ms each; either way the 900 hits
+  carried 456 371 bytes of ids and chunk text.
+
+*At 20 000 items* (the second table's items; 100 000 chunks, 66 670 in the default scope, so the pages are
+approximate): one store, published once by one worker (908 s) and then only read; the query set asked on it in two
+rounds of opposite order (base, after 1, after 1 and 2, all three; then back), so that a drift of the load does not
+fall on one state. A cell has the first round's median and the second's in ms (20 calls; 5 for the last two
+rows), each with the 1-minute load of its own calls in brackets, and after the colon the two ratios to the base of
+the same round. The load was 15 to 171 over the two rounds; a figure taken above 70 is marked *. No set was made
+again.
+
+| `find` | Reads: before, now | base | after 1 | after 1 and 2 | after all three |
+|---|---|---|---|---|---|
+| `mode:lexical word123` (no read of the index) | 0 | 118 (31); 118 (27 to 28) | 125 (82 to 85)*; 110 (39 to 40) | 118 (40); 116 (72 to 75)* | 121 (30); 115 (164)* |
+| `mode:semantic word123`, evidence | 1, 1 | 512 (28 to 29); 510 (28) | 632 (82 to 84)*; 516 (35 to 39): 1.23, 1.01 | 343 (39 to 40); 341 (66 to 72)*: 0.67, 0.67 | 339 (29); 341 (164 to 165)*: 0.66, 0.67 |
+| `word123 type:fact`, evidence (16 670 chunks in scope: the count runs to its end, the scan is exact) | 1, 1 | 1 723 (28 to 30); 1 710 (24 to 25) | 1 759 (51 to 63); 1 708 (30 to 33): 1.02, 1.00 | 1 201 (37 to 38); 1 214 (47 to 55): 0.70, 0.71 | 1 166 (29); 1 212 (167 to 170)*: 0.68, 0.71 |
+| `word123 OR word200`, evidence | 2, 2 | 1 293 (25); 1 281 (22 to 23) | 1 486 (64 to 68); 1 346 (36 to 48): 1.15, 1.05 | 1 026 (32 to 36); 1 025 (38 to 42): 0.79, 0.80 | 1 197 (30 to 68); 1 008 (169 to 171)*: 0.93, 0.79 |
+| `word123 tag:t7`, evidence | 10, 2 | 5 004 (25 to 28); 5 101 (23 to 24) | 6 347 (51 to 68); 5 066 (33 to 36): 1.27, 0.99 | 3 353 (36 to 37); 3 509 (42 to 47): 0.67, 0.69 | 708 (29 to 30); 714 (169 to 170)*: 0.14, 0.14 |
+| `tag:t7 (` eight words joined by `OR` `)`, evidence | 73, 16 | 48 173 (25 to 86)*; 45 370 (15 to 22) | 49 608 (40 to 64); 46 070 (18 to 48): 1.03, 1.02 | 34 068 (28 to 32); 33 720 (29 to 38): 0.71, 0.74 | 7 794 (68 to 132)*; 7 531 (104 to 171)*: 0.16, 0.17 |
+
+- *The first correction shows nothing at this size*, as the generic plan was not met here before: all the plans of
+  the approximate scan's statement in the eight instrumented passes had the call's values (10 of 10 and 73 of 73 in
+  the two finds, 2 of 2 and 16 of 16 after the third correction). Its two ratios above 1.1 are of the round in which
+  the load reached 89 during that set.
+- *The count*, which stops at 20 001 chunks, in the instrumented passes: 399 and 418 ms before the second correction
+  (the medians of the ten counts of `word123 tag:t7` in the two rounds; 437 and 406 ms at the base) and 244 and 248 ms
+  after it; the scan of the chunks read about 123 000 buffers of the statement's 423 000 before and about 3 070
+  after. Where it counts to its end (`type:fact`, 16 670 chunks): 1 603 and 1 490 ms before, 981 and 1 148 ms after,
+  410 003 buffers of the scan before and 10 003 after. What is left is the authorization's look at each chunk's
+  source, about 300 000 buffers for 20 001 chunks, which nothing here changed.
+- *The reads.* In this publication of the store the find of eight search texts read 73 pages at the base (80 in
+  the store of the second table, which was another publication) and reads 16 now, two for each text: a count and a
+  ranking each, and the verdicts of each hundred hits taken, 0.7 to 0.9 ms a statement. The find with one text reads
+  two where it read ten.
+- The store was asked once more at its publication, before the rounds (the tree with all three, load 23 to 30):
+  355 ms, 720 ms and 7 550 ms for the semantic find, `word123 tag:t7` and the eight texts.
+
+Not measured here: ClickHouse, whose reading did not change; a model's vectors; the route; concurrent requests; a
+policy of larger chunks, under which a later read carries fewer hits; the heap of a find, which now holds the hits
+of one later read at once, up to 1 000 with their chunks' text under chunks of 8 192 bytes, where it held 100 (at
+most the chunk text that 100 hits of the largest chunks carry, 26.2 MB, by the rule of the bounds). Raw output, the
+rounds' table and the scripts: `.local/embedding-models-20261205/evidence/RC1/` of the main checkout, outside git.
 
 Not measured: a model's own vectors (every vector here is synthetic, so how often a model's query vector arrives at
 a group of equal vectors is not known); the deployed service, from which nothing was read; at what size of scope
@@ -1101,7 +1205,11 @@ each page.
 `importance:`, `human-attention:` and the archive default. With any other term beside the text (a tag, a date, an
 author, a link, a field, a negated word, an `OR` of predicates) the kernel reads on until 100 records pass or the
 index's ranking ends, which is at most 1 000 records: 10 pages for a search text, and 80 for a find, which has at
-most eight search texts in these modes. `mode:lexical` and a query without search text read no page.
+most eight search texts in these modes. `mode:lexical` and a query without search text read no page. The correction
+of the pages that the PostgreSQL storage has since unit RC1 (2026-12-05: a read after the first carries the rest of
+the ranking) was not made here: a read of the index is one answer of the engine under its bound of 64 MiB, with the
+text of every hit's chunk ("Limits" below), so a read of 900 hits would meet that bound at a ninth of the chunk
+weight at which a page meets it. `ClickHouseItemRepository.findBounds` states a page for every read.
 
 **Measured** on this host on 2026-12-05 (commit `c53a96a85`), the server and the bounds of "The exact search", the
 same items of about 940 bytes, each projected as five chunks (title, description, three tags; `maxChunkBytes` 8 192)
@@ -1191,7 +1299,8 @@ client:
   pages, the most a find reads, and took 52.9 to 56.7 s from call to answer at a load of 40 to 49, where a read
   later than 60 s after the unit's opening read fails ("Limits" below). How old the snapshot was at a find's last
   read was not measured. None failed in this run. On PostgreSQL the same find read its 80 pages in 55.9 s (the
-  median of five calls).
+  median of five calls) at that commit; what it takes there since unit RC1 is in "The unified search on PostgreSQL",
+  "Measured again after three corrections".
 - **The start-up projection** of each 1 000 items written took 24 to 71 s (median 34 s; 729 s for the 20 000), and
   the publication of the 20 000 took 77 minutes.
 
