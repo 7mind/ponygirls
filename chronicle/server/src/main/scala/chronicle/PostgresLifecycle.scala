@@ -46,6 +46,9 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * decision after the whole start succeeded, as `report` receives its own; an adoption that leaves owners on a
   * profile of another embedding space says so in a second line. An earlier release ignores the table.
   *
+  * The first phase also makes the three tables of the models' readings (migration 041, [[ModelMeasurements]]): tables
+  * without a foreign key, which no start reads or writes. An earlier release ignores them.
+  *
   * The first phase also retargets ([[EmbeddingSpaceChange.retarget]];
   * docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 3): once the declaration's profiles
   * are registered and every user has a target, the owners whose target is a profile of the preferred profile's
@@ -269,6 +272,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"038_embedding_part_index.sql")
     migrate(c,"039_chunk_vector_nullable.sql")
     migrate(c,"040_embedding_space_change.sql")
+    migrate(c,"041_model_readings.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
