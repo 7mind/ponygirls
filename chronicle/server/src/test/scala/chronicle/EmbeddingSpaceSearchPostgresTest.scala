@@ -55,7 +55,7 @@ final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchContrac
   override protected def routes(s: ContractStore): List[Route] = {
     val store=postgres(s)
     val mcp=new Mcp(application(store),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]))
-    val many=new PostgresSearch(store.db,store.postgres,store.config,SemanticLegBudget.production,LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,-1))
+    val many=new PostgresSearch(store.db,store.postgres,store.config,SemanticLegBudget.production,LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,-1,SearchPolicy.rankedWindow))
     super.routes(s)++List(SearchMode.Semantic,SearchMode.Hybrid).flatMap { mode => List(
       Route(s"the MCP tool search_sessions, $mode",Reach.Embedded,(reader,_) => tool(mcp,reader,mode,Nil)),
       Route(s"the MCP tool search_sessions under a scope, $mode",Reach.Embedded,(reader,scope) => tool(mcp,reader,mode,scope)))
