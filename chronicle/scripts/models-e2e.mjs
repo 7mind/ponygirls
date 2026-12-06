@@ -13,20 +13,24 @@
 //      one bound of its own (RECORDED_POINT_MS).
 //
 // Inputs (all required): CHRONICLE_SERVER (absolute executable), CHRONICLE_WEB_ROOT (built dashboard),
-// PONYGIRLS_TEST_DATABASE_CHRONICLE (owned database descriptor of nix/tests/with-owned-postgres.py),
-// PLAYWRIGHT_BROWSERS_PATH (pinned Chromium).
+// PONYGIRLS_TEST_DATABASE_CHRONICLE (owned database descriptor of nix/tests/with-owned-postgres.py) with
+// PONYGIRLS_OWNED_FIXTURE_ROOT (that wrapper's fixture root: the script opens no database that is not the wrapper's
+// own, `ownedDatabase`), PLAYWRIGHT_BROWSERS_PATH (pinned Chromium).
 // Run: with-service-postgres node chronicle/scripts/models-e2e.mjs (playwright-core from chronicle/web, npm ci).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { pbkdf2Sync, randomBytes } from 'node:crypto';
-import { access, appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, appendFile, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { constants, readFileSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { modelsViewFlow } from '../../shared/models-web/tests/e2e/view.mjs';
 
+// What the fixture wrapper (nix/tests/with-owned-postgres.py) leaves of its ownership: the marker in its fixture root, and
+// a database on a port of this host.
+const OWNED_MARKER = '.owned-test-only', OWNED_MARKER_TEXT = 'ponygirls-owned-test-v1\n', OWNED_URL = 'jdbc:postgresql://127.0.0.1:';
 const USER = 'operator';
 const PBKDF2_ITERATIONS = 600_000;
 const SALT_BYTES = 16;
@@ -119,6 +123,24 @@ function required(name) {
   if (value === undefined || value.length === 0) throw new Error(`${name} is required`);
   return value;
 }
+/**
+ * The database of the wrapper's descriptor, or a refusal. The script starts a server in `serve` mode on that database
+ * (its migrations, a declared embedding identity of the script's own, its workers), so it opens only a database that
+ * the fixture wrapper made for it. Three conditions, as chronicle/cli/scripts/test-server.py asserts them of the same
+ * descriptor, each before anything is written or started: the fixture root that the wrapper names carries the
+ * wrapper's marker; the descriptor's password file is inside that root; the descriptor's URL is of a server on
+ * 127.0.0.1. A refusal names its condition and no value of the descriptor.
+ */
+async function ownedDatabase() {
+  const refuse = condition => { throw new Error(`the database is not the fixture wrapper's own: ${condition}; nothing was started`); };
+  const root = await realpath(required('PONYGIRLS_OWNED_FIXTURE_ROOT')).catch(() => null);
+  if (root === null || await readFile(path.join(root, OWNED_MARKER), 'utf8').catch(() => null) !== OWNED_MARKER_TEXT) refuse('the fixture root of PONYGIRLS_OWNED_FIXTURE_ROOT does not carry the marker of an owned test fixture');
+  const descriptor = JSON.parse(required('PONYGIRLS_TEST_DATABASE_CHRONICLE'));
+  const passwordFile = typeof descriptor.passwordFile === 'string' ? await realpath(descriptor.passwordFile).catch(() => null) : null;
+  if (passwordFile === null || !`${passwordFile}${path.sep}`.startsWith(`${root}${path.sep}`)) refuse('the descriptor\'s password file is not inside the owned fixture root');
+  if (typeof descriptor.jdbcUrl !== 'string' || !descriptor.jdbcUrl.startsWith(OWNED_URL)) refuse('the descriptor\'s URL is not of a server on 127.0.0.1');
+  return descriptor;
+}
 async function freePort() {
   const server = http.createServer();
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
@@ -210,9 +232,10 @@ async function bounded(ms, late, run) {
   try { return await Promise.race([running, expired]); } finally { clearTimeout(timer); }
 }
 
+// The wrapper's ownership of the database first: until it holds, nothing is written, and neither stub nor server is started.
+const database = await ownedDatabase();
 const executable = required('CHRONICLE_SERVER');
 const webRoot = required('CHRONICLE_WEB_ROOT');
-const database = JSON.parse(required('PONYGIRLS_TEST_DATABASE_CHRONICLE'));
 required('PLAYWRIGHT_BROWSERS_PATH');
 if (!path.isAbsolute(executable) || !path.isAbsolute(webRoot)) throw new Error('CHRONICLE_SERVER and CHRONICLE_WEB_ROOT must be absolute');
 await access(executable, constants.X_OK);
