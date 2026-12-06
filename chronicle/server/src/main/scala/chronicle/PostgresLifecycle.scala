@@ -89,6 +89,35 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val remaining= !checked && Sql.one(c,s"SELECT 1 FROM ch_generations WHERE NOT retired AND (passage_format IS NULL OR passage_format NOT IN ${GenerationRows.formatsSql}) LIMIT 1")(_ => true).nonEmpty
     Check(!remaining,"migration-required","generations that are not retired remain in an old publication format; retire them with the legacy-retirement procedure before starting this release")
   }
+  /** The stored forms of the registered embedding spaces. A release later than this one records the form in which a
+    * space's vectors are stored in the space's row, in a column `vector_form` of ch_embedding_spaces that no release
+    * makes yet (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1). On a database where such a
+    * release has registered a space of a form that this release does not know, this release would, as that
+    * specification reads its code (SV.R23, read and not observed), answer semantic searches from the vectors of its
+    * own form alone, with no failure, and write vectors that nothing refers to. So a start refuses a database in
+    * which a space of a form outside [[StoredVector.forms]] is registered, whatever the form's name, and names the
+    * forms that it found: the only values of the database in its text, a release's own words.
+    *
+    * Asked once, as the first statement after the start lock, before the first gate and the first migration: the
+    * start that it refuses has run no statement of a migration and has asked for no other table, and its
+    * transaction, rolled back, leaves nothing. First the catalogue is asked whether the table of the name has the
+    * column, in the schema where a start makes its relations and not along the search path, as [[indexAndSize]]
+    * looks: a table of the name in a later schema is another archive's. That reads the catalogue alone and takes no
+    * lock of the table. Without the column, as on every database on which no such release has started, nothing more
+    * is asked. With it, the forms are read from the table, as text whatever the column's type is; the statement that
+    * names the column is sent only then, because one that names a missing column fails. That read takes the table's
+    * `ACCESS SHARE` lock, which the transaction keeps to its end: it waits only for a transaction that holds the
+    * table exclusively, and every start reads and writes the table in any case, where it registers its profiles
+    * (IndexProfiles.register). */
+  private def requireKnownVectorForms(c: Connection): Unit = {
+    val (table,column)=("ch_embedding_spaces","vector_form")
+    val recorded=Sql.one(c,"SELECT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_class r ON r.oid=a.attrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema() AND a.attname=?)",table,column)(_.getBoolean(1)).contains(true)
+    if(recorded) {
+      val known=StoredVector.forms
+      val unknown=Sql.rows(c,s"SELECT DISTINCT $column::text FROM $table WHERE $column::text NOT IN(${known.map(_ => "?").mkString(",")})",known*)(_.getString(1)).sorted
+      Check(unknown.isEmpty,"migration-required",s"this database holds an embedding space whose vectors are stored in a form that this release does not know (${unknown.mkString(", ")}); start the release that registered it, or a later one")
+    }
+  }
   /** What a gate of an index that a start builds decides on: the state of the index `index` (`valid`, `invalid`,
     * `missing`) and the bytes of the table `table` as PostgreSQL's function `size` measures a relation (0 where there
     * is none). Both are looked for in
@@ -243,6 +272,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     // database or the role is; the runtime's reset at the next borrow gives the connection its default back.
     c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
     Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
+    requireKnownVectorForms(c)
     requireCandidateIndex(c,startupCandidateIndexBytes)
     requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
     val dimensions=SearchPolicy.dimensions(config)
