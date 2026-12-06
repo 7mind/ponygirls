@@ -1209,7 +1209,7 @@ suite ran before it in the database.
 ### Runs
 
 Each inside `nix develop .#chronicle`, one sbt at a time; a PostgreSQL run on one cluster that the run made and
-removed; outputs in the author's scratch directory (`/tmp/em-u7-s7.qUj2TS`). The 1-minute load was between 31 and
+removed; outputs in the author's scratch directory (`/tmp/em-u7-s7.qUj2TS`). The 1-minute load was between 21 and
 136. No `test.sh clickhouse`, no native build, no heap measurement and no `scripts/verify` were made for the slice.
 
 - **Part B, the suite's correction** (01:33 to 01:40 UTC): the first four lines of the table above.
