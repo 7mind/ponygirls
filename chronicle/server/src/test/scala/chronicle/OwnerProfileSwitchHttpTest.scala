@@ -196,6 +196,25 @@ final class OwnerProfileSwitchHttpTest extends munit.FunSuite {
     assertEquals(target(db,"a"),OwnerTarget(browser.config.profile,before.epoch+3))
   }}
 
+  test("a process that was not started again applies a switch's selection for an owner whom another process's start under another embedding space did not retarget, an owner of another annotation identity: the owner then targets the profile of the process that applied it, and the next start under the other space retargets that owner") { fixture() { (browser,g,old) =>
+    val db=g.db
+    // The browser's process stays the process of its configuration; the other process is of its annotation identity
+    // under another embedding space. The owners target a profile of another annotation identity.
+    val moved=EmbeddingSpaceCases.space(browser.config,"another-space")
+    assertNotEquals(old.db.profiles.preferred.descriptor,db.profiles.preferred.descriptor)
+    def started(config: Config): Unit = scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(_.initialize())
+    val pending=browser.preview(browser.a)
+    assertEquals((pending.status,pending.string("currentProfile"),pending.string("targetProfile")),(Status.Ok,old.db.profiles.preferred.profile,browser.config.profile))
+    val before=target(db,"a")
+    started(moved)
+    assertEquals(target(db,"a"),before,"the start retargets no owner of another annotation identity")
+    assertEquals(browser.apply(browser.a,pending.string("actor"),payload(pending,UUID.randomUUID())).status,Status.Ok)
+    assertEquals(target(db,"a"),OwnerTarget(browser.config.profile,before.epoch+1))
+    // The owner's target is now a profile of the other process's annotation identity on the earlier embedding space.
+    started(moved)
+    assertEquals((target(db,"a"),target(db,"b")),(OwnerTarget(moved.profile,before.epoch+2),OwnerTarget(old.db.profiles.preferred.profile,0L)))
+  }}
+
   test("the HTTP account boundary, locked actor, live browser, bounded JSON and explicit confirmation are mandatory") { fixture() { (browser,g,_) =>
     val good=browser.preview(browser.a); val body=payload(good,UUID.randomUUID()); val actor=good.string("actor")
     val host=browser.host; val origin="Origin"->browser.origin; val contentType="Content-Type"->"application/json"
