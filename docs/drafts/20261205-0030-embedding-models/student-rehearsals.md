@@ -8,12 +8,14 @@ not by code, and named four dry runs that need no held-out query. This is the re
 after the corrections on 2026-12-06 between 00:32 and 03:58 UTC, with the scripts at `3339e8770` and, for what
 ran last, at `4e0857cfd` (section 8 says what lies between the two).
 
-**This record is of the code before the reviewer's check of it [D].** That check found eight things to correct
-(the plan's 12.9 lists them and what changed on each rehearsal's path). The four rehearsals are stale since: they
-are run again once, by the coordinator's word, after the reviewer's check of the corrections, and this record is
-then written again. The serving check is not stale. Two commands below are no longer the launchers': the list of
-jobs is written by `stage3_jobs.py rehearsal <directory> <instances>` to `<directory>/jobs.json`, and a judge's
-store is written through `final_writers.py`. A scan writes inside its own directory only (the reviewer's second
+**Sections 2 to 5 are of the code before the reviewer's two checks of it; section 11 is the four rehearsals
+run again on the head that stays [D].** The first check found eight things to correct and the second four more
+(the plan's 12.9 lists the eight and what changed on each rehearsal's path). The four rehearsals ran again, once
+each and by the coordinator's word, on `98bfc6386`, and all four passed at their first run: section 11 says what
+ran and what each showed. The serving check was not stale and did not run again. Two commands below are no longer
+the launchers': the list of jobs is written by `stage3_jobs.py rehearsal <directory> <instances>` to
+`<directory>/jobs.json`, and a judge's store is written through `final_writers.py`. A scan writes inside its own
+directory only (the reviewer's second
 check): a rehearsal's into the `scan` of the rehearsal's directory, and the final test's own into `scans/final`
 below the unit's directory, which is the one directory its command takes (no tree, no limit and no output
 directory are arguments); each must be its owner's own, with no symbolic link on the way and none in it, or the
@@ -401,3 +403,66 @@ Everything is under the private data directory (`student/`), none of it in the r
   `final-quality.log`, the whole suite at the last commit of the scripts.
 - The scripts: `student_rehearsal.py`, `student_final_tables.py`, `student_serving.py`,
   `student-env/stage3_jobs.py`, `serving_check.sh` (commit `3339e8770`, as amended by `4e0857cfd`).
+
+## 11. The four rehearsals again, on the head that stays (`98bfc6386`, 2026-12-06) **[R]**
+
+After the reviewer's two checks of the final test's code (the plan's 12.9, and the four points of the close that
+followed it) the four rehearsals ran again, once each and by the coordinator's word, on `98bfc6386`, between 07:55
+and 10:35 UTC. Nothing was repeated and nothing was changed between them. As before: made-up transcripts, a made-up
+dataset of queries, and new or copied stores; nothing ran on the real transcripts or on the benchmark's file of
+queries, and the clusters of the tuning queries came from the table of the tuning rows alone. Sections 2 to 5 are
+those rehearsals on the earlier code and stand as they were written; this section is what the code that stays
+showed. All four passed at their first run.
+
+| Rehearsal | What ran | Counts | Duration | Passed |
+|---|---|---|---|---|
+| (a) and (b), `ab-4` | the scratch copies, the made-up tree and dataset, the scan (four workers), the lay-out of the queries; the draw, the reserved run, the two slices with a stub and a stop | 3,778 files and sessions, 70 calls; 60 queries (12 held-out, 48 later); R 28, T 32, H 32 scored; no call with a refused filter; 1,559,801 eligible pieces, 3,000 drawn a slice; S2 3,000 and S2r 2,948 queries; all seven steps of the slices | 109 s | yes: every count is what was fabricated, and every step's record equals that of 03:01 UTC but for the two new counts of calls removed for their filter (none) |
+| (c), `c-2` | the launcher's list of a rehearsal, written once by `stage3_jobs.py` and run by `gpu_queue.py` under its claim, CPU jobs one at a time: the writer, four models' query vectors, the rankings of seventeen lists, three judges into new stores through `final_writers.py`, the scoring, the tables | 77 jobs, 40 on GPUs; S2 2,451 and S2r 2,431 queries; 5,444 and 2,351 pooled pairs, 7,795 a judge; 8 parts graded and 6 merges; no answer without a grade; each store: 2 gradings, 7,795 pairs sent, 4 records of the run's jobs, 7,795 answers bound to them | 45 min 51 s; GPUs 1 to 6 for 31 min, 2.08 GPU-hours of jobs; the scoring 767 s | yes: 77 of 77 jobs ended 0 at the first run; each of the three stores admitted by its log and by the run's own records |
+| (d), `d2-plain` | the scan, `dress`, the audit, the manifest twice, the refusals, the scoring, a second scoring, the comparison with unit J2's reading, the tables | 224 queries in 49 clusters; 37 lists; five refusals of five; 12 measures; 24 of 24 rows equal to unit J2's reading in every stored digit | 32 min 13 s; the scoring 1,571 s | yes |
+| (d), `d2-ungrade` | the same, with one pair's grade taken away in the first judge's copy | one of 673 pairs, its grade was 1; five refusals of five; 18 measures; 24 of 24 rows; under the pair's real grade exactly the stored tuning figures of four arms | 45 min 31 s; the scoring 2,429 s | yes |
+| (d), `d2-no-value` | the same, with every grade above 0 of a pooled pair of H set to 0, and no comparison | 965, 717 and 307 grades of the 7,546 pooled pairs of H set to 0; five refusals of five; 12 measures; 170 scored queries of H, none with a value | 30 min 51 s; the scoring 1,560 s | yes: by each judge the outcome at both widths is "not shown either way", and the verdict "not proposed" |
+
+- **What had changed and had not run, and ran here.** The list of a rehearsal's jobs (its place
+  `<directory>/jobs.json`, written once; its scan step; its twenty jobs of `final_writers.py`) and the queue's claim
+  of it: (c). The writers on real gradings, with the three files of a part held together (the plan's 12.9, point 4,
+  and the close's Y1): each of the 8 parts has the writers' record with the digest of unit J2's record beside it,
+  and each of the 6 merges took its parts by it. The binding of a store's answers to the run's records: each of
+  the three stores, the first judge's among them, whose new view begins with 20,408 earlier answers that are of
+  no pooled pair. The manifest's new members: 19 files of the corpus's payload (the texts, Haystack's records,
+  and the vectors of four models with their records) and the chosen run's training table by its 9 parts; written
+  in 31 s in (c) and computed again by every refusal and scoring. `student_rehearsal.py dress`: in each of (d)'s
+  three runs it dressed the frozen runs, took the 224 tuning queries' 49 clusters from the table of the tuning
+  rows alone, and gave the reserved run the four models' records and links that the scoring now requires; the
+  figures it led to are the earlier ones to the last digit. The scans' rule: each rehearsal's scan passed
+  `final_prepare.own_directory` for its own `scan` (the final test's `scans/final` is held by the same rule and by
+  the unit's cases; no rehearsal can run the final test's scan). The scoring's claim: made and ended in each of
+  the four scorings, and none was left.
+- **(c), what is new beside the counts.** The list's scan runs with eight workers (the launcher's bound for the
+  final scan): on the made-up tree they ran for 2 s. GPU-hours of jobs: the writer 0.10, the vectors 0.13, the
+  rankings 0.10, the first judge 0.09, the judge beside 0.25, the judge of another family 1.42 (two instances of
+  two GPUs; 2,722 pairs an instance in 544 s of grading after 218 s of loading). The GPUs were free again at
+  08:30:43 UTC, when the last judge's job ended; the scoring and the tables need none. As in section 4, the figures
+  of (c) are of the operator's made-up queries and are evidence of nothing but that the list runs.
+- **(d), the figures.** By `d2-plain` and `d2-ungrade` the chosen checkpoint's primary difference at 256 on the
+  whole corpus is +10.95, +6.86 and +10.80 by the three judges, as in section 5's table and in unit J2's document,
+  and the other rows of that table are the same too; the judge of another family's own pair without a grade was
+  read under its four grades again. These are the tuning figures read again: selection figures and no claim. The
+  lookup of clusters had read the benchmark's whole file of queries when those figures were first made (the plan's
+  12.9, point 8); read from the table of the tuning rows alone, every one of the 24 rows, both ends of both
+  intervals among them, is what it was.
+- **(d), a grade taken away and a slice without a value.** As in section 5. With one pair's grade taken away in
+  the first judge's copy (one of the 673 pairs of the chosen checkpoint's top lists at 256 on both runs; its grade
+  was 1), that judge was read under each of the four grades: under the real one its figures are exactly the unit's
+  stored tuning reading for the four arms compared, on both runs, the figure without the queries a training
+  passage holds among them (the chosen checkpoint at 256: +10.95; +27.50 and +6.47 apart; +9.33); the folded
+  figures contain them; every condition holds under every grade. With every grade above 0 of a pooled pair of H
+  set to 0, the guard has no comparison (170 scored queries, none with a value) while the primary and the
+  confirming conditions hold: the outcome by each judge at both widths is "not shown either way", the verdict
+  "not proposed", and the tables print "no query has a value". In all three runs the manifest was written and,
+  written again, resumed; the five refusals each named what was changed and wrote nothing; a second scoring was
+  refused ("a run is scored once") and left the result as it was. None of the three admits a store by its log
+  (their stores are copies, by design): that is (c)'s.
+- **What is still not rehearsed** is what section 7 lists: the scan of the real transcripts, gradings into the
+  three existing views, a call with a filter (no made-up call has one that the parser refuses; the unit's case
+  covers the lay-out), a pair without a grade in a grading made in a rehearsal, the final test's commands by
+  their own names, and the size.

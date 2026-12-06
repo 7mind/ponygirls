@@ -1008,3 +1008,5 @@ writers, the list's place and the claims), the manifest's new members and the bi
 only (c) exercises on real gradings; on the path of (d), the manifest's new members, the lookup of clusters and
 the scoring's claim. All four are stale and are run again once, by the coordinator's word, after the reviewer's
 check of these corrections; (c) needs GPUs. The serving check is not stale: nothing on its path changed.
+(Done on 2026-12-06, on `98bfc6386`, after the reviewer's second check: all four passed at their first run; the
+record's section 11 says what ran and what each showed.)
