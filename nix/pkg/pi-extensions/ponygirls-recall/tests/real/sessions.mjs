@@ -5,14 +5,14 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { SESSIONS, SESSIONS_TOOL } from '../../src/sessions.ts';
-import { SESSIONS_CASES, verifySessions } from '../sessions-cases.mjs';
-import { LONG, SAID, TOLD, overwrite, switchOn, user, writeFixtureSessions, writeSession } from '../sessions-files.mjs';
+import { BEHIND_QUERY, SESSIONS_CASES, verifyBehind, verifySessions } from '../sessions-cases.mjs';
+import { LONG, SAID, TOLD, overwrite, switchOn, toolResult, writeFixtureSessions, writeSession } from '../sessions-files.mjs';
 import { FIXTURES, checkoutIdentity, finish, piSession, scratch, until } from './support.mjs';
 
 /** Where the extension is loaded from, as a fixture names it: the source of this checkout. */
 const EXTENSION = 'nix/pkg/pi-extensions/ponygirls-session-index';
-/** How often a session file is written to catch the index before it has read it. */
-const BEHIND_TRIES = 8;
+/** The session files that keep a worker reading for a while, and the size of each: 24 files of about 4 MB. */
+const BULK_FILES = 24, BULK_RESULTS = 2_000, BULK_RESULT = `bulk ${'lorem ipsum dolor sit amet '.repeat(74)}`;
 
 /** Waits until the index of the session's agent directory is built and has read `files` session files, all of them whole. */
 const indexed = (session, files) => until(`the index has read ${files} session files`, async () => {
@@ -43,22 +43,13 @@ try {
   const path = process.env.PATH;
 
   const cases = [];
-  let written = files;
-  for (const { name, query, direct, slowGit, behind } of SESSIONS_CASES) {
+  for (const { name, query, direct, slowGit } of SESSIONS_CASES) {
     const plan = direct === undefined ? SESSIONS.plan(query, []) : { kind: 'call', call: direct };
     assert.equal(plan.kind, 'call', `${name}: the adapter plans a call`);
     let answered = null;
     if (slowGit === true) {
       process.env.PATH = `${slow}${delimiter}${path}`;
       try { answered = await session.timed(plan.call.tool, plan.call.args); } finally { process.env.PATH = path; }
-    } else if (behind === true) {
-      // The worker looks for new files every few seconds: a file written now is unread by a question asked at once.
-      for (let attempt = 0; attempt < BEHIND_TRIES && (answered === null || answered.outcome.details.state.unread.files === 0); attempt++) {
-        await indexed(session, written);
-        writeSession(session.agentDir, { id: `written-later-${attempt}`, cwd: session.cwd, started: `2026-12-05T09:00:0${attempt}.000Z`, parts: [user('Nothing of the fixture is asked for here.')] });
-        written += 1;
-        answered = await session.timed(plan.call.tool, plan.call.args);
-      }
     } else answered = await session.timed(plan.call.tool, plan.call.args);
     const { outcome, ms } = answered;
     const reading = SESSIONS.read(outcome, query);
@@ -67,7 +58,6 @@ try {
     cases.push({ name, query, call: plan.call, outcome, ms, reads });
   }
   verifySessions(cases);
-  await indexed(session, written);
   const answer = await session.recall({ query: 'kestrel gateway', sources: ['sessions'], limit: 2 });
 
   // A session whose own file the index reads: once the worker has read the call below, the session itself matches it.
@@ -82,18 +72,35 @@ try {
     return !outcome.isError && outcome.details.hits.some(hit => hit.session.own) ? outcome : null;
   });
 
+  // A session whose worker has much to read: a question asked meanwhile is answered from what the index has read,
+  // and says what it has not.
+  const reading = await piSession({ extensions: ['ponygirls-session-index'], prepare: (agentDir, cwd) => {
+    writeFixtureSessions(agentDir, cwd, join(agentDir, '..', 'other-project'));
+    for (let file = 0; file < BULK_FILES; file++) {
+      writeSession(agentDir, { id: `bulk-${file}`, cwd, started: `2026-10-01T09:00:${String(file).padStart(2, '0')}.000Z`, parts: Array.from({ length: BULK_RESULTS }, (_unused, at) => toolResult(`${BULK_RESULT}${file}-${at}`)) });
+    }
+    switchOn(agentDir);
+  } });
+  const behindCall = SESSIONS.plan(BEHIND_QUERY, []).call;
+  const behind = await until('a question finds the index behind', async () => {
+    const { outcome, ms } = await reading.timed(behindCall.tool, behindCall.args);
+    return !outcome.isError && outcome.details.state.unread.files > 0 ? { query: BEHIND_QUERY, call: behindCall, outcome, ms } : null;
+  });
+  verifyBehind(behind);
+
   // A session with the index switched off: its tool is registered and hidden, and recall does not call it.
   const off = await piSession({ extensions: ['ponygirls-session-index'], prepare: () => null });
   const hidden = { registered: off.exposed(SESSIONS.tools), answer: await off.recall({ query: 'kestrel gateway', sources: ['sessions'] }) };
   assert.deepEqual(off.seen.filter(call => call.tool === SESSIONS_TOOL), [], 'no call of the hidden tool');
 
   const fixture = { service: 'sessions', recorded: { ...checkoutIdentity(), at: new Date().toISOString(), extension: EXTENSION, by: 'tests/real/sessions.mjs' },
-    cases, own: { query: ownQuery, call: ownCall, outcome: ownOutcome }, hidden };
+    cases, behind, own: { query: ownQuery, call: ownCall, outcome: ownOutcome }, hidden };
   writeFileSync(join(FIXTURES, 'sessions.json'), `${JSON.stringify(fixture, null, 1)}\n`);
   console.log(answer);
   console.log(hidden.answer);
   console.log(cases.map(each => `${each.ms} ms: ${each.name}`).join('\n'));
-  for (const each of [session, own, off]) assert.deepEqual(each.errors, []);
+  console.log(`${behind.ms} ms: an index that is behind`);
+  for (const each of [session, own, reading, off]) assert.deepEqual(each.errors, []);
 } finally {
   await finish();
 }

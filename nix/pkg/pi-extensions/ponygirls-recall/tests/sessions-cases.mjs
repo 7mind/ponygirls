@@ -44,9 +44,9 @@ export const SESSIONS_CASES = [
   { name: 'a refused query: a literal beyond the longest', query: query(wordsOf(SESSIONS_LONGEST_QUERY + 1), 'literal'), direct: find(wordsOf(SESSIONS_LONGEST_QUERY + 1), 'literal') },
   { name: 'a refused query: a literal with half of a character pair', query: query('kes\ud83d', 'literal'), direct: find('kes\ud83d', 'literal') },
   { name: 'a question ended at the bound of the tool', query: query('kestrel gateway', 'words'), slowGit: true },
-  // Last: a session file that the index has not read yet stands beside the others.
-  { name: 'words, an index that is behind', query: query('kestrel gateway', 'words'), behind: true },
 ];
+/** The question that is asked of an index while its worker still reads the session files it has found. */
+export const BEHIND_QUERY = query('kestrel gateway', 'words');
 const byName = (cases, name) => { const found = cases.find(each => each.name === name); assert.ok(found !== undefined, `the case "${name}" is recorded`); return found; };
 const sessionOf = hit => /^session (\S+?)[ :]/.exec(hit.what)[1];
 const sessionsOf = reading => reading.hits.map(sessionOf);
@@ -152,10 +152,21 @@ export function verifySessions(cases) {
   // A question that the tool ended at its own bound is this source's timeout, with what the tool says of it.
   assert.deepEqual(readings.get('a question ended at the bound of the tool'), { kind: 'timed-out',
     reason: 'Not answered: the question did not end within 4 s and was ended; nothing of its result is given. A narrower question ends sooner: rarer words, scope "project", one session, or after and before.' });
-  // The index had not read a session file: the answer says so in the tool's figures, and its hits are shown.
-  const behind = hits('words, an index that is behind');
-  assert.match(behind.partial, /^the index has not read [1-9]\d* session files? yet \([1-9]\d* bytes\)$/);
-  assert.deepEqual([sessionsOf(behind).slice().sort(), behind.total], [[DRAIN, LEDGER, LOGS, ROLLOUT].sort(), 4]);
   for (const each of cases) assert.equal(each.outcome.isError, /^(a refused query: |a question ended )/.test(each.name), each.name);
   return readings;
+}
+
+/**
+ * The answer of an index that had found session files and not read them all: it says so in the tool's figures, and
+ * the hits it has are shown, each a session of the fixture. Returns the reading.
+ */
+export function verifyBehind(recorded) {
+  assert.deepEqual(recorded.query, BEHIND_QUERY);
+  assert.deepEqual(recorded.call, SESSIONS.plan(BEHIND_QUERY, []).call);
+  const reading = SESSIONS.read(recorded.outcome, BEHIND_QUERY);
+  assert.equal(reading.kind, 'hits', JSON.stringify(reading));
+  assert.match(reading.partial, /^(the index is not built yet, or is being built again: this answer is not whole; )?the index has not read [1-9]\d* session files? yet \([1-9]\d* bytes\)(; the tool calls, results and thinking of [1-9]\d* sessions? are not indexed yet)?$/);
+  assert.equal(reading.total, reading.hits.length, 'the sessions that match in what the index has read');
+  for (const found of sessionsOf(reading)) assert.ok([DRAIN, LEDGER, LOGS, ROLLOUT].includes(found), found);
+  return reading;
 }
