@@ -107,7 +107,8 @@ match in the activity index only; the two are never ranked together.
   into an index and then notes in the catalogue that it read so far. So what the answer says was read is in
   what it searched; where the worker went on meanwhile, the answer may hold more than it says is there, never
   less. Within the indices the count, the order and the parts counted are of one state. `list` and `read` keep
-  the same order. The session files are read beside it; what no longer fits (a line that changed) is the
+  the same order. An index that is not built (`built()` is false: its texts were made under other rules, or
+  the engine emptied it) is not searched: `find` says so and gives no hit. The session files are read beside it; what no longer fits (a line that changed) is the
   unreadable text above.
 - **What a `find` costs**, with M the chunks of the whole index that match the query and N the session files:
   the filter reads the catalogue's N rows and names the files it leaves to the engine with each call. `words`:
@@ -245,9 +246,11 @@ The rule is one function (`guardedResult` in `src/guarded.ts`), used where a lin
 which is both where the worker indexes and where a text is read back; nothing is imported from the other
 extensions. It reads what Pi writes into the session file with a tool result: the tool's name and the `details`
 that the tool gave. The file `src/guarded.ts` is one of the sources of the identity of an index's texts (below):
-an index built before the rule, or under another form of it, is retired and built again, and until that is done
-no answer says that the index is whole and no text of such a result is read back, since a text is read back
-through the same rule.
+an index built before the rule, or under another form of it, is retired and built again. Until a worker of
+this version has begun that, `find` does not search such an index at all (an index whose texts were made under
+other rules is not built, and an index that is not built is not searched: a search would say of each guarded
+text whether it holds the words asked for); the answer says that the index is not built, and no text of such a
+result is read back, since a text is read back through the same rule.
 
 What this does not cover is what the contract does not cover elsewhere either: a compaction's summary, the
 assistant's own text and the arguments of a later call may repeat what a guarded result held, and they are

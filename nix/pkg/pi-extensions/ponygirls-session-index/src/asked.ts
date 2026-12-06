@@ -336,7 +336,10 @@ export function find(asking: Asking, question: Extract<Question, { kind: 'find' 
   // the catalogue that it read so far. So what the first read says was read is in what the later reads find;
   // where the worker goes on meanwhile, the question may find more than it says is there, never less.
   const state = stateOf(index, question.setting);
-  const eligible = sessionsOf(index, question.filter);
+  // An index that is not built (its texts were made under other rules than this reader's, or the engine emptied
+  // it) is not searched: its documents may be of texts that the rules of now leave out, and a search would say
+  // of each such text whether it holds the words asked for. The answer says that the index is not built.
+  const eligible = state.built ? sessionsOf(index, question.filter) : [];
   return index.conversation.read(() => index.activity.read(() => {
     // A read transaction reads the state that its first statement finds: both are begun here, before anything is searched.
     for (const body of [index.conversation, index.activity]) body.digestOf(NO_KEY);
