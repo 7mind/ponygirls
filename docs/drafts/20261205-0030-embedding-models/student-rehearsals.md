@@ -1,7 +1,7 @@
 # The rehearsals of the student's final test (unit B3, 2026-12-06)
 
 The final test of the student unit runs once, on queries that no figure of a rehearsal rests on (what was parsed
-of them is said below), by the coordinator's word and not before 2026-12-08T01:00:00Z
+of them is said below), by the coordinator's word and not before 2026-12-08T01:00:00Z (amended: 12.10)
 ([student-training-plan.md](student-training-plan.md), sections 6 and 12). A
 review of stage 2 by another model family found that sentences of the plan about it were held by the operator and
 not by code, and named four dry runs that need no held-out query. This is the record of those rehearsals, made
@@ -46,7 +46,7 @@ ranked, graded, printed or written. The lookup reads a table of the tuning rows 
 ## 1. How a rehearsal and the final test are kept apart [D]
 
 Every function of the final test takes a setting (`final_prepare.Setting`). The final test's is a constant
-(`final_prepare.FINAL`: the window 2026-12-05T01:00:00Z to 2026-12-08T01:00:00Z, the runs `final` and
+(`final_prepare.FINAL`: the window 2026-12-05T01:00:00Z to 2026-12-08T01:00:00Z (amended: 12.10), the runs `final` and
 `final-reserved`, the result `final.json`, stores admitted by their logs); the commands of `final_prepare.py` and
 `student_rule.py final` use it and take no argument that could name another (tests assert its members). A
 rehearsal's driver, `student_rehearsal.py`, makes its own: another window (2026-12-05T06:00:00Z to 18:00:00Z,
@@ -376,8 +376,8 @@ below, so its tables are the mended printer's. Then:
 
 ## 9. What stage 3 is, after these
 
-One list of jobs, made and started by the operator after 2026-12-08T01:00:00Z and the coordinator's word
-(`student-env/README.md`, "Stage 3"):
+One list of jobs, made and started by the operator after 2026-12-08T01:00:00Z (amended: 12.10) and the coordinator's
+word (`student-env/README.md`, "Stage 3"):
 
     python3 stage3_jobs.py $S/tmp/stage3-jobs.json final 3
     python3 gpu_queue.py $S/tmp/stage3-jobs.json 1,2,3,4,5,6 $S/logs/stage3-queue.status 4

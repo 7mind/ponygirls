@@ -315,7 +315,8 @@ Every arm: the start; N's flags of its K and LK runs (`--kl-weight 1 --mse-weigh
   so the benchmark's split is not drawn again). Dropped: a text that equals a tuning query or a written training
   query; a query asked in a session of this unit, which asks none. Candidates by the benchmark's time and family
   rule with the new scan's times, over the same export of the corpus. (Amended: 12, A3 and A4: the window ends
-  2026-12-08T01:00:00Z; the campaign's calls are removed; equality is of folded text, whatever the service.)
+  2026-12-08T01:00:00Z (amended: 12.10); the campaign's calls are removed; equality is of folded text, whatever the
+  service.)
 - **How many, how wide.** Counted **[R]** (`student/plan/count_later_calls.py`, 13:30Z; corrected 2026-12-06: it
   said "without reading them", and the count parsed the later calls' records and the rows of the benchmark's
   dataset of queries in memory, and printed counts alone: A3): 25 calls and 25 distinct queries in the first 12.5
@@ -486,14 +487,16 @@ the script that holds it (all in `scripts/embedding-benchmark/`, with `test_*.py
    `student/src/`, never pushed; the owner is told that N got one local commit (12.2).
 4. **Seeds (10.4)**: six runs, two a recipe.
 5. **Final test (10.5)**: its later queries are those of calls from 2026-12-05T01:00:00Z until
-   2026-12-08T01:00:00Z, an end that nothing seen afterwards moves; this campaign's own queries do not count (A4).
+   2026-12-08T01:00:00Z (amended: 12.10), an end that nothing seen afterwards moves; this campaign's own queries do
+   not count (A4).
 6. **Delivered directory (10.6)**: the tokenizer's limit as the stock snapshot's; made from a run's `model/`
    before the run is scored, and it is what is scored; no repository named; one serving check (12.2, A4, A10).
 7. **Additions that remove data (10.7)**: as planned.
 8. **Unused budget (10.8)**: neither more recipes nor a second judge now; both are stated in the report.
 9. **Amended, not rewritten**: this section.
 10. **Stops**: a message after stage 1 (data, vectors, controls), going on unless a control fails; the committed
-    tuning report and a stop after stage 2; stage 3 by the coordinator's word, not before 2026-12-08T01:00:00Z.
+    tuning report and a stop after stage 2; stage 3 by the coordinator's word, not before 2026-12-08T01:00:00Z
+    (amended: 12.10).
 11. **Cuts**: section 8's order as A12 amends it. An arm is never added.
 12. **GPUs**: 1 to 7, each only when `nvidia-smi` shows no memory in use on it, never GPU 0; a stage that finds
     one taken waits for it or goes on with fewer.
@@ -569,7 +572,8 @@ sessions from the benchmark's table of calls, to leave those sessions out of the
 or later query was embedded, ranked, graded, printed or written, and no figure of a model rests on one.)
 
 **A4. The final test's window and its one run** (`final_prepare.py`). Its queries: the benchmark's held-out
-queries, and the queries of calls made from 2026-12-05T01:00:00Z until 2026-12-08T01:00:00Z, read by a scan made
+queries, and the queries of calls made from 2026-12-05T01:00:00Z until 2026-12-08T01:00:00Z (amended: 12.10),
+read by a scan made
 after the window's end into a directory of its own. The campaign's calls (every session of the coordinator's
 family, a component of that scan as in A5) are removed **before** queries of equal text are made one, in both
 cohorts: a held-out query that only the campaign asked leaves the test (at most the 5 of 12.2); the queries so
@@ -1010,3 +1014,38 @@ the scoring's claim. All four are stale and are run again once, by the coordinat
 check of these corrections; (c) needs GPUs. The serving check is not stale: nothing on its path changed.
 (Done on 2026-12-06, on `98bfc6386`, after the reviewer's second check: all four passed at their first run; the
 record's section 11 says what ran and what each showed.)
+
+### 12.10 The window's end, by the owner's decision of 2026-12-06 (amends ruling 5 of 12.1, A4, and every line that names 2026-12-08T01:00:00Z)
+
+- **The decision.** The owner, inbox answer Q500, recorded at 2026-12-06T21:58:09Z: "Close the window now (at the
+  instant of this answer) and score as soon as the changed limit is checked; the rule's three conditions stay as
+  fixed. Verdict about 2026-12-08 instead of 2026-12-09." **The window of the later queries ends at
+  2026-12-06T21:58:09Z**: the second in which the answer was recorded (21:58:09.831Z), so that no call after the
+  answer is taken; 44 hours, 58 minutes and 9 seconds after the benchmark's limit, where ruling 5 and A4 had 72
+  hours. Where a line of this plan, of the rehearsals' record or of the tuning report says "not before
+  2026-12-08T01:00:00Z", it reads: after the reviewer's check of this change, by the coordinator's word.
+- **Why.** The owner's remark of that evening that the services have two users and that more real queries are not
+  to be had by waiting; and the estimate below, by which the 27 hours that were left would have narrowed the
+  primary interval by about 0.4 points.
+- **What was known when it was decided [R].** Nothing of the final test existed: no scan of the window, no table
+  of its queries, no list of jobs, no grading, no score. Known were the tuning report, and a second count of the
+  later calls, made as section 6's was (`student/plan/count_later_calls.py`, 2026-12-06T21:42:44Z: it parses the
+  later calls' records in memory and prints counts alone, no text and no id): 179 calls and 154 distinct queries
+  (96 of Haystack, 58 of Chronicle) in 34 and 16 sessions, 156 calls from main sessions and 23 from sub-agents,
+  none equal to a query of the benchmark; the campaign's own calls are among them and leave the test (A4). A
+  count of queries says nothing of any arm's score: the end was not chosen on an outcome. The estimate made with
+  it, for independent queries and section 6's standard deviation of 21.4 points: ±2.7 points at 250 queries (the
+  96 held out and the 154), ±2.3 at the 343 that the fixed end might have had; the verdict's interval resamples
+  clusters and is wider than either (A11).
+- **What does not change.** The rule's three conditions and their bounds; whose grades decide (12.8); the slices
+  S2 and S2r with their seeds and sizes; the arms and the lists that the manifest holds; the removal of the
+  campaign's calls and of equal texts; that the scan is made once, after the window's end; that the run is one.
+  The benchmark's limit (2026-12-05T01:00:00Z) and the held-out queries are as they were.
+- **In the code.** `final_prepare.WINDOW_END`, and nothing else of a command: the tests that pin the window's two
+  instants and its width, and the tests whose clock stands a second before the end or at it, take the new instant;
+  two texts name it (`student-env/README.md`, `student-env/stage3_jobs.py`). No guard is removed or loosened: the
+  scan still refuses while the host's clock is before the window's end, which is now past, and `queries` still
+  refuses a scan that was made for another end or began before this one.
+- **What it costs, said beforehand.** The primary interval is wider than the fixed end would have given. If the
+  conditions do not hold and the primary interval still reaches −1.0, the outcome is "not decided at this number
+  of queries" (section 6), and its remedy would be more queries, which this decision gave up waiting for.

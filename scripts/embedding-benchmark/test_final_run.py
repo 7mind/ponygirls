@@ -329,7 +329,7 @@ class Manifest(Laid):
     def test_the_arms_are_the_plan_s_nine_the_lists_every_width_of_their_models_and_the_window_the_ruling_s(self):
         self.assertEqual((final_prepare.final_arms("train/LK-s1"), final_prepare.final_rankings("train/LK-s1")), (ARMS, RANKINGS))
         self.assertEqual(len(RANKINGS), 17)
-        self.assertEqual(tuple(final_prepare.FINAL), (None, "2026-12-05T01:00:00Z", "2026-12-08T01:00:00Z", "final", "final-reserved", "final.json", True))
+        self.assertEqual(tuple(final_prepare.FINAL), (None, "2026-12-05T01:00:00Z", "2026-12-06T21:58:09Z", "final", "final-reserved", "final.json", True))
 
     def test_the_scripts_commit_is_refused_while_their_directory_has_uncommitted_changes(self):
         repository = os.path.join(self.temporary.name, "repository")
