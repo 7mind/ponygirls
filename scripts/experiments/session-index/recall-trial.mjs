@@ -187,14 +187,18 @@ console.log(`passages drawn: ${everywhere.length} of all projects, ${inLargest.l
 
 const filterOf = (scope) => ({ project: scope === 'project' ? largest : null, session: null, after: null, before: null });
 const hitsSeen = [];
-/** One group of questions through the tool's own way of asking: a thread a question, ended at the bound. */
+/** One group of questions through the tool's own way of asking: a process a question, ended at the bound. A
+ *  question that is a function is a later page: it is made from the answer before it, whose view it names. */
 async function group(label, questions) {
   const times = [];
-  const counted = { timedOut: 0, failed: 0, refused: 0, atLeast: 0, cut: 0, hits: 0, unreadable: 0, empty: 0, unchecked: 0 };
-  for (const question of questions) {
+  const counted = { timedOut: 0, failed: 0, refused: 0, atLeast: 0, cut: 0, hits: 0, unreadable: 0, empty: 0, unchecked: 0, unreadableCandidates: 0, undecided: 0 };
+  let before = null;
+  for (const made of questions) {
+    const question = typeof made === 'function' ? made(before) : made;
     const started = performance.now();
     const outcome = await ask({ root, question, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
     times.push(performance.now() - started);
+    before = outcome.kind === 'answered' && outcome.answer.kind !== 'refused' ? outcome.answer : null;
     if (outcome.kind === 'timed-out') counted.timedOut += 1;
     else if (outcome.kind === 'failed') counted.failed += 1;
     else if (outcome.answer.kind === 'refused') counted.refused += 1;
@@ -203,36 +207,43 @@ async function group(label, questions) {
       if (outcome.answer.cut) counted.cut += 1;
       if (outcome.answer.hits.length === 0) counted.empty += 1;
       if (outcome.answer.unchecked > 0) counted.unchecked += 1;
+      if (outcome.answer.unreadable > 0) counted.unreadableCandidates += 1;
+      if (outcome.answer.undecided > 0) counted.undecided += 1;
       counted.hits += outcome.answer.hits.length;
       counted.unreadable += outcome.answer.hits.filter((hit) => hit.excerpt === null).length;
       if (question.mode === 'words') for (const hit of outcome.answer.hits) hitsSeen.push({ session: hit.session.session, place: hit.place });
     }
   }
-  console.log(`${label}: ${questions.length} questions; ms ${spread(times)}; ran into the bound ${counted.timedOut}; failed ${counted.failed}; refused ${counted.refused}; answered with "at least" ${counted.atLeast}; page cut by the bound ${counted.cut}; with candidates not compared ${counted.unchecked}; without a hit ${counted.empty}; hits ${counted.hits}, of them with a text that could not be read back ${counted.unreadable}`);
+  console.log(`${label}: ${questions.length} questions; ms ${spread(times)}; ran into the bound ${counted.timedOut}; failed ${counted.failed}; refused ${counted.refused}; answered with "at least" ${counted.atLeast}; page cut by the bound ${counted.cut}; with candidates not compared ${counted.unchecked}; with candidates that could not be read back ${counted.unreadableCandidates}; with such candidates in sessions that are no hit ${counted.undecided}; without a hit ${counted.empty}; hits ${counted.hits}, of them with a text that could not be read back ${counted.unreadable}`);
 }
-const find = (mode, scope) => (query, at) => ({ kind: 'find', query, mode, filter: filterOf(scope), limit: 10, offset: 0, setting: SETTING });
+const find = (mode, scope) => (query, at) => ({ kind: 'find', query, mode, filter: filterOf(scope), limit: 10, offset: 0, view: null, setting: SETTING, ownFile: null });
+/** Five pages of ten, each asked with the view that the page before it gave. */
+const pagesOf = (question) => [0, 10, 20, 30, 40].map((offset) => (before) => ({ ...question, limit: 10, offset, view: offset === 0 || before === null ? null : before.view }));
 for (const scope of ['project', 'all']) {
   await group(`find by words, scope ${scope === 'project' ? 'the largest project' : 'all'}`, asked[scope].worded.map(find('words', scope)));
   await group(`find by literal, scope ${scope === 'project' ? 'the largest project' : 'all'}`, asked[scope].literals.map(find('literal', scope)));
 }
 await group('find the two most frequent words (5 at the largest project, 5 at all; pages of 10 from 0 to 40)',
-  ['project', 'all'].flatMap((scope) => [0, 10, 20, 30, 40].map((offset) => ({ kind: 'find', query: frequent, mode: 'words', filter: filterOf(scope), limit: 10, offset, setting: SETTING }))));
+  ['project', 'all'].flatMap((scope) => pagesOf({ kind: 'find', query: frequent, mode: 'words', filter: filterOf(scope), setting: SETTING, ownFile: null })));
 await group('list (5 at the largest project, 5 at all; pages of 10 from 0 to 40)',
-  ['project', 'all'].flatMap((scope) => [0, 10, 20, 30, 40].map((offset) => ({ kind: 'list', filter: filterOf(scope), limit: 10, offset, setting: SETTING }))));
+  ['project', 'all'].flatMap((scope) => pagesOf({ kind: 'list', filter: filterOf(scope), setting: SETTING, ownFile: null })));
 const places = Array.from({ length: Math.min(20, hitsSeen.length) }, () => hitsSeen[draw(hitsSeen.length)]);
 {
   const times = [];
-  const counted = { timedOut: 0, failed: 0, refused: 0, entries: 0 };
+  const counted = { timedOut: 0, failed: 0, refused: 0, entries: 0, passages: 0 };
   for (const place of places) {
     const started = performance.now();
-    const outcome = await ask({ root, question: { kind: 'read', session: place.session, place: place.place, direction: 'around', setting: SETTING }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+    const outcome = await ask({ root, question: { kind: 'read', session: place.session, place: place.place, direction: 'around', setting: SETTING, ownFile: null }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
     times.push(performance.now() - started);
     if (outcome.kind === 'timed-out') counted.timedOut += 1;
     else if (outcome.kind === 'failed') counted.failed += 1;
     else if (outcome.answer.kind === 'refused') counted.refused += 1;
-    else if (outcome.answer.kind === 'read') counted.entries += outcome.answer.entries.length;
+    else if (outcome.answer.kind === 'read') {
+      counted.entries += outcome.answer.entries.length;
+      if (outcome.answer.entries.some((entry) => entry.asked && entry.parts.some((part) => part.asked))) counted.passages += 1;
+    }
   }
-  console.log(`read around a hit: ${places.length} questions; ms ${spread(times)}; ran into the bound ${counted.timedOut}; failed ${counted.failed}; refused ${counted.refused}; entries shown ${counted.entries}`);
+  console.log(`read around a hit: ${places.length} questions; ms ${spread(times)}; ran into the bound ${counted.timedOut}; failed ${counted.failed}; refused ${counted.refused}; entries shown ${counted.entries}; answers that show the part of the hit ${counted.passages}`);
 }
 index.close();
 console.log(`the questions took ${seconds(performance.now() - began)} s; load ${load()}`);
