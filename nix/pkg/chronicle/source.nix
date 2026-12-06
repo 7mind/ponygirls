@@ -55,14 +55,16 @@ let
     # domain of search's time rule, SharedCredentialsCheckTest the count of what the credential store's move will find,
     # SearchWordsMigrationTest the build of the word lists and its way back, EmbeddingPartRetirementTest the count of the
     # embedding parts by what becomes of each, ClearUnservedVectorsTest the clearing of the vectors of the pieces that
-    # search no longer serves.
+    # search no longer serves, EmbeddingProfileIdsTest the operator's script of the profile ids of model identity v1
+    # and v2 (python3 is an input of both checks).
     "chronicle/scripts/check-legacy-free.sql" "chronicle/scripts/down-024-epoch-layout.sql" "chronicle/scripts/down-025-uploads.sql"
     "chronicle/scripts/down-026-staged-generations.sql" "chronicle/scripts/down-027-window-reuse.sql" "chronicle/scripts/down-028-generation-lineage.sql"
     "chronicle/scripts/down-029-transient-failures.sql" "chronicle/scripts/down-031-annotation-partials.sql" "chronicle/scripts/down-033-claim-order.sql"
     "chronicle/scripts/annotation-counts.sql" "chronicle/scripts/check-start-time-domain.sql"
     "chronicle/scripts/check-shared-credentials.sql" "chronicle/scripts/down-034-shared-sessions.sql"
     "chronicle/scripts/build-036-search-words.sql" "chronicle/scripts/down-036-search-words.sql"
-    "chronicle/scripts/embedding-part-counts.sql" "chronicle/scripts/clear-unserved-vectors.sql" ];
+    "chronicle/scripts/embedding-part-counts.sql" "chronicle/scripts/clear-unserved-vectors.sql"
+    "chronicle/scripts/embedding-profile-ids.py" ];
   sharedModuleTests = [ "shared/lossless-json/src/test"
     "shared/service-runtime/src/test" "shared/service-auth/src/test" "shared/model-http/src/test"
     "shared/retrieval-core/src/test" "shared/retrieval-postgres/src/test" ];

@@ -541,7 +541,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
   private[chronicle] def claimedSnapshot(c: Connection,id: UUID,revision: Int): (IngestRequest,RevisionBinding,ClaimedMessages) = {
     val stored=RevisionContent.resolve(c,id,revision).getOrElse(throw DomainError("stale-claim","archive revision no longer exists"))
     val (snapshot,bindingId,count)=RevisionContent.claimed(c,stored)
-    val messages=new StoredMessages(db,stored,count)
+    val messages=new StoredMessages(StoredMessages.transactions(db),stored,count)
     (snapshot,RevisionBinding.captured(bindingId,id,revision,snapshot,messages),messages)
   }
   /** The head revision of the claim's live source while the claim's owner target is current. A claim of an older revision
@@ -681,7 +681,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
   }
   def publishedContent(claim: Claim): Option[PublishedContent] = db.transaction { c =>
     checkpointAuthority(c,claim)
-    val published=PublishedDecisions.published(c,claim)
+    val published=PublishedDecisions.published(c,claim.profile,claim.sessionId,claim.revision,claim.messages.count,claim.jobId,claim.runId)
     checkpointAuthority(c,claim)
     published
   }

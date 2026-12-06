@@ -36,12 +36,21 @@ object Main extends IOApp {
           command(found.config,found.resolution,_ => ()).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line)))
         }
       }.as(ExitCode.Success)
+    case "count-embedding-change"::path::candidates =>
+      // The count is no start: it runs no migration, takes no start lock, settles nothing with the ledger and writes
+      // nothing. Its candidates are judged before its configuration or the database is read.
+      stage("count-embedding-change",IO(EmbeddingChangeCount.candidates(candidates))) *>
+      stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
+        identified(file,EmbeddingIdentity.Watch.production,_ => IO.unit).use { found =>
+          command(found.config,found.resolution,_ => ()).use(archive => stage("count-embedding-change",archive.count(candidates).run(_ => (),line => System.out.println(line))))
+        }
+      }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
     case List(mode,path) if mode=="serve" || mode=="serve-standby" =>
       stage("config",IO.blocking { val file=ConfigFile.read(path); listener(file.listenHost,file.listenPort); file }).flatMap { file =>
         // Explicit graph registration: no classpath scanning in native images.
         served(file,mode=="serve",EmbeddingIdentity.Watch.production,_root_.chronicle.plugins.ChroniclePlugin)
       }
-    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | password-hash (stdin)").as(ExitCode.Error)
+    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | password-hash (stdin)").as(ExitCode.Error)
   })(failure)
   /** A refused start names its reason and remedy. Every `migration-required` and `config` detail in this server is fixed
     * text, code constants (table and index names, the operator's remedy), database counts or sizes, and the names of

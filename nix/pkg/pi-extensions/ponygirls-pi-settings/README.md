@@ -20,6 +20,14 @@ own target (`targets`, optional, per scope). It is display only: the row of the
 field carries it for the selected scope (`target`), and drafts, Apply and the
 target checks keep using the snapshot's `targets`.
 
+A field may be closed in a scope (`closed`, optional, per scope: one sentence that
+says why). The controller then stages nothing for the field in that scope, neither
+a value nor inheritance, and opens no editor for it; the row carries the sentence
+for the selected scope (`closed`). The field is still resolved and shown, and it is
+open in every scope it does not name. A field without the member is open everywhere.
+A draft that was staged before its field closed is kept and not previewed: the row
+shows the saved value, and Apply still submits the draft to the adapter.
+
 The structural controller port is rendered by `@ponygirls/pi-ui`. Its
 `beginEdit()`/`beginApply()` actions run outside the pane. Disposing the controller
 invalidates callbacks; asynchronous results cannot revive a disposed interaction.

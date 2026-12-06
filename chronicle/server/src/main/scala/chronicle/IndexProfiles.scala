@@ -61,7 +61,7 @@ object OwnerTargets {
 }
 object IndexProfiles {
   /** Registry rows of retired policies stay in the database as inert labels of tombstones and old jobs; nothing reads them. */
-  private val executablePolicies: String = IndexPolicy.values.map(value=>s"'$value'").mkString(",")
+  private[chronicle] val executablePolicies: String = IndexPolicy.values.map(value=>s"'$value'").mkString(",")
   def register(c: Connection,profile: IndexProfile): Unit = {
     Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(?,?::jsonb) ON CONFLICT DO NOTHING",profile.embedding.id,profile.embedding.json.noSpaces)
     Check(Sql.one(c,"SELECT descriptor=?::jsonb FROM ch_embedding_spaces WHERE id=?",profile.embedding.json.noSpaces,profile.embedding.id)(_.getBoolean(1)).contains(true),"config","immutable embedding space descriptor mismatch")
