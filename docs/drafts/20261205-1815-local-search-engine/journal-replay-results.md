@@ -177,10 +177,10 @@ journals grow at this rate was not looked into.
 ## 6 December, 17:40 to 18:45 UTC: unit H1, a `find` in proportion to the journal
 
 Unit H1 (`unit-h1-historian-find-scaling.md`) on the base `0841f1775`. The engine gained `wordKeys` and `digests`;
-the Historian's `find` asks each once (the digests twice in a call that puts episodes), spends a call's time on the
-episodes it puts, and checks the word rule on a text's words before it cuts its parts. Numbers only left the
-processes. Host: 128 processors, load average 28 to 87; every figure is of one run, the base and the unit side by
-side, and times vary by tens of percent between runs.
+the Historian's `find` asks each once (the digests once more in a call that finds a revision not held), spends a
+call's time on the episodes it puts, and checks the word rule on a text's words before it cuts its parts. Numbers
+only left the processes. Host: 128 processors, load average 28 to 87; every figure is of one run, the base and the
+unit side by side, and times vary by tens of percent between runs.
 
 **Synthetic journals** (`journal-find-scaling.mjs`, 18:37 UTC; now of the real journals' shape as measured at 17:48
 UTC: 3.9 texts an episode, 35 words and 217 characters a text, the most frequent word in 72 to 73% of the texts; the
@@ -248,6 +248,14 @@ The first run of the base, three minutes earlier, counted one case of journal 2 
 whole answer"). That was the replay's own fault and is repaired: it read the whole answer before the moment from
 which it watched the journal for a change, so a revision committed in between parted the two. The whole answer is
 now read inside that window.
+
+**After the first round of the formal review** (about 19:00 UTC) the episodes of a call are counted otherwise: only
+an episode that the call itself put counts among its 64, not one that another session put between the question
+about it and its transaction, and not one that the index holds under a later revision. A session alone on an index
+does the same as before, so the figures above were not taken again. The coordinator amended point 2 of the brief:
+all digests are read once in a `find` that finds every latest revision held, and once more, in the read
+transaction of its question, in one that finds a revision not held; the second reading is 60 to 70 ms of a filling
+call's 275 ms at 17,000 synthetic episodes.
 
 **Not measured**: the mode `hybrid` on the real journals (it needs the embedding service); a session of Pi; two
 sessions of one project at one time on a real journal (the tests do that on generated ones, and the second

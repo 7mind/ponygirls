@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * What a `find` of the Historian's tool historian_recall costs as a journal grows, on synthetic episodes of the shape
- * of the large real journals of 6 December 2026 (3.9 texts an episode, 35 words and 217 characters a text, the most
- * frequent word in 73% of the texts). It runs the extension's own search (`JournalSearch.find`, which the tool's
+ * of the large real journals of 6 December 2026: four texts an episode, 35 words and 210 characters a text, the
+ * widest word in 73% of the texts (the real ones: 3.9 texts an episode, 35 words and 217 characters a text, the most
+ * frequent word in 72 to 73% of the texts). It runs the extension's own search (`JournalSearch.find`, which the tool's
  * `find` calls) with the real engine over an index in a private directory, and no journal file: the cost of reading
  * the journal (`JournalStore.latest`, 23 ms at 1,700 episodes) and of the evidence lines of a hit are not in its times.
  *

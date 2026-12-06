@@ -256,8 +256,10 @@ export class JournalSearch {
   /**
    * Puts the latest revisions that are not among `held`, the newest first, an episode a transaction. The time and the
    * number of episodes of a call are spent on these alone: a held revision costs no question and no look at the clock.
-   * `held` is of a read that has ended, so the index is asked again about each revision that is to be put: one that
-   * another session put meanwhile is left alone and not counted.
+   * `held` is of a read that has ended, so the index is asked again about each revision that is to be put, before its
+   * transaction (so that no write lock is taken for one that another session put meanwhile) and inside it. Only an
+   * episode that this call put counts among the episodes of the call: not one that the index was found to hold, and
+   * not one that it holds under a later revision.
    */
   private bringUpToDate(index: SearchIndex, latest: readonly Revision[], held: ReadonlySet<Revision>): void {
     const started = this.ports.now();
@@ -267,18 +269,22 @@ export class JournalSearch {
       if (put === MAX_EPISODES_INDEXED_A_CALL || this.ports.now() - started >= INDEXING_BUDGET_MILLISECONDS) return;
       if (holdsRevision(key => index.digestOf(key), revision)) continue;
       const digest = revisionDigest(revision);
-      index.transaction(() => {
+      const wasPut = index.transaction((): boolean => {
         const texts = searchedTexts(revision);
+        const heldNow = texts.map(({ key }) => index.digestOf(key));
         // Another session may have read a later revision of the episode than this call did. Its documents are left as
         // they are: a document of the index never goes back to an earlier revision, so a digest that is the same at
         // two moments was the same in between.
-        if (texts.some(({ key }) => ofLaterRevision(index.digestOf(key), revision))) return;
+        if (heldNow.some(heldDigest => ofLaterRevision(heldDigest, revision))) return false;
+        // Or it put this revision after the question before the transaction.
+        if (heldNow.every(heldDigest => heldDigest === digest)) return false;
         for (const { key, text } of texts) index.put({ key, digest, text });
         // The revision that was held may have had more claims.
         let position = revision.claims.length;
         while (index.remove(claimKey(revision.episodeId, position))) position++;
+        return true;
       });
-      put++;
+      if (wasPut) put++;
     }
   }
 

@@ -21,7 +21,9 @@ function journalOf(t, name, latest) {
 /** Finds until the index holds every episode, with a clock that never ends a call's work; returns how many it took. */
 async function filled(t, journal) {
   const tool = toolOn(t, journal, watchedPorts(steppingClock(0)).ports);
-  for (let calls = 1; ; calls++) if ((await tool.details({ action: 'find', query: 'absent' })).unindexed === 0) return calls;
+  const enough = Math.ceil(journal.latest.length / MAX_EPISODES_INDEXED_A_CALL);
+  for (let calls = 1; calls <= enough; calls++) if ((await tool.details({ action: 'find', query: 'absent' })).unindexed === 0) return calls;
+  return assert.fail(`the index does not hold every episode after ${enough} finds that may each put ${MAX_EPISODES_INDEXED_A_CALL}`);
 }
 const documentsIn = directory => { const index = openSearchIndex({ directory }); try { return index.counts().documents; } finally { index.close(); } };
 
@@ -105,4 +107,55 @@ test('what another session put while a call was about to bring the index up to d
   assert.deepEqual([found.total, found.unindexed], [episodes, 0], 'the answer is of the index as the question found it');
   assert.deepEqual([one.calls.put, one.calls.transaction, one.calls.digestOf], [undefined, undefined, 2 * episodes], 'the first session asked about every episode and wrote nothing');
   assert.equal(documentsIn(journal.searchDirectory), 2 * episodes);
+});
+
+test('an episode that another session put between the question about it and its transaction is not counted among the episodes of the call', async t => {
+  const episodes = 2 * MAX_EPISODES_INDEXED_A_CALL;
+  const journal = journalOf(t, 'recall-cost-between', Array.from({ length: episodes }, (_, at) => revisionOf(episodes - at, 1, `Episode ${at}`, ['a claim with a needle'])));
+  const one = watchedPorts(steppingClock(0)), two = watchedPorts(steppingClock(0));
+  const toolOne = toolOn(t, journal, one.ports), toolTwo = toolOn(t, journal, two.ports);
+  // The first session has asked about the newest episode and found it not held; before its transaction begins, the
+  // second session puts the newest 64.
+  let putMeanwhile = false;
+  one.before = name => {
+    if (name !== 'transaction' || putMeanwhile) return;
+    putMeanwhile = true;
+    assert.equal(toolTwo.search.find(journal.latest, 'words', 'needle', 0, 1).unindexed, episodes - MAX_EPISODES_INDEXED_A_CALL);
+  };
+  const found = await toolOne.details({ action: 'find', query: 'needle', limit: 1 });
+  assert.equal(putMeanwhile, true);
+  // The first session has the time and the 64 episodes of a call for the 64 that nobody put.
+  assert.deepEqual([found.total, found.unindexed], [episodes, 0]);
+  assert.deepEqual([one.calls.transaction, one.calls.put], [1 + MAX_EPISODES_INDEXED_A_CALL, 2 * MAX_EPISODES_INDEXED_A_CALL], 'one transaction that found the episode held and put nothing, and 64 that put');
+  assert.equal(documentsIn(journal.searchDirectory), 2 * episodes);
+});
+
+test('episodes that the index holds under a later revision are not counted among the episodes of the call: it reaches the one that is missing behind 64 of them', async t => {
+  const later = MAX_EPISODES_INDEXED_A_CALL;
+  const oldest = revisionOf(0, 1, 'The oldest episode', ['the one claim with a needle']);
+  const asRead = Array.from({ length: later }, (_, at) => revisionOf(later - at, 1, `Episode ${at}`, ['a claim with a needle']));
+  // Another session has read a second revision of each of the 64 and put it; the oldest episode nobody has put.
+  const journal = journalOf(t, 'recall-cost-later', asRead.map(revision => revisionOf(Number(revision.episodeId.slice('episode-'.length)), 2, revision.title, ['a claim without it'])));
+  assert.equal(await filled(t, journal), 1);
+  // This session read the journal before those revisions were committed.
+  journal.latest = [...asRead, oldest];
+  const watch = watchedPorts(steppingClock(0));
+  const tool = toolOn(t, journal, watch.ports);
+  const found = await tool.details({ action: 'find', query: 'needle', limit: 1 });
+  assert.deepEqual([found.total, found.unindexed], [later + 1, later], 'the 64 are read from the journal as this session read it, and the oldest is indexed');
+  assert.deepEqual([watch.calls.transaction, watch.calls.put], [later + 1, 2], 'no later revision was written over, and the oldest episode was put');
+  const index = openSearchIndex({ directory: journal.searchDirectory });
+  try { assert.deepEqual([index.digestOf(`claim 0 ${oldest.episodeId}`), index.digestOf(`claim 0 ${asRead[0].episodeId}`), index.counts().documents], ['1:1', '1:2', 2 * later + 2]); } finally { index.close(); }
+});
+
+test('a find that finds the index behind reads all digests twice, also where it then puts nothing; one that finds it up to date reads them once', async t => {
+  const journal = journalOf(t, 'recall-cost-behind', Array.from({ length: 3 }, (_, at) => revisionOf(3 - at, 1, `Episode ${at}`, ['a claim with a needle'])));
+  // A clock whose first reading spends the time of a call: nothing is put.
+  const spent = watchedPorts(steppingClock(1000));
+  const behind = await toolOn(t, journal, spent.ports).details({ action: 'find', query: 'needle' });
+  assert.deepEqual([behind.total, behind.unindexed, spent.calls], [3, 3, { read: 2, digests: 2, wordKeys: 1 }]);
+  await filled(t, journal);
+  const upToDate = watchedPorts(steppingClock(1000));
+  const whole = await toolOn(t, journal, upToDate.ports).details({ action: 'find', query: 'needle' });
+  assert.deepEqual([whole.total, whole.unindexed, upToDate.calls], [3, 0, { read: 1, digests: 1, wordKeys: 1 }]);
 });
