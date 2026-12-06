@@ -92,12 +92,13 @@ browser suite; confirm for the service the sentences of the hold and of a model 
   reader (the owner's decision; the mockups' "passages" is that dashboard's word for a session's problem passages,
   which is another thing). Two sentences are Chronicle's alone: "The figures cover the whole service, not only your
   conversations.", and the one under the notice of a model change, which says what its server does
-  (`chronicle/server`, `IndexProfiles.semantic`): a reader's semantic and hybrid search is refused, with the change's
-  refusal, while a session that the reader can read is of the class the view shows as "waiting"; that refusal waits
-  for no session of the class it shows as "failed", which no search finds by its meaning and which the word search
-  finds. The sentence does not say what a hybrid search finds by words (Chronicle's search finds no such session
-  so, its archive search does), nor name the server's other refusal, for a session whose owner's target is no
-  registered profile.
+  (`chronicle/server`, `IndexProfiles.semantic`): a reader's semantic or hybrid search for a text (Chronicle's search
+  in such a mode, and its archive search with a text operand in such a mode; without a text operand an archive search
+  asks for no meaning and is not refused) is refused, with the change's refusal, while a session that the reader can
+  read is of the class the view shows as "waiting"; that refusal waits for no session of the class it shows as
+  "failed", which no search finds by its meaning and which the word search finds. The sentence does not say what a
+  hybrid search finds by words (Chronicle's search finds no such session so, its archive search does), nor name the
+  server's other refusal, for a session whose owner's target is no registered profile.
 - **Haystack.** `index.html`, the Vite configuration, `nix/pkg/haystack/web.nix` and the browser tests' source; the
   server's fixed entries. The router reads `#models` as the Browse list today: it must let the prefix through as it
   lets `#account`. The outlet beside the account outlet; `models:route` handled as `account:route`; the menu entry.
@@ -315,9 +316,9 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
   - "pieces" and "piece" for the mockups' "passages" and "passage" on Chronicle's three pages (21): the notice of a
     model change, its progress and rate, the index's line and bar, and the name, the unit and the text alternative of
     the chart of what waits;
-  - the sentence under Chronicle's notice of a model change (1): "Semantic and hybrid search are refused while a
-    session that you can read is waiting to be embedded again; word search is not affected. A session counted as
-    failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded
+  - the sentence under Chronicle's notice of a model change (1): "A semantic or hybrid search for a text is refused
+    while a session that you can read is waiting to be embedded again; word search is not affected. A session counted
+    as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded
     again." for the mockups' "Semantic and hybrid search return when everything you can see is embedded again. Word
     search is not affected.", which was drawn before it was decided that the change's refusal waits for no session
     that is embedded again only after a person acts.

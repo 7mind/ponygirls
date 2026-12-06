@@ -269,7 +269,7 @@ try {
     assert.match(await status.locator('.models-progress-line > span').first().textContent(), /^[\d,]+ of [\d,]+ pieces embedded again · \d+ %$/);
     assert.match(await status.locator('.models-progress-line > .muted').textContent(), /^[\d,.]+ pieces? per minute over the last (hour|\d+ minutes)( · about .+ left at this rate)?$/);
     assert.deepEqual(await view(page).locator('.models-index svg.models-bar rect').evaluateAll(nodes => nodes.map(node => node.getAttribute('class'))), ['bar-track', 'bar-again']);
-    assert.match(await status.textContent(), /Semantic and hybrid search are refused while a session that you can read is waiting to be embedded again; word search is not affected\. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again\.$/);
+    assert.match(await status.textContent(), /A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected\. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again\.$/);
     assert.deepEqual([await pressed(page, 'Range'), await made(page, 'history/24h'), await made(page, 'history/1h')], [['24 h'], 1, 1]);
   });
   await run('another process took another manifest into use: a neutral notice, and no "In use since" that is not this model\'s', async ({ page, open }) => {
