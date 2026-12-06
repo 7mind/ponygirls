@@ -125,6 +125,39 @@ final class StoredVectorFormStartTest extends munit.FunSuite {
     assertEquals(refused(store.config),refusal("later, no form recorded, text"))
   }}
 
+  test("the forms are compared byte for byte, whatever the column's collation: under a collation that takes letters of either case for the same, a space of the form Piece beside one of the form piece refuses the start, which names it and writes nothing; two unknown forms that the collation takes for the same are each named") { database { store =>
+    try {
+      sql(store.db,"CREATE COLLATION stored_form_caseless (provider=icu, locale='und-u-ks-level2', deterministic=false)")
+      sql(store.db,"ALTER TABLE ch_embedding_spaces ADD COLUMN vector_form text COLLATE stored_form_caseless NOT NULL DEFAULT 'piece'")
+      registered(store.db,"stored-form-a","Piece")
+      assertEquals(store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_embedding_spaces WHERE vector_form='piece'")(_.getInt(1))),Some(2),"the column's collation takes the two forms for the same")
+      val before=stored(store.db)
+      assertEquals(refused(store.config),refusal("Piece"))
+      assertEquals(stored(store.db),before)
+      registered(store.db,"stored-form-b","PIECE")
+      assertEquals(refused(store.config),refusal("PIECE, Piece"))
+    } finally {
+      // The column goes before the collation that it is of.
+      sql(store.db,"ALTER TABLE ch_embedding_spaces DROP COLUMN IF EXISTS vector_form")
+      sql(store.db,"DROP COLLATION IF EXISTS stored_form_caseless")
+    }
+  }}
+
+  test("the forms are read as text, whatever the column's type: a space of the form text in a column of an enumerated type refuses the start with the text of a column of the type text, and nothing is written") { database { store =>
+    try {
+      sql(store.db,"CREATE TYPE stored_form_kind AS ENUM('piece','text')")
+      sql(store.db,"ALTER TABLE ch_embedding_spaces ADD COLUMN vector_form stored_form_kind NOT NULL DEFAULT 'piece'")
+      sql(store.db,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES('stored-form-later-release','{}'::jsonb,'text')")
+      val before=stored(store.db)
+      assertEquals(refused(store.config),refusal("text"))
+      assertEquals(stored(store.db),before)
+    } finally {
+      // The column goes before the type that it is of.
+      sql(store.db,"ALTER TABLE ch_embedding_spaces DROP COLUMN IF EXISTS vector_form")
+      sql(store.db,"DROP TYPE IF EXISTS stored_form_kind")
+    }
+  }}
+
   test("the gate looks where the start makes its relations: a start in a schema of its own succeeds, on a fresh schema and again on the started one, although the archive behind it on the search path has the column and a space of the form text") { database { store =>
     sql(store.db,specified)
     sql(store.db,"UPDATE ch_embedding_spaces SET vector_form='text'")
