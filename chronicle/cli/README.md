@@ -203,10 +203,10 @@ index was built with (a hold, which lasts until the server is restarted or the
 service serves the earlier model again). `embedding-change`: the archive is
 embedded again after a change of the embedding model, and a session that the
 caller may read is still to be embedded; the server's message says how far
-that is, in two numbers (the caller's embedded sessions, of its embedded and
-pending ones), and the refusal lasts for that caller until the last such
-session is published or has failed. The CLI decides by the code alone and
-reads nothing out of the server's text. `REASON` is then the server's own
+that is, in two numbers (the caller's embedded sessions, of those and the ones
+still to be embedded), and the refusal lasts for that caller for as long as
+one such session is being embedded again. The CLI decides by the code alone
+and reads nothing out of the server's text. `REASON` is then the server's own
 message and the code, `MESSAGE [embedding-held]` or
 `MESSAGE [embedding-change]`: the message as the CLI shows every server text,
 with the request's credential masked, as one terminal-safe line, of a longer
