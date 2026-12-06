@@ -1482,7 +1482,7 @@ first start that did not logs no such line.
     dropped ("The vector index of the configured dimensions"), or, after a change between two spaces of the same
     dimensions, the index is built again ("Two spaces of the same dimensions"). Nothing tells an operator that a
     change has ended: the server logs no line for it and has no view of it (precondition 3). It is read in the
-    database, with the statement of "How far the change is" below.
+    database, as "How far the change is" below says.
 
 #### What the start does
 
@@ -1707,12 +1707,27 @@ first start that did not logs no such line.
   SELECT state,count(*) FROM ch_jobs WHERE profile='<profile>' GROUP BY state;
   ```
 
-  **The change has ended when it returns no row `Queued` and no row `Running`**: no job of the deployment's profile
-  is queued or running. It counts every job of that profile, also the jobs of sessions and revisions that arrived
-  meanwhile. A job of an owner who is disabled, or whose indexing is off, is claimed by no worker and stays `Queued`;
-  no reader is refused for its session. What then waits for a person is the failed jobs of the sessions' heads, of
-  published sessions and of sessions never published, here by their error ("The two job errors of a change" says
-  what each needs):
+  It counts every job of the deployment's profile, also the jobs of sessions and revisions that arrived meanwhile.
+  **The change has ended when it returns no row `Running`, and every job of its row `Queued` is of an owner whose
+  jobs no worker claims.** A worker claims an owner's jobs only while the owner is an enabled user and has indexing
+  on, and the start queues the heads of the other owners that it retargets all the same: their jobs stay `Queued`,
+  are no part of the change's work, and no reader is refused for their sessions. The `Queued` jobs by owner, with
+  what decides it:
+
+  ```sql
+  SELECT s.owner,u.enabled,i.admin_override,i.user_choice,count(*)
+  FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id JOIN ch_users u ON u.id=s.owner
+    LEFT JOIN ponygirls_indexing_preferences i
+      ON i.service='chronicle' AND i.owner_key=encode(sha256(convert_to(s.owner,'UTF8')),'hex')
+  WHERE j.profile='<profile>' AND j.state='Queued' GROUP BY 1,2,3,4;
+  ```
+
+  An owner's indexing is on where the first of these that is set is true: the administrator's override
+  (`admin_override`), the owner's choice (`user_choice`), and the configured default (`indexing.defaultEnabled` of
+  the server's configuration, true where the configuration does not state it). So the change has ended when nothing
+  is `Running` and this read returns no owner who is enabled and whose indexing is on. What then waits for a person
+  is the failed jobs of the sessions' heads, of published sessions and of sessions never published, here by their
+  error ("The two job errors of a change" says what each needs):
 
   ```sql
   SELECT j.error,count(*) FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id
@@ -1820,8 +1835,7 @@ first start that did not logs no such line.
   so at all: the published decisions do not bind the job, and it asks the annotation model for every window that it
   indexes and for which it finds no accepted decision, a window of published content included. How many windows a
   retry asks, nothing of this release tells before it. Until its owner retries it, a session of this kind that is
-  published under another embedding space than the deployment's is a waiting session: before the change the
-  semantic and hybrid modes served its published revision, and after it they do not.
+  published under another embedding space than the deployment's is a waiting session.
 - **A failure that fails many jobs** (the embedding server refusing during the change until the attempts are spent)
   leaves their sessions waiting and their readers not refused. The jobs' states in **Activity** show it, and each
   owner's **Retry failed** queues them again.
@@ -1889,11 +1903,31 @@ short. A short leg is run again under the larger budget or ranked exactly, and f
 (`unavailable`, "semantic candidates incomplete: the vector index scan ended before it reached the nearest matching
 chunks …"): a leg is complete or refused, never partial. A search under a scope ranks the scope's pieces exactly and is
 not affected. How often a leg is short after such a change was not measured. The index is built again from the rows
-that are left once the change has ended ("How far the change is" above) and the generations that it replaced are
-retired: each publication of the change queues the generation that it replaces in `ch_generation_retirements`, and
-the row goes when that generation's search rows and vectors are deleted, by the worker after its publication or by
-the maintenance pass. `SELECT count(*) FROM ch_generation_retirements;` returns 0 when no retirement is due. Then,
-in psql as the owner of the table:
+that are left once the change has ended ("How far the change is" above) and nothing waits to be retired. What waits
+is in three tables:
+
+- `ch_lineage_retirements`: the switch of a publication without a parent, as the publications of the change are,
+  puts the lineage of the generation that it replaces there, where that generation has one (and its own, of a
+  generation that a release before migration 028 had staged in part); the lineage's retirement queues its
+  generations in the next table, and then deletes the row;
+- `ch_generation_retirements`: the same switch puts the generation that it replaces there, a lineage's retirement the
+  generations of the lineage, and the publication of an owner's rebuild every other generation of the session; a row
+  is deleted when its generation's retirement is done (of a replaced generation: its search rows and vectors are
+  deleted);
+- `ch_search_retirements`: the switch of an incremental publication puts the ranges of pieces that it supersedes
+  there; a row is deleted when the search rows and vectors of its range are.
+
+The worker retires after its publication, and the maintenance pass what is left. Each reads the three tables one
+after another, so the generations' table alone can be empty while a lineage still has its generations to queue. One
+statement reads the three in one snapshot:
+
+```sql
+SELECT (SELECT count(*) FROM ch_lineage_retirements) AS lineages,
+  (SELECT count(*) FROM ch_generation_retirements) AS generations,
+  (SELECT count(*) FROM ch_search_retirements) AS ranges;
+```
+
+The rebuild follows when all three are 0, in psql as the owner of the table:
 
 ```sql
 SET statement_timeout = 0;
@@ -1942,16 +1976,18 @@ vectors will have an index of their own, also at the dimensions of the earlier s
   command of a restore: it is made with the deployment's own tool ("Failure recovery" below), with every process of
   the deployment stopped. For a return to the release before, what is restored is the backup of the order's step 1,
   taken before this release was installed (a backup taken later serves the release before only if the statement
-  above returned no row on it). Before the release before is started, the deployment's configuration names the
-  restored database, and the service's role is admitted to that database and holds its privileges there, those on
-  the database itself among them: the rehearsal restored into a database that it had made, and had to give the role
-  `CONNECT` and `TEMPORARY` on it. A start that the database does not admit ends with one line, which a preparation
-  run of the rehearsal had so: `chronicle failure stage=database-wait code=jdbc-28000 error=JdbcFailure
-  message="database-unavailable"` (the code is `jdbc-` and the database's SQLSTATE). To check after the start, with
-  the embedding identity of the backup's time (the embedding server serves that model again, or the `embedding`
-  block declares it again): the statement above returns what it returned when the backup was taken (no row, where
-  the installation was not itself past the step); the start of the release before logs `embedding manifest kept
-  id=…` with the id of the earlier manifest; and a semantic search answers.
+  above returned no row on it). Three things hold before the release before is started on the restored database.
+  The deployment's configuration names that database. The service's role is admitted to it and holds its privileges
+  there, those on the database itself among them: the rehearsal restored into a database that it had made, and had
+  to give the role `CONNECT` and `TEMPORARY` on it. And the embedding identity is the one of the backup's manifest:
+  the embedding server serves that model again, or the `embedding` block declares it again. A start of that release
+  under another identity adopts that one into the restored database, and a change of the endpoint afterwards does
+  not take the adoption back. A start that the database does not admit ends with one line, which a preparation run
+  of the rehearsal had so: `chronicle failure stage=database-wait code=jdbc-28000 error=JdbcFailure
+  message="database-unavailable"` (the code is `jdbc-` and the database's SQLSTATE). To check after the start: the
+  statement above returns what it returned when the backup was taken (no row, where the installation was not itself
+  past the step); the start logs `embedding manifest kept id=…` with the id of the backup's manifest; and a semantic
+  search answers.
 
 Chronicle's storage on ClickHouse retargets nobody: it has no publications, and a start there leaves an owner of
 another embedding space as it is.

@@ -2260,3 +2260,37 @@ alone answered two rows. No server ran: no sbt, no test, no Nix build.
 - The read of the end counts every job of the deployment's profile, as ruled, and so the jobs of sessions that
   arrive meanwhile: on an archive that is written to all the time it has no row `Queued` or `Running` only for
   moments. The text says that it counts them.
+
+### The close, after the reviewer's one check
+
+The reviewer checked `16703ff23` once (`evidence/U7/review-U7t-check-1.md`): places 1, 4 and 9 and the two places
+outside the section closed, the rows that the first read of the end had missed closed; four points block, three of
+them in sentences that the corrections had written. The coordinator's rulings are in `campaign/unit-U7t-close.md`;
+there is no further review round, and the coordinator reads this closing diff against the code himself. The rows
+of "After the reading by the second model family" for ruling 2 (both), ruling 4's last sentence and ruling 5's
+checks are superseded by the rows here. Lines of `operations.md` are of the commit that holds this part. Nothing but
+`chronicle/docs/operations.md` and this log changes.
+
+| Point | Before (`16703ff23`) | Now | Read from |
+|---|---|---|---|
+| 1, the end of a change | "**The change has ended when it returns no row `Queued` and no row `Running`** … A job of an owner who is disabled, or whose indexing is off, is claimed by no worker and stays `Queued`; no reader is refused for its session." | `:1710-1715`: "**The change has ended when it returns no row `Running`, and every job of its row `Queued` is of an owner whose jobs no worker claims.** A worker claims an owner's jobs only while the owner is an enabled user and has indexing on, and the start queues the heads of the other owners that it retargets all the same: their jobs stay `Queued`, are no part of the change's work, and no reader is refused for their sessions."; `:1718-1722`: the `Queued` jobs by owner with `enabled`, `admin_override` and `user_choice`; `:1725-1728`: "An owner's indexing is on where the first of these that is set is true: the administrator's override (`admin_override`), the owner's choice (`user_choice`), and the configured default (`indexing.defaultEnabled` …). So the change has ended when nothing is `Running` and this read returns no owner who is enabled and whose indexing is on."; `:1485` (the order's step 11) points there | `EmbeddingSpaceChange.scala:60-62`, `:95-103`, `:116-128` (the selection and the jobs ask nothing of the owner's user or indexing); `ClaimOrder.scala:106-112` and `Database.scala:484-489` (a claim's owners: enabled users whose indexing is allowed); `ChronicleIndexing.scala:10-11` and `shared/service-auth/…/IndexingPreferences.scala:53-56`, `:67`, `:72-76` (the table, the owner's key, `COALESCE(admin_override,user_choice,<default>)`); `shared/service-auth/…/IndexingPolicy.scala:13-14`, `:21`, `:31` (`indexing.defaultEnabled`, true unless stated); `Database.scala:298-301` (what a reader is shown) |
+| 2, the retirements before the rebuild | one count, of `ch_generation_retirements` | `:1905-1930`: the three tables, each with what puts a row in and what takes it out; "The worker retires after its publication, and the maintenance pass what is left. Each reads the three tables one after another, so the generations' table alone can be empty while a lineage still has its generations to queue. One statement reads the three in one snapshot: …"; "The rebuild follows when all three are 0" | `ch_lineage_retirements`: `PassageStorage.scala:177-186` (`switchRoot`), `:448-456` (`retireLineageStep`); `ch_generation_retirements`: `Database.scala:914-917`, `PassageStorage.scala:452-454`, `ReindexCohort.scala:99-100`, `PassageStorage.scala:512-531` (`retireStep`); `ch_search_retirements`: `PassageStorage.scala:233`, `:482-491` (`retireRangeStep`); the readers: `Database.scala:939-943`, `PostgresMaintenance.scala:88-91`; the tables: `chronicle/migrations/026_staged_generations.sql:18-20`, `028_generation_lineage.sql:61-70` |
+| 3, "before the change" | "… is a waiting session: before the change the semantic and hybrid modes served its published revision, and after it they do not." | `:1837-1838`: "… is a waiting session." (the clause deleted) | `EmbeddingSpaceChange.scala:99-103`, `:119-122` (a failure is carried again by the next change, and its session was waiting already) |
+| 4, the restore's order | the embedding identity of the backup's time under "To check afterwards" | `:1979-1985`: "Three things hold before the release before is started on the restored database. … And the embedding identity is the one of the backup's manifest: the embedding server serves that model again, or the `embedding` block declares it again. A start of that release under another identity adopts that one into the restored database, and a change of the endpoint afterwards does not take the adoption back."; `:1987-1990`: the checks after the start, `kept` "with the id of the backup's manifest" as the confirmation | `shared/model-http/…/EmbeddingService.scala:198-202` (`decide`; the same lines in the release before the unit, `git show 3cc4aac6f:…`); `EmbeddingIdentity.scala:24-25` (a declared block); `operations.md:1345` (the ledger's rows are never changed). Seen: `output.txt:552-557` (the proxy served A before the restored release started), `restored-start-1-before.log:13` |
+
+**The statements, tried once.** The two statements that the close adds were executed once on a scratch PostgreSQL
+18.7, as before (the store's binaries, a cluster in a temporary directory, removed), on tables as `001.sql`,
+`026_staged_generations.sql` and `028_generation_lineage.sql` create them, and the preferences' table as
+`IndexingPreferenceSql.initialize` creates it. With five owners (no row; the owner's choice off; the
+administrator's override on over a choice off; a disabled user; the override off, beside a row of another service)
+the `Queued` jobs by owner answered one row an owner, with the three columns as stored, their counts adding up to
+the `Queued` row of the read by state. The read of the three tables answered 0, 0, 0; then 1, 1, 2 with rows in
+each; then 0, 0, 0. No server ran: no sbt, no test, no Nix build.
+
+**Not established, and written narrower.**
+- Whether a `Queued` job of an enabled owner whose indexing is on can stay unclaimed for another lasting reason
+  (an owner who targets another profile; a job below its session's head): the text gives when the change has ended,
+  and does not say that a job outside that condition is still being worked on.
+- Whether the three tables are empty at some time on every archive: a retirement that names chunks which a staged
+  or a published generation holds stays queued, which its pass logs as a fault (`PassageStorage.scala:296-301`).
+  The text says what puts a row in each and what takes it out, and that the rebuild follows when all three are 0.
