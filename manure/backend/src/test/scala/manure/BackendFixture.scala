@@ -7,10 +7,10 @@ import java.nio.file.{Files,Path}
 import java.sql.{Connection,DriverManager}
 import scala.util.Using
 import scala.jdk.CollectionConverters.*
-import manure.plugins.RuntimeTransactions
+import manure.plugins.{RuntimeTransactions,UnleasedTransactions}
 import manure.storage.*
 import ponygirls.runtime.{JdbcDatabase,JdbcConfig}
-import ponygirls.retrieval.{AdoptedManifest,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,ManifestLedger,ManifestSource,RetrievalProfile}
+import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,IndexProbe,ManifestLedger,ManifestSource,ModelReadingsStore,RetrievalProfile}
 import scala.concurrent.duration.FiniteDuration
 import io.circe.Json
 
@@ -164,6 +164,18 @@ object BackendFixture:
     case EmbeddingIdentity.Declared(space) => SearchProjection.profile(EmbeddingManifest(space,None))
     case EmbeddingIdentity.Reported(_) => throw new IllegalArgumentException("the index of a reported identity is opened by a start")
   }
+  /** The Models view of a lexical-only server, for the routes that the cases which are not about that view build by
+    * hand: such a view reads nothing of what a store keeps for it ([[ServingModels]]), so the fixture gives it no
+    * store, and a read is a fault of the case. */
+  private[manure] def unmeasured: ServingModels =
+    def unread[A]: A = throw new IllegalStateException("fixture: the Models view of a lexical-only server read its store")
+    val measurements = new ModelMeasurements:
+      def readings: ModelReadingsStore = unread
+      def recording: ModelReadingsStore = unread
+      val adoptions: AdoptionHistory = new AdoptionHistory:
+        def last(limit: Int): IO[List[AdoptedManifest]] = IO(unread)
+      def probe(clock: IO[java.time.Instant]): IndexProbe = unread
+    new ServingModels(measurements,new SearchEmbedding(None,None),IO.realTimeInstant,duration => IO.sleep(duration),_ => IO.unit)
   /** PBKDF2 at the production iteration count costs about 0.2 s of CPU; every fixture verifies the same fixture password. */
   private lazy val fixturePasswordHash: String = ponygirls.auth.Password.hash("fixture-password".toCharArray)
   def config(path: Path,url: String,token: String,otherToken: String,quota: Long): Config =
@@ -239,7 +251,7 @@ object BackendFixture:
   private final class PostgresBackend(database: JdbcDatabase,transactions: JdbcTransactions,lease: RootLease) extends StoreBackend:
     def stores(config: Config): Stores =
       val search = postgresSearch(config)
-      Stores.counted(Stores(new PostgresMetadata(transactions,lease,search),new PostgresSearchStore(transactions,lease,search)))
+      Stores.counted(Stores(new PostgresMetadata(transactions,lease,search),new PostgresSearchStore(transactions,lease,search,new UnleasedTransactions(database))))
     def bootstrap(config: Config): IO[Unit] = transactions.transaction(c => postgresSearch(config).initialize(c))
     def binding(config: Config): RootBindingStore = new PostgresRootBinding(database,transactions,postgresSearch(config))
   private final class MemoryBackend(lease: RootLease,choices: MemoryChoices) extends StoreBackend:
@@ -286,7 +298,7 @@ object BackendFixture:
       database <- JdbcDatabase.resource(config.database)
       transactions = new RuntimeTransactions(database,files.lease)
       index = unopenedSearch(config)
-      stores = around(StartStores(new PostgresMetadata(transactions,files.lease,index),new PostgresSearchStore(transactions,files.lease,index),
+      stores = around(StartStores(new PostgresMetadata(transactions,files.lease,index),new PostgresSearchStore(transactions,files.lease,index,new UnleasedTransactions(database)),
         new PostgresRootBinding(database,transactions,index)))
       gate <- Resource.eval(Semaphore[IO](1L))
       auth = new Auth(config.users,config.accounts)

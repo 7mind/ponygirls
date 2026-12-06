@@ -199,4 +199,14 @@ test('a gateway status is an answer only when Manure produced it: JSON error pag
   assert.equal(await answerTo('/api/account/v1/login', 503, envelope(other), { method: 'POST', body: '{}' }), 'offline');
   assert.equal(await answerTo('/api/account/v1/login', 503, '{"error":{"code":"upstream","message":"x"}}', { method: 'POST', body: '{}' }), 'offline');
   assert.equal(await answerTo('/api/account/v1/login', 502, unavailable, { method: 'POST', body: '{}' }), 'offline');
+  // The resources of the Models view are asked without a request id: Manure refuses them under the nil id.
+  const view = { headers: { Accept: 'application/json' } };
+  for (const path of ['/api/models/v1', '/api/models/v1/history/1h']) {
+    assert.equal(await answerTo(path, 503, envelope(nil), view), 'live', "Manure's unavailable answer of the Models view");
+    assert.equal(await answerTo(path, 503, envelope(other), view), 'offline', 'an envelope of some request');
+    await answerTo(path, 200, '{}', view);
+    assert.equal(await answerTo(path, 503, '{"error":"bad gateway","detail":"upstream"}', view), 'offline', "a gateway's page on the view's path");
+    assert.equal(await answerTo(path, 502, envelope(nil), view), 'offline');
+    await answerTo(path, 200, '{}', view);
+  }
 });
