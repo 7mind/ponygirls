@@ -178,9 +178,9 @@ function literalSearch(index: SessionIndex, literal: string, files: ReadonlyMap<
     return byFile;
   };
   const named: Readonly<Record<Body, Map<string, PartAddress[]>>> = { conversation: candidates('conversation'), activity: candidates('activity') };
-  const total = [...named.conversation.values(), ...named.activity.values()].reduce((sum, addresses) => sum + addresses.length, 0);
-  /** Each candidate that was compared, with whether its text holds the literal. */
+  /** Each candidate that was compared, with whether its text holds the literal; and the sessions with one that does. */
   const compared = new Map<string, boolean>();
+  const confirmedSessions = new Set<string>();
   let unreadable = 0;
   const holds = (address: PartAddress): boolean => {
     const key = keyOf(address);
@@ -190,7 +190,19 @@ function literalSearch(index: SessionIndex, literal: string, files: ReadonlyMap<
     if (read === null) unreadable += 1;
     const held = read !== null && read.text.includes(literal);
     compared.set(key, held);
+    if (held) confirmedSessions.add(groupOf(address.file));
     return held;
+  };
+  /** The candidates not compared in sessions of which none is known to hold the literal: each could be a session
+   *  that the answer lacks. What is left of a session that is a hit already changes no answer. */
+  const unchecked = (): number => {
+    let count = 0;
+    for (const body of [named.conversation, named.activity]) {
+      for (const [group, addresses] of body) {
+        if (!confirmedSessions.has(group)) count += addresses.filter((address) => !compared.has(keyOf(address))).length;
+      }
+    }
+    return count;
   };
   const excerpt = (read: PartRead): string => excerptAt(read.text, Math.max(0, read.text.indexOf(literal)), EXCERPT_CHARACTERS);
   /** How many of a session's candidates in one index hold the literal; null where the budget ends the comparing. */
@@ -233,7 +245,7 @@ function literalSearch(index: SessionIndex, literal: string, files: ReadonlyMap<
       if (conversation === null || activity === null) return null;
       return body === 'conversation' ? { conversation: conversation - 1, activity } : { conversation, activity: activity - 1 };
     },
-    unchecked: () => total - compared.size,
+    unchecked,
     unreadable: () => unreadable,
   };
 }

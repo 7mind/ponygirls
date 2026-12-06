@@ -83,7 +83,8 @@ export interface Found {
   readonly exact: boolean;
   /** The bound ended the search before this page was full: the hits are the first of the page, in their order. */
   readonly cut: boolean;
-  /** `literal`: candidates of the index that were not compared with their text, and those whose text could not be read. */
+  /** `literal`: candidates of the index, in sessions that are no hit so far, that were not compared with their text; and
+   *  candidates whose text could not be read. */
   readonly unchecked: number;
   readonly unreadable: number;
   readonly state: IndexState;
