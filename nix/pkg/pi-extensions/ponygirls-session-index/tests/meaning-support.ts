@@ -79,7 +79,8 @@ export function manifestOf(revision: string): EmbeddingManifest {
   };
 }
 
-export interface Asked { readonly kind: 'manifest' | 'documents' | 'query'; readonly texts: readonly string[] }
+/** A request that came: its texts without their prefix, and the revision of the model that was served then. */
+export interface Asked { readonly kind: 'manifest' | 'documents' | 'query'; readonly texts: readonly string[]; readonly revision: string }
 
 export interface ScriptedService {
   readonly origin: string;
@@ -114,7 +115,7 @@ export async function scriptedService(): Promise<ScriptedService> {
   const answer = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const body = await bodyOf(request);
     if (request.method === 'GET' && request.url === MANIFEST_PATH) {
-      const asked: Asked = { kind: 'manifest', texts: [] };
+      const asked: Asked = { kind: 'manifest', texts: [], revision: service.revision };
       service.asked.push(asked);
       const manifest = manifestOf(service.revision);
       await service.coming(asked);
@@ -125,10 +126,10 @@ export async function scriptedService(): Promise<ScriptedService> {
     const inputs = (JSON.parse(body) as { input: string[] }).input;
     const query = inputs.length === 1 && inputs[0]!.startsWith(QUERY_PREFIX);
     const texts = inputs.map((input) => input.slice((query ? QUERY_PREFIX : DOCUMENT_PREFIX).length));
-    const asked: Asked = { kind: query ? 'query' : 'documents', texts };
-    service.asked.push(asked);
     // The model that answers is the one served when the request came.
     const revision = service.revision;
+    const asked: Asked = { kind: query ? 'query' : 'documents', texts, revision };
+    service.asked.push(asked);
     const failing = service.failing;
     await service.coming(asked);
     if (failing !== null) { response.writeHead(failing); response.end(); return; }
