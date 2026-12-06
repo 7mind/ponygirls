@@ -11,7 +11,7 @@ import type { Filter, Found, Hit, Mode } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
 import type { SessionIndex } from '../src/session-index.ts';
 import type { Setting } from '../src/setting.ts';
-import { ACTIVITY_WORD, CONVERSATION_WORD, DECOY, FIRST_START, fixtures, scanned, type Fixture } from './recall-support.ts';
+import { ACTIVITY_WORD, CONVERSATION_WORD, DECOY, FIRST_PAGE, FIRST_START, at, fixtures, keyOfPlace, scanned, type Fixture } from './recall-support.ts';
 import { Corpus, NO_REDACTION, assistant, holdingBench, text, toolCall, toolResult, user, withScratch, write, type Bench } from './support.ts';
 
 const UNBOUNDED: Budget = { over: () => false };
@@ -44,10 +44,10 @@ function filters(files: readonly Fixture[]): Array<{ name: string; filter: Filte
     { name: 'one session of another project', filter: { ...all, project: projects[1]!, session: 'session-3' } },
     { name: 'a session that is none', filter: { ...all, session: 'no-such-session' } },
     { name: 'a project that is none', filter: { ...all, project: '/no/such/project' } },
-    { name: 'from the fifth day', filter: { ...all, after: FIRST_START + 4 * DAY } },
-    { name: 'before the fifth day', filter: { ...all, before: FIRST_START + 4 * DAY } },
-    { name: 'days three to nine of one project', filter: { ...all, project: projects[0]!, after: FIRST_START + 2 * DAY, before: FIRST_START + 9 * DAY } },
-    { name: 'a span that holds nothing', filter: { ...all, after: FIRST_START + 5 * DAY, before: FIRST_START + 5 * DAY } },
+    { name: 'from the fifth day', filter: { ...all, after: at(FIRST_START + 4 * DAY) } },
+    { name: 'before the fifth day', filter: { ...all, before: at(FIRST_START + 4 * DAY) } },
+    { name: 'days three to nine of one project', filter: { ...all, project: projects[0]!, after: at(FIRST_START + 2 * DAY), before: at(FIRST_START + 9 * DAY) } },
+    { name: 'a span that holds nothing', filter: { ...all, after: at(FIRST_START + 5 * DAY), before: at(FIRST_START + 5 * DAY) } },
   ];
 }
 
@@ -55,10 +55,14 @@ function filters(files: readonly Fixture[]): Array<{ name: string; filter: Filte
 function pages(index: SessionIndex, mode: Mode, query: string, filter: Filter, setting: Setting): { hits: Hit[]; answers: Found[] } {
   const hits: Hit[] = [];
   const answers: Found[] = [];
+  let view: string | null = null;
   for (let offset = 0; ; offset += PAGE) {
-    const answer = find(index, NO_REDACTION, { kind: 'find', query, mode, filter, limit: PAGE, offset, setting }, UNBOUNDED);
+    const answer = find({ index: index, redaction: NO_REDACTION, ownFile: null }, { kind: 'find', query, mode, filter, limit: PAGE, offset, setting, ownFile: null, view }, UNBOUNDED);
     assert.equal(answer.kind, 'found');
     if (answer.kind !== 'found') break;
+    // Every page of one view names that view, and the next page is asked with it.
+    assert.ok(view === null || answer.view === view);
+    view = answer.view;
     answers.push(answer);
     hits.push(...answer.hits);
     assert.ok(answer.hits.length === PAGE || offset + answer.hits.length === answer.sessions, 'a page is full, or the last');
@@ -84,7 +88,7 @@ for (const setting of ['everything', 'conversation-and-main-activity'] as const)
             assert.deepEqual(sessions.slice(0, conversation.length), conversation, `${label}: conversation before activity`);
             assert.deepEqual([...conversation].sort(), expected.conversation, `${label}: the sessions that match in the conversation`);
             assert.deepEqual(sessions.slice(conversation.length).sort(), expected.activity, `${label}: the sessions that match in the activity only`);
-            for (const answer of answers) assert.deepEqual({ sessions: answer.sessions, exact: answer.exact, cut: answer.cut, unchecked: answer.unchecked }, { sessions: sessions.length, exact: true, cut: false, unchecked: 0 }, label);
+            for (const answer of answers) assert.deepEqual({ sessions: answer.sessions, exact: answer.exact, cut: answer.cut, undecided: answer.undecided, unreadable: answer.unreadable }, { sessions: sessions.length, exact: true, cut: false, undecided: 0, unreadable: 0 }, label);
             for (const hit of hits) {
               assert.ok(hit.excerpt !== null && hit.kind !== null && hit.more !== null, `${label}: the passage is read back`);
               const asked = mode === 'literal' ? [query] : query.split(' ');
@@ -109,9 +113,9 @@ test('words: the sessions come in the order of their best passages as the engine
       assert.ok(hits.length > (query === ACTIVITY_WORD ? 0 : 3));
       for (const body of ['conversation', 'activity'] as const) {
         const ranked = hits.filter((hit) => hit.body === body).map((hit) => {
-          const group = new Set([groupOf(addressOf(hit.place)!.file)]);
+          const group = new Set([groupOf(addressOf(keyOfPlace(hit.place))!.file)]);
           const best = index[body].words(query, { kind: 'groups', groups: group }, { limit: 1, offset: 0 });
-          assert.equal(best.hits[0]!.key, hit.place, 'the passage shown is the session\'s best');
+          assert.equal(best.hits[0]!.key, keyOfPlace(hit.place), 'the passage shown is the session\'s best');
           const other = body === 'conversation' ? 'activity' : 'conversation';
           assert.deepEqual(hit.more, { [body]: index[body].wordKeys(query, { kind: 'groups', groups: group }).size - 1, [other]: index[other].wordKeys(query, { kind: 'groups', groups: group }).size });
           return best.hits[0]!;
@@ -138,35 +142,39 @@ test('literal: a candidate that does not hold the text is no hit; the sessions c
     }
     const expected = scanned(files, NO_REDACTION, 'everything', 'literal', 'alpha bravo', all);
     assert.equal(hits.length, expected.conversation.length + expected.activity.length);
-    assert.equal(find(index, NO_REDACTION, { kind: 'find', query: 'ab', mode: 'literal', filter: all, limit: 5, offset: 0, setting: 'everything' }, UNBOUNDED).kind, 'refused', 'a text the index cannot narrow is refused, not scanned');
+    assert.equal(find({ index: index, redaction: NO_REDACTION, ownFile: null }, { kind: 'find', query: 'ab', mode: 'literal', filter: all, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, UNBOUNDED).kind, 'refused', 'a text the index cannot narrow is refused, not scanned');
   });
 });
 
 test('literal: where the budget ends the comparing, the hits are the first of their order and the count of candidates not compared is right', async () => {
   await withIndex('everything', ({ index }) => {
     const all: Filter = { project: null, session: null, after: null, before: null };
-    const question = { kind: 'find', query: 'alpha', mode: 'literal', filter: all, limit: 20, offset: 0, setting: 'everything' } as const;
-    const whole = find(index, NO_REDACTION, question, UNBOUNDED);
+    const question = { kind: 'find', query: 'alpha', mode: 'literal', filter: all, limit: 20, offset: 0, setting: 'everything', ...FIRST_PAGE } as const;
+    const whole = find({ index: index, redaction: NO_REDACTION, ownFile: null }, question, UNBOUNDED);
     assert.ok(whole.kind === 'found' && whole.exact && whole.sessions > 8);
     const candidates = [index.conversation, index.activity].flatMap((body) => { const named = body.literalCandidates('alpha', { kind: 'all' }); return named.kind === 'narrowed' ? [...named.keys] : []; });
     assert.ok(candidates.length > 20);
     for (const allowed of [0, 1, 7, 30, 10_000]) {
       // A clock that the test moves: the budget is over once so many texts were read back.
+      // A text is read back to be compared right after the budget was asked and was not over; the other reads
+      // (a hit's excerpt, a session's first prompt) are no comparisons.
       const compared = new Set<string>();
-      const counting: SessionIndex = { ...index, read: (key) => { compared.add(key); return index.read(key); } };
-      const answer = find(counting, NO_REDACTION, question, { over: () => compared.size >= allowed });
+      let asked = false;
+      const counting: SessionIndex = { ...index, read: (key) => { if (asked) compared.add(key); asked = false; return index.read(key); } };
+      const answer = find({ index: counting, redaction: NO_REDACTION, ownFile: null }, question, { over: () => { asked = compared.size < allowed; return !asked; } });
       assert.ok(answer.kind === 'found');
       // By the files: the sessions of which a compared text holds the literal are decided; of the others, each
       // candidate that was not compared could still be a session.
       const decided = new Set([...compared].filter((key) => index.read(key)!.text.includes('alpha')).map((key) => addressOf(key)!.file));
       const open = candidates.filter((key) => !compared.has(key) && !decided.has(addressOf(key)!.file)).length;
-      assert.equal(answer.unchecked, open, `after ${allowed} comparisons`);
+      assert.equal(answer.unchecked, candidates.filter((key) => !compared.has(key)).length, `every candidate not compared, after ${allowed} comparisons`);
+      assert.equal(answer.undecided, open, 'and those of them that could add a session');
       assert.deepEqual(answer.hits.map((hit) => hit.place), whole.hits.slice(0, answer.hits.length).map((hit) => hit.place), 'a prefix of the whole answer');
       assert.equal(answer.sessions, decided.size);
-      assert.equal(answer.exact, open === 0);
+      assert.equal(answer.exact, open === 0 && answer.sessions === whole.sessions);
       if (allowed === 0) assert.deepEqual({ hits: answer.hits.length, sessions: answer.sessions, exact: answer.exact, cut: answer.cut }, { hits: 0, sessions: 0, exact: false, cut: true });
       if (allowed === 10_000) assert.deepEqual(answer, whole);
-      else if (allowed <= 7) assert.ok(!answer.exact && answer.unchecked > 0 && answer.sessions < whole.sessions);
+      else if (allowed <= 7) assert.ok(!answer.exact && answer.undecided > 0 && answer.sessions < whole.sessions);
     }
   });
 });
@@ -174,12 +182,12 @@ test('literal: where the budget ends the comparing, the hits are the first of th
 test('words: where the budget ends the ranking, the hits are the first of their order, and the count of sessions is whole all the same', async () => {
   await withIndex('everything', ({ index }) => {
     const all: Filter = { project: null, session: null, after: null, before: null };
-    const question = { kind: 'find', query: 'alpha', mode: 'words', filter: all, limit: 20, offset: 0, setting: 'everything' } as const;
-    const whole = find(index, NO_REDACTION, question, UNBOUNDED);
+    const question = { kind: 'find', query: 'alpha', mode: 'words', filter: all, limit: 20, offset: 0, setting: 'everything', ...FIRST_PAGE } as const;
+    const whole = find({ index: index, redaction: NO_REDACTION, ownFile: null }, question, UNBOUNDED);
     assert.ok(whole.kind === 'found' && whole.exact && whole.sessions > 8);
     for (const allowed of [0, 1, 2, 3]) {
       let asked = 0;
-      const answer = find(index, NO_REDACTION, question, { over: () => { asked += 1; return asked > allowed; } });
+      const answer = find({ index: index, redaction: NO_REDACTION, ownFile: null }, question, { over: () => { asked += 1; return asked > allowed; } });
       assert.ok(answer.kind === 'found');
       assert.deepEqual(answer.hits.map((hit) => hit.place), whole.hits.slice(0, answer.hits.length).map((hit) => hit.place));
       assert.deepEqual({ sessions: answer.sessions, exact: answer.exact, cut: answer.cut }, { sessions: whole.sessions, exact: true, cut: answer.hits.length < whole.hits.length });
@@ -194,13 +202,16 @@ test('words: the engine ranks only for the sessions of the page: one statement a
     const calls = { conversation: { words: 0, wordKeys: 0 }, activity: { words: 0, wordKeys: 0 } };
     const counted = (body: 'conversation' | 'activity') => ({
       ...index[body],
+      read: <T>(inside: () => T) => index[body].read(inside as never) as T, counts: () => index[body].counts(), digestOf: (key: string) => index[body].digestOf(key),
       words: (...given: Parameters<SessionIndex['conversation']['words']>) => { calls[body].words += 1; return index[body].words(...given); },
       wordKeys: (...given: Parameters<SessionIndex['conversation']['wordKeys']>) => { calls[body].wordKeys += 1; return index[body].wordKeys(...given); },
     });
     const counting: SessionIndex = { ...index, conversation: counted('conversation'), activity: counted('activity') };
+    let view: string | null = null;
     const ask = (offset: number, limit: number) => {
       for (const body of ['conversation', 'activity'] as const) calls[body] = { words: 0, wordKeys: 0 };
-      const answer = find(counting, NO_REDACTION, { kind: 'find', query: 'alpha', mode: 'words', filter: all, limit, offset, setting: 'everything' }, UNBOUNDED);
+      const answer = find({ index: counting, redaction: NO_REDACTION, ownFile: null }, { kind: 'find', query: 'alpha', mode: 'words', filter: all, limit, offset, setting: 'everything', ownFile: null, view }, UNBOUNDED);
+      if (answer.kind === 'found') view = answer.view;
       assert.ok(answer.kind === 'found');
       return answer;
     };
@@ -237,22 +248,23 @@ test('a passage whose line changed in the file is said to be unreadable, and is 
     try {
       await bench.pass('everything');
       const all: Filter = { project: null, session: null, after: null, before: null };
-      const question = { kind: 'find', query: 'harbour told', mode: 'words', filter: all, limit: 5, offset: 0, setting: 'everything' } as const;
-      const before = find(bench.index, redaction, question, UNBOUNDED);
+      const question = { kind: 'find', query: 'harbour told', mode: 'words', filter: all, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE } as const;
+      const before = find({ index: bench.index, redaction: redaction, ownFile: null }, question, UNBOUNDED);
       assert.ok(before.kind === 'found' && before.hits.length === 1);
       assert.equal(before.hits[0]!.excerpt, 'the harbour password=[REDACTED] is told here', 'the excerpt is the redacted text that was indexed');
       assert.deepEqual(before.hits[0]!.more, { conversation: 0, activity: 0 });
 
       // The line is changed in place, between the windows that the worker compares: the index still holds its words.
       const descriptor = openSync(path, 'r+');
-      writeSync(descriptor, 'HARBOUR', addressOf(before.hits[0]!.place)!.offset + JSON.stringify(user(1, 'the harbour')).indexOf('harbour'));
+      writeSync(descriptor, 'HARBOUR', addressOf(keyOfPlace(before.hits[0]!.place))!.offset + JSON.stringify(user(1, 'the harbour')).indexOf('harbour'));
       closeSync(descriptor);
-      const after = find(bench.index, redaction, question, UNBOUNDED);
+      const after = find({ index: bench.index, redaction: redaction, ownFile: null }, question, UNBOUNDED);
       assert.ok(after.kind === 'found' && after.hits.length === 1);
-      assert.deepEqual({ excerpt: after.hits[0]!.excerpt, kind: after.hits[0]!.kind, place: after.hits[0]!.place }, { excerpt: null, kind: null, place: before.hits[0]!.place });
-      const literal = find(bench.index, redaction, { ...question, mode: 'literal', query: 'harbour password' }, UNBOUNDED);
+      assert.deepEqual({ excerpt: after.hits[0]!.excerpt, kind: after.hits[0]!.kind, place: after.hits[0]!.place }, { excerpt: null, kind: null, place: keyOfPlace(before.hits[0]!.place) });
+      const literal = find({ index: bench.index, redaction: redaction, ownFile: null }, { ...question, mode: 'literal', query: 'harbour password' }, UNBOUNDED);
       assert.ok(literal.kind === 'found');
-      assert.deepEqual({ hits: literal.hits.length, unreadable: literal.unreadable, unchecked: literal.unchecked }, { hits: 0, unreadable: 1, unchecked: 0 }, 'a text that cannot be read back confirms nothing');
+      assert.deepEqual({ hits: literal.hits.length, sessions: literal.sessions, exact: literal.exact, unreadable: literal.unreadable, unchecked: literal.unchecked, undecided: literal.undecided },
+        { hits: 0, sessions: 0, exact: false, unreadable: 1, unchecked: 0, undecided: 1 }, 'a text that cannot be read back confirms nothing and denies nothing: the session may match');
     } finally {
       bench.close();
     }

@@ -2,6 +2,7 @@
 // vocabulary so that a plain scan can say which sessions a question must find; and that scan.
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { compareInstants, stampOf, type Instant } from '../src/dates.ts';
 import type { Filter } from '../src/question.ts';
 import type { Redaction } from '../src/redaction.ts';
 import type { Origin, Setting } from '../src/setting.ts';
@@ -88,11 +89,19 @@ export function scanned(files: readonly Fixture[], redaction: Redaction, setting
   for (const file of files) {
     if (filter.project !== null && file.project !== filter.project) continue;
     if (filter.session !== null && file.session !== filter.session) continue;
-    if (filter.after !== null && file.started < filter.after) continue;
-    if (filter.before !== null && file.started >= filter.before) continue;
+    if (filter.after !== null && compareInstants(at(file.started), filter.after) < 0) continue;
+    if (filter.before !== null && compareInstants(at(file.started), filter.before) >= 0) continue;
     const parts = countedParts(file.path, redaction, WHOLE_FILE);
     if (parts.some((part) => isConversation(part.kind) && holds(part.text))) conversation.push(file.session);
     else if (activityWanted(setting, file.origin) && parts.some((part) => !isConversation(part.kind) && holds(part.text))) activity.push(file.session);
   }
   return { conversation: conversation.sort(), activity: activity.sort() };
 }
+
+/** A whole millisecond as the instant a bound names. */
+export const at = (milliseconds: number): Instant => ({ milliseconds, beyond: 0 });
+/** The key of the part that a hit's place names: the place without where in the part the passage is. */
+export const keyOfPlace = (place: string): string => place.split(':').slice(0, 3).join(':');
+/** What a question of a test carries beside what it asks: no view (a first page), and no session that asks. */
+export const FIRST_PAGE = { view: null, ownFile: null } as const;
+export const instantOfText = (text: string): Instant => { const read = stampOf(text); if (read === null) throw new Error('no time'); return read; };
