@@ -675,6 +675,10 @@
             cp -r ${./nix/pkg/pi-extensions/ponygirls-context-archive} ponygirls-context-archive
             mkdir -p ponygirls-inbox/src
             cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
+            # The bound of a question of the session index, which recall's test of that source holds against its own
+            # bound; the extension itself is loaded from the packaged tree, as pi loads it.
+            mkdir -p ponygirls-session-index/src
+            cp ${./nix/pkg/pi-extensions/ponygirls-session-index/src/question.ts} ponygirls-session-index/src/question.ts
             mkdir manure-source
             cp -r ${./manure/manure} manure-source/manure
             export RECALL_MANURE_SOURCE=$PWD/manure-source
