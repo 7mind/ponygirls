@@ -1138,7 +1138,7 @@ K3, K4's code, K6, K7 with E15 and E11, and left four points. The coordinator's 
 (a) to (c); the specification's E6, E9, E13 and E14 changed with it on the campaign's line. No reviewer follows:
 the coordinator reads the close against the code.
 
-### Z1 (K5; E14): an argument that is no option of the script is named by its place alone
+### Z1 (K5; E14): an argument that is no option of the script is named by its place alone (`05030e0af`)
 
 **The fault.** Of an option that the script does not have, K5 wrote the lower-case letters and hyphens that its
 name begins with. Where an address stands in an option's place that is the first label of the address:
@@ -1188,14 +1188,129 @@ run of the changed script (`corrections/texts/script-refusal-z1.*`, written into
 `116ce8a46` change this script alone, which is no part of the executable; K2's sentence above ("no main code and
 no script") was of K2's commit.
 
+### Z2: three sentences of the operations text, each read from the code
+
+**(a) The indexing budget** ("Only an output whose last line reads `complete` is a count", its first sub-point).
+K2 had there "Such a job fails with or without a change", which is false. The sub-point reads now:
+
+> **It is not what the job does about the indexing budget outside those windows.** A job reads once, before it
+> takes or asks for a decision, every window that it will index, and fails `index-budget-exceeded` there for a
+> message over the budget (`maxIndexingBudgetBytes`). A job that continues its session's publication reads the
+> windows from that publication's cut on ("Incremental publication" above); the job of a change continues no
+> publication of another embedding space, and so reads every window of its head. The count reads the windows
+> of published content alone, and stops where the session's class is decided. So a session with a message over
+> the budget outside what the count read is counted `nothingExpected`, `verified` or `unmatched`, and its job
+> fails `index-budget-exceeded` before any window. Where the session was never published under its owner's
+> annotation identity, and where the message is in content beyond its publication, a job of the session reads
+> that message without a change too: the job fails whether or not a change is performed. Where the message is
+> in content that is published already, behind the window at which the count stopped (an `unmatched`
+> session), it is over the budget only because the budget was lowered since it was indexed, and **the change
+> is what makes the job fail**: without a change that message is not read again, unless the session has an
+> unfinished job that reads its window too (one that continues the publication reads from the cut on, and one
+> that cannot continue it reads every window). **A budget that was lowered since sessions were indexed is
+> therefore looked at before a change**: the count finds a published message over it where its walk reaches
+> the message, and the session is then `faulty` under `index-budget-exceeded`; it does not find one behind an
+> unmatched window.
+
+Read from:
+
+- `Models.scala:605-606` (`passages`): the job asks which publication it may continue, then makes its pass over
+  the windows that it will index, before any window's decision. `:592-602` (`count`): the pass begins at the
+  parent's cut where the job has a parent (`:594`), and at the source's start otherwise.
+- `Database.scala:764-775` (`publicationParent`): a parent is the source's published generation of the claim's own
+  profile (`p.profile=?`, `:767`) whose revision the claim's continues (`:768`), for a run that is no confirmed
+  rebuild's (`:769`), with incremental publication on (`:764`) and under the configured horizon (`:774`). A job
+  of a change has the destination's profile, and the publication of a session of another space has another: no
+  parent, every window.
+- `RevisionContent.scala:152-162` (`sized`): each message's stored size against the fetch's budget, as the
+  reader comes to it (`:159`).
+- `EmbeddingChangeCount.scala:142-165` (`walk`): the windows of the head from its start while they are of
+  published content (`:152`; `IndexCheckpoints.scala:85`, `covers`), to the first that is not (`:153`) or to the
+  first that takes no decision (`:156`).
+
+**Each case of the paragraph against those places** (the close asks for this):
+
+- *Never published under its owner's annotation identity*: fits. `PublishedDecisions.published` (`:134-141`) finds
+  no generation of that identity which the head's revision continues, so the head is not published under it
+  (`head_published`, `EmbeddingSpaceChange.scala:99-105`), and a head whose row is `Queued` then has an unfinished
+  job under the earlier target (`rowState`, `rowHeads`, `:114-116`: a `Complete` one gets no job, a `Failed` one
+  is carried). That job has no parent either and reads every window, as the job of the change does.
+- *Content beyond the publication*: fits. The head is then not the published revision, so its job under the
+  earlier target is unfinished as above; it reads from its parent's cut on or every window, and the content
+  beyond the publication is in both.
+- *Published content behind the window where the walk stops*: fits with two things that the close's words do not
+  have, both now in the text.
+  1. "Without it the message is never read again" holds where the session has no unfinished job, and where its
+     unfinished job continues the publication from a cut after the message. A job that continues the publication
+     reads the published windows from the cut on again, and one that cannot continue it reads every window
+     without a change too (`incrementalPublication` off, another horizon, a generation without a lineage or a
+     cut or retired, a pending explicit rebuild: `Database.scala:764-774`). The text: "unless the session has an
+     unfinished job that reads its window too".
+  2. "The count does not find those sessions" is exact for `unmatched` sessions alone. The walk leaves published
+     content unread only behind a window that takes no decision. Where every published window takes its
+     decision the walk has read every published message, and the first window beyond them, and a message over
+     the budget there makes the session `faulty` under `index-budget-exceeded` (CC.N10's budget case). The text:
+     "the count finds a published message over it where its walk reaches the message".
+
+**(b) `noJob`** (the table's row, its third column). K2 had "What the start does to its jobs under other profiles
+it does all the same". The cell reads now:
+
+> no job is made or rewritten for it under the destination's profile. Where it is still a live session of an owner that the start retargets (the last three cases), the start does to its jobs under other profiles what it does to those of every such session ("The jobs of their sessions" below): an unfinished one ends `embedding-space-superseded`, and a failed one at its head gets another run. Of a session that was purged, or whose owner is no longer selected, the start changes no job
+
+Read from `EmbeddingSpaceChange.scala:148-151` (`ended`) and `:156-159` (`closed`): both write the jobs of
+`ch_sources s JOIN x_moved m ON m.owner=s.owner` with `NOT s.tombstone`, a live source of an owner in the
+selection. And from the count's row (`EmbeddingChangeCount.scala:380-388`, `:201`): its `x_moved` is the selection
+joined to the source's owner, and `heads` takes live sources (`EmbeddingSpaceChange.scala:103`), so the row has
+no state, and the session is `noJob`, for a purged source and for one whose owner the selection no longer holds
+(the first two cases of the row's second column), and for a live source of a selected owner in the three others.
+
+**(c) A stop.** K2 had "A command that is stopped, or that fails, prints no last line". It reads now, in the
+sub-point and in the part "A stop":
+
+> A command that fails prints no last line, and neither does one that is stopped before the writing of its last line has begun ("A stop" below).
+
+> A stop that arrives while the last line itself is being written does not take that line back: the line is written, what it says holds, and the status is still the signal's.
+
+> In runs of the native executable: … stopped while its last line was blocked on such a pipe, it wrote that line once the pipe was read, and ended with status 143 (SIGTERM) and 130 (SIGINT).
+
+Read from `EmbeddingChangeCount.scala:231` (`step`: a blocking section, which a stop does not interrupt, and the
+boundary after it) and `:258` (`run`: the totals with the lines that follow them are one step and the last line
+another). **Run natively**, with the executable of `116ce8a46`: `corrections/texts/stop-term-last.out` and
+`stop-int-last.out`, by `corrections/texts/stop-pipe-last.py`. Standard output was a pipe of two pages that held
+3,200 bytes of the script's own, and the command had five candidates, so that the 19 lines before the last
+filled the second page to 4,074 bytes and the last line of 63 bytes did not fit. The command was blocked in the
+write of its last line when the signal was sent, and still 1.5 s later; once the pipe was read it had written 20
+lines, the last `embedding change count complete: 5 of 5 sessions walked in 0 s`, and ended with status 143
+(SIGTERM) and 130 (SIGINT). `corrections/texts/small/five.*` is the same command unstopped.
+
+Z2's texts were written by `corrections/texts/texts-z2.py` and `texts-z2b.py` (the second wraps lines and
+changes no word).
+
+### The two stop cases' pause of 500 ms: a known sensitivity
+
+The reviewer's remark under its point 4, in the words of the coordinator's classification
+(`evidence/U7c-build/classification-review-check-1.md`); the cases are not changed:
+
+> Recorded, not blocking (the reviewer's remark under its point 4): the two stop cases give the runtime 500 ms
+> between asking for the stop and letting the unit go on (`EmbeddingChangeCountTest.scala:748`, `:773`). What the
+> pause is for: a stop that wrongly took effect during the unit would have completed by then (the assertion after
+> it), and the request has registered before the unit ends. No acknowledgment of a registered request is offered by
+> the runtime's public interface, so the pause is not replaced. Its failure mode is a false failure, never a false
+> pass: on a host where a compute thread needs more than 500 ms to take one task, the unit is released before the
+> request is seen and the case fails with a line printed after the stop. Kept as a known sensitivity of two cases
+> of the backend lane (the landings build that lane first and alone).
+
 ## Where the build stands (kept current at every commit)
 
 - The build ended at `1df946952` (S0 to S10; the whole lane passed on `42d8ac906`). The corrections after the
-  review, K1 to K7 and K2's texts, ended at `c6b85fa42`. **The close after the last check**: Z1 is committed
-  (above); **Z2, three sentences of the operations text, is next**.
-- **Still to do after Z2: the count's suite, the three pins' suites and the fast list once; then
-  `chronicle/scripts/test.sh backend`, once**, without a further word (the close), and the close's report.
-- The native executable of the texts' runs is of `116ce8a46`; no commit after it changes main code.
+  review, K1 to K7 and K2's texts, ended at `c6b85fa42`. **The close after the last check is committed**: Z1
+  (`05030e0af`) and Z2 (this commit); the section above has each.
+- **Still to do, on this head: the count's suite, the three pins' suites and the fast list once; then
+  `chronicle/scripts/test.sh backend`, once**, without a further word (the close; its gate: no lane of this
+  user, none of the four Nix checks of another unit, the load below 60), and the close's report.
+- The native executable of the texts' runs is of `116ce8a46`; no commit after it changes main code
+  (`git diff --stat 116ce8a46 HEAD -- chronicle/server/src/main` is empty). Of `chronicle/scripts` the close
+  changed `embedding-profile-ids.py` alone.
 - `main` is not merged again (the corrections' brief). The specification's section 16 is on the campaign's line
   and not in this branch.
 - This unit's `/tmp` cluster is `/tmp/u7c-pg.ur3meA` (the evidence directory's `cluster.sh stop` removes it); it

@@ -1583,7 +1583,7 @@ retargeting's own statement and with a job's own read of a published decision, o
   | `faulty` | its walk ended by a failure that its job meets too, under the code of a line `faulty code=`: `internal` for a stored decision that does not hash to its output hash, does not decode or cannot be applied; the code of the failure for the reading or the cutting of its messages (`index-budget-exceeded` among them) | a job that fails `internal` ends the worker, and with it the server; one that fails `index-budget-exceeded` fails for good. **Resolved before a change**: each such session has its line `faulty session=<id> owner=<id> code=<code>` |
   | `carriedFailed` | its head's job under the earlier target is `Failed`, and the head is not published under the destination's annotation identity | the failure is carried under the new profile, and nothing runs until its owner retries |
   | `carriedFailedPublished` | of `carriedFailed`: published under another embedding space than the destination's | it waits until its owner's retry has succeeded |
-  | `noJob` | gets no job under the destination's profile: it was purged, or its owner is no longer selected, by the time it is read; or its head has no job under the earlier target; or it is published under the destination's profile at its head; or its head's job is `Complete` and the head is not published under the destination's annotation identity | no job is made or rewritten for it under the destination's profile. What the start does to its jobs under other profiles it does all the same ("The jobs of their sessions" below): an unfinished one ends `embedding-space-superseded`, and a failed one at its head gets another run |
+  | `noJob` | gets no job under the destination's profile: it was purged, or its owner is no longer selected, by the time it is read; or its head has no job under the earlier target; or it is published under the destination's profile at its head; or its head's job is `Complete` and the head is not published under the destination's annotation identity | no job is made or rewritten for it under the destination's profile. Where it is still a live session of an owner that the start retargets (the last three cases), the start does to its jobs under other profiles what it does to those of every such session ("The jobs of their sessions" below): an unfinished one ends `embedding-space-superseded`, and a failed one at its head gets another run. Of a session that was purged, or whose owner is no longer selected, the start changes no job |
   | `noJobEmbedded` | of `noJob`: published under the destination's profile at its head (`counted=pending` only) | it is published under the deployment's embedding space from the start's commit: a return |
   | `noJobPublished` | of `noJob`: published under another embedding space than the destination's | it waits, with no job to retry, unless a job of its head was under way before the start, which the count does not read |
   | `unregistered` | with `counted=new-space` only: published at its head by a generation whose profile no registry row names, its head's job under the earlier target `Queued`, `Running` or `Failed` | it depends on the destination: no job where the destination is that profile, else a carried failure or a queued job without published content to take decisions for. Counted again when the destination is known |
@@ -1604,24 +1604,33 @@ retargeting's own statement and with a job's own read of a published decision, o
   taken during the run. A session's class is what a start of the counted configuration makes of its rows, and
   what the first attempt of its job takes for the windows that the count read.
   - **It is not what the job does about the indexing budget outside those windows.** A job reads once, before it
-    takes or asks for a decision, every window that it will index, which for a job that embeds a session again is
-    every window of its head, and it fails `index-budget-exceeded` there for a message over the budget
-    (`maxIndexingBudgetBytes`). The count reads the windows of published content alone, and stops where the
-    session's class is decided. So a session with a message over the budget outside what the count read is
-    counted `nothingExpected`, `verified` or `unmatched`, and its job fails `index-budget-exceeded` before any
-    window: where the session was never published under its owner's annotation identity; where the message is in
-    content beyond the publication; where it is in published content behind the window at which the count
-    stopped; and in each of these where the budget was lowered since the session was indexed. Such a job fails
-    with or without a change. `faulty` under `index-budget-exceeded` is of a message that the count did read.
+    takes or asks for a decision, every window that it will index, and fails `index-budget-exceeded` there for a
+    message over the budget (`maxIndexingBudgetBytes`). A job that continues its session's publication reads the
+    windows from that publication's cut on ("Incremental publication" above); the job of a change continues no
+    publication of another embedding space, and so reads every window of its head. The count reads the windows
+    of published content alone, and stops where the session's class is decided. So a session with a message over
+    the budget outside what the count read is counted `nothingExpected`, `verified` or `unmatched`, and its job
+    fails `index-budget-exceeded` before any window. Where the session was never published under its owner's
+    annotation identity, and where the message is in content beyond its publication, a job of the session reads
+    that message without a change too: the job fails whether or not a change is performed. Where the message is
+    in content that is published already, behind the window at which the count stopped (an `unmatched`
+    session), it is over the budget only because the budget was lowered since it was indexed, and **the change
+    is what makes the job fail**: without a change that message is not read again, unless the session has an
+    unfinished job that reads its window too (one that continues the publication reads from the cut on, and one
+    that cannot continue it reads every window). **A budget that was lowered since sessions were indexed is
+    therefore looked at before a change**: the count finds a published message over it where its walk reaches
+    the message, and the session is then `faulty` under `index-budget-exceeded`; it does not find one behind an
+    unmatched window.
   - It says nothing of a session that arrived after the list, of a row that changed after its session was read, of
     a job that fails for another reason, or of how long the change takes.
   - With `notWalked` above 0 the last line reads `incomplete`, as in the run above, and the status is 1.
-  - A command that is stopped, or that fails, prints no last line. A failed command's status is 1, and **the
-    failure's line is the last line of its standard error**, not always the only one. Once the native executable
-    has reached the database it writes three lines of its logging library there, in a complete count too; a
-    command that fails before that (a refused candidate, a configuration that cannot be read) writes the
-    failure's line alone, and one that waits for a database that does not answer writes a line of that wait
-    before it. Standard error of a run whose list waited for a lock longer than the lock timeout:
+  - A command that fails prints no last line, and neither does one that is stopped before the writing of its
+    last line has begun ("A stop" below). A failed command's status is 1, and **the failure's line is the last
+    line of its standard error**, not always the only one. Once the native executable has reached the database
+    it writes three lines of its logging library there, in a complete count too; a command that fails before
+    that (a refused candidate, a configuration that cannot be read) writes the failure's line alone, and one
+    that waits for a database that does not answer writes a line of that wait before it. Standard error of a
+    run whose list waited for a lock longer than the lock timeout:
 
     ```
     SLF4J: Failed to load class "org.slf4j.impl.StaticLoggerBinder".
@@ -1637,10 +1646,13 @@ retargeting's own statement and with a job's own read of a published decision, o
   transaction, or the writing of the lines that are written together. Nothing is printed after that step, and the
   process ends with the status of its signal, 130 or 143. The last line is a step of its own, after the totals
   and the lines that follow them: a count that is stopped while those are being written writes them and no last
-  line. In runs of the native executable: stopped while a statement of the list waited for a lock, the command
-  printed nothing and ended when the wait ended; stopped while a session's transaction waited, it printed no
-  owner's line; stopped while its second total was blocked on a pipe that nobody read, it wrote the rest of that
-  step once the pipe was read (that total and the lines of the `faulty` sessions) and no last line.
+  line. A stop that arrives while the last line itself is being written does not take that line back: the line is
+  written, what it says holds, and the status is still the signal's. In runs of the native executable: stopped
+  while a statement of the list waited for a lock, the command printed nothing and ended when the wait ended;
+  stopped while a session's transaction waited, it printed no owner's line; stopped while its second total was
+  blocked on a pipe that nobody read, it wrote the rest of that step once the pipe was read (that total and the
+  lines of the `faulty` sessions) and no last line; stopped while its last line was blocked on such a pipe, it
+  wrote that line once the pipe was read, and ended with status 143 (SIGTERM) and 130 (SIGINT).
 - **The profile ids of model identity v1.** One class of `unmatched` sessions is known before any count ("The two
   job errors of a change" below): the decisions that were accepted while their job had a profile id of model
   identity v1. By the code such a session is counted in `unmatchedOwn` and not in `unmatchedOwnKeyed`; no database
