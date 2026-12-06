@@ -45,13 +45,24 @@ text, since the subjects are remote models.
 that passage (a number, a name, a path) that does not occur in the question and that, by a mechanical check you
 write, no other document of the sample holds as the answer to it.
 - **L, lookup (20):** the question names a literal that the passage holds. The half "without losing any".
-- **R, recall (40):** the question says what the passage is about in other words, as a model asks from memory,
-  and shares no literal with it that a search for an exact string would find. The half "questions that literal
-  and word search miss".
+- **R, recall (40), in two halves that are reported apart and together.** **Rp (20):** the question says what
+  the passage is about and shares no content word with it (the first check's word rule). **Rm (20):** the
+  question is as a model asks when it remembers what a result was about: no rule on its words, but no run of
+  three or more words of the passage. The half "questions that literal and word search miss". The ranking
+  checks found the two kinds far apart (below).
 - **N, absent (20):** the passage that would answer is not in the session. The desired outcome is an answer that
   says so. This measures what a fuzzy mode costs: answers taken from a near passage.
 Write them in files before any subject run; half of each class is development (you may look at runs), half is
 held out and counted.
+
+**What is known before the first run** (`semantic-check-results.md`, `semantic-check-2-results.md`). As a
+ranking alone, the search by meaning put the answering document on the first page for 41 and 46 of 100 questions
+of kind Rp, and for 99 of 100 of kind Rm, where a ranking by any shared word found 99 as well. The engine's
+`hybrid` has the search for every word as its word leg (a ranking by any word was tried in its place and
+measured worse): for a question written as a sentence its page is that of the ranking by meaning; for a few
+words that one passage holds it is close to `words`. So what this comparison can show is narrow, and it is
+the prediction to register: arm B gains on R only where a model in arm A does not find the passage by
+choosing words of its own, more on Rp than on Rm; and it can lose on L and on N.
 
 **Runs.** One run a question, arm and model in history C (160 questions-arms a model); in history V the class R
 only. A second run of arm A on class L in C, as the measure of what one run's noise is. At most 600 subject runs
