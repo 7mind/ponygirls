@@ -148,7 +148,7 @@ class ArchiveIndexTest extends munit.FunSuite {
     // Candidate fragments of a multi-trigram literal are matched once, in a plan node of their own, before the corpus join; single-key patterns keep their per-session probe.
     def candidateScanFirst(operand: String): Boolean = {
       val literal=query("mode:lexical \""+operand+"\"",ArchiveSort.LastTimestamp,SortDirection.Desc,None,10)
-      val statement=exactIndex.statement("a",literal,ArchiveExpression.parse(literal.expression),Nil,None)
+      val statement=exactIndex.statement("a",literal,ArchiveExpression.parse(literal.expression),Nil,None,None)
       val plan=exactDb.transaction(c => Sql.rows(c,"EXPLAIN "+statement.text,statement.args*)(_.getString(1))).map(_.trim)
       plan.zip(plan.drop(1)).exists { case (header,node) => header.startsWith("CTE ") && node.contains("ch_archive_fragments") }
     }
@@ -165,7 +165,7 @@ class ArchiveIndexTest extends munit.FunSuite {
       Sql.exec(c,"ALTER TABLE ch_revisions ENABLE TRIGGER ch_immutable_revision")
     }
     val q=query("",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100)
-    val statement=index.statement("a",q,ArchiveExpression.parse(""),Nil,None)
+    val statement=index.statement("a",q,ArchiveExpression.parse(""),Nil,None,None)
     val plan=db.transaction(c => Sql.rows(c,"EXPLAIN (ANALYZE,BUFFERS) "+statement.text,statement.args*)(_.getString(1)).mkString("\n"))
     println("ARCHIVE100MiB PROJECTION PLAN\n"+plan)
     assert(!plan.contains("ch_revisions"),plan); assert(!plan.contains("ch_messages"),plan); assert(!plan.contains("ch_archive_fragments"),plan)

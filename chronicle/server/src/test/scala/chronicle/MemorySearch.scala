@@ -63,6 +63,9 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     * configuration of their own process (SearchPolicy.vector, SearchPolicy.dimensions). */
   protected def searchConfig: Config
   protected def searchCatalog: IndexProfileCatalog
+  /** The stored form of the vectors of the embedding space of the archive's process, by which a query's vector is
+    * compared with a piece's (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R15, SV.R24). */
+  protected def searchStored: StoredVector
   /** The embedding space of a registered profile (`ch_index_profiles`); none for a profile that is not registered. */
   protected def registeredSpace(profile: String): Option[String]
   /** One reading of the archive for `reader`. */
@@ -103,9 +106,13 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     Check(state.enabled,"unauthorized","owner disabled")
     visible(state)._2
   }
-  private def queryVector(vector: Option[List[Double]]): List[Double] = {
-    val values=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))
-    SearchPolicy.vector(values,searchConfig); values
+  private def queryVector(vector: Option[List[Double]]): List[Double] = compared(vector.getOrElse(throw DomainError("unavailable","query embedding unavailable")))
+  /** A query's vector as it is compared with the stored ones, checked as the port says. In a space of the form
+    * `piece`: as it was given. In one of the form `text`: scaled to unit length and rounded as the stored type
+    * rounds, by the one function of the server (StoredVector.Text.query). */
+  private def compared(values: List[Double]): List[Double] = searchStored match {
+    case StoredVector.Piece => SearchPolicy.vector(values,searchConfig); values
+    case text: StoredVector.Text => text.query(values).toList.map(_.toDouble)
   }
   /** The corpus of search: the sessions of the reading whose owner's indexing is on and that have a publication. */
   private def corpus(state: MemoryReading): List[(MemoryHead,MemoryPublished)] = state.heads.flatMap(head => head.indexed.map(head -> _))
@@ -278,8 +285,7 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
       }.toMap
     }.toMap
     val windows: Map[String,Map[UUID,List[(Double,Int,IndexedChunk)]]] = if(!windowed) Map.empty else operands.distinct.map { operand =>
-      val wanted=vectors.find(_.operand==operand).getOrElse(throw DomainError("unavailable","query embedding unavailable")).values
-      SearchPolicy.vector(wanted,searchConfig)
+      val wanted=compared(vectors.find(_.operand==operand).getOrElse(throw DomainError("unavailable","query embedding unavailable")).values)
       val qualifying=for {
         (head,value) <- rows; published <- head.indexed.toList
         if compatible(published.profile) && parsed.candidateFilter.evaluate(_ => throw DomainError("query","text in candidate metadata restriction"),ArchiveRows.holds(_,value))

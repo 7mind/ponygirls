@@ -39,6 +39,87 @@ final class TextVectorSearchTest extends munit.FunSuite {
   private def vectorStatements(sent: List[String]): List[String] =
     sent.map(PieceStatements.text).distinct.filter(statement => List("<=>","vector_dims","hnsw.","ch_embedding_spaces","ch.embedding","::vector","halfvec","ch_text_").exists(statement.contains))
 
+  /** A store whose configured space is of the form `text`, with the space. */
+  private def text(run: (PostgresStore,StoredVector.Text) => Unit): Unit = PostgresAdapter.database(Fixtures.config(),SpaceForm.Text) { store =>
+    PostgresAdapter.stored(store.db,store.config) match {
+      case space: StoredVector.Text => run(store,space)
+      case other => fail(s"the configured space of a store of the form text is $other")
+    }
+  }
+  private def meaning(mode: SearchMode,filter: SearchFilter): SearchQuery = SearchQuery("",mode,filter,100,0)
+  private val semantic=meaning(SearchMode.Semantic,none)
+  /** The leg of `q` through the index, for `reader`: the statement's relations up to the leg, with the leg alone
+    * read. What a search adds when a leg comes back short (the count, the second pass) is not in it. */
+  private def leg(store: PostgresStore,reader: String,q: SearchQuery,vector: List[Double],scope: Option[String]): SearchStatement =
+    store.search.statement(reader,q,Some(vector),Some(PostgresAdapter.stored(store.db,store.config)),LegPass.Index,scope)
+  /** The pieces that the leg of `q` through the index gives `reader`, as the statement's own relation holds them. */
+  private def window(store: PostgresStore,reader: String,q: SearchQuery,vector: List[Double],scope: Option[String]): List[UUID] = {
+    val built=leg(store,reader,q,vector,scope)
+    store.db.transaction { c => SemanticLeg.configure(c,SemanticLegBudget.production); Sql.rows(c,built.sql+" SELECT id FROM ann",built.args*)(_.getObject(1,classOf[UUID])) }
+  }
+  /** The search rows of `session`, in the contract's order of exact ties. */
+  private def pieces(store: PostgresStore,session: UUID): List[UUID] = store.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_search_chunks WHERE session_id=? ORDER BY ordinal,id",session)(_.getObject(1,classOf[UUID])))
+  private def unavailable(read: => Any,clue: String): Unit = { val error=intercept[DomainError](read); assertEquals((error.code,error.detail),("unavailable",SemanticLeg.incompleteDetail),clue) }
+  /** An archive expression's page for reader a, every operand embedded as `vector`. */
+  private def browse(index: PostgresArchiveIndex,expression: String,vector: List[Double]): ArchiveResult = {
+    val query=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true); val parsed=ArchiveExpression.parse(query.expression)
+    index.browse("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,vector)))
+  }
+  /** The statement of an archive expression with one operand by meaning, as a page is built for reader a. */
+  private def operand(store: PostgresStore,expression: String,vector: List[Double]): ArchiveSql = {
+    val query=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true); val parsed=ArchiveExpression.parse(query.expression)
+    store.archiveIndex.statement("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,vector)),None,Some(PostgresAdapter.stored(store.db,store.config)))
+  }
+  /** The rows of the operand's leg `a0`: the statement's relations, read by a select of the leg in the place of the
+    * page's select (SemanticLegCorpusTest.legRows). */
+  private def operandRows(store: PostgresStore,sql: ArchiveSql): List[(UUID,Double)] = {
+    val at=sql.text.indexOf(" SELECT counted.total,page.*,")
+    assert(at>0,sql.text)
+    val relations=sql.text.substring(0,at)
+    store.db.transaction { c =>
+      SemanticLeg.configure(c,SemanticLegBudget.production)
+      Sql.rows(c,s"$relations SELECT id,distance FROM a0 ORDER BY distance,id",sql.args.take(relations.count(_=='?'))*)(r => (r.getObject(1,classOf[UUID]),r.getDouble(2)))
+    }
+  }
+  /** The plan by which a statement ran, as a search binds it (`generic` false: planned for the bound values) or as
+    * PostgreSQL keeps it for a prepared statement once it plans for no value (SearchManyMatchesTest.ran). */
+  private def ran(store: PostgresStore,sql: String,args: List[Sql.Param],generic: Boolean): String = store.db.transaction { c =>
+    SemanticLeg.configure(c,SemanticLegBudget.production)
+    if(!generic) Sql.one(c,"EXPLAIN (ANALYZE,FORMAT JSON) "+sql,args*)(_.getString(1)).get else {
+      val parts=sql.split("\\?",-1)
+      assertEquals(parts.size-1,args.size,"one bound value a parameter")
+      def constant(value: Sql.Param): String = value match { case text: String => "'"+text.replace("'","''")+"'"; case id: UUID => s"'$id'"; case other => other.toString }
+      Sql.exec(c,"PREPARE text_vector_test_leg AS "+parts.head+parts.tail.zipWithIndex.map((part,index) => s"$$${index+1}$part").mkString)
+      try {
+        Sql.exec(c,"SET LOCAL plan_cache_mode = force_generic_plan")
+        Sql.one(c,s"EXPLAIN (ANALYZE,FORMAT JSON) EXECUTE text_vector_test_leg(${args.map(constant).mkString(",")})")(_.getString(1)).get
+      } finally Sql.exec(c,"DEALLOCATE text_vector_test_leg")
+    }
+  }
+  private def kind(node: io.circe.Json): String = node.hcursor.get[String]("Node Type").toOption.getOrElse("")
+  private def inputs(node: io.circe.Json): List[io.circe.Json] = node.hcursor.downField("Plans").values.toList.flatten
+  private def below(node: io.circe.Json): List[io.circe.Json] = node :: inputs(node).flatMap(below)
+  /** SV.R10's ordered plan of the leg that is the relation `relation` of an executed plan: under the leg's limit a
+    * nested loop and no sort; the loop's outer side the scan of the space's vector index, an entry a row; its inner
+    * side the entry's pieces, sorted inside the loop, once for each entry that the scan gave. Returns the entries
+    * that the scan gave. */
+  private def ordered(plan: String,relation: String,space: StoredVector.Text,clue: String): Long = {
+    val made=RankedSearches.nodes(plan).find(_.hcursor.get[String]("Subplan Name").toOption.contains(s"CTE $relation")).getOrElse(fail(s"$clue: no relation $relation in the plan\n$plan"))
+    // The leg is the relation itself, or the relation under a limit that it joins (the hybrid mode's word lists):
+    // the first limit from the relation down, outside the plans of the predicates' subqueries.
+    def limited(node: io.circe.Json): Option[io.circe.Json] =
+      if(kind(node)=="Limit") Some(node) else inputs(node).filterNot(_.hcursor.get[String]("Parent Relationship").toOption.exists(Set("InitPlan","SubPlan"))).flatMap(limited).headOption
+    val root=limited(made).getOrElse(fail(s"$clue: no limit in the relation\n$plan"))
+    val loop=inputs(root) match { case List(one) => one; case other => fail(s"$clue: the limit has ${other.size} inputs\n$plan") }
+    assertEquals(kind(loop),"Nested Loop",s"$clue: no sort stands between the limit and the loop\n$plan")
+    val (outer,inner)=inputs(loop).filterNot(_.hcursor.get[String]("Parent Relationship").toOption.exists(Set("InitPlan","SubPlan"))) match { case List(first,second) => (first,second); case other => fail(s"$clue: the loop has ${other.size} sides\n$plan") }
+    assertEquals((kind(outer),outer.hcursor.get[String]("Index Name").toOption,outer.hcursor.get[String]("Relation Name").toOption),("Index Scan",Some(space.index),Some(space.vectors)),s"$clue\n$plan")
+    assert(below(inner).exists(node => kind(node)=="Sort"),s"$clue: an entry's pieces are sorted inside the loop\n$plan")
+    val entries=RankedSearches.returned(outer)
+    assertEquals(below(inner).filter(node => kind(node)=="Sort").map(_.hcursor.get[Double]("Actual Loops").toOption.map(math.round)),List(Some(entries)),s"$clue: the pieces of each entry are sorted once\n$plan")
+    entries
+  }
+
   test("N7: the searches of a space of the form piece send the statements of the release before the unit: the legs of Search and of an Archive operand through the index and exactly, the counts, the hybrid legs, the oracle, and the settings of a scan") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
     // Twice a batch of the index's scan of pieces that the reader may not read, nearest to the query: a first pass
     // that ends after one batch (SemanticLegBudgetTest's fixture) is short, so the count and the second pass follow.
@@ -78,5 +159,221 @@ final class TextVectorSearchTest extends munit.FunSuite {
       assertEquals(browse("project:main needle").rows.size,2)
     }
     assertEquals(vectorStatements(recorded.taken()),PieceSearchStatements.sent)
+  }}
+
+  test("N2, SV.R10: the rows of a leg through the index are of the sessions that the reader's search reaches and of no other: more pieces than a window holds of another owner, nearer to the query and one of them of the reader's own text, leave the reader's one piece the leg's one row; a filter and a scope each leave out a session of the reader's own with that text") { text { (store,space) =>
+    val shared="a text that two owners and three sessions have"
+    val foreign=publish(store,"c","hidden",(shared -> vector(0.001,0.0)) :: spread("hidden",SearchPolicy.candidatesPerLeg+100,0.002,0.2))
+    val kept=publish(store,"a","kept",List(shared -> vector(0.3,0.0)))
+    val left=publish(store,"a","left",List(shared -> vector(0.3,1.0)))
+    store.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    assertEquals(store.textVectors.count(_._2==StoredVector.key(shared)),2,"a vector of the text for each of its owners")
+    val own=(pieces(store,kept)++pieces(store,left)).toSet
+    assertEquals(own.size,2)
+    assertEquals(window(store,"a",semantic,east,None).toSet,own)
+    assertEquals(window(store,"a",meaning(SearchMode.Semantic,none.copy(project=Some("kept"))),east,None),pieces(store,kept))
+    assertEquals(window(store,"a",semantic,east,Some(List(left).mkString("{",",","}"))),pieces(store,left))
+    assertEquals(window(store,"a",meaning(SearchMode.Hybrid,none),east,None).toSet,own,"the hybrid leg")
+    // The page of the same statement: the count of the leg's rows beside the count of its sessions.
+    val built=leg(store,"a",meaning(SearchMode.Semantic,none.copy(project=Some("kept"))),east,None)
+    val page=store.search.pageStatement(built,semantic)
+    assertEquals(store.db.transaction { c => SemanticLeg.configure(c,SemanticLegBudget.production); Sql.rows(c,page.sql,page.args*)(r => (r.getInt("total"),r.getLong("ann_rows"),r.getObject("session_id",classOf[UUID]))) },List((1,1L,kept)))
+    val found=store.search.search("a",semantic,Some(east))
+    assertEquals((found.hits.map(_.session.id).toSet,found.total),(Set(kept,left),2))
+    assertEquals(store.search.search("c",semantic,Some(east)).hits.map(_.session.id),List(foreign))
+  }}
+
+  /** Two sessions of owner a with one text, published under the fixture's space, of the form `first`: the one that
+    * will wait with the vector nearest to the query, the other with a farther one. Then the store as the process
+    * under another space of the same dimensions has it, that space registered in the form `second`: there the one is
+    * embedded again, with the farther vector, and the other waits, its job failed. `run` is given the first store,
+    * the second, the embedded session and the waiting one. */
+  private def changed(first: SpaceForm,second: SpaceForm)(run: (PostgresStore,PostgresStore,UUID,UUID) => Unit): Unit = PostgresAdapter.database(Fixtures.config(),first) { store =>
+    import EmbeddingSpaceSearchCases.{far,near,unmatched}
+    def same(): UUID = store.postgres.ingest("a",WindowReuseFixtures.request(List(WindowReuseFixtures.message("m0",0,"one text in two sessions of two spaces")))).sessionId
+    def claims(process: PostgresStore): Iterator[Claim] = Iterator.continually(process.postgres.claim(Set(process.config.profile),ClaimScope.Owner("a"),300)).takeWhile(_.nonEmpty).flatten
+    def publish(process: PostgresStore,taken: Claim,accepted: List[Double]): Unit =
+      assert(process.postgres.publish(taken,Fragments.split(taken.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId=taken.sessionId),accepted))))
+    val (embedded,waiting)=(same(),same())
+    claims(store).foreach(taken => publish(store,taken,if(taken.sessionId==waiting) near else far))
+    val next=store.under(EmbeddingSpaceCases.space(store.config,"space-2"),second)
+    assertEquals((store.form,next.form),(first,second))
+    claims(next).foreach(taken => if(taken.sessionId==embedded) publish(next,taken,far) else next.postgres.fail(taken,unmatched,IndexingStage.Annotation))
+    assertEquals(next.search.embeddingProgress("a"),EmbeddingProgress(1,0,1))
+    run(store,next,embedded,waiting)
+  }
+  /** What no leg, ranking, count or total of the store's configured space holds: the waiting session's piece. */
+  private def embeddedAlone(store: PostgresStore,embedded: UUID,waiting: UUID,clue: String): Unit = {
+    import EmbeddingSpaceSearchCases.near
+    val own=store.db.transaction(c => Sql.rows(c,"SELECT s.id FROM ch_search_chunks s JOIN ch_index_profiles p ON p.profile=s.profile WHERE s.session_id=? AND p.embedding_space=?",embedded,EmbeddingSpaceDescriptor.from(store.config.embedding).id)(_.getObject(1,classOf[UUID])))
+    assertEquals(own.size,1,clue)
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+      assertEquals(window(store,"a",meaning(mode,none),near,None),own,s"$clue: the leg through the index, $mode")
+      List(SessionScope.none,SessionScope(List(embedded,waiting),Nil)).foreach { scope =>
+        val found=store.search.search("a",meaning(mode,none),scope,Some(near),ReadBudget.unrestricted)
+        assertEquals((found.hits.map(_.session.id),found.total,found.hits.map(_.chunks.map(_.id))),(List(embedded),1,List(own)),s"$clue: $mode $scope")
+      }
+    }
+    assertEquals(store.search.searchLegacy("a",semantic,Some(near)).hits.map(_.session.id),List(embedded),s"$clue: the oracle")
+    val page=browse(store.archiveIndex,"mode:semantic anything",near)
+    assertEquals((page.rows.map(_.head.id),page.total),(List(embedded),1L),s"$clue: an Archive operand")
+    assertEquals(operandRows(store,operand(store,"mode:semantic anything",near)).map(_._1),own,s"$clue: the operand's leg")
+  }
+  /** A reference of each search row of `session` in the reference table of `space`, under the key of the row's text
+    * and its owner a, whose vector the space has: what only the test of a row's profile keeps out of a leg. */
+  private def referredFrom(store: PostgresStore,space: StoredVector.Text,session: UUID): Unit = store.db.transaction { c =>
+    assertEquals(Sql.exec(c,s"INSERT INTO ${space.pieces}(chunk,owner,text_key) SELECT s.id,'a',sha256(convert_to(ch.value->>'text','UTF8')) FROM ch_search_chunks s JOIN ch_chunks ch ON ch.id=s.id WHERE s.session_id=? AND NOT EXISTS(SELECT 1 FROM ${space.pieces} r WHERE r.chunk=s.id)",session),1)
+  }
+  private def textSpace(store: PostgresStore): StoredVector.Text = PostgresAdapter.stored(store.db,store.config) match { case space: StoredVector.Text => space; case other => fail(s"the configured space is $other") }
+
+  test("N1, SV.R14: between two spaces of the form text, a waiting session's piece of a text that an embedded session also has, nearer to the query, is in no window, ranking, count or total; nor is it once its search row has a reference to the text's vector in the configured space's own table") { changed(SpaceForm.Text,SpaceForm.Text) { (first,second,embedded,waiting) =>
+    embeddedAlone(second,embedded,waiting,"both spaces of the form text")
+    // The same key is in both spaces' tables, each with the vector of its own space.
+    val key=StoredVector.key("one text in two sessions of two spaces")
+    assertEquals((first.textVectors,second.textVectors),(Set(("a",key)),Set(("a",key))))
+    referredFrom(second,textSpace(second),waiting)
+    embeddedAlone(second,embedded,waiting,"the waiting session's row referred from the configured space's table")
+    first.breaking()
+  }}
+
+  test("N1, SV.R14: with the configured space of the form text and a waiting session of a space of the form piece, and the reverse, the waiting session's piece is in no window, ranking, count or total") {
+    changed(SpaceForm.Piece,SpaceForm.Text) { (first,second,embedded,waiting) =>
+      embeddedAlone(second,embedded,waiting,"a waiting session of a space of the form piece")
+      referredFrom(second,textSpace(second),waiting)
+      embeddedAlone(second,embedded,waiting,"its row, which holds a vector, referred from the configured space's table")
+      first.breaking()
+    }
+    changed(SpaceForm.Text,SpaceForm.Piece) { (_,second,embedded,waiting) => embeddedAlone(second,embedded,waiting,"a waiting session of a space of the form text, the configured one of the form piece") }
+  }
+
+  test("N3, SV.R10: a staged piece, which has a reference and no search row, is in no window, whatever its vector") { text { (store,space) =>
+    val served=publish(store,"a","served",List("a served text" -> vector(0.5,0.0)))
+    // A publication of the same owner stopped between its pieces and its search rows: its vectors are the nearest.
+    store.postgres.ingest("a",ProblemPublicationFixtures.request(List("a staged text","another staged text")))
+    val claim=ArchiveStateFixtures.claim(store,"a")
+    val built=ProblemPublicationFixtures.oneProblem(claim)
+    val rows=ProblemsPublication.rows(new ProblemsPublication(built.chunks.map(_.copy(vector=east)),built.passages,built.spans,built.links,built.context))
+    store.failing(StoreFault(StoreOperation.SearchEntries(0),StorageFailureClass.DeadlineExceeded,FaultEffect.Refused,1))
+    intercept[StorageFailure](store.postgres.publishProblems(claim,rows))
+    val staged=store.staged(claim.jobId).getOrElse(fail("the stopped publication staged nothing"))
+    val (references,searchRows)=store.db.transaction(c => Sql.one(c,s"SELECT (SELECT count(*) FROM ${space.pieces} r JOIN ch_chunks ch ON ch.id=r.chunk WHERE ch.generation=?),(SELECT count(*) FROM ch_search_chunks WHERE generation=?)",staged,staged)(r => (r.getInt(1),r.getInt(2))).get)
+    assertEquals((references,searchRows),(2,0))
+    assertEquals(store.textVectors.size,3)
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+      assertEquals(window(store,"a",meaning(mode,none),east,None),pieces(store,served),mode.toString)
+      val found=store.search.search("a",meaning(mode,none),Some(east))
+      assertEquals((found.hits.map(_.session.id),found.total),(List(served),1),mode.toString)
+    }
+    assertEquals(browse(store.archiveIndex,"mode:semantic anything",east).rows.map(_.head.id),List(served))
+  }}
+
+  test("N8, SV.R10: the window of a query at a text that 330 pieces of one owner have, among 100 pieces of other texts, holds all 430") { text { (store,space) =>
+    val repeated=List.fill(330)("a text of 330 pieces" -> east)
+    val sessions=List(publish(store,"a","repeated",repeated.take(165)),publish(store,"a","repeated",repeated.drop(165)),publish(store,"a","others",spread("other",100,0.05,1.2)))
+    store.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    assertEquals(store.textVectors.size,101,"one vector for the repeated text")
+    val all=sessions.flatMap(pieces(store,_))
+    assertEquals(all.size,430)
+    val held=window(store,"a",semantic,east,None)
+    assertEquals((held.size,held.toSet),(430,all.toSet))
+    val found=store.search.search("a",semantic,Some(east))
+    assertEquals((found.hits.map(_.session.id).toSet,found.total),(sessions.toSet,3))
+  }}
+
+  test("SV.R10: a text with 1,200 visible pieces nearest to the query fills the window with its first 1,000 in the order of exact ties, session, place and id, whatever the order in which they were stored, and no piece of the next text is in it") { text { (store,space) =>
+    val each=400
+    // Three sessions of one text, their publications made in the descending order of the sessions' ids.
+    val ingested=List.fill(3)(store.postgres.ingest("a",Fixtures.snapshot()).sessionId)
+    val claims=List.fill(3)(store.postgres.claim(Set(store.config.profile),ClaimScope.Owner("a"),300).get)
+    assertEquals(claims.map(_.sessionId).toSet,ingested.toSet)
+    claims.sortBy(_.sessionId.toString).reverse.foreach { claim =>
+      store.storePublication(claim,List.tabulate(each)(index => IndexedChunk(Chunk(UUID.randomUUID(),claim.sessionId,"a text of 1,200 pieces","synthetic",Nil,Nil,0.0),east)))
+    }
+    val next=publish(store,"a","next",spread("next",50,0.1,0.4))
+    store.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    val ordered=ingested.sortBy(_.toString).flatMap(pieces(store,_))
+    assertEquals(ordered.size,3*each)
+    val held=window(store,"a",semantic,east,None)
+    assertEquals(held.size,SearchPolicy.candidatesPerLeg)
+    assertEquals(held,ordered.take(SearchPolicy.candidatesPerLeg),"the first 1,000 of the text's pieces, in the order of exact ties")
+    val found=store.search.search("a",semantic,Some(east))
+    assertEquals((found.hits.map(_.session.id).toSet,found.total),(ingested.toSet,3),"the next text's session is in no window")
+    assert(!found.hits.map(_.session.id).contains(next))
+    // The Archive's operand has the same window.
+    assertEquals(operandRows(store,operand(store,"mode:semantic anything",east)).map(_._1).toSet,ordered.take(SearchPolicy.candidatesPerLeg).toSet)
+  }}
+
+  test("SV.R12: a visible search row whose reference was removed makes a leg over fewer than 1,000 visible pieces short, and the search is refused unavailable, through Search in both modes and through an Archive operand; with the reference back it is answered") { text { (store,space) =>
+    val session=publish(store,"a","main",spread("main",6,0.1,0.5))
+    val victim=pieces(store,session).head
+    val (owner,key)=store.db.transaction(c => Sql.one(c,s"DELETE FROM ${space.pieces} WHERE chunk=? RETURNING owner,encode(text_key,'hex')",victim)(r => (r.getString(1),r.getString(2))).get)
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => unavailable(store.search.search("a",meaning(mode,none),Some(east)),mode.toString))
+    unavailable(browse(store.archiveIndex,"mode:semantic anything",east),"an Archive operand")
+    assertEquals(store.search.search("a",SearchQuery("",SearchMode.Lexical,none,100,0),None).total,1,"the lexical mode reads no vector")
+    store.db.transaction(c => Sql.exec(c,s"INSERT INTO ${space.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",victim,owner,key))
+    assertEquals(store.search.search("a",semantic,Some(east)).total,1)
+    assertEquals(browse(store.archiveIndex,"mode:semantic anything",east).total,1L)
+  }}
+
+  test("SV.R10: the plan of a leg through the index of a space of the form text is the ordered one, for Search in both modes and for an Archive operand, planned for the bound values and as a generic plan: under the limit a nested loop over the scan of the space's vector index, an entry's pieces sorted inside the loop, no sort above the limit; an Archive operand's set of sessions is made once a statement") { text { (store,space) =>
+    // Two owners' texts in the one index, the reader's own in two sessions; a third of the reader's pieces repeat a text.
+    publish(store,"c","hidden",spread("hidden",800,0.01,1.0))
+    publish(store,"a","main",spread("main",600,0.02,1.1))
+    publish(store,"a","main",spread("main",300,0.02,1.1)++spread("more",300,0.03,1.2))
+    // The fixture's statistics are those of its rows before a statement is explained.
+    store.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    val filtered=none.copy(project=Some("main"))
+    List(false,true).foreach { generic =>
+      List(meaning(SearchMode.Semantic,none),meaning(SearchMode.Semantic,filtered),SearchQuery("needle",SearchMode.Hybrid,none,100,0)).foreach { q =>
+        val built=leg(store,"a",q,east,None)
+        val entries=ordered(ran(store,built.sql+" SELECT count(*) FROM ann",built.args,generic),"ann",space,s"$q, generic $generic")
+        assert(entries>1,s"$q, generic $generic: $entries entries")
+      }
+      val archive=operand(store,"project:main mode:semantic anything",east)
+      val plan=ran(store,archive.text,archive.args,generic)
+      val entries=ordered(plan,"a0",space,s"an Archive operand, generic $generic")
+      assert(entries>1,s"an Archive operand, generic $generic: $entries entries")
+      // The sessions that the operand's rows are tested against: read from the corpus once, however many entries.
+      val relation=RankedSearches.nodes(plan).find(_.hcursor.get[String]("Subplan Name").toOption.contains("CTE a0")).get
+      val sets=below(relation).filter(node => node.hcursor.get[String]("CTE Name").toOption.contains("corpus"))
+      assertEquals(sets.map(_.hcursor.get[Double]("Actual Loops").toOption),List(Some(1.0)),s"generic $generic\n$plan")
+    }
+  }}
+
+  test("SV.R13, SV.R15: a search of a space of the form text sets the scan as one of a space of the form piece does, and a query's vector that is refused sends no statement of a leg") { text { (store,space) =>
+    publish(store,"a","main",spread("main",5,0.1,0.5))
+    val recorded=new RecordedStatements
+    Using.resource(Database.withFactory(store.config,IndexProfileCatalog.current(store.config),recorded)) { db =>
+      val archive=new PostgresArchive(db,store.config)
+      val search=new PostgresSearch(db,archive,store.config,SemanticLegBudget(1,50,10000,64,5000),LexicalRanking.production)
+      recorded.taken()
+      assertEquals(search.search("a",semantic,Some(east)).total,1)
+      val sent=vectorStatements(recorded.taken())
+      assertEquals(sent.filter(_.contains("hnsw.")),PieceSearchStatements.sent.filter(_.contains("hnsw.")))
+      assert(sent.exists(_.contains(space.vectors)),sent.toString)
+      List(List(1.0,0.0),List(0.0,0.0,0.0),List(Double.NaN,0.0,0.0),List(1e39,0.0,0.0)).foreach { refused =>
+        assertEquals(intercept[DomainError](search.search("a",semantic,Some(refused))).code,"invalid",refused.toString)
+        assertEquals(vectorStatements(recorded.taken()).filter(statement => statement.contains(space.vectors) || statement.contains("ch_search_chunks")),Nil,refused.toString)
+      }
+    }
+  }}
+
+  test("SV.R10, SV.R15: an Archive operand's distance is the cosine distance between the stored 2-byte vector and the query's vector as the server converts it, through the index and in the exact pass, and its sessions are ranked by it") { text { (store,space) =>
+    // Stored vectors that a 2-byte float holds exactly, each in a session of its own; a query that the rounding moves.
+    val stored=List(List(1.0,0.0,0.0),List(0.5,0.5,0.0),List(0.0,1.0,0.0),List(0.0,0.0,1.0))
+    val sessions=stored.zipWithIndex.map((accepted,index) => publish(store,"a","main",List(s"a text of its own $index" -> accepted)))
+    val asked=List(100000.0,33333.0,0.0)
+    val converted=space.query(asked).toList.map(_.toDouble)
+    def distance(of: List[Double]): Double = 1.0-of.zip(converted).map(_*_).sum/math.sqrt(of.map(v => v*v).sum*converted.map(v => v*v).sum)
+    val expected=sessions.zip(stored).map((session,accepted) => pieces(store,session).head -> distance(accepted)).sortBy(_._2)
+    val rows=operandRows(store,operand(store,"mode:semantic anything",asked))
+    assertEquals(rows.map(_._1),expected.map(_._1))
+    rows.zip(expected).foreach { case ((piece,found),(_,wanted)) => assert(math.abs(found-wanted)<1e-6,s"$piece: $found, not $wanted") }
+    // Ranked by relevance, the page has the sessions nearest first.
+    val query=ArchiveQuery("mode:semantic anything",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true); val parsed=ArchiveExpression.parse(query.expression)
+    assertEquals(store.archiveIndex.browse("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,asked))).rows.map(_.head.id),expected.map((piece,_) => sessions(sessions.indexWhere(session => pieces(store,session).contains(piece)))))
+    // The exact pass of a leg that came back short has the same distances: a budget whose first pass is one entry.
+    val exact=new PostgresArchiveIndex(store.db,store.postgres,store.config,SemanticLegBudget(1,50,10000,64,5000))
+    assertEquals(exact.browse("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,asked))).rows.map(_.head.id).toSet,sessions.toSet)
   }}
 }

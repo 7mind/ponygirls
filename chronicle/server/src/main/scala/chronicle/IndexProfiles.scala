@@ -106,7 +106,11 @@ object IndexProfiles {
         AND j.session_id=s.id AND j.revision=s.revision AND j.profile=t.profile AND j.state IN('Queued','Running')) underway ON true
       WHERE ${archive.indexVisible}""",space,space,space,space,deployment.profile,reader,reader,reader)(r => Visible(r.getBoolean(1),EmbeddingProgress(r.getLong(2),r.getLong(3),r.getLong(4)))).get
   }
-  def semantic(c: Connection,reader: String,archive: PostgresArchive,deployment: IndexProfile,materialization: ReadMaterialization=ReadMaterialization.unrestricted): Unit = {
+  /** What a semantic leg needs of the reader and of what the index shows it, checked; and the stored form of the
+    * vectors of the configured embedding space, read from the space's row by the statement that verifies its
+    * descriptor (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A1): the leg's statements
+    * are built by it. */
+  def semantic(c: Connection,reader: String,archive: PostgresArchive,deployment: IndexProfile,materialization: ReadMaterialization=ReadMaterialization.unrestricted): StoredVector = {
     val embedding=deployment.embedding
     // A reader may search someone else's eligible index without having an eligible indexing target of their own.
     val ownIndexing=Sql.one(c,s"SELECT ${archive.ownerIndexingAllowed("u.id")} FROM ch_users u WHERE u.id=? AND u.enabled",reader)(_.getBoolean(1))
@@ -117,10 +121,11 @@ object IndexProfiles {
       OwnerTargets.read(c,reader,false)
     }
     verifiedSpace(embedding.id,embedding.json)
-    Check(Sql.one(c,"SELECT 1 FROM ch_embedding_spaces WHERE id=? AND descriptor=?::jsonb",embedding.id,embedding.json.noSpaces)(_=>true).contains(true),"unavailable","configured embedding space descriptor is unavailable")
+    val stored=StoredVector.ofDescribed(c,embedding.id,embedding.json.noSpaces).getOrElse(throw DomainError("unavailable","configured embedding space descriptor is unavailable"))
     val shown=visible(c,reader,archive,deployment)
     Check(!shown.unknown,"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
     Check(shown.progress.pending==0,"embedding-change",Application.embeddingChange(shown.progress.embedded,shown.progress.pending))
+    stored
   }
   /** OFFSET 0 keeps this a per-row filter: pulled up into a join, an underestimated number of profiles on the configured
     * space can make a full chunk scan the repeated inner side of a nested loop. */

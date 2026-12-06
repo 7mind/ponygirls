@@ -37,6 +37,9 @@ private[chronicle] final class RankedSearches(config: Config) extends AutoClosea
   /** Every search with a text runs the statement for many matches, which ranks every piece of any fixture; were its
     * count of the matching pieces not to decide, a session would be ranked by its first matching piece alone. */
   val always: PostgresSearch = index(LexicalRanking(Int.MaxValue,1,-1,RankedSearches.wide))
+  /** The stored form of the vectors of the configured space, by which the statement of `q` is built where its mode
+    * ranks by meaning; none in lexical mode, whose statements read no vector. */
+  def stored(q: SearchQuery): Option[StoredVector] = Option.when(q.mode!=SearchMode.Lexical)(PostgresAdapter.stored(db,config))
   /** `search`'s answer and what it sent of statements that read the word lists: the count that chooses the statement,
     * then the page statement of each pass. */
   def sent[A](search: => A): (A,List[String]) = { recorded.taken(); val result=search; (result,recorded.taken().filter(_.contains("ch_search_words"))) }
@@ -60,7 +63,7 @@ private[chronicle] final class RankedSearches(config: Config) extends AutoClosea
     val ranksText=q.query.nonEmpty && q.mode!=SearchMode.Semantic
     if(unindexable) {
       Check(q.mode==SearchMode.Lexical && scope.isEmpty,"test","today's page statement is run here for a lexical search without a scope")
-      munit.Assertions.assertEquals(many.map(shown),Right(answered(product.pageStatement(product.statement(reader,q,None),q))),clue)
+      munit.Assertions.assertEquals(many.map(shown),Right(answered(product.pageStatement(product.statement(reader,q,None,None),q))),clue)
     } else {
       val (today,todaySent)=sent(outcome(product.search(reader,q,scope,vector,ReadBudget.unrestricted)))
       munit.Assertions.assertEquals(many,today,clue)
@@ -99,7 +102,7 @@ private[chronicle] final class RankedSearches(config: Config) extends AutoClosea
       val ann=s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearest) near JOIN ch_search_words list ON list.id=near.id)"
       val chosen=picked(IndexProfiles.compatibleSql("ch.profile")+" AND ",List(space))
       val leg=s",${chosen.sql},lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT p.id,p.generation,p.session_id,p.revision,p.ordinal,list.words FROM picked p JOIN ch_search_words list ON list.id=p.id ORDER BY ts_rank_cd(list.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("p.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)"
-      SearchStatement(s"WITH $ann$leg,"+CandidateSql.rerankCtes(RetrievalMode.Hybrid,"session_id",SearchPolicy.tieBreak),
+      SearchStatement(s"WITH $ann$leg,"+CandidateSql.rerankCtes(RetrievalMode.Hybrid,"session_id","vector",SearchPolicy.tieBreak),
         (List[Sql.Param](space)++acl++ids++List(queryVector))++chosen.args++List[Sql.Param](text)++List[Sql.Param](text,text,queryVector),ann=true)
     }
   }
@@ -117,7 +120,7 @@ private[chronicle] final class RankedSearches(config: Config) extends AutoClosea
       val before=answered(product.pageStatement(manyBefore(reader,q,vector,literal,LexicalRanking(ranked,session,-1,RankedSearches.wide)),q))
       val results=windows.map { window =>
         val two=index(LexicalRanking(ranked,session,-1,window))
-        munit.Assertions.assertEquals(answered(two.pageStatement(two.statement(reader,q,vector,LegPass.Index,literal,true),q)),before,said(window))
+        munit.Assertions.assertEquals(answered(two.pageStatement(two.statement(reader,q,vector,stored(q),LegPass.Index,literal,true),q)),before,said(window))
         val (result,sent)=this.sent(outcome(two.search(reader,q,scope,vector,ReadBudget.unrestricted)))
         munit.Assertions.assert(sent.exists(_.contains(RankedSearches.manyMatches)),s"${said(window)}: the statement for many matches was not sent")
         window -> result
@@ -393,8 +396,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     assert(picked<s.matching)
     List(lexical(word) -> None,hybrid(word) -> Some(east)).foreach { (q,vector) =>
       // Today's statement ranks every matching piece; the statement for many matches two a matching session.
-      assertEquals(ranked(index.pageStatement(index.statement("a",q,vector),q)),s.matching.toLong,q.mode.toString)
-      assertEquals(ranked(index.pageStatement(index.statement("a",q,vector,LegPass.Index,None,true),q)),picked.toLong,q.mode.toString)
+      assertEquals(ranked(index.pageStatement(index.statement("a",q,vector,searches.stored(q)),q)),s.matching.toLong,q.mode.toString)
+      assertEquals(ranked(index.pageStatement(index.statement("a",q,vector,searches.stored(q),LegPass.Index,None,true),q)),picked.toLong,q.mode.toString)
     }
   }}
 
@@ -415,7 +418,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       val nearest=s"SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}"
       val ann=s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearest) near JOIN ch_search_words list ON list.id=near.id)"
       val leg=s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)"
-      SearchStatement(s"WITH $ann$leg,"+CandidateSql.rerankCtes(RetrievalMode.Hybrid,"session_id",SearchPolicy.tieBreak),
+      SearchStatement(s"WITH $ann$leg,"+CandidateSql.rerankCtes(RetrievalMode.Hybrid,"session_id","vector",SearchPolicy.tieBreak),
         (List[Sql.Param](space)++acl++ids++List(queryVector))++(List[Sql.Param](space,text)++acl++ids++List(text))++List[Sql.Param](text,text,queryVector),ann=true)
     }
   }
@@ -439,7 +442,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       (lexical("fifth",unfiltered.copy(project=Some("none"))),None,None),(lexical("fifth"),None,Some(scope)),(hybrid("fifth"),Some(east),Some(scope)))
     searched.foreach { (q,vector,within) =>
       val pass=if(q.mode==SearchMode.Hybrid && within.isDefined) LegPass.Exact else LegPass.Index
-      val built=index.statement("a",q,vector,pass,within)
+      val built=index.statement("a",q,vector,searches.stored(q),pass,within)
       // The pass through the vector index is the one kept from before; the exact pass of a scope is compared as built.
       if(pass==LegPass.Index) assertEquals(built,before(store,"a",q,vector,within),s"$q $within")
       val (result,sent)=searches.sent(index.search("a",q,within.fold(SessionScope.none)(_ => SessionScope(List(s.inner,s.tied),Nil)),vector,ReadBudget.unrestricted))
@@ -448,7 +451,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     }
     // Above it: the count, then the statement for many matches.
     val (_,above)=searches.sent(index.search("a",lexical(word),None))
-    assertEquals(above,List(index.bound(lexical(word)).sql,index.pageStatement(index.statement("a",lexical(word),None,LegPass.Index,None,true),lexical(word)).sql))
+    assertEquals(above,List(index.bound(lexical(word)).sql,index.pageStatement(index.statement("a",lexical(word),None,None,LegPass.Index,None,true),lexical(word)).sql))
     // The empty query and semantic mode count nothing and send what they sent.
     val (_,browse)=searches.sent(index.search("a",lexical(""),None))
     assertEquals(browse,Nil)
@@ -474,7 +477,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       val (result,sent)=searches.sent(index.search("a",q,Some(east)))
       assertEquals(sent.size,3,s"$ranking\n${sent.mkString("\n")}")
       assertEquals(sent.head,index.bound(q).sql)
-      assertEquals(sent.tail,List(LegPass.Index,LegPass.Exact).map(pass => index.pageStatement(index.statement("a",q,Some(east),pass,None,many),q).sql),ranking.toString)
+      assertEquals(sent.tail,List(LegPass.Index,LegPass.Exact).map(pass => index.pageStatement(index.statement("a",q,Some(east),searches.stored(q),pass,None,many),q).sql),ranking.toString)
       assertEquals(sent.tail.map(_.contains(RankedSearches.manyMatches)),List(many,many))
       // The session's pieces are all among the nearest, where the rerank credits each for its own list: what the leg
       // takes does not show in the answer here, only in what was sent.
@@ -541,7 +544,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       val q=lexical(typed)
       // Ten lists hold both words, two pieces hold the phrase: the statement for many matches, which ranks both.
       val (result,sent)=searches.sent(index.search("a",q,None))
-      assertEquals(sent,List(index.bound(q).sql,index.pageStatement(index.statement("a",q,None,LegPass.Index,None,true),q).sql),typed)
+      assertEquals(sent,List(index.bound(q).sql,index.pageStatement(index.statement("a",q,None,None,LegPass.Index,None,true),q).sql),typed)
       assertEquals(result,searches.product.search("a",q,None),typed)
       assertEquals((pieces(result),result.total),(Map(adjacent -> "a copper bridge twice, the copper bridge"),1),typed)
       // The count through the index of the lists, as on an archive of size: no list is read to compare a place.
@@ -578,8 +581,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       assertEquals(scans.map(RankedSearches.returned),scans.map(_ => 0L),typed)
       assertEquals(scans.flatMap(_.hcursor.get[Double]("Actual Loops").toOption),scans.map(_ => 0.0),typed)
       val (result,sent)=searches.sent(index.search("a",q,None))
-      assertEquals(sent,List(bound.sql,index.pageStatement(index.statement("a",q,None,LegPass.Index,None,true),q).sql),typed)
-      assertEquals(searches.shown(result),searches.answered(index.pageStatement(index.statement("a",q,None),q)),typed)
+      assertEquals(sent,List(bound.sql,index.pageStatement(index.statement("a",q,None,None,LegPass.Index,None,true),q).sql),typed)
+      assertEquals(searches.shown(result),searches.answered(index.pageStatement(index.statement("a",q,None,None),q)),typed)
       assertEquals(result.hits.map(_.session.id).toSet,found,typed)
       searches.same("a",q,unindexable=true)
     }
@@ -715,7 +718,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     } finally Sql.exec(c,"DEALLOCATE ch_test_many")
   }
   /** The page statement for many matches of a search without a scope, in the pass through the vector index. */
-  private def many(index: PostgresSearch,reader: String,q: SearchQuery): SearchStatement = index.pageStatement(index.statement(reader,q,Option.when(q.mode==SearchMode.Hybrid)(east),LegPass.Index,None,true),q)
+  private def many(index: PostgresSearch,reader: String,q: SearchQuery,stored: Option[StoredVector]): SearchStatement = index.pageStatement(index.statement(reader,q,Option.when(q.mode==SearchMode.Hybrid)(east),stored,LegPass.Index,None,true),q)
   /** What `ts_rank_cd` gives a piece that holds the word `count` times and nothing else of the text: a list holds
     * every word of its text twice (as written, and as a part), and each occurrence is a cover of the weight 0.1. */
   private def density(count: Int): Double = 2*count/10.0
@@ -835,8 +838,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     val result=index.search("a",lexical(word),None)
     assertEquals((pieces(result),result.total),(s.byTwo,2))
     for(q <- List(lexical(word),hybrid(word)); generic <- plans)
-      assertEquals(work(ran(store,many(index,"a",q),generic)),(Map("whole" -> 0L,"head" -> 2L,"picked" -> 0L),0L),s"${q.mode}, generic plan $generic")
-    assertEquals(searches.answered(many(index,"a",hybrid(word))),searches.answered(searches.product.pageStatement(searches.manyBefore("a",hybrid(word),Some(east),None,LexicalRanking(s.own-1,2,-1,RankedSearches.wide)),hybrid(word))))
+      assertEquals(work(ran(store,many(index,"a",q,searches.stored(q)),generic)),(Map("whole" -> 0L,"head" -> 2L,"picked" -> 0L),0L),s"${q.mode}, generic plan $generic")
+    assertEquals(searches.answered(many(index,"a",hybrid(word),searches.stored(hybrid(word)))),searches.answered(searches.product.pageStatement(searches.manyBefore("a",hybrid(word),Some(east),None,LexicalRanking(s.own-1,2,-1,RankedSearches.wide)),hybrid(word))))
   }}
 
   test("specified: no more rows of both kinds than a search ranks: every piece is ranked, the pieces are not counted, and a row of another generation is tested once") { database { (store,searches) =>
@@ -848,7 +851,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       val index=searches.index(LexicalRanking(ranked,2,-1,2))
       assertEquals(index.search("a",lexical(word),None),today,s"$ranked ranked whole")
       for(q <- List(lexical(word),hybrid(word)); generic <- plans)
-        assertEquals(work(ran(store,many(index,"a",q),generic)),(Map("whole" -> s.other.toLong,"head" -> 0L,"picked" -> 0L),0L),s"$ranked ranked whole, ${q.mode}, generic plan $generic")
+        assertEquals(work(ran(store,many(index,"a",q,searches.stored(q)),generic)),(Map("whole" -> s.other.toLong,"head" -> 0L,"picked" -> 0L),0L),s"$ranked ranked whole, ${q.mode}, generic plan $generic")
       assertEquals(index.search("a",hybrid(word),Some(east)),searches.product.search("a",hybrid(word),Some(east)),s"$ranked ranked whole")
     }
   }}
@@ -866,8 +869,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       // The count probes the segments for the 5 rows of another generation, once each; neither step, which take the
       // pieces from the counted ones, nor the ranking of every piece probes for a row again.
       for(q <- List(lexical(word),hybrid(word)); generic <- plans)
-        assertEquals(work(ran(store,many(index,"a",q),generic)),(Map("whole" -> s.other.toLong,"head" -> 0L,"picked" -> 0L),1L),s"$ranked ranked whole, ${q.mode}, generic plan $generic")
-      assertEquals(searches.answered(many(index,"a",hybrid(word))),searches.answered(searches.product.pageStatement(searches.manyBefore("a",hybrid(word),Some(east),None,LexicalRanking(ranked,2,-1,RankedSearches.wide)),hybrid(word))),s"$ranked ranked whole")
+        assertEquals(work(ran(store,many(index,"a",q,searches.stored(q)),generic)),(Map("whole" -> s.other.toLong,"head" -> 0L,"picked" -> 0L),1L),s"$ranked ranked whole, ${q.mode}, generic plan $generic")
+      assertEquals(searches.answered(many(index,"a",hybrid(word),searches.stored(hybrid(word)))),searches.answered(searches.product.pageStatement(searches.manyBefore("a",hybrid(word),Some(east),None,LexicalRanking(ranked,2,-1,RankedSearches.wide)),hybrid(word))),s"$ranked ranked whole")
     }
   }}
 
@@ -917,7 +920,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       val index=searches.index(LexicalRanking(ranked,2,-1,window))
       val clue=s"$ranked ranked whole, window $window, ${q.mode}, generic plan $generic"
       // As on an archive of size, where the lists are not read whole.
-      val nodes=RankedSearches.nodes(ran(store,many(index,"a",q),generic,"SET LOCAL enable_seqscan = off"))
+      val nodes=RankedSearches.nodes(ran(store,many(index,"a",q,searches.stored(q)),generic,"SET LOCAL enable_seqscan = off"))
       val asked=nodes.filter(_.hcursor.get[String]("Index Name").toOption.contains(Database.wordIndex))
       assertEquals(asked.map(node => (node.hcursor.get[String]("Node Type").toOption,node.hcursor.get[Double]("Actual Loops").toOption,RankedSearches.returned(node))),List((Some("Bitmap Index Scan"),Some(1.0),s.matching.toLong)),clue)
       // Every other read of the lists is of one list by its key: a picked piece's, or a nearest piece's in hybrid.
@@ -925,7 +928,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       assert(keyed.nonEmpty,clue)
       assertEquals(other.map(node => (node.hcursor.get[String]("Node Type").toOption,RankedSearches.returned(node))),List((Some("Bitmap Heap Scan"),s.matching.toLong)),clue)
       // Hybrid's profile test: the profiles of the configured space are selected once a statement, not once a row.
-      val profiles=RankedSearches.placed(ran(store,many(index,"a",q),generic)).collect { case ("matched",node) if node.hcursor.get[String]("Alias").toOption.contains("known") => node.hcursor.get[Double]("Actual Loops").toOption.get }
+      val profiles=RankedSearches.placed(ran(store,many(index,"a",q,searches.stored(q)),generic)).collect { case ("matched",node) if node.hcursor.get[String]("Alias").toOption.contains("known") => node.hcursor.get[Double]("Actual Loops").toOption.get }
       assertEquals(profiles,if(q.mode==SearchMode.Hybrid) List(1.0) else Nil,clue)
     }
   }}
@@ -940,7 +943,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     // By the own rows (no piece counted), and with the pieces counted (9 own rows, 19 pieces).
     for(ranked <- List(0,s.own,s.pieces-1); q <- List(lexical(word),hybrid(word)); generic <- plans) {
       val index=searches.index(LexicalRanking(ranked,2,-1,3))
-      val sorted=RankedSearches.numbered(ran(store,many(index,"a",q),generic))
+      val sorted=RankedSearches.numbered(ran(store,many(index,"a",q,searches.stored(q)),generic))
       assertEquals((sorted.get("head"),sorted.get("picked")),(Some(s.below.toLong),Some(s.first.toLong+s.beyond)),s"$ranked ranked whole, ${q.mode}, generic plan $generic")
       // No other relation of a lexical statement numbers anything; hybrid numbers its candidates for the two ranks.
       if(q.mode==SearchMode.Lexical) assertEquals(sorted.keySet,Set("head","picked"),s"$ranked ranked whole, generic plan $generic")
@@ -948,7 +951,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     val result=searches.index(LexicalRanking(0,2,-1,3)).search("a",lexical(word),None)
     assertEquals((pieces(result),result.total),(s.byTwo,4))
     // Every piece ranked: nothing is numbered.
-    val whole=RankedSearches.numbered(ran(store,many(searches.index(LexicalRanking(s.pieces,2,-1,3)),"a",lexical(word)),false))
+    val whole=RankedSearches.numbered(ran(store,many(searches.index(LexicalRanking(s.pieces,2,-1,3)),"a",lexical(word),None),false))
     assertEquals((whole.get("head"),whole.get("picked")),(Some(0L),Some(0L)))
   }}
 
@@ -958,14 +961,14 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     // the window on), and a count of the pieces that is made although the own rows decide (11 probes for it).
     for(q <- List(lexical(word),hybrid(word)); generic <- plans) {
       val index=searches.index(LexicalRanking(s.own-1,2,-1,3))
-      assertEquals(work(ran(store,many(index,"a",q),generic)),(Map("whole" -> 0L,"head" -> s.probedBelow.toLong,"picked" -> s.probedBeyond.toLong),0L),s"${q.mode}, generic plan $generic")
+      assertEquals(work(ran(store,many(index,"a",q,searches.stored(q)),generic)),(Map("whole" -> 0L,"head" -> s.probedBelow.toLong,"picked" -> s.probedBeyond.toLong),0L),s"${q.mode}, generic plan $generic")
     }
     val result=searches.index(LexicalRanking(s.own-1,2,-1,3)).search("a",lexical(word),None)
     assertEquals((pieces(result),result.total),(s.byTwo,4))
     // The window above every ordinal: the first step takes every row and tests the 11 of another generation, as the
     // statement before the two steps did.
     val index=searches.index(LexicalRanking(s.own-1,2,-1,RankedSearches.wide))
-    assertEquals(work(ran(store,many(index,"a",lexical(word)),false)),(Map("whole" -> 0L,"head" -> (s.matching-s.own).toLong,"picked" -> 0L),0L))
+    assertEquals(work(ran(store,many(index,"a",lexical(word),None),false)),(Map("whole" -> 0L,"head" -> (s.matching-s.own).toLong,"picked" -> 0L),0L))
     assertEquals(pieces(index.search("a",lexical(word),None)),s.byTwo)
   }}
 
@@ -983,7 +986,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     val memory=List("64 MB of" -> List("SET LOCAL work_mem = '64MB'","SET LOCAL hash_mem_multiplier = 2"),"the default" -> List("SET LOCAL work_mem = '4MB'","SET LOCAL hash_mem_multiplier = 2"))
     for((budget,settings) <- memory; ranked <- List(0,s.own,s.pieces,s.matching); window <- List(3,RankedSearches.wide); q <- List(lexical(word),hybrid(word)); generic <- plans) {
       val clue=s"$budget memory, $ranked ranked whole, window $window, ${q.mode}, generic plan $generic"
-      val nodes=RankedSearches.placed(ran(store,many(searches.index(LexicalRanking(ranked,2,-1,window)),"a",q),generic,settings*)).collect { case (relation,node) if steps(relation) => node }
+      val nodes=RankedSearches.placed(ran(store,many(searches.index(LexicalRanking(ranked,2,-1,window)),"a",q,searches.stored(q)),generic,settings*)).collect { case (relation,node) if steps(relation) => node }
       assertEquals(nodes.flatMap(_.hcursor.get[String]("Node Type").toOption).filter(kind => kind.contains("Join") || kind.contains("Nested Loop")),Nil,clue)
       // The second step's two sources ask for the session, each of a hashed set; nothing else is asked of a set.
       val asked=nodes.flatMap(_.hcursor.get[String]("Filter").toOption).flatMap(member.findAllMatchIn)
@@ -1001,7 +1004,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     val steps=Set("whole","many","head","unfinished","picked")
     for(window <- List(1,3); q <- List(lexical(word),hybrid(word)); generic <- plans) {
       val index=searches.index(LexicalRanking(0,100000,-1,window))
-      val returned=RankedSearches.placed(ran(store,many(index,"a",q),generic)).collect { case (relation,node) if steps(relation) => RankedSearches.returned(node) }
+      val returned=RankedSearches.placed(ran(store,many(index,"a",q,searches.stored(q)),generic)).collect { case (relation,node) if steps(relation) => RankedSearches.returned(node) }
       assert(returned.nonEmpty && returned.max<=bound,s"window $window, ${q.mode}, generic plan $generic: a node returned ${returned.max} rows, more than $bound")
     }
     // No session has that many pieces: each is ranked by all it has.
@@ -1041,7 +1044,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     // Meant to catch a statement that carries or reads the lists of the rows it sorts (12 of them), or of every
     // matching row (20): two pieces of each of the four sessions are picked.
     List(lexical(word) -> None,hybrid(word) -> Some(east)).foreach { (q,vector) =>
-      val plan=explained(store,"ANALYZE,VERBOSE",index.pageStatement(index.statement("a",q,vector,LegPass.Index,None,true),q))
+      val plan=explained(store,"ANALYZE,VERBOSE",index.pageStatement(index.statement("a",q,vector,searches.stored(q),LegPass.Index,None,true),q))
       val computing=RankedSearches.nodes(plan).filter(_.hcursor.get[List[String]]("Output").toOption.exists(_.exists(_.startsWith("ts_rank_cd("))))
       assert(computing.nonEmpty,plan)
       assertEquals(computing.map(RankedSearches.returned).sum,2L*s.byTwo.size,q.mode.toString)

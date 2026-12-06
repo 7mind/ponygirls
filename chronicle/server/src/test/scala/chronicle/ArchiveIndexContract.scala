@@ -725,6 +725,29 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(named("b","p-main"),List(ProducerSession(planted,"b",None)))
     List("","x"*257,"nul\u0000").foreach(id => assertEquals(intercept[DomainError](named("a",id)).code,"invalid"))
   }}
+
+  test("N21, SV.R15: an operand's vector with a component of 100,000 is answered as the unit vector of its direction is, and in a space of the form text so is one whose components are all far below the smallest 2-byte float: the session's nearest piece is its first evidence; a vector that is not finite or is all zero as 4-byte floats is refused invalid") { withStore { s =>
+    // The first piece along the first axis, the second along the second: the nearer to an operand's vector is the
+    // first witness of the session.
+    val id=publish(s,"a",source(List("a piece along the first axis","a piece along the second axis")),index => if(index==0) List(1.0,0.0,0.0) else List(0.0,1.0,0.0))
+    def first(vector: List[Double]): String = {
+      val q=card("mode:semantic needle"); val parsed=ArchiveExpression.parse(q.expression)
+      val found=s.archiveIndex.sourceSearch("a",q,parsed,parsed.textOperands.map(ArchiveVector(_,vector)),ReadBudget.unrestricted)
+      assertEquals(found.page.rows.map(_.head.id),List(id),vector.toString)
+      found.evidence.head.matches.head.span.messageId
+    }
+    assertEquals((first(List(100000.0,33333.0,0.0)),first(List(33333.0,100000.0,0.0))),("m0","m1"))
+    if(s.form==SpaceForm.Text) assertEquals((first(List(3e-30,1e-30,0.0)),first(List(1e-30,3e-30,0.0))),("m0","m1"))
+    List(List(Double.NaN,0.0,0.0),List(1e39,0.0,0.0),List(1e-46,0.0,0.0),List(0.0,0.0,0.0),List(1.0,0.0)).foreach { refused =>
+      val q=card("mode:semantic needle"); val parsed=ArchiveExpression.parse(q.expression)
+      val error=intercept[DomainError](s.archiveIndex.browse("a",q,parsed,parsed.textOperands.map(ArchiveVector(_,refused))))
+      assertEquals((error.code,error.detail),("invalid","invalid search vector dimension/value"),refused.toString)
+    }
+  }}
 }
 final class ArchiveIndexDummyTest extends ArchiveIndexContract(MemoryAdapter)
 final class ArchiveIndexPostgresTest extends ArchiveIndexContract(PostgresAdapter)
+/** The contract on stores whose spaces are of the form `text`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26). */
+final class ArchiveIndexDummyTextTest extends ArchiveIndexContract(new MemoryFormAdapter(SpaceForm.Text))
+final class ArchiveIndexPostgresTextTest extends ArchiveIndexContract(new PostgresFormAdapter(SpaceForm.Text))

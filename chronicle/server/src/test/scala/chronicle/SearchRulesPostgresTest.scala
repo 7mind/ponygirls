@@ -695,7 +695,7 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
           case Success(result) => if(result.total!=wanted.size || !result.hits.flatMap(_.session.metadata.tags).forall(wanted.contains)) differing.add(s"${place("semantic search")}: PostgreSQL counts ${result.total} sessions, definition ${wanted.size}")
         }
         reads+=1
-        val exact=store.search.pageStatement(store.search.statement("a",q,Some(ProblemPublicationFixtures.vector),LegPass.Exact),q)
+        val exact=store.search.pageStatement(store.search.statement("a",q,Some(ProblemPublicationFixtures.vector),Some(PostgresAdapter.stored(store.db,store.config)),LegPass.Exact),q)
         Try(store.db.transaction(c => Sql.rows(c,exact.sql,exact.args*)(r => (r.getInt("total"),Option(r.getObject("session_id",classOf[UUID])))))) match {
           case Failure(error) => differing.add(s"${place("the exact pass of a semantic leg")}: PostgreSQL failed with $error, definition ${wanted.size} sessions")
           case Success(rows) =>

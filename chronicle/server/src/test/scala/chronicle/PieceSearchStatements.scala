@@ -8,7 +8,8 @@ package chronicle
   * build's statements were made to depend on a space's form, as the statements that it prepares for the searches of
   * TextVectorSearchTest's case N7 on its fixture (three dimensions, a filter of a project, a start and a tag), each
   * with every run of white space as one space (PieceStatements.text). A part that several statements have is written
-  * once: a statement is its parts put together, and it is compared whole. */
+  * once: a statement is its parts put together, and it is compared whole. One statement differs from that build's, by
+  * a ruling: [[space]]. */
 private[chronicle] object PieceSearchStatements {
   /** GenerationRows.publishedInfo of a search row `ch` of the source `s`. */
   private val publishedInfo = "SELECT own.metadata FROM ch_revision_info own WHERE s.published=ch.generation AND own.session_id=s.id AND own.revision=ch.revision UNION ALL SELECT held.metadata FROM ch_generations p JOIN ch_revision_info held ON held.session_id=s.id AND held.revision=p.revision WHERE p.id=s.published AND s.published<>ch.generation AND (s.published=ch.generation OR (SELECT true FROM ch_lineage_segments held_m WHERE held_m.lineage=p.lineage AND held_m.origin=ch.generation AND held_m.since<=p.lineage_version AND (held_m.until IS NULL OR held_m.until>p.lineage_version) AND held_m.kind='piece' AND ch.ordinal>=held_m.lo AND ch.ordinal<held_m.hi LIMIT 1))"
@@ -58,8 +59,11 @@ private[chronicle] object PieceSearchStatements {
   private val archiveIndexTests = s""" AND CASE WHEN ch.session_id IN (SELECT c.id FROM corpus c WHERE c.indexing_allowed AND (true)) THEN (SELECT true FROM ch_sources ks WHERE ks.id=ch.session_id AND (ks.published=ch.generation OR (SELECT true FROM ch_generations p WHERE p.id=ks.published AND ks.published<>ch.generation AND (ks.published=ch.generation OR (SELECT true FROM ch_lineage_segments held_m WHERE held_m.lineage=p.lineage AND held_m.origin=ch.generation AND held_m.since<=p.lineage_version AND (held_m.until IS NULL OR held_m.until>p.lineage_version) AND held_m.kind='piece' AND ch.ordinal>=held_m.lo AND ch.ordinal<held_m.hi LIMIT 1)))) OFFSET 0) END ORDER BY l2_normalize(ch.embedding)::halfvec(3) <=> l2_normalize(?::vector)::halfvec(3)${archiveRanks}"""
   /** The exact leg's order. */
   private val archiveExactOrder = s""" AND (true) ORDER BY distance,ch.session_id,ch.ordinal,ch.id${archiveRanks}"""
-  /** The check of the configured space's descriptor (IndexProfiles.semantic). */
-  val space = "SELECT 1 FROM ch_embedding_spaces WHERE id=? AND descriptor=?::jsonb"
+  /** The check of the configured space's descriptor (IndexProfiles.semantic). **The one statement of a search that
+    * is not the text of `1936d9ca7`**, which sent `SELECT 1 FROM ch_embedding_spaces WHERE id=? AND
+    * descriptor=?::jsonb` in its place: the same read of the same row now answers the space's stored form too, so
+    * that a search sends no statement more for it (the specification's section 17, A1). */
+  val space = "SELECT vector_form,id,(descriptor->>3)::int FROM ch_embedding_spaces WHERE id=? AND descriptor=?::jsonb"
   /** The statements, in the order in which the case's searches first send each. */
   val sent: List[String] = List(
     // Semantic: the index pass, the count, the exact pass.

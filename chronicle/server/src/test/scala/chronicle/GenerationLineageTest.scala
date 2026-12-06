@@ -17,7 +17,10 @@ import GenerationRows.Kind
   * of the search statements, and the down-script through psql. */
 final class GenerationLineageTest extends munit.FunSuite {
   override val munitTimeout=3.minutes
-  private final case class Fixture(config: Config,db: Database,archive: PostgresArchive,search: PostgresSearch,index: PostgresArchiveIndex)
+  private final case class Fixture(config: Config,db: Database,archive: PostgresArchive,search: PostgresSearch,index: PostgresArchiveIndex) {
+    /** The stored form of the vectors of the configured space, by which a statement of a search by meaning is built. */
+    def stored: Option[StoredVector] = Some(PostgresAdapter.stored(db,config))
+  }
   private def database(run: Fixture => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val config=Fixtures.config(); val db=new Database(config,IndexProfileCatalog.current(config)); db.initialize()
@@ -335,9 +338,9 @@ final class GenerationLineageTest extends munit.FunSuite {
       * condition (the index condition, else the filter). */
     def probes(): List[(String,String)] = {
       val q=SearchQuery("goal",SearchMode.Hybrid,emptyFilter,10,0)
-      val search=f.search.pageStatement(f.search.statement("a",q,Some(vector)),q)
+      val search=f.search.pageStatement(f.search.statement("a",q,Some(vector),f.stored),q)
       val parsed=ArchiveExpression.parse("mode:semantic goal")
-      val archive=f.index.statement("a",ArchiveQuery("mode:semantic goal",ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,parsed.textOperands.map(ArchiveVector(_,vector)),None)
+      val archive=f.index.statement("a",ArchiveQuery("mode:semantic goal",ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,parsed.textOperands.map(ArchiveVector(_,vector)),None,f.stored)
       List(search.sql -> search.args,archive.text -> archive.args).flatMap { (sql,args) =>
         val plan=f.db.transaction(c => Sql.one(c,"EXPLAIN (FORMAT JSON) "+sql,args*)(_.getString(1))).get
         def nodes(node: io.circe.Json): List[io.circe.Json] = node :: node.hcursor.downField("Plans").values.toList.flatten.flatMap(nodes)
@@ -547,7 +550,7 @@ final class GenerationLineageTest extends munit.FunSuite {
     val pages=List(SearchMode.Semantic,SearchMode.Hybrid,SearchMode.Lexical).flatMap { mode =>
       val q=SearchQuery("goal",mode,emptyFilter,limit,0)
       val passes=if(mode==SearchMode.Lexical) List(LegPass.Index) else List(LegPass.Index,LegPass.Exact)
-      passes.map(pass => s"$mode $pass" -> f.search.pageStatement(f.search.statement("a",q,Option.when(mode!=SearchMode.Lexical)(hiddenVector),pass),q))
+      passes.map(pass => s"$mode $pass" -> f.search.pageStatement(f.search.statement("a",q,Option.when(mode!=SearchMode.Lexical)(hiddenVector),Option.when(mode!=SearchMode.Lexical)(f.stored).flatten,pass),q))
     }
     pages.foreach { (name,page) =>
       val mode=if(name.startsWith("Hybrid")) SearchMode.Hybrid else SearchMode.Semantic
@@ -561,7 +564,7 @@ final class GenerationLineageTest extends munit.FunSuite {
       assert(read.getOrElse("ch_lineage_segments",0L)<=legs*h.otherOrigin,s"$name $read $h")
     }
     val parsed=ArchiveExpression.parse("mode:semantic goal")
-    val archive=f.index.statement("a",ArchiveQuery("mode:semantic goal",ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true),parsed,parsed.textOperands.map(ArchiveVector(_,hiddenVector)),None)
+    val archive=f.index.statement("a",ArchiveQuery("mode:semantic goal",ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true),parsed,parsed.textOperands.map(ArchiveVector(_,hiddenVector)),None,f.stored)
     val (read,_)=loops(archive.text,archive.args)
     // The corpus reads each readable source's published generation once; the semantic leg reads it only for a row of another origin.
     assert(read.getOrElse("ch_generations",0L)<=2+h.otherOrigin,read.toString)

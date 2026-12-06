@@ -22,7 +22,7 @@ import ponygirls.retrieval.CandidatePolicy
   * search's hybrid mode by the statement for many matches (LexicalRanking), whose text leg has a profile test of its
   * own. Its own cases: a published generation whose profile is not registered, which no port writes; and the refusal
   * as the server's wires carry it. */
-final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchContract(PostgresAdapter) {
+abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends EmbeddingSpaceSearchContract(adapter) {
   import ArchiveStateFixtures.claim
   import EmbeddingSpaceCases.space
   import EmbeddingSpaceSearchCases.*
@@ -73,6 +73,9 @@ final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchContrac
     publish(changed,claim(changed,"a"),near)
     asked(changed,"a",Seen(Set(own),Set(pending,theirs),Set.empty,Set.empty),"the other owners' sessions are pending")
     postgres(changed).db.transaction { c => Sql.exec(c,"UPDATE ch_generations SET profile='a-profile-that-is-not-registered' WHERE session_id=?",theirs); () }
+    // In a space of the form text the relabelled generation's pieces keep their references: a break of I1T that the
+    // case plants with the label.
+    postgres(changed).breaking()
     routes(changed).foreach(route => assertEquals(answered(route.ask("a",List(own))),unknownProfile,route.name))
     assertEquals(hits(changed.search.search("a",asking(SearchMode.Lexical),None)),Set(own,pending,theirs))
     assertEquals(changed.search.embeddingProgress("a"),EmbeddingProgress(1,1,0))
@@ -83,15 +86,23 @@ final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchContrac
     // Two sessions of an owner that the reader cannot see, of one batch of the index scan each (CandidatePolicy.efSearch
     // pieces), nearer to the query than every piece of the reader: a first pass that stops after its first batch
     // meets only those, as SemanticLegBudgetTest's does.
-    (0 until 2).foreach { session =>
+    def hiddenVectors(session: Int): List[List[Double]] =
+      (0 until CandidatePolicy.efSearch).toList.map { index => val (theta,turn)=(0.002+0.125*(session*CandidatePolicy.efSearch+index)/CandidatePolicy.efSearch,index*2.399); List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn)) }
+    def hide(process: ContractStore,taken: Claim,session: Int): Unit =
+      assert(process.archive.publish(taken,Fragments.split(taken.messages.decoded).zip(hiddenVectors(session)).map((chunk,vector) => IndexedChunk(chunk.copy(sessionId=taken.sessionId),vector))))
+    val hidden=(0 until 2).toList.map { session =>
       s.archive.ingest("c",request((0 until CandidatePolicy.efSearch).toList.map(index => message(s"m$index",index,s"hidden $session $index"))))
       val taken=claim(s,"c")
-      val vectors=(0 until CandidatePolicy.efSearch).toList.map { index => val (theta,turn)=(0.002+0.125*(session*CandidatePolicy.efSearch+index)/CandidatePolicy.efSearch,index*2.399); List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn)) }
-      assert(s.archive.publish(taken,Fragments.split(taken.messages.decoded).zip(vectors).map((chunk,vector) => IndexedChunk(chunk.copy(sessionId=taken.sessionId),vector))))
+      hide(s,taken,session); taken.sessionId
     }
     val closer=List(math.cos(0.3),math.sin(0.3),0.0)
     val embedded=published(s,"a","embedded",far); val waiting=published(s,"a","waiting",closer)
     val changed=postgres(s.under(space(s.config,"space-2")))
+    // The other owner's sessions are embedded again too, with the same vectors and before the reader's own, as
+    // under the first space: a space of the form `text` has an index of its own, in which only what is published
+    // under it stands before the reader's pieces
+    // (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R14).
+    claimed(changed,"c").foreach(taken => hide(changed,taken,hidden.indexOf(taken.sessionId)))
     claimed(changed,"a").foreach(taken => if(taken.sessionId==embedded) publish(changed,taken,far) else changed.archive.fail(taken,unmatched,IndexingStage.Annotation))
     changed.db.transaction { c => Sql.exec(c,"ANALYZE"); () }
     assertEquals(changed.search.embeddingProgress("a"),EmbeddingProgress(1,0,1))
@@ -201,3 +212,7 @@ final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchContrac
     List(held,stamp,IO.raiseError[List[Double]](DomainError("model-http","synthetic status"))).foreach(failed => assertEquals(answer(failed,archive),("unavailable","query embedding unavailable")))
   }}
 }
+final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchPostgresCases(PostgresAdapter)
+/** The same on a store whose spaces are of the form `text`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26). */
+final class EmbeddingSpaceSearchPostgresTextTest extends EmbeddingSpaceSearchPostgresCases(new PostgresFormAdapter(SpaceForm.Text))

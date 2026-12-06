@@ -83,7 +83,7 @@ class IndexedSearchSnapshotTest extends munit.FunSuite {
       db.transaction(c => Sql.exec(c,s"DROP INDEX ch_search_hnsw_d$dimensions")); insert(1,initialChunks); db.initialize(); db.transaction(c => Sql.exec(c,"ANALYZE"))
       val archive=new PostgresArchive(db,config); val index=new PostgresSearch(db,archive,config)
       val query=SearchQuery("synthetic",SearchMode.Semantic,SearchFilter(None,None,None,None,Nil),pageLimit,0)
-      val vector=Some(embedding(42)); val plan=index.statement("a",query,vector)
+      val vector=Some(embedding(42)); val plan=index.statement("a",query,vector,Some(PostgresAdapter.stored(db,config)))
       val initialTotal=db.transaction { c => SearchPolicy.configure(c); Sql.one(c,plan.sql+" SELECT count(*) FROM sessions",plan.args*)(_.getInt(1)).get }
       val offset=initialTotal-expectedTailSize
       val driver=new MutatingDriver(reader => {

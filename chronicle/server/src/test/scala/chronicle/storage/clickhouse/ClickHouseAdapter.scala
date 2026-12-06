@@ -456,6 +456,8 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def archiveIndex: ArchiveIndex = later("ArchiveIndex", "A4b")
   def searchRows: SearchRows = later("SearchIndex", "A4b")
   def vectorWidths(session: UUID): Set[Int] = later("SearchIndex", "A4b")
+  def form: SpaceForm = later("SearchIndex", "A4b")
+  def textVectors: Set[(String, String)] = later("SearchIndex", "A4b")
   val collectors: CollectorProgressStore = new ClickHouseCollectorProgress(storage)
   def activity(view: ActivityClaimOrderView, clock: Clock): ActivityIndex = new ClickHouseActivity(storage, catalog, view, clock)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView, Clock) => ActivityIndex) => Unit): Unit = {

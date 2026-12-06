@@ -126,28 +126,28 @@ class IndexedSearchTest extends munit.FunSuite {
     Sql.rows(c,s"EXPLAIN (ANALYZE,BUFFERS) EXECUTE \"${cached._1}\"(${statement.args.map(literal).mkString(",")})")(_.getString(1)).mkString("\n")
   }
   test("Effectual-GoodCommunication regression: production SQL naturally uses HNSW and GIN, including generic JDBC plans; disabled-index control does not") { corpus(testDimensions,corpusSize) { (config,db,archive,index) =>
-    val semantic=query(SearchMode.Semantic); val embedding=Some(vector(42,testDimensions))
-    val page=index.pageStatement(index.statement("c",semantic,embedding),semantic)
+    val semantic=query(SearchMode.Semantic); val embedding=Some(vector(42,testDimensions)); val stored=Some(PostgresAdapter.stored(db,config))
+    val page=index.pageStatement(index.statement("c",semantic,embedding,stored),semantic)
     db.transaction { c =>
       SearchPolicy.configure(c)
       val natural=explain(c,page); println("PRODUCTION NATURAL HNSW\n"+natural)
       assert(natural.contains("ch_search_hnsw_d32"),natural)
-      val count=index.statement("c",semantic,embedding)
+      val count=index.statement("c",semantic,embedding,stored)
       val countPlan=explain(c,SearchStatement(count.sql+" SELECT count(*) FROM sessions",count.args))
       println("PRODUCTION NATURAL ANN COUNT\n"+countPlan); assert(countPlan.contains("ch_search_hnsw_d32"),countPlan)
       val lexical=query(SearchMode.Lexical)
-      val lexicalPage=index.pageStatement(index.statement("c",lexical,None),lexical)
+      val lexicalPage=index.pageStatement(index.statement("c",lexical,None,None),lexical)
       val gin=explain(c,lexicalPage); println("PRODUCTION NATURAL GIN\n"+gin)
       // Lexical mode reads the word lists alone: their index, and neither the search rows nor the old index.
       assert(gin.contains("ch_search_words_fts"),gin); assert(!gin.contains("ch_search_fts") && !gin.contains("ch_search_chunks"),gin)
       val hybrid=query(SearchMode.Hybrid)
-      val hybridPlan=explain(c,index.pageStatement(index.statement("c",hybrid,embedding),hybrid)); println("PRODUCTION NATURAL HYBRID\n"+hybridPlan)
+      val hybridPlan=explain(c,index.pageStatement(index.statement("c",hybrid,embedding,stored),hybrid)); println("PRODUCTION NATURAL HYBRID\n"+hybridPlan)
       assert(hybridPlan.contains("ch_search_hnsw_d32") && hybridPlan.contains("ch_search_words_fts") && !hybridPlan.contains("ch_search_fts"),hybridPlan)
       // The empty lexical query under a scope has no word to start from: it reaches the scope's pieces through the
       // index of their sessions and reads no list. Planned, not executed: the subject is the planner's choice.
       val scope=Sql.rows(c,"SELECT id FROM ch_sources WHERE owner='c' ORDER BY id LIMIT 3")(_.getObject(1,classOf[UUID])).mkString("{",",","}")
       val browse=SearchQuery("",SearchMode.Lexical,emptyFilter,resultSize,0)
-      val scopedPage=index.pageStatement(index.statement("c",browse,None,LegPass.Index,Some(scope)),browse)
+      val scopedPage=index.pageStatement(index.statement("c",browse,None,None,LegPass.Index,Some(scope)),browse)
       val scoped=Sql.rows(c,"EXPLAIN "+scopedPage.sql,scopedPage.args*)(_.getString(1)).mkString("\n"); println("PRODUCTION SCOPED EMPTY LEXICAL\n"+scoped)
       assert(scoped.contains("ch_search_session") && !scoped.contains("ch_search_words"),scoped)
       val generic=genericExplain(c,page)
@@ -238,7 +238,7 @@ class IndexedSearchTest extends munit.FunSuite {
     val highQuery=query(SearchMode.Semantic)
     db.transaction { c =>
       SearchPolicy.configure(c)
-      val plan=explain(c,index.pageStatement(index.statement("b",highQuery,Some(vector(17,2048))),highQuery))
+      val plan=explain(c,index.pageStatement(index.statement("b",highQuery,Some(vector(17,2048)),Some(PostgresAdapter.stored(db,config))),highQuery))
       println("PRODUCTION NATURAL 2048D HNSW\n"+plan); assert(plan.contains("ch_search_hnsw_d2048"),plan)
     }
     val exact=index.searchLegacy("b",highQuery,Some(vector(17,2048)))

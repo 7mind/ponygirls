@@ -79,6 +79,28 @@ object StoredVector {
     /** The key of the owner's lock (SV.R29): a transaction takes it as a job's staging lock is taken, by
       * `hashtextextended(key, 0)`. */
     def lock(owner: String): String = s"text-vectors:$space:$owner"
+    /** The cosine distance between a stored vector, the SQL expression `stored`, and a query's vector: a parameter
+      * of the statement, the text of [[query]]'s result, cast to the stored type (SV.R15). Every distance of the
+      * space is this one: a leg's order, an exact ranking, a second ranking of candidates and an Archive operand's
+      * relevance. */
+    def distance(stored: String): String = s"$stored <=> ?::$parameter"
+    /** The source, the order and the limit of a leg through the space's index (SV.R10), for a statement that selects
+      * its columns before it (`SELECT … FROM` and this text). The entries of the vector table, `v`, come nearest
+      * first to the query's vector ([[distance]]: the statement's last parameter of this text), an entry being one
+      * owner's text. Each gives the search rows `ch` of the pieces that refer to it, by the owner and the key, and
+      * that pass `predicate` (an SQL condition over `ch`, whose parameters come first), in the order of the columns
+      * `ties` of `ch`. `limit` counts pieces. So the predicate stands before the limit, an owner's pieces of one
+      * text are one entry of the scan whatever their number, and an entry with more passing pieces than the limit
+      * leaves room for gives its first ones in the order of `ties`, while the plan is the ordered one: the index
+      * scan under a nested loop, the entry's pieces sorted inside it, no sort above the limit. `OFFSET 0` keeps the
+      * entry's pieces a subquery of their own, as it keeps a leg's authorization one. Only rows of the reference
+      * table of this space are joined: an equal key in another space's table joins nothing (SV.R14). */
+    def nearest(predicate: String,ties: String,limit: Int): String =
+      s"$vectors v CROSS JOIN LATERAL(SELECT ch.* FROM $pieces r JOIN ch_search_chunks ch ON ch.id=r.chunk WHERE r.owner=v.owner AND r.text_key=v.text_key AND $predicate ORDER BY $ties OFFSET 0) ch ORDER BY ${distance("v.embedding")} LIMIT $limit"
+    /** The joins by which a statement that ranks pieces exactly reaches each one's stored vector, as `v.embedding`
+      * (SV.R11): the reference of the piece whose chunk's id is the SQL expression `chunk`, and by its owner and
+      * its key the owner's vector of the text. A piece without a reference joins nothing. */
+    def referred(chunk: String): String = s" JOIN $pieces referred ON referred.chunk=$chunk JOIN $vectors v ON v.owner=referred.owner AND v.text_key=referred.text_key"
     /** What the vector index and the references' index are built on and of: the start's statements and the
       * operator's builds that a refused start names take them from here. */
     private val indexDefinition = s"ON $vectors USING hnsw (embedding halfvec_cosine_ops)"
@@ -141,12 +163,12 @@ object StoredVector {
     def storable(vector: Seq[Double]): Boolean = { val stored=vector.map(half); stored.forall(_.isFinite) && stored.exists(_!=0.0f) }
     /** A query's vector as the statements of this space compare it (SV.R15): the check of a query's vector first
       * (the space's dimensions; every component finite as a 4-byte float; not all zero as 4-byte floats: else
-      * `invalid`, as `SearchPolicy.vector` refuses it); then the vector scaled to unit length, computed in 8-byte
+      * `invalid`, [[SearchPolicy.queryVector]]); then the vector scaled to unit length, computed in 8-byte
       * floats; then each component rounded as the stored type rounds ([[half]]). No component of the result is
       * beyond the type's range, and one is at least 1/√`dimensions` in magnitude, which no rounding makes zero. A
       * cosine distance is of the two vectors' directions, so the scaling changes no answer. */
     def query(values: List[Double]): Vector[Float] = {
-      Check(values.size==dimensions && values.forall(v => v.isFinite && v.toFloat.isFinite) && values.exists(_.toFloat!=0.0f),"invalid","invalid search vector dimension/value")
+      SearchPolicy.queryVector(values,dimensions)
       val norm=math.sqrt(values.map(value => value*value).sum)
       values.map(value => half(value/norm)).toVector
     }
@@ -162,6 +184,12 @@ object StoredVector {
     * row. */
   def of(c: Connection,space: String): Option[StoredVector] =
     Sql.one(c,"SELECT vector_form,id,(descriptor->>3)::int FROM ch_embedding_spaces WHERE id=?",space)(read)
+  /** The form of the space `space` as its row has it, where that row's descriptor is `descriptor` (its JSON as
+    * text); None where the space has no row of that descriptor. A semantic search verifies the configured space's
+    * descriptor by this read, and takes the form from the same row: it sends no statement more for the form
+    * (the specification's section 17, A1). */
+  def ofDescribed(c: Connection,space: String,descriptor: String): Option[StoredVector] =
+    Sql.one(c,"SELECT vector_form,id,(descriptor->>3)::int FROM ch_embedding_spaces WHERE id=? AND descriptor=?::jsonb",space,descriptor)(read)
   /** The form of the embedding space of the registered profile `profile`, read in the caller's transaction; None
     * for a profile without a row. */
   def ofProfile(c: Connection,profile: String): Option[StoredVector] =

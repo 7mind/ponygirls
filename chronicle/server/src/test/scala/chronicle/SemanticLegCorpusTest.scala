@@ -38,7 +38,7 @@ final class SemanticLegCorpusTest extends munit.FunSuite {
   private def statement(s: PostgresStore,reader: String,expression: String): (ParsedArchiveExpression,ArchiveSql) = {
     val parsed=ArchiveExpression.parse(expression)
     val vectors=parsed.textOperands.zipWithIndex.map((operand,index) => ArchiveVector(operand,if(index==0) first else second))
-    (parsed,s.archiveIndex.statement(reader,query(expression),parsed,vectors,None))
+    (parsed,s.archiveIndex.statement(reader,query(expression),parsed,vectors,None,Some(PostgresAdapter.stored(s.db,s.config))))
   }
   /** The settings of the page transaction (PostgresArchiveIndex.execute) for an expression with a text operand. */
   private def configure(c: Connection,parsed: ParsedArchiveExpression): Unit = {

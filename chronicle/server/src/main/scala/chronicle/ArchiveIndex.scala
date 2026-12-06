@@ -309,8 +309,10 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
         .getOrElse(throw DomainError("conflict","sort cursor anchor unavailable; restart query"))
       position.copy(last=RevisionSortAnchor.resolve(anchor,key),anchor=None)
   }
-  private[chronicle] def statement(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor]): ArchiveSql =
-    compile(reader,query,parsed,vectors,position,false)
+  /** `stored`: the stored form of the vectors of the configured embedding space, by which a semantic operand's leg
+    * is built ([[compile]]); None for a statement without such an operand. */
+  private[chronicle] def statement(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor],stored: Option[StoredVector]): ArchiveSql =
+    compile(reader,query,parsed,vectors,position,false,stored)
   /** The positive text operands (indexes) whose matching fragments the page query holds (`e$i`). */
   private def literalCandidates(parsed: ParsedArchiveExpression): List[Int] =
     if(parsed.mode!=SearchMode.Lexical) Nil
@@ -357,15 +359,25 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   private def indexPassTests(restrictions: String): String =
     s"CASE WHEN ch.session_id IN (SELECT c.id FROM corpus c WHERE c.indexing_allowed AND ($restrictions)) THEN ${GenerationRows.publishedPiece("ch")} END"
   /** The semantic operands' visible set (it is the same for every operand): pieces of the corpus's published generations
-    * passing the metadata restrictions, of a compatible profile, counted up to the second pass's cap. */
-  private def visibleCount(c: Connection,reader: String,parsed: ParsedArchiveExpression): Long = {
+    * passing the metadata restrictions, of a compatible profile, counted up to the second pass's cap. Of the form
+    * `piece` the rows that hold a vector of the configured dimensions; of the form `text` every such search row,
+    * with or without a reference, so that a served piece that has lost its reference makes a leg short
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R12). */
+  private def visibleCount(c: Connection,reader: String,parsed: ParsedArchiveExpression,stored: StoredVector): Long = {
     val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
-    Sql.one(c,s"WITH $corpus SELECT count(*) FROM (SELECT 1 FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published WHERE vector_dims(ch.embedding)=${SearchPolicy.dimensions(config)} AND ${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) LIMIT ?) visible",
+    val vector=stored match { case StoredVector.Piece => s"vector_dims(ch.embedding)=${SearchPolicy.dimensions(config)} AND "; case _: StoredVector.Text => "" }
+    Sql.one(c,s"WITH $corpus SELECT count(*) FROM (SELECT 1 FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published WHERE $vector${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) LIMIT ?) visible",
       (List[Sql.Param](reader,reader,reader,EmbeddingSpaceDescriptor.from(config.embedding).id)++restrictions.args++List(SemanticLeg.visibleCap(budget)))*)(_.getLong(1)).get
   }
 
-  /** `passes`: semantic operands (by index) evaluated otherwise than by the first pass through the index. */
-  private def compile(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor],witnesses: Boolean,passes: Map[Int,LegPass]=Map.empty): ArchiveSql = {
+  /** `passes`: semantic operands (by index) evaluated otherwise than by the first pass through the index. `stored`:
+    * the stored form of the vectors of the configured embedding space. Of the form `piece` an operand's leg is the
+    * statement of the release before the form `text`. Of the form `text` its index pass scans the space's vector
+    * table and takes each entry's pieces that pass the leg's tests ([[StoredVector.Text.nearest]]), and its exact
+    * pass reaches each piece's vector through its reference; in both an operand's `distance`, by which its sessions
+    * are ranked, is the operator's between the stored vector and the query's converted one, never a value of the
+    * index's own arithmetic (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R11, SV.R15). */
+  private def compile(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor],witnesses: Boolean,stored: Option[StoredVector],passes: Map[Int,LegPass]=Map.empty): ArchiveSql = {
     val ranked=relevanceOrdered(query,parsed)
     val semantic=parsed.mode!=SearchMode.Lexical
     val lexical=parsed.mode==SearchMode.Lexical
@@ -400,13 +412,20 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       if(semantic) {
         val dimensions=SearchPolicy.dimensions(config)
         val vector=vectors.find(_.operand==operand).getOrElse(throw DomainError("unavailable","query embedding unavailable"))
-        val value=SearchPolicy.vector(vector.values,config)
-        passes.getOrElse(index,LegPass.Index) match {
-          case LegPass.Index =>
+        val form=PostgresSearch.compared(stored)
+        val value=PostgresSearch.queryVector(form,vector.values,config)
+        (form,passes.getOrElse(index,LegPass.Index)) match {
+          case (StoredVector.Piece,LegPass.Index) =>
             ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND ${indexPassTests(restrictions.text)} ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args; args+=value
-          case LegPass.Exact =>
+          case (StoredVector.Piece,LegPass.Exact) =>
             ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) ORDER BY distance,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})"
+            args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args
+          case (text: StoredVector.Text,LegPass.Index) =>
+            ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,${text.distance("v.embedding")} AS distance FROM ${text.nearest(s"${IndexProfiles.compatibleSql("ch.profile")} AND ${indexPassTests(restrictions.text)}",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)})"
+            args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args; args+=value
+          case (text: StoredVector.Text,LegPass.Exact) =>
+            ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,${text.distance("v.embedding")} AS distance FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published${text.referred("ch.id")} WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) ORDER BY distance,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args
         }
       }
@@ -514,15 +533,17 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val bounded=parsed.mode!=SearchMode.Lexical && parsed.textOperands.nonEmpty
     if(parsed.mode!=SearchMode.Semantic && parsed.textOperands.nonEmpty)
       ArchiveSearchPolicy.configureLexical(c)
-    if(bounded) {
-      IndexProfiles.semantic(c,reader,archive,IndexProfileCatalog.current(config).preferred)
+    // The stored form of the configured space's vectors comes with the check of the space's descriptor.
+    val stored=Option.when(bounded) {
+      val form=IndexProfiles.semantic(c,reader,archive,IndexProfileCatalog.current(config).preferred)
       SemanticLeg.configure(c,budget)
+      form
     }
     val ranked=relevanceOrdered(query,parsed)
     val position=ArchivePaging.decode(query,reader,ranked,ranking).map(resolve(c,reader,query,_,materialization))
     val legs=if(bounded) parsed.textOperands.indices.toList else Nil
-    lazy val visible=visibleCount(c,reader,parsed)
-    def pageSql(passes: Map[Int,LegPass]): ArchiveSql = compile(reader,query,parsed,vectors,position,materialization.nonEmpty,passes)
+    lazy val visible=visibleCount(c,reader,parsed,PostgresSearch.compared(stored))
+    def pageSql(passes: Map[Int,LegPass]): ArchiveSql = compile(reader,query,parsed,vectors,position,materialization.nonEmpty,stored,passes)
     def legRows(r: ResultSet): Map[Int,Long] = legs.map(index => index -> r.getLong(annRows(index))).toMap
     val literal=if(materialization.isEmpty) Nil else literalCandidates(parsed)
     val worded=materialization.nonEmpty && wordOperands(parsed).nonEmpty
