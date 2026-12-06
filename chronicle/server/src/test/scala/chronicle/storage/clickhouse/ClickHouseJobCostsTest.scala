@@ -70,10 +70,14 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     assertEquals(claim.jobId, receipt.jobId)
     cost("renew", unit, blocks = 1, rows = 4)(assert(storage.renew(claim, 300)))
     cost("authorizeModelDispatch", reads)(storage.authorizeModelDispatch(claim))
+    val window = annotation(claim, 0); val part = embedding(claim, 0, 0)
+    // A decision is read by windowDecision, which sends what windowWork sends for the same key, statement for
+    // statement: whether a second embedding space of the claim's annotation identity is registered it asks of the
+    // registry's rows, which are a range more of the one statement that reads the claim's authority.
+    cost("windowWork, a window no run has accepted", reads)(assertEquals(storage.windowWork(claim, window), None))
     // One window, as a worker without annotation continuations indexes it, with one embedding part (the design's 4.1).
     statements = 0
-    val window = annotation(claim, 0); val part = embedding(claim, 0, 0)
-    cost("windowWork, a window no run has accepted", reads)(assertEquals(storage.windowWork(claim, window), None))
+    cost("windowDecision, a window no run has decided", reads)(assertEquals(storage.windowDecision(claim, window, false), WindowDecision.Undecided))
     cost("reserveAnnotation", unit, blocks = 1, rows = 1)(assertEquals(storage.reserveAnnotation(claim, window), AnnotationReservation.Reserved(1)))
     cost("checkpoint, a window's decision accepted", staged ++ recording, blocks = 1, rows = 2)(storage.checkpoint(claim, window, decision))
     cost("windowWork, an embedding part no run has accepted", reads)(assertEquals(storage.windowWork(claim, part), None))
