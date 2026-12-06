@@ -17,7 +17,8 @@ export function toolsNow(pi: Pick<ExtensionAPI, 'getAllTools' | 'getActiveTools'
   return { registered: pi.getAllTools().map(({ name, exposure }) => ({ name, exposure })), active: new Set(pi.getActiveTools()) };
 }
 
-export function registerRecallPane(pi: ExtensionAPI, parts: RecallParts): void {
+/** `write` puts text on the process output, for a run in which nobody is notified. */
+export function registerRecallPane(pi: ExtensionAPI, parts: RecallParts, write: (text: string) => void = text => { process.stdout.write(text); }): void {
   let pane = new CustomViewToggle();
   const read = (): RecallPaneModel => recallPaneModel(parts.sources, toolsNow(pi), parts.statistics.snapshot(), parts.timers.now());
 
@@ -42,12 +43,15 @@ export function registerRecallPane(pi: ExtensionAPI, parts: RecallParts): void {
   pi.registerCommand(RECALL_COMMAND, {
     description: 'Recall sources: which are available now, what the calls came to',
     handler: async (_args, ctx) => {
+      // As /pony says its overview: a notification where pi delivers one (the terminal, an RPC client), the process
+      // output where it drops them (a print or JSON run).
+      const say = (text: string, level: 'info' | 'error'): void => { if (ctx.hasUI) ctx.ui.notify(text, level); else write(`${text}\n`); };
       try {
-        // Outside the terminal interface the same facts are one notification, as /context-archive and /historian give their status.
-        if (ctx.mode !== 'tui' || !ctx.hasUI) ctx.ui.notify(recallText(read()), 'info');
-        else await toggle(ctx);
+        // Outside the terminal interface the same facts are text.
+        if (ctx.mode === 'tui' && ctx.hasUI) await toggle(ctx);
+        else say(recallText(read()), 'info');
       } catch (error) {
-        ctx.ui.notify(`Recall: ${error instanceof Error ? error.message : String(error)}`, 'error');
+        say(`Recall: ${error instanceof Error ? error.message : String(error)}`, 'error');
       }
     },
   });

@@ -2,18 +2,23 @@
 // what the tool recorded, no key of it changes anything, and nothing of it runs before the command is given.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { mkdirSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import { PLAIN_THEME, PONY_CHANNEL, collectPonyEntries } from '@ponygirls/pi-ui';
 import { registerRecallWith } from '../index.ts';
 import { DEFAULT_BOUNDS, presence, recall } from '../src/call.ts';
 import { recallPaneModel, recallText } from '../src/pane.ts';
-import { toolsNow } from '../src/pane-command.ts';
+import { registerRecallPane, toolsNow } from '../src/pane-command.ts';
 import { SOURCES } from '../src/sources.ts';
 import { NO_CALLS, RecallStatistics } from '../src/statistics.ts';
+import { recallTool } from '../src/tool.ts';
 import { ARCHIVE_TOOL } from '../src/archive.ts';
 import { HISTORIAN_TOOL } from '../src/historian.ts';
-import { NEVER, Random, archivableHistory, archive, hitsOf, manualTimers, plainQuery, realSession, scriptedHost, scriptedSource, settled } from './fixtures.mjs';
+import { EXTENSION_NAMES, NEVER, Random, archivableHistory, archive, hitsOf, manualTimers, plainQuery, realSession, scratch, scriptedHost, scriptedSource, settled } from './fixtures.mjs';
 
 const QUERY = 'UNIQUE_QUERY_MARKER';
 const SECRET_REASON = 'SECRET_REASON_MARKER';
@@ -33,12 +38,13 @@ async function ended(promise, what) {
 /**
  * The extension on a scripted pi in the terminal interface. `tools` maps a tool's name to `{exposure, active, answer}`
  * and may be changed by a test at any time; `used` lists every member of pi that the extension reached for, in order;
- * any member that is not scripted here throws. `panes` are the panes pi was asked to show.
+ * any member that is not scripted here throws. `panes` are the panes pi was asked to show, `written` what was put on the
+ * process output.
  */
 function harness(sources, tools) {
   const timers = manualTimers();
   const statistics = new RecallStatistics(sources.map(source => source.id));
-  const used = [], registered = [], commands = new Map(), handlers = new Map(), notices = [], panes = [];
+  const used = [], registered = [], commands = new Map(), handlers = new Map(), notices = [], panes = [], written = [];
   const bus = new EventEmitter();
   const failure = { getAllTools: null };
   const scripted = {
@@ -61,7 +67,10 @@ function harness(sources, tools) {
     used.push(name);
     return target[name];
   } });
-  registerRecallWith(pi, { sources, timers, bounds: DEFAULT_BOUNDS, statistics });
+  // As the extension registers itself, with the process output put aside (`registerRecallWith` is tried where registering is).
+  const parts = { sources, timers, bounds: DEFAULT_BOUNDS, statistics };
+  pi.registerTool(recallTool(pi, parts));
+  registerRecallPane(pi, parts, text => written.push(text));
   const ui = {
     notify: (message, level) => notices.push({ message, level }),
     // As pi shows a custom component: the factory is called at once, one that throws shows nothing, and a closed pane is disposed.
@@ -78,7 +87,7 @@ function harness(sources, tools) {
   const ctx = { mode: 'tui', hasUI: true, ui };
   const tool = registered[0];
   const h = {
-    timers, statistics, used, registered, commands, handlers, notices, panes, bus, failure, ctx, tools, sources, pi: scripted,
+    timers, statistics, used, registered, commands, handlers, notices, panes, written, bus, failure, ctx, tools, sources, pi: scripted,
     /** One call of the tool, as pi makes it: a nested call goes to the scripted tool of its name. */
     call: params => tool.execute('call', params, undefined, undefined, { executeTool: async (name, args, options) => {
       const outcome = await tools[name].answer(args, options.signal);
