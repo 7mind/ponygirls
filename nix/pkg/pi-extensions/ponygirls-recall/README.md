@@ -293,9 +293,9 @@ its guard, which now also covers a result that another tool forwards.
   message and its room and says `no read line: blabber's read takes no room`. A hit of the session's own room can
   be read with `blabber` (`action: read`, `before`: the number after the message's, `limit: 1`) while the session
   is in that room.
-- **Availability.** The extension hides its tool until the session is attached to a room: *unavailable*, with that
-  reason. Without the extension the source is *not installed*. A session that is enabled and not attached yet
-  answers with the tool's own error: *failed*.
+- **Availability.** The extension hides its tool while Blabber is disabled for the session: *unavailable*, with
+  that reason. Without the extension the source is *not installed*. A session that is enabled and whose attach
+  to its room is not confirmed yet has the tool, which answers with its own error: *failed*.
 - **What a search covers** is the tool's own: every room of which the session's account is a member, archived
   rooms left out. A hit is a message with its number, room, sender and time, and the part of its text that ranked
   best. The adapter reads the lines the tool defines in its framed text (the first line, each hit's header and

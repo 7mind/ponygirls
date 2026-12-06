@@ -97,7 +97,7 @@ export const BLABBER: RecallSource = {
   holds: "the messages of the chat rooms of this session's account, in the modes its server serves",
   place: 'remote',
   tools: [BLABBER_TOOL],
-  offered: 'the Blabber extension offers it while this session is attached to a room (/blabber enable <room>)',
+  offered: 'the Blabber extension offers it while Blabber is enabled for this session (/blabber enable <room>)',
   abilities: { modes: { lexical: 'lexical', semantic: 'semantic', hybrid: 'hybrid', literal: null }, project: false, dates: false, longestQuery: BLABBER_LONGEST_QUERY },
   ownMode: OWN_DEFAULT,
   plan,
