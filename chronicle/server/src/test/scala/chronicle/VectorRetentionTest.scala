@@ -60,18 +60,28 @@ private[chronicle] object VectorRetentionFixtures {
   def uuid(r: java.sql.ResultSet,column: Int): UUID = r.getObject(column,classOf[UUID])
 
   /** A chunk as the tables hold it: its vector as text (None: no vector), and the vector of its search row (None: no
-    * search row). */
+    * search row). The vector is read where the chunk's space keeps it
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R5, SV.R26). Of a space of the form `piece`
+    * that is the chunk's row, and its search row's. Of one of the form `text` it is the vector of the chunk's owner and
+    * text that the chunk's reference names: a chunk without a reference has none, and its search row, which holds no
+    * vector of its own, has the chunk's. So a chunk is [[served]] when it has a vector and a search row, and
+    * [[unserved]] when it has neither, in both forms. */
   final case class Stored(id: UUID,generation: Option[UUID],ordinal: Int,value: String,document: String,vector: Option[String],searchVector: Option[String]) {
     /** The chunk once search no longer serves it: its text as it was, no search row, no vector. */
     def unserved: Stored = copy(vector=None,searchVector=None)
     def served: Boolean = vector.nonEmpty && searchVector==vector
   }
-  private val stored="SELECT ch.id,ch.generation,ch.ordinal,ch.value::text,ch.document::text,ch.embedding::text,s.embedding::text FROM ch_chunks ch LEFT JOIN ch_search_chunks s ON s.id=ch.id"
+  private def stored(c: Connection): String = {
+    val referred=TextVectorInvariant.registered(c).filter(TextVectorInvariant.established(c,_)).map(PostgresAdapter.vectorText(_,"ch"))
+    val (vector,searchVector)=if(referred.isEmpty) ("ch.embedding::text","s.embedding::text") else
+      (("ch.embedding::text"::referred).mkString("coalesce(",",",")"),s"CASE WHEN s.id IS NULL THEN NULL ELSE ${("s.embedding::text"::referred).mkString("coalesce(",",",")")} END")
+    s"SELECT ch.id,ch.generation,ch.ordinal,ch.value::text,ch.document::text,$vector,$searchVector FROM ch_chunks ch LEFT JOIN ch_search_chunks s ON s.id=ch.id"
+  }
   private def read(r: java.sql.ResultSet): Stored = Stored(uuid(r,1),Option(uuid(r,2)),r.getInt(3),r.getString(4),r.getString(5),Option(r.getString(6)),Option(r.getString(7)))
   /** Every chunk, by generation, ordinal and id. */
-  def chunks(c: Connection): List[Stored] = Sql.rows(c,s"$stored ORDER BY ch.generation,ch.ordinal,ch.id")(read)
+  def chunks(c: Connection): List[Stored] = Sql.rows(c,s"${stored(c)} ORDER BY ch.generation,ch.ordinal,ch.id")(read)
   /** The chunks labelled with the generation, by ordinal and id. */
-  def chunks(c: Connection,generation: UUID): List[Stored] = Sql.rows(c,s"$stored WHERE ch.generation=? ORDER BY ch.ordinal,ch.id",generation)(read)
+  def chunks(c: Connection,generation: UUID): List[Stored] = Sql.rows(c,s"${stored(c)} WHERE ch.generation=? ORDER BY ch.ordinal,ch.id",generation)(read)
   /** The ids of the chunks that the sources' published generations hold (vector-retention spec E2.R18): for every
     * `published` pointer of a source, whichever source's generation it names, what a view of that generation reads as
     * its pieces (the chunks of the origins of its valid piece segments, whichever source they are of), and the
@@ -170,11 +180,25 @@ private[chronicle] object VectorRetentionFixtures {
         Sql.rows(c,"SELECT origin,piece_lo,piece_hi FROM ch_search_retirements ORDER BY origin,piece_lo")(r => (uuid(r,1),r.getInt(2),r.getInt(3))))
     }
     val nothingQueued: (List[(UUID,Boolean)],List[UUID],List[(UUID,Int,Int)]) = (Nil,Nil,Nil)
-    def broken: List[UUID] = db.transaction(VectorRetentionFixtures.broken)
+    /** The chunks that break the invariant of their space's form: I1 of the chunks of a `piece` space
+      * ([[VectorRetentionFixtures.broken]]), and I1T of those of a `text` space, each chunk that a line of
+      * TextVectorInvariant.broken names. A break of I1T that is of no chunk (a vector row updated, a space without
+      * its tables) has no id to give, and fails here. */
+    def broken: List[UUID] = db.transaction { c =>
+      VectorRetentionFixtures.broken(c)++TextVectorInvariant.broken(c).map(line => UUID.fromString(line.drop(line.lastIndexOf(": ")+2))).distinct
+    }
+    /** Takes the vector from the chunks of the statement's `where` (of `ch_chunks ch`), as a case plants a chunk that
+      * breaks its invariant or one that a retirement cleared: of a `piece` space the row's vector is set to NULL, of
+      * a `text` space the chunk's reference is deleted. The number of the chunks. */
+    def unvectored(c: Connection,where: String,args: Sql.Param*): Int = PostgresAdapter.stored(db,config) match {
+      case StoredVector.Piece => Sql.exec(c,s"UPDATE ch_chunks ch SET embedding=NULL WHERE $where",args*)
+      case text: StoredVector.Text => Sql.exec(c,s"DELETE FROM ${text.pieces} r USING ch_chunks ch WHERE ch.id=r.chunk AND $where",args*)
+    }
     /** Every row version of the chunks and of the search rows: equal before and after what locked and wrote none. */
     def versions: List[String] = db.transaction { c =>
       Sql.rows(c,"SELECT concat_ws('|','chunk',id,ctid,xmin,xmax,coalesce(embedding::text,'no vector')) FROM ch_chunks ORDER BY id")(_.getString(1))++
-        Sql.rows(c,"SELECT concat_ws('|','search row',id,ctid,xmin,xmax) FROM ch_search_chunks ORDER BY id")(_.getString(1))
+        Sql.rows(c,"SELECT concat_ws('|','search row',id,ctid,xmin,xmax) FROM ch_search_chunks ORDER BY id")(_.getString(1))++
+        TextVectorInvariant.registered(c).filter(TextVectorInvariant.established(c,_)).flatMap(text => Sql.rows(c,s"SELECT concat_ws('|','reference',chunk,ctid,xmin,xmax) FROM ${text.pieces} ORDER BY chunk")(_.getString(1)))
     }
     /** A generation of the session that is neither published nor staged and has no lineage, written by SQL: chunks at
       * `ordinals` and at each ordinal of `also`, with vectors; with their search rows if `served` (what a switch leaves
@@ -187,7 +211,12 @@ private[chronicle] object VectorRetentionFixtures {
       Sql.exec(c,s"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) $chunk FROM generate_series(?,?) i",generation,ordinals.start,ordinals.end-1)
       also.foreach(ordinal => Sql.exec(c,s"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) $chunk FROM (SELECT ?::integer AS i) one",generation,ordinal))
       // The statement of PassageStorage.writeSearchRows without its bounds: an integer's last ordinal is below none.
-      if(served) Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=?",generation)
+      if(served) {
+        Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=?",generation)
+        PostgresAdapter.settled(c,config)
+      }
+      // A chunk with a vector and no search row is what a release before migration 039 left: rows of the form `piece`.
+      else assert(PostgresAdapter.stored(db,config)==StoredVector.Piece,"chunks with vectors and without search rows are planted in a space of the form piece")
       generation
     }
     /** A segment row of `lineage` that holds the rows of `kind` of `origin` at [lo, hi) from version `since` until
@@ -218,10 +247,13 @@ private[chronicle] object VectorRetentionFixtures {
         SELECT ('00000000-0000-4000-8000-'||lpad(i::text,12,'0'))::uuid,?,jsonb_build_object('text','planted finding '||i,'summary','planted summary','tags',jsonb_build_array('planted')),
           to_tsvector('english','planted'),('[1,'||(i%97)/100.0||','||(i%89)/100.0||']')::vector,i FROM generate_series(?,?) i""",generation,from,until-1)
       PassageStorage.writeSearchRows(c,generation,from,until)
+      PostgresAdapter.settled(c,config)
       generation
     }
   }
   def archive(run: Archive => Unit): Unit = PostgresAdapter.database(Fixtures.config())(store => run(new Archive(store)))
+  /** [[archive]] with the configured embedding space registered in `form`. */
+  def archive(form: SpaceForm)(run: Archive => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(store => run(new Archive(store)))
 
   /** The line with which a pass names a retirement that it left queued (PassageStorage.warn): of a generation, or of
     * a range of an origin's pieces. */
@@ -296,9 +328,14 @@ private[chronicle] object VectorRetentionFixtures {
   * StorageMaintenanceContract's and PublicationContract's, on both stores. The concurrent cases order their sessions
   * by transactions that the case holds open on connections of its own; no trigger is involved. Each case ends with the
   * count of the chunks that break I1: none, but for the one case that plants such a chunk. */
-final class VectorRetentionTest extends munit.FunSuite {
+abstract class VectorRetentionCases(form: SpaceForm) extends munit.FunSuite {
   import VectorRetentionFixtures.*
   override val munitTimeout=5.minutes
+  /** One emptied database of the runner whose configured space is of the suite's form, with the workers of a case. */
+  private def archive(run: Archive => Unit): Unit = VectorRetentionFixtures.archive(form)(run)
+  /** A case of rows that only a space of the form `piece` has: a state that a release before the unit left, or the
+    * outcome that a suite of the form `text` has in its place (each such case says which). */
+  private def pieceOnly(name: String)(body: => Unit): Unit = form match { case SpaceForm.Piece => test(name)(body); case SpaceForm.Text => () }
   private val bound=PassageStorage.vectorRowsPerStatement
   /** The sessions of this database that wait for a lock in a statement like `like`. */
   private def waiting(f: Archive,like: String): Boolean =
@@ -464,7 +501,9 @@ final class VectorRetentionTest extends munit.FunSuite {
     assertEquals(f.queued,f.nothingQueued)
     assertEquals(f.broken,Nil)
   }}
-  test("E2.R6: a retirement that the previous release began (the search rows of its first units gone, their vectors there, the retirement still queued) is finished: every chunk of the generation is cleared") { archive { f =>
+  // Of the form `piece` alone: no release before the unit wrote a row of a space of the form `text`, and a unit of
+  // this one deletes a chunk's search row and its reference in one statement.
+  pieceOnly("E2.R6: a retirement that the previous release began (the search rows of its first units gone, their vectors there, the retirement still queued) is finished: every chunk of the generation is cleared") { archive { f =>
     val (_,generation,before)=replaced(f,12)
     // One unit of the release before migration 039, of five chunks (PassageStorage.retireStep at ba396b417).
     assertEquals(f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_search_chunks t USING (SELECT id FROM ch_chunks WHERE generation=? ORDER BY id LIMIT 5) b WHERE t.id=b.id",generation)),5)
@@ -478,7 +517,7 @@ final class VectorRetentionTest extends munit.FunSuite {
   test("E2.R6: a chunk of a replaced generation that has a search row and no vector (I1 broken, planted by SQL) loses its search row, and its row is not written again") { archive { f =>
     val (_,generation,before)=replaced(f,12)
     val planted=before(4)
-    assertEquals(f.db.transaction(c => Sql.exec(c,"UPDATE ch_chunks SET embedding=NULL WHERE id=?",planted.id)),1)
+    assertEquals(f.db.transaction(c => f.unvectored(c,"ch.id=?",planted.id)),1)
     assertEquals(f.broken,List(planted.id))
     def version(): Option[String] = f.db.transaction(c => Sql.one(c,"SELECT concat_ws('|',ctid,xmin) FROM ch_chunks WHERE id=?",planted.id)(_.getString(1)))
     val written=version()
@@ -551,8 +590,12 @@ final class VectorRetentionTest extends munit.FunSuite {
     assert(before.size==12 && before.forall(_.served))
     val (unserved,planted)=(before(3),before(7))
     assertEquals(f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_search_chunks WHERE id=?",unserved.id)),1)
-    assertEquals(f.db.transaction(c => Sql.exec(c,"UPDATE ch_chunks SET embedding=NULL WHERE id=?",planted.id)),1)
-    assertEquals(f.broken,List(planted.id))
+    assertEquals(f.db.transaction(c => f.unvectored(c,"ch.id=?",planted.id)),1)
+    // I1 is broken by the chunk that has a search row and no vector, and not by the one that has a vector and no
+    // search row. I1T has both directions (SV.R5: a chunk of a `text` space has a reference exactly when it is
+    // served, staged or held), so there the chunk whose search row is gone breaks it too, until the unit takes its
+    // reference.
+    assertEquals(f.broken,form match { case SpaceForm.Piece => List(planted.id); case SpaceForm.Text => List(unserved.id,planted.id) })
     def version(): Option[String] = f.db.transaction(c => Sql.one(c,"SELECT concat_ws('|',ctid,xmin) FROM ch_chunks WHERE id=?",planted.id)(_.getString(1)))
     val written=version()
     f.retire()
@@ -844,7 +887,7 @@ final class VectorRetentionTest extends munit.FunSuite {
           Sql.exec(x,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id) SELECT ?,session_id,revision,profile,'ContextAwareProblems',0,? FROM ch_generations WHERE id=?",replacement,UUID.randomUUID(),root)
           Sql.exec(x,"UPDATE ch_sources SET published=? WHERE id=?",replacement,source)
           Sql.exec(x,"DELETE FROM ch_search_chunks WHERE generation=?",root)
-          Sql.exec(x,"UPDATE ch_chunks SET embedding=NULL WHERE generation=?",root)
+          f.unvectored(x,"ch.generation=?",root)
         }
         parent
       }
@@ -863,7 +906,9 @@ final class VectorRetentionTest extends munit.FunSuite {
     assertEquals(f.chunks(root).count(_.vector.nonEmpty),0)
     assertEquals(f.broken,Nil)
   }}
-  test("E2.R4: a published parent's piece without a vector is an internal fault, and the count of the chunks that break I1 is that one piece") { archive { f =>
+  // Of the form `piece` alone: on `text` the fault is TextVectorPublicationTest's (SV.R8: a published piece without a
+  // reference), and a case that ends with that piece is failed by the fixture's assertion of I1T.
+  pieceOnly("E2.R4: a published parent's piece without a vector is an internal fault, and the count of the chunks that break I1 is that one piece") { archive { f =>
     val (session,root)=appended(f)
     val piece=f.chunks(root).find(_.ordinal==100).get
     assertEquals(f.broken,Nil)
@@ -874,7 +919,8 @@ final class VectorRetentionTest extends munit.FunSuite {
     assertEquals(f.broken,List(piece.id))
   }}
 
-  test("E2.R16: the statements of the release before migration 039 (the search rows of a staged generation, the parent's pieces of an incremental publication, the exact search) answer as before on a database whose unserved vectors are cleared") { archive { f =>
+  // Of the form `piece` alone: the statements of a release before migration 039 are of vectors in rows.
+  pieceOnly("E2.R16: the statements of the release before migration 039 (the search rows of a staged generation, the parent's pieces of an incremental publication, the exact search) answer as before on a database whose unserved vectors are cleared") { archive { f =>
     // A lineage with superseded ranges, a replaced generation, and a publication stopped before its search rows: their
     // retirements are queued and not run, so no vector is cleared yet.
     val (session,root,_,version)=grown(f)
@@ -941,3 +987,5 @@ final class VectorRetentionTest extends munit.FunSuite {
     assertEquals((f.queued,f.broken,f.warnings),(f.nothingQueued,Nil,Nil))
   }}
 }
+class VectorRetentionTest extends VectorRetentionCases(SpaceForm.Piece)
+class VectorRetentionTextTest extends VectorRetentionCases(SpaceForm.Text)
