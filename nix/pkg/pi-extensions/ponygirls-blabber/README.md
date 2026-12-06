@@ -826,49 +826,9 @@ membership's token (`src/search.ts`; the comments of `SearchRequest`,
   search whose membership changed while it ran fails and returns nothing.
   **What the extension cannot take back:** Pi keeps the original result in the
   session journal and the transcript (ctrl+o shows it); a compaction summary,
-  the Historian's capture, or the model's own later messages written while the
-  result was current, may repeat what it found, and the handler sees only the
-  results themselves. Results of `read` and `who` are not withheld.
-- **A search's result says that it is guarded**: its details have
-  `guarded: true`, and no other action's result has it. The contract, in the
-  words of the context archive's README, which keeps it:
-  A tool result whose `details.guarded` is `true` holds text that its tool's
-  extension may withhold from a provider; a result whose `details.forwarded` is
-  a non-empty array holds such text of other tools. Whoever copies a tool
-  result out of the context to a place where that extension cannot withhold it
-  leaves both kinds where they are.
-  So a search result is never moved into the context archive, where
-  `context_recall` would return its text whatever the membership. The handler
-  does not read this member: a result of an earlier version, which lacks it, is
-  withheld by its membership as before, and the archive knows such a result by
-  the tool's name and its action. A search result that was archived before
-  this rule stays in its archive.
-- **Search results that another tool forwards.** A tool that calls `blabber` from inside its own call and puts
-  what a search found into its own result (the tool `recall` of `ponygirls-recall` does) says so in that result's
-  `details`, and the same handler applies the same rule to that result as a whole: the conditions, the reading of
-  the membership and the line that stands in for the text are the ones of the search's own result. The shape,
-  which is all the two extensions share:
-
-  ```json
-  { "forwarded": [ { "tool": "blabber",
-                     "details": { "action": "search", "v": 1, "endpoint": "…", "owner": "…", "room": "…" } } ] }
-  ```
-
-  `forwarded` is a member of the `details` of any tool's result: a list of parts, each with the name of the tool
-  whose result the text came from and that result's own `details`, unchanged. The handler reads the parts whose
-  `tool` is `blabber`:
-  - While every such part is of the session's membership now, the result is sent as it is.
-  - One part of another membership, or any part while the session is disabled, withholds the result: its whole
-    content is replaced by the one line that says a search is withheld, and its `details` are not sent, whatever
-    they hold. What the tool has of other sources in that result goes with it. No part of the content is cut
-    out or looked for: Pi can edit a result's content afterwards, and the text may be anywhere in it.
-  - A part whose `details` are not those of a search of this version withholds the result too: a tool that says
-    it holds a search's text and gives no membership for it gives no ground to send it.
-  - Under the first membership again the result is sent as it was, with its details: the session keeps it.
-  - A part of another tool, and `details` of any other shape, are left alone.
-
-  What the extension cannot take back holds here too. The context archive does not take a result that carries
-  such a part, as it does not take a search's own result (above): the two markers are one contract.
+  or the model's own later messages written while the result was current, may
+  repeat what it found, and the handler sees only the results themselves.
+  Results of `read` and `who` are not withheld.
 - **A search wakes nobody**: it delivers nothing, moves no cursor, writes no
   journal entry and changes neither the wake budget nor a hold.
 

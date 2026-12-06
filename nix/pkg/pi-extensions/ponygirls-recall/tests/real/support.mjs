@@ -171,8 +171,7 @@ export async function piSession({ extensions = [], prepare }) {
     async recall(args) {
       const message = await turn('recall', args);
       assert.equal(message.isError, false, message.content[0].text);
-      // An answer with a source under its tool's guard has that source's text in a block of its own.
-      return message.content.map(part => part.text).join('');
+      return message.content[0].text;
     },
   };
 }

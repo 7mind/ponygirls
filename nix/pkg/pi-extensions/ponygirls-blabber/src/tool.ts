@@ -256,7 +256,7 @@ export async function runTool(session: ToolSession, toolCallId: string, params: 
   }
   if (params.action === "search") {
     const found = await runSearch(session, params, signal);
-    return { text: found.text, details: { ...found.details, ...searchMark(session), ...GUARDED } };
+    return { text: found.text, details: { ...found.details, ...searchMark(session) } };
   }
   const result = await session.client.roster(new RosterRequest(session.room), signal);
   const online = result.participants.filter((participant) => participant.presence === Presence.Online).length;
@@ -274,14 +274,6 @@ export interface SearchMark {
   room: string;
 }
 
-/**
- * What the details of a result say where its tool's extension may withhold its text from a provider: the handler of
- * `context` does that for a search. Whoever copies tool results out of the context to a place where that handler
- * cannot withhold them (the context archive) leaves such a result where it is. The handler itself does not read this
- * member: a result of an earlier version, which lacks it, is guarded by its mark as before.
- */
-export const GUARDED = { guarded: true } as const;
-
 function searchMark(session: ToolSession): SearchMark {
   return { v: STATE_VERSION, endpoint: session.endpoint, owner: session.owner, room: session.room };
 }
@@ -293,23 +285,6 @@ export function parseSearchMark(details: unknown): SearchMark | null {
   if (value.action !== "search" || value.v !== STATE_VERSION || typeof value.endpoint !== "string" || typeof value.room !== "string") return null;
   if (value.owner !== null && typeof value.owner !== "string") return null;
   return { v: STATE_VERSION, endpoint: value.endpoint, owner: value.owner, room: value.room };
-}
-
-/**
- * The searches of this tool whose text another tool's result says it holds: the members of that result's
- * `details.forwarded` that name this tool (README, "Search results that another tool forwards"), each as the
- * membership its own details record; null for a member whose details are not those of a search of this version. None
- * for details of any other shape.
- */
-export function parseForwardedSearches(details: unknown): (SearchMark | null)[] {
-  if (typeof details !== "object" || details === null || Array.isArray(details)) return [];
-  const forwarded = (details as Record<string, unknown>).forwarded;
-  if (!Array.isArray(forwarded)) return [];
-  return forwarded.flatMap((part: unknown): (SearchMark | null)[] => {
-    if (typeof part !== "object" || part === null || Array.isArray(part)) return [];
-    const value = part as Record<string, unknown>;
-    return value.tool === TOOL_NAME ? [parseSearchMark(value.details)] : [];
-  });
 }
 
 /** What the model is given in place of a search's result made under another membership than the session's now. */

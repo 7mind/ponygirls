@@ -120,7 +120,7 @@ test("search finds what the account may read in every room it is a member of, fr
   ]);
   assert.deepEqual(outcome.details, {
     action: "search", mode: "lexical", defaulted: true, retried: false, filterRoom: null, offset: 0, limit: 10, count: 5, shown: 5, total: "5", countScope: "ExactMatches",
-    rankingLimit: null, pending: "0", v: 1, endpoint: "https://blabber.example", owner: "pavel", room: ROOM, guarded: true,
+    rankingLimit: null, pending: "0", v: 1, endpoint: "https://blabber.example", owner: "pavel", room: ROOM,
     hits: [{ room: "perf-hunt", seq: 1, score: 1 }, { room: ROOM, seq: 5, score: 1 }, { room: ROOM, seq: 4, score: 1 }, { room: ROOM, seq: 2, score: 1 }, { room: ROOM, seq: 1, score: 1 }],
   });
   // Never others' direct messages, the default page of 10, and the capabilities read once.
