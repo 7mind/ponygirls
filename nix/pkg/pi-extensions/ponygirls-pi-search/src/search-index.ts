@@ -36,8 +36,9 @@ export interface SearchIndex {
   /** Runs `body` in one transaction: all of its calls take effect, or none. */
   transaction<T>(body: () => T): T;
   /** Runs `body` in one read transaction: its calls read one state of the index, and no writer waits for it. A
-   *  call that writes is refused inside it (`WriteInsideRead`). */
-  read<T>(body: () => T): T;
+   *  call that writes is refused inside it (`WriteInsideRead`). The transaction ends when `body` returns, so `body`
+   *  is synchronous: one that returns a promise is not accepted by the type, and is refused (`ReadBodyNotSynchronous`). */
+  read<T>(body: () => Synchronous<T>): T;
   close(): void;
 }
 
@@ -80,6 +81,19 @@ const WORD_MATCHES = 'FROM words CROSS JOIN chunk c ON c.id = words.rowid JOIN d
 // bm25() is smaller for a better match.
 const WORD_PAGE = 'ORDER BY bm25, d.key, c.start LIMIT ? OFFSET ?';
 
+/** What a body of `SearchIndex.read` may return: anything but a promise. A body that returns one would go on after
+ *  its read transaction has ended. */
+export type Synchronous<T> = T extends PromiseLike<unknown> ? never : T;
+
+/** The body of a `SearchIndex.read` returned a promise. The read transaction ends when its body returns: what the
+ *  body does after that is no part of it. */
+export class ReadBodyNotSynchronous extends Error {
+  constructor() {
+    super('the body of a read transaction of the search index returned a promise; a read transaction ends when its body returns');
+    this.name = 'ReadBodyNotSynchronous';
+  }
+}
+
 /** A call that writes was made inside `SearchIndex.read`. A read transaction is not turned into a writing one:
  *  it would have to wait for other writers, and could fail where another connection wrote meanwhile. */
 export class WriteInsideRead extends Error {
@@ -105,6 +119,10 @@ export function text(row: Row, column: string): string {
   const value = row[column];
   if (typeof value !== 'string') throw new TypeError(`column ${column} is not a text`);
   return value;
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return typeof value === 'object' && value !== null && 'then' in value && typeof value.then === 'function';
 }
 
 /** Why a key or a digest cannot be stored as it is, or null. SQLite would store an unpaired surrogate as U+FFFD,
@@ -307,6 +325,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
   }
 
   put(document: SearchDocument): void {
+    this.refuseInsideRead();
     requireStorable('key', document.key);
     requireStorable('digest', document.digest);
     this.writing(() => {
@@ -343,6 +362,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
   }
 
   remove(key: string): boolean {
+    this.refuseInsideRead();
     if (unstorable(key) !== null) return false;
     return this.writing(() => {
       this.deleteVectorsOfKey.run(key);
@@ -394,11 +414,17 @@ class SqliteSearchIndex implements SearchIndex, Store {
     return this.writing(body);
   }
 
-  read<T>(body: () => T): T {
+  read<T>(body: () => Synchronous<T>): T {
     return this.reading(() => {
       this.readers += 1;
       try {
-        return body();
+        const result: unknown = body();
+        if (isPromiseLike(result)) {
+          // The promise is nobody's any more: what it comes to is not to end the process as an unhandled failure.
+          Promise.resolve(result).then(undefined, () => undefined);
+          throw new ReadBodyNotSynchronous();
+        }
+        return result as T;
       } finally {
         this.readers -= 1;
       }
@@ -423,8 +449,13 @@ class SqliteSearchIndex implements SearchIndex, Store {
   }
 
   writing<T>(body: () => T): T {
-    if (this.readers > 0) throw new WriteInsideRead();
+    this.refuseInsideRead();
     return this.within('IMMEDIATE', body);
+  }
+
+  /** A member that writes is refused inside a consumer's read before it looks at what it was given. */
+  private refuseInsideRead(): void {
+    if (this.readers > 0) throw new WriteInsideRead();
   }
 
   /** Several statements of one answer read one state of the file. */

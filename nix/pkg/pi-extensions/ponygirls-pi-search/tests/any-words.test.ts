@@ -152,11 +152,14 @@ test('the longest query the bound allows is answered: every run a word of its ow
   try {
     // 512 runs of one letter each, and 341 runs of a small and a capital letter, which ask for a word and two parts.
     const letters = Array.from({ length: 512 }, (_unused, number) => String.fromCodePoint(0x4e00 + number));
-    const single = letters.join(' ');
+    // Each is padded with separators to the bound itself: a query of exactly that many units is answered.
+    const single = letters.join(' ').padEnd(MAX_QUERY_UNITS, ' ');
     const small = [...'abcdefghijklmnopqrstuvwxyzαβγδεζηθικλμνξοπρστυφχψωабвгдежзийклмнопрстуфхцчшщ'];
     const capital = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩ'];
-    const compounds = Array.from({ length: 341 }, (_unused, number) => `${small[number % small.length]}${capital[(number + 5 * Math.floor(number / small.length) + 3) % capital.length]}`).join(' ');
-    assert.deepEqual([single.length, compounds.length], [MAX_QUERY_UNITS - 1, MAX_QUERY_UNITS - 2]);
+    const compounds = Array.from({ length: 341 }, (_unused, number) => `${small[number % small.length]}${capital[(number + 5 * Math.floor(number / small.length) + 3) % capital.length]}`).join(' ').padEnd(MAX_QUERY_UNITS, '.');
+    assert.deepEqual([single.length, compounds.length], [MAX_QUERY_UNITS, MAX_QUERY_UNITS]);
+    // One unit more is beyond the bound.
+    for (const query of [single, compounds]) assert.deepEqual(refusal(() => index.anyWords(`${query} `, EVERYWHERE, FIRST)), { kind: 'query-too-long', units: MAX_QUERY_UNITS + 1, limit: MAX_QUERY_UNITS });
     assert.equal(askedBy(single).size, 512);
     assert.ok(askedBy(compounds).size > 400, `${askedBy(compounds).size} terms`);
     // Chunks of a few of those letters each, and chunks that hold none of them.

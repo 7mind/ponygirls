@@ -81,9 +81,11 @@ is those terms joined by `OR` (`restart HTTPServer now` asks for `restart`, `htt
 The order is that of `words`: BM25 as FTS5 computes it for the expression, higher first, then the key, then the
 start. So a chunk with more of the asked words, and with rarer ones, stands before a chunk with fewer or more
 common ones, and a chunk that holds every word of a lookup leads; BM25 is the only treatment of frequent words
-(no list of stop words, no stemming, no weights). `total`, the bounds of a page and the refusals are those of
-`words`, with the same reasons for the same query and page; a query whose words no chunk holds is answered with
-an empty page. A query of one run that is one word is answered as `words` answers it.
+(no list of stop words, no stemming, no weights). A query and the bounds of a page are refused as `words` refuses
+them, with the same reasons. `total` is this search's own, the chunks in scope that hold any asked word, and an
+offset is beyond it or not by the rule of `words`; so a page that `words` refuses as beyond its total may be
+answered here. A query whose words no chunk holds is answered with an empty page. A query of one run that is one
+word is answered as `words` answers it.
 
 **Scope** restricts these searches to the documents whose keys it lists, inside SQLite. An `unnarrowed` answer
 stays `unnarrowed` under a scope.
@@ -107,14 +109,22 @@ transaction; `transaction(body)` makes the calls of `body` one transaction that 
 with SQLite's error.
 
 **`read(body)`** runs `body` in one read transaction: the reading members it calls (`digestOf`, `counts`,
-`literalCandidates`, `words`, `anyWords`, and the reading calls of the vectors, the graph and the semantic search)
-read one state of the index, the one of the first read. It takes no write lock, which `transaction` does. What the
+`literalCandidates`, `words`, `anyWords`, and the synchronous reading calls of the vectors and the graph) read one
+state of the index, the one of the first read. It takes no write lock, which `transaction` does. **The
+transaction ends when `body` returns, so `body` is synchronous.** A body that returns a promise is not accepted by
+the type (`Synchronous<T>`), and is refused when it is run (`ReadBodyNotSynchronous`, also for a thing with a
+`then` that the type does not know for a promise); what such a body does after its first `await` is outside the
+read. The asynchronous calls of the semantic search (`step`, `semantic`, `hybrid`) take no part in a `read`: each
+reads its own state when its request has come back. What the
 journal mode gives: an index in a directory is in WAL mode, where a reader waits for no reader and no writer, and
 a writer for no reader; another connection may write and commit while `body` runs, and `body` goes on reading the
 state it began with. A read that is held open keeps SQLite from moving the write-ahead log past its state into
 the database file, so the log grows until the read ends. An index in memory has one connection. **A call that
-writes inside `read`** (`put`, `remove`, `transaction`, a vector put, a space dropped) is refused
-with `WriteInsideRead` and writes nothing: a read transaction is not turned into a writing one. **Nesting** is the
+writes inside `read`** is refused with `WriteInsideRead` and writes nothing: a read transaction is not turned
+into a writing one. `put`, `remove` and `transaction` are refused before they look at what they were given, also
+a `remove` that would have removed nothing. A vector put and a space dropped are refused where they come to
+write: one that its own checks refuse first is refused for those, and the drop of a space whose id no space can
+have does nothing, as outside a `read`. **Nesting** is the
 store's for every transaction: a `read` or a `transaction` inside an open one runs in it and begins none. So
 `read` inside `read` reads the outer state; `read` inside `transaction` reads what the transaction wrote and
 refuses a write until its body ends; `transaction` inside `read` is refused.
