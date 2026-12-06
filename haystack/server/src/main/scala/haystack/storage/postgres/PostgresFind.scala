@@ -11,9 +11,8 @@ import java.sql.{Connection, ResultSet}
   * and the position of a cursor are bound values.
   *
   * '''Statements.''' For each search text, where the mode reads nearest sets: the index's own statements for each
-  * read of its ranking (`Nearest.read` over the index's reads on this connection: a page, then as many hits a read
-  * as the input's bounds give), and for each page of a read that the set needs one statement that says of that
-  * page's records whether the store holds them and whether they pass the text's context. Then one statement for
+  * page of its ranking (`Nearest.read` over the index's reads on this connection), and one statement that says of
+  * that page's records whether the store holds them and whether they pass the text's context. Then one statement for
   * the page: the nearest sets are joined to the items as bound arrays, a search text is true by its words, by its
   * join or by either, and everything else of the query is compiled as the item search compiles it. In relevance order
   * that statement scores, counts and orders the whole selection and returns the summaries of one page of it; in a
