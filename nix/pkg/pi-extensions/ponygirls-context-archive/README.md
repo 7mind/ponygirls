@@ -139,10 +139,6 @@ Selection uses Pi's canonical, branch-local, compaction-aware projection:
 - Never rewrite user/system/custom content, assistant prose/reasoning, signed or
   malformed calls, errors, images, labeled tool groups, incomplete/ambiguous
   call/result groups, recovery-tool results, or entries another edit touched.
-- Never archive a tool result that carries text under another tool's guard: one
-  whose `details.forwarded` is a non-empty list (as a result of `recall` with a
-  guarded source has it). It stays in the context, where that tool's extension
-  can withhold it; in the archive `context_recall` would return it unguarded.
 - Never equate identical invocations with identical historical observations.
   No re-archival of previously manifested/restored entries (avoids toggle churn).
 - Unsupported/missing model capacity inhibits selection, not ordinary work.

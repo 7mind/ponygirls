@@ -287,23 +287,6 @@ export function parseSearchMark(details: unknown): SearchMark | null {
   return { v: STATE_VERSION, endpoint: value.endpoint, owner: value.owner, room: value.room };
 }
 
-/**
- * The searches of this tool whose text another tool's result says it holds: the members of that result's
- * `details.forwarded` that name this tool (README, "Search results that another tool forwards"), each as the
- * membership its own details record; null for a member whose details are not those of a search of this version. None
- * for details of any other shape.
- */
-export function parseForwardedSearches(details: unknown): (SearchMark | null)[] {
-  if (typeof details !== "object" || details === null || Array.isArray(details)) return [];
-  const forwarded = (details as Record<string, unknown>).forwarded;
-  if (!Array.isArray(forwarded)) return [];
-  return forwarded.flatMap((part: unknown): (SearchMark | null)[] => {
-    if (typeof part !== "object" || part === null || Array.isArray(part)) return [];
-    const value = part as Record<string, unknown>;
-    return value.tool === TOOL_NAME ? [parseSearchMark(value.details)] : [];
-  });
-}
-
 /** What the model is given in place of a search's result made under another membership than the session's now. */
 export const SEARCH_WITHHELD = "[blabber] Withheld: this search ran under an earlier Blabber membership of this session (another account, room or endpoint, or before Blabber was disabled), and what it found is not knowledge of the current one. Search again if you need it.";
 

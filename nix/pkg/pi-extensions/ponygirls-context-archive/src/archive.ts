@@ -706,10 +706,7 @@ export function planArchiveWith(verifier: Verifier, branch: SessionEntry[], proj
     for (const index of group.resultIndexes) {
       const source = projection[index].sourceEntry;
       if (source.type !== "message" || source.message.role !== "toolResult") throw new Error("Archive group lost result source");
-      // A result that says it carries text under another tool's guard (`details.forwarded` names it) stays in the
-      // context, where that tool's extension can withhold it: in the archive it would be found again without the guard.
-      const guarded = object(source.message.details) && Array.isArray(source.message.details.forwarded) && source.message.details.forwarded.length > 0;
-      if (source.message.toolName !== RECALL_TOOL && !guarded && json(source.message.content).length >= policy.minPayloadChars) candidates.push({ source, selection: { kind: "result" } });
+      if (source.message.toolName !== RECALL_TOOL && json(source.message.content).length >= policy.minPayloadChars) candidates.push({ source, selection: { kind: "result" } });
     }
   }
   const entries: SessionBoundaryDraft[] = [];
