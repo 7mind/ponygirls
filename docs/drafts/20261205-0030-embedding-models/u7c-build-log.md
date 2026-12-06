@@ -1300,18 +1300,44 @@ The reviewer's remark under its point 4, in the words of the coordinator's class
 > request is seen and the case fails with a line printed after the stop. Kept as a known sensitivity of two cases
 > of the backend lane (the landings build that lane first and alone).
 
+### The runs at the close
+
+All on `136aa9a14`, the clean tree, with the logs in `evidence/U7c-build/corrections/`:
+
+| Log | What | Result |
+|---|---|---|
+| `20261206T190052Z-z1-red.log`, `20261206T190349Z-z1-green.log` | `EmbeddingProfileIdsTest`, Z1's case on the script as it was, and the changed script (the tree before `05030e0af`) | 1 of 5 failed (Z1's case, above); 5 cases, none failed |
+| `z1/before.txt`, `z1/after.txt`, `z1/after-others.txt` | the script by hand | above |
+| `20261206T191237Z-close-count-pins.log` | the count's suite and the three pins' suites | 23, 28, 19 and 18 cases, none failed: the pins pass unchanged |
+| `20261206T191746Z-close-fast.log` | `chronicle/scripts/test-fast.sh` | 86 suites, 1,013 cases, none failed or ignored (one case more than after K1 to K6: Z1's) |
+| `20261206T192336Z-lane-backend.log`, `.part.log`, `.part.status`, `lane-gate.log` | **`chronicle/scripts/test.sh backend`, once** | **`backend PASS 505s`: 260 suites, 2,926 cases, none failed or ignored** (six cases more than the lane on `42d8ac906`: K1's, K3's, K4's, K5's, K6's and Z1's) |
+| `native-artifact-at-close.txt` | `nix eval --raw .#chronicle.nativeArtifact.outPath` | the store path of the artifact built at `116ce8a46`: the executable of the texts' runs is the head's |
+
+**The lane's gate** (the close, and the coordinator's word of 19:10 UTC): no lane of this user
+(`chronicle/scripts/test-postgres.sh`, `chronicle/scripts/test-clickhouse.sh`, `shared/scripts/test.sh`), none of
+another unit's four Nix checks, the 1-minute load below 60, read every 30 s. Ready at 19:23:05 UTC: one lane of
+this user was read (which, the reading did not keep), no Nix check, load 45.10. At 19:23:36 UTC: none, none, load
+39.82, and the lane started. It ended at 19:32:02 UTC at load 45.88. No case failed, so none was run alone, and
+no code changed for it.
+
+This unit's cluster (`/tmp/u7c-pg.ur3meA`) was stopped and removed at 19:33 UTC, after the lane: no
+`postgres -D` of this unit runs.
+
 ## Where the build stands (kept current at every commit)
 
-- The build ended at `1df946952` (S0 to S10; the whole lane passed on `42d8ac906`). The corrections after the
-  review, K1 to K7 and K2's texts, ended at `c6b85fa42`. **The close after the last check is committed**: Z1
-  (`05030e0af`) and Z2 (this commit); the section above has each.
-- **Still to do, on this head: the count's suite, the three pins' suites and the fast list once; then
-  `chronicle/scripts/test.sh backend`, once**, without a further word (the close; its gate: no lane of this
-  user, none of the four Nix checks of another unit, the load below 60), and the close's report.
-- The native executable of the texts' runs is of `116ce8a46`; no commit after it changes main code
-  (`git diff --stat 116ce8a46 HEAD -- chronicle/server/src/main` is empty). Of `chronicle/scripts` the close
-  changed `embedding-profile-ids.py` alone.
-- `main` is not merged again (the corrections' brief). The specification's section 16 is on the campaign's line
-  and not in this branch.
-- This unit's `/tmp` cluster is `/tmp/u7c-pg.ur3meA` (the evidence directory's `cluster.sh stop` removes it); it
-  holds the suites' database and the trials' (`u7c_trial`, `u7c_small`, `u7c_dest`, `u7c_empty`).
+- **The unit's work is done, at `136aa9a14` and this commit, which changes this log alone.** The build ended at
+  `1df946952` (S0 to S10); the corrections after the review, K1 to K7 and K2's texts, at `c6b85fa42`; the close
+  after the last check, Z1 (`05030e0af`) and Z2 (`136aa9a14`), with the whole lane passed once on `136aa9a14`.
+- The native executable of the texts' runs is of `116ce8a46`; no commit after it changes main code, and the
+  native artifact's store path evaluates to the same one at `136aa9a14`.
+- **Not this unit's to run, and not run**: `scripts/verify chronicle` on the final tree, and the merge of `main`
+  before the unit lands (the coordinator's). The specification's section 16 is on the campaign's line and not in
+  this branch.
+- **Not verified** (each said where it stands in the texts): a start beside a count (the count's end by a
+  deadlock was run with psql sessions in a start's place); the job of a change failing `index-budget-exceeded`
+  on a published message over a lowered budget behind an unmatched window (read from the code, Z2 (a); no case
+  and no run plants it); a cold cache, a deployment's processor and the team's rows; the cause of the stall seen
+  once in S5.
+- **A known sensitivity**: the two stop cases' pause of 500 ms (above).
+- This unit has no cluster and no process left. Its evidence is under
+  `/home/pavel/work/flakes/ponygirls/.local/embedding-models-20261205/evidence/U7c-build/`.
