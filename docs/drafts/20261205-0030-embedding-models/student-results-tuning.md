@@ -36,7 +36,8 @@ start" is the October stage-1 student. Values of measures are points of the 0 to
 - **These are selection figures and no claim.** They are the best of three recipes on the queries that chose
   among them; a tuning query's family may have sessions in the training data; one judge graded them, the model
   that wrote the training queries. What a student for 256 dimensions is worth is the final test's to say
-  (section 12), on queries that nothing here read.
+  (section 12), on queries that none of these figures rests on. (The held-out rows among them were parsed in
+  memory; nothing of them was embedded, ranked, graded, printed or written: section 4.)
 - **What the figures already show apart from that**: without the 14 scored queries whose text a training passage
   holds, the chosen checkpoint has +9.33 at 256 (section 7); on the reserved run, +10.66; of relevant sessions of
   families without a training session its top ten finds 6 points more than the baseline's, of the others 10
@@ -472,7 +473,8 @@ Without them: 202 queries with a value in 47 clusters; those alone: 14 in 9.
 
 - **A selection, not a claim (A11).** The tuning split chose among three recipes; the figures of the chosen one
   are the best of what was tried on these queries and overstate it. The claim is the final test's alone: on queries
-  that no step of this report read, with the rule's conditions read on the interval that resamples clusters.
+  that none of these figures rests on (the held-out rows among them were parsed in memory, as section 4 says),
+  with the rule's conditions read on the interval that resamples clusters.
 - **Offline (A10).** Every figure is offline, on the benchmark's sample of the archive, by exact cosine search,
   with Haystack's queries carried to Chronicle's corpus. It is not the deployed search: there the index is
   approximate and the vectors are a served model's. A rollout still needs an identity for weights that have no

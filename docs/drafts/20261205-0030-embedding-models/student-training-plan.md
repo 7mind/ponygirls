@@ -316,9 +316,11 @@ Every arm: the start; N's flags of its K and LK runs (`--kl-weight 1 --mse-weigh
   query; a query asked in a session of this unit, which asks none. Candidates by the benchmark's time and family
   rule with the new scan's times, over the same export of the corpus. (Amended: 12, A3 and A4: the window ends
   2026-12-08T01:00:00Z; the campaign's calls are removed; equality is of folded text, whatever the service.)
-- **How many, how wide.** Counted without reading them **[R]** (`student/plan/count_later_calls.py`, 13:30Z): 25
-  calls and 25 distinct queries in the first 12.5 hours (6 of Chronicle, 19 of Haystack; 8 from sub-agents; none
-  equals a query of the benchmark), about 48 a day. The paired difference of `student-256` to `eg2-768` has a
+- **How many, how wide.** Counted **[R]** (`student/plan/count_later_calls.py`, 13:30Z; corrected 2026-12-06: it
+  said "without reading them", and the count parsed the later calls' records and the rows of the benchmark's
+  dataset of queries in memory, and printed counts alone: A3): 25 calls and 25 distinct queries in the first 12.5
+  hours (6 of Chronicle, 19 of Haystack; 8 from sub-agents; none equals a query of the benchmark), about 48 a
+  day. The paired difference of `student-256` to `eg2-768` has a
   standard deviation of 21.4 points over the 216 tuning queries (`student/plan/interval_widths.py`): **the 96
   held-out queries alone give ±4.3 points**, too wide to decide on unless the difference is above +2.3; about 190
   queries two days after the limit give ±3.0; 440 would give ±2.0. (Amended: 12, A11: these are estimates for
@@ -461,7 +463,8 @@ All on 2026-12-05, 13:10 to 14:01 UTC; scripts and outputs (aggregates) in `stud
 - GPU 7 only, about 18 minutes of jobs in all: the writer twice (480 and 960 sources); the toy chain (teacher and
   start vectors of 6,377 texts, anchors, 40 and 3 steps). Its weights are deleted; no process of ours holds a GPU.
 - Not run: any training beyond the toy; any evaluation of a student arm; control 7.2 on the real data. **The
-  held-out queries and the queries after the limit were not read, embedded, ranked or graded**; they were counted.
+  held-out queries and the queries after the limit were not embedded, ranked, graded or printed**; they were
+  counted. (Corrected 2026-12-06: this said "not read", and counting them parsed their rows in memory: A3.)
   N was not changed: no branch, no work tree, no file. This unit made no search call of the two services.
 
 ## 12. Rulings and amendments (2026-12-05)
@@ -558,7 +561,12 @@ never run). Final side, after the choice is recorded: a test query whose folded 
 equals a tuning query, a query of slice S or a written training query is dropped and counted by reason. **Read of
 held-out queries so far**, for counts only (section 11; 12.2): their times, asking sessions and families, their
 calls' filters, and their ids as keys (once also against the hashes of the later calls: none equal). (Added
-2026-12-06: and the parse in memory of 12.9's point 8, by the lookup of the tuning queries' clusters.)
+2026-12-06: and the parse in memory of 12.9's point 8, by the lookup of the tuning queries' clusters. Each of
+these readings parsed whole rows or records in memory, their text among them: the count of the later calls
+(section 6), which hashed each later call and read every row of the benchmark's dataset of queries; stage 0's two
+scans, which parsed every record of every transcript and kept no call; the list's rule (b), which took the asking
+sessions from the benchmark's table of calls, to leave those sessions out of the training. No text of a held-out
+or later query was embedded, ranked, graded, printed or written, and no figure of a model rests on one.)
 
 **A4. The final test's window and its one run** (`final_prepare.py`). Its queries: the benchmark's held-out
 queries, and the queries of calls made from 2026-12-05T01:00:00Z until 2026-12-08T01:00:00Z, read by a scan made

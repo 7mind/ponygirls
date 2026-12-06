@@ -1,7 +1,8 @@
 # The rehearsals of the student's final test (unit B3, 2026-12-06)
 
-The final test of the student unit runs once, on queries nothing before it has read, by the coordinator's word
-and not before 2026-12-08T01:00:00Z ([student-training-plan.md](student-training-plan.md), sections 6 and 12). A
+The final test of the student unit runs once, on queries that no figure of a rehearsal rests on (what was parsed
+of them is said below), by the coordinator's word and not before 2026-12-08T01:00:00Z
+([student-training-plan.md](student-training-plan.md), sections 6 and 12). A
 review of stage 2 by another model family found that sentences of the plan about it were held by the operator and
 not by code, and named four dry runs that need no held-out query. This is the record of those rehearsals, made
 after the corrections on 2026-12-06 between 00:32 and 03:58 UTC, with the scripts at `3339e8770` and, for what
@@ -302,7 +303,9 @@ under the coordinator's limits on CPU-heavy processes of that night.
 
 ## 7. What no rehearsal ran, and why
 
-- **The scan of the real transcripts.** It reads the calls of the window, which nothing reads before the word.
+- **The scan of the real transcripts.** It reads the calls of the window, of which nothing is embedded, ranked,
+  graded, printed or written before the word. (Their records of the window's first hours were parsed in memory
+  on 2026-12-05, by the plan's counting and by stage 0's two scans, which kept no call: the plan's A3.)
   What changed in `scan_transcripts.py` after the review (the list of the files its outputs were made from, the
   instant it began) ran on the made-up trees; how a file is found and read did not change, and the same
   functions read the real roots twice in stage 0 (12,784 and 12,794 files, about 7 seconds each). The bounds of the
