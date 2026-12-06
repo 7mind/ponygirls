@@ -12,7 +12,7 @@ import { VectorGraphRefusal } from './errors.ts';
 import type { GraphFiles } from './files.ts';
 import { askedOfGraph, inOrder, nameOf } from './ranking.ts';
 import { SavedGraphs, fileNameOf, isGraphFileName, openedFile, type NamedGraph, type SavedGraph, type UnusableGraphFile } from './saved.ts';
-import { ADVANCE_PAGE_VECTORS, GRAPH_FILE_FORMAT, GRAPH_THREADS, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE } from './settings.ts';
+import { ADVANCE_PAGE_VECTORS, GRAPH_FILE_FORMAT, GRAPH_THREADS, SMALL_SCOPE_VECTORS, STALE_CHECK_MILLISECONDS, STALE_KEYS_SHARE } from './settings.ts';
 
 /** A clock in milliseconds; only differences of its readings are used. */
 export interface GraphClock { now(): number }
@@ -136,7 +136,7 @@ class UsearchVectorGraph implements VectorGraph {
       throw new VectorGraphRefusal({ kind: 'budget-out-of-range', vectors: budget.vectors, milliseconds: budget.milliseconds });
     }
     const started = this.clock.now();
-    this.counts.reading(() => this.discardWhenStale(graph));
+    if (this.staleCheckDue(started)) this.counts.reading(() => this.discardWhenStale(graph));
     for (let added = 0; added < budget.vectors;) {
       const page = this.vectors.read(this.frontier, Math.min(ADVANCE_PAGE_VECTORS, budget.vectors - added));
       if (page.length === 0) break;
@@ -229,6 +229,11 @@ class UsearchVectorGraph implements VectorGraph {
 
   /** The graph was discarded for its keys that are not live. */
   protected discarded(): void {}
+
+  /** Whether an `advance` that begins at the reading `now` of the clock counts the keys that are not live. */
+  protected staleCheckDue(_now: number): boolean {
+    return true;
+  }
 }
 
 class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
@@ -243,6 +248,8 @@ class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
   private notResumed: UnusableGraphFile | null;
   /** What `insertions` was when the graph was saved or resumed. */
   private insertionsSaved = 0;
+  /** The reading of the clock at which the keys that are not live were last counted; null before the first count. */
+  private staleCheckedAt: number | null = null;
 
   constructor(addon: GraphAddon, counts: GraphCounts, vectors: Vectors, dependencies: GraphWriterDependencies, saved: SavedGraphs, directory: string, format: number) {
     super(addon, counts, vectors, dependencies.clock);
@@ -310,6 +317,12 @@ class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
 
   protected override discarded(): void {
     this.insertionsSaved = 0;
+  }
+
+  protected override staleCheckDue(now: number): boolean {
+    if (this.staleCheckedAt !== null && now - this.staleCheckedAt < STALE_CHECK_MILLISECONDS) return false;
+    this.staleCheckedAt = now;
+    return true;
   }
 
   /** What the store names for the space now; null where it names nothing, or holds no vector of the space. */
