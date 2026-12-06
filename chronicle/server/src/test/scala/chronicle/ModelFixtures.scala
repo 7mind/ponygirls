@@ -26,6 +26,7 @@ object ModelFixtures {
     def started: IO[Unit] = IO.unit
     def left: IO[Unit] = IO.unit
     def answered(usage: ProviderUsage): IO[Unit] = IO.unit
+    def refused(refusal: Throwable): IO[Unit] = IO.unit
   }
   /** The marks of a request client outside a server: those of a recorder of its own, which nothing drains. */
   def marks: ModelMarks = ModelMarks.of(new ModelRecorder(MonotonicNanos.system))

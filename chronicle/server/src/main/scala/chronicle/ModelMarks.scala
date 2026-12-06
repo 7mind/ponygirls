@@ -10,12 +10,18 @@ import ponygirls.retrieval.{AnnotationCall,AnnotationCallEnd,AnnotationPurpose,E
   * slot is free for another request, and `answered` when an answer of a successful status was read, with what that
   * answer reported of its tokens. A request that is refused before its slot (the hold of the embedding identity) tells
   * none of them. The call's end is not the request's to tell: an answer can still be refused by the caller that
-  * decodes it ([[ModelMarks]]). No mark holds an owner, a text, an address or a credential. */
+  * decodes it ([[ModelMarks]]). No mark holds an owner, a text, an address or a credential.
+  *
+  * `refused` is the model client's to tell, and of one case alone: the client has an answer that it accepts and
+  * hands on, and knows that its own caller is going to refuse that answer, with `refusal`, later than the call is
+  * over ([[OpenAIMcpTestModel]]). The call then ends as the failed call of that refusal, though the client fails
+  * nothing. Of `refusal` its name is kept ([[ModelMarks.name]]) and nothing else. */
 trait ModelCall {
   def queued: IO[Unit]
   def started: IO[Unit]
   def left: IO[Unit]
   def answered(usage: ProviderUsage): IO[Unit]
+  def refused(refusal: Throwable): IO[Unit]
 }
 
 /** The marks of this process's model calls, for the readings of the dashboard's Models view
@@ -31,9 +37,14 @@ trait ModelCall {
   * test's context) is no call. The request tells the marks of its slot and what its answer reported ([[ModelCall]]);
   * the end is told here, once, when the call is over for its caller and as that caller is told: completed, with the
   * sizes of an embedding request and the tokens the answer reported; cancelled; or failed under one of the eleven
-  * names ([[ModelMarks.name]]). The tokens of an answer that the caller refused are in no sum: a failed call has
-  * none. A hold of the embedding identity that refuses a request before its slot is a failed call that was told its
-  * end alone.
+  * names ([[ModelMarks.name]]). One call is failed that its caller is told nothing of yet: the call whose client told
+  * that the answer it hands on is one its caller refuses (`ModelCall.refused`), under the name of that refusal. A
+  * failed call has no tokens: those of an answer that its client's decoder refused, and of a reply of the MCP test's
+  * model that the run refuses for a tool call's id of an earlier round, are in no sum. Nothing else that the caller
+  * of a client does with an answer it was given is told here: an annotation answer that the indexing job rejects in
+  * its own bookkeeping afterwards ([[Worker]]'s `keep`: a boundary stop that it does not keep) is a completed call,
+  * with its tokens, and the request the job then makes is another call. A hold of the embedding identity that
+  * refuses a request before its slot is a failed call that was told its end alone.
   *
   * '''A mark never fails a call and is never waited for beyond its own update''': one that throws is lost, and a
   * recorder that gives no marks for a call leaves that call unmarked. Nothing a mark does changes what a caller is
@@ -72,15 +83,17 @@ final class ModelMarks(embeddings: EmbeddingTelemetry,annotations: AnnotationPur
   /** `request` between the marks that `opened` gives: the end is told when `request` is over, whichever way. */
   private def marked[A](opened: => IO[Marks])(request: ModelCall => IO[A]): IO[A] = IO.defer(opened).handleError(_ => unmarked).flatMap { marks =>
     val reported=new AtomicReference(Option.empty[ProviderUsage])
+    val refusedAs=new AtomicReference(Option.empty[FailureName])
     val call=new ModelCall {
       def queued: IO[Unit] = guarded(marks.queued)
       def started: IO[Unit] = guarded(marks.started)
       def left: IO[Unit] = guarded(marks.left)
       def answered(usage: ProviderUsage): IO[Unit] = IO { reported.set(Some(usage)) }
+      def refused(refusal: Throwable): IO[Unit] = IO { refusedAs.set(Some(name(refusal))) }
     }
     IO.defer(request(call)).guaranteeCase { outcome =>
       val end=outcome match {
-        case Outcome.Succeeded(_) => End.Completed
+        case Outcome.Succeeded(_) => refusedAs.get.fold(End.Completed)(End.Failed(_))
         case Outcome.Errored(error) => End.Failed(name(error))
         case Outcome.Canceled() => End.Cancelled
       }

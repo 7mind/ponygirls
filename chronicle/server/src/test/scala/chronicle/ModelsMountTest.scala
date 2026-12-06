@@ -7,14 +7,14 @@ import distage.*
 import io.circe.Json
 import izumi.logstage.api.Log
 import java.net.URI
-import java.net.http.{HttpClient,HttpRequest,HttpResponse}
+import java.net.http.{HttpClient,HttpRequest,HttpResponse,WebSocket}
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.{CompletableFuture,ConcurrentLinkedQueue,CountDownLatch,Semaphore,TimeUnit}
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.{CompletableFuture,CompletionStage,ConcurrentLinkedQueue,CountDownLatch,LinkedBlockingQueue,Semaphore,TimeUnit}
+import java.util.concurrent.atomic.{AtomicInteger,AtomicReference}
 import org.http4s.{Http as _,HttpApp}
 import org.http4s.client.Client
-import ponygirls.retrieval.{ModelReadingsWriter,ModelRecorder,ModelsPlane}
+import ponygirls.retrieval.{ManifestEvent,ModelReadingsWriter,ModelRecorder,ModelsPlane}
 import ponygirls.runtime.StartFailure
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -25,14 +25,19 @@ object ModelsMountCases extends munit.Assertions {
   /** The time of a case's Models view (ModelsTiming): a clock that stands until the case moves it a minute on, and a
     * wait to a minute boundary that ends when it does. The loop's two deadlines (its wait for the probe and its
     * stop, both `ModelReadingsWriter.ProbeDeadline` long) are waited for in real time; the clock stands thirty
-    * seconds past a minute, so no wait to a boundary is of that length. One loop a clock. */
+    * seconds past a minute, so no wait to a boundary is of that length. One loop a clock. The clock's readings are
+    * counted: the loop reads it while it makes a pass and not while it waits for its boundary, and the plane reads
+    * it once for each answer that it begins, before it reads anything of the store. */
   final class Minutes(start: Instant) {
     require(start.getEpochSecond%60==30,"a case's clock stands thirty seconds past a minute")
     private val current=new AtomicReference(start)
+    private val read=new AtomicInteger(0)
     private val (arrived,go)=(new Semaphore(0),new Semaphore(0))
-    val timing: ModelsTiming = ModelsTiming(IO(current.get),
+    val timing: ModelsTiming = ModelsTiming(IO { read.incrementAndGet(); current.get },
       wait => if(wait==ModelReadingsWriter.ProbeDeadline || wait==ModelReadingsWriter.StopDeadline) IO.sleep(wait) else IO.interruptible { arrived.release(); go.acquire() },ModelReadingsWriter.ProbeDeadline,ModelsPlane.ReadDeadline)
     def now: Instant = current.get
+    /** How often the view's clock was read so far. */
+    def readings: Int = read.get
     /** The minute the clock is in. */
     def minute: Long = current.get.getEpochSecond/60
     /** Returns when the loop waits for its next minute boundary: what it had to write and settle is done. */
@@ -66,6 +71,60 @@ object ModelsMountCases extends munit.Assertions {
     val (_,holder)=UploadHooks.started("models-mount-lock")(db.transaction { c => Sql.exec(c,s"LOCK TABLE $tables IN ACCESS EXCLUSIVE MODE"); taken.countDown(); release.await(90,TimeUnit.SECONDS); () })
     try { assert(taken.await(30,TimeUnit.SECONDS),"the tables are locked"); body } finally { release.countDown(); holder.get(30,TimeUnit.SECONDS) }
   }
+  /** The statements of the database that wait now for a lock of one of `tables`. */
+  def waiters(db: Database,tables: List[String]): Int = db.transaction(c => Sql.one(c,s"""SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype='relation'
+    AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation IN (${tables.map(table => s"to_regclass('$table')::oid").mkString(",")})""")(_.getInt(1)).get)
+  /** A browser's socket of the session `secret` on the server at `port`, as the dashboard opens it: a request is
+    * answered by the envelope of its id, and the server's pings are answered. */
+  final class BrowserSocket(port: Int,config: Config,secret: String) extends AutoCloseable {
+    private val inbox=new LinkedBlockingQueue[String]()
+    private val client=HttpClient.newHttpClient()
+    private def send(socket: WebSocket,envelope: ClientEnvelope): Unit = synchronized { socket.sendText(Wire.encode(ClientEnvelope.codecJson,envelope).noSpaces,true).get(30,TimeUnit.SECONDS); () }
+    private val socket=client.newWebSocketBuilder().header("Origin",config.allowedOrigin).header("Cookie",s"${config.sessionCookieName}=$secret").buildAsync(URI.create(s"ws://127.0.0.1:$port/api/ws"),new WebSocket.Listener {
+      private val text=new java.lang.StringBuilder()
+      override def onText(socket: WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
+        text.append(part)
+        if(last) {
+          val raw=text.toString; text.setLength(0)
+          val envelope=Wire.decode(ServerEnvelope.codecJson,Wire.parse(raw))
+          envelope.result match {
+            case Result.Ping(nonce) => send(socket,ClientEnvelope(envelope.requestId,Operation.Pong(nonce)))
+            case _ => inbox.offer(raw)
+          }
+        }
+        socket.request(1); CompletableFuture.completedFuture(null)
+      }
+    }).get(30,TimeUnit.SECONDS)
+    def request(operation: Operation): Result = {
+      val id=UUID.randomUUID()
+      send(socket,ClientEnvelope(id,operation))
+      val answer=Option(inbox.poll(IdentityCases.bound.toSeconds,TimeUnit.SECONDS)).map(text => Wire.decode(ServerEnvelope.codecJson,Wire.parse(text))).getOrElse(fail("the socket answers a request"))
+      assertEquals(answer.requestId,id)
+      answer.result
+    }
+    def close(): Unit = { socket.abort(); client.close() }
+  }
+  /** One MCP test of the session's user, asked as the dashboard asks it and so through the server's own dispatch (the
+    * socket's requests, the runs, the graph's model client and its tools): started with `prompt` and read until it
+    * is over. Its last snapshot. */
+  def mcpTest(port: Int,config: Config,secret: String,prompt: String): McpTestSnapshot = Using.resource(new BrowserSocket(port,config,secret)) { socket =>
+    assert(socket.request(Operation.Hello(List(Wire.versions.current))).isInstanceOf[Result.Hello])
+    val instance=socket.request(Operation.McpTestTools()) match {
+      case Result.McpTestTools(catalog) => catalog.instanceId
+      case other => fail(s"the tools of an MCP test were expected: $other")
+    }
+    val run=UUID.randomUUID()
+    def over(answer: Result): Option[McpTestSnapshot] = answer match {
+      case Result.McpTestRun(snapshot) => Option.when(snapshot.state!=McpTestState.Queued && snapshot.state!=McpTestState.Running)(snapshot)
+      // The run changed while its reader was checked: it is read again.
+      case Result.Error(failure) if failure.code=="mcp-run-changed" => None
+      case other => fail(s"a snapshot of the MCP test was expected: $other")
+    }
+    var last=over(socket.request(Operation.StartMcpTest(instance,run,prompt)))
+    val deadline=IdentityCases.bound.fromNow
+    while(last.isEmpty && deadline.hasTimeLeft()) { Thread.sleep(25); last=over(socket.request(Operation.ReadMcpTest(instance,run,0L,1))) }
+    last.getOrElse(fail("the MCP test comes to its end"))
+  }
   /** The rows of the minutes' table, by minute and series, whatever their writer. */
   def stored(db: Database): Set[(Long,String)] = db.transaction(c => Sql.rows(c,"SELECT minute,series FROM ch_model_minutes")(r => (r.getLong(1),r.getString(2)))).toSet
   def writers(db: Database): Int = db.transaction(c => Sql.one(c,"SELECT count(DISTINCT writer) FROM ch_model_minutes")(_.getInt(1)).get)
@@ -93,7 +152,9 @@ final class ModelsMountTest extends munit.FunSuite {
     config.copy(listenPort=port,allowedOrigin=s"http://127.0.0.1:$port")
   }(run)
   /** The cookie of a new browser session of the user `a`. */
-  private def session(store: PostgresStore,config: Config): (String,String) = "Cookie" -> s"${config.sessionCookieName}=${Fixtures.signIn(new Auth(store.db,config),LoginRequest("a","synthetic"))._2}"
+  private def session(store: PostgresStore,config: Config): (String,String) = "Cookie" -> s"${config.sessionCookieName}=${secret(store,config)}"
+  /** The secret of a new browser session of the user `a`. */
+  private def secret(store: PostgresStore,config: Config): String = Fixtures.signIn(new Auth(store.db,config),LoginRequest("a","synthetic"))._2
   private val summaryPath=ModelsPlane.Root
   private def history(range: String): String = s"${ModelsPlane.Root}/history/$range"
   private def entry(history: Json,role: String,purpose: String): Json =
@@ -109,13 +170,17 @@ final class ModelsMountTest extends munit.FunSuite {
     receipt.sessionId
   }
 
-  test("S1: a session that the worker annotates and embeds and a search by meaning are, a minute later, completed calls of three pairs in the history, with their sizes and tokens; the summary has both models and the index in pieces") { scenario { (config,store,stub) =>
+  test("S1: a session that the worker annotates and embeds, a search by meaning and an MCP test are, a minute later, completed calls of the four pairs in the history, with their sizes and tokens; the summary has both models and the index in pieces") { scenario { (config,store,stub) =>
     stub.usage=Some(Json.obj("prompt_tokens"->Json.fromInt(11),"completion_tokens"->Json.fromInt(7)))
+    // A request with tools is the MCP test's: its model answers it at once, in words. Every other one is the annotator's.
+    stub.chatReply = body => Option.when(Wire.parse(body).hcursor.downField("tools").succeeded)(McpTestFixtures.finalReply("synthetic response").noSpaces)
     val minutes=new Minutes(start)
     timed(declaredFile(config),true,minutes.timing) { running =>
       val receipt=store.postgres.ingest("a",Fixtures.snapshot())
       awaited(s"the job is indexed: ${IdentityCases.job(store.db,receipt.jobId)}")(IdentityCases.job(store.db,receipt.jobId)._1=="Complete")
       assert(running.search(IdentityCases.readToken(store.db,config,"a"),"synthetic",SearchMode.Semantic).isRight)
+      val tested=mcpTest(running.port,config,secret(store,config),"synthetic request")
+      assertEquals((tested.state,tested.failure),(McpTestState.Complete,None),tested.toString)
       minutes.pass()
       val cookie=session(store,config)
       val recorded=minutes.minute-1
@@ -130,6 +195,10 @@ final class ModelsMountTest extends munit.FunSuite {
         assertEquals(calls.hcursor.downField("range").downField("total").get[Long]("count").toOption,Some(total(calls,"completed")),calls.noSpaces)
       }
       assertEquals(total(annotation,"outputTokens"),7L*total(annotation,"completed"))
+      // The MCP test was one request of its model, whose reply was taken: the fourth pair, with that reply's tokens.
+      val tests=entry(past.json,"annotation","mcp-test")
+      assertEquals((total(tests,"completed"),tests.hcursor.downField("range").downField("failed").focus,total(tests,"inputTokens"),total(tests,"outputTokens"),total(tests,"usageCalls"),
+        tests.hcursor.downField("range").downField("total").get[Long]("count").toOption),(1L,Some(Json.obj()),11L,7L,1L,Some(1L)),tests.noSpaces)
       val pieces=store.db.transaction(c => GenerationRows.pieceCount(c,Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",receipt.sessionId)(_.getObject(1,classOf[UUID])).get)).toLong
       assert(pieces>=1L)
       assertEquals(total(documents,"texts"),pieces,"one input a piece")
@@ -173,15 +242,28 @@ final class ModelsMountTest extends munit.FunSuite {
         assertEquals((answer.status,answer.json.hcursor.get[Int]("version").toOption),(200,Some(1)),path)
         assertEquals((answer.header("Set-Cookie"),answer.header("Cache-Control"),answer.header("Content-Type")),(Nil,List("no-store"),List("application/json")),path)
       }
-      // Refused before anything of the readings is read: each answer comes while no reader gets at their tables.
-      locked(store.db,"ch_model_minutes,ch_model_hours,ch_model_adoptions,ch_embedding_manifests") {
-        List(summaryPath,history("1h"),s"${ModelsPlane.Root}/no-such-resource").foreach { path =>
-          answered(ask(path),401,"unauthorized")
-          answered(ask(path,"Cookie" -> s"${config.sessionCookieName}=forged"),401,"unauthorized")
-          answered(ask(path,token),403,"forbidden")
-          answered(ask(path,cookie,token),403,"forbidden")
+      // Refused before anything of the readings is read: each answer comes while no reader gets at their tables,
+      // and the store is not asked for it. A read of a held table waits for it until its statement's time has run
+      // out, and every read of an answer follows the plane's reading of its clock: so, while a refused request is
+      // answered, no statement waits for a held table, and the clock, which the loop leaves alone until its minute
+      // ends, is not read.
+      val held=List("ch_model_minutes","ch_model_hours","ch_model_adoptions","ch_embedding_manifests")
+      minutes.idle()
+      locked(store.db,held.mkString(",")) {
+        def unread(request: => Answer): Answer = {
+          val begun=minutes.readings
+          val pending=CompletableFuture.supplyAsync[Answer](() => request)
+          while(!pending.isDone) { assertEquals(waiters(store.db,held),0,"a statement waits for a held table while a refused request is answered"); Thread.sleep(5) }
+          assertEquals(minutes.readings,begun,"the view began an answer to a refused request")
+          pending.get(30,TimeUnit.SECONDS)
         }
-        answered(ask(summaryPath,cookie,"Origin" -> "http://another.example"),403,"forbidden")
+        List(summaryPath,history("1h"),s"${ModelsPlane.Root}/no-such-resource").foreach { path =>
+          answered(unread(ask(path)),401,"unauthorized")
+          answered(unread(ask(path,"Cookie" -> s"${config.sessionCookieName}=forged")),401,"unauthorized")
+          answered(unread(ask(path,token)),403,"forbidden")
+          answered(unread(ask(path,cookie,token)),403,"forbidden")
+        }
+        answered(unread(ask(summaryPath,cookie,"Origin" -> "http://another.example")),403,"forbidden")
       }
       // A signed-in browser's other requests under the path.
       answered(ask(summaryPath+"?range=1h",cookie),400,"invalid")
@@ -276,6 +358,61 @@ final class ModelsMountTest extends munit.FunSuite {
     assertEquals(writers(store.db),2,"each process under a writer of its own")
   }}
 
+  test("S5 with a reported identity that is held: while the embedding service reports another manifest than the bound one, without a restart, the summary has the hold and no notice of a rebuild, though the sessions are still pending under the process's profile; before the hold and once the service reports the bound manifest again the notice is there") { scenario { (config,store,stub) =>
+    published(store,"a",2)
+    val cookie=session(store,config)
+    // The process starts under another embedding space than the session is published under, which its service
+    // reports: it adopts that manifest, and the session is to be embedded again. No worker embeds it.
+    val bound=IdentityCases.manifest(IdentityCases.revised(config,"space-2")); val other=IdentityCases.manifest(IdentityCases.revised(config,"space-3"))
+    stub.serve(bound)
+    val minutes=new Minutes(start)
+    timed(IdentityCases.reportedFile(config,stub),false,minutes.timing) { running =>
+      /** Of a summary: the identity's state, the manifest it says the service reports, and the notice of a rebuild. */
+      def shown: (Option[String],Option[String],Option[Json]) = {
+        val answer=get(running.port,summaryPath,cookie); assertEquals(answer.status,200,answer.body)
+        val embedding=answer.json.hcursor.downField("embedding")
+        assertEquals((embedding.downField("manifest").get[String]("id").toOption,embedding.get[String]("source").toOption),(Some(bound.id),Some("reported")),answer.body)
+        (embedding.downField("identity").get[String]("state").toOption,embedding.downField("identity").downField("reported").get[String]("id").toOption,embedding.downField("rebuilding").focus)
+      }
+      /** The pieces that the minute before the clock's has as pending and as embedded in the stored history. */
+      def pending: (Option[Long],Option[Long]) = {
+        val past=get(running.port,history("1h"),cookie); assertEquals(past.status,200,past.body)
+        def last(member: String): Option[Long] = past.json.hcursor.downField("index").get[List[Option[Long]]](member).toOption.flatMap(_.takeRight(2).head)
+        (last("pending"),last("embedded"))
+      }
+      minutes.pass()
+      assertEquals((shown,pending),((Some("verified"),None,Some(Json.True)),(Some(2L),Some(0L))),"before the hold")
+      stub.serve(other)
+      awaited("the binding learns that its service reports another manifest")(running.lines.contains(ManifestEvent.Changed(bound.id,other).line))
+      assertEquals(shown,(Some("changed"),Some(other.id),None),"the hold, and no notice of a rebuild")
+      // The sessions are as pending as they were: the minute that follows reads them so.
+      minutes.pass()
+      assertEquals((shown,pending),((Some("changed"),Some(other.id),None),(Some(2L),Some(0L))),"a minute into the hold")
+      stub.serve(bound)
+      awaited("the binding verifies the bound manifest again")(running.lines.contains(ManifestEvent.Restored(bound.id).line))
+      assertEquals(shown,(Some("verified"),None,Some(Json.True)),"the hold over")
+    }
+  }}
+
+  test("S2 through the server: an MCP test whose model answers its second round with the tool call id of its first again fails `model-output`, as it did; a minute later the history has one completed call of annotation/mcp-test and one failed under `model-output`, with the tokens of the first reply alone") { scenario { (config,store,stub) =>
+    stub.usage=Some(Json.obj("prompt_tokens"->Json.fromInt(11),"completion_tokens"->Json.fromInt(7)))
+    // Every reply of the model asks for one search under the same id, and reports its usage: the first is a reply
+    // that the run takes, whose search it makes; the second, given the search's result, uses that id again.
+    stub.chatReply = _ => Some(McpTestFixtures.toolReply(List(("call-1","search_sessions",Json.obj("query"->Json.fromString("synthetic"),"mode"->Json.fromString("lexical"),"limit"->Json.fromInt(1)))),None).noSpaces)
+    val minutes=new Minutes(start)
+    timed(declaredFile(config),false,minutes.timing) { running =>
+      val ended=mcpTest(running.port,config,secret(store,config),"synthetic request")
+      assertEquals((ended.state,ended.failure.map(_.code)),(McpTestState.Failed,Some("model-output")),ended.toString)
+      assertEquals(stub.chatCalls.get,2,"the model was asked for two rounds")
+      minutes.pass()
+      val past=get(running.port,history("1h"),session(store,config))
+      assertEquals(past.status,200,past.body)
+      val calls=entry(past.json,"annotation","mcp-test")
+      assertEquals((total(calls,"completed"),calls.hcursor.downField("range").downField("failed").focus,total(calls,"inputTokens"),total(calls,"outputTokens"),total(calls,"usageCalls")),
+        (1L,Some(Json.obj("model-output"->Json.fromLong(1L))),11L,7L,1L),calls.noSpaces)
+    }
+  }}
+
   /** The production graph on the suite's database, its own lifecycle's start made, with `overrides` and a log that
     * keeps its lines. */
   private def graph[A: Tag](config: Config,db: Database,overrides: Module,lines: ConcurrentLinkedQueue[String])(use: A => IO[Unit]): Unit = {
@@ -330,7 +467,7 @@ final class ModelsMountTest extends munit.FunSuite {
     }
     val asked=Vector(Json.obj("role"->Json.fromString("system"),"content"->Json.fromString(McpToolModelCodec.system)),Json.obj("role"->Json.fromString("user"),"content"->Json.fromString("synthetic request")))
     graph[ModelsMountGraph](store.config,store.db,answering,new ConcurrentLinkedQueue[String]()) { wired =>
-      wired.model.complete("a",wired.model.request(asked,McpTestFixtures.definitions),McpTestFixtures.definitions).map { answered =>
+      wired.model.complete("a",wired.model.request(asked,McpTestFixtures.definitions),McpTestFixtures.definitions,Set.empty).map { answered =>
         assertEquals(answered.response,Some("synthetic response"))
         val held=wired.recorder.drain().readings.map(reading => reading.series.name -> reading.value).toMap
         assertEquals(List("completed","input_tokens","output_tokens","usage_calls").map(measure => held.get(s"annotation/mcp-test/$measure")),List(Some(1L),Some(11L),Some(7L),Some(1L)))
