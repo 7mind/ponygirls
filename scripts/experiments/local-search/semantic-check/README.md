@@ -44,3 +44,25 @@ again, without a service.
 `results/development-before-restart.json` is the trace of the first development run, made before the embedding
 service was restarted under another manifest id. It is kept as a trace and is not counted; it lacks the two
 members `ranAt` and `adoptedAt`, which the runner writes since.
+
+## The check again (unit S5a2)
+
+The addendum to the protocol is `semantic-check-protocol-addendum.md`, the results are
+`semantic-check-2-results.md`, both beside the protocol. The corpus is the first check's.
+
+```bash
+search=$(nix build --no-link --print-out-paths .#ponygirls-pi-search)
+node scripts/experiments/local-search/semantic-check/run-2.mjs --search "$search" \
+  --operation-url URL --manifest-url URL --credential-file PATH --groups all
+```
+
+| File | What |
+|---|---|
+| `settings-2.mjs` | What the addendum fixes, as constants: the seed, the two sets, the quotas |
+| `sample-2.mjs`, `targets-2.json` | The sampler of the second check and its 200 targets, in documents that held no target of the first check |
+| `questions/set-p.json`, `questions/set-r.json` | The 100 paraphrase questions and the 100 recall questions, each with a lookup query |
+| `questions-2.mjs`, `check-questions-2.mjs`, `show-targets-2.mjs` | The check of the questions, the count of the words a question shares with its chunk, and the printer of target chunks |
+| `embed.mjs`, `run-2.mjs` | The embedding by steps, and the runner: four arms for set P, set R and the first check's held-out questions (`--groups smoke` tries it on the first check's development questions) |
+| `measure-2.mjs` | The measurer: recall of the four arms with intervals, the paired figures, the controls, the secondary figures |
+| `join-look.mjs` | A look after the run, no part of the addendum: what a page of `hybrid` is made of |
+| `results/second-*.json` | The traces of the second check; `second-smoke.json` is the trial of the runner and is not counted |
