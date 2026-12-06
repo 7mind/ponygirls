@@ -27,7 +27,8 @@ With `NAME=trial` the stage 1 launchers run on a trial corpus of 100 sessions: t
 
 ## Stage 3: the final test, once
 
-By the coordinator's word and not before 2026-12-08T01:00:00Z, on the GPUs the coordinator names (never GPU 0).
+By the coordinator's word, after the reviewer's check of the change that ends the window at 2026-12-06T21:58:09Z
+(the owner's decision; the plan's 12.10), on the GPUs the coordinator names (never GPU 0).
 The plan's 12.8 and 12.9 say which command holds which sentence; this is what the operator does.
 
 1. The scripts' directory has no uncommitted change, and stays so: no commit is made between the manifest and the
