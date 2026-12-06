@@ -393,9 +393,14 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     * is `windowWork` and nothing else, whatever `published` says, which is not read: the same rows read and the same
     * row put, the reference of a decision that another run of the claim's source and profile accepted for the key's
     * content hash ([[taken]]), in a unit of its own name ([[Units.WindowDecision]]). Beside them one question is
-    * asked, whether a second space is registered, of the registry's rows, which travel in the statement that reads
-    * the claim's authority: it costs no statement, and nothing of a publication, of a run or of another profile's
-    * work is read for it.
+    * asked, whether a second space is registered, of the registry's rows: nothing of a publication, of a run or of
+    * another profile's work is read for it. The question is over the whole registry, which this layout keys by the
+    * profile's name. Its first page travels in the statement that reads the claim's authority, so the question
+    * costs no statement while the registry fits one page, fewer than [[Users.PageRows]] (1,000) profiles; a larger
+    * registry costs one statement more for each further page, and a full last page the probe of the empty next
+    * one ([[Registry.read]]), in the read and again in the unit that records a reference. The registry gains a row
+    * only when a start declares a profile that was never declared before: it grows with a deployment's changes of
+    * configuration, and not with the archive or the load.
     *
     * '''Where a second space is registered the read is refused''', [[NotBuilt]] (slice A3-4): by the read, and by
     * the unit at its own head when a start registered the space between the two; nothing is written, and no caller
@@ -409,11 +414,14 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     case None => WindowDecision.Undecided
   }
   /** A read of one unit, under the claim's authority; it writes nothing. The statement that reads the claim's
-    * authority gives the source's row, which names the published generation and its revision, and the registry's
-    * first page. None where the source has published nothing. Else the generation's row, by its key, gives its
-    * profile: None unless that profile and the claim's are registered profiles of one annotation identity
-    * ([[Registry.identity]]; the claim's own profile is of its own). A generation of the claim's revision is
-    * answered with the claim's count of messages. For one of another revision the extents of the two revisions are
+    * authority gives the source's row, which names the published generation and its revision, and the row of the
+    * claim's profile, by its key. None where the source has published nothing, or the claim's profile is not
+    * registered. Else the generation's row, by its key, gives its profile: None unless that profile and the claim's
+    * are registered profiles of one annotation identity ([[StoredProfile.identifies]]). The two profiles that the
+    * rule names are compared and no other is read: the generation's own, by its key, where it is another than the
+    * claim's (a statement more, which no job of this store meets before a retargeting exists), and no page of the
+    * registry, so what the read costs is the same for a registry of any size. A generation of the claim's revision
+    * is answered with the claim's count of messages. For one of another revision the extents of the two revisions are
     * read by one statement over the typed columns of their rows, which fetches no envelope ([[Reads.extents]]): the
     * generation is answered with its revision's count of messages when the two revisions are of one epoch and the
     * published one holds no more messages than the claim's, and not otherwise. PostgreSQL's reading of the port's
@@ -423,12 +431,15 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     * row of the rule is kept in that state too, and the rule does not ask on which space the generation's profile
     * is. No run of this store is a rebuild's yet (slice A5), so the port's None for such a run has nothing to read. */
   def publishedContent(claim: Claim): Option[PublishedContent] = reading { view =>
-    val (found, _, ranges) = standing(view, claim, Vector.empty, Vector(Registry.page))
+    // No key of this store holds a profile's name beyond its bound: such a claim is of no registered profile.
+    val (found, rows, _) = standing(view, claim, if (Keys.fits(claim.profile)) Vector(ChronicleKinds.Profile.name -> ProfileRow.kind.key(claim.profile)) else Vector.empty)
     authorized(found, prefix = false)
     for {
       published <- found.source.flatMap(_.published)
+      claimed <- rows.headOption.flatten.map(ProfileRow.value)
       generation <- view.get(ChronicleKinds.Gen.name, GenRow.key(claim.sessionId, published.generation)).map(GenRow.value)
-      if Registry.read(view, ranges(0)).identity(generation.profile, claim.profile)
+      held <- if (generation.profile == claim.profile) Some(claimed) else view.get(ChronicleKinds.Profile.name, ProfileRow.kind.key(generation.profile)).map(ProfileRow.value)
+      if claimed.identifies(held)
       messages <- if (published.revision == claim.revision) Some(claim.messages.count) else {
         val extents = Reads.extents(view, claim.sessionId, List(published.revision, claim.revision))
         for { of <- extents.get(published.revision); claimed <- extents.get(claim.revision) if of.epoch == claimed.epoch && of.messages <= claimed.messages } yield of.messages

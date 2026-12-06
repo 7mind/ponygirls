@@ -138,20 +138,18 @@ private[clickhouse] object ProfileRow {
   * configuration) and never with the archive. */
 private[clickhouse] final case class Registry(profiles: Vector[StoredProfile]) {
   private def of(profile: String): Option[StoredProfile] = profiles.find(_.profile == profile)
-  /** Whether `one` and `other` are registered profiles of one annotation identity; a profile is of its own. A
-    * profile that is not registered is of none. */
-  def identity(one: String, other: String): Boolean = of(one).exists(found => of(other).exists(found.identifies))
   /** Whether a profile of `profile`'s annotation identity is registered on another embedding space than `profile`'s
     * (PostgreSQL's `PublishedDecisions.secondSpace`). A second profile of the identity on the same space is none, and
     * a profile that is not registered has none. */
   def secondSpace(profile: String): Boolean = of(profile).exists(own => profiles.exists(other => other.identifies(own) && other.space != own.space))
 }
 private[clickhouse] object Registry {
-  /** The first page of the registry: a range that a unit asks in its one statement of several reads, beside the rows
-    * it reads anyway. */
+  /** The first page of the registry, [[Users.PageRows]] (1,000) rows at the most: a range that a unit asks in its one
+    * statement of several reads, beside the rows it reads anyway. */
   val page: KeyRange = ChronicleKinds.Profile.page()(None, Users.PageRows)
-  /** The registry in the unit's state, given its first page: a statement more for every [[Users.PageRows]] profiles
-    * beyond that page, and none on a store with fewer. */
+  /** The registry in the unit's state, given its first page. A first page that is not full is the whole registry,
+    * and no statement is sent. A full page is followed by a statement for the next one, until a page is not full:
+    * a statement more for each further page, and for a full last page the probe of the empty next one. */
   def read(view: ReadView, first: Vector[Row]): Registry = Registry(Users.rest(view, ChronicleKinds.Profile, first).map(ProfileRow.value))
 }
 

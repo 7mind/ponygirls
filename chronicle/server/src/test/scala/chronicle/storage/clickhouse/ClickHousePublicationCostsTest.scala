@@ -126,6 +126,12 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     storage.writing(JobRows.put(_, complete.copy(state = JobState.Queued, run = UUID.randomUUID(), fence = complete.fence + 1, attempts = 0, retryEpoch = complete.retryEpoch + 1)))
     val again = owned(storage).getOrElse(fail("the job is claimed again"))
     cost("publishedContent, the published generation of the claim's revision", reads ++ List("key of ch.gen"))(assertEquals(storage.publishedContent(again).map(_.revision), Some(again.revision)))
+    // A generation of another profile than the claim's, which no job of this store meets before a retargeting
+    // exists (its row is written again under another profile's name here): that profile's row is read by its key, one
+    // statement more, and no page of the registry.
+    val published = storage.reading(_.get(GenRow.kind.name, GenRow.key(again.sessionId, source(storage, again.sessionId).published.get.generation)).map(GenRow.value)).get
+    storage.writing(_.put(GenRow.row(published.copy(profile = "a-profile-that-no-start-registered"))))
+    cost("publishedContent, a published generation of another profile than the claim's", reads ++ List("key of ch.gen", "key of ch.profile"))(assertEquals(storage.publishedContent(again), None))
     println(s"chronicle-clickhouse cost: $statements statements in all")
   }}
 
