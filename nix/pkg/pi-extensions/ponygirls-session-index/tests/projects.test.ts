@@ -7,7 +7,7 @@ import test from 'node:test';
 import { partDocuments } from '../src/engine.ts';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { nearestExisting, projectOf } from '../src/projects.ts';
-import { Corpus, MARKER, header, holdingBench, user, withScratch, write } from './support.ts';
+import { Corpus, MARKER, header, holdingBench, stateOf, user, withScratch, write } from './support.ts';
 
 function git(directory: string, ...args: string[]): void {
   execFileSync('git', ['-C', directory, '-c', 'user.name=test', '-c', 'user.email=test@example.org', '-c', 'init.defaultBranch=main', '-c', 'commit.gpgsign=false', ...args],
@@ -90,6 +90,59 @@ test('a subagent\'s session found before its governing session takes that sessio
       assert.deepEqual(made.index.catalogue.files().map((file) => [file.session, file.project]), [['early', governing], ['late', governing]]);
     } finally {
       made.close();
+    }
+  });
+});
+
+test('two main files of one session id: their subagent\'s session is placed the same in whatever order the files are found', async () => {
+  await withScratch(async (scratch) => {
+    const [first, second, own] = [join(scratch, 'repository-a'), join(scratch, 'repository-b'), join(scratch, 'own')];
+    for (const directory of [first, second, own]) mkdirSync(directory);
+    const corpus = new Corpus(scratch);
+    // As `pi --session-id shared` run in two directories leaves them.
+    const mains = [
+      { path: corpus.mainPath('--a--', 'shared'), entries: [header('shared', first), user(1, `${MARKER} prompt`)] },
+      { path: corpus.mainPath('--b--', 'shared'), entries: [header('shared', second), user(1, `${MARKER} prompt`)] },
+    ];
+    const subagent = { path: corpus.subagentPath('shared', 'agent-1', 'child'), entries: [header('child', own), user(1, `${MARKER} task`)] };
+    const orders = [[mains[0]!, subagent, mains[1]!], [mains[1]!, subagent, mains[0]!], [subagent, mains[1]!, mains[0]!], [mains[0]!, mains[1]!, subagent]];
+    for (const [at, order] of orders.entries()) {
+      for (const file of [...mains, subagent]) rmSync(file.path, { force: true });
+      const made = holdingBench({ root: join(scratch, `index-${at}`), agentDirectory: corpus.agentDirectory });
+      try {
+        // Each file appears in a pass of its own.
+        for (const file of order) {
+          write(file.path, file.entries);
+          await made.pass('everything');
+        }
+        assert.equal(made.index.catalogue.files().find((file) => file.session === 'child')!.project, first, 'the project of the main file whose path sorts first');
+        const once = holdingBench({ root: join(scratch, `once-${at}`), agentDirectory: corpus.agentDirectory });
+        try {
+          await once.pass('everything');
+          assert.deepEqual(stateOf(made.index, corpus), stateOf(once.index, corpus), 'as one pass over the same files');
+        } finally {
+          once.close();
+        }
+      } finally {
+        made.close();
+      }
+    }
+    const fresh = holdingBench({ root: join(scratch, 'fresh'), agentDirectory: corpus.agentDirectory });
+    try {
+      await fresh.pass('everything');
+      // The file that placed the subagent's session goes: the other one of the id places it, as a new build does.
+      rmSync(mains[0]!.path);
+      await fresh.pass('everything');
+      assert.equal(fresh.index.catalogue.files().find((file) => file.session === 'child')!.project, second);
+      const after = holdingBench({ root: join(scratch, 'after'), agentDirectory: corpus.agentDirectory });
+      try {
+        await after.pass('everything');
+        assert.deepEqual(stateOf(fresh.index, corpus), stateOf(after.index, corpus));
+      } finally {
+        after.close();
+      }
+    } finally {
+      fresh.close();
     }
   });
 });
