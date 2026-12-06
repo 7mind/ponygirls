@@ -93,7 +93,8 @@ export function verifyHaystack(cases) {
   assert.deepEqual([hitsOf(readings, 'lexical, a colon').hits, hitsOf(readings, 'lexical, a colon').mode], [[], 'lexical']);
   assert.ok(hitsOf(readings, 'lexical, the longest query').hits.length >= 1, 'a query of the longest length is searched');
   assert.deepEqual(readings.get('an error: a query beyond the longest'), { kind: 'failed', reason: 'error unavailable: unavailable' });
-  assert.equal(readings.get('an error: a NUL character').kind, 'failed', JSON.stringify(readings.get('an error: a NUL character')));
+  // A NUL in the query does not reach the search: the server refuses the request that carries it.
+  assert.deepEqual(readings.get('an error: a NUL character'), { kind: 'failed', reason: 'MCP HTTP request failed with status 400: {"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"bad-envelope"}}' });
   // Each read call returned the record of its hit.
   for (const recorded of cases) {
     for (const read of recorded.reads) assert.equal(mcpAnswer(read.outcome).structured.key, read.call.args.key, `${recorded.name}: get returned ${read.call.args.key}`);
@@ -153,8 +154,9 @@ export function verifyManure(cases) {
   // A colon in the caller's text makes no field: the project, the mode and the tags stay what recall asked for, and the words are words to find.
   assert.deepEqual([hitsOf(readings, 'lexical, a colon').hits, hitsOf(readings, 'lexical, a colon').mode], [[], 'lexical']);
   assert.ok(hitsOf(readings, 'lexical, the longest text').hits.length >= 1, 'a text of the longest length is searched');
-  assert.equal(readings.get('a refused text: beyond the longest').kind, 'failed', JSON.stringify(readings.get('a refused text: beyond the longest')));
-  assert.equal(readings.get('an error: a NUL character').kind, 'failed', JSON.stringify(readings.get('an error: a NUL character')));
+  // The server has no refusal of its own for either: it answers with its errors for what it did not expect.
+  assert.deepEqual(readings.get('a refused text: beyond the longest'), { kind: 'failed', reason: 'search-unavailable: search-unavailable' });
+  assert.deepEqual(readings.get('an error: a NUL character'), { kind: 'failed', reason: 'unavailable: unavailable' });
   // Each read call returned the artifact of its hit.
   for (const recorded of cases) {
     for (const read of recorded.reads) assert.equal(JSON.parse(mcpAnswer(read.outcome).text).artifact_id, read.call.args.artifact_id, `${recorded.name}: get_artifact returned ${read.call.args.artifact_id}`);
@@ -191,7 +193,7 @@ export const CHRONICLE_CASES = [
   // The server itself refuses a project beyond its bound; the adapter plans no such call.
   { name: 'a refused project: beyond the longest', query: query('kestrel gateway', 'lexical', { scope: 'all' }),
     direct: { tool: CHRONICLE_SEARCH, args: { query: 'kestrel gateway', mode: 'lexical', project: directoryOf(CHRONICLE_LONGEST_PROJECT + 1), limit: 10 } } },
-  { name: 'an error: a NUL character', query: query('kestrel\u0000gateway', 'lexical') },
+  { name: 'lexical, a NUL character', query: query('kestrel\u0000gateway', 'lexical') },
 ];
 const titlesOf = reading => reading.hits.map(hit => /^session [0-9a-f-]{36} "([^"]+)" /.exec(hit.what)[1]).sort();
 export function verifyChronicle(cases) {
@@ -244,7 +246,8 @@ export function verifyChronicle(cases) {
   assert.equal(refused.kind, 'failed', JSON.stringify(refused));
   assert.match(refused.reason, /^Validation failed for tool "mcp__chronicle__search_sessions": - query: expected at most 2048 characters/);
   assert.deepEqual(readings.get('a refused project: beyond the longest'), { kind: 'failed', reason: 'invalid: invalid text length' });
-  assert.equal(readings.get('an error: a NUL character').kind, 'failed', JSON.stringify(readings.get('an error: a NUL character')));
+  // A NUL between two words is answered: the sessions that have the two words side by side.
+  assert.deepEqual(titlesOf(hitsOf(readings, 'lexical, a NUL character')), [LEDGER, AUDIT, ROLLOUT].sort());
   // Each read call returned the passage of its hit, from that hit's session.
   for (const recorded of cases) {
     const reading = readings.get(recorded.name);
