@@ -90,8 +90,34 @@ offset is beyond it or not by the rule of `words`; so a page that `words` refuse
 answered here. A query whose words no chunk holds is answered with an empty page. A query of one run that is one
 word is answered as `words` answers it.
 
-**Scope** restricts these searches to the documents whose keys it lists, inside SQLite. An `unnarrowed` answer
-stays `unnarrowed` under a scope.
+**Scope** restricts these searches, inside SQLite, to the documents whose keys it lists (`keys`) or to the
+documents of the groups it names (`groups`, below). An `unnarrowed` answer stays `unnarrowed` under a scope.
+
+**Groups.** A document can name one group: `put({ key, digest, text, group })`, a string within the bounds of a key
+(`name-not-storable` otherwise). A `put` without `group` says the document belongs to none. A `put` of a key with
+the digest held and another group, or none, changes the group and nothing else: the text is not read, no chunk is
+cut again and no vector is lost; with the same group too it writes nothing. A `put` of another digest replaces the
+document in the group that put names.
+
+`literalCandidates`, `words` and `anyWords` take `{ kind: 'groups', groups }`, a set of names. The narrowing is
+exact: the answer is the answer of the same call without a scope with the documents of other groups and of no group
+left out, in the same order and with the same scores; `total` and a page's `limit` count what is left. The scores
+are still those of the whole index. An empty set, and names that no document has, give the empty answer
+(`{ hits: [], total: 0 }`, `{ kind: 'narrowed', keys: ∅ }`); an offset above 0 is then refused as beyond any other
+total. The filter is one comparison a match and no list of keys, so it costs what the search without a scope
+costs, or less (Limits, below).
+
+`removeGroup(group)` removes documents of the group with their chunks and vectors, as `remove` does for one. One
+call removes whole documents, in the order they were put, until those removed had 256 chunks together
+(`REMOVE_GROUP_CHUNKS`; a document without a chunk counts as one) or none is left, in one write transaction, and
+returns `{ removed, left }`: the documents it removed and the documents of the group still there. `left` above 0:
+call again. Another connection reads the state before a call or after it. The bound is there for the write lock
+(Limits). A name that is no group's removes nothing. Inside `transaction` the call is part of the caller's
+transaction, bound and all.
+
+The vectors, the graph and the search by meaning are not narrowed to groups: `Vectors.counts`, `Vectors.exact`,
+`VectorGraph.nearest`, `nearestHeld`, `semantic` and `hybrid` refuse a scope of groups (`scope-of-groups`) and never
+answer as if it were not there.
 
 **The directory.** An index on disk is a directory that the engine owns. `openSearchIndex` creates it where there
 is none (its parent must exist) and sets the directory it created to mode 0700, whatever the process's umask. It
@@ -139,6 +165,14 @@ vectors, and a change of the chunk rule empties both. An index made before the s
 when it is opened and loses nothing. A connection whose index was emptied, in either half, by a process of other
 versions fails each call with `IndexVersionChanged`. A database without a version record is not touched: opening it
 fails.
+
+**An index made before a document could name a group** (the engine up to commit `3ff457ff8`) gains the groups when
+it is opened and loses nothing: its table of documents gets one column, a table of group names and an index over
+the documents that have a group are added, no version changes, and every document of it has no group. A process of
+that earlier engine goes on working on an index that this one has opened, beside it or after it: it reads every
+document, grouped or not, and answers as this engine answers without a scope. What it writes it writes as it always
+did, so a document that it puts, or replaces with another text, has no group afterwards, also where the document
+replaced had one; a document it leaves alone, or puts again with the digest held, keeps its group.
 
 ## Vectors
 
@@ -208,7 +242,8 @@ vectors; `dropVectorSpace(index, id)` deletes a space with its vectors, after wh
 number of dimensions. An id that no space is held under, or that no space can have, deletes nothing.
 
 **Scope, transactions and connections** are those of the store: a scope is filtered inside SQLite, every call is
-one transaction or part of the caller's, and what one connection commits another reads.
+one transaction or part of the caller's, and what one connection commits another reads. A scope is everything or a
+set of keys: a scope of groups is refused (`scope-of-groups`).
 
 **Limits.** `exact` is a measuring instrument: 20,000 vectors of 768 dimensions took 0.15 to 0.2 s in memory. It
 visits the vectors of every space of the index to find those of one, and those of every key to find those of a
@@ -740,7 +775,8 @@ of chunks without a vector and stores the vectors that come back; lets the graph
   page means that nothing was ranked.
 - **Refusals** (`SemanticRefusal`, with its `reason`), looked for in this order: `closed`; `cancelled` (the signal
   was aborted, before the call or while the query was out; nothing that the service answered after that is kept);
-  `not-configured`; `held`;
+  `scope-of-groups` (a scope of groups: the search by meaning is not narrowed to groups, and does not ignore the
+  narrowing); `not-configured`; `held`;
   `not-adopted`; `query-too-long` (the bound of the word search, `MAX_QUERY_UNITS`); `blank-query` (nothing but
   white space); `limit-out-of-range` (1 to 100); `offset-out-of-range`; `beyond-window` (the page does not end
   within the first 100); for `hybrid`, `words-refused` with the word search's own refusal (a query without a word
