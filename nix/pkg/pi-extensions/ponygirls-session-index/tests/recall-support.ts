@@ -14,7 +14,8 @@ export const ACTIVITY_WORD = 'zulu';
 export const CONVERSATION_WORD = 'yankee';
 /** Holds every trigram of `alpha bravo` and not the text itself: the index names it a candidate of that literal. */
 export const DECOY = 'alpha zz ha b a bravo';
-const DAY = 24 * 3600 * 1000;
+const HOUR = 3600 * 1000;
+const DAY = 24 * HOUR;
 export const FIRST_START = Date.parse('2026-11-01T08:00:00.000Z');
 
 export interface Fixture {
@@ -24,6 +25,9 @@ export interface Fixture {
   readonly project: string;
   readonly governing: string | null;
   readonly started: number;
+  /** The time of the file's last entry: later for some sessions that started earlier. */
+  readonly lastEntry: number;
+  readonly name: string | null;
 }
 
 /** Sixteen sessions in three projects: ten main ones, each started a day after the one before, and six of subagents. */
@@ -59,9 +63,15 @@ export function fixtures(corpus: Corpus, scratch: string, seed: number): Fixture
     const project = main ? projects[at % projects.length]! : projects[((at - 10) % 4) % projects.length]!;
     const session = `session-${at}`;
     const started = FIRST_START + at * DAY;
+    const lastEntry = FIRST_START + 30 * DAY + ((at * 7) % 16) * HOUR;
+    const name = at === 2 ? 'a named session' : null;
     const path = main ? corpus.mainPath(`--p${at % projects.length}--`, session) : corpus.subagentPath(governing!, `agent-${at}`, session);
-    write(path, [{ type: 'session', version: 3, id: session, timestamp: new Date(started).toISOString(), cwd: project }, ...entriesOf(at)]);
-    made.push({ path, origin: main ? 'main' : 'subagent', session, project, governing, started });
+    write(path, [
+      { type: 'session', version: 3, id: session, timestamp: new Date(started).toISOString(), cwd: project }, ...entriesOf(at),
+      ...(name === null ? [] : [{ type: 'session_info', id: 'n', parentId: null, timestamp: new Date(started).toISOString(), name }]),
+      { type: 'custom', id: 'last', parentId: null, timestamp: new Date(lastEntry).toISOString(), customType: 'fixture', data: {} },
+    ]);
+    made.push({ path, origin: main ? 'main' : 'subagent', session, project, governing, started, lastEntry, name });
   }
   return made;
 }
