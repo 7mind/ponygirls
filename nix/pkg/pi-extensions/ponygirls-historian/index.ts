@@ -5,7 +5,7 @@ import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, StatusView, bor
 import { parseToggleCommand } from '@ponygirls/pi-settings';
 import { HistorianController } from './src/controller.ts';
 import { completeHistorianArguments } from './src/complete.ts';
-import { historianOverview, historianStatusView, styleHistorianJournal } from './src/presentation.ts';
+import { historianOverview, historianStatusView, styleHistorianJournal, type RecallMeaning } from './src/presentation.ts';
 import { createHistorianSettingsController, newHistorianSettingsView } from './src/settings-view.ts';
 import { PreferenceStore, parseModel } from './src/preferences.ts';
 import type { ProjectChange } from './src/project-config.ts';
@@ -103,7 +103,10 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
         text: () => styleHistorianJournal(value, theme), theme, keys, rows: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done }));
       return;
     }
-    const content = { status: controller.statusSnapshot(), text: value, home: homedir(), nowMs: Date.now() };
+    // The mode hybrid as the session's one reading of the host's settings left it; nothing is read for the pane.
+    const meaning: RecallMeaning | undefined = !toolKnown ? undefined : hybrid === null ? { kind: 'unavailable', fault: settingsFault }
+      : { kind: 'available', host: semanticPorts.host === undefined ? null : semanticPorts.host(), status: hybrid.status() };
+    const content = { status: controller.statusSnapshot(), text: value, home: homedir(), nowMs: Date.now(), meaning };
     await pane.toggle(ctx.ui, (tui, theme, keys, done) => historianStatusView(content,
       { theme, keys, rows: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done }));
   }

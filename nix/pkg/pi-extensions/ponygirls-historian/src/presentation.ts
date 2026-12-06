@@ -3,6 +3,7 @@ import { FactsView, formatAgo, formatCount, homeRelative, shortId, type Fact, ty
 import type { AttemptSummary } from './attempt.ts';
 import { formatDuration } from './duration.ts';
 import type { HistorianChronicleStatus, HistorianStatus } from './controller.ts';
+import type { MeaningStatus } from './journal-hybrid.ts';
 
 export function styleHistorianStatus(text: string, theme: UiTheme): string {
   return text.split('\n').map(line => {
@@ -125,13 +126,48 @@ export function historianOverview(status: HistorianStatus, home: string, nowMs: 
   return { state: journaling ? { text: 'journaling', state: 'running' } : state, facts: [facts.slice(0, OVERVIEW_FACT_LIMIT)] };
 }
 
-/** What the status pane shows: the structured status and the complete text it summarises. */
-export interface HistorianStatusContent { status: HistorianStatus; text: string; home: string; nowMs: number }
+/** The mode hybrid of `historian_recall` as the session has it: with the service of the host's settings, or without one and, for faulty settings, why. */
+export type RecallMeaning =
+  | { readonly kind: 'unavailable'; readonly fault: string | null }
+  | { readonly kind: 'available'; readonly host: string | null; readonly status: MeaningStatus };
+
+/** One fact: whether `find` has its mode hybrid, where its texts go, and what the last find of the mode came to. */
+export function meaningFact(meaning: RecallMeaning): Fact {
+  const label = 'Hybrid';
+  if (meaning.kind === 'unavailable') {
+    return meaning.fault === null
+      ? { label, value: [{ text: 'unavailable', state: 'settled' }, { text: 'no embedding service is configured (programs.pi.search.embedding)' }] }
+      : { label, value: [{ text: 'unavailable', state: 'attention' }, { text: meaning.fault, state: 'attention' }] };
+  }
+  const { status } = meaning;
+  if (status.kind === 'failed') return { label, value: [{ text: 'failed', state: 'error' }, { text: status.reason, state: 'error' }, { text: 'refused until the next session' }] };
+  const value: FactSegment[] = [{ text: 'available', state: 'ok' }];
+  if (meaning.host !== null) value.push({ text: meaning.host });
+  if (status.kind === 'unused') value.push({ text: 'not used in this session' });
+  else if (status.last.kind === 'none') value.push({ text: 'opened' });
+  else if (status.last.kind === 'refused') value.push({ text: `the last find was refused (${status.last.refusal})`, state: 'attention' });
+  else {
+    value.push({ text: 'the last find was ranked' });
+    if (status.last.pending > 0) value.push({ text: counted(status.last.pending, 'passages pending') });
+    if (status.last.unindexed > 0) value.push({ text: counted(status.last.unindexed, 'episodes unindexed') });
+  }
+  return { label, value };
+}
+
+/**
+ * What the status pane shows: the structured status and the complete text it summarises. `meaning` is the mode
+ * hybrid of the recall tool as the session has it; without it the pane has no fact of the mode.
+ */
+export interface HistorianStatusContent { status: HistorianStatus; text: string; home: string; nowMs: number; meaning?: RecallMeaning }
 export type HistorianStatusHost = Pick<FactsViewOptions, 'theme' | 'keys' | 'rows' | 'requestRender' | 'close'>;
 
 /** The one status pane: facts first, the complete status text behind `d`. */
 export function historianStatusView(content: HistorianStatusContent, host: HistorianStatusHost): FactsView {
   const facts = historianFacts(content.status, content.home, content.nowMs);
-  return new FactsView({ ...host, title: 'Historian', state: facts.state, facts: () => facts.groups,
+  const { meaning } = content;
+  // The fact stands last in the group of what the Historian does for the session; a fault of the Historian is shown alone.
+  const groups = meaning === undefined || content.status.kind === 'fault' ? facts.groups
+    : facts.groups.map((group, index) => index === facts.groups.length - 1 ? [...group, meaningFact(meaning)] : group);
+  return new FactsView({ ...host, title: 'Historian', state: facts.state, facts: () => groups,
     details: () => styleHistorianStatus(content.text, host.theme) });
 }

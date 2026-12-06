@@ -211,3 +211,49 @@ test('a field that names its own storage target for a scope replaces that tab\'s
   assert.deepEqual(everywhere.frame('global', 'upload'), expected['global/upload'], 'a scope the field names no target for shows the tab\'s own');
   assert.deepEqual(everywhere.frame('session', 'capture'), expected['session/capture']);
 });
+
+const ESCAPE_ONLY = '↑↓ select  tab scope  esc close';
+const ELSEWHERE = 'One switch for the whole account: set it on the global tab.';
+
+test('a row closed in a scope shows a dot under HERE, its reason in place of the storage line and no key that changes it; every other frame is as before', () => {
+  const f = storedPanel({ ...scopedBooleanField('Upload', 'Sends what was recorded.'), closed: { session: ELSEWHERE, project: ELSEWHERE } }), expected = storedFrames();
+  const dotted = (line: string): string => line.replace(/Upload {8}(inherit|on {5})/, 'Upload        ·      ');
+  for (const scope of STORED_SCOPES) for (const row of storedOrder) {
+    const before = expected[`${scope}/${row}`];
+    if (scope === 'global') { assert.deepEqual(f.frame(scope, row), before, `${scope}/${row}`); continue; }
+    const rows = before.map(dotted);
+    assert.notDeepEqual(rows, before, 'the fixture has the cell that the dot replaces');
+    assert.deepEqual(f.frame(scope, row), row !== 'upload' ? rows
+      : rows.map(line => line === 'Applies to this session only.' || line === 'Saved to /project/.pi/settings.json' ? ELSEWHERE : line === TOGGLE || line === TOGGLE_OWN ? ESCAPE_ONLY : line), `${scope}/${row}`);
+  }
+  assert.ok(f.frame('project', 'upload').includes(ELSEWHERE));
+  assert.equal(f.frame('project', 'upload').at(-1), ESCAPE_ONLY, 'a value set in the closed scope offers no inherit either');
+});
+
+test('no key and no click changes a closed row, and each still changes an open one', () => {
+  const actions: ScopedSettingsAction[] = [];
+  const fields: ScopedSettingFields<StoredValues> = {
+    capture: scopedBooleanField('Capture', 'Records the session.'),
+    model: { kind: 'value', label: 'Model', description: 'One complete value.', decode: value => String(value), equals: (a, b) => a === b, format: value => value, edit: async () => ({ kind: 'cancel' }),
+      closed: { project: 'Set by the host.' } },
+    upload: { ...scopedBooleanField('Upload', 'Sends what was recorded.'), closed: { project: ELSEWHERE } },
+  };
+  const snapshot: ScopedSettingsSnapshot<StoredValues> = { defaults: { capture: false, model: 'none', upload: false }, managed: {}, global: {}, project: { upload: true, model: 'a-long-model-name' }, session: {},
+    projectTrusted: true, targets: { global: '/agent/settings.json', project: '/project/.pi/settings.json', session: 'session-one' } };
+  const controller = new ScopedSettingsController<StoredValues>({ fields, order: storedOrder, inactive: () => '', adapter: { read: () => snapshot, apply() {}, applied() {} } });
+  const p = new ScopedSettingsPanel({ title: 'Fixture settings', controller, theme: PLAIN_THEME, keys, requestRender() {}, runAction: action => { actions.push(action); }, cancel() {} });
+  const at = (scope: ScopedSettingsScope, row: typeof storedOrder[number]) => { controller.selectScope(scope); controller.select(storedOrder.indexOf(row)); p.invalidate(); renderLayoutFrame(p, 72, 14, () => {}); return renderLayoutFrame(p, 72, 14, () => {}); };
+  for (const row of ['upload', 'model'] as const) {
+    const frame = at('project', row);
+    for (const key of [' ', '\r', 'r', 'e', 'p']) p.handleInput(key);
+    p.handleMouse(click(4, frame.lines.findIndex(line => line.includes(row === 'upload' ? 'Upload' : 'Model')), 14));
+    assert.deepEqual(controller.pending('project'), [], row); assert.equal(actions.length, 0, row);
+    assert.equal(controller.state().scopes.some(scope => scope.dirty), false);
+  }
+  // The value that a closed row has in the scope is not shown, and takes no room: the HERE column keeps its least width.
+  assert.equal(at('project', 'capture').lines[1].trimEnd(), STORED_HEAD[1]);
+  at('session', 'upload'); p.handleInput(' ');
+  assert.deepEqual(controller.pending('session'), [{ key: 'upload', op: 'set', value: false }]);
+  at('session', 'model'); p.handleInput('e');
+  assert.equal(actions.length, 1); assert.equal(actions[0].kind, 'edit');
+});

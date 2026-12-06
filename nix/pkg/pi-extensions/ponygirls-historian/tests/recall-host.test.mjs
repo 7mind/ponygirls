@@ -44,7 +44,7 @@ async function fixture(t, prepare) {
       return answering(typeof reply === 'string' ? [{ type: 'text', text: reply }] : reply)(model, context, options);
     } });
   runtime.registerProvider('historian', { api: 'openai-completions', apiKey: 'fixture-only', baseUrl: 'http://fixture.invalid', models: [scripted],
-    streamSimple: answering([{ type: 'text', text: '{"proposals":[]}' }]) });
+    streamSimple: answering([{ type: 'text', text: 'NOTHING' }]) });
   const manager = sdk.SessionManager.create(cwd, join(directory, 'sessions'));
   const { session } = await sdk.createAgentSession({ cwd, agentDir, modelRuntime: runtime, model: runtime.getModel('main', 'scripted'), thinkingLevel: 'off',
     settingsManager: settings, resourceLoader: loader, sessionManager: manager, tools: ['read', RECALL_TOOL] });

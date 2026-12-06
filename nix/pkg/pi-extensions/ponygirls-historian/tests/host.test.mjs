@@ -12,6 +12,7 @@ import { collectPonyEntries } from '@ponygirls/pi-ui';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { digest } from '../src/evidence.ts';
 import { JournalStore } from '../src/store.ts';
+import { journalAnswer } from './fixtures/journal-answer.ts';
 
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const SHARED_SETTINGS_RELEASE_DELAY_MS = 200;
@@ -39,10 +40,7 @@ async function fixture(t, beside = []) {
       let text = 'Synthetic main response';
       if (provider === 'historian') {
         const body = context.messages.find(m => m.role === 'user').content;
-        const payload = JSON.parse(typeof body === 'string' ? body : body.map(c => c.text).join(''));
-        const selected = payload.evidence.find(e => e.text.includes('EXPERIMENT_'));
-        text = JSON.stringify({ proposals: selected === undefined ? [] : [{ episodeId: null, expectedRevision: 0, title: 'Synthetic experiment', kind: 'experiment', status: 'ongoing',
-          claims: [{ section: 'objective', basis: 'reported', text: 'Controlled synthetic experiment', evidence: [selected.ref] }] }] });
+        text = journalAnswer(typeof body === 'string' ? body : body.map(c => c.text).join(''), 'EXPERIMENT_', 'Synthetic experiment', 'Controlled synthetic experiment');
       }
       const stream = createAssistantMessageEventStream(); let finished = false;
       const finish = () => {
