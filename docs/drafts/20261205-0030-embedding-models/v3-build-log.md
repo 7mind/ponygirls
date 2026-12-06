@@ -127,3 +127,65 @@ lines hold an assertion, whose expected value is as it was. `ModelFixtures` has 
   its end alone: no wait is observed) and the answer refused for its stamp (a call that held a slot).
 - Added to S2: a cancelled call, and that a call which waits for the slot of its purpose is not in flight (the most
   in flight is the purpose's slots: `left` is told before the slot is free).
+
+## Slice 3: the store's side (P6 to P8), with S4
+
+**Built.**
+- P6, `S/EmbeddingIdentity.scala:99-102` (`EmbeddingLedger.bound`, `history`) and `S/PostgresLifecycle.scala:74-78,248,
+  294,353`: the start reads the ledger's current adoption in its first transaction, straight after
+  `EmbeddingLedger.record` (`internal` unless it is of the manifest the start recorded), and the lifecycle object
+  answers it from `adopted` once the whole start has succeeded: none before, none of a failed start. Nothing of the
+  constructor, of its five forms or of the port `ArchiveLifecycle` changed.
+- P7, `S/IndexProfiles.scala:104-155`, after U7.R19's `visible`: `Archive(sessions, pieces)`, each the three classes
+  `embedded`, `pending`, `waiting`; `archive(c, indexingDefaultEnabled, deployment)`, the plan's statement (the
+  column is named `standing`); `Archive.index`, the four numbers of a minute in pieces, with `failed` the class
+  `waiting`; and `rebuilding(c, …)`, one `EXISTS` from the unfinished jobs of the deployment's profile.
+  **The probe is this one function and its unit is decided here**: which sessions (`archive`'s `WHERE` and its `o`),
+  which class, and what is counted (`coalesce(l.pieces, the generation's own chunks)`).
+- P8, `S/ModelMeasurements.scala` (the class beside slice 1's object): `readings` (the plane's reads) and `adoptions`
+  and `rebuilding` on the requests' admission (`db.transaction`), `recording` (the loop's units) and `probe` on
+  `db.background`; a read and the probe tighten the transaction's statement timeout to their deadline before their
+  first statement (`ServerTimeout.tightenTransaction`), and a deadline below a millisecond is `config`.
+  `ModelMeasurements.failureCode`: of a Chronicle `StorageFailure` the code of the JDBC runtime's failure it carries,
+  of the stores' common failure its class's code, of anything else none.
+
+**Rule 1, by the lines.** `Database.transaction` (`Database.scala:36`) runs `admitted(…)`, and `admitted` (`:23`)
+takes the publication gate only for the lane `Gated`. The requests' view is the lane `Requests` (`:15`) and
+`background` the lane `Background` (`:40`); the gated lane is `maintenance` (`:43`), and `publication` (`:46`) takes
+the gate itself. `ModelMeasurements` calls `db.transaction` and `db.background.transaction` and nothing else. Held by
+a case without a new seam: while a unit of `db.maintenance` holds the gate's one permit (a second such unit is seen
+to wait), the loop's write, its settling and its probe and every read of an answer are made.
+
+**The probe's deadline (the brief's ruling on the readings, part a).** The probe's statement timeout is the deadline
+`ModelMeasurements` is made with and nothing longer; a probe that runs out fails by the store
+(`StorageFailureClass.DeadlineExceeded`), and its transaction has ended by then: the effect is `IO.blocking`, which
+the writer's cancellation does not interrupt, so a probe that the loop gave up (`ModelReadingsWriter.within`: the
+loop goes on at once and cancels the probe beside it) holds its connection of the background admission until
+PostgreSQL has ended the statement, at most the deadline after the statement began. The case holds a short deadline
+(400 ms, a constructor parameter) against a table held exclusively: the failure comes after the deadline and not
+before, and long before the pool's own 30 s. That production gives the loop's own wait is slice 4's wiring and its
+case; the loop's side (a minute without a reading of the index, and the next one with it) is slice 4's S5.
+
+**Failed first** (`E/s3-failfirst.log`: `rebuilding` a constant false, `index` in sessions, the start's hand-out
+and the probe's deadline left out): `ModelMeasurementsTest`, 4 failed of 6. The first case at "before the change:
+the probe" (sessions where pieces are expected); the second at `IndexState(43,43,0,0)`; the third
+"ended after 30017440183 nanoseconds" (the pool's statement timeout, not the probe's 400 ms); the sixth at
+`kept.adopted`. The cases of the gate and of the store's rows passed: they hold what the shared store and the
+admissions give.
+
+**Runs** (`E/s3-pass.log`): `ModelMeasurementsTest` 6 cases; `EmbeddingSpaceSearchPostgresTest` 11,
+`EmbeddingIdentityStartTest` 15, `EmbeddingSpaceStartPostgresTest` 27, `ArchiveLifecyclePostgresTest` 11,
+`IndexProfilesTest` 6: 76 cases, 0 failed.
+
+**Existing suites.** None changed.
+
+**Differences from the plan.**
+- P6: the plan says that the start "hands out" the adoption; here the lifecycle object keeps it and answers it
+  (`PostgresLifecycle.adopted`), so that neither the constructor's forms nor the port change. Slice 4's graph binds
+  the object for the mount.
+- P7: `rebuilding` asks the owner's indexing as well (`ChronicleIndexing.allowsOwnerSql`), as `visible` and the probe
+  do: a session of an owner whose indexing is off is pending for nobody.
+- S4 is on a store of U7's fixtures (`PostgresAdapter.database`, `ContractStore.under`), in a suite of its own
+  (`ModelMeasurementsTest`); it holds the three statements equal at nine moments of one change, among them a failed
+  job, its retry (the notice returns), a session that was never published, an owner whose indexing is off and a
+  disabled owner.

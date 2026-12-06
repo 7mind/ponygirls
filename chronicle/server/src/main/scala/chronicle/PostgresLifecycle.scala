@@ -47,7 +47,9 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * profile of another embedding space says so in a second line. An earlier release ignores the table.
   *
   * The first phase also makes the three tables of the models' readings (migration 041, [[ModelMeasurements]]): tables
-  * without a foreign key, which no start reads or writes. An earlier release ignores them.
+  * without a foreign key, which no start reads or writes. An earlier release ignores them. And the first phase reads
+  * the adoption of the ledger that the start is bound under ([[EmbeddingLedger.bound]]), which [[adopted]] answers
+  * once the whole start has succeeded.
   *
   * The first phase also retargets ([[EmbeddingSpaceChange.retarget]];
   * docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 3): once the declaration's profiles
@@ -69,6 +71,11 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,Database.startupEmbeddingPartIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long) = this(db,config,identity,told,startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit) = this(db,config,identity,told,Database.startupCandidateIndexBytes)
+  private val handed=new java.util.concurrent.atomic.AtomicReference(Option.empty[ponygirls.retrieval.AdoptedManifest])
+  /** The adoption of the ledger that this process is bound under, as the last start of this object that succeeded
+    * read it in its first transaction; none before such a start, and none of a start that failed. The readings of
+    * the process's models are written and answered under its key ([[ServingModels]]). */
+  def adopted: Option[ponygirls.retrieval.AdoptedManifest] = handed.get
   private def migrate(c: Connection,name: String): Unit = {
     val stream=getClass.getResourceAsStream(s"/$name")
     Check(stream!=null,"config","missing migration resource")
@@ -238,6 +245,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     var filled=Option.empty[String]
     var settled=Option.empty[EmbeddingLedger.Settled]
     var changed=Option.empty[EmbeddingSpaceChange.Record]
+    var bound=Option.empty[ponygirls.retrieval.AdoptedManifest]
     // The index of the dimensions, the profiles and the ledger are of one identity: the one the process was resolved to.
     Check(identity.manifest.id==EmbeddingSpaceDescriptor.from(config.embedding).id,"internal","the start's embedding identity is not the embedding space of its configuration")
     db.transaction { c =>
@@ -283,6 +291,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ${StoredVector.index(dimensions)} ${StoredVector.indexDefinition(dimensions)}")
     // The ledger of adopted manifests, before the space of the manifest is registered.
     EmbeddingLedger.record(c,identity)
+    bound=Some(EmbeddingLedger.bound(c,identity))
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
     declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
     val configured=declaration.users
@@ -341,6 +350,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     filled.foreach(report)
     settled.foreach(_.lines.foreach(told))
     changed.foreach(record => told(record.line))
+    handed.set(bound)
   }
   /** Under the start lock (ClaimOrderSeed.reseed takes it first). */
   def reseedClaimOrder(): ClaimOrderReseed = db.transaction(ClaimOrderSeed.reseed)
