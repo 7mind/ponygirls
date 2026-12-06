@@ -112,19 +112,18 @@ with SQLite's error.
 `literalCandidates`, `words`, `anyWords`, and the synchronous reading calls of the vectors and the graph) read one
 state of the index, the one of the first read. It takes no write lock, which `transaction` does. **The
 transaction ends when `body` returns, so `body` is synchronous.** A body that returns a promise is not accepted by
-the type (`Synchronous<T>`), and is refused when it is run (`ReadBodyNotSynchronous`, also for a thing with a
-`then` that the type does not know for a promise); what such a body does after its first `await` is outside the
-read. The asynchronous calls of the semantic search (`step`, `semantic`, `hybrid`) take no part in a `read`: each
+the type (`Synchronous<T>`), and is refused when it is run (`ReadBodyNotSynchronous`): what is refused then is
+what the language awaits, an object or a function with a callable `then`, also where the type does not know it
+for a promise. What such a body does after its first `await` is outside the read. The asynchronous calls of the semantic search (`step`, `semantic`, `hybrid`) take no part in a `read`: each
 reads its own state when its request has come back. What the
 journal mode gives: an index in a directory is in WAL mode, where a reader waits for no reader and no writer, and
 a writer for no reader; another connection may write and commit while `body` runs, and `body` goes on reading the
 state it began with. A read that is held open keeps SQLite from moving the write-ahead log past its state into
 the database file, so the log grows until the read ends. An index in memory has one connection. **A call that
 writes inside `read`** is refused with `WriteInsideRead` and writes nothing: a read transaction is not turned
-into a writing one. `put`, `remove` and `transaction` are refused before they look at what they were given, also
-a `remove` that would have removed nothing. A vector put and a space dropped are refused where they come to
-write: one that its own checks refuse first is refused for those, and the drop of a space whose id no space can
-have does nothing, as outside a `read`. **Nesting** is the
+into a writing one. `put`, `remove`, `transaction`, a vector put (`Vectors.put`) and a space dropped
+(`dropVectorSpace`) are refused before they look at what they were given, also a call that would have written
+nothing or would have been refused for what it was given. **Nesting** is the
 store's for every transaction: a `read` or a `transaction` inside an open one runs in it and begins none. So
 `read` inside `read` reads the outer state; `read` inside `transaction` reads what the transaction wrote and
 refuses a write until its body ends; `transaction` inside `read` is refused.
