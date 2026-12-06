@@ -304,17 +304,21 @@ or text of a request is in a reading, a stored value, a line or an answer.
   it writes what the recorder held and the state of the index, under an id drawn at the start (a restart is another
   writer; one `serve` holds a payload root, so one process writes at a time). The readings are rows of three tables
   of the shared retrieval adapter in the index's namespace (`pony_retrieval_model_minutes`, `…_hours`,
-  `…_adoptions`), which a serving start creates with the adapter's other tables: minutes for two days, hours for
-  thirty days, one row for each adopted manifest. The loop expires them itself; nothing is configured.
+  `…_adoptions`), which a serving start creates with the adapter's other tables, and one row is kept for each
+  adopted manifest. The loop expires them itself, when it starts and when the UTC day has changed: the minutes before
+  the start of the UTC day two days back and the hours before the start of the day thirty days back (a cutoff by
+  the day's start, not an age). Nothing is configured.
 - *"of N artifacts"* on the page counts the artifacts the index is to hold: the ready ones that have not expired and
   whose creator allows indexing; an upload that is not finished is none of them. "Embedded" are those whose current
   version is published under the bound manifest's profile. After a restart under another manifest every artifact
-  waits until it is embedded again; the index line itself is absent until the restarted server has taken its first
-  reading, within a minute of its start, and the count under the earlier model stands beside that model.
+  waits until it is embedded again; the index line itself is absent until the restarted server has stored its first
+  reading: at the first minute boundary after its start the loop asks the index and then writes the minute, and the
+  line appears once both have succeeded (a probe that fails or is late, or a write the database does not take,
+  leaves it absent until a later boundary). The count under the earlier model stands beside that model.
 - *Without the `embedding` block* the view shows "Not configured: word search only" and the server records
   nothing: no recorder, no loop, and its answers read nothing of the store. Readings left from a time with the
-  block stay until a server with the block expires them: at most two days of minutes and thirty days of hours.
-  `migrate` runs no loop.
+  block stay as they are, whatever their age: nothing expires in a process without the block, and a later server
+  with the block expires them by the rule above. `migrate` runs no loop.
 - *Units of work.* The view's units are four: its reads of the readings and its read of the ledger's history
   (the adopted manifests), transactions of the request admission; the loop's write of a minute, with its settlement
   and expiry, and its probe of the index, transactions of the background admission. Where the pool has one shared
