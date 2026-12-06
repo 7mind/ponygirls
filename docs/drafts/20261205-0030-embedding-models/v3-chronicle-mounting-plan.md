@@ -1,6 +1,7 @@
 # Unit V3: Chronicle mounts the Models view: plan (part A, from reading)
 Of 2026-12-06, on `agent/em-v3` at `cebb29a7b`. **[C]** read there by the author, with file and line; **[I]** inferred;
-**[N]** not established; the rest is proposed. Nothing was built or run. `S/` is
+**[N]** not established; the rest is proposed. Nothing was built or run when it was written; **section 12 says what
+was built otherwise than planned**. `S/` is
 `chronicle/server/src/main/scala/chronicle/`, `T/` `chronicle/server/src/test/scala/chronicle/`, `W/` `chronicle/web/`,
 `M/` `chronicle/migrations/`, `O/` `chronicle/docs/operations.md`, `R/` `production-readings/out/` beside this file; a
 file without a directory is the only one of its name under `shared/` and `chronicle/`.
@@ -197,3 +198,42 @@ classes need no entry in Chronicle's native metadata; what `view.mjs`'s jump of 
 - **Q5** The tokens of refused answers are in no sum of the view: (a) the texts say so beside "Right now"; (b) a change
   of the shared end. Recommended: (a). **Q6** E as a new check of `verify chronicle` (about three minutes with its real
   minute [I]) or as a second scenario of `chronicle/scripts/account-e2e.mjs`. Recommended: the new check.
+## 12. As built (2026-12-06)
+Built in two groups: slices 1 to 4 and the corrections after their review on `agent/em-v3` (closed at `f308fe531`),
+slices 5 to 7 on `agent/em-v3-g2`. `v3-build-log.md` has every place, case, run and difference; this section is what
+a reader of the plan must know that the sections above do not say.
+- **The rulings** (`campaign/unit-V3-group1.md`, its last section; `campaign/unit-V3-group2.md`). **Q1** (b): pieces,
+  and the page's word is "pieces" (the owner's Q487): `APP_TEXT.chronicle`, the shared module's tests and the
+  comparison lists of its three mock pages changed with it. **Q2** (a). **Q3**, narrowed: `rebuilding` is decided
+  at each summary and is absent while the identity is held; a summary made while a hold begins or ends can carry
+  both, and the page shows both. **Q4** (b) for the sentence under the notice, which is written from the code; (a)
+  for the other two, whose exception `O/` states. **Q5**, narrowed: a failed call has no tokens, and an answer that a
+  client's decoder refuses, or an MCP reply that the run refuses, is one; an annotation answer that the job rejects
+  after it was returned is a completed call with its tokens. **Q6**: the new check.
+- **Section 5, the hold**: "no notice of a change" is a rule of the mount (`S/ServingModels.scala`, `rebuilding`),
+  not a consequence of the stores, and it does not hold of the one answer made while a hold begins or ends.
+- **Section 5, "null until the first minute"** (difference 6) and `index` generally: the reading is the adoption's,
+  not the process's. It is null only for an adoption without a reading of the last hour; a restart and a second
+  process under the same adoption answer the last one written under it.
+- **Section 7, "Only 404 means no view"**: only a 404 without a `Failure` body, which is what a server without the
+  mount answers. A 404 with `not-found` is a path that the plane does not have, and keeps the outlet. A request with
+  a token and a query is 400, before 403.
+- **Section 7, under no exclusion**: no publication gate; but a connection as every request waits for one, and a
+  start of another process as every read of the archive's tables does (the handoff of the build log has the three).
+  The ledger's history and `rebuilding` end their statement at 5 s too (`ModelMeasurements`' `readDeadline`).
+- **Section 7, the address**: `#/activity/usage` is a fragment kind of its own, rewritten in place before the route
+  is applied, so the entry arrives as a link to the section's own address does. The module's `#models` is not
+  Chronicle's: its outlet is embedded and owns no fragment, and the router is unchanged for it (the coordinator's
+  ruling).
+- **W9**: the page keeps the answer of its one question for as long as it shows that user, also across a
+  reconnection of its socket. E's scenario found it: section 11's open point, what `view.mjs`'s jump of two hours
+  does to the page's connection, is that it reconnects.
+- **W14, E**: it also holds the 400 of a query and the plane's own 404, and runs `serve`, not `serve-standby`.
+- **P14**, as written: `O/`, "The Models view (migration 041)" and the five sentences of the change's section that
+  said that no view exists; `chronicle/CONTRACT.md`, "The Models view"; `chronicle/README.md`, four places. The log
+  lines that they quote are copied from three runs against an owned database (`s7-probe-*.log` of the evidence);
+  the loop's lines that no run produced are described and not quoted.
+- **Section 11's other open points.** That React leaves the children that the module puts into the outlet: the two
+  forms of the section are keyed apart and the cases hold the outlet's content through the page's re-renders; no
+  case guards the keys themselves. That the shared classes need no entry in Chronicle's native metadata: E's run on
+  the native executable (the build log's slice 6 has its result).

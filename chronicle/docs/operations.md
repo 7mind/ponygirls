@@ -1409,9 +1409,11 @@ first start that did not logs no such line.
    or a second process, and there is no undo. "The one-way step" below says what happens otherwise, and gives the
    statement that tells whether the installation is itself past that step.
 3. **The dashboard shows the progress of the change, or the owner has waived that for this change** (the owner's
-   decision: "the refusal and the dashboard show the progress"). **This release shows the progress in the refusal
-   alone**: the server has the read of a reader's counts, and no operation and no view of the dashboard delivers it.
-   The view is another unit's and is not built for Chronicle.
+   decision: "the refusal and the dashboard show the progress"). **The dashboard's Models view shows it for the
+   whole archive**, to every signed-in user ("The Models view" below): the pieces embedded again of all the pieces
+   of published sessions, those still waiting and those counted apart as "failed". It shows no reader's own
+   counts: the server's read of a reader's three counts has no operation, and a reader has its two numbers in the
+   refusal.
 4. **The vectors of the pieces that search no longer serves are cleared, and `ch_chunks` is vacuumed**
    ([Vectors of pieces that search no longer serves](#vectors-of-pieces-that-search-no-longer-serves-migration-039):
    the operator's script `chronicle/scripts/clear-unserved-vectors.sql`, then the `VACUUM` of its "Afterwards"). A
@@ -1451,7 +1453,7 @@ first start that did not logs no such line.
    start retargeted is read in its lines (the head of the preconditions). Where the statement of step 1 returned no
    row, the installation is rolled back like any release for as long as it returns none ("The one-way step"). Then
    the count is taken (precondition 1; not built).
-3. The dashboard's progress, or the owner's waiver (precondition 3; the view is not built).
+3. The dashboard's progress (precondition 3: the Models view), or the owner's waiver.
 4. The word lists of migration 036 are built ([Word lists](#word-lists-migration-036)): a start of a large archive
    refuses until they are. During a change every new search row gets its list from the trigger, as any search row
    does.
@@ -1481,8 +1483,9 @@ first start that did not logs no such line.
 11. After the change, when no return to the earlier model is intended: the index of the earlier dimensions is
     dropped ("The vector index of the configured dimensions"), or, after a change between two spaces of the same
     dimensions, the index is built again ("Two spaces of the same dimensions"). Nothing tells an operator that a
-    change has ended: the server logs no line for it and has no view of it (precondition 3). It is read in the
-    database, as "How far the change is" below says.
+    change has ended: the server logs no line for it, and the notice of the dashboard's Models view goes when no
+    session of the archive is pending, which can be before the end ("The Models view" below). The end is read in
+    the database, as "How far the change is" below says.
 
 #### What the start does
 
@@ -1723,17 +1726,22 @@ first start that did not logs no such line.
 
   So a negated text operand of an archive expression holds for every waiting session in the Semantic mode, and in
   the Hybrid mode for every waiting session without the operand's words; in the Lexical mode it is exact. Nothing in
-  a search result says that waiting sessions are missing from it, and this release has no view that counts or lists
-  them (precondition 3). An owner's failed jobs in **Activity** explain those of its own sessions that wait for a
+  a search result says that waiting sessions are missing from it. The dashboard's Models view counts them for the
+  whole archive, in pieces and under the label "failed" ("The Models view" below); no view lists them, and none
+  counts a reader's own. An owner's failed jobs in **Activity** explain those of its own sessions that wait for a
   failure, and no others: a session that waits without a job under the deployment's profile has none to show, and a
   reader does not see another owner's jobs.
 - **How far the change is.** A reader reads it in the refusal's two numbers. An operator has the start's line (the
   sessions queued at the retargeting), each owner's jobs in **Activity**, and the workers' lines `windows accepted
   jobId=claim=… fence=claim.1=… totalWindows=total=… reusedDecisions=decisions=N`, with the decisions that an
   attempt took from another run (the log names each value by the expression that it is of, so a value stands after
-  two names). The server's read of a reader's three counts (embedded, pending, waiting) has no operation and no view
-  in this release, and nothing says that a change has ended. An operator reads that in the database, with the
-  `profile` of the start's line `embedding space last changed`:
+  two names). The server's read of a reader's three counts (embedded, pending, waiting) has no operation. The
+  dashboard's Models view shows the three classes for the whole archive, in pieces ("The Models view" below). Its
+  notice of the change goes when no session of the archive is pending, which can be before the read below shows
+  the end, and it returns when an owner retries a failed job of a session that is still published under another
+  embedding space. So the notice's going is not the end of a change, and nothing else says that a change has
+  ended: an operator reads that in the database, with the `profile` of the start's line
+  `embedding space last changed`:
 
   ```sql
   SELECT state,count(*) FROM ch_jobs WHERE profile='<profile>' GROUP BY state;
@@ -2028,7 +2036,194 @@ vectors will have an index of their own, also at the dimensions of the earlier s
   search answers.
 
 Chronicle's storage on ClickHouse retargets nobody: it has no publications, and a start there leaves an owner of
-another embedding space as it is.
+another embedding space as it is. It has no Models view either ("The Models view" below).
+
+### The Models view (migration 041)
+
+The dashboard's Activity section **Models** (`#/activity/models`; a link to its earlier address `#/activity/usage`
+leads there) shows every signed-in user the embedding model that the answering process is bound to and the
+annotation model of its configuration, what the archive's index holds of the embedding model, the embedding models
+before it, and how the calls of both models went over the last hour, 24 hours, 7 and 30 days, in UTC. Under it,
+headed "Right now", stands the live table of model calls that was the whole section before. The view is the
+dashboards' shared one (`shared/models-web`). It reads two resources outside the WebSocket protocol, which is
+unchanged: `GET /api/models/v1` and `GET /api/models/v1/history/<range>` (`CONTRACT.md`, "The Models view"). Its
+figures are of the whole deployment: no owner, session, text, address or credential is in a reading, in a stored
+row, in an answer or in a line that the view logs. Nothing of it is configured, in the server's file or in the Nix
+modules.
+
+- **Who is answered.** A browser session, by its cookie, with no scope asked. A request with a query is refused
+  400, a token 403 whether or not a cookie comes with it, a request without a live session 401, in that order (a
+  token with a query is 400), and nothing of the readings, of the ledger of adopted manifests or of the archive is
+  read before these checks. `CONTRACT.md` has every answer.
+- **What is recorded, and by which process.** Each serving process (`serve` and `serve-standby`) records its own
+  calls. Its three model clients (the embedder, the annotator and the MCP test's model) tell one recorder of the
+  process, and a loop writes at each minute boundary of the system's clock what the recorder held of the minute
+  that ended, with one reading of the index. The loop begins when the archive's start of the process has
+  succeeded, before the server listens, and writes under an id that it draws then (22 characters that name no host
+  and no account; a restart writes under another). So the rows of two processes never meet: what they counted of
+  their calls in one minute is added, and of their readings of the index in one minute one is shown. `migrate`,
+  `reseed-claim-order` and `password-hash` record nothing.
+- **What a call is.** One request that a model client hands on, with the client's own acceptance of the answer,
+  under one of four pairs of role and purpose: `embedding/documents` (a batch of an indexing job's pieces),
+  `embedding/queries` (a text of a search), `annotation/annotation` (a window of an indexing job) and
+  `annotation/mcp-test` (a request of an MCP test run). What a client refuses of its input before it has a request
+  is no call. Of each pair the view has the calls that completed, were cancelled and failed, a failed one under
+  one of eleven names (a code of Chronicle's that refines another is counted under the code it refines, as
+  `model-output/truncated` under `model-output`, and a code that is none of the ten names under `other`); the texts
+  and bytes of the embedding requests; the tokens that answers reported (of an annotation answer only where it
+  reported both the prompt's and the completion's); the greatest number of calls in flight, which is of one
+  process at most the pair's slots (`indexing.embeddingRequests`; `indexing.annotationSessions` for the two
+  annotation purposes together) and of two processes their two figures added; and the times a call waited for its
+  slot, its request took and it took in all, measured at Chronicle's own client, the network included.
+- **Which calls carry tokens.** What a call is counted as follows what the model's client made of its answer.
+  *Failed under `model-output`, with no tokens*: an answer that the client's decoder refuses (the embedder's
+  vectors, the annotator's decision, the MCP test's reply); a response beyond its byte bound and an answer that is
+  no JSON, which the request itself refuses; and a reply of the MCP test's model that the run refuses for a tool
+  call's id of an earlier round. *Completed, with the tokens that its answer reported*: every answer that its
+  client read and returned, an annotation answer among them that the indexing job then rejects in its own
+  bookkeeping. That last class exists only with `indexing.annotationContinuations` on, when an answer that stops
+  at a fragment boundary is returned to the job: the job does not keep it where the request for the rest of the
+  window would exceed the request's bounds, or where it is the window's fifth answer that is not final. After
+  such a rejection the job asks again, which is another call, or, where the rejection is the window's fifth (the
+  fifth answer that is not final always is), gives the window up and fails its attempt. The rejection is in the
+  job's log line `annotation attempt failed`, with `model-output` as its code, and not among the view's failures.
+  A request that the hold of the embedding identity refuses before it is sent is a failed call under
+  `model-identity`.
+- **"Right now" is another count.** The live table under the view is of the signed-in user's own calls (the
+  indexing of that user's sessions, that user's searches and MCP test runs) in the process that answers the page,
+  over about its last ten seconds. It adds the tokens that an answer reported whatever became of the answer, so
+  the two parts of one page need not agree: an embedding answer whose vectors the embedder refuses is a failed
+  call without tokens above and a completed call with its tokens in the table.
+- **What the index's numbers count.** Pieces: what Chronicle embeds, the pieces of a session's published
+  generation (the count that its publication recorded, or its stored pieces where it recorded none). They are of
+  the sessions that the index shows some reader (not purged, of an enabled owner whose indexing is on) and that
+  are published under a registered profile, in the three classes of "While the archive is embedded again" above
+  ("What a reader is answered"), for the whole archive and not for a reader:
+  - "embedded with this model": the pieces of the sessions that are published under the embedding space of the
+    answering process;
+  - "waiting": those of the *pending* sessions, which are published under another space while their owner
+    targets the deployment's profile and the job of their head under it is `Queued` or `Running`;
+  - "failed": those of the *waiting* sessions of that section, which are all the others that are published under
+    another space: a session whose job failed, and equally a session that waits without a failed job (its head
+    has no job under the deployment's profile, or its owner targets another profile). The label is the shared
+    view's. No reader is refused for this class, and an owner's failed jobs in **Activity** explain only a part
+    of it;
+  - "of N pieces": the three together.
+
+  A session that was never published is in no number, whatever its job does: new sessions and sessions whose
+  first indexing failed are seen in **Activity**, not here. Where no session is published under another embedding
+  space, which is the state outside a change of the embedding model, the embedded pieces are all N and "waiting"
+  and "failed" are zero.
+- **How the index is read.** Each serving process reads the index once a minute, by one statement in a
+  transaction of its own, which PostgreSQL ends when it has run for 5 s; the loop itself waits 5 s for the reading
+  and goes on without it. A minute whose reading failed or was late is written without one: a gap in the index's
+  charts, never a zero, and a warning in the log (below). On production on 2026-12-06 (13,299 published sessions;
+  5.2 million pieces in recorded counts, and 3,349 published generations without a recorded count) the statement
+  took 19.3 s when it was run first, eleven minutes after PostgreSQL had started, nearly all of it reading from
+  disk the pieces of the generations without a recorded count, and 0.32 s when it was run again. These are two
+  readings of one database on one day and promise nothing of another. What they say with the 5 s: after a restart
+  of PostgreSQL the view can be without a reading of the index for some minutes, and afterwards a reading costs
+  each serving process a fraction of a second a minute.
+- **The index line and the first minute.** The line under "Index" is the last reading that was written under the
+  adoption that the answering process is bound under (an adoption of `ch_embedding_manifests`: a manifest and the
+  time it was adopted), where that reading is at most an hour old. It is missing, and the page says "The index
+  has not been read yet.", only for an adoption without such a reading: after a start that adopted another
+  manifest, until a process under that adoption has written its first minute, and where the last reading under
+  the adoption is more than an hour old. A restart under the same adoption, and a second process under it, show
+  the last reading written under it before they have written a minute of their own.
+- **A change of the embedding model in the view.** While a session of the archive is *pending* under the
+  answering process's profile, and that process's embedding identity is not held, the part "Index" has the notice
+  "The embedding model changed: every piece is being embedded again": the pieces embedded again of all N with
+  their share, the pieces embedded a minute over the recorded minutes of the last hour, and the time left at that
+  pace.
+  - The share and the time left are of all N pieces, the pieces counted as "failed" among them, which no job
+    embeds until a person acts ("The two job errors of a change" above). While a session waits so, the share does
+    not reach 100 % and the time left counts work that the change will not do.
+  - The title, and the hold's sentence "A restart takes the reported model into use and embeds all N pieces
+    again", say more than the server does: a change embeds again the sessions whose jobs succeed and leaves the
+    others counted as "failed" (the owner's decision that nobody is refused for them). The sentence under the
+    progress says what a reader is refused, as "While the archive is embedded again" has it.
+  - The notice is decided at each answer of the summary, which an open page asks every 30 s. It goes when no
+    session of the archive is pending. That can be before the read of "How far the change is" above shows the end
+    of the change: that read counts every unfinished job of the deployment's profile, of sessions that were never
+    published too. And the notice returns when an owner retries a failed job of a session that is still published
+    under another embedding space.
+  - In the first minute after the start that adopted, the notice has no progress and the page says "The index
+    has not been read yet.".
+  - While the embedding service reports another manifest than the bound one (the hold of "The embedding identity"
+    above), the page has the hold's alert and no notice of a change. An answer made while a hold begins or ends
+    can carry both, and the page then shows both until its next answer.
+  - A process that still runs under the earlier manifest after another process's start adopted answers for
+    itself. Its index line counts as embedded the pieces that are still published under its own embedding space,
+    and as "failed" those that the change has embedded again, which are of another space for it; it has no notice
+    of a change, and its page says "Another process of this service took another model into use" (with a reported
+    identity, the hold's alert). Every process is restarted at a change (precondition 7).
+- **Earlier models.** The table has the 20 latest adoptions before the current one, each with the pieces that
+  were embedded under it at the last reading written under it, and "–" for an adoption that nothing was written
+  under, as every adoption made before this release is. A process that still runs under an adoption after the
+  ledger replaced it goes on writing its readings, so that number can be of a later time than the adoption's end.
+- **Where it is kept, and for how long.** Migration 041 creates three tables, the services' shared store of
+  readings under Chronicle's names: `ch_model_minutes` (a row for each minute, writing process and series),
+  `ch_model_hours` (a row for each settled hour and series) and `ch_model_adoptions` (for each adoption of
+  `ch_embedding_manifests` that a process wrote a reading under, the last reading of the index under it). The
+  loop keeps the retention itself, when it starts and when the UTC day has changed: minutes from the start of the
+  UTC day two days back, hours from the start of the UTC day thirty days back; a row of `ch_model_adoptions` is
+  kept. The ranges of an hour and of 24 hours are read from the minutes, those of 7 and 30 days from the hours;
+  an hour is settled eleven minutes after its end, and the two long ranges show it only then. Every start runs
+  the migration: it is DDL only and idempotent, reads and locks no table of the archive, and has no rollback
+  script, because a release before this one neither reads nor writes the three tables (so the migration says; no
+  such release was run beside them).
+- **What is not written is a gap, never a zero.** A minute that no process recorded, a minute without a reading
+  of the index and the time a process was down are gaps of the charts ("not recorded"). While the database does
+  not take a minute's rows they wait in the process's memory, the ten latest minutes at the most; an older one is
+  dropped, and what waits is written, the oldest first, when the database takes it again. A process that is told
+  to stop ends the unit of work that it has in hand, then writes what waits and the minute in progress, and waits
+  at most 5 s for that; what is not written by then is lost, as is everything that a killed process held in
+  memory.
+- **What the view's reads and writes wait for.**
+  - No publication gate: an answer's reads run on the requests' admission, and the loop's writes and its reading
+    of the index on the background admission beside the worker's short units; the gate is taken by maintenance
+    and by a publication's staging alone.
+  - A connection, as every request waits for one, at most the pool's queue timeout and before the statement's
+    deadline begins. On a pool without a background lane of its own (`requestConnections` and
+    `backgroundConnections` omitted and `maxConnections` below 8) requests and background work share one
+    admission; at two connections it has one permit beside the renewal's, and a publication's staging
+    transaction can hold that permit for as long as the publication timeout allows. A read that gets no
+    connection in time is answered 503 with `Retry-After`.
+  - A start of another process, as every read of the archive's tables waits for it: a start alters tables of the
+    archive in its one transaction and holds them against readers until it ends. Of the view, the read behind
+    the notice of a change and the reading of the index read such tables. Each waits at most its statement's 5 s:
+    the summary is then answered 503 with `Retry-After`, and the minute is written without a reading of the
+    index. And a start waits for a running reading of the index at most that reading's 5 s.
+- **The lines of the log.** The view logs nothing while all is well. The loop's lines are warnings that begin
+  `model readings:`, each a fixed text with numbers and a code and never a text of a failure; the routes' are
+  errors that begin `models plane:`. Those quoted here were seen in three runs of the server on the JVM against an
+  owned PostgreSQL (2026-12-06; `databaseLimits` of 30 s for a statement and 5 s in the queue for a connection).
+  - Another session held `ch_sources` for 20 s across a minute boundary, as a start of another process holds the
+    archive's tables. Five seconds after the boundary: `model readings: index probe late`. Five seconds after
+    that, the write having waited its 5 s for a connection (the worker's claims, which use the same table,
+    failed in the same seconds): `model readings: write failed code=admission-timeout waiting=1`. The minute was
+    written at the next boundary, without a reading of the index, and the minute after it had its reading.
+  - Another session held the three tables of the readings for 10 min 45 s. Thirty seconds after each boundary:
+    `model readings: write failed code=database-unavailable waiting=1`, and so on to `waiting=10`; at the
+    eleventh boundary: `model readings: minute dropped waiting=10 dropped=1`. Fifteen seconds later the tables
+    were free and the ten minutes that waited were written: the hour's history had every minute of the hold but
+    the one that was dropped, which was a gap. While the tables were held, both resources answered 503 after 5 s,
+    with `Retry-After: 5` and `{"code":"unavailable","message":"database unavailable"}`; the page then says "The
+    models’ state is unavailable right now." and offers to ask again.
+  - A stored reading was given a number below zero by hand, in `ch_model_adoptions` and then in
+    `ch_model_minutes`. The resource that reads the row answered 500 with
+    `{"code":"unavailable","message":"request failed"}`, and the server logged `models plane: a stored row failed
+    its read`; the other resource answered as before, and both did once the number was put back.
+
+  The loop has further lines of the same beginning that no run of this unit produced: for a reading of the index
+  that failed before its 5 s were over, for an hour that could not be settled and for an expiry that failed, each
+  with the failure's code.
+- **Storage on ClickHouse has no Models view.** The store of the readings and the ledger of adopted manifests are
+  not built for that storage, and a wiring of it has to bind the view absent: no route (a request under
+  `/api/models/` is answered 404 as any path that the server does not have), no loop, and the dashboard's section
+  is the live table's own, titled "Model usage". No configuration selects that storage, so no deployment has such
+  a server.
 
 ### Optional managed GPU model serving
 
@@ -2119,4 +2314,4 @@ A direct `pi` launch needs no wrapper: Pi's MCP entry resolves its Authorization
 
 ## Verification
 
-Before release, run `scripts/verify chronicle` from the repository root: it builds the package and the complete backend, dashboard, browser, collector, CLI, protocol and evaluation suites as cacheable Nix checks (see `README.md`, "Verification"). None of them executes the native server. `tests/workflow.test.ts` is an on-demand real-process acceptance test with an actual PostgreSQL/pgvector instance, HTTPS model simulator, generated TypeScript↔Scala codecs, collector CLI and official MCP client. It requires `PG_BIN`, `JAVA_HOME`, `PLAYWRIGHT_BROWSERS_PATH` and `CHRONICLE_SERVER_COMMAND` (a JSON command array). It uses the built dashboard and collector (`npm run build` in each), exercises all eight tools through the official MCP client, pins source views across a model outage and new publication, drives the actual dashboard, and writes ignored desktop/mobile screenshots under `tests/artifacts/`. Run it once for the JVM jar and once for the native executable. See the delivery progress/evidence notes for observed results, not this runbook's intended checks.
+Before release, run `scripts/verify chronicle` from the repository root: it builds the package and the complete backend, dashboard, browser, collector, CLI, protocol and evaluation suites as cacheable Nix checks (see `README.md`, "Verification"). None of those suites executes the native server; two further members of the set run the packaged native server with the packaged dashboard on an owned PostgreSQL: the accounts' scenario (`chronicle-account-e2e`) and the Models view's (`chronicle-models-e2e`: the answers and refusals of `/api/models/v1`, the shared view's scenario in Chromium, and a search by meaning whose call the page lists after the next minute boundary of the real clock). `tests/workflow.test.ts` is an on-demand real-process acceptance test with an actual PostgreSQL/pgvector instance, HTTPS model simulator, generated TypeScript↔Scala codecs, collector CLI and official MCP client. It requires `PG_BIN`, `JAVA_HOME`, `PLAYWRIGHT_BROWSERS_PATH` and `CHRONICLE_SERVER_COMMAND` (a JSON command array). It uses the built dashboard and collector (`npm run build` in each), exercises all eight tools through the official MCP client, pins source views across a model outage and new publication, drives the actual dashboard, and writes ignored desktop/mobile screenshots under `tests/artifacts/`. Run it once for the JVM jar and once for the native executable. See the delivery progress/evidence notes for observed results, not this runbook's intended checks.

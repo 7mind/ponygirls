@@ -944,3 +944,82 @@ account check has: the mode a deployment's first process runs; no job exists, so
 **Not established by these runs.** Everything of the native executable (the check's own build). The index line is
 of an archive without a session: that the probe counts pieces of published sessions is the JVM suites'
 (`ModelMeasurementsTest`), not this check's.
+
+## The merge of group 1's corrections, and the three sandboxed builds
+
+**The merge.** On the coordinator's word of 17:27 UTC, `agent/em-v3` at `f308fe531` (group 1 closed there) was
+merged into this branch: `fb6bad1e7`, no conflict left by hand (this log merged by itself, group 1's sections
+first). It brings the corrections C1 to C6 and the close after the last check, in main code
+`S/McpTestModel.scala`, `S/McpTestRuns.scala`, `S/ModelMarks.scala`, `S/ServingModels.scala` and four comments.
+Nothing of `W/`, of `MW/`, of the scripts or of `nix/` is touched by it. What it asks of this group: the page's case
+of a hold and a change in one answer (made before the merge, `aa2b773a0`); the texts of slice 7 in the handoff's
+terms; and the native check, whose script asks the server from outside and was not changed.
+
+**The three builds**, on the coordinator's word of 17:44 UTC, on the head `fb6bad1e7` (the tree clean), one after
+the other, each once; before each no checkout's whole Chronicle lane ran and the 1-minute load was below 60
+(`E2/three-builds.sh`, `E2/builds.log`):
+
+| Check | Result | What ran | From, to (UTC) | Load at start | Log |
+|---|---|---|---|---:|---|
+| `chronicle-browser` | exit 0 | 17 of 17 scripts, 0 failed (the gate counts a script as a case); `activity-models.mjs` 8 cases in 10.8 s | 17:51:38, 17:53:40 | 42.9 | `E2/build-chronicle-browser.log` |
+| `models-web-browser` | exit 0 | 99 browser cases, 0 failed; the gate's count 60 cases | 17:53:41, 17:54:57 | 51.4 | `E2/build-models-web-browser.log` |
+| `chronicle-web` | exit 0 | typecheck, the dashboard's build, 194 tests, 0 failed | 17:54:57, 17:55:04 | 40.5 | `E2/build-chronicle-web.log` |
+
+Nothing failed, by a time bound or otherwise, and nothing was run alone. **A start that was cut**: the script was
+first started at 17:44:57 inside a tool call, and the end of that call killed its process group about 20 s later,
+when 7 cases of the first script had passed (`E2/build-chronicle-browser-cut-1745.log`; no result). The three then
+ran from 17:51:38 in a session of their own. The other browser scripts of the dashboard, which slice 5 had not run
+alone, ran in this build.
+
+## Slice 7: the texts (P14, the shared module's texts for Chronicle, the plan as built)
+
+**Work in progress at this commit**: the texts below are written and read against the code; the log's lines that
+they quote are from the three runs named here; this section is to be completed (the native check's result, the
+screenshots, what is not established).
+
+**Written.**
+- `chronicle/docs/operations.md`: a new section "The Models view (migration 041)" under "Models", after the
+  section of a change of the embedding model: who is answered; what is recorded and by which process; what a call
+  is; which calls carry tokens (Q5 as narrowed, in the handoff's terms); "Right now" as another count; what the
+  index's four numbers count (pieces; "failed" is U7's *waiting*, a session that waits without a failed job among
+  them; a session never published in none); how the index is read, with the two figures of the reading on
+  production; the index line and the first minute; a change of the model in the view (the share and the time left
+  over all N; the two sentences of the shared view that say more than the server does, Q4 (a); the notice's going
+  and return, Q3; a hold and a change in one answer; a process of the earlier manifest); the earlier models; the
+  three tables and the retention; gaps, the ten minutes in memory and the stop; what the view's reads and writes
+  wait for (rule 1 as made exact); the lines of the log; storage on ClickHouse. And five sentences of the change's
+  section that said that no view exists (precondition 3, step 3 and step 11 of the order, "waiting sessions are
+  missing", "How far the change is"), the sentence of ClickHouse at the section's end, and "Verification".
+- `chronicle/CONTRACT.md`: a new section "The Models view (no wire change, 1.9.0)": the two resources, the table
+  of their answers, the order of the checks, the answer of a server without the mount, and what Chronicle fills in
+  of the shared answers.
+- `chronicle/README.md`: the check among the members of the full verification; a paragraph that names the
+  resource and the two texts; a sentence in "Storage on ClickHouse"; a sentence in "Shutdown policy".
+- `v3-chronicle-mounting-plan.md`: a line in its head and section 12, "As built".
+- `W/README.md` (W13) was written with slice 5; `MW/` (the word and the sentence, the README's host bullet) before
+  slice 5. Nothing of `MW/` changes here.
+
+**The log's lines, copied from runs.** Three runs of the server on the JVM (the assembly jar as built before the
+merge: the server of `da99d6cab`) against an owned PostgreSQL, each by a script of the evidence directory that is no
+part of the repository:
+- `E2/s7-probe-late.log` (`E2/probe-late.mjs`, 17:12 UTC): another session held `ch_sources` for 20 s across a
+  minute boundary. `model readings: index probe late` at 17:14:05.005, `model readings: write failed
+  code=admission-timeout waiting=1` at 17:14:10.010; the hour's history afterwards: 17:13 recorded without a reading
+  of the index, 17:12 and 17:14 with one; the worker's `job claim failed` at 17:13:57, 17:14:04 and 17:14:11.
+- `E2/s7-probe-held.log` (`E2/probe-held.mjs`, 17:28 UTC; a first attempt, `…-attempt1.log`, ended when the owned
+  database's statement timeout of 30 s cancelled the holding session): another session held the three tables of
+  the readings from 17:29:30 for 645 s. `model readings: write failed code=database-unavailable waiting=1` at
+  17:30:30 and each minute to `waiting=10` at 17:39:30; `model readings: minute dropped waiting=10 dropped=1` at
+  17:40:00; the hour's history at 17:42:08: 17:29 a gap, 17:30 to 17:41 recorded with their readings of the index.
+  While held: both resources 503 after 5,026 ms, `Retry-After: 5`, `Cache-Control: no-store`,
+  `{"code":"unavailable","message":"database unavailable"}`.
+- `E2/s7-probe-row.log` (`E2/probe-row.mjs`, 17:43 UTC): the stored `embedded` of the adoption's last reading set
+  below zero: the summary 500 `{"code":"unavailable","message":"request failed"}`, the history 200, the log
+  `models plane: a stored row failed its read`; put back, 200. The same of a minute's `index/embedded`: the history
+  500, the summary 200, the same line. (The rows' `namespace` is stored encoded, `Y2hyb25pY2xl`; the texts give no
+  statement over these tables.)
+- `annotation attempt failed` is the beginning of a line of the backend lane's output
+  (`…/evidence/V3/group1/lane-backend.log`), there of an answer that the decoder refused.
+- Not seen in any run, and so described in the texts and not quoted: `index probe failed code=…`, `settle failed`,
+  `expiry failed`, `model recorder: faults=…`, `models plane: an answer failed`, `chronicle models view absent: …`
+  and the failure line of the stage `models`.
