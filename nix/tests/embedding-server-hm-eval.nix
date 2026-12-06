@@ -10,6 +10,8 @@ let
     modules = [
       ./user-services-stub.nix
       { options.xdg.cacheHome = lib.mkOption { type = lib.types.str; default = "${home}/.cache"; }; }
+      # Home Manager's option, with its type and its default there.
+      { options.systemd.user.servicesStartTimeoutMs = lib.mkOption { type = lib.types.ints.unsigned; default = 0; }; }
       embeddingServerModule
       extra
     ];
@@ -41,7 +43,7 @@ let
     gpuMemoryUtilization = 0.25;
     maxModelLength = 2048;
     identity = { dimensions = 256; sendDimensions = true; queryPrefix = "task: search result | query: "; documentPrefix = "title: none | text: "; };
-    manifest = { name = "EmbeddingGemma 2"; nativeDimensions = 768; matryoshka = [ 768 512 256 128 ]; pooling = "mean"; };
+    manifest = { name = "EmbeddingGemma 2"; nativeDimensions = 768; matryoshka = [ 768 512 256 128 ]; pooling = "mean"; runtime = "vLLM 0.34.0"; };
     readinessTimeoutSeconds = 45;
   };
   startMarginSeconds = 30;
@@ -51,12 +53,12 @@ let
   launcherScript = ../pkg/chronicle/model-runtime.py;
   launcher = "${interpreter}/bin/python ${launcherScript}";
   # The revision the module must generate for the sample, formed here from the sample's values: the pinned commit,
-  # the profile's version, and the digest of everything that decides what the server answers.
-  profileVersion = "chronicle-vllm-profile-v1";
-  generatedRevision = "${sample.revision}:${profileVersion}:${builtins.hashString "sha256" (builtins.toJSON {
-    version = profileVersion;
+  # the embedding profile's label, and the digest of what decides the server's vectors by design. The package is no
+  # member: another package of the runtime leaves the revision, which the Python part holds for the two packages here.
+  profileLabel = "chronicle-embedding-profile-v2";
+  generatedRevision = "${sample.revision}:${profileLabel}:${builtins.hashString "sha256" (builtins.toJSON {
+    version = profileLabel;
     weights = { inherit (sample) repository revision files; };
-    runtime = toString runtime;
     inherit (sample) dtype enforceEager maxModelLength;
     trustRemoteCode = false;
     tensorParallelSize = 1;
@@ -105,7 +107,6 @@ let
   # What the Python part compares the launcher's files with: the sample's values, and where the module's files and
   # addresses must be.
   expected = pkgs.writeText "embedding-server-sample.json" (builtins.toJSON (builtins.removeAttrs sample [ "enable" "package" ] // {
-    runtime = toString runtime;
     executable = "${runtime}/bin/vllm";
     declaredExecutable = "${declaring}/bin/runtime-wrapper";
     inherit generatedRevision;
@@ -136,6 +137,11 @@ assert builtins.elem ''"CHRONICLE_NVIDIA_DRIVER_LIB=/opt/NVIDIA Driver/lib"'' aw
 assert builtins.elem ''"HF_HOME=${home}/Local State/embedding-server/download-cache"'' awkwardWeights.Service.Environment;
 assert serving.Service.TimeoutStartSec == sample.readinessTimeoutSeconds + startMarginSeconds;
 assert serving.Service.Restart == "on-failure";
+# An activation of Home Manager waits at least as long as the serving unit may take to stop and to start; a host's own
+# value is kept, and without the server nothing is said.
+assert enabled.systemd.user.servicesStartTimeoutMs >= (serving.Service.TimeoutStopSec + serving.Service.TimeoutStartSec) * 1000;
+assert (evaluate { systemd.user.servicesStartTimeoutMs = 5000; smind.hm.services.embeddingServer = sample; }).systemd.user.servicesStartTimeoutMs == 5000;
+assert disabled.systemd.user.servicesStartTimeoutMs == 0;
 # The weights unit: once, with the token as a credential only when one is configured, into the user's state directory.
 assert weights.Service.Type == "oneshot" && weights.Service.RemainAfterExit;
 assert weights.Service.ExecStart == "${launcher} fetch ${launcherConfig}";

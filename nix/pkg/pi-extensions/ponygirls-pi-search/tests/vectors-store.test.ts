@@ -45,6 +45,40 @@ function vectorsFor(random: Random, chunks: readonly ChunkRef[]): ChunkVector[] 
 }
 
 for (const place of places()) {
+  test(`${place.name}: missingAfter reads on from a chunk in the order of missing, so that a pass sees every chunk without a vector once`, () => withIndex(place, (index) => {
+    const { chunks } = putCorpus(index);
+    // Keys beyond the basic plane and beside it: the order is by code point, not by UTF-16 unit.
+    index.put({ key: '\u{1f600}', digest: 'first', text: 'beyond the basic plane' });
+    index.put({ key: '\uffff', digest: 'first', text: 'the last of the basic plane' });
+    const vectors = openVectors(index, SPACE);
+    const all = vectors.missing(MAX_VECTOR_BATCH);
+    assert.deepEqual(all.map((chunk) => chunk.key).slice(-2), ['\uffff', '\u{1f600}']);
+    assert.equal(all.length, chunks.length + 2);
+    all.forEach((chunk, at) => {
+      assert.deepEqual(vectors.missingAfter(chunk, MAX_VECTOR_BATCH), all.slice(at + 1), `everything after chunk ${at}`);
+      assert.deepEqual(vectors.missingAfter(chunk, 2), all.slice(at + 1, at + 3), `two after chunk ${at}`);
+    });
+    for (const page of [1, 2, 3, MAX_VECTOR_BATCH]) {
+      const pass: ChunkRef[] = [...vectors.missing(page)];
+      for (let more = pass; more.length > 0;) {
+        more = [...vectors.missingAfter(pass.at(-1) as ChunkRef, page)];
+        pass.push(...more);
+      }
+      assert.deepEqual(pass, all, `pages of ${page}`);
+    }
+    // A chunk that has a vector by now, or is no chunk any more, is still a place to read on from.
+    const random = new Random(5);
+    const [first, second, third] = all as [ChunkRef, ChunkRef, ChunkRef];
+    vectors.put(vectorsFor(random, [first, third]));
+    assert.deepEqual(vectors.missingAfter(first, MAX_VECTOR_BATCH), [second, ...all.slice(3)]);
+    index.remove(second.key);
+    assert.deepEqual(vectors.missingAfter(second, MAX_VECTOR_BATCH), all.slice(2).filter((chunk) => chunk.key !== second.key));
+    assert.deepEqual(vectors.missingAfter({ key: '', digest: 'none', start: -1, length: 0 }, MAX_VECTOR_BATCH), vectors.missing(MAX_VECTOR_BATCH));
+    assert.deepEqual(vectors.missingAfter(all.at(-1) as ChunkRef, MAX_VECTOR_BATCH), []);
+    for (const limit of [0, -1, 1.5, MAX_VECTOR_BATCH + 1]) assert.deepEqual(refusal(() => vectors.missingAfter(first, limit)), { kind: 'limit-out-of-range', limit, minimum: 1, maximum: MAX_VECTOR_BATCH });
+    assert.throws(() => vectors.missingAfter({ ...first, key: 'unpaired \ud800' }, 1), TypeError);
+  }));
+
   test(`${place.name}: missing is every chunk without a vector, by key and start, and shrinks by exactly what was put`, () => withIndex(place, (index) => {
     const { chunks } = putCorpus(index);
     const vectors = openVectors(index, SPACE);
