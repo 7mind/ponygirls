@@ -826,6 +826,17 @@ alone, the existing script whose assertions changed: 25 cases, 0 failed, 73 s (`
 One run was started against the rule of the load: `tsc --noEmit` at a 1-minute load of 69.4 (16:11 UTC); every run
 since goes through `E2/gated.sh` or `E2/one-scenario.sh`, which start nothing at 60 or more.
 
+**Changed assertions of existing scripts**, five, each for the section's name (W5) or its address (W7); no other
+existing assertion of the dashboard changed, and none was removed:
+- `W/tests-browser/activity.mjs:42` (was `:40`): the tabs with their addresses have `['Models',
+  '#/activity/models']` where they had `['Model usage', '#/activity/usage']` (W5, W7).
+- `W/tests-browser/activity.mjs:65` (was `:63`): the sections that are opened at each width and held free of
+  sideways scrolling are named by their tabs, `'Models'` where it was `'Model usage'` (W5).
+- `W/tests-browser/activity.mjs:539` and `:564` (were `:537`, `:562`): the two scenes of the live table open
+  `/activity/models` where they opened `/activity/usage` (W7). What they assert of the table is unchanged.
+- `W/tests-browser/activity-scenes.mjs:78` (was `:75`), `open(page, name)`: the region waited for is the tab's
+  name but for the tab Models on a server without the view, whose region is "Model usage" (`REGION_OF_TAB`; W5).
+
 **The cases against changed code** (`E2/s5-mutations.log`; each change made, one case run, the change taken back):
 - the page gives its question the module's deadline less a second: the case of the server that never answers
   fails, "a millisecond before the deadline the page has not ended its question" (`['net::ERR_ABORTED']`);
