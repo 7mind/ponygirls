@@ -35,6 +35,9 @@ export interface SearchIndex {
   anyWords(query: string, scope: Scope, page: Page): WordPage;
   /** Runs `body` in one transaction: all of its calls take effect, or none. */
   transaction<T>(body: () => T): T;
+  /** Runs `body` in one read transaction: its calls read one state of the index, and no writer waits for it. A
+   *  call that writes is refused inside it (`WriteInsideRead`). */
+  read<T>(body: () => T): T;
   close(): void;
 }
 
@@ -76,6 +79,15 @@ const LITERAL_MATCHES = 'SELECT d.key AS key FROM lit CROSS JOIN document d ON d
 const WORD_MATCHES = 'FROM words CROSS JOIN chunk c ON c.id = words.rowid JOIN document d ON d.id = c.document WHERE words MATCH ?';
 // bm25() is smaller for a better match.
 const WORD_PAGE = 'ORDER BY bm25, d.key, c.start LIMIT ? OFFSET ?';
+
+/** A call that writes was made inside `SearchIndex.read`. A read transaction is not turned into a writing one:
+ *  it would have to wait for other writers, and could fail where another connection wrote meanwhile. */
+export class WriteInsideRead extends Error {
+  constructor() {
+    super('a call that writes the search index was made inside a read transaction of it');
+    this.name = 'WriteInsideRead';
+  }
+}
 
 export type Row = Record<string, SQLOutputValue>;
 
@@ -262,6 +274,8 @@ class SqliteSearchIndex implements SearchIndex, Store {
   private readonly wordCountScoped: StatementSync;
   private readonly wordPageAll: StatementSync;
   private readonly wordPageScoped: StatementSync;
+  /** How many bodies of `read` are running, one inside the other: a call that writes is refused while any is. */
+  private readers = 0;
 
   constructor(database: DatabaseSync, versions: IndexVersions) {
     this.database = database;
@@ -380,6 +394,17 @@ class SqliteSearchIndex implements SearchIndex, Store {
     return this.writing(body);
   }
 
+  read<T>(body: () => T): T {
+    return this.reading(() => {
+      this.readers += 1;
+      try {
+        return body();
+      } finally {
+        this.readers -= 1;
+      }
+    });
+  }
+
   close(): void {
     this.database.close();
   }
@@ -398,6 +423,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
   }
 
   writing<T>(body: () => T): T {
+    if (this.readers > 0) throw new WriteInsideRead();
     return this.within('IMMEDIATE', body);
   }
 
