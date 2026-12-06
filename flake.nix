@@ -443,7 +443,7 @@
             # The project identity of the inbox and the Historian's redaction, at the places they have in the bundle.
             mkdir -p ponygirls-inbox/src ponygirls-historian/src
             cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
-            for source in evidence model validation; do
+            for source in evidence model validation chronicle-model; do
               cp ${./nix/pkg/pi-extensions/ponygirls-historian/src}/$source.ts ponygirls-historian/src/$source.ts
             done
             chmod -R u+w ponygirls-session-index
