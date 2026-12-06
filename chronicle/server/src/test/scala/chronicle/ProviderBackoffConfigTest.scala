@@ -42,7 +42,7 @@ final class ProviderBackoffConfigTest extends munit.FunSuite {
   }
   private def served(indexing: IndexingCapacity): List[String] = {
     var lines=List.empty[String]
-    ClaimOrderPostgres.withDatabase(ClaimOrderPostgres.config().copy(listenPort=0,indexing=indexing)) { (config,_,_) =>
+    ClaimOrderPostgres.withDatabase(ClaimOrderPostgres.config().copy(listenPort=0,indexing=indexing)) { (config,db,_) =>
       val entries=new ConcurrentLinkedQueue[String]()
       (for {
         logged <- Deferred[IO,Unit]
@@ -54,13 +54,13 @@ final class ProviderBackoffConfigTest extends munit.FunSuite {
           }
         }))
         module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
-          make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
+          make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config,db))
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
           make[logstage.IzLogger].fromValue(logger)
         })
         // The line after the claim order's is logged in the same step; the server is stopped once both had their chance.
         _ <- ChronicleInjector().produceGet[RuntimeServices](module).use { services =>
-          Main.serve(config,services,false).start.flatMap(server => (logged.get *> IO.sleep(200.millis)).timeout(30.seconds).guarantee(server.cancel))
+          (Main.start(services.lifecycle,services.declaration,_ => (),StoreUnits.Repeats.production) *> Main.serve(config,services,false)).start.flatMap(server => (logged.get *> IO.sleep(200.millis)).timeout(30.seconds).guarantee(server.cancel))
         }
       } yield ()).unsafeRunSync()
       lines=entries.asScala.toList.filter(line => line.startsWith("claim order ") || line.startsWith("provider back-off") || line.startsWith("chronicle listening "))

@@ -15,8 +15,9 @@ import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 /** What the graph hands `Main`. `lifecycle` and `declaration`: the start and its diagnostics, through the port.
-  * `database`: the process's pool, which the graph owns and closes; `Main` itself runs nothing on it. */
-final class RuntimeServices(val database: Database,val http: Http,val worker: Worker,val archive: PostgresArchive,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration)
+  * `database`: the process's pool, which the graph owns and closes; `Main` itself runs nothing on it. `models`: the
+  * dashboard's Models view as the graph's storage has it, whose loop `Main` holds from the start to the listener's end. */
+final class RuntimeServices(val database: Database,val http: Http,val worker: Worker,val archive: PostgresArchive,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val models: ModelsMount)
 object Main extends IOApp {
   def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
     case List("password-hash") => stage("password-hash",IO.blocking {
@@ -39,16 +40,26 @@ object Main extends IOApp {
           command(found.config,found.resolution,_ => ()).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line)))
         }
       }.as(ExitCode.Success)
+    case "count-embedding-change"::path::candidates =>
+      // The count is no start: it runs no migration, takes no start lock, settles nothing with the ledger and writes
+      // nothing. Its candidates are judged before its configuration or the database is read.
+      stage("count-embedding-change",IO(EmbeddingChangeCount.candidates(candidates))) *>
+      stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
+        identified(file,EmbeddingIdentity.Watch.production,_ => IO.unit).use { found =>
+          command(found.config,found.resolution,_ => ()).use(archive => stage("count-embedding-change",archive.count(candidates).run(_ => (),line => System.out.println(line))))
+        }
+      }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
     case List(mode,path) if mode=="serve" || mode=="serve-standby" =>
       stage("config",IO.blocking { val file=ConfigFile.read(path); listener(file.listenHost,file.listenPort); file }).flatMap { file =>
         // Explicit graph registration: no classpath scanning in native images.
         served(file,mode=="serve",EmbeddingIdentity.Watch.production,_root_.chronicle.plugins.ChroniclePlugin)
       }
-    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | password-hash (stdin)").as(ExitCode.Error)
+    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | password-hash (stdin)").as(ExitCode.Error)
   })(failure)
   /** A refused start names its reason and remedy. Every `migration-required` and `config` detail in this server is fixed
-    * text, code constants (table and index names, the operator's remedy) and database counts or sizes; any other detail
-    * can carry a value, so only its code is printed. */
+    * text, code constants (table and index names, the operator's remedy), database counts or sizes, and the names of
+    * the stored forms of the registered embedding spaces, which are a release's own words
+    * (PostgresLifecycle.requireKnownVectorForms); any other detail can carry a value, so only its code is printed. */
   private val known: StartFailure.Known = {
     case refused: DomainError if refused.code=="migration-required" || refused.code=="config" => (refused.code,refused.detail)
     case other: DomainError => (other.code,other.code)
@@ -191,14 +202,16 @@ object Main extends IOApp {
   private[chronicle] def serve(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String] = Nil): IO[Nothing] = stage("accounts",s.http.accountPlane.use { accounts => for {
     _ <- reportAccounts(s,accounts)
     (host,port) = listener(config.listenHost,config.listenPort)
-    _ <- stage("bind",EmberServerBuilder.default[IO].withHost(host).withPort(port).withMaxConnections(128).withMaxHeaderSize(16384).withHttpWebSocketApp(ws => s.http.routes(ws,accounts).orNotFound).build.use { server =>
+    // The loop of the models' readings (ModelsMount.recording), from here to the listener's end: it stops after the
+    // worker and the listener, and writes its last minute while the pool is open.
+    _ <- stage("models",s.models.recording(line => IO(s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(s"chronicle $line")))).surround(stage("bind",EmberServerBuilder.default[IO].withHost(host).withPort(port).withMaxConnections(128).withMaxHeaderSize(16384).withHttpWebSocketApp(ws => s.http.routes(ws,accounts).orNotFound).build.use { server =>
       IO(unobserved.settle(None)) *> IO(s.logger.info(s"chronicle listening address=${server.address} workersEnabled=$workersEnabled")) *>
         IO(startLines.foreach(line => s.logger.info(s"chronicle start $line"))) *>
         // The configured claim order, once serving (a failed start prints only its failure line): the evidence of the mode.
         IO(s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(ClaimOrder.startLine(config)))) *>
         IO(ProviderBackoff.startLine(config).foreach(line => s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(line)))) *>
         stage("serve",background(workersEnabled,s.worker.run))
-    },Some(config.listenPort))
+    },Some(config.listenPort))))
     never <- IO.never[Nothing]
   } yield never })
 }

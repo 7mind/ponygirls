@@ -3,6 +3,7 @@ package chronicle
 import cats.effect.IO
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
+import ponygirls.retrieval.AnnotationPurpose
 
 object ProblemPassageHttp {
   def request(config: ModelConfig,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): Json = {
@@ -44,6 +45,10 @@ object ProblemPassageHttp {
   }
 }
 
+/** Each request is one model call (`http.marks`): an answer that [[ProblemPassageHttp.response]] refuses is a failed one.
+  * What the indexing job does afterwards with an answer that is returned to it is not told to the mark: an answer that
+  * the job rejects in its own bookkeeping ([[Worker]]'s `keep`: a boundary stop that it does not keep) is a completed
+  * call, with its tokens. */
 final class OpenAIProblemPassageAnnotator(http: ModelHttp,config: Config) extends ProblemPassageAnnotator {
   private val continuations=config.indexing.annotationContinuations
   def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
@@ -51,7 +56,8 @@ final class OpenAIProblemPassageAnnotator(http: ModelHttp,config: Config) extend
   override private[chronicle] def annotateGuarded(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry],beforeDispatch: IO[Unit]): IO[ProblemPassages.Decision] = IO.defer {
     val cfg=config.annotation
     val request=ProblemPassageHttp.request(cfg,window,previous)
-    http.postDecoded(ModelCallContext(owner,ModelWorkload.IndexAnnotation),cfg.endpoint,cfg.credentialFile,cfg.timeoutSeconds,cfg.maxResponseBytes,request,beforeDispatch)(ProblemPassageHttp.response(window,previous.nonEmpty,_,continuations))
+    http.marks.annotation(AnnotationPurpose.Annotation)(call =>
+      http.postDecoded(call,ModelCallContext(owner,ModelWorkload.IndexAnnotation),cfg.endpoint,cfg.credentialFile,cfg.timeoutSeconds,cfg.maxResponseBytes,request,beforeDispatch)(ProblemPassageHttp.response(window,previous.nonEmpty,_,continuations)))
   }
   override def tailRequestFits(window: ProblemPassages.Window,covered: Int,previous: Option[ProblemPassages.Carry]): Boolean =
     try { ProblemPassageHttp.request(config.annotation,ProblemPassages.tail(window,covered),previous); true }

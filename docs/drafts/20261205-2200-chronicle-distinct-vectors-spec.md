@@ -1111,3 +1111,100 @@ already specifies it:
   with a fiftieth of the sessions visible, and the figures go to the owner with the remedy that was prepared
   (2.06 to 2.40 times today's on the stand-in) before a change is first performed. Nothing of a remedy is built
   with the unit.
+
+**A9. The first application beside a serving process (SV.R21; the review of the build's first group, 2026-12-06).**
+Two statements of SV.R21's row "a first application" are replaced.
+
+1. *"None scans or rewrites a table"* reads: none rewrites a table, and none reads a row of `ch_search_chunks` or
+   of `ch_sources`. The check of the new column is validated against the rows of `ch_embedding_spaces` (a row for
+   each space that the database has registered), under that table's exclusive lock. (The review measured it on
+   PostgreSQL 18: 1,000 planted rows were read, and the table's file was not written again.)
+2. *What it waits for.* For `ch_embedding_spaces` the wait can be a cycle and not a wait. When the start's one
+   transaction reaches this migration it holds the exclusive locks that the files before it take at every start
+   (`ch_chunks`, `001.sql:16`; `ch_generations`, `008_problem_passages.sql:1`; `ch_users`,
+   `009_transient_security_epoch.sql:22`; and others). A transaction of another serving process that has read the
+   registry and then asks for one of those tables waits for the start, which waits for it: a worker's claim does
+   (`Database.scala:477` reads the registry, `:484` reads `ch_users`). PostgreSQL ends one of the two with
+   `deadlock detected` (SQLSTATE `40P01`); in the review's reproduction it was the start, and the claim committed.
+   A start that is ended so has changed nothing, as one that times out, and is started again. No such cycle forms
+   where no other process of the deployment serves during the release's first start, and none at a repeated
+   application, which asks for no lock of the registry. It is stated and not removed: the column needs the table's
+   exclusive lock, and that lock taken earlier in the start would close the same cycle with every transaction that
+   reads the registry after another of those tables.
+
+*What follows for the texts (SV.R27):* the operations text says that the first start of the release is made while
+no other process of the deployment serves, or is started again where it ends with `deadlock detected`.
+
+**A10. Where in its transaction a space's form is read (A1; the same review).** A1's sentence "a publication's
+batch, a retirement's unit (SV.R16) and an erasing unit read it in their own transaction" gains a rule: **a
+transaction that existed before the unit asks for the tables that a start locks exclusively in the order in which
+it asked for them before the unit**, for a space of either form. A start asks, at every start and in one
+transaction, for the exclusive lock of `ch_chunks` (`001.sql:16`) and then for that of `ch_generations`
+(`008_problem_passages.sql:1`), among others. The range retirement's unit as it was first built read
+`ch_generations` for its space's form before its first statement opened `ch_chunks`, and so closed a cycle with a
+start of another process, at every such start (reproduced in the review; before the unit the two committed). The
+read of the form is therefore placed where it adds no table to what the transaction holds at that point in the
+release before, or the transaction first takes, by a statement of its own, the lock that its next statement took
+first before. *Fails without it:* for each transaction of SV.R6, SV.R8 and SV.R16, on a `piece` space, a case over
+the statements it sends: no table that a start locks exclusively is first named earlier than in the release
+before.
+
+**A11. The shares of the rehearsal (A8; P8; section 12; the build plan's H2; found by the author of the
+rehearsal's tools, 2026-12-06).** A8 has the rehearsal time a leg "under the service's real predicate on the
+archive with a fiftieth of the sessions visible", and the stand-in of section 9 made its shares with a probe by
+session. The service has no such predicate: a reader may read a session by its owner (the reader's own, or an
+owner's with whom the reader shares a group: `Database.scala:298`, with the owner's indexing choice, `:301`), so
+of one owner's sessions a reader sees all or none, and the sample is of one owner. The shares are therefore made
+in two ways, each by a predicate that the service has, and are not mixed:
+
+- **One owner, as the team's archive is** (the layout that the figures put to the owner are of): every session;
+  half and a fiftieth by a `project` filter; a fiftieth by a session scope (79 named sessions, below the scope's
+  bound of 1,000: `SessionScope.scala:29`). These are the narrow filters of P8.
+- **Several owners**: the same sessions divided among three owners (a fiftieth, half, the rest), read by each
+  owner and by a reader who shares a group with all three: the shares by visibility itself. Here a text that two
+  owners hold is two vector rows and two index entries (SV.R28), so this layout's "every session" is not the
+  first layout's and no ratio is formed between the two. It is the case of a deployment with many owners, for
+  which the owner's answer Q480 keeps an index for each owner as a later unit; whether the rehearsal runs it is
+  the coordinator's to say when the tools' author has given its cost.
+
+A8's sentence reads accordingly: "… the rehearsal times a leg under predicates that the service has, at the
+shares of A11, …".
+
+**A12. The longest wait of an erasing unit for its owner's lock (SV.R29, its first paragraph and row 4; SV.R19,
+step 1; the review of the build's second group, 2026-12-06).** SV.R29 has the unit wait "at most `vectorLockWait`:
+5 s, and never more than a quarter of the deployment's lock timeout", and its row 4 has a wait that runs out end as
+a lock timeout, `55P03`, after which the pass goes on with its next owner and step. Two cases were not said, and
+the build's first form failed in each.
+
+- *A statement timeout shorter than that wait.* A unit's transaction is an ordinary one of `Database.maintenance`,
+  under the deployment's statement timeout (`databaseLimits.statementTimeoutMs`: any value from 1 ms to an hour is
+  accepted; 30 s in the service's module, 2 s in the third case of the restart acceptance). Where it is shorter
+  than the wait, PostgreSQL ends the lock's request by the statement timeout, SQLSTATE `57014`, which is no
+  pass-over: the unit fails, its step fails, and a pass ends at its first step that fails (SV.R20). An owner whose
+  batches outlast the statement timeout at each request would so keep every pass from the rest of `deletePurged`
+  and from every later step. **The wait is therefore also never more than half of the statement timeout of the
+  unit's session** (a session without one has no such bound). The lock timeout then ends the request first, as
+  `55P03`, with that half as its margin, and row 4 holds as written. The request is given no longer statement
+  timeout than the deployment's, and a cancellation of it (`57014`: an operator's `pg_cancel_backend`, the
+  statement timeout of the deployments of the next point) is not taken for a pass-over: it fails the unit, as it
+  fails any statement.
+- *A bound below a millisecond.* PostgreSQL counts a lock timeout in whole milliseconds, and 0 is none. **The wait
+  is the least of its three bounds in whole milliseconds, and never less than one millisecond.** So with a lock
+  timeout below 4 ms the unit waits 1 ms, which is more than a quarter of it (at a lock timeout of 1 ms, the whole
+  of it), and with a statement timeout of 1 or 2 ms the statement timeout can end the request first. On such a
+  deployment every statement of the service that waits for a lock, or runs, for those few milliseconds fails;
+  nothing more is built for it.
+
+SV.R29's sentence reads accordingly: "… takes it **exclusively**, waiting at most `vectorLockWait`: 5 s, never more
+than a quarter of the deployment's lock timeout and never more than half of its statement timeout, in whole
+milliseconds and at least one." With the module's values the wait is 5 s, as before. *Fails without it:*
+`TextVectorErasureTest`: "a unit behind a batch that outlasts the session's statement timeout is passed over, and
+the call goes on with its next owner"; the case of the bounds, with its rows of a statement timeout.
+
+**A13. "Once" in SV.R15 (the same review).** SV.R15 has the query's vector "converted once, by one function of the
+server". That is one function and one value, and no count of calls: every statement that a search by meaning sends
+binds the text that `StoredVector.query` gives for the query's vector, and the memory model ranks by the same
+value. The function is pure (today's check, the scaling in 8-byte floats, the rounding), so a search that sends a
+further statement (the many-match form, the exact pass after a short leg, an operand of the Archive compiled
+again) may call it again: no answer, no refusal and no distance differs by that. The review found that the
+builders call it for each statement; that is recorded here and changes nothing.

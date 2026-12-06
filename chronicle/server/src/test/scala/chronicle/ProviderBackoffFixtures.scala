@@ -27,6 +27,11 @@ final class ProviderStub(val base: String) {
   @volatile var manifest: Option[String] = None
   @volatile var stamp: Option[String] = None
   @volatile var dimensions: Int = 3
+  /** What a 200 answer of `/chat` and of `/embedding` reports as its `usage`, when there is one. */
+  @volatile var usage: Option[Json] = None
+  /** The body of a 200 answer of `/chat` to the request body it is given, where a case gives one (the reply of an MCP
+    * test's model); none, as for every request while no case sets it: the annotation of the request's fragments. */
+  @volatile var chatReply: String => Option[String] = _ => None
   @volatile var beforeManifest: Int => Unit = _ => ()
   val embeddingRequests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
   /** Runs before an `/embedding` call is answered, after its stamp was taken. */
@@ -72,7 +77,7 @@ object ProviderStub {
       val stub=holder.get
       val path=request.uri.path.renderString
       val (call,status,answer)=path match {
-        case "/chat" => val n=stub.chatCalls.incrementAndGet(); stub.beforeChat(n); (n,stub.chat(n),() => chatAnswer(body,stub.partial(n)))
+        case "/chat" => val n=stub.chatCalls.incrementAndGet(); stub.beforeChat(n); (n,stub.chat(n),() => stub.chatReply(body).getOrElse(chatAnswer(body,stub.partial(n))))
         case "/embedding" => val n=stub.embeddingCalls.incrementAndGet(); stub.embeddingRequests.add(body); val dimensions=stub.dimensions; (n,stub.embedding(n),() => embeddingAnswer(body,dimensions))
         case "/manifest" => val n=stub.manifestCalls.incrementAndGet(); val served=stub.manifest; stub.beforeManifest(n); (n,served.fold(503)(_ => 200),() => served.get)
         case other => (0,404,() => "{}")
@@ -86,7 +91,7 @@ object ProviderStub {
       val chunk=fs2.Chunk.array(("{\"choices\":[" + " "*8180).getBytes(java.nio.charset.StandardCharsets.UTF_8).take(8192))
       val response=
         if(status==200 && path=="/chat" && stub.oversized(call)) Response[IO](Status.Ok).withBodyStream(fs2.Stream.chunk(chunk).repeatN((stub.oversizedBytes/8192).toLong))
-        else if(status==200) stamped.foldLeft(Response[IO](Status.Ok).withEntity(answer()))((response,id) => response.putHeaders(org.http4s.Header.Raw(org.typelevel.ci.CIString("X-Embedding-Space"),id)))
+        else if(status==200) stamped.foldLeft(Response[IO](Status.Ok).withEntity(stub.usage.filter(_ => path=="/chat" || path=="/embedding").fold(answer())(reported => Wire.parse(answer()).mapObject(_.add("usage",reported)).noSpaces)))((response,id) => response.putHeaders(org.http4s.Header.Raw(org.typelevel.ci.CIString("X-Embedding-Space"),id)))
         else Response[IO](Status.fromInt(status).toOption.get).withEntity("{}")
       if(holder.get.stall(path,call)) IO.sleep(holder.get.stallFor).as(response) else IO.pure(response)
     }}
@@ -171,7 +176,7 @@ object ProviderBackoffFixtures {
   /** The production ModelHttp of `config` (its statuses typed when `indexing.providerBackoff` is on) over `client`. */
   def http(client: org.http4s.client.Client[IO],config: Config): ModelHttp = {
     val clock=new JavaModelTelemetryClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO])
-    (for { telemetry <- ModelTelemetry.make(clock); admission <- ModelAdmission.make(config.indexing) } yield new ModelHttp(client,telemetry,admission,ModelHttp.Statuses.of(config))).unsafeRunSync()
+    (for { telemetry <- ModelTelemetry.make(clock); admission <- ModelAdmission.make(config.indexing) } yield new ModelHttp(client,telemetry,admission,ModelHttp.Statuses.of(config),ModelFixtures.marks)).unsafeRunSync()
   }
   /** One claim of `worker` in the configured order: today's iteration, or the first fresh lane of the waiting order. */
   def once(worker: Worker,config: Config): Boolean = ClaimOrderMode.of(config) match {

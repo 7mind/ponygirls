@@ -63,7 +63,7 @@ class McpTestModelTest extends munit.FunSuite {
         Response[IO](Status.Ok).withEntity(finalReply("valid final").noSpaces)
       }}
       val adapter=new OpenAIMcpTestModel(http(Client.fromHttpApp(app)),configured)
-      adapter.complete(identity.user.id,adapter.request(initial,definitions),definitions).map { reply =>
+      adapter.complete(identity.user.id,adapter.request(initial,definitions),definitions,Set.empty).map { reply =>
         assertEquals(reply.response,Some("valid final"))
         assertEquals(adapter.metadata,McpRunModel("approved-model","pinned-revision",65536,"glm-max-reasoning:responseTokens65536"))
       }
@@ -79,7 +79,7 @@ class McpTestModelTest extends munit.FunSuite {
       } yield (server,client)).use { case (server,client) =>
         val cfg=config.copy(endpoint=s"http://127.0.0.1:${server.address.getPort}/chat",credentialFile=file)
         val adapter=new OpenAIMcpTestModel(http(client),cfg)
-        adapter.complete(identity.user.id,adapter.request(initial,definitions),definitions).map { reply =>
+        adapter.complete(identity.user.id,adapter.request(initial,definitions),definitions,Set.empty).map { reply =>
           assertEquals(reply.calls.map(_.name),List("search"))
           assertEquals(reply.assistant.hcursor.get[String]("reasoning_content").toOption,Some("transient reasoning"))
           assertEquals(reply.response,None)
@@ -129,7 +129,7 @@ class McpTestModelTest extends munit.FunSuite {
         calls <- Ref.of[IO,Int](0)
         app: HttpApp[IO] = cats.data.Kleisli(_ => calls.update(_+1).as(Response[IO](Status.Ok).withEntity(reply.noSpaces)))
         adapter = new OpenAIMcpTestModel(http(Client.fromHttpApp(app)),config.copy(credentialFile=file))
-        result <- adapter.complete(identity.user.id,adapter.request(initial,definitions),definitions).attempt
+        result <- adapter.complete(identity.user.id,adapter.request(initial,definitions),definitions,Set.empty).attempt
         count <- calls.get
         _ <- IO { assertEquals(code(result),expected); assertEquals(count,1); assert(!result.left.toOption.get.getMessage.contains("private content")) }
       } yield ()
@@ -155,7 +155,7 @@ class McpTestModelTest extends munit.FunSuite {
       val bound=configuredLimit.min(McpRunLimits.maximumProviderBytes)
       val app: HttpApp[IO]=cats.data.Kleisli(_ => IO.pure(Response[IO](Status.Ok).withEntity(" "*(bound+1))))
       val adapter=new OpenAIMcpTestModel(http(Client.fromHttpApp(app)),config.copy(credentialFile=file,maxResponseBytes=configuredLimit))
-      adapter.complete(identity.user.id,adapter.request(initial,definitions),definitions).attempt.map(result => assertEquals(code(result),"model-output"))
+      adapter.complete(identity.user.id,adapter.request(initial,definitions),definitions,Set.empty).attempt.map(result => assertEquals(code(result),"model-output"))
     }}.unsafeRunSync()
   }
 
@@ -181,8 +181,8 @@ class McpTestModelTest extends munit.FunSuite {
       for {
         store <- ModelTelemetry.make(new JavaModelTelemetryClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]))
         admission <- ModelAdmission.make(IndexingCapacity.defaults)
-        model=new OpenAIMcpTestModel(new ModelHttp(Client.fromHttpApp(app),store,admission),config.copy(credentialFile=file))
-        _ <- model.complete(identity.user.id,model.request(initial,definitions),definitions)
+        model=new OpenAIMcpTestModel(new ModelHttp(Client.fromHttpApp(app),store,admission,ModelFixtures.marks),config.copy(credentialFile=file))
+        _ <- model.complete(identity.user.id,model.request(initial,definitions),definitions,Set.empty)
         owner <- store.snapshot(identity.user.id)
         other <- store.snapshot("other")
         _ <- IO {

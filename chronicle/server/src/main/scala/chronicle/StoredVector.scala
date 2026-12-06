@@ -16,6 +16,13 @@ package chronicle
 object StoredVector {
   /** The column of ch_chunks and of ch_search_chunks that holds a piece's vector. */
   val column = "embedding"
+  /** The names of the stored forms that this release serves, as the row of an embedding space names the form of the
+    * space's vectors in `ch_embedding_spaces.vector_form`. No release makes that column yet: the unit that gives the
+    * spaces registered from then on another stored form adds it
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1), with `piece` for the form of this object.
+    * A start refuses a database in which a space of a form that is not listed here, or of no recorded form, is
+    * registered ([[PostgresLifecycle]]); a release that serves a further form lists its name here. */
+  val forms: List[String] = List("piece")
   /** The function that answers the number of dimensions of a stored value. */
   val dimensionsOf = "vector_dims"
   /** The name of the vector index of the search rows of `dimensions` dimensions. */

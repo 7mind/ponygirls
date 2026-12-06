@@ -638,3 +638,139 @@ ids in the configuration, cases and mutations of its own, in a unit of its own; 
 | Z2 (new) | CC.R12 called every publication of another space `waiting`, where U7's statement counts it `pending` while a job of its head under the deployment's profile is under way; and CC.R19's sum left out the whole `atDestination` bucket, in which a source can wait today | `pending` and `waiting` are U7's test, with its lines. The sum is said as what it covers, the owners that the start retargets and the `otherIdentity` owners; the sources of owners already at the destination are not classified, and where their published number is above 0 the line `not classified` says what the sum does not include; the sequence that the check found for that state, and that the team's database has no such source (**[M 43]**, **[M 44]**; its one registered embedding space is reading 32's, of 2026-12-05, and not reading 48's). `noJobPublished` is said with its limit: the count does not read whether a `noJob` head had a job under way under the destination's profile before. The split of that bucket is not part of the unit. Where U7.R20 and O6 name the four numbers (section 13), they name with them what the sum covers | CC.R12 (the lines; the published numbers; `unselected`), CC.R19; 9.2; section 12; CC.N1 (second run) |
 | Z3 (new) | "once a unit" covered the chain and the values that `verified` reads, and not the holding job's values that the statement of a reference returns: for a head without an epoch the whole snapshot again at each compared reference | CC.R21 says what is read once and what at each reference, as a job reads it; row 8, CC.N17 and the byte accounts are of own decisions. Production reading 55: none of the 3,115 published heads without an epoch has a reference under the run that published it, so the read costs nothing before the first change; before a second it returns, and reading the holder once is not part of the unit. X29 was two mutations and is X29 and X30; CC.N17 gains a member that governs no window and a session of references, with the order and the job ids asserted | CC.R21; CC.R14 (row 8); CC.R10; 9.1 to 9.3; section 12; CC.N17; X29, X30 |
 | Z4 (recorded) | W 3's "neither slower" against its own summary; the walk's script read as CC.R21's order; a vector whose members could be swapped unseen; pending content that "asks the model"; counts from before row 8, CC.N17 and X29 | W 3's figures as its summary has them: single runs, no regression established and none excluded. The script is named a stand-in that reads every chain job and sends no statement of a reference. The vector's values are distinct where members could be swapped, and the path of a supplied hash is among CC.N14's cases. Pending content can ask the model. Seven changes of U7's code and an eighth of older code; CC.N1 to CC.N17, X1 to X31 | 9.3; CC.R18, CC.N14; CC.R4 (`verified`); CC.R14, CC.C5; section 13 |
+
+## 16. Amendments after the build (the coordinator's, 2026-12-06)
+
+The build (unit U7c, branch `agent/em-u7c` at `1df946952`) found nine places where the landed code and this
+document's letter differ (the rulings D1 to D9 of the campaign), its report left three points open, and its one
+review by a second model family found eight more (R1 to R8 below are that review's numbers). No requirement's
+purpose changes. E1 to E5 say what was built where the letter differed; E6 to E14 change the letter, and the
+build's corrections follow them.
+
+**E1. The row's state (CC.R14, row 2; ruling D1).** "The state of the row of U7.R5 as one expression" is replaced.
+The retargeting's statement is composed of named parts of `EmbeddingSpaceChange`, each one text that the start's
+statement and the count's row both use: `carried` (the condition of a carried failure), `rowState` (the row's
+`CASE` over it) and `rowHeads` (the `FROM` of `made` with its `WHERE`); `heads(scope)` takes a scope after its last
+condition, empty for the start and one session for the count's row; the destination's relation is a `Destination`
+of two forms, the registry's row or the four values. CC.R16 stands as written: the start's two statements are the
+pinned texts, character for character (CC.N12).
+
+**E2. The read of a decision (CC.R14, rows 3, 4 and 8; ruling D2).** `verified` and `publishedDecision` take values
+in the claim's place, and a `Reader` gives them the chain of a generation and the three values of a decision's job.
+A job's reader asks at each call, as a job reads today; the count's reader holds what it read for its unit
+(CC.R21). `held` answers the decision with the place of the profile id that verified it: 0 for the job's own
+profile, n for the n-th candidate, the first that matches. `read` takes the candidates, and its one caller passes
+none (CC.R17). `verified` answers a Boolean, as before.
+
+**E3. The seam of the pins (CC.R17; ruling D3).** "`OwnerReindexActionsTest`'s wrapping driver" is replaced: the
+statements that an attempt sends are recorded by a connection factory of the test tree, given to the database in
+the place of its own. Its connections keep each execution's text and bound parameters, prepared or not, on the one
+pool that every port of the case's worker uses; an id is written as its role, one for one. Beyond CC.N13's letter
+the build pins the statements of a decision's read in a third case; there the elements of one array parameter are
+compared without their order, because the statement that fills it has no `ORDER BY` and PostgreSQL returned its
+rows in another order once.
+
+**E4. One modifier (CC.R14; ruling D4).** `IndexProfiles.executablePolicies` is visible to the package; the count
+reads it for `unknown` and for "of another space".
+
+**E5. What was measured (CC.R20; ruling D7).** Read: "The build measured, on generated rows with the server's own
+cut and hashes (13,067 sessions in the counts of 9.3; a window is 32 messages of 2,894 bytes), on a scratch
+cluster on a local disk, each run once: (a) the count's class on the JVM, with a hook for each unit's time: 13,067
+units in 797 s, the longest 8.9 s (a head of 1,419 windows with a chain of 1,041), 55 units above 1 s, none above
+10 s; (b) the command as the native executable runs it, on the same rows: 1,543 s, 508 sessions a minute, a peak
+resident set of 93 MiB." The longest unit of the native command was not measured. Nothing is promised of another
+database, of a cold cache or of a deployment's processor. The measurement's tool is a runnable object of the test
+tree that no suite runs; E12 binds it.
+
+**E6. A stop (CC.R13; ruling D9; R4).** "A command that is stopped … writes no last line" gains: a stop takes
+effect when the step in hand has ended (a session's unit, or the writing of the lines that one step writes), and
+nothing is printed after that step. The last line is written in a step of its own, after the totals and the lines
+that follow them: a stop that arrives while those are being written is observed before the last line, and the
+last line is then not written. A stop that arrives while the last line itself is being written does not take the
+line back. The process ends with the status of its signal.
+
+**E7. The `faulty` and the `notWalked` sessions are named (CC.R12, CC.R13, CC.R19; the build's open point; the
+review's point D).** CC.R4 wants a `faulty` session "resolved before a change", and no line said which session it
+is; and a session whose unit runs out of its time at every count keeps every count `incomplete`, with no line that
+says which one. After the lines `faulty code=` and before the last line the command writes, in the order of the
+owners' ids and then of the sessions' ids, first a line for each `faulty` session and then one for each
+`notWalked` session:
+
+    embedding change count faulty session=<the session's id> owner=<id> code=<code>
+    embedding change count notWalked session=<the session's id> owner=<id> reason=<timeout|lock>
+
+`<code>` is the failure's code and nothing of its detail, which can hold sizes and values; `<reason>` is the one of
+CC.R11's two reasons under which the session is counted (`notWalkedTimeout`, `notWalkedLock`). CC.R13's sentence
+on what the lines hold gains "and the ids of `faulty` and of `notWalked` sessions". No other class has its
+sessions named: an `unmatched` session waits for its owner's rebuild, which is of all the owner's sessions.
+
+**E8. An owner's id in a line (CC.R12; R3).** An owner's id may hold any character but U+0000
+(`Core.scala:55-62`). In every line an owner's id is written as it is where each of its characters is a printable
+ASCII character other than the space, `"` and `\`; otherwise as a JSON string, in double quotes, with every
+character outside printable ASCII as `\u` and four hexadecimal digits. So a line is one line whatever an id holds,
+an id is read back exactly, and no id can write what reads as another line of the command.
+
+**E9. What the count does not class by: the indexing budget beyond its walk (CC.R5, CC.R11, CC.R13, CC.R19; the
+build's open point; R2).** A job reads once, before it takes or asks a decision, every window that it will index
+(`Models.scala:592-606`): all the windows of its head, unless it continues a publication under its own profile
+(`Database.scala:764-775`), which a job that embeds a session of another space again does not. It fails
+`index-budget-exceeded` there where a message is over the budget. The walk
+reads the expected windows alone, and stops where the job's phase W would. So a session whose head holds a message
+over the budget outside what its walk reads is classed by its windows (`nothingExpected`, `verified` or
+`unmatched`), and its job fails `index-budget-exceeded` before any of them: a head never published under its
+owner's identity; content beyond a publication; published content behind the window where the walk stops; and
+any of these after the budget was lowered. CC.R13's list of what a complete count does not say gains this, in
+these words, and so do the texts (CC.R19). The pass is not added to the walk, for its cost: it reads every message
+of every head. CC.N10's budget case stands: its message is one that the walk reads.
+
+*Corrected after the last check of the build (2026-12-06):* this amendment first gave as a second reason that
+"a job that fails so fails with or without a change". That is false. Without a change, a job that continues its
+session's publication reads the windows from that publication's cut on (`Database.scala:764-775`,
+`Models.scala:592-602`), so a message over the budget in content that is already published (published when the
+budget was higher) is never read again; the job of a change continues no publication and reads every window of
+its head, and fails `index-budget-exceeded` on that message. For such a session the change is what makes its job
+fail, and the count does not say how many there are. The texts say so (CC.R19).
+
+**E10. Beside a start (CC.R10; the review's recorded point).** "The command is not run beside a start" gains what
+happens if it is: a unit of the count, the list's among them, reads its tables in another order than a start locks
+them (a start locks `ch_generations`, `008_problem_passages.sql:1`, and then `ch_users`,
+`009_transient_security_epoch.sql:22`, exclusively, in one transaction; the list's unit reads `ch_users` in its
+statement of the selected owners and `ch_generations` in its next, `EmbeddingChangeCount.scala:66`, `:89`,
+`:364-365`), so that the two can wait for each other and PostgreSQL ends one of them (`deadlock detected`). A
+count so ended ends by CC.R11's second case, with no last line, and is run again; a start so ended has changed
+nothing and is started again. The texts say so (CC.R19).
+
+**E11. The line of a failed command (CC.R11, CC.R13; R6).** "The one line of a failed command is on standard
+error" reads: the failure's line is the last line that the command writes to standard error. The native
+executable writes three lines of its logging library before it where the list's unit fails (the build's runs:
+a lock timeout and a statement timeout of the list). The texts quote standard error as a run printed it.
+
+**E12. The measurement's tool opens only a database of its run's own (CC.R20; the campaign's rule for the unit;
+R1).** In every mode, before its first statement, it requires the fixtures' ownership marker for the database it
+is given, as the suites' fixtures do, and refuses any other. A mode that starts the server on that database (and
+so can retarget its owners) does so only after that check.
+
+**E13. `noJob` (CC.R4's table; R7).** "nothing to do: no job is made" reads: no job is made or rewritten for it
+under the destination's profile. What a start does to the jobs under other profiles of a session that it moves
+(a live source of a selected owner: `EmbeddingSpaceChange.scala:148-159`) it does to this session's too: an
+unfinished one is ended, and a failed one at its head is given a new run (U7.R3). Of a session that is purged, or
+whose owner is no longer selected, by the time the start reads it, the start changes no job. The texts say it so.
+*(Made exact after the last check of the build, 2026-12-06: the first form said "all the same" of every `noJob`
+session.)*
+
+**E14. The script's diagnostics (CC.R18; R5).** A refusal of the script names the option that it refuses and
+never an option's value: an address given to it is in no line that it writes. An argument that is no option of
+the script is named by its place among the arguments and by none of its own characters: what begins such an
+argument can be the beginning of an address (made exact after the last check of the build, 2026-12-06, which
+showed the first label of an address in the refusal of `--<address>`).
+
+**E15. CC.N10's `internal` states (CC.R11, CC.N10; R8).** CC.R11 and CC.N10 name three: a taken decision whose
+value does not hash to its output hash, one that does not decode, and one that cannot be applied. A stored row
+reaches the first two, and each has a case. The third has none, and CC.N10 reads without it: a decision that
+decodes has passed, with the same three values, the check that the apply runs first (`ProblemPassages.decode`,
+`ProblemPassages.scala:390-392`; `accept`, `:195-196`), and of what the apply refuses beyond that check a stored
+row reaches one thing, the exhaustion of a head's passage ordinals (`:217`: 2,147,483,647 parts in the windows
+before it, in a walk that starts at the head's first window), which no fixture plants. The build's author read
+every check of `accept` and of what it calls for this (the unit's build log has the list). The mapping stays, as
+the worker has it (`Models.scala:647`; the count's is in `EmbeddingChangeCount.applied`): a session whose apply
+fails is `faulty` under `internal`. It is held by reading, not by a case.

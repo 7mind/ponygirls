@@ -192,10 +192,10 @@ final class McpTestRuns private (
     _ <- guard(key,generation)
     entry <- current(key,generation)
     request <- IO(model.request(entry.context,definitions))
-    reply <- model.complete(entry.binding.owner,request,definitions)
+    reply <- model.complete(entry.binding.owner,request,definitions,callIds)
     _ <- guard(key,generation)
     _ <- IO {
-      Check(reply.calls.map(_.id).forall(id => !callIds.contains(id)),"model-output","duplicate tool call ID")
+      McpToolModelCodec.fresh(reply,callIds)
       Check(callCount+reply.calls.size<=McpRunLimits.maximumToolCalls,"mcp-call-limit","tool call limit exceeded")
       Check(reply.calls.isEmpty || round+1<McpRunLimits.maximumRounds,"mcp-round-limit","no model round remains for tool results")
     }
