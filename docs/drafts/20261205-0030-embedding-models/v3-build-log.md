@@ -500,3 +500,31 @@ client itself, passed. Before the correction S1 passed under both.
 stub: `ProviderHoldDummyTest` 52, `ProviderHoldPostgresTest` 57, `ProviderCoolDownDummyTest` 9,
 `ProviderCoolDownPostgresTest` 9, `EmbeddingIdentityStartTest` 15, `EmbeddingHoldTest` 4,
 `EmbeddingGuardRequestTest` 5: 159 cases, 0 failed.
+
+### C6 (finding 6): S3 holds "nothing is read before the first check"
+
+**The case**, `T/ModelsMountTest.scala`, S3, its block of refused requests with the readings' three tables and the
+ledger's held against every reader (`:239-262`). Each of the thirteen requests (no cookie, a forged cookie, a token,
+a token beside a cookie, on three paths; another origin) is now asked through `unread`, which makes two
+observations of the store's side while the request is answered, neither a bound of time:
+- no statement of the database waits for a lock (`pg_stat_activity`, read again and again until the answer is
+  there): a read of a held table waits for it until its statement's time has run out, the view's 5 s, so a request
+  that reads has a waiting statement for as long;
+- the view's clock was not read (`ModelsMountCases.Minutes.readings`, a count): the plane reads its clock once for
+  each answer that it begins, before it reads anything of the store (`ModelsPlane.scala:148`), and the loop reads
+  it only while it makes a pass, so the case first waits until the loop waits for its boundary (`minutes.idle()`).
+
+**Failed first**, with `auth.browser(cookie(request));` taken out of the plane's first check by hand
+(`S/Http.scala:188`) and restored afterwards. `C/c6-failfirst.log`: S3 failed at its first refused request (no
+cookie, the summary): `a statement waits for the held tables while a refused request is answered`, obtained 1 for
+0. `C/c6-failfirst-clock.log`, the same line out and the first observation taken out of the case by hand, so that
+the second is seen alone: `the view began an answer to a refused request`, obtained 8 readings for 7. On
+`da99d6cab` S3 passed without that line, as the review says: its statuses and headers are those of the second
+check.
+
+**The change**: the case alone, and its fixture (`Minutes` counts its clock's readings). The five lines of the
+refused requests ask through `unread`; what each asserts of its answer (status, code, no `Set-Cookie`, one
+`Cache-Control: no-store`) is as it was. `waiting`, which the case's last part already used, is defined before
+the block.
+
+**Runs** (`C/c6-pass.log`): `ModelsMountTest` 8 cases, 0 failed.
