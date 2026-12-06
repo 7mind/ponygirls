@@ -11,8 +11,8 @@ private[clickhouse] trait UnbuiltPorts extends SessionArchive with SessionReads 
   private def later(what: String, slice: String): Nothing = throw new NotBuilt(what, slice)
   // What a job reads of its source's publication, and a window's decision across the profiles of an annotation
   // identity (the change of the embedding space, U7): they came to the port after slice A3 and are not built here.
-  def publishedContent(claim: Claim): Option[PublishedContent] = later("IndexCheckpoints.publishedContent", "A3")
-  def windowDecision(claim: Claim, key: CheckpointKey, published: Boolean): WindowDecision = later("IndexCheckpoints.windowDecision", "A3")
+  def publishedContent(claim: Claim): Option[PublishedContent] = later("IndexCheckpoints.publishedContent", "A3-3")
+  def windowDecision(claim: Claim, key: CheckpointKey, published: Boolean): WindowDecision = later("IndexCheckpoints.windowDecision", "A3-3")
   // How far the reader's sessions are embedded again after a change of the embedding model (U7): not built here.
-  def embeddingProgress(reader: String): EmbeddingProgress = later("SearchIndex.embeddingProgress", "A3")
+  def embeddingProgress(reader: String): EmbeddingProgress = later("SearchIndex.embeddingProgress", "A4b-3")
 }
