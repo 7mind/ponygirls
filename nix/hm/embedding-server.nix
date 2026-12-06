@@ -23,7 +23,6 @@ let
   trustRemoteCode = false;
   tensorParallelSize = 1;
   runner = shared.runners.embedding;
-  runtime = toString cfg.package;
   # The packaged runtime declares its wrapper as its main program. A package that declares none is started as the
   # NixOS module starts one.
   executable = "${cfg.package}/bin/${cfg.package.meta.mainProgram or "vllm"}";
@@ -32,15 +31,15 @@ let
   runtimePath = path: builtins.match "(/[^/]+)+" (toString path) != null && lib.all (part: part != "." && part != "..") (lib.splitString "/" (toString path)) && shared.outsideStore path;
   weights = shared.weights cfg;
   space = shared.space cfg.identity;
-  revision = shared.generatedRevision (shared.profileIdentity {
-    inherit weights runtime runner trustRemoteCode tensorParallelSize;
+  revision = shared.generatedRevision (shared.profileIdentity.embedding {
+    inherit weights runner trustRemoteCode tensorParallelSize;
     inherit (cfg) dtype enforceEager maxModelLength;
     defaultChatTemplateKwargs = { };
     embeddingProfile = space;
   });
   manifestDocument = pkgs.writeText "${unit}-manifest.json" (builtins.toJSON (shared.manifestDocument {
     model = cfg.servedModelName;
-    inherit revision space weights runtime;
+    inherit revision space weights;
     details = cfg.manifest;
     inherit (cfg) dtype;
     maxInputTokens = cfg.maxModelLength;
@@ -67,6 +66,10 @@ let
   environmentLines = lib.mapAttrsToList (name: value: word "${name}=${value}");
   restartDelaySeconds = 10;
   stopTimeoutSeconds = 60;
+  startTimeoutSeconds = shared.startTimeoutSeconds cfg.readinessTimeoutSeconds;
+  # How much longer than the serving unit's own stop and start an activation of Home Manager waits for its units.
+  switchMarginSeconds = 30;
+  millisecondsPerSecond = 1000;
   hardening = { UMask = "0077"; NoNewPrivileges = true; };
 in
 {
@@ -107,6 +110,11 @@ in
       { assertion = shared.valid.servedModelName cfg.servedModelName; message = "Embedding server: servedModelName must be nonempty and single-line."; }
       { assertion = shared.valid.dimensions cfg.identity.dimensions cfg.manifest; message = "Embedding server: identity.dimensions must be the model's native dimensions or one of its Matryoshka widths; the launcher refuses a manifest of any other."; }
     ];
+    # Home Manager's sd-switch waits two minutes for the units it starts unless this option says more, and the server
+    # takes longer than that to answer: an activation that starts or restarts it would fail while the unit is still
+    # coming up. A restart is the unit's stop and its start. A host that sets the option itself wins. The first
+    # download of the weights has no bound and is not counted.
+    systemd.user.servicesStartTimeoutMs = lib.mkDefault ((stopTimeoutSeconds + startTimeoutSeconds + switchMarginSeconds) * millisecondsPerSecond);
     systemd.user.services = {
       ${weightsUnit} = {
         Unit = { Description = "Verified pinned embedding model weights (resumable download)"; Before = [ "${unit}.service" ]; };
@@ -130,7 +138,7 @@ in
           LoadCredential = [ (credential apiKeyCredential cfg.apiKeyFile) ];
           Restart = "on-failure";
           RestartSec = restartDelaySeconds;
-          TimeoutStartSec = shared.startTimeoutSeconds cfg.readinessTimeoutSeconds;
+          TimeoutStartSec = startTimeoutSeconds;
           TimeoutStopSec = stopTimeoutSeconds;
         };
         Install.WantedBy = [ "default.target" ];
