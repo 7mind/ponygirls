@@ -623,7 +623,7 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     val config = reported(world)
     val keys = Titles.map(_._1).toSet
     val EmbeddingFailed = "query embedding failed"
-    val Hybrid = (Option(api.RetrievalMode.Hybrid), true, Option.empty[String], Option(haystack.query.FindBounds.NearestPerText))
+    val Hybrid = (Option(api.RetrievalMode.Hybrid), true, Option.empty[String], Option(haystack.query.FindBounds.Production.nearestPerText))
     def page(result: Either[(Status, api.Failure), api.FindResult]): api.FindResult = result.fold(refused => fail(s"the unified search was refused: $refused"), identity)
     /** What an answer says of its mode: the mode, whether the server chose it, why it is lexical, the nearest sets. */
     def answered(result: api.FindResult): (Option[api.RetrievalMode], Boolean, Option[String], Option[Int]) = (result.mode, result.defaulted, result.fallbackReason, result.nearestPerText)

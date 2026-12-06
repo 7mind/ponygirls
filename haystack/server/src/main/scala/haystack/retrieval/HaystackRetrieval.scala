@@ -18,7 +18,7 @@ final case class ProjectionPolicy(name:String,includeMetadata:Boolean,approvedFi
     else raw.drop(1).split("/",-1).toVector.map(_.replace("~1","/").replace("~0","~"))
   }
   val prefixes:Vector[Vector[String]]=approvedFieldPrefixes.map(decode)
-  if(name.isEmpty || maxChunkBytes<4 || maxChunkBytes>ProjectionPolicy.MaxChunkBytes || approvedFieldPrefixes.distinct.size!=approvedFieldPrefixes.size) throw Fault("config","invalid projection policy")
+  if(name.isEmpty || maxChunkBytes<4 || maxChunkBytes>256*1024 || approvedFieldPrefixes.distinct.size!=approvedFieldPrefixes.size) throw Fault("config","invalid projection policy")
   val id:String=RetrievalChecks.hash(io.circe.Json.arr(io.circe.Json.fromString("haystack-projection-v2"),io.circe.Json.fromString(name),io.circe.Json.fromBoolean(includeMetadata),io.circe.Json.arr(approvedFieldPrefixes.map(io.circe.Json.fromString)*),io.circe.Json.fromInt(maxChunkBytes)).noSpaces)
   def approved(path:Vector[String]):Boolean=prefixes.exists(prefix=>path.startsWith(prefix))
   private def pointer(parts:Vector[String]):String=parts.map(_.replace("~","~0").replace("/","~1")).mkString("/","/","")
@@ -64,11 +64,6 @@ final case class ProjectionPolicy(name:String,includeMetadata:Boolean,approvedFi
     SourceProjection(item.key.qualified,s"${item.revision}/$id",out.result(),attrs,Set("authenticated"),true,d.status=="archived",None,
       owners=Set(item.metadata.createdBy,item.metadata.modifiedBy))
   }
-}
-
-object ProjectionPolicy {
-  /** The most bytes a policy may give a chunk. */
-  val MaxChunkBytes: Int = 256*1024
 }
 
 object HaystackRetrieval {

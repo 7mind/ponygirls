@@ -2,7 +2,6 @@ package haystack.query
 
 import munit.FunSuite
 import java.time.Instant
-import haystack.retrieval.ProjectionPolicy
 
 /** Blackbox-Atomic: the exact decimals of a find's score, the relevance order, and the named bounds of the kernel. */
 class FindScoreTest extends FunSuite {
@@ -22,16 +21,10 @@ class FindScoreTest extends FunSuite {
     intercept[ArithmeticException](Score.text(BigDecimal("0.0000000000000000000000000000001")))
   }
   test("S1: the named bounds") {
-    assertEquals(FindBounds.Paged, FindBounds(100, 100, 100))
-    assertEquals((FindBounds.NearestPerText, FindBounds.NearestPage, ProjectionPolicy.MaxChunkBytes), (100, 100, 262144))
-    // A later read by the weight of its chunks: whole pages, at most the ranking's thousand, at least a page.
-    assertEquals(Vector(4, 8192, 26214, 26215, 32768, 131072, 131073, 262144).map(bytes => FindBounds.weighed(ProjectionPolicy("s1", true, Vector.empty, bytes))),
-      Vector(1000, 1000, 1000, 900, 800, 200, 100, 100).map(FindBounds(100, 100, _)))
+    assertEquals(FindBounds.Production, FindBounds(100, 100))
     assertEquals((FindBounds.MaxSemanticTexts, Evidence.Chars, Evidence.Lead, Score.Scale, Score.LexicalRank), (8, 240, 60, 30, 1))
-    intercept[IllegalArgumentException](FindBounds(0, 1, 1))
-    intercept[IllegalArgumentException](FindBounds(1, 0, 0))
-    intercept[IllegalArgumentException](FindBounds(1, 2, 1))
-    intercept[IllegalArgumentException](FindBounds(1, 2, 3))
+    intercept[IllegalArgumentException](FindBounds(0, 1))
+    intercept[IllegalArgumentException](FindBounds(1, 0))
   }
   test("S2: relevance order is the higher score, then the later modification, then the key by its UTF-8 bytes") {
     val at = Instant.parse("2026-10-07T18:00:00Z")

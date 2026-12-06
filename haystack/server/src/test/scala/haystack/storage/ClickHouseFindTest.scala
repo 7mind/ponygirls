@@ -1,7 +1,7 @@
 package haystack.storage
 
 import cats.effect.{IO, Resource}
-import haystack.query.{FindBounds, SearchInput}
+import haystack.query.SearchInput
 import haystack.storage.ClickHouseStorageAdapter.Observed
 import ponygirls.auth.IndexingPolicy
 import ponygirls.auth.clickhouse.AccountKinds
@@ -57,8 +57,6 @@ class ClickHouseFindTest extends FindContract(ClickHouseStorageAdapter) {
         assertEquals(times(searched)(Observed.key(AccountKinds.IndexingPreference)), 2, "each of the two accounts is asked once")
         // Three nearest in pages of two: two pages of the one nearest set.
         assertEquals(times(sent), times(searched) + (IndexPage -> 2))
-        // The bounds a service gives this repository: every read of the index a page.
-        assertEquals(storage.items.findBounds, FindBounds.Paged)
       }
     })
   }
