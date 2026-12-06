@@ -245,8 +245,8 @@ from the text above, and what it chose where the text is silent:
 
 Differences (the three marked "review" were asked for by the review of the implementation, on the same day):
 
-- **`Hybrid`, switch off and the path a link.** The fact reads `off · set by the host's configuration`, without
-  `an experiment: /context-archive settings switches it on`: the pane cannot switch a link on.
+- **`Hybrid`, switch off and the path a link.** The fact reads `off · set by the host's configuration or by hand`,
+  without `an experiment: /context-archive settings switches it on`: the pane cannot switch a link on.
 - **The dot of a closed row** is drawn `dim`, and `muted` while its row is selected. The prototype drew it `dim`
   always, which the shared pane avoids on the selection band (it is unreadable there).
 - **The words for refused search settings are doubled in the fact.** The engine's reader words its reason `the
@@ -258,8 +258,8 @@ Differences (the three marked "review" were asked for by the review of the imple
   `needs an embedding service · not in this session yet: /reload`, or
   `switch file faulty · this session keeps it until /reload`.
 - **The fact `Embedding` and the row's description speak of the settings file, not of the session** (review). The
-  fact reads `search-defaults.json names <host>` where the text has the bare host. In a session that has read the
-  file already it ends with `· this session keeps its earlier reading until /reload`, and a failed request is
+  fact begins with the bare host, as the text has it. In a session that has read the file already it ends with
+  `· this session keeps its earlier reading until /reload`, and a failed request is
   `this session's last request failed (<kind>)`. The description reads `… are sent to the embedding service of the
   host's search settings, which a session reads once, when it first needs the service. They name <host> now.`,
   with `They name none now (…)` and `They cannot be used now (<reason>)` for the two other cases. The mockup's words
