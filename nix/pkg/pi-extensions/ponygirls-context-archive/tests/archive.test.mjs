@@ -257,3 +257,19 @@ test("recall results stay hot rather than being re-archived", () => {
   const manager = SessionManager.inMemory("/fixture", undefined, [f.manager.getHeader(), ...entries]);
   assert.equal(plan({ manager }).entries.length, 0);
 });
+
+test("a tool result whose details carry `guarded` or `forwarded`, as an earlier version wrote them, is archived as any result of its size", () => {
+  const big = "MARKED-RESULT what a search of the rooms found\n" + "m".repeat(24000);
+  const search = { action: "search", v: 1, endpoint: "https://blabber.example", owner: "pavel", room: "deploy-sync" };
+  for (const [toolName, details] of [["blabber", { ...search, guarded: true }], ["recall", { notice: "values", forwarded: [{ tool: "blabber", details: search }] }], ["blabber", search]]) {
+    const manager = SessionManager.inMemory();
+    manager.appendMessage({ role: "user", content: "Search the rooms.", timestamp: 1 });
+    manager.appendMessage(assistant([{ type: "toolCall", id: "call-1", name: toolName, arguments: { query: "phrase" } }]));
+    const output = manager.appendMessage({ role: "toolResult", toolCallId: "call-1", toolName, content: [{ type: "text", text: big }], isError: false, timestamp: 2, details });
+    manager.appendMessage(assistant([{ type: "text", text: "Current state." }], { timestamp: 3 }));
+    const planned = plan({ manager });
+    assert.deepEqual(planned.entries.filter((entry) => entry.type === "context_edit").map((entry) => entry.targetId), [output], toolName);
+    apply(manager, planned.entries);
+    assert.equal(recallArchive(manager.getBranch(), { action: "find", query: "MARKED-RESULT", offset: 0, limit: 5 }).matches.length, 1, toolName);
+  }
+});
