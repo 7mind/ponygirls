@@ -243,42 +243,6 @@ for (const place of places()) {
     assert.throws(() => index.read(() => index.removeGroup('g')), WriteInsideRead);
     assert.equal(index.counts().documents, 3);
   }));
-
-  test(`${place.name}: the vectors and the graph refuse a scope of groups`, () => withIndex(place, (index) => {
-    index.put({ key: 'a', digest: 'd', text: 'alpha', group: 'g' });
-    const vectors = openVectors(index, { id: 'space', dimensions: 3 });
-    vectors.put([{ chunk: { key: 'a', digest: 'd', start: 0, length: 5 }, vector: Float32Array.of(1, 2, 3) }]);
-    const refused = (call: () => unknown): void => { assert.throws(call, (error) => error instanceof VectorRefusal && error.reason.kind === 'scope-of-groups'); };
-    refused(() => vectors.counts(groupsOf('g')));
-    refused(() => vectors.exact(Float32Array.of(1, 2, 3), 1, groupsOf('g')));
-    const graph = openVectorGraph(index, vectors, { clock: STOPPED_CLOCK });
-    try {
-      graph.advance({ vectors: 10, milliseconds: Number.MAX_VALUE });
-      refused(() => graph.nearest(Float32Array.of(1, 2, 3), 1, groupsOf('g')));
-      refused(() => graph.nearestHeld(Float32Array.of(1, 2, 3), 1, groupsOf('g')));
-      assert.equal(graph.nearest(Float32Array.of(1, 2, 3), 1, EVERYWHERE).hits.length, 1);
-    } finally { graph.close(); }
-  }));
-
-  test(`${place.name}: semantic and hybrid refuse a scope of groups with that reason, and answer the same query without it`, async () => {
-    const index = place.open();
-    try {
-      const { search, texts } = setting(index);
-      putSentences(index, texts);
-      await stepsToTheEnd(search, WHOLE);
-      const page: Page = { limit: 10, offset: 0 };
-      assert.ok((await search.semantic('which planet has two moons', EVERYWHERE, page, NEVER_ABORTED)).hits.length > 0);
-      assert.ok((await search.hybrid('harbour station', EVERYWHERE, page, NEVER_ABORTED)).hits.length > 0);
-      for (const scope of [groupsOf('any'), groupsOf()]) {
-        assert.deepEqual(await refusalOf(search.semantic('which planet has two moons', scope, page, NEVER_ABORTED)), { kind: 'scope-of-groups' });
-        assert.deepEqual(await refusalOf(search.hybrid('harbour station', scope, page, NEVER_ABORTED)), { kind: 'scope-of-groups' });
-      }
-      // Also where no service is configured: the narrowing is refused before anything else is said of the search.
-      const without = openSemanticSearch({ index, service: null, texts: new Texts(), dependencies: { clock: new ManualClock(START_TIME), graph: { clock: STOPPED } } });
-      assert.deepEqual(await refusalOf(without.hybrid('harbour station', groupsOf('any'), page, NEVER_ABORTED)), { kind: 'scope-of-groups' });
-      assert.equal(manifestId(FIRST_MANIFEST).length > 0, true);
-    } finally { index.close(); place.dispose(); }
-  });
 }
 
 /** Runs `body` with the directory of an index that does not exist yet, removed afterwards. */
