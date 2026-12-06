@@ -132,12 +132,16 @@ class Judged(unittest.TestCase):
 class Again(Judged):
     """C4, the first half: a pair without a grade has two further requests, ever."""
 
+    # The loading options of the judge's view (unit J2's): the model is loaded by them, as for its grading.
+    OPTIONS = dict(local_llm.PLAIN_OPTIONS, max_concurrent_sequences=1)
+
     class NoGrade:
         version = "stub"
-        loaded, asked = 0, []
+        loaded, asked, options = 0, [], []
 
-        def __init__(self, model_dir, *options):
+        def __init__(self, model_dir, options):
             Again.NoGrade.loaded += 1
+            Again.NoGrade.options.append(options)
 
         def answers(self, prompts, sampling):
             Again.NoGrade.asked.append(len(prompts))
@@ -145,12 +149,22 @@ class Again(Judged):
 
     def setUp(self):
         super().setUp()
-        Again.NoGrade.loaded, Again.NoGrade.asked = 0, []
+        Again.NoGrade.loaded, Again.NoGrade.asked, Again.NoGrade.options = 0, [], []
+        store.write_json(student_judge.options_path(self.view), Again.OPTIONS)
 
     def again(self, run):
         with mock.patch.object(local_llm, "LocalModel", Again.NoGrade), contextlib.redirect_stdout(io.StringIO()) as out:
             student_regrade.again(argparse.Namespace(student_dir=self.student, run=run, slices="R,T,H", model_dir=self.model, attempts=2))
         return json.loads(out.getvalue())
+
+    def test_the_model_is_loaded_by_the_view_s_options_and_refused_without_them(self):
+        self.without_a_grade(self.pair, 1)
+        self.assertEqual(self.again("whole")["requests"], 2)
+        self.assertEqual(Again.NoGrade.options, [Again.OPTIONS])
+        os.remove(student_judge.options_path(self.view))
+        with self.assertRaises(SystemExit) as refusal:
+            self.again("whole")
+        self.assertIn("no loading options", str(refusal.exception))
 
     def answers_of_the_pair(self):
         return [line for line in store.read_lines(os.path.join(self.view, "judge", "grades.jsonl")) if (line["query_id"], line["piece_id"]) == self.pair]

@@ -7,8 +7,9 @@ every answer to the judge's own store (the store keeps the earlier answers; its 
              first answer with a grade. A pair has its first answer and at most FURTHER_REQUESTS further ones,
              ever: they are counted from the store (the lines of the pair under the prompt), so a second call, or
              the call for another run whose pool holds the pair, asks a pair that has had its two nothing more.
-             A pair that has a grade is never asked. The model is loaded only when a pair is to be asked. Needs
-             vLLM and one GPU then.
+             A pair that has a grade is never asked. The model is loaded only when a pair is to be asked, by the
+             loading options of the judge's view, as for its grading. Needs vLLM and the GPUs the options ask for
+             then.
 
 What is read of a run in which a pair stays without a grade is not here: student_rule.py makes its reading under
 each grade such a pair could have. Standard output holds counts, never a text.
@@ -63,11 +64,14 @@ def again(arguments):
     asked = answers_of(lines, prompt)
     # A pair has one first answer and at most FURTHER_REQUESTS further ones, however many calls ask it.
     todo = [key for key in without_grade(lines, prompt) if key in pool and asked[key] <= FURTHER_REQUESTS]
+    if not os.path.exists(student_judge.options_path(view)):
+        raise SystemExit("refused: the judge's view has no loading options (give them with student_judge.py options)")
+    options = local_llm.read_options(student_judge.options_path(view))
     record = {"run": arguments.run, "slices": arguments.slices, "prompt": prompt, "sampling": benchmark_eval.JUDGE_SAMPLING, "model": local_llm.identity(arguments.model_dir),
-              "asked_again": True, "pairs_without_grade": len(todo), "most_further_requests": FURTHER_REQUESTS, "requests": 0, "pairs_graded_now": 0}
+              "options": options, "asked_again": True, "pairs_without_grade": len(todo), "most_further_requests": FURTHER_REQUESTS, "requests": 0, "pairs_graded_now": 0}
     if todo:
         started = time.monotonic()
-        model = local_llm.LocalModel(arguments.model_dir)
+        model = local_llm.LocalModel(arguments.model_dir, options)
         record["vllm"] = model.version
         record["load_seconds"] = round(time.monotonic() - started, 1)
         while todo:
