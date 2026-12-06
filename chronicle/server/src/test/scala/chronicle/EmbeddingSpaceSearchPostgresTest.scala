@@ -31,9 +31,11 @@ final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchContrac
     case other => fail(s"a case of this suite is on PostgreSQL: $other")
   }
   /** The application of the store's process, whose every query is embedded as the cases' vector. */
-  private def application(store: PostgresStore): Application = {
+  private def application(store: PostgresStore): Application = application(store,IO.pure(near))
+  /** The application of the store's process, each of whose queries is embedded as `embedding` answers. */
+  private def application(store: PostgresStore,embedding: IO[List[Double]]): Application = {
     val embedder=new Embedder {
-      def query(owner: String,text: String): IO[List[Double]] = IO.pure(near)
+      def query(owner: String,text: String): IO[List[Double]] = embedding
       def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("a search embeds no document"))
     }
     new Application(store.postgres,store.postgres,store.search,embedder,new Auth(store.db,store.config),store.db,store.epochs,new CollectorProgress(store.collectors,Clock.systemUTC()),store.archiveIndex,
@@ -180,5 +182,22 @@ final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchContrac
       }
       assertEquals(tool(SearchMode.Lexical).map(hits),Right(Set(own,pending)))
     }
+  }}
+  test("U7b.R5: the code embedding-change is of the refusal for pending sessions and of no other: while a session that the reader may read is pending, a search whose query embedding the hold refuses is answered embedding-held and one whose answer is refused for its stamp unavailable, and the archive search answers every failed query embedding unavailable, each as without a change") { store { s =>
+    published(s,"a","own",near); published(s,"b","pending",near)
+    s.share("b","a")
+    val changed=postgres(s.under(space(s.config,"space-2")))
+    publish(changed,claim(changed,"a"),near)
+    val reader=ReadAccess.current(Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic"))
+    val search=Operation.Search(asking(SearchMode.Hybrid))
+    val archive=Operation.ArchiveSearch(ArchiveQuery(s"mode:semantic $word",ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true))
+    def answer(embedding: IO[List[Double]],asked: Operation): (String,String) = { val failed=intercept[DomainError](application(changed,embedding).read(reader,asked).unsafeRunSync()); (failed.code,failed.detail) }
+    // The query is embedded: the store refuses the reader for its pending session.
+    List(search,archive).foreach(asked => assertEquals(answer(IO.pure(near),asked),refused(1,1),asked.toString))
+    // It is not: the failure is answered before the store is asked, as it is while nothing is pending.
+    val held=IO.raiseError[List[Double]](new EmbeddingHeld("model-identity","synthetic hold")); val stamp=IO.raiseError[List[Double]](DomainError("model-identity","synthetic refused stamp"))
+    assertEquals(answer(held,search),("embedding-held","semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected"))
+    assertEquals(answer(stamp,search),("unavailable","semantic and hybrid search failed: an answer of the embedding service does not carry the stamp of the model the index was built with; word search is not affected"))
+    List(held,stamp,IO.raiseError[List[Double]](DomainError("model-http","synthetic status"))).foreach(failed => assertEquals(answer(failed,archive),("unavailable","query embedding unavailable")))
   }}
 }
