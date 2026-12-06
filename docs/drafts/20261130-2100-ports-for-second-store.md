@@ -6021,7 +6021,7 @@ statement of the storage's own, the block and its read-back are the engine's own
 | the question whether a second space is registered | 0 while the registry fits one page (fewer than 1,000 profiles): a range of the unit's one statement; one statement more for each further page, a full last page the probe of the empty next one, in the read and again in the unit | by the four above (mutation m12: a statement more fails) and, since the first review, by a case over a planted registry (21.11) |
 | `publishedContent`, nothing published | 2 (opening read, several reads) | `ClickHouseJobCostsTest`; a worker's run in `ClickHousePublicationCostsTest` |
 | `publishedContent`, a generation of the claim's revision | 3 (+ key of `ch.gen`) | `ClickHousePublicationCostsTest`, the first of the two |
-| `publishedContent`, a generation of another profile than the claim's (since the first review, 21.11) | one more, the key of `ch.profile`: 4 where the answer is None or the revision is the claim's, 6 for an earlier revision of the identity | `ClickHousePublicationCostsTest`, the first of the two (the 4) |
+| `publishedContent`, a generation of another profile than the claim's (since the first review, 21.11) | one more, the key of `ch.profile`. FOUR where the comparison of the two profiles ends the read (the generation's profile is not registered, or is of another annotation identity) or the generation is of the claim's revision. SIX where the two profiles are of one annotation identity and the revisions differ: the extents of both revisions and the engine's `floor` are read before the answer, whether that is the content or None (another epoch, or a published revision that holds more messages) | the four by `ClickHousePublicationCostsTest`, the first of the two; the six by reading (`ChronicleLedger.scala:439-445`: the extents are read once the profiles are of one identity and the revisions differ) and pinned by no case |
 | `publishedContent`, a generation of an earlier revision | 5 (+ key of `ch.gen`, the extents of the two revisions, floor) | `ClickHousePublicationCostsTest`, a worker's run |
 
 So a job's run gains 2, 3 or 5 statements by `publishedContent` and no block (one more for a generation of another
@@ -6115,12 +6115,15 @@ needs what this slice does not build, by the members of the test adapter that it
 - The removal of the embedding parts of ended runs (`StorePart.PartRetirement`) and `SearchIndex.embeddingProgress`
   (A4b-3) are as the merge left them.
 
-### 21.10 Evidence and verification
+### 21.10 Evidence, and the verification of the first round
 
 `failing-first-publication.log` (the base); `first-lane-chronicle-clickhouse.log` (the first lane);
-`runs/` (the suites of the inner loop); `mutations/`; the final lanes at ``d3afa64d1``:
-`final-chronicle-postgres.log` (265 suites, 3,067 cases, 0 failed, exit 0) and `final-chronicle-clickhouse.log` (50 suites, 499 cases, 0 failed, exit 0: the first lane's 501 less the two cases that wait); the fast lane
-(88 suites, 1,076 cases, 0 failed) and the backend's `Test/compile`.
+`runs/` (the suites of the inner loop); `mutations/`; the final lanes of the first round at `d3afa64d1`, kept under
+names ending `-r1` since the second round, whose runs took the names without it (21.11):
+`final-chronicle-postgres-r1.log` (265 suites, 3,067 cases, 0 failed, exit 0) and
+`final-chronicle-clickhouse-r1.log` (50 suites, 499 cases, 0 failed, exit 0: the first lane's 501 less the two
+cases that wait); the fast lane (`final-chronicle-fast-r1.log`: 88 suites, 1,076 cases, 0 failed) and the
+backend's `Test/compile` (`final-backend-compile-r1.log`).
 
 ### 21.11 After the first review of `9192441cb` (2026-12-06; the integrator's rulings 3 to 7)
 
@@ -6131,9 +6134,13 @@ the second family asked for changes. What the rulings built, each a commit of it
 - **Ruling 4a, `publishedContent` reads no page of the registry** (`de5e8d2a8`). It compares the two profiles that
   its rule names: the claim's, by its key, in the statement that reads the claim's authority, and the generation's
   own, by its key, only where it is another profile than the claim's. That profile is known only once the
-  generation's row is read, so it is a statement more (4: opening read, several reads, key of `ch.gen`, key of
-  `ch.profile`; pinned), which no job of this store meets before a retargeting exists. So 2, 3 and 5 statements
-  (21.4) are bounds for a registry of any size.
+  generation's row is read, so it is a statement more, which no job of this store meets before a retargeting
+  exists: four (opening read, several reads, key of `ch.gen`, key of `ch.profile`; pinned) where the comparison of
+  the two profiles ends the read or the generation is of the claim's revision, and six where the profiles are of
+  one annotation identity and the revisions differ (the extents of both revisions and the engine's floor are read
+  before the answer, the content or None; by reading, `ChronicleLedger.scala:439-445`, pinned by no case). The
+  lists for a generation of the claim's own profile stand: 2, 3 and 5 (the 5 likewise whatever the extents give).
+  All of them are bounds for a registry of any size (21.4).
 - **Ruling 4b, what `windowDecision`'s question costs beside a large registry**, said and pinned (the same commit).
   The question is over the whole registry, which this layout keys by the profile's name; it stays a read of the
   registry's pages with the unit's reads, at both heads. Not built: a second key of the registry (a layout change),
