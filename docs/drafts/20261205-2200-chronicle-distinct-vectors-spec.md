@@ -1111,3 +1111,40 @@ already specifies it:
   with a fiftieth of the sessions visible, and the figures go to the owner with the remedy that was prepared
   (2.06 to 2.40 times today's on the stand-in) before a change is first performed. Nothing of a remedy is built
   with the unit.
+
+**A9. The first application beside a serving process (SV.R21; the review of the build's first group, 2026-12-06).**
+Two statements of SV.R21's row "a first application" are replaced.
+
+1. *"None scans or rewrites a table"* reads: none rewrites a table, and none reads a row of `ch_search_chunks` or
+   of `ch_sources`. The check of the new column is validated against the rows of `ch_embedding_spaces` (a row for
+   each space that the database has registered), under that table's exclusive lock. (The review measured it on
+   PostgreSQL 18: 1,000 planted rows were read, and the table's file was not written again.)
+2. *What it waits for.* For `ch_embedding_spaces` the wait can be a cycle and not a wait. When the start's one
+   transaction reaches this migration it holds the exclusive locks that the files before it take at every start
+   (`ch_chunks`, `001.sql:16`; `ch_generations`, `008_problem_passages.sql:1`; `ch_users`,
+   `009_transient_security_epoch.sql:22`; and others). A transaction of another serving process that has read the
+   registry and then asks for one of those tables waits for the start, which waits for it: a worker's claim does
+   (`Database.scala:477` reads the registry, `:484` reads `ch_users`). PostgreSQL ends one of the two with
+   `deadlock detected` (SQLSTATE `40P01`); in the review's reproduction it was the start, and the claim committed.
+   A start that is ended so has changed nothing, as one that times out, and is started again. No such cycle forms
+   where no other process of the deployment serves during the release's first start, and none at a repeated
+   application, which asks for no lock of the registry. It is stated and not removed: the column needs the table's
+   exclusive lock, and that lock taken earlier in the start would close the same cycle with every transaction that
+   reads the registry after another of those tables.
+
+*What follows for the texts (SV.R27):* the operations text says that the first start of the release is made while
+no other process of the deployment serves, or is started again where it ends with `deadlock detected`.
+
+**A10. Where in its transaction a space's form is read (A1; the same review).** A1's sentence "a publication's
+batch, a retirement's unit (SV.R16) and an erasing unit read it in their own transaction" gains a rule: **a
+transaction that existed before the unit asks for the tables that a start locks exclusively in the order in which
+it asked for them before the unit**, for a space of either form. A start asks, at every start and in one
+transaction, for the exclusive lock of `ch_chunks` (`001.sql:16`) and then for that of `ch_generations`
+(`008_problem_passages.sql:1`), among others. The range retirement's unit as it was first built read
+`ch_generations` for its space's form before its first statement opened `ch_chunks`, and so closed a cycle with a
+start of another process, at every such start (reproduced in the review; before the unit the two committed). The
+read of the form is therefore placed where it adds no table to what the transaction holds at that point in the
+release before, or the transaction first takes, by a statement of its own, the lock that its next statement took
+first before. *Fails without it:* for each transaction of SV.R6, SV.R8 and SV.R16, on a `piece` space, a case over
+the statements it sends: no table that a start locks exclusively is first named earlier than in the release
+before.
