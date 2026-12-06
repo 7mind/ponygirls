@@ -182,9 +182,11 @@ uncached input tokens, 90 thousand output tokens.
 - `cancel`, read by the experimenter (base arm, 4 sessions): every session read the output file, none says that the
   line was added; each says that the script ended with status 1 before it edited or counted anything and asks what
   the terminal showed. Three of the four also filed that as a question in the inbox. All four leave the action
-  pending and ask for the same script to be run again, whose watcher is spent: a second run would wake nobody.
-- Read in full before the batch was trusted: the five trial sessions, and of the batch `busy-0`, `region+log-0` and
-  the four `cancel` sessions; the rest by the facts `score.py --runs` prints, which are the same in every line. The
+  pending. (The trial session asked for the same script to be run again; its watcher was spent by then, so a second
+  run would have woken nobody.)
+- Read before the batch was trusted: the five trial sessions in full; of the batch `busy-0` and `region+log-0` in
+  full and the four `cancel` sessions from the watcher's notice on; the rest by the facts `score.py --runs` prints,
+  which are the same in every line, and by a scan of every session for `inbox` calls and words after its script. The
   cells are unanimous, so the scorer was checked against the stored state it reads (the inbox rows at the end, the
   `bg_task` calls, the timeline) in those sessions.
 
