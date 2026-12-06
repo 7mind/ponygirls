@@ -6,5 +6,7 @@ document could not name a group. `tests/landed.test.ts` runs them beside the pre
 what each does with an index the other wrote. Nothing here is edited; to check it:
 
 ```bash
-for f in $(cd src && find . -name '*.ts'); do git diff --exit-code 3ff457ff8:nix/pkg/pi-extensions/ponygirls-pi-search/src/$f -- src/$f; done
+for f in $(cd src && find . -name '*.ts' -printf '%P\n'); do
+  git show 3ff457ff8:nix/pkg/pi-extensions/ponygirls-pi-search/src/$f | cmp - src/$f
+done
 ```
