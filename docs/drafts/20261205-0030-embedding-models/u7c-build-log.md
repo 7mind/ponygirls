@@ -625,8 +625,167 @@ The suite's first form did not compile (`given` is a word of the language; two n
 | `20261206T142412Z-s8-ids.log` | `EmbeddingProfileIdsTest`, 3 cases, none failed | 36.43 |
 | `20261206T142731Z-s8-fast.log` | `test-fast.sh`: 86 suites, none failed | 36.91 |
 
+## Slice S9: the measurement (CC.R20; ruling D7)
+
+### What was built, and where
+
+- `chronicle/server/src/test/scala/chronicle/EmbeddingChangeCountMeasurement.scala`: a runnable object of the test
+  tree. No suite runs it, no case is about it, and the fast list and the lane do not know it. Its four modes, each
+  `Test/runMain chronicle.EmbeddingChangeCountMeasurement <mode> …` from `chronicle/`:
+  - `generate JDBC_URL SESSIONS.tsv DIRECTORY`: a start of the fixtures' configuration on the database
+    (`Database.initialize`), a refusal if the database has a source, then the sessions of the file, each in one
+    transaction (four at a time), then `VACUUM (ANALYZE)` and `CHECKPOINT`. A session's rows are written by SQL
+    with the server's own functions for everything the count compares: the windows are those that
+    `ProblemPassages.Source` cuts of the stored messages, a window's input is `ProblemPassages.input` with the
+    carry that `ProblemPassages.accept` leaves, a decision is stored under `PublishedDecisions.inputHash` for its
+    run, its job's profile and its revision's binding id and digest, with `IndexCheckpoints.hash` of its value and
+    `IndexCheckpoints.content`. It fails if the cut does not give the windows the file names.
+  - `walk JDBC_URL SESSIONS.tsv DIRECTORY`: the count's class (`new EmbeddingChangeCount(…).run`) with a hook that
+    takes each unit's time between `Moment.Before` and `Moment.Classed` and counts its reads of messages; the
+    count's lines, a summary, and `DIRECTORY/units.tsv` (a line a session).
+  - `jobs …`: the generator's own check, for a trial of at most 100 sessions, whose rows it changes: a start under
+    another embedding space and a worker (scripted models) over every job. It fails unless every published session
+    is `Complete` under the other space and the annotation model was asked for exactly the windows that are not
+    of published content.
+  - `space JDBC_URL DIRECTORY REVISION`: writes `config-REVISION.json`, the same configuration under another
+    embedding space, for the command on rows that the first configuration's start made (a pending change).
+- `DIRECTORY/config.json` is the fixtures' configuration on the given database with its identity declared, with
+  copies of the four files it names: what the native command is given too.
+- No production line changed in this slice.
+
+### The rows (D7: the counts of the specification's 9.3, with the server's own hashes)
+
+`docs/drafts/20261205-0030-embedding-models/u7c-measurements/generate.py` wrote the list of sessions, as for the
+measurements of 9.3 (`sessions.tsv`, `sessions.summary` in the evidence directory): 13,067 sessions of one owner;
+9,908 published at their head on a revision of an epoch (`E`: 77,708 windows, the most 1,419; chains of 37,303
+members, the longest 1,041, which is the head of 1,419 windows'), 3,115 published at a head without an epoch (`L`:
+29,001 windows, the most 911), 5 published below a head that does not continue them (`B`), 39 never published (`N`:
+33 with a `Failed` job, 6 `Queued`). As read from the cluster after both runs (`s9/rows.sql`, `s9/rows.out`):
+
+| | The rows | The team's reading (the specification's 9.2) |
+|---|---|---|
+| Windows, decisions | 106,709 decisions of stage `Annotation`, each 2,174 bytes | 109,392 windows recorded **[M 45]**; a decision's size no reading has |
+| Messages of epochs | 2,487,436 (32 a window, 2,894 bytes of text each): 7,099 MB as text, 4,482 MB stored; the largest session 45,408 messages, 130 MB as text, 82 MB stored | 2,056,891 messages, 7.27 GB of stored message bytes, the largest session 128 MB **[M 45]** |
+| Snapshots of published heads without an epoch | 3,120 (the 3,115 and the 5), 3,067 MB stored together, the median 434 kB, the 99th percentile 9,957 kB, the largest 96 MB (100,928,287 bytes stored, 172,780,486 as text: 29,152 messages, the head of 911 windows) | 3,115 heads, 2.35 GiB together, the median 294 kB, the 99th percentile 8.7 MB, the largest 88.1 MB **[M 54]** |
+| Generations | 40,423, each with its lineage row; the longest chain 1,041 | chains of 40,425 members, the longest 1,041 **[M 47]** |
+| The database | 11 GB: `ch_epoch_messages` 4,860 MB, `ch_revisions` 3,217 MB, `ch_messages` 1,813 MB in 928,025 rows, `ch_index_checkpoints` 833 MB in 533,566 rows (four embedding parts of about 1 kB beside each decision) | |
+
+**Assumed, as in 9.3, because no reading has it:** the chain of 1,041 is the head of 1,419 windows', and every chain
+of more than one member is of an epoch; a snapshot holds its messages and as much again as its file. **Different
+from 9.3's rows:** a window is 32 messages of 2,894 bytes, where 9.3 had 26.46 messages of 3.5 kB a window: the
+same bytes a window, and whole windows, because here the server's cut makes the windows (a message of that size is
+two fragments, and 64 fragments fill a window). So the rows have 21 % more messages on an epoch than the team's
+archive. The snapshots are 27 % more in all than **[M 54]** and the largest 9 % more: what the count reads of
+heads without an epoch leans high by about that. A message's text repeats by half, and how the team's values
+compress no reading says.
+
+**What the generator's check established, on a trial** (22 sessions of every kind on a database of their own on
+this unit's `/tmp` cluster; `…-trial-generate.log`, `…-trial-walk.log`, `…-trial-jobs.log`): the count classed 17
+`verified` through all of their 153 windows, 4 `nothingExpected` and 1 `carriedFailed`; then a start under another
+space and a worker over every job: `published sessions 17, of them Complete under the other space 17; annotation
+requests 4, of pending windows 4`. So on generated rows what the count calls verified a job of another space takes
+without an annotation request. The trial is no measurement.
+
+### The cluster, the build and the two runs (each once, on the coordinator's word of 14:44 UTC)
+
+- **The cluster**: a directory of this unit's own under `/mnt/dev-data/pavel-legacy-rehearsal/`
+  (`u7c-build.l62cmk`, made by `scratch.sh` of the evidence directory): PostgreSQL 18.7 of the repository's shell,
+  8 GB of shared buffers, listening on 127.0.0.1 alone and on no Unix socket, the fixtures' password, `fsync`,
+  `synchronous_commit` and `full_page_writes` off, no autovacuum. Its server log has no error
+  (`s9/scratch-server.log`). **Stopped and removed at 15:53 UTC**, after the reads of the table above; it held 23
+  GB with its write-ahead log, not the "about 15 GB" that the line to the coordinator had named.
+- **The volume**: leg H of the upload harness (the campaign's own long check, niced) wrote to the same volume
+  throughout; the coordinator read about 5 MB/s of writes at 3 % utilisation at 14:34 UTC. The second report of
+  `iostat -dx 2 2` for `dm-0` is given below at each start and end.
+- **The load**: 13,067 sessions generated in 399 s (`20261206T145208Z-s9-generate.log`), begun 14:52:08 UTC at a
+  load of 44.40 53.34 48.80 (`dm-0`: 490 w/s, 31,832 wkB/s, 4.10 % utilised), ended 14:59:11 at 34.37 41.03 44.69.
+- **The native build**: `nix build --no-link --print-out-paths .#chronicle.nativeArtifact` at `4c3334cbc`, the tree
+  clean when it was evaluated; begun 14:56:08 UTC at a load of 33.71 44.02 46.12, ended 14:58:49 with status 0
+  (`native-build-s9.log`, `native-build-s9.out`):
+  `/nix/store/1b3aq4i8kp74ggf4f5vabyvwc77wiv44-chronicle-native-development-artifact-0.1.0`, whose executable is
+  `libexec/chronicle-server` (73,598,096 bytes, statically linked). Run without arguments it prints the usage line
+  with `count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start)`.
+
+| | Run (a): the walk on the JVM, with the hook | Run (b): the command as the native executable runs it |
+|---|---|---|
+| What ran | `walk` under sbt (`Test/runMain`, a forked JVM of GraalVM CE 25 with the host's default heap, at most 30,688 MiB), one connection | `…/libexec/chronicle-server count-embedding-change s9/config.json` under `/usr/bin/env time -v`, on the same rows |
+| Start | 15:01:36 UTC; load 30.43 35.94 42.19; `dm-0` 76.5 w/s, 15,402 wkB/s, 2.95 % utilised; no `chronicle/scripts/test-postgres.sh` running | 15:26:13 UTC; load 25.41 39.89 37.48; `dm-0` 317.5 w/s, 13,272 wkB/s, 3.05 % utilised; none running |
+| End | 15:15:08 UTC; load 33.32 27.21 32.31; `dm-0` 98 w/s, 6,090 wkB/s, 2.00 % utilised; **one `test-postgres.sh` of another checkout was running** (it began during the run) | 15:51:59 UTC; load 40.68 39.65 36.91; `dm-0` 3,052 r/s (12,208 rkB/s), 280.5 w/s, 19,472 wkB/s, **85.75 % utilised** (whose reads, this unit did not find out; the command's process read no block: `File system inputs: 0`); none running |
+| The load between, at the readings taken | 25.17, 21.23 | 24.46, 37.64, 27.78, 39.66, 53.56 (15:47:41, while landing 12's second run built), 39.71 |
+| The count's last line | `embedding change count complete: 13067 of 13067 sessions walked in 796 s` | `embedding change count complete: 13067 of 13067 sessions walked in 1543 s` |
+| Sessions a minute | **984** (796.9 s) | **508** (1,543 s; the process 25:43.70 by the wall clock) |
+| The classes | verified 13,023, nothingExpected 11, carriedFailed 33; every other number 0 | the same lines, character for character but for the seconds (`diff` of `s9/run-a.lines` and `s9/run-b.stdout`) |
+| The units | on an epoch (9,908): 567.7 s in all, the median 38.2 ms, the 99th percentile 303.7 ms; at a head without an epoch (3,115): 227.7 s in all, the median 34.3 ms, the 99th percentile 622.3 ms; `B` and `N`: 2 to 13 ms. 55 units above 1 s, 3 above 5 s, none above 10 s. 56,640 reads of messages; 7.45 ms a window over all | **not measured**: the command has no hook |
+| The longest unit | **8.89 s**: the head of 1,419 windows on an epoch, with the chain of 1,041 members (45,408 messages in 710 reads; 130 MB as text). Then **7.88 s**: the head of 911 windows without an epoch (29,152 messages in 456 reads; its snapshot 96 MB stored, 173 MB as text). Then 6.51 s (1,050 windows, a chain of 150) | by the two runs' ratio (1.94) about 17 s: **inferred**, not measured |
+| Memory | the JVM's memory pools' peaks together 686 MiB (no bound was set: it says what a JVM with room used, not what the count needs) | **peak resident set 95,000 kB (93 MiB)**; 1,275 s of user and 75 s of system time, 87 % of one core; 23,555,419 minor page faults, no major one |
+| Evidence | `20261206T150139Z-s9-run-a.log`, `s9/units.tsv`, `s9/run-a.record`, `s9/run-a.lines` | `s9/run-b.stdout`, `s9/run-b.stderr` (the output of `time`), `s9/run-b.record` |
+
+Both runs had the limits of the fixtures' configuration (a statement 30 s, a lock 35 s, an idle transaction 60 s)
+and ended with `notWalked=0`. Both read rows that had just been written or read, on a host with memory for all
+of them: no cold cache is in either figure.
+
+**What the two figures say.** The statements alone took 194 s in CC.R21's order on 9.3's rows (a psql script);
+the command's own work (the cut, the hashes, the decoding and the application of each decision) is the larger
+part, and it is what bounds the native run: one core at 87 %, PostgreSQL waiting for it. The native executable is
+slower than the JVM by a factor of 1.94 on this work. **For CC.R19's text: a count of an archive of this size
+(13,067 sessions, 106,709 windows) took 26 minutes by the native executable, on one core and one connection, with
+93 MiB; its longest unit, and so the longest time one snapshot of the database was held, was of the order of ten
+to twenty seconds.** A deployment's processor and a cold cache change the figure; nothing here measures either.
+
+### What differs from the plan, and from the specification's letter
+
+- **CC.R20 asks for the longest unit "with the command".** A unit's time is taken by the hook of the count's class
+  on the JVM (run (a)); the command as an operator runs it has no hook, and run (b) gives its whole length and its
+  memory. The native longest unit is inferred from the ratio.
+- **Run (a) ran on a tree with one uncommitted change of the test tree** (`dirty=1` in its log's head): the mode
+  `space` had been added to the measurement's object and compiled before the run; it is `59ef3e35e`, and no line
+  of the walk's path differs from the commit before. The native executable is of `4c3334cbc`.
+- **A lane of another checkout began during run (a)**, and landing 12's second run built during the second half of
+  run (b); the word forbade a start beside a lane, and neither run started beside one. Nothing was repeated.
+- **The rows have 32 messages a window**, not 26.46 (above).
+- **A smoke of the native executable before run (b)**, on the trial's database (22 sessions, after the check `jobs`
+  had changed it to another space, so a return: `counted=pending … identity=adopted`, 21 verified, 1 carriedFailed,
+  `complete`, status 0; `trial/native-smoke.stdout`): it is not the native run of the brief's "Runs", which is made
+  at the build's end on the merged tree, with the JVM's lines beside it.
+
+### What failed first
+
+- The generator's first run failed `scala.MatchError: null` (a `null` parameter of `Sql.exec`; the source's row is
+  written through a batch now), then `migration-required` twice: `Database.initialize` on a database where an
+  earlier attempt had left sessions (the trial's database is made anew by `trial-db.sh` before each generation),
+  and `50 epoch revisions lack the archive projection of lexical version 1`, the start's own gate
+  (`ArchiveProjection.scala:129`): a revision of an epoch has its row of `ch_revision_info` with the lexical
+  version now, as an ingest writes it.
+
+### What the next slice must know
+
+- The native executable of `4c3334cbc` is at the store path above (`native-artifact.path` in the evidence
+  directory). After the merge of `main` and the texts the artifact's store path is evaluated again, and the end's
+  native run is of the tree as it then is (the coordinator, 14:35 UTC: landings 12 and 13 change the server, so the
+  merge changes the executable in either order).
+- The trial's database (`u7c_trial` on this unit's `/tmp` cluster) is after a change: its owners target the profile
+  of the revision `measurement-space-2`. `trial-db.sh` makes it anew.
+- `measure.sh LABEL MODE …` in the evidence directory runs one mode of the object under sbt without the fixtures'
+  variables; `timed-run.sh a|b` is what started the two runs (it waits for a load below 50 and for no lane, at most
+  twenty minutes, and records the start and the end).
+
+### Runs
+
+| Log (evidence directory) | What | Result |
+|---|---|---|
+| `20261206T144554Z-trial-generate.log`, `20261206T144716Z-trial-walk.log`, `20261206T145008Z-trial-jobs.log` | the trial: 22 sessions generated, walked, and taken by jobs of another space | status 0 each |
+| `20261206T145208Z-s9-generate.log` | the load | 13,067 sessions in 399 s; status 0 |
+| `native-build-s9.log` | the native build | status 0, 2 min 41 s |
+| `20261206T150139Z-s9-run-a.log` | run (a) | status 0 |
+| `s9/run-b.stdout`, `s9/run-b.stderr` | run (b) | status 0 |
+
 ## Where the build stands (kept current at every commit)
 
-- Committed and run: S0 to S8. **S9 (the measurement) is in hand; the coordinator's word for it was given at 14:44 UTC** (the cluster and the load at once; the native build not before 14:56 UTC and below a load of 60; runs (a) and (b) each once, each below a load of 50 at its start and not beside a `chronicle/scripts/test-postgres.sh` of any checkout; at each run's start and end the time, the three load figures and `iostat -dx 2 2` for `dm-0`; leg H of the upload harness writes to the same volume).
-- The generator and the walk's runner are `chronicle/server/src/test/scala/chronicle/EmbeddingChangeCountMeasurement.scala` (a runnable object, no suite), committed after its trial: 22 sessions of every kind on a database of their own on the `/tmp` cluster, generated and then walked by the count (17 verified through all their 153 windows, the others as their kind says; `…-trial-generate.log`, `…-trial-walk.log` in the evidence directory). `measure.sh` there runs one mode of it. Still to do of S9: the generator's `jobs` check on the trial, the scratch cluster under `/mnt/dev-data/pavel-legacy-rehearsal/`, the load, run (a), the native build, run (b), the figures into this log.
-- Then: the merge of `main` before the texts (D8), S10. This unit's `/tmp` cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it).
+- Committed and run: S0 to S9. S9's four gated things are done, each once: the scratch cluster with the load, run
+  (a), the native build, run (b); the scratch cluster is removed.
+- **Next: S10.** `git merge main` (D8), then the texts (CC.R19 with the count's length from S9, CC.R20's sentence,
+  D9's sentence), then the count's suites, U7's and the fast list; then, on the coordinator's word, the whole lane
+  once and the native build of the merged tree with the small native run beside the JVM's lines. The coordinator
+  holds native builds and timed runs from 15:37 UTC until a further message.
+- This unit's `/tmp` cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it); it holds the suites' database
+  and the trial's.
