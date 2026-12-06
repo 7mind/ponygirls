@@ -1261,3 +1261,325 @@ removed; outputs in the author's scratch directory (`/tmp/em-u7-s7.qUj2TS`). The
   in 450 s, 16 groups, 257 suites, 2,860 cases, none failed or ignored. No case was found that depended on a user
   of an earlier case. Its log is `chronicle/target/test-runs/20261206T030538Z.tuT4kD/backend.log` in the worktree
   (an ignored directory).
+
+## Group 3: corrections after the review
+
+Author's task run `cfaba860`, 2026-12-06, on the branch `agent/em-u7-g3c` from `5b2fb4865`. The review is
+`evidence/U7/review-group3-1.md` (revise, two blocking findings, none against a production statement), with the
+coordinator's classification beside it; C4 was added from the unit's independent mutation run. Commits: `2f8ca03c3`
+(C1), `4d8c9bfa5` (C2), `1558f7e38` (C3), `435fcdb92` (C4), and the one that holds this section. They change the
+test tree and one runner script: `git diff 5b2fb4865..435fcdb92` is empty for `chronicle/server/src/main`, for
+`chronicle/docs/`, for `chronicle/CONTRACT.md` and for `chronicle/README.md`. What the texts need is under "For the
+texts". Line numbers are of `435fcdb92`.
+
+### C1: where the memory model takes a vector's width (finding A; U7.R27)
+
+**The production rule**, read before the model was changed. A process judges the width of a vector by
+`embedding.dimensions` of its own configuration, the one its adapters were made with:
+
+- *the pieces of a publication*: `main/scala/chronicle/Database.scala:846`, in `PostgresArchive.writePieces`
+  (`invalid`, "publication embedding");
+- *the vector of a query*: `SearchPolicy.vector` (`main/scala/chronicle/Search.scala:246-249`: `invalid`, "invalid
+  search vector dimension/value"), which `PostgresSearch` calls at `Search.scala:442` and `PostgresArchiveIndex` at
+  `main/scala/chronicle/ArchiveIndex.scala:403`;
+- *the pieces that a semantic leg ranks or counts*: `vector_dims(ch.embedding)=` `SearchPolicy.dimensions(config)`,
+  beside the condition on the profile (`Search.scala:441`, `:447`, `:450`, `:494`; `ArchiveIndex.scala:363`, `:401`,
+  `:406`).
+
+**What the model did.** One `DummyArchive` serves every store object of a case (`ContractStore.under` starts it
+again under another declaration), and it judged widths by the configuration of the first: `MemoryPublications` was
+made with it and refused a piece of another width, and `searchConfig`, of which `MemorySearch` reads the dimensions
+of a query and of a piece, was it. S6's point 12 recorded the search half ("Still the first configuration's in the
+memory search") as hidden by fixtures that all have three dimensions, and S6's "Open" kept it for "a case of a
+later slice". That understated it. After a start under another width the model refused every publication of that
+process as well (the job stayed `Queued`, `invalid` at the stage `Publication`), so no contract case could carry a
+change of width to a publication, and a change of width is the change that the campaign makes first.
+
+**Where the model reads the width now**: from the embedding space that the archive's process declared at its start.
+
+- `test/scala/chronicle/ArchiveContract.scala:37`, `space`: `catalog.preferred.embedding`. `catalog` is the
+  declaration's of the last start (`:1007`), and `IndexProfileCatalog.current` makes a profile's space of the
+  `embedding` block of a process's configuration (`main/scala/chronicle/IndexProfiles.scala:24-25`), so the space's
+  dimensions are that block's.
+- A publication: `test/scala/chronicle/MemoryPublications.scala:414` checks `archive.dimensions`
+  (`ArchiveContract.scala:702`), and `publishGeneration` validates a publication of problems against the same
+  (`ArchiveContract.scala:735`).
+- A query and a piece: `test/scala/chronicle/MemorySearch.scala:108`, `:179`, `:282` and `:286` read `searchConfig`
+  as before, and `searchConfig` (`ArchiveContract.scala:452`) is the first configuration with its `embedding` block
+  identified by `space` (`EmbeddingAccess.identified`, as `ConfigFile.resolved` identifies a process's block,
+  `main/scala/chronicle/Core.scala:142-143`). The refusal of a query is production's own: the model calls
+  `SearchPolicy.vector` (`MemorySearch.scala:108`, `:282`).
+
+**What stays.** In memory the archive is one process at a time (`test/scala/chronicle/StoreAdapter.scala:226-230`):
+after `under`, every store object of the case is judged by the space of the last start, also the object that the
+case had before. On PostgreSQL that earlier object stays a process of its own configuration and judges a width by
+it. No case asks an earlier store object for a publication or a search by meaning after a start under another
+width; the new case asks the returned one each time.
+
+**No existing case rested on the fixed width.** No assertion of an existing case was changed, and every suite
+passes with the model as it is now (the runs: `test-fast.sh`, and the whole backend).
+
+**The case**, on both stores: `EmbeddingSpaceJobContract` (`test/scala/chronicle/EmbeddingSpaceJobTest.scala:549`), so
+`EmbeddingSpaceJobDummyTest` and `EmbeddingSpaceJobTest`. That contract is the one whose cases carry a change
+through the store's own worker to a publication and to what each reader is then answered, and S7's two sequences of
+spaces are its neighbours; `EmbeddingSpaceStartContract` asserts a start and no job's work, and
+`EmbeddingSpaceSearchContract` publishes by the port, without a worker. What the case needed of the fixtures:
+
+- `EmbeddingSpaceCases.space(config,name,dimensions)` (`test/scala/chronicle/EmbeddingSpaceStartContract.scala:17`)
+  and `EmbeddingSpaceSearchCases.rows(index,reader,expression,vector)`
+  (`test/scala/chronicle/EmbeddingSpaceSearchContract.scala:44`);
+- the embedder of `EmbeddingSpaceJobCases.Lane` answers vectors of its process's dimensions: the three components
+  of `WindowReuseFixtures.Vectors`, and 0.5 for each further one (`EmbeddingSpaceJobTest.scala:21`, `:41-44`).
+  Nothing changes for a process of three dimensions;
+- the hook `ContractStore.vectorWidths(session)` (`StoreAdapter.scala:196`): on PostgreSQL the distinct
+  `vector_dims` of the session's rows of `ch_search_chunks` (`test/scala/chronicle/PostgresAdapter.scala:256`), in
+  memory the widths of the session's pieces that have a search entry (`ArchiveContract.scala:695`). The ClickHouse
+  adapter answers `later`, as its other members without a search index do;
+- a frame that each store's suite gives the case, `resized(dimensions)` (`EmbeddingSpaceJobTest.scala:104`, `:636`,
+  `:653`). PostgreSQL's drops the index of the other dimensions before the case and after it (the database is the
+  later suites' of its group as well; `IncrementalPublicationDifferentialTest` builds and drops the same
+  `ch_search_hnsw_d4`), and asserts U7.R7 at the start.
+
+| Step | What the case does | What it asserts |
+|---|---|---|
+| 1 | Under the fixtures' space of 3 dimensions: owner a's session of 64 messages, published by the store's worker; owner b's session of one message, published by the port, which stores no decision; c reads both | every piece 3 wide; a, b and c answered by a query of 3 components (search in its semantic and hybrid modes, the archive's `mode:semantic`, word search) with the three counts; a query of 4 components refused `invalid` |
+| 2 | A start under the same annotation identity on a space of 4 dimensions | every owner at the other profile, epoch 1; a job for each head, `Queued`, no attempt charged; the record of the change (1 earlier profile, 3 owners, 0 jobs ended, 2 queued, 0 failures carried, 0 runs continued). On PostgreSQL also U7.R7 with 3.5: `ch_search_hnsw_d4` exists, valid, with the definition that `StoredVector.indexDefinition` builds, and `ch_search_hnsw_d3` is the relation that it was, valid |
+| 3 | Before a publication, queries of 4 components | a and c refused `unavailable` with the change's detail and its two numbers (0 embedded and 1 pending; 0 and 2) on the three routes by meaning (U7.R19, U7.R22); word search answers; the counts |
+| 4 | b's job is held by a claim; the worker runs a's | no annotation request, 4 embedding parts, the job `Complete`, a root publication; a's session 4 wide and b's 3 wide; a finds its session by a query of 4 components; c is still refused (1 embedded, 1 pending) |
+| 5 | The claim's lease ends; the worker runs b's job | `Failed`, `annotation-decision-unmatched` at the stage `Annotation`, one line "window decision unmatched"; b's generation and its width as they were; b's searches by meaning are answered with no session, and its counts are 0, 0, 1; c is answered with a's session, without a refusal (U7.R20) |
+| 6 | A query of 3 components under the space of 4 | refused `invalid`, "invalid search vector dimension/value", on the three routes |
+| 7 | A start under the first configuration again (U7.R24) | every owner at the first profile, epoch 2; b's session, never replaced, gets no job and is found by a query of 3 components from the start on; a's is pending until its job of the first profile, queued again, embeds it with 3 components (no annotation request, 4 parts); a query of 4 components refused `invalid` |
+
+**What failed first.** In memory, on the model as it was (04:13 UTC): the new case alone of the suite's 12, at step
+4, where the job was `Queued` with one attempt, `invalid` at the stage `Publication`. With the publication's check
+corrected alone (04:17): the same case, at the first question of step 4, where the search of a in its semantic mode
+was refused `invalid`, "invalid search vector dimension/value". Those are the two halves that the review names. On
+PostgreSQL the case passed as it was first written (04:14, `EmbeddingSpaceJobTest` 17 cases), before the model was
+changed. No expectation of the case was changed after it was first written: its text of the first run is the
+committed one.
+
+### C2: the fixtures open only a database that their runner made (finding D)
+
+**What was missing.** `PostgresAdapter.database` compared the configuration's URL with `CHRONICLE_TEST_JDBC`, the
+variable of which `Fixtures.config()` makes that URL, and `unregistered`, the reset that 39 other files of the test
+tree call on a connection of their own, checked nothing. So a test JVM whose variable named a database that no
+runner made migrated it, emptied the archive's tables and, since S7, removed every user that the fixtures'
+configuration does not declare. S7's notes describe what the reset removes and do not say that nothing tied it to
+a database of the run.
+
+**The form, and why.** The ClickHouse fixture's
+(`shared/clickhouse-runtime/src/test/scala/ponygirls/clickhouse/OwnedServer.scala:25-37`; its runner writes the
+file at `nix/tests/with-owned-clickhouse.py:503`): a variable names the runner's root directory, and the file
+`.owned-test-only` of that directory holds a marker word and the URL that the runner serves. It is the repository's
+interlock for a JVM fixture, its marker names URLs, and Chronicle's runner serves one URL for each group. The other
+precedent (`nix/tests/with-owned-postgres.py:167`, `:194`, read by `chronicle/scripts/test-raw-compat.sh:24-36`)
+marks a root without a URL, under `PONYGIRLS_OWNED_FIXTURE_ROOT` and the word `ponygirls-owned-test-v1`, and names
+its database in a descriptor; its names are not reused, so that neither fixture's marker is taken for the
+other's. Chronicle's: the variable `PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT`, the same file name, the word
+`ponygirls-owned-chronicle-postgres-test-v1`, one line for each database.
+
+**The runner.** `chronicle/scripts/test-postgres.sh:47-50` writes the file into the root that it already makes, one
+line for each group's URL, and exports the root. The other places that start Chronicle's JVM suites, found by a
+search for `CHRONICLE_TEST_JDBC`, `CHRONICLE_TEST_GROUP_JDBC`, `test-postgres.sh` and `scripts/sbt.sh` outside the
+Scala sources:
+
+| Place | What it does |
+|---|---|
+| `chronicle/scripts/test.sh:16` (`backend`); `nix/tests/jvm-suites.nix:46` (`chronicle-backend-full`) | call the script |
+| `build.sbt:299-312` | reads `CHRONICLE_TEST_GROUP_JDBC`, which only the script sets, and gives each group's JVM its `CHRONICLE_TEST_JDBC`; the root's variable reaches those JVMs with the rest of the script's environment (the whole backend run: 16 groups, no suite refused). Not changed |
+| `chronicle/scripts/test-fast.sh:14` | unsets the variable: no database |
+| `chronicle/scripts/test-codecs.sh:7`, `chronicle/scripts/test-clickhouse.sh:22` | set no such variable |
+| `shared/retrieval-postgres/scripts/test-postgres.sh:17`, `nix/tests/shared-jvm.sh:33` | the same variable's name for the suites of other modules, which have no fixture of Chronicle's: not changed |
+
+**The checks.** One function decides, `PostgresAdapter.owned(environment)` (`PostgresAdapter.scala:32-36`): a URL is
+the runner's own where a line of the marker file names it; with no root, no file or no such line it is not. It is
+pure but for reading the file, and a JVM reads it once (`own`, `:38`). A URL is compared without what a driver
+reports beside a database's name (the parameters from `?` on, and the prefix of a fixture's wrapping driver).
+`admit` (`:40`) raises an `IllegalStateException` with one sentence that names the runner (`unowned`, `:25`); it is
+no `DomainError`, so that no case takes it for a refusal of the product that it expects.
+
+- (a) *Where a suite first asks for its database*: `PostgresAdapter.named()` (`:45`), the one place where the
+  variable becomes a URL. `Fixtures.config()` takes its URL from it (`test/scala/chronicle/Fixtures.scala:105-106`)
+  and `required()` asks it (`:49`). A URL that is given and not named by the marker fails the case; it never skips
+  it.
+- (b) `PostgresAdapter.database`, before the database is opened (`:136-138`), beside the refusal of a configuration
+  that names another database than the variable's.
+- (c) `PostgresAdapter.unregistered`, before its first statement, by the URL that the connection's driver reports
+  (`:87`). Its two parts with the deletions (`registry`, `undeclared`) are private.
+
+**Which suites open the database without `required()`.** The convention that every PostgreSQL suite calls it does
+not hold in the tree. It is called by `PostgresAdapter.database` (so by the PostgreSQL leg of every contract, by
+`CurrentIndexDatabase.withDatabase` and by `OwnerProfilePostgres.withDatabase`), by `OwnedDatabase.scala`, and in the
+files of six suites (`EmbeddingPartRetirementTest`, `SearchWordsMigrationTest`, `SearchWordsStorageTest`,
+`SharedCredentialsCheckTest`, `StartTimeDomainCheckTest`, `WordRulePostgresTest`). 52 other files test the
+variable's presence themselves, in 59 places, before they open the database by a fixture of their own or by one
+that several suites share:
+`AccountAuthorityTest`, `AccountHttpCharacterisationTest`, `AccountHttpTest`, `ArchiveApplicationTest`,
+`ArchiveContentBoundaryTest`, `ArchiveHeadCandidateTest`, `ArchiveIndexTest`, `ArchiveLexicalIndexTest`,
+`ArchiveLiteralWitnessTest`, `ArchiveProjectionTest`, `ArchiveRelevanceTest`, `ArchiveSearchTest`,
+`BrowserWebSocketTest`, `ChronicleJdbcRuntimeTest`, `ClaimOrderLaneTest` (`ClaimOrderPostgres`, the fixture of the
+claim order's suites), `CollectorProgressHttpTest`, `CursorWebSocketTest`, `DashboardOperationsTest`,
+`EpochDownScriptTest`, `EpochIngestTest`, `EpochReadDifferentialTest`, `EpochSchemaTest`, `GenerationLineageTest`,
+`HttpTest`, `IncrementalPublicationDifferentialTest`, `IndexProgressTest`, `IndexedSearchSnapshotTest`,
+`IndexedSearchTest`, `JobOperationsHttpTest`, `LegacyFreeCheckTest`, `LiveMcpGraphTest`, `LoginAttemptsHttpTest`,
+`NulIngestionTest`, `OperationRecordHttpTest`, `OversizeGuardTest`, `OwnerProfileSwitchHttpTest`,
+`OwnerReindexActionsTest`, `PersistentBrowserSessionTest`, `PostgresBehaviorTest`, `ReadSourceFixture` (the fixture
+of the read-source suites), `RetryFailedActionsTest`, `RetryFailedJobsTest`, `SemanticLegBudgetTest`,
+`SnapshotAdmissionTest`, `StagedGenerationTest`, `StaticTokenTest`, `StreamedPublicationDifferentialTest`,
+`StreamedSourceTest`, `TokenVisibilityTest`, `UploadProtocolTest`, `VersionedSearchTest`, `WindowReuseTest`. So check
+(a) is not in `required()` alone. It is where all of them get the URL: the variable's value is read in one place
+of the test tree (`PostgresAdapter`, `runnerDatabase`), a `Config` is constructed in one (`Fixtures.scala:111`), and
+every other URL that a suite opens is made of that configuration's (parameters added, a wrapping driver's prefix,
+another database of the same cluster). A consequence: in a JVM whose variable names a database that is not its
+runner's, every case that builds the fixtures' configuration fails with the refusal, a memory case too.
+
+**The reviewer's sequence, once before and once after** (`repro.sh` in the scratch directory; a cluster of the
+author's, made and started as the runner makes one, with `log_connections=on`). Run A, with the marker:
+`ClaimOrderTest`, which leaves the user `d` with its rows (S7's part B). Run B, the marker file removed and the root's
+variable unset, `CHRONICLE_TEST_JDBC` still naming the database: the first case of `HttpTest`. psql before and
+after B:
+
+| | Before B | After B, before the interlock | After B, with the interlock |
+|---|---|---|---|
+| B's exit status | | 0 (the case passed) | 1: `IllegalStateException`, the refusal, raised in `PostgresAdapter.admit` from `named` |
+| `ch_users` | a, b, c, d | a, b, c | a, b, c, d |
+| `ch_owner_targets`, `ponygirls_account_users` | a, b, c, d | a, b, c | a, b, c, d |
+| `ch_ingest_receipts` by owner | 2 each of a, b, c, d | 2 each of a, b, c | 2 each of a, b, c, d |
+| `ch_sources` by owner | 2 each of a, b, c, d | none | 2 each of a, b, c, d |
+| `ch_schema_migrations` | 25 rows | the same 25 | the same 25 |
+| `ch_security_epoch.revision` | 78 | 88 | 78 |
+| connections that the server authorized during B | | 6 | 0 |
+
+**The interlock's cases** (`test/scala/chronicle/PostgresAdapterInterlockTest.scala`, 5 cases, no database; the suite
+is in `chronicle/scripts/fast-suites.txt:54`): the case that was there (another database than the variable's is
+refused, `foreignDatabase`); no root, a root without the file, a file that names other URLs or holds the URL without
+the marker word, a file that names the URL among those of other groups, and a URL that only begins or ends as a
+named one; the URL with and without the parameters and the prefix that a driver reports, and a URL that is no
+PostgreSQL URL; the adapter refuses a configuration of the variable's own URL where the marker does not name it,
+before it opens that database; the reset refuses a connection whose reported URL the marker does not name, before
+its first statement (a connection that fails the case at any other call).
+
+**How one PostgreSQL suite is run now.** The repository has no script that makes a cluster for one suite:
+`chronicle/scripts/test-postgres.sh` takes no suite and runs all of them (`:55`), and the README's inner loop names
+`scripts/sbt.sh 'testOnly chronicle.SuiteName'` from `chronicle/`, which skips the PostgreSQL cases without
+`CHRONICLE_TEST_JDBC`. None was added. A developer who gives that variable a cluster of their own now also marks
+the cluster as theirs: with `$base` the cluster's directory and `$url` its database's JDBC URL,
+`printf 'ponygirls-owned-chronicle-postgres-test-v1 %s\n' "$url" > "$base/.owned-test-only"` once, and then
+`CHRONICLE_TEST_JDBC="$url" PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT="$base" scripts/sbt.sh 'testOnly chronicle.SuiteName'`.
+The campaign's helper for one suite on an owned cluster (`evidence/AO5/landing-defect/suites.sh`, outside the
+repository) needs the same two lines after its export of the URL.
+
+**What the interlock does not do.** The marker is a file that whoever starts a JVM can write: it stops a variable
+that points at the wrong database, and no intent. With the variable unset `Fixtures.config()` still names a fixed
+local URL, as before (`Fixtures.scala:106`); a suite is kept from it by its own test of the variable's presence, by
+`required()` in the adapter, and by (c).
+
+### C3: two assertions (the review's section E)
+
+- **N16's last assertion** (`EmbeddingSpaceSearchContract.scala:222-223`). It subtracted the expected hit before
+  it compared, because owner b read a's sessions on PostgreSQL alone (the hook `share` is a group of the two there
+  and one way in memory, `StoreAdapter.scala:200-201`). Now a's sessions are shared with b on both stores, and the
+  assertion is that b's semantic and hybrid searches answer with exactly the session of the deployment's space:
+  `Right(Set(kept))` in place of `….map(_-kept)` compared with `Right(Set.empty)`. It strengthens an assertion that
+  S6 wrote. Seen to fail: with the hits of a search by meaning narrowed to the reader's own sessions, by hand, in
+  `Search.scala` and in `MemorySearch.scala`, N16 failed at that line on both stores (obtained `Right(Set())`),
+  beside N13, N14 and N28; under the assertion as it was, the same change failed those three and not N16. The
+  change was not committed.
+- **U7.R14 after two changes** (`test/scala/chronicle/EmbeddingPartRetirementTest.scala:149`, `:156-171`). The
+  specification promises it: a job reads, of the runs that it continues, "the decisions and references at their
+  coordinates" (the specification's line 1281), the table of E1's condition has the row "references to decisions
+  stay" (line 1295), and U7.R30 says that the second run "holds what it had taken as references" (lines 634 to
+  636). The case now asserts
+  both halves after the second start has given the second profile's job another run and the removal has taken that
+  run's embedding parts: the references of the run that is no job's any more are there
+  (`ContractStore.references(job,run)`, a new hook: `StoreAdapter.scala:299`, `PostgresAdapter.scala:403`,
+  `MemoryPublications.scala:188`; the ClickHouse adapter answers `later`), and the read of each of the two windows
+  under a claim of the third profile's job takes the first run's decision through them (`WindowDecision.Reused`,
+  recorded as that job's references). Seen to fail: with the references of an ended run deleted at the removal, by
+  hand, on both stores, the case failed in memory at the new assertion alone (the suite's assertions as they were
+  passed all 25 under the same change), and on PostgreSQL at an assertion that was there, `:86` (that leg's
+  `decisions` reads every row of `ch_index_checkpoint_refs`), with two other cases of that leg. Not committed.
+
+### C4: a revision of another epoch that holds as many messages as the published one, or more (U7.R13)
+
+The mutation run's one survivor: with `pr.epoch=cr.epoch` made always true in `PublishedDecisions.published`
+(`main/scala/chronicle/PublishedDecisions.scala:89`) every suite passed, because both cases of a replaced content
+replace it with fewer messages, so that `pr.message_count<=cr.message_count` already answers. Production is right;
+the cases did not hold it. Two cases were added, each on both stores, and no existing assertion changed:
+
+- `PublishedDecisionContract` (`test/scala/chronicle/PublishedDecisionContract.scala:349`): a published revision of
+  one message with its decision of window 0; the content replaced by one other message for owner a and by two for
+  owner b. For a claim of each head, under the publication's own profile and under another embedding space:
+  `publishedContent` is none, the read of window 0 is `Undecided`, and the job has no reference.
+- `EmbeddingSpaceJobContract` (`EmbeddingSpaceJobTest.scala:306`): 64 published messages replaced by 64 others, and
+  by 70; under another space the worker asks the annotation model for every window (`y0`; `z0`, `z64`), embeds
+  every piece, records no reference, logs `reusedDecisions=0` and no "window decision unmatched", and both jobs are
+  `Complete` and published.
+
+Read by psql after each case on PostgreSQL: every revision has an epoch, and the replacing revision's is another
+than that of the revision which it replaced (1 and 1 message, 1 and 2; 64 and 64, 64 and 70).
+
+Seen to fail by the mutation itself, applied to the production statement and not committed. With it alone, on
+`435fcdb92`: `PublishedDecisionPostgresTest` failed 1 of 17, the new case at `PublishedDecisionContract.scala:372`
+(both claims read the publication, `PublishedContent(…,1,1)`), and `EmbeddingSpaceJobTest` 1 of 18, the new case at
+`EmbeddingSpaceJobTest.scala:322` (both jobs `Failed`, `annotation-decision-unmatched` at the stage `Annotation`).
+The two memory legs passed: they do not execute the statement. **The memory model has the condition**
+(`MemoryPublications.scala:103`): the new cases pass in memory as it is, and in the first run, which made the same
+change to that line as well, the memory legs failed their new cases at the same two lines. No defect of the model
+was found. Each file was restored after its run; the diff of `chronicle/server/src/main` was empty before the
+commit and is empty at the end.
+
+### For the texts (S8), and for the leg tables
+
+- **`chronicle/README.md:62-65`**, the inner loop's sentence on one suite: a PostgreSQL suite run by `testOnly`
+  needs, beside `CHRONICLE_TEST_JDBC`, the runner's marker for that database (the two commands above); without it
+  every case that builds the fixtures' configuration fails with "refused: no database of this run's own:
+  chronicle/scripts/test-postgres.sh names the databases that it made in the file .owned-test-only of its root
+  directory (PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT), and Chronicle's PostgreSQL fixtures, which migrate and empty
+  a database, open no other", and nothing is opened or written.
+- **The leg tables** (D5): `EmbeddingSpaceJobContract` is 13 cases in memory and 18 on PostgreSQL,
+  `PublishedDecisionContract` 10 and 17 (7 of them the PostgreSQL suite's own); the others are as S7 left them.
+  `PostgresAdapterInterlockTest` has 5 cases.
+- The corrections add no suite, so the runner's groups are as S6 left them.
+
+### Open
+
+- The memory archive is one process at a time, for a vector's width as for the profiles ("What stays", above).
+- `test.sh clickhouse`, `scripts/verify` and a native build were not run for the corrections. The ClickHouse
+  adapter compiles with its two new members; the contracts that got cases have no leg on ClickHouse.
+
+### Runs
+
+Each inside `nix develop .#chronicle`, one sbt at a time; a PostgreSQL run on one cluster that the run made, marked
+and removed; times in UTC on 2026-12-06; outputs in the author's scratch directory (`/tmp/em-u7-g3c.9GvD72`).
+
+- **C1**: the two failures and the first PostgreSQL run above (04:13, 04:14, 04:17); then
+  `EmbeddingSpaceJobDummyTest` 12 cases, none failed (04:19), and `chronicle/scripts/test-fast.sh`, 85 suites, 1,001
+  cases, none failed or ignored (04:24).
+- **C2**: the sequence before (04:28) and after (04:41); `PostgresAdapterInterlockTest` 5, `HttpTest` 3,
+  `ClaimOrderTest` 7, `ClaimOrderMigrationTest` 6, `OwnerProfilePostgresTest` 8, `CursorWebSocketTest` 8, in one run
+  on one cluster: 6 suites, 37 cases, none failed (04:43).
+- **C3**: `EmbeddingSpaceSearchDummyTest` 7, `EmbeddingPartRetirementDummyTest` 25,
+  `EmbeddingSpaceSearchPostgresTest` 10, `EmbeddingPartRetirementTest` 48, none failed (04:48). The first change by
+  hand: 4 of 7 and 4 of 10 failed with the new assertion (04:49), 3 and 3 with the earlier one (04:51). The
+  second: 1 of 25 and 3 of 48 failed (04:54); with the suite's file as it was, in memory, none of 25 (04:56).
+- **C4**: with the statement and the model's line changed together, each of `PublishedDecisionDummyTest` (10
+  cases), `PublishedDecisionPostgresTest` (17), `EmbeddingSpaceJobDummyTest` (13) and `EmbeddingSpaceJobTest` (18)
+  failed its new case and no other (05:02); restored, none failed (05:04). Each new case alone on PostgreSQL, with
+  psql after it (05:22). On `435fcdb92`, the statement's mutation alone (05:41): the two PostgreSQL suites failed
+  1 case each and the two memory suites none; restored (05:43): 10, 17, 13 and 18, none failed.
+- **On `435fcdb92`** (05:05 to 05:10): in one run on one cluster, the start, job, search and part-retirement suites
+  of both stores, both `PublishedDecision…` suites, `PostgresAdapterInterlockTest`, `HttpTest`, `ClaimOrderTest`,
+  `ClaimOrderMigrationTest`, `OwnerProfilePostgresTest`, `CursorWebSocketTest`, `ReindexCohortTest` and
+  `IncrementalPublicationDifferentialTest`: 18 suites, 239 cases, none failed or ignored; then `test-fast.sh`, 85
+  suites, 1,007 cases, none failed or ignored (1,000 at S7's end, and the 7 new cases of the memory legs and of
+  the interlock).
+- **The whole backend** (`chronicle/scripts/test.sh backend`), once, on the coordinator's word, on `435fcdb92`,
+  05:28:39 to 05:35:15, the 1-minute load 19.8 at its start and 20.9 after its end (between 21 and 34 at four
+  readings on the way): PASS in 395 s, 16 groups, 257 suites, 2,870 cases, none failed or ignored (2,860 at S7's
+  end, and the 10 new cases: C1's on two legs, four of the interlock, C4's two on two legs each). No suite was
+  refused: the refusal's sentence is nowhere in the log,
+  `chronicle/target/test-runs/20261206T052840Z.fU5SR4/backend.log` in the worktree (an ignored directory).
+- **Afterwards**: `pgrep -af 'postgres -D'` shows no cluster of these runs, and the roots that they made
+  (`em-u7-g3c-pg.*`, `repro-pg.*`, the backend run's `chronicle-pg.*`) are removed; the clusters that are left
+  are other parties'.
