@@ -10,7 +10,7 @@ import scala.jdk.CollectionConverters.*
 import manure.plugins.RuntimeTransactions
 import manure.storage.*
 import ponygirls.runtime.{JdbcDatabase,JdbcConfig}
-import ponygirls.retrieval.{AdoptedManifest,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,ManifestLedger,ManifestSource,RetrievalProfile}
+import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,IndexProbe,ManifestLedger,ManifestSource,ModelReadingsStore,RetrievalProfile}
 import scala.concurrent.duration.FiniteDuration
 import io.circe.Json
 
@@ -164,6 +164,18 @@ object BackendFixture:
     case EmbeddingIdentity.Declared(space) => SearchProjection.profile(EmbeddingManifest(space,None))
     case EmbeddingIdentity.Reported(_) => throw new IllegalArgumentException("the index of a reported identity is opened by a start")
   }
+  /** The Models view of a lexical-only server, for the routes that the cases which are not about that view build by
+    * hand: such a view reads nothing of what a store keeps for it ([[ServingModels]]), so the fixture gives it no
+    * store, and a read is a fault of the case. */
+  private[manure] def unmeasured: ServingModels =
+    def unread[A]: A = throw new IllegalStateException("fixture: the Models view of a lexical-only server read its store")
+    val measurements = new ModelMeasurements:
+      def readings: ModelReadingsStore = unread
+      def recording: ModelReadingsStore = unread
+      val adoptions: AdoptionHistory = new AdoptionHistory:
+        def last(limit: Int): IO[List[AdoptedManifest]] = IO(unread)
+      def probe(clock: IO[java.time.Instant]): IndexProbe = unread
+    new ServingModels(measurements,new SearchEmbedding(None,None),IO.realTimeInstant,duration => IO.sleep(duration),_ => IO.unit)
   /** PBKDF2 at the production iteration count costs about 0.2 s of CPU; every fixture verifies the same fixture password. */
   private lazy val fixturePasswordHash: String = ponygirls.auth.Password.hash("fixture-password".toCharArray)
   def config(path: Path,url: String,token: String,otherToken: String,quota: Long): Config =

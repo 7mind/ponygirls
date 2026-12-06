@@ -18,12 +18,14 @@ final class RuntimeTransactions(database: JdbcDatabase,root: RootLease) extends 
 /** The production graph's services. `metadata`, `searchStore` and `binding` are the storage ports the services and
   * start-up use; `database` and `postgres` are their PostgreSQL side, which the suites about PostgreSQL itself reach
   * through the started graph. `embedding` is the embedding service of the server and, from the end of its start on,
-  * the binding of it: where a status view reads the manifest in use, its source and its state.
+  * the binding of it: where a status view reads the manifest in use, its source and its state. `measurements` is
+  * what the store keeps for the Models view of the dashboard, and `models` that view of the server: its loop, which
+  * `serve` runs beside the sweeper and the indexing worker, and the plane the routes answer with.
   */
 final class RuntimeServices(val artifacts: Artifacts,val http: Http,val search: Search,
   val projection: SearchProjection,val worker: SearchWorker,val database: JdbcTransactions,val accounts: Accounts,
   val metadata: Metadata,val searchStore: SearchStore,val postgres: PostgresSearch,val binding: RootBindingStore,
-  val embedding: SearchEmbedding)
+  val embedding: SearchEmbedding,val measurements: ModelMeasurements,val models: ServingModels)
 
 /** Wiring picks the storage adapter (storage ports plan, R6), and PostgreSQL is the only one: what a start acquires
   * of the store before the graph, the graph's binding of it, the store of the root-identity commands and which
@@ -80,7 +82,14 @@ object ManurePlugin extends PluginDef:
   make[SearchProjection]
   make[PostgresSearch].from((ledger: PostgresManifestLedger,config: Config,projection: SearchProjection) => new PostgresSearch(ledger,config.indexingPolicy,projection))
   make[Metadata].from[PostgresMetadata]
-  make[SearchStore].from[PostgresSearchStore]
+  // One object is the search side of the store and what the store keeps for the Models view.
+  make[PostgresSearchStore]
+  make[SearchStore].using[PostgresSearchStore]
+  make[ModelMeasurements].using[PostgresSearchStore]
+  // The Models view on the process's own clock, with the loop's lines where the indexing events go.
+  make[ServingModels].from { (measurements: ModelMeasurements,embedding: SearchEmbedding) =>
+    new ServingModels(measurements,embedding,IO.realTimeInstant,duration => IO.sleep(duration),line => IO(System.err.println("manure " + line)))
+  }
   make[RootBindingStore].from[PostgresRootBinding]
   make[Payloads].from[FilesystemPayloads]
   // The gate's kind goes with the store, as the lease's does (`StorageWiring.lease`): beside the PostgreSQL adapters
