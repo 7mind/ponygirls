@@ -180,18 +180,19 @@ export const projectOf = (name, directory) => ({ directory, repository: { kind: 
 /**
  * Records the cases of one source: for each, the call its adapter plans, the outcome of that call against the real
  * tool, and the outcome of the read call of every hit the adapter reads from it. `cases` are `{name, query}` with a
- * query as the core puts it to the source.
+ * query as the core puts it to the source; a case with `direct` puts that call to the tool instead, one that the
+ * adapter does not make, to record how the tool refuses it.
  */
 export async function recordCases(source, cases, session) {
   const recorded = [];
-  for (const { name, query } of cases) {
-    const plan = source.plan(query);
-    if (plan.kind !== 'call') { recorded.push({ name, query, call: null, outcome: null, reads: [] }); continue; }
+  for (const { name, query, direct } of cases) {
+    const plan = direct === undefined ? source.plan(query) : { kind: 'call', call: direct };
+    assert.equal(plan.kind, 'call', `${name}: the adapter plans a call`);
     const outcome = await session.call(plan.call.tool, plan.call.args);
     const reading = source.read(outcome, query);
     const reads = [];
     if (reading.kind === 'hits') {
-      for (const hit of reading.hits) reads.push(hit.read === null ? null : { call: hit.read, outcome: await session.call(hit.read.tool, hit.read.args) });
+      for (const hit of reading.hits) reads.push({ call: hit.read, outcome: await session.call(hit.read.tool, hit.read.args) });
     }
     recorded.push({ name, query, call: plan.call, outcome, reads });
   }

@@ -1,4 +1,5 @@
 // One call of `recall`: which sources are asked, each under its bound of time, and what each came to.
+import { mcpAbsence } from './mcp.ts';
 import { RECALL_MODES, type RecallHit, type RecallMode, type RecallScope, type RecallSource, type SessionProject, type SourceQuery, type ToolArguments, type ToolOutcome } from './source.ts';
 
 /** How long one source has, by where it is, and how long the whole call has. */
@@ -12,6 +13,8 @@ export const REASON_MAX_CHARS = 300;
 /** The most of an answer that could not be read that its status repeats. */
 export const UNREADABLE_BEGINNING_CHARS = 200;
 const CANCELLED = 'recall was cancelled';
+/** The reason of a failure that came with no text. */
+const NO_REASON = 'its tool gave an error without a text';
 
 /** The clocks and the timers of a call. */
 export interface RecallTimers {
@@ -82,7 +85,7 @@ interface ToolsNow { readonly registered: ReturnType<ToolHost['registered']>; re
 function presence(source: RecallSource, { registered, active }: ToolsNow): Unasked | null {
   for (const tool of source.tools) {
     const found = registered.find(({ name }) => name === tool);
-    if (found === undefined) return { kind: 'unasked', status: 'not-installed', reason: `its tool ${tool} is not registered in this session` };
+    if (found === undefined) return { kind: 'unasked', status: 'not-installed', reason: `its tool ${tool} is not registered in this session${mcpAbsence(tool)}` };
     if (found.exposure === 'hidden') return { kind: 'unasked', status: 'unavailable', reason: `its tool ${tool} is withdrawn: ${source.offered}` };
     // Pi lets a tool call a direct tool only while it is active, and a model-only tool never.
     if (found.exposure === 'model-only') return { kind: 'unasked', status: 'unavailable', reason: `its tool ${tool} is declared to the model only, so no tool can call it` };
@@ -140,7 +143,7 @@ function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: Rec
         durationMs: Math.round(timers.elapsed() - started), ...outcome });
     };
     const asked = planned.query.mode;
-    const failed = (reason: string) => settle({ status: 'failed', reason: beginning(reason, REASON_MAX_CHARS) }, asked);
+    const failed = (reason: string) => settle({ status: 'failed', reason: reason.trim() === '' ? NO_REASON : beginning(reason, REASON_MAX_CHARS) }, asked);
     const givenUp = (reason: string) => { settle({ status: 'timed-out', reason }, asked); nested.abort(); };
     /** Whether a bound has passed; then the source is given up for the bound that came first. */
     const overdue = (): boolean => {

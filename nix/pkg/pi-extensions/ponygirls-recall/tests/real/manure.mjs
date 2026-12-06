@@ -8,9 +8,13 @@ import { MANURE } from '../../src/manure.ts';
 import { FIXTURE_PROJECT, MANURE_CASES, verifyManure } from '../remote-cases.mjs';
 import { embeddingStub, finish, newToken, ownedDatabase, piSession, recordCases, scratch, serverExecutable, startServer, until, writeFixture, writePrivate } from './support.mjs';
 
-/** The artifacts of the fixture: name, tags and project path. One is of another project that shares the others' words. */
+/**
+ * The artifacts of the fixture: name, tags and project path. One is of another project that shares the others' words.
+ * The words kestrel and gateway stand side by side in two names (one of them with the word palette) and apart in one.
+ */
 const ARTIFACTS = [
   ['Kestrel gateway rollout report', ['report', 'kestrel'], FIXTURE_PROJECT.repository.root],
+  ['Gateway notes for the kestrel pool', ['notes'], FIXTURE_PROJECT.repository.root],
   ['Kestrel queue evidence log', ['evidence'], FIXTURE_PROJECT.repository.root],
   ['Harbour ledger dataset', ['dataset'], FIXTURE_PROJECT.repository.root],
   ['Kestrel gateway palette mockup', ['mockup'], '/fixture/checkouts/other-project'],
@@ -49,7 +53,7 @@ try {
   const session = await piSession({ prepare: agentDir => {
     writePrivate(join(agentDir, 'mcp.json'), JSON.stringify({ mcpServers: { manure: { command: join(clients, 'bin', 'manure-mcp'), env: connection, exposure: 'deferred' } } }));
   } });
-  // The artifacts are embedded in the background: a ranking is whole once all four are in it and nothing is pending.
+  // The artifacts are embedded in the background: a ranking is whole once all of them are in it and nothing is pending.
   const probe = MANURE.plan({ ...MANURE_CASES.find(each => each.name === 'hybrid, the project').query, scope: 'all', limit: 10 }).call;
   await until('every artifact is embedded', async () => {
     const page = (await session.call(probe.tool, probe.args)).structured?.structuredContent;

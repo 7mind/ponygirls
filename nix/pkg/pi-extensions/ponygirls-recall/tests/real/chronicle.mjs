@@ -14,8 +14,21 @@ import { finish, freePort, newToken, ownedDatabase, piSession, recordCases, scra
 const EXAMPLE_CONFIG = resolve(import.meta.dirname, '../../../../../../chronicle/config.example.json');
 const DIMENSIONS = 3;
 
-/** The sessions of the fixture: two of the project of the session that asks, a week apart, and one of another project. */
+/**
+ * The sessions of the fixture: four of the project of the session that asks and two of other projects. Two start
+ * within a millisecond of the beginning of 1 December, one before it and one after, at fractions that only a
+ * comparison to the microsecond tells apart. The words kestrel and gateway stand side by side in four of them (one
+ * with the word harbour) and apart in one. The last has one message of 6,000 bytes, more than a read's anchor holds.
+ */
 const SESSIONS = [
+  { name: 'gateway-drain', title: 'Gateway pool drain', project: FIXTURE_PROJECT.directory, startedAt: '2026-11-30T23:59:59.999500Z', messages: [
+    ['user', 'Drain the pool before midnight.'],
+    ['assistant', 'The gateway of the kestrel pool was drained.'],
+  ] },
+  { name: 'kestrel-audit', title: 'Kestrel gateway audit', project: FIXTURE_PROJECT.directory, startedAt: '2026-12-01T00:00:00.000100Z', messages: [
+    ['user', 'Audit the configuration.'],
+    ['assistant', 'The kestrel gateway audit found nothing to change.'],
+  ] },
   { name: 'kestrel-rollout', title: 'Kestrel gateway rollout', project: FIXTURE_PROJECT.directory, startedAt: '2026-11-20T10:00:00.000Z', messages: [
     ['user', 'Roll out build 1003 to the kestrel gateway.'],
     ['assistant', 'The kestrel gateway was restarted node by node; the queue kept its pending jobs.'],
@@ -27,6 +40,9 @@ const SESSIONS = [
   { name: 'kestrel-palette', title: 'Kestrel dashboards', project: '/fixture/worktrees/other-project', startedAt: '2026-11-25T12:00:00.000Z', messages: [
     ['user', 'Choose colours for the dashboards.'],
     ['assistant', 'The dashboards use the palette of the kestrel gateway.'],
+  ] },
+  { name: 'zephyrine-manifest', title: 'Zephyrine manifest', project: '/fixture/worktrees/long-project', startedAt: '2026-11-10T08:00:00.000Z', messages: [
+    ['user', 'Zephyrine manifest. '.repeat(300)],
   ] },
 ];
 
