@@ -145,41 +145,48 @@ final class StartLockOrderTest extends munit.FunSuite {
     intercept[StorageFailure](f.archive.publishProblems(claim,rows))
     (claim,rows,f.store.staged(claim.jobId).getOrElse(fail("the stopped publication staged nothing")))
   }
-  /** A transaction of the audit. `statement` is one that only it sends, by which it is found among the recorded
-    * ones; `pinned` are the orders in which it first named the tables that a start locks at `f906b4eb2`, one for
-    * each course that `arranged` takes it through; `after`, for a transaction that reads a space's form, is the
-    * table that the statement after the read asked for first at that commit. */
-  private final case class Audited(name: String,statement: String,pinned: Set[List[String]],after: Option[String],arranged: Archive => Unit)
+  /** A transaction of the audit. `sent` tells it among the recorded ones, by its statements; `pinned` are the orders
+    * in which it first named the tables that a start locks at `f906b4eb2`, one for each course that `arranged` takes
+    * it through; `after`, for a transaction that reads a space's form, is the table that the statement after the
+    * read asked for first at that commit. */
+  private final case class Audited(name: String,sent: List[String] => Boolean,pinned: Set[List[String]],after: Option[String],arranged: Archive => Unit)
+  /** The transaction that sends a statement with `part`, which no other sends. */
+  private def sending(part: String): List[String] => Boolean = _.exists(_.contains(part))
   private val audited=List(
-    Audited("a batch of a publication's chunks and pieces (P2), of a root and of an append",PieceStatements.chunks,
+    Audited("a batch of a publication's chunks and pieces (P2), of a root and of an append",sending(PieceStatements.chunks),
       Set(List(preferences,"ch_jobs","ch_chunks","ch_generations"),List(preferences,"ch_jobs","ch_chunks","ch_generations","ch_lineage_segments")),Some("ch_chunks"),f => { appended(f); () }),
-    Audited("the read of the parent's pieces that an append writes again",PieceStatements.members,
+    // A publication of as many pieces as a batch holds: the batch is written with its last piece, and the batch that
+    // ends the phase has none. It sends the staging's checks and the resume point, and inserts nothing.
+    Audited("the batch that ends a publication's chunks and pieces (P2) without a piece, which records the resume point alone",
+      statements => statements.exists(_.startsWith("UPDATE ch_staged_generations SET phase=?")) && !statements.exists(_.startsWith("INSERT")),
+      Set(List(preferences,"ch_jobs")),None,f => { f.first("a",steady(PassageStorage.rowsPerBatch)); drain(f.worker) }),
+    Audited("the read of the parent's pieces that an append writes again",sending(PieceStatements.members),
       Set(List(preferences,"ch_jobs","ch_generations","ch_lineage_segments","ch_chunks","ch_revisions","ch_epoch_messages")),Some("ch_generations"),f => { appended(f); () }),
-    Audited("a statement of a publication's search rows (P3)",PieceStatements.searchRows,
+    Audited("a statement of a publication's search rows (P3)",sending(PieceStatements.searchRows),
       Set(List(preferences,"ch_jobs","ch_search_chunks","ch_chunks","ch_generations")),None,f => { appended(f); () }),
-    Audited("the unit of the retirement of a superseded range",PieceStatements.retireRange,
+    Audited("the unit of the retirement of a superseded range",sending(PieceStatements.retireRange),
       Set(List("ch_chunks","ch_search_chunks","ch_sources","ch_generations","ch_lineage_segments")),Some("ch_chunks"),f => { appended(f); () }),
-    Audited("the unit of the retirement of a replaced generation",PieceStatements.retireGeneration,
+    Audited("the unit of the retirement of a replaced generation",sending(PieceStatements.retireGeneration),
       Set(List("ch_sources","ch_chunks","ch_search_chunks","ch_generations","ch_lineage_segments")),Some("ch_chunks"),f => { f.republish("a",appended(f),f.rootWorker); () }),
-    Audited("the unit of a rebuild's retirement, which deletes the chunks of a retired generation","deleted AS(DELETE FROM ch_chunks t USING batch b WHERE t.id=b.id)",
+    Audited("the unit of a rebuild's retirement, which deletes the chunks of a retired generation",sending("deleted AS(DELETE FROM ch_chunks t USING batch b WHERE t.id=b.id)"),
       Set(List("ch_sources","ch_chunks")),None,f => {
         f.first("a",steady(6)); drain(f.worker)
         val plan=f.store.reindex.preview("a")
         assertEquals(f.store.reindex("a",UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true).queued,1L)
         drain(f.worker)
       }),
-    Audited("a purge","DELETE FROM ch_chunks WHERE generation IN(SELECT id FROM ch_generations WHERE session_id=?)",
+    Audited("a purge",sending("DELETE FROM ch_chunks WHERE generation IN(SELECT id FROM ch_generations WHERE session_id=?)"),
       Set(List("ch_mutations","ch_uploads","ch_sources","ch_chunks","ch_generations","ch_jobs","ch_revisions")),None,f => {
         val session=f.first("a",steady(6)); drain(f.worker)
         f.store.purge(session)
       }),
-    Audited("the removal of an abandoned staged generation","DELETE FROM ch_chunks WHERE generation=? AND ordinal>=? AND ordinal<?",
+    Audited("the removal of an abandoned staged generation",sending("DELETE FROM ch_chunks WHERE generation=? AND ordinal>=? AND ordinal<?"),
       Set(List("ch_chunks")),None,f => {
         val (_,_,staged)=stopped(f,"a")
         f.db.transaction(PassageStorage.abandon(_,staged))
         PassageStorage.deleteAbandoned(f.db.maintenance,staged)
       }),
-    Audited("the deletion of a staged generation's chunks before they are written again","DELETE FROM ch_chunks WHERE generation=? AND ordinal>=(SELECT min(ordinal) FROM ch_chunks WHERE generation=?)",
+    Audited("the deletion of a staged generation's chunks before they are written again",sending("DELETE FROM ch_chunks WHERE generation=? AND ordinal>=(SELECT min(ordinal) FROM ch_chunks WHERE generation=?)"),
       Set(List(preferences,"ch_jobs","ch_chunks")),None,f => {
         val (claim,rows,_)=stopped(f,"a")
         f.db.transaction(PassageStorage.invalidatePieces(_,claim))
@@ -189,8 +196,8 @@ final class StartLockOrderTest extends munit.FunSuite {
   for(transaction <- audited)
   test(s"A10: ${transaction.name}, on a space of the form piece, asks for the tables that a start locks in the order of the release before the forms${transaction.after.fold("")(table => s", and for the registry that its read of the form adds after $table")}") { recorded { (f,transactions) =>
     transaction.arranged(f)
-    val orders=transactions.taken().map(_.map(PieceStatements.text)).filter(_.exists(_.contains(transaction.statement))).map(StartLocks.named).distinct
-    assert(orders.nonEmpty,"the case did not take the transaction through its statement")
+    val orders=transactions.taken().map(_.map(PieceStatements.text)).filter(transaction.sent).map(StartLocks.named).distinct
+    assert(orders.nonEmpty,"the case did not take the transaction through its statements")
     // What the transaction did not name at f906b4eb2: the registry, where it reads a form; nothing, where it reads none.
     val known=transaction.pinned.flatten
     val added=orders.map(_.filterNot(known))
