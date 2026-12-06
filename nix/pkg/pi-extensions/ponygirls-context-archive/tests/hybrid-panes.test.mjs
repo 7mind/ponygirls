@@ -364,7 +364,7 @@ test("a symbolic link at the path is shown as managed and is never replaced, rem
     for (const key of [SPACE, "\r", INHERIT, "e", SAVE]) settings.pane().handleInput(key);
     await settled();
     assert.deepEqual([watch.writes, instance.views.length], [[], 1]);
-    for (const enabled of [true, false, null]) assert.throws(() => watch.ports.write(enabled), /^Error: context-archive-hybrid\.json was not written; the row Hybrid search \(experiment\) says why when selected$/);
+    for (const enabled of [true, false, null]) assert.throws(() => watch.ports.write(enabled), /^Error: context-archive-hybrid\.json was not written; the row Hybrid search \(experiment\) says why on the global tab$/);
     assert.deepEqual(listing(directory), before);
     assert.equal(lstatSync(path).isSymbolicLink(), true);
     assert.equal(readlinkSync(path), target);
@@ -389,7 +389,7 @@ test("a symbolic link at the path is shown as managed and is never replaced, rem
     if (content !== null) writeFileSync(target, content);
     symlinkSync(target, path);
     await instance.save();
-    assert.match(settings.text(), /Apply did not complete: Error: context-archive-hybrid\.json was not written; the row Hybrid search \(experiment\) says why when selected\. Saved state was refreshed\./);
+    assert.match(settings.text(), /Apply did not complete: Error: context-archive-hybrid\.json was not written; the row Hybrid search \(experiment\) says why on the global tab\. Saved state was refreshed\./);
     assert.deepEqual(settings.row(), { box: "[ ]", here: "· •", effective: "off · managed", note: content === null ? "switch file faulty" : "" }, String(content));
     assert.ok(settings.lines().includes(`${HYBRID_SWITCH_FILENAME} is a link, set by the host's configuration or by hand, and is not written here.`));
     assert.deepEqual(watch.writes, [true], "the one write, which was refused");
@@ -417,7 +417,7 @@ test("at 100 and 60 columns: a refused save gives its reason once, in the line o
     const shown = (lines) => { for (const line of lines) assert.ok(visibleWidth(line) <= width, line); return lines.map((line) => line.trim()).join(" "); };
     const text = shown(settings.pane().render(width));
     const count = (part) => text.split(part).length - 1;
-    assert.equal(count("Apply did not complete: Error: context-archive-hybrid.json was not written; the row Hybrid search (experiment) says why when selected. Saved state was refreshed."), 1, text);
+    assert.equal(count("Apply did not complete: Error: context-archive-hybrid.json was not written; the row Hybrid search (experiment) says why on the global tab. Saved state was refreshed."), 1, text);
     assert.equal(count("context-archive-hybrid.json is a link, set by the host's configuration or by hand, and is not written here."), 1, text);
     assert.deepEqual([count("link"), count("Nix store")], [1, 0], text);
     assert.equal(pane.render(width).map((line) => line.trimEnd()).filter((line) => line.includes("Embedding")).join("|"), `  Embedding   ${HOST}`, String(width));
