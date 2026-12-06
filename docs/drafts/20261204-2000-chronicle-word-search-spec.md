@@ -1882,9 +1882,14 @@ most one whole piece, a semantic one. Since U3 the place of a word is computed i
 (R58, R59), so a row reads up to two whole pieces and a page up to twenty: 53 KB at production's median piece before
 its rows are counted. It was not seen before the deployment, for four reasons that are all the coordinator's: R58
 says how one piece is charged and no requirement added a page's charges up; the suites' pieces hold a sentence (about
-400 bytes as charged, by the reader's estimate, against production's median of 2,659); no question of U3's review
-asked what a page charges; and the measurements on production above timed the page statements and never carried out
-the reads that follow them. The owner chose among four corrections (decision Q87): the bound becomes 256 KiB and
+400 bytes as charged in the new suite's control, the coordinator's arithmetic from the reader's estimate of that
+page; no other suite's fixture was measured; production's median is 2,659); U3's review asked how one read is charged
+and no question asked what a page charges; and the measurements on production above ran the page statement and the
+three statements that read the page's rows after it (one of them sums the rows' charged bytes; under `EXPLAIN ANALYZE`
+it shows a time and no sum), but not the reads of the stored pieces, up to twenty a page, for which the extraction
+had no runnable script, and nobody added a request's charges up against the budget. (An earlier text of this
+paragraph said that the measurements "never carried out the reads that follow"; that was wrong for the three
+statements named here.) The owner chose among four corrections (decision Q87): the bound becomes 256 KiB and
 the results stay as they are. Not chosen: the same with a later unit that reads only the fields a place needs and
 charges the tags once; a word hit that points at its passage without a place; the place computed in the database.
 An independent reader passed the unit with two findings recorded (`…/campaign/review-u8/REVIEW-1.md`). The unit's
