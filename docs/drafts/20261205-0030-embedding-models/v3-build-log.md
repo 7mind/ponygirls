@@ -1341,3 +1341,122 @@ sessions published under another embedding space "are in no semantic or hybrid a
 false for the archive's Hybrid mode, in a text of the model-change unit. It is not this unit's sentence and was
 left; told to the coordinator.
 
+## The close after the last check
+
+The reviewer's last check of `1416936b1` (`E2/review-check-1.md`: revise, 3 blocking, all of texts; the coordinator's
+classification beside it) closed everything but three sentences. By the exit rule there is no third round:
+`campaign/unit-V3-group2-close.md` has S1 to S3, the coordinator reads each against the code. `3b516a058` is S1,
+`3ed675ff3` S2 and S3, and this commit the log. Logs are under `C2/close/`.
+
+### S1: the sentence's first clause
+
+**The sentence as it reads** (`MW/models-client.js:67-68`, `APP_TEXT.chronicle.change`), its fourth form: "A semantic
+or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word
+search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word
+search finds it, until it is embedded again."
+
+**The four forms, and what falsified each of the first three.**
+1. Slice 5's (`b55e66ca4`): "Semantic and hybrid search are refused while …; word search is not affected. A session
+   counted as failed **holds no search back**: it is in no semantic or hybrid answer, and word search finds it, until
+   it is embedded again." Falsified by N18: a reader whose view holds a session of that count whose owner's target is
+   not a registered profile is refused `unavailable` (the review's finding 5).
+2. The corrections' file's, never committed: "… A session counted as failed is not waited for: **it is in no semantic
+   or hybrid answer**, …". Falsified by N16's worded route: the archive's Hybrid mode finds such a session by a word
+   of the operand (found on the reading that the correction asked for).
+3. R5's (`45cd6f55a`): "**Semantic and hybrid search are refused** while … A session counted as failed is not waited
+   for: no search finds it by its meaning, …". Its first clause, which was the mockups' own and stood through three
+   forms, is wider than the code: an archive search in the Semantic or the Hybrid mode without a text operand
+   (`mode:hybrid user:a`) embeds nothing and is not refused (`S/ArchiveIndex.scala:514-518`: `semantic` is asked
+   only where the expression has a text operand; the reviewer's last check).
+4. The fourth, as above.
+
+**The clauses of the fourth form, read against the routes.** A text is embedded for a search in two places only
+(`embedder.query`: `S/Application.scala:120-121`, the archive's text operands where the mode is not Lexical; `:130`,
+the search's query where the mode is not Lexical), and both are refused through `IndexProfiles.semantic` while a
+session that the reader can read is pending (`S/ArchiveIndex.scala:514-518`; `S/Search.scala:607-608`), under a scope
+as without one: the contract's five routes are refused with the moment's two numbers at every moment with a pending
+session (`T/EmbeddingSpaceSearchContract.scala:75-82,87-90`). `Related` asks in the Lexical mode
+(`S/Application.scala:109`) and the find in a session is literal. So no route searches for a text by its meaning and
+is answered while a readable session is pending. The other clauses are as R5 read them.
+**One route is refused and is arguably no search for a text**, named here as the coordinator took it: the wire's
+`Search` and `ScopedSearch` (the MCP tool `search_sessions`, the command-line client) in the Semantic or the Hybrid
+mode with an empty query. `SearchPolicy.validateQuery` bounds the query's length alone (`S/Search.scala:241-244`),
+`Application.query` embeds the query whatever it holds (`:130`), and `run` asks `semantic` for every mode but
+Lexical. It does not falsify the clause, which says that a search for a text is refused and not that nothing else
+is; the dashboard, where the sentence stands, sends the archive search alone (`W/src/Search.tsx:167`), whose
+expression without a text operand embeds nothing. Read, not run.
+
+**Failed first**, the assertions changed and the module as it was at `1416936b1`: the module's unit tests, 1 of 59
+(`C2/close/s1-unit-failfirst.log`: the actual "Semantic and hybrid search are refused while …" against the expected
+"A semantic or hybrid search for a text is refused while …"); the page's case of a change
+(`C2/close/s1-page-failfirst.log`: the same two texts).
+
+**The change**, the places of R5 again: `MW/models-client.js` (the sentence, and the comment above it, which names
+the two searches and the archive search without a text operand); `MW/dev/mock/export.mjs` (the difference
+`change-sentence`, its text and its description); `MW/dev/mock/chronicle-models-change.expected.json`, written again
+by the generator, the same two strings (`items[44].text`, `purposeful[6].what`; `C2/close/s1-export.log`, the counts
+of every page as before); `MW/README.md` (the host's bullet and the list of the differences on purpose);
+`W/tests-browser/activity-models.mjs`. `chronicle/docs/operations.md` is not changed for S1: no sentence of "The
+Models view" quotes the first clause, restates it, or says that nothing else is refused (read: the class "failed"
+and the bullet of the notice's title).
+
+**Changed assertions**, each for the sentence's first clause (S1), and no other:
+`MW/tests/models-client.test.mjs:227`; `MW/tests/browser.mjs:272`; `MW/dev/mock/chronicle-models-change.expected.json`,
+item 44; `W/tests-browser/activity-models.mjs:28` (`CHANGE_SENTENCE`, asserted by the case of a change and by the
+case of a hold with a change).
+
+**Runs.** The module's unit tests, 59 tests, 0 failed (`C2/close/s1-unit-pass.log`). `activity-models.mjs` alone, 10
+cases, 0 failed (`C2/close/s1-models-run.log`). The page's unit tests, 194 tests, 0 failed (`C2/close/s-unit.log`).
+The two captures that show the sentence were taken again and replaced (`C2/close/s1-capture.log`; the other six byte
+for byte as they were).
+
+### S2 and S3: two sentences of the operations text
+
+- **S2, "Earlier models".** R6 had written that the adoption that is current when this release first starts "shows
+  its count once it is replaced". It does so only where a reading of the index was written under it: the writer
+  records the index's state under the adoption only with a probe's result
+  (`ModelReadingsWriter.scala:135-137`), a stop takes the minute in progress with no reading of the index
+  (`:204-205`), and the plane gives an earlier adoption `embedded` only where a reading exists
+  (`ModelsPlane.scala:175-177`). The text reads now: "Once it is replaced it shows the count of the last such
+  reading, and keeps "–" where none was written: a process that was stopped before its first minute boundary (a stop
+  reads no index), or whose readings of the index all failed or ran out."
+- **S3, what a unit waits for.** R6 had written "Only then do its statements begin, each ended at the view's 5 s" of
+  reads and writes alike. The 5 s are of the view's reads and of the reading of the index, each of which tightens
+  the statement timeout of its transaction (`S/ModelMeasurements.scala:55-58` the readings, `:69` the ledger's
+  adoptions, `:73` the read behind the notice, `:80-81` the reading of the index); a write of the loop runs in an
+  ordinary transaction of the pool (`:54`), under the timeouts that the pool sets on every connection
+  (`JdbcTransactionEngine.scala:241-256`) from two required keys of the configuration,
+  `databaseLimits.statementTimeoutMs` and `databaseLimits.lockTimeoutMs` (`S/Core.scala:398-399`). The text has a
+  sub-point of its own for it, and says what its own second run shows: on a database with 30 s for a statement and
+  35 s for a lock (`E2/pg-settings.mjs`, the owned fixture's limits) each write that waited for the held tables
+  failed thirty seconds after it began, where a read of the same tables was answered after five.
+
+### The four checks, twice
+
+**On `1416936b1`**, the corrections' head, on the coordinator's word of 19:10 UTC (`C2/four-checks.sh`,
+`C2/checks.log`): no whole lane of this user ran before the first or before the last, and the load was below 60 at
+each start (the last waited 50 s for it).
+
+| Check | Result | What ran | From, to (UTC) | Log |
+|---|---|---|---|---|
+| `chronicle-web` | exit 0 | typecheck, the build, 194 tests, 0 failed | 19:09:36, 19:09:42 | `C2/build-chronicle-web.log` |
+| `models-web-browser` | exit 0 | 59 unit tests and 99 browser cases, 0 failed; the gate's count 60 | 19:09:42, 19:10:58 | `C2/build-models-web-browser.log` |
+| `chronicle-browser` | exit 0 | 17 of 17 scripts, 0 failed; `activity-models.mjs` 10 cases | 19:10:58, 19:13:11 | `C2/build-chronicle-browser.log` |
+| `chronicle-models-e2e` | exit 0 | the interlock's case, then 3 checks against the native server built anew (`/nix/store/a6dkh0dgkpas4677nxikr6b19m7m16m3-chronicle-native-development-artifact-0.1.0`); the gate's count 1 | 19:14:01, 19:17:03 | `C2/build-chronicle-models-e2e.log` |
+
+The interlock's case as the build phase ran it: "Error: the database is not the fixture wrapper's own: the
+descriptor's password file is not inside the owned fixture root; nothing was started", then "ok - the interlock: a
+database that is not the wrapper's own is refused, and the server was not run". The real minute: the search ended
+0.8 s before a boundary and the reading that listed the new point ended 2.0 s after it, at a load of 58.8. Nothing
+failed by a time bound.
+
+**On this commit**, the closing head: the same four once more, by the same gate, without a further word. Their
+results are in `C2/close/checks.log` and in the report; no commit follows them.
+
+### Not verified at the close
+
+The route named under S1 (the wire's search with an empty query) was read and not run. S2's two conditions (a
+process stopped before its first minute boundary; readings of the index that all ran out before an adoption was
+replaced) were read in the writer and the plane; no run replaced an adoption. S3's thirty seconds are the one
+fixture's statement timeout: a lock timeout shorter than the statement timeout was not tried.
+
