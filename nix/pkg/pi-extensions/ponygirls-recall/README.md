@@ -15,8 +15,8 @@ with a status for every source that gave none.
   the command of its pane ([below](#the-pane-recall)) and that pane's entry in the `/pony` overview. It handles
   no event, has no setting and keeps nothing on disk.
 - **What a source's own extension guards stays guarded.** Where an extension withholds its tool's results from
-  later requests (Blabber's does, by the session's membership of a room), the answer keeps that source's text in a
-  content block of its own and says so in its `details`, and that extension applies its own rule to the block
+  later requests (Blabber's does, by the session's membership of a room), an answer that holds such a result's
+  text says so in its `details`, and that extension applies its own rule to the answer as a whole
   ([below](#text-under-another-tools-guard)). `recall` knows no such rule and handles no event for it.
 
 These are the first two units of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`,
@@ -144,48 +144,44 @@ Sources without hits:
 An extension may withhold its tool's results from the requests that follow: Blabber's replaces the text of a
 search result while the session is disabled or in another membership (endpoint, account, room) than the search
 was made under, and gives it back under the same one. A copy of such text inside `recall`'s result must not
-outlive that. `recall` does not learn the rule; it says where the copy is, and the tool's own extension applies
-its rule there. This is the contract, for any source and any guard:
+outlive that. `recall` does not learn the rule; it says that its answer holds the copy, and the tool's own
+extension applies its rule to the answer. This is the contract, for any source and any guard:
 
 - **The source's adapter marks its reading**: a reading of hits (with hits or without) has `forwarded: { tool,
   details }`: the tool whose result the text came from, and that result's own `details`, unchanged. An outcome
   carries the result's `details` for this. An error of the tool is not a reading of hits and is not marked.
-- **The answer keeps that source's text in a content block of its own**: its group, or its line among the sources
-  without hits. Everything else of the answer is in the blocks around it. Pi joins the text blocks of a result
-  with a line break where it sends them to a provider; the blocks are cut at the ends of lines and each but the
-  last is without its last line break, so what a provider gets is the text the answer has as one block. Where the
-  source's text stands in the answer is found by the text itself.
-- **The result's `details` name each such block**:
+- **The answer's `details` name every such source**:
 
   ```json
   { "notice": "…", "groups": [], "silent": [],
     "forwarded": [ { "tool": "blabber",
-                     "details": { "action": "search", "v": 1, "endpoint": "…", "owner": "…", "room": "…" },
-                     "block": 1,
-                     "sha256": "…" } ] }
+                     "details": { "action": "search", "v": 1, "endpoint": "…", "owner": "…", "room": "…" } } ] }
   ```
 
-  `forwarded` is a list of `{ tool, details, block, sha256 }`: the name of the tool, the `details` of its result
-  as the tool gave them, the index of the block in the result's `content`, and the SHA-256 of that block's text
-  (UTF-8, in hexadecimal). An extension that guards results of `tool` reads this member of any tool's result,
-  decides by `details` as it decides for its own result, and replaces that block and no other. The digest is how
-  it knows the block again: pi can edit the content of a result in the context afterwards (a context edit, as the
-  context archive makes) and leaves the `details` as they were, so the index alone may come to name another block.
+  `forwarded` is a list of `{ tool, details }` and nothing else: the name of the tool, and the `details` of its
+  result as the tool gave them. An extension that guards results of `tool` reads this member of any tool's
+  result and decides by `details` as it decides for its own result.
+- **The guard is over the whole answer.** One stale part withholds the result: its whole content is replaced by
+  the tool's own line for what is withheld, and its `details` are not sent. The hits of the other sources of
+  that answer go with it; the model can call `recall` again. Under the first membership the answer is shown
+  again as it was, since the session keeps it. No part of the content is cut out or looked for: pi can edit a
+  result's content in the context afterwards, and a guard over a part of it could not be shown to hold then.
+- **The content is what it is without a guard**: one block, the same text. Only the `details` differ.
 - **The `details` hold nothing of what a marked source found**: its hits are there, each without its line and
   its excerpt. Pi hands a result's `details` to a provider's adapter with the message (pi's own encoders send the
-  content alone), so the text of a guarded source is in its block and nowhere else in the result.
-- **An answer without a marked source is one block**, and its `details` have no `forwarded`: the same result as
-  before this contract.
+  content alone), so the text of a guarded source is in the content and nowhere else in the result.
+- **The context archive never takes such a result**: a tool result whose `details.forwarded` is a non-empty
+  list stays in the context, where the tool's extension can withhold it. In the archive it would be found
+  again by `context_recall`, or by `recall` itself, without any guard.
+- **An answer without a marked source** has no `forwarded` in its `details`: the same result as before this
+  contract.
 
 Blabber's side is in `nix/pkg/pi-extensions/ponygirls-blabber/README.md`, "Search results that another tool
 forwards". The two extensions share no code: each states this shape, and a test of each holds it
 (`tests/blabber.test.mjs` here, `tests/forwarded.test.mjs` there). Only Blabber uses it now.
 
-What this does not cover: a compaction summary, the context archive (and `context_recall` on what it archived)
-and the Historian's capture read the session's entries, where a result is whole. Blabber's own guard does not
-reach those either, but the two are not alike everywhere: the context archive takes a result of 4,096 characters
-or more, which an answer of `recall` with several groups is and a short search result of `blabber` is not, so an
-excerpt in such an answer can be archived and found again where the search's own result would not have been.
+What this does not cover is what Blabber's own guard does not cover either: a compaction summary and the
+Historian's capture read the session's entries, where a result is whole.
 
 ## A source
 
@@ -290,7 +286,8 @@ its guard, which now also covers a result that another tool forwards.
 - **Under Blabber's guard.** Every reading of an answered search, with hits or without, is marked as forwarded
   with the search's own details, in which Blabber's extension finds the membership the search was made under. So a
   provider gets of a room's text through `recall` what it gets of Blabber's own search result: withheld while
-  Blabber is disabled for the session or the membership is another one, shown again under the same one.
+  Blabber is disabled for the session or the membership is another one, shown again under the same one. What is
+  withheld is the whole answer that holds the search's text, the other sources' hits with it.
 - **Modes.** The tool lists `lexical` until a search of the membership has read which modes its server serves, and
   then those. The adapter reads the list from the tool as registered when the call begins. A chosen mode that is
   not on it makes the source not applicable to the query, with the reason; no call is made and no other mode is
@@ -441,8 +438,9 @@ program.
   forms, of another project or other dates than asked, and with coordinates a read tool refuses; the inputs that
   leave a source uncalled; Chronicle's bounds; a real Pi session without the servers.
 - `blabber.test.mjs`: the recorded answers of Blabber's real tool; the modes by what the registered tool lists;
-  the blocks and the `details` of an answer with a guarded source, and that one without is one block; and real Pi
-  with the context archive, `recall` and the Blabber extension on the in-memory service of Blabber's contract
-  suite: what each request to the provider holds of Blabber's own search result and of the forwarded block while
-  the membership is the search's, another room's, none, and the search's again.
+  the content and the `details` of an answer with a guarded source; and real Pi with the context archive,
+  `recall` and the Blabber extension on the in-memory service of Blabber's contract suite: what each request to
+  the provider holds of Blabber's own search result and of the answer of `recall` while the membership is the
+  search's, another room's, none, and the search's again; the tool hidden, offered before its attach is
+  confirmed, and attached; and an answer above the archive's threshold, which is never archived.
 - `tests/real/`: the on-demand leg that records the fixtures (above); not part of the check.
