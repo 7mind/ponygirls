@@ -2,11 +2,11 @@
 
 Status: specification of one unit of the campaign "embedding models", written as unit SV0 and amended after its review
 (section 16). No production code and no test code was written for it; its measurements M1 to M7 are of PostgreSQL
-clusters of the unit's own (section 9; INTERIM: M3 and the timed part of M5 wait for the coordinator's word). The unit
-builds the owner's answers Q439, Q469 and Q475 together, after the model-change unit U7, and **replaces U7.R29's
-outline of "the unit that stores a new space's vectors as 2-byte floats"**. The outline
-`docs/drafts/20261205-0030-embedding-models/sv0-outline.md` (`95995a23b`) has the options that were weighed; where
-section 16 says so this document departs from it (the key by owner, the lock of a publication and an erasure).
+clusters of the unit's own (section 9). The unit builds the owner's answers Q439, Q469 and Q475 together, after the
+model-change unit U7, and **replaces U7.R29's outline of "the unit that stores a new space's vectors as 2-byte
+floats"**. The outline `docs/drafts/20261205-0030-embedding-models/sv0-outline.md` (`95995a23b`) has the options that
+were weighed; where section 16 says so this document departs from it (the key by owner, the lock of a publication and
+an erasure).
 
 Base: `195b65c44` (local `main` with the campaign's line). Unit U7 is cited as specified
 (`docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md`) and as built on `agent/em-u7` at
@@ -32,9 +32,8 @@ units E1 and E2). **[X]** shown by an experiment of this document, under
   every search row is an entry of the vector index. Pieces of equal text are entries of one value; from 321 of
   them on a scan of the index can return that group's rows and no other [A; the finding's records].
 - After this unit a space has one of two **forms**, recorded with its row for good: `piece` for every space
-  registered before the unit, whose rows, index and statements stay as they are; `text` for every space that a
-  release with the unit registers for the first time (SV.R1).
-- A `text` space has two tables of its own: one row for each distinct text **of an owner**, with its vector as
+  registered before the unit, which stays as it is; `text` for every space registered from the unit on (SV.R1).
+  A `text` space has two tables of its own: one row for each distinct text **of an owner**, with its vector as
   2-byte floats and the space's one vector index; and one *reference* for each piece that has a vector. Nothing
   of the archive is converted, and nothing of one owner's vectors serves another owner's piece (SV.R2 to SV.R5,
   SV.R28; Q475).
@@ -51,8 +50,7 @@ units E1 and E2). **[X]** shown by an experiment of this document, under
 - Once a `text` space is registered no release before this unit may be started on the database; what such a
   release does is tabled case by case, and three guards are put to the owner (SV.R21 to SV.R23).
 - Not solved (section 11): a text that more owners hold than a closed group needs; groups of nearly equal
-  vectors of different texts, which the sample has; a text that fills a window with its pieces; the refusal's
-  "retry later".
+  vectors of different texts, which the sample has; a text that fills a window; the refusal's "retry later".
 
 ## 1. Decisions
 
@@ -94,27 +92,27 @@ review, 2026-12-06, R1 to R8, which section 16 lists):
 |---|---|---|---|
 | C1 | The form is a column of the space's row with the default `piece` (SV.R1). | A list in the code; a table of forms. | A release before the unit names no form when it registers a space (`IndexProfiles.scala:66`), and the default gives that row the form that release writes. |
 | C2 | A publication's batch holds its owner's lock shared for its transaction, and an erasing unit takes it exclusively (SV.R29). | (a) The first version: the batch locks the vector rows it refers to and stores again what an erasure took. (b) Every key locked before a greater key is touched. (c) Let the foreign key refuse the writer. | (a) deadlocks: the review's sequence, reproduced [X M5 C3]. (b) is a statement or two for each key, and a key that goes missing is still inserted again, without a bound. (c) is a failed attempt of the job (`StorageFailure.scala:105`). With the lock no key goes missing behind a batch, so nothing is repeated; the lock is the kind a publication holds already (`Database.scala:713`, `:767`). |
-| C3 | The erasure is the maintenance pass's alone, at two of its existing steps, until the queue is short of a unit (SV.R19). | (a) Also the worker's retirement. (b) A bounded number of units a pass, as E1's removal has. | (a) is a second place to hold and promises nothing sooner. (b) would make the promise depend on the queue's length; what a unit of 1,000 vectors takes is M5's (**not yet measured** [M5-UNIT]). |
-| C4 | The trigger that queues is a row trigger (SV.R18). | A statement trigger with a transition table, as migration 036's. | Both see the rows a foreign key's cascade deletes [X M5 C8]; the row trigger is the shorter text, and what a cascade with its queue rows takes is M5's (**not yet measured** [M5-CASCADE]). |
+| C3 | The erasure is the maintenance pass's alone, at two of its existing steps, until the queue is short of a unit (SV.R19). | (a) Also the worker's retirement. (b) A bounded number of units a pass, as E1's removal has. | (a) is a second place to hold and promises nothing sooner. (b) would make the promise depend on the queue's length; a unit of 1,000 queue rows took 64 and 75 ms [X M5]. |
+| C4 | The trigger that queues is a row trigger (SV.R18). | A statement trigger with a transition table, as migration 036's. | Both see the rows a foreign key's cascade deletes [X M5 C8]; the row trigger is the shorter text, and a cascade of 1,435 pieces with their queue rows took 18 ms, one of 1,175 pieces spread over the table 186 ms [X M5]. |
 | C5 | One queue for all spaces, made by the migration; it takes a key twice (SV.R18). | A queue for each space; a unique key. | Its DDL is static; a unique key would make two transactions that remove references of one text wait for each other. |
 | C6 | A vector table refuses a row of norm zero by a declared check, and has the autovacuum options of `ch_search_chunks` (SV.R2). | The code's check alone; PostgreSQL's defaults. | pgvector leaves such a row out of the index silently [P]; dead entries cost a scan its budget, which is why migration 026 set those options (`migrations/026_staged_generations.sql:21-28`). |
 | C7 | A query's vector is scaled to unit length and then converted to the stored type, in the server (SV.R15). | (a) Refuse a component beyond the type's range. (b) Let the statement's cast decide. | A cosine distance does not depend on the query's length, so scaling loses nothing and leaves no finite vector out of range; (a) would refuse what today is answered, (b) is a database error [X M5 C12]. |
 | C8 | The tables of a left space are dropped by a function of the migration that records it in the space's row (SV.R30). | The operator's statements by hand; "an empty queue means no table is touched". | By hand the drop, the queue's deletion and a maintenance unit can wait for each other, and nothing tells a later start or pass that the tables are gone. |
 
+**The coordinator's rulings on these choices** (2026-12-06, at the close of the corrections): C2 is accepted as
+the form of correction R2, with rows 4 to 6 of SV.R29 beside it; the trigger of SV.R28 is accepted; C8 and C7 are
+accepted; P5's recommendation of the guard G2 stays a recommendation, and the owner chooses.
+
 ## 2. What it rests on
 
 ### 2.1 Measured
 
-- The sample [A]: 1,598,610 distinct texts in 1,858,117 pieces; 259,507 pieces (14.0 %, 14.9 % of the
-  characters) repeat an earlier text; 20 texts occur at least 321 times, the largest 3,137 times in 987 sessions;
-  no vector belongs to two texts. One of 1,435 real queries got 414 rows of one vector where 1,000 qualify.
-- The same text embedded in two requests [A, `same-text-vectors-chronicle-sample.json`]: 3,968 texts have two or
-  three stored vectors; the cosine between two of one text is at least 0.99989, and a score can differ between
-  them by at most 0.0145 (median 0.0069, 99th percentile 0.0097).
-- The team's database: `ch_search_chunks` 5,937,951 rows (estimate), heap 3.9 GiB, out of line 30.8 GiB; its
-  vector index 9.8 GiB; `ch_chunks` heap 19.2 GiB [M 02, M 03]; one embedding space [M 32]. **One owner holds all
-  12,935 published sessions** [M 41, on the campaign's line, 2026-12-05 23:36 UTC]: there "of an owner" and "of
-  the space" are the same vectors, and every figure of the sample is of one owner. [X M1 to M7]: section 9.
+| Of | Figures |
+|---|---|
+| the sample [A] | 1,598,610 distinct texts in 1,858,117 pieces; 259,507 pieces (14.0 %, 14.9 % of the characters) repeat an earlier text; 20 texts occur at least 321 times, the largest 3,137 times in 987 sessions; no vector belongs to two texts. One of 1,435 real queries got 414 rows of one vector where 1,000 qualify. |
+| one text embedded in two requests [A, `same-text-vectors-chronicle-sample.json`] | 3,968 texts have two or three stored vectors; the cosine between two of one text is at least 0.99989, and a score can differ between them by at most 0.0145 (median 0.0069, 99th percentile 0.0097). |
+| the team's database | `ch_search_chunks` 5,937,951 rows (estimate), heap 3.9 GiB, out of line 30.8 GiB; its vector index 9.8 GiB; `ch_chunks` heap 19.2 GiB [M 02, M 03]; one embedding space [M 32]. **One owner holds all 12,935 published sessions** [M 41, on the campaign's line, 2026-12-05 23:36 UTC]: there "of an owner" and "of the space" are the same vectors, and every figure of the sample is of one owner. |
+| this document's experiments [X M1 to M7] | section 9 |
 
 ### 2.2 Terms
 
@@ -182,15 +180,12 @@ space without a row registers it `text`"; "no start changes a form" (the three s
 **SV.R2. The tables of a `text` space.** In reference form, with `<id>` the space's id:
 
 ```sql
-CREATE TABLE IF NOT EXISTS ch_text_vectors_<s>(
-  owner text NOT NULL, text_key bytea NOT NULL CHECK(octet_length(text_key)=32),
+CREATE TABLE IF NOT EXISTS ch_text_vectors_<s>(owner text NOT NULL, text_key bytea NOT NULL CHECK(octet_length(text_key)=32),
   embedding halfvec(<d>) NOT NULL CHECK(l2_norm(embedding)>0), PRIMARY KEY(owner, text_key))
   WITH (autovacuum_vacuum_scale_factor=0, autovacuum_vacuum_threshold=100000);
 CREATE INDEX IF NOT EXISTS ch_text_vectors_<s>_hnsw ON ch_text_vectors_<s> USING hnsw (embedding halfvec_cosine_ops);
-CREATE TABLE IF NOT EXISTS ch_text_pieces_<s>(
-  chunk uuid PRIMARY KEY REFERENCES ch_chunks(id) ON DELETE CASCADE,
-  owner text NOT NULL, text_key bytea NOT NULL,
-  FOREIGN KEY(owner, text_key) REFERENCES ch_text_vectors_<s>(owner, text_key));
+CREATE TABLE IF NOT EXISTS ch_text_pieces_<s>(chunk uuid PRIMARY KEY REFERENCES ch_chunks(id) ON DELETE CASCADE,
+  owner text NOT NULL, text_key bytea NOT NULL, FOREIGN KEY(owner, text_key) REFERENCES ch_text_vectors_<s>(owner, text_key));
 CREATE INDEX IF NOT EXISTS ch_text_pieces_<s>_text ON ch_text_pieces_<s>(owner, text_key);
 CREATE TRIGGER ch_text_pieces_<s>_removed AFTER DELETE ON ch_text_pieces_<s>
   FOR EACH ROW EXECUTE FUNCTION ch_queue_text_erasure('<id>');   -- created once, as migration 036 guards its trigger
@@ -224,20 +219,18 @@ changes them keeps the piece's vector (SV.R8). *Fails without it:* `TextVectorTa
 reference equals the SQL hash of its chunk's text" (asserted after every publication of the suite); "two pieces
 of one text, with other summaries and tags, in two sessions of one owner, have one key and one vector row".
 
-**SV.R4. The stored value.** A vector is stored as the service returned it and as phase W accepted it (2.3),
-cast to `halfvec(<d>)`: the form the benchmark measured (`benchmark-index-prefix.md`, section 7: against 4-byte
-storage the sets of the ten nearest pieces differ for 5 of 1,435 queries, by one piece each, and the order
-within the ten for 40 more; a comparison of exact rankings, not a bound of anything else). Before a publication's
-batch is written the store refuses, with the code and detail of the existing check of the batch's dimensions
-(`invalid`, "publication embedding", `Database.scala:828`), a vector whose 2-byte form has no component other than
-zero or a component that is not finite: the type takes a component below 65,520 in magnitude and refuses one at
-it [P `halfutils.h:244-257`; X M5 C12]. The table's check is the declared guard of the first. *Why:* Q439.
-pgvector leaves a value of norm zero out of the index without an error (2.4): the piece would be served by no
-leg, silently; and a component beyond the type's range would be a database error in the middle of a batch.
-*Fails without it:* `TextVectorPublicationTest`, "a batch with a vector whose components are all below the
-smallest 2-byte float, and one with a component of 65,520, fail the job at its publication stage as a vector of
-other dimensions does, and store nothing of the batch"; "a stored vector read back equals the accepted one
-rounded to 2-byte floats".
+**SV.R4. The stored value.** A vector is stored as the service returned it and as phase W accepted it (2.3), cast to
+`halfvec(<d>)`: the form the benchmark measured (`benchmark-index-prefix.md`, section 7; P2 has its figures: a
+comparison of exact rankings, not a bound of anything else). Before a publication's batch is written the store
+refuses, with the code and detail of the existing check of the batch's dimensions (`invalid`, "publication embedding",
+`Database.scala:828`), a vector whose 2-byte form has no component other than zero or a component that is not finite:
+the type takes a component below 65,520 in magnitude and refuses one at it [P `halfutils.h:244-257`; X M5 C12]. The
+table's check is the declared guard of the first. *Why:* Q439. pgvector leaves a value of norm zero out of the index
+without an error (2.4): the piece would be served by no leg, silently; and a component beyond the type's range would
+be a database error in the middle of a batch. *Fails without it:* `TextVectorPublicationTest`, "a batch with a vector
+whose components are all below the smallest 2-byte float, and one with a component of 65,520, fail the job at its
+publication stage as a vector of other dimensions does, and store nothing of the batch"; "a stored vector read back
+equals the accepted one rounded to 2-byte floats".
 
 **SV.R5. A piece of a `text` space, and the invariant I1T.** Such a piece's `ch_chunks.embedding` and
 `ch_search_chunks.embedding` are NULL from its first write; neither table gains a column or an index (ruling 2).
@@ -254,8 +247,8 @@ locks). In every state the server produces:
 4. a vector row is inserted once and deleted, **never updated**.
 
 *Why:* 1 is [V E2.R3]'s I1 with "has a reference" for "has a vector", in both directions: without the one a served
-piece is in no semantic answer and nothing says so, without the other a vector outlives its use (Q427). 2's last
-part is Q475. 4: an update that is not HOT makes a second heap row of the element and, after ten, a second
+piece is in no semantic answer and nothing says so, without the other a vector outlives its use (Q427); 2: Q475. 4: an
+update that is not HOT makes a second heap row of the element and, after ten, a second
 element of the same value (2.4), which is how equal values make the groups this unit removes; the row lock that
 a reference's insertion takes through the foreign key writes no row version [X M5 C9]. *Fails without it:* the
 helper `TextVectorInvariant.broken`, which counts the rows that break 1 to 3, computed from the `published`
@@ -263,19 +256,20 @@ pointers as [V E2.R3]'s helper is: asserted 0 at the end of every case of the Po
 that run on a `text` space; and `TextVectorTablesTest`, "after publications, retirements and erasures of the
 suite the vector table has no updated row" (`pg_stat_user_tables.n_tup_upd` 0).
 
-**SV.R28. A vector is its owner's.** A vector row and a reference carry the owner of the piece's session as the
-store records it, `ch_sources.owner`: the job's claim has it (`Database.scala:550`), and a reference takes it
-from the claim. Every lookup, insertion and erasure of a vector is by the owner and the text's key, and no
-statement of this unit reads, locks or waits for a vector row or a reference of another owner. **A session's
-owner does not change.** No statement of the service sets `ch_sources.owner` after the row is inserted (2.3);
-the migration makes that a rule of the schema, by a trigger `BEFORE UPDATE OF owner ON ch_sources` that raises
-when the value changes, created under the catalogue's guard as migration 036 creates its own, so that nothing of
-a session's references ever has to move. *Why:* Q475: "Nothing of one owner's search, purge or publication
+**SV.R28. A vector is its owner's.** A vector row and a reference carry the owner of the piece's session as the store
+records it, `ch_sources.owner`: the job's claim has it (`Database.scala:550`), and a reference takes it from the
+claim. Every lookup, insertion and erasure of a vector is by the owner and the text's key, and no statement of this
+unit reads, locks or waits for a vector row or a reference of another owner. **A session's owner does not change.** No
+statement of the service sets `ch_sources.owner` after the row is inserted (2.3); the migration makes that a rule of
+the schema, by a trigger `BEFORE UPDATE OF owner ON ch_sources` that raises when the value changes, created under the
+catalogue's guard as migration 036 creates its own. *Why:* Q475: "Nothing of one owner's search, purge or publication
 depends on another owner's content." If an owner could change, a session's references would name vectors of its
-earlier owner; a later unit that moves a session meets this trigger first and must say what it does with them.
-*Fails without it:* N17, N18; `TextVectorTablesTest`, "an update of `ch_sources.owner` is refused, and an update
-that names the column with its own value is not"; `TextVectorInvariant.broken` counts a reference whose owner is
-not its session's (SV.R5).
+earlier owner. A later unit that transfers a session meets this trigger first, and needs, in one transaction under
+both owners' locks: the refusal lifted for its statement; each reference of the session moved to the new owner's key,
+with a vector stored for the new owner where it has none (the session's own, or the session embedded again); the
+earlier owner's keys left to the queue. This unit builds none of it. *Fails without it:* N17, N18;
+`TextVectorTablesTest`, "an update of `ch_sources.owner` is refused, and one that names the column with its own value
+is not"; `TextVectorInvariant.broken` counts a reference whose owner is not its session's (SV.R5).
 
 ## 4. The write path
 
@@ -294,7 +288,9 @@ granted. By construction:
 | 1 | While a batch's transaction lasts no vector row of its owner is deleted. A key that the batch found or inserted stays: nothing is locked or inserted a second time, and nothing rests on a number of repeats. | Only an erasing unit deletes a vector row, and it does not hold the lock meanwhile. |
 | 2 | While an erasing unit's statement runs no reference to a vector of its owner is being written. "No reference" in that statement is the truth for every key it reads; the unit locks no vector row and skips none. | Only a batch writes a reference. |
 | 3 | The unit adds two waits and no other, and neither closes a cycle. | (a) *For the lock*: a unit waits for the batches of its owner in flight, a batch for a unit that holds or awaits the lock. A unit that has the lock waits for nothing a batch can hold (2), and a batch asks for the lock once. (b) *At a key*: a batch's insertion of a key that another batch of the same owner has inserted and not committed waits for that batch's end [X M5 C1]. A batch inserts its keys in one statement in ascending order and waits in no later statement for another batch's row (SV.R6); so a batch that waits at a key holds only smaller keys of its own, and a chain of such waits cannot return to its start [X M5 C2: opposite orders deadlock, one order does not]. Batches of two owners share no row of these tables [X M5 C1]. |
-| 4 | A unit waits for the batches in flight when it asked, at most `vectorLockWait`; then it gives up (SQLSTATE `55P03`), has changed nothing, and its owner is passed over until the next pass. A batch that asks while a unit waits or runs is granted after it: it waits at most `vectorLockWait` and the unit's statement. **So publications that never pause do not starve an erasure**: new batches queue behind it and those in flight end. An erasure is put off, a pass at a time, only where a batch's transaction outlasts `vectorLockWait` at each request of the unit. | PostgreSQL grants no shared request past a waiting exclusive one [X M5 C3, C4]. A batch of 478 new texts took **not yet measured** [M5-BATCH] [X M5]. |
+| 4 | **A unit that is not granted the lock within `vectorLockWait` (5 s) ends with nothing changed** (a lock timeout, SQLSTATE `55P03`). The pass counts its owner as passed over and goes on with its next owner and step. The owner is asked for again at the pass's other place (`retire`, where it was passed over in `deletePurged` and the pass gets that far), and at both places of every later pass; a pass begins 60 s after the one before it has ended. | [X M5 C4]; `EpochMaintenance.scala:15`, `:23`, `:28`; SV.R19, SV.R20. |
+| 5 | **A batch that arrives while a unit waits queues behind it, for at most `vectorLockWait` and the unit's one statement**, and goes on at once when the unit gives up. That statement took 21 to 75 ms for up to 1,000 queue rows [X M5]; the code ends it at the deployment's statement timeout, 30 s in the service's module, and only behind a unit that ran to that would a batch reach its own lock timeout of 35 s and fail its attempt, as on any lock (`PostgresFailures.scala:48`). A batch waits behind one unit, not a row of them: a unit's commit grants the batches that queued behind it before the pass's next unit can ask [I, from C3's order of grants]. No batch of another owner or space waits. | PostgreSQL grants no shared request past a waiting exclusive one [X M5 C3: the unit, asked at 1 s behind a batch that holds 3 s, was granted at 3.030 s, and the batch that asked at 2 s at 3.033 s; C4: at 1.518 s, when the unit gave up]; 2.3's last row. |
+| 6 | **An owner that publishes without a pause. The lock is held for one batch's transaction: not for a publication, which is many batches of at most 500 pieces or 8 MiB, each a transaction of its own, and not for one statement.** A batch of 478 new texts held it 3.0 s on the sample, nearly all of it the storing of its vectors with their entries of the index, which a `text` space does in P2's batch and today's form at P3; a batch of 465 texts that its owner had, 0.03 s [X M5]. The code bounds a batch's statements one by one (the publication timeout: 5 minutes unless configured, at most an hour) and not the batch. A unit is granted the lock at a request when every batch of its owner in its space that is then in flight ends within 5 s, since none begins behind a waiting unit (5); batches as measured do, by a margin of 1.7. **Where batches in flight outlast 5 s at each request, the unit is passed over pass after pass, for as long as that lasts. SV.R20's promise then says no more than its words: erased by the next pass that is granted the lock; until then unreturned (SV.R17); no time and no number of passes.** | `Database.scala:46`, `:712-719`, `:826-832`; `PublicationRules.scala:21-26`; `PassageStorage.scala:22-23`; `Core.scala:201-202`, `:216-217`; `shared/service-runtime/…/JdbcTransactionEngine.scala:259-265`. The wait is one constant: a longer one is granted behind longer batches and holds the owner's new batches as long (5). What a batch takes on the archive, with several writers and a disk that is synced, is not established (section 12); the building unit's rehearsal times it before the value stands. |
 
 *Why:* correction R2 and the review's first finding: on the first version's protocol two batches that insert in
 key order deadlock around a key that an erasure takes between them [X M5 C3]; choice C2. The pass's own way with
@@ -427,9 +423,10 @@ of `hnsw.max_scan_tuples` is an element (2.4): today up to ten rows of one vecto
 number of its pieces. The work for an entry is its pieces' predicates, bounded by the statement's deadline and the
 second pass's 5 s, no longer by ten rows. *Why:* ruling 9; nothing measured moves a value. What the leg costs [X M2]:
 1.09 to 1.24 times today's time with every session or half of them visible, and 2.7 to 3.1 times with a fiftieth,
-where most pieces that an entry leads to fail the predicate: each costs its reference's and its search row's probes
-first, where today's scan has the row at hand (section 11 names two remedies). What a text with thousands of pieces
-costs: **not yet measured** [M3]. *Fails without it:* `SemanticLegBudgetTest` asserts the production values.
+where most pieces that an entry leads to fail the predicate (P8). What a text with thousands of pieces costs [X M3]:
+the sample's largest (3,137 pieces) as the query, with none of them visible, cost the leg 1.20 and 1.51 times today's
+median of 48 ms (the two rounds), and 1.02 and 1.37 times with all visible; every window was full. *Fails without it:*
+`SemanticLegBudgetTest` asserts the production values.
 
 **SV.R14. Nothing of another space.** For a `text` space U7.R21 reads: no row of another embedding space is
 returned, ranked or counted by a semantic leg, and **a leg through the index compares no vector of another
@@ -454,12 +451,13 @@ the candidates' second ranking and the hybrid's vector ranks (`shared/retrieval-
 whose cast becomes a parameter of `CandidateSql.rerankCtes`; the shared index's callers pass `vector` and their
 statements keep their text), and the Archive's relevance. *Why:* Q439; correction R6 (a finite query vector with
 a component of 100,000 passes today's check and fails the type's cast, [X M5 C12]); choice C7. A cosine distance
-does not depend on the query's length. The sentences of `CONTRACT.md` that change are in section 13.
-*Fails without it:* `SearchIndexContract` and `ArchiveIndexContract`, on the memory model and on PostgreSQL: "a
-query's vector with a component of 100,000, and one whose components are all 1e-30, are answered as the unit
-vector of their direction is: the same hits and scores"; "a query's vector that is not finite or is all zero as
-a 4-byte float is refused `invalid` before any statement" (today's case, on a `text` space); the scores of a
-semantic and of a hybrid page equal the oracle's from the stored vectors; the shared library's suites unchanged.
+is of the two vectors' directions, and scaling keeps the query's: **the scaling changes no answer**; what the rounding
+changes is P2's. The sentences of `CONTRACT.md` that change are in section 13. *Fails without it:*
+`SearchIndexContract` and `ArchiveIndexContract`, on the memory model and on PostgreSQL: "a query's vector with a
+component of 100,000, and one whose components are all 1e-30, are answered as the unit vector of their direction is:
+the same hits and scores" (N21); "a query's vector that is not finite or is all zero as a 4-byte float is refused
+`invalid` before any statement"; the scores of a semantic and of a hybrid page equal the oracle's from the stored
+vectors; the shared library's suites unchanged.
 
 ## 6. Retirement and erasure
 
@@ -510,35 +508,33 @@ remove references of one text at once both commit, neither waiting (lock timeout
 **SV.R19. The erasing unit, and the pass that runs it.** A unit is one READ COMMITTED transaction on
 `Database.maintenance` for one `text` space and one owner:
 
-1. it reads the space's row `FOR SHARE` and ends, touching nothing else, unless the space's tables are present
-   (SV.R30);
-2. it takes the owner's lock exclusively, waiting at most `vectorLockWait` (SV.R29); if the wait runs out the
-   unit has changed nothing and the owner is *passed over* in this pass;
-3. in one statement after that: it takes at most `vectorsPerStatement` = 1,000 queue rows of the space and the
-   owner in the order of their ids; deletes each vector row of the owner whose key is among theirs and to which
-   no row of the space's reference table refers; and deletes the queue rows it took;
-4. it updates no row and deletes nothing else. A unit that fails has changed nothing.
+| | A unit's step |
+|---|---|
+| 1 | It reads the space's row `FOR SHARE` and ends, touching nothing else, unless the space's tables are present (SV.R30). |
+| 2 | It takes the owner's lock exclusively, waiting at most `vectorLockWait` (SV.R29); if the wait runs out the unit has changed nothing and the owner is *passed over* in this pass. |
+| 3 | In one statement after that: it takes at most `vectorsPerStatement` = 1,000 queue rows of the space and the owner in the order of their ids; deletes each vector row of the owner whose key is among theirs and to which no row of the space's reference table refers; and deletes the queue rows it took. |
+| 4 | It updates no row and deletes nothing else. A unit that fails has changed nothing. |
 
-`PostgresMaintenance` reads, for each `text` space, the owners that have queue rows, and runs units for each
-until one takes fewer rows than `vectorsPerStatement` or its owner is passed over: as the first work of
-`deletePurged`, and in `retire` after the three retirements and before the embedding parts
-(`PostgresMaintenance.scala:88-92`). A call that erased or kept a vector, or passed an owner over, logs one line
-of counts: `text vectors erased space=<s> owners=<n> erased=<n> referred=<n> passedOver=<n>`. No port changes:
-what the two steps promise covers it (`StorageMaintenance.scala:71-79`, `:100-108`; SV.R27).
-*Why.* 3: its snapshot is later than the lock, and under the lock no reference of the owner is being written
-(SV.R29, 2), so each key is decided on what is true: erased, or kept because a reference exists; a key whose row
-is gone is only taken off the queue. No row is skipped, so nothing is taken for absent because a lock hid it. A
-reference that goes after the snapshot queues its key again in its own transaction (SV.R18). The foreign key is
-the last guard: a reference written without the lock while a unit erases is refused [X M5 C5], and a unit whose
-snapshot is older than its lock fails on it and erases nothing [X M5 C6]. 2: a pass waits a bounded time for one
-owner, and a batch behind the unit no longer than that (SV.R29, 4). `vectorsPerStatement` is a named constant: a
-unit deletes heap rows of about 1.6 kB and no entry of the vector index, which a vacuum removes [I];
-**not yet measured** [M5-UNIT-WAL], against the 96 MB of WAL that [V E2.R8] allows a statement.
-*Fails without it:* `TextVectorErasureTest`: N4, N5, N13; "a queued key whose vector is gone is taken off the
-queue"; "a pass of 2,500 queued keys of one owner erases them in three units" (a small bound given to the
-constructor, and a case that asserts the production value); "a unit made to fail after its deletions leaves the
-queue and the vectors as they were"; "of two owners' queue rows a unit takes its owner's alone, and an owner
-passed over keeps its rows"; "a unit on a connection of another isolation level is refused `internal`".
+`PostgresMaintenance` reads, for each `text` space, the owners that have queue rows, and runs units for each until one
+takes fewer rows than `vectorsPerStatement` or its owner is passed over: as the first work of `deletePurged`, and in
+`retire` after the three retirements and before the embedding parts (`PostgresMaintenance.scala:88-92`). A call that
+erased or kept a vector, or passed an owner over, logs one line of counts: `text vectors erased space=<s> owners=<n>
+erased=<n> referred=<n> passedOver=<n>`. No port changes: what the two steps promise covers it
+(`StorageMaintenance.scala:71-79`, `:100-108`; SV.R27). *Why.* 3: its snapshot is later than the lock, and under the
+lock no reference of the owner is being written (SV.R29, 2), so each key is decided on what is true: erased, or kept
+because a reference exists; a key whose row is gone is only taken off the queue. No row is skipped, so nothing is
+taken for absent because a lock hid it. A reference that goes after the snapshot queues its key again in its own
+transaction (SV.R18). The foreign key is the last guard: a reference written without the lock while a unit erases is
+refused [X M5 C5], and a unit whose snapshot is older than its lock fails on it and erases nothing [X M5 C6]. 2: a
+pass waits a bounded time for one owner, and a batch behind the unit that time and the unit's statement (SV.R29, 4 and
+5). `vectorsPerStatement` is a named constant: a unit deletes heap rows of 1.6 to 2 kB (M6) and no entry of the vector
+index, which a vacuum removes [I]. A unit of 1,000 queue rows wrote 0.12 MB of WAL where the 997 rows it erased lay
+together, and 11.0 MB where its 831 lay on as many pages, each logged whole after a checkpoint [X M5]: against the 96
+MB that [V E2.R8] allows a statement. *Fails without it:* `TextVectorErasureTest`: N4, N5, N13; "a queued key whose
+vector is gone is taken off the queue"; "a pass of 2,500 queued keys of one owner erases them in three units" (a small
+bound given to the constructor, and a case that asserts the production value); "a unit made to fail after its
+deletions leaves the queue and the vectors as they were"; "of two owners' queue rows a unit takes its owner's alone,
+and an owner passed over keeps its rows"; "a unit on a connection of another isolation level is refused `internal`".
 
 **SV.R20. What is promised of the erasure.** A vector whose last reference a commit removed is erased by **the
 next maintenance pass that reaches its owner's queue rows, is granted the owner's lock, and whose unit
@@ -547,8 +543,8 @@ and then runs a pass, so a pass begins 60 s after the one before it ended, the f
 lasts as long as its steps do (`EpochMaintenance.scala:23`, `:28`). What puts an erasure off, each time by a
 pass: the pass's first step failing (a pass ends at its first step that fails, `:9-15`, and the erasure is the
 first work of the second); the owner's lock not granted within `vectorLockWait` (a batch of the owner that
-outlasts it; or, with two server processes, the other's unit, which holds the lock and may then fail and roll
-back, having erased nothing); the unit failing. The worst ordinary sequence, in words: the commit falls just
+outlasts it, SV.R29, 6; or, with two server processes, the other's unit, which holds the lock and may then fail and
+roll back, having erased nothing); the unit failing. The worst ordinary sequence, in words: the commit falls just
 after a pass has done its last erasure, in `retire`; the vector then waits for the rest of that pass, the 60 s
 of sleep, the next pass's first step and its erasure in `deletePurged`, and one more pass for each of those
 conditions that then holds. *Why:* correction R4 (the review's fourth finding: 60 s is the sleep between passes,
@@ -581,12 +577,10 @@ and neither reads nor writes the queue. Its two applications are apart:
 Then, in the same transaction, under the start lock (`PostgresLifecycle.scala:189`), the start reads the
 configured space's row:
 
-- no row, or a row of the form `text`: it registers the space (SV.R1), creates what SV.R2 names and does not
-  find, and records the tables as present (SV.R30). It does not ask for, and does not create, an index over
-  `ch_search_chunks`: U7.R7's gate (`U7:PostgresLifecycle.scala:176-181`, `:278-279`) is of `piece` spaces.
-  Nothing of this reads a stored vector or a table that holds rows, so no start is refused for it and no
-  operator's build precedes a change to a new space ([U7] 3.5, U7.R28's precondition changes: section 13);
-- a row of the form `piece`: everything as U7 has it, U7.R7 included, and no table of SV.R2.
+| The row | What the start does |
+|---|---|
+| none, or of the form `text` | It registers the space (SV.R1), creates what SV.R2 names and does not find, and records the tables as present (SV.R30). It does not ask for, and does not create, an index over `ch_search_chunks`: U7.R7's gate (`U7:PostgresLifecycle.scala:176-181`, `:278-279`) is of `piece` spaces. Nothing of this reads a stored vector or a table that holds rows, so no start is refused for it and no operator's build precedes a change to a new space ([U7] 3.5, U7.R28's precondition changes: section 13). |
+| of the form `piece` | Everything as U7 has it, U7.R7 included, and no table of SV.R2. |
 
 *Why:* ruling 1 ("created by the start that registers the space"); correction R3 (the review's third finding).
 *Fails without it:* `TextFormStartTest`: N9, N10, N11; "a first application beside an open read of
@@ -705,7 +699,8 @@ cases that hold today's statements must not move to another form unnoticed. *Fai
 SV.R20 promises of it, in its words; the lock of a batch and a unit (SV.R29) and of a first application of the
 migration (SV.R21); the one-way rule with SV.R23's table and the guard that the owner chose; the call that drops a
 left space's tables, what it refuses and the reading that shows them empty (SV.R30); that a return to a `piece` space
-writes 4-byte vectors again; that a change to a `text` space needs no index built before it. The port comments:
+writes 4-byte vectors again; that `ch_sources.owner` cannot be updated, and what a transfer of a session would need
+(SV.R28); that a change to a `text` space needs no index built before it. The port comments:
 `SearchIndex.search` and `ArchiveIndex` (SV.R9, SV.R15, and "nearest pieces" of a `text` space being compared by their
 stored 2-byte vectors); `StorageMaintenance.deletePurged` and `retire` (each: "and the vectors of a `text` space to
 which no reference is left"); `PassageStorage`'s comments on `unserve`. The tools that read or write a vector by SQL
@@ -716,30 +711,28 @@ of their own say which form they are of, and are changed only where a suite runs
 ## 9. Measurements
 
 All on PostgreSQL 18.7 with pgvector 0.8.7 of the repository's shell, on clusters of the unit's own; scripts and
-outputs are under `experiments/` (its `README.md`). M1 is on synthetic rows. M2 to M7 are on the benchmark's
-sample, loaded with the index benchmark's settings (24 GB of shared buffers, every relation read into them;
-`scripts/embedding-benchmark/index_bench.py:43-57`), on 2026-12-06: 1,858,117 pieces of 3,953 sessions and 1,435
-real queries, all of **one owner**; its files hold vectors and no text, so a "text" is a distinct vector
-(1,602,580; the sample has 1,598,610 texts [A]). The stand-ins for `ch_search_chunks` have three columns; the
-reader's visibility is a table of visible sessions that a predicate probes for each piece (all sessions, half, a
-fiftieth). Rules: a timed set starts only at a 1-minute load below 50 and, from 00:53 UTC, on the coordinator's
-word; every comparison of times is two mirrored rounds with the load before and after each set; nothing is
-repeated for a better figure; the scripts print counts, sizes, plans' node names and times, and no row, vector
-or id of the sample.
+outputs are under `experiments/` (its `README.md`). M1 is on synthetic rows. M2 to M7 are on the benchmark's sample,
+loaded with the index benchmark's settings (24 GB of shared buffers, every relation read into them;
+`scripts/embedding-benchmark/index_bench.py:43-57`), on 2026-12-06: 1,858,117 pieces of 3,953 sessions and 1,435 real
+queries, all of **one owner**; its files hold vectors and no text, so a "text" is a distinct vector (1,602,580; the
+sample has 1,598,610 texts [A]). Rules: a timed set starts only at a 1-minute load below 50 and, from 00:53 UTC on, on
+the coordinator's word; a comparison of times is two mirrored rounds with the load before and after each set; nothing
+is repeated for a better figure; the scripts print counts, sizes, plan nodes and times, and nothing of a row.
 
 | | What | Result | 1-minute load |
 |---|---|---|---|
 | M1 | The finding's smallest reproduction (430 synthetic rows of 768 dimensions, 330 of one vector) in today's form and in the form `text`, each asked for 4,000 rows at the shared vector; 20 builds at each of `hnsw.ef_search` 200 and 1,000 (`m1-output.txt`) | Today's form returned the group's 330 rows alone in 31 of 40 builds. **The form `text`, every piece of one owner, returned all 430 in 40 of 40**, by the plan Limit, Nested Loop, Index Scan of the vector index, Sort, Nested Loop. With the 330 pieces of 330 owners, so 330 entries of one value, it returned 330 alone in 30 of 40: what section 11 says is not solved. (The first version's run, 2026-12-05, the key without the owner: 430 in 40 of 40, today's 330 in 36.) | 42.9 before, 37.8 after (01:22); nothing timed |
-| M2 | SV.R10's statement against today's on the sample: plans, windows, times | **Plans:** all 4,018 statements of the form `text`, and its generic plan, are 4a's ordered scan, chosen unasked: Limit, Nested Loop, Index Scan of the texts' index, Sort, Nested Loop (the references by owner and key, the chunk by its id, the predicate's probe). **Windows:** with every session visible (1,435 queries) today's form is short for one query, 330 rows where 1,000 qualify (the finding's query; 414 at the benchmark's build of the index), and the form `text` for none: **that query returns 1,000**. With half the sessions visible (every fifth query, 287) neither is short; with a fiftieth (32,645 visible pieces) today's is short for 6 queries (941 to 998 rows) and the form `text` for 7 (930 to 978), 4 of them the same: the scan's budget, which SV.R12's second pass is for. **Against exact search** (`sample/m2-reference.json`; every session visible): of a query's exact ten nearest pieces (ties counted) a form's ten nearest hold 9.51 on average in today's form and 9.58 in the form `text`; all ten for 1,083 and 1,115 queries; none for 8 and 2. Every miss is the window's (the index's): where a window holds ten, the ten nearest do, in both forms. The two forms' ten nearest are the same pieces for 1,050 queries. **Times** (one client; the execution times of `EXPLAIN ANALYZE`; a set's total for today's form and for `text`, and `text` over today's): all visible 77.2 s and 94.7 s (1.23), mirrored 83.0 s and 90.2 s (1.09); half 25.7 and 28.5 (1.11), mirrored 25.9 and 32.1 (1.24); a fiftieth 105.9 and 326.4 (3.08), mirrored 116.0 and 314.6 (2.71). A statement's median: 54 and 57 ms against 66 and 63; 86 and 86 against 96 and 106; 365 and 401 against 1,137 and 1,095. Buffers read from memory, `text` over today's: 1.17, 1.27, 2.80. | 22 to 29 at the start of each set of round 1 (00:38 to 00:49 UTC), 23 to 42 of round 2 (00:49 to 01:00; its last three sets began after the coordinator's word of 00:52 that a verification loads the host, as sets of a measurement under way); each set's own in `sample/m2.json` |
-| M3 | The text with the most pieces as the query, with none, one and all of its sessions visible | **not yet measured** [M3-ROW] | |
+| M2 | SV.R10's statement against today's on the sample: plans, windows, times | **Plans:** all 4,018 statements of the form `text`, and its generic plan, are 4a's ordered scan, chosen unasked: Limit, Nested Loop, Index Scan of the texts' index, Sort, Nested Loop (the references by owner and key, the chunk by its id, the predicate's probe). **Windows:** with every session visible (1,435 queries) today's form is short for one query, 330 rows where 1,000 qualify (the finding's query; 414 at the benchmark's build of the index), and the form `text` for none: **that query returns 1,000**. With half the sessions visible (every fifth query, 287) neither is short; with a fiftieth (32,645 visible pieces) today's is short for 6 queries (941 to 998 rows) and the form `text` for 7 (930 to 978), 4 of them the same: the scan's budget, which SV.R12's second pass is for. **Against exact search** (`sample/m2-reference.json`; every session visible): of a query's exact ten nearest pieces (ties counted) a form's ten nearest hold 9.51 on average in today's form and 9.58 in the form `text`; all ten for 1,083 and 1,115 queries; none for 8 and 2. Every miss is the window's (the index's): where a window holds ten, the ten nearest do, in both forms. The two forms' ten nearest are the same pieces for 1,050 queries. **Times** (one client; the execution times of `EXPLAIN ANALYZE`; a set's total for today's form and for `text`, and `text` over today's): all visible 77.2 s and 94.7 s (1.23), mirrored 83.0 s and 90.2 s (1.09); half 25.7 and 28.5 (1.11), mirrored 25.9 and 32.1 (1.24); a fiftieth 105.9 and 326.4 (3.08), mirrored 116.0 and 314.6 (2.71). A statement's median: 54 and 57 ms against 66 and 63; 86 and 86 against 96 and 106; 365 and 401 against 1,137 and 1,095. Buffers read from memory, `text` over today's: 1.17, 1.27, 2.80. **An option, not specified** (`forms-option.sql`, `sample/m2-text5.json`; section 11): the reference's index carries its piece's session, so that the predicate is decided before the search row is read. Against today's form, 287 queries a set: a fiftieth visible 100.5 s and 206.5 s (2.06), mirrored 107.5 and 258.1 (2.40); half 27.3 and 32.8 (1.20), mirrored 25.4 and 32.5 (1.28); a statement's median at a fiftieth 714 and 888 ms; buffers 1.77 at a fiftieth and 1.15 at half; the same windows as the form `text`. | 22 to 29 at the start of each set of round 1 (00:38 to 00:49 UTC), 23 to 42 of round 2 (00:49 to 01:00; its last three sets began after the coordinator's word of 00:52 that a verification loads the host, as sets of a measurement under way); each set's own in `sample/m2.json`. The option's sets (02:02 to 02:17 UTC): 39.9, 47.5, 41.4, 31.6 at the start of round 1's, 26.7, 21.6, 20.5, 35.2 of round 2's; the first ended at 63.0, the last at 44.7 |
+| M3 | The text with the most pieces as the query, with none, one and all of its sessions visible | The text is in 3,137 pieces of 987 sessions; the visible pieces are 1,279,944 (none of its own), 1,280,265 (one of its own) and all 1,858,117. **Every window is full, 1,000 rows, in both forms**, by the ordered plans of M2. A statement's median of five runs, today's and `text` (and `text` over today's), round 1 and its mirror: none visible 47.7 and 57.1 ms (1.20), 47.8 and 72.1 (1.51); one visible 50.3 and 58.0 (1.15), 56.9 and 78.1 (1.37); all visible 47.6 and 48.4 (1.02), 47.3 and 64.6 (1.37). Buffers read from memory, today's and `text`: 23,433 and 50,793; 23,430 and 50,794; 19,841 and 37,783. So the entry of a text whose 3,137 pieces all fail the predicate costs about 27,000 buffers (nine a piece) and 9 to 24 ms, once a leg that passes it; where all pass, its pieces are sorted and the first 1,000 are the window. | 44.1 before and 44.2 after: the twelve sets ran in four seconds (01:55:25 to 01:55:29 UTC), after the script had waited a minute at 59.8; each set's in `sample/m3.json` |
 | M4 | Texts of equal index values; texts near one another | No two texts have one index value (the unit vector as 2-byte floats). Through the index, of a text's 64 nearest other texts: in a sample of 18,702 texts (1.17 %), 101 have another within a cosine distance of 1e-4, 187 within 1e-3 and 1,283 within 1e-2; **4 have 32 or more within 1e-3 and 112 within 1e-2**, none within 1e-4. Of the 61 texts in 101 pieces or more, 34 have another within 1e-2 and none has 32 (at most 11). Exactly, by a scan of every text, for the 19 in 321 pieces or more: 14 have another within 1e-2, at most 5. | 32 before, 39 after (01:05 to 01:08); nothing timed |
-| M5 | The write path: what several sessions do (C1 to C12); a writer's batches; erasing units | **Several sessions** (`sample/m5-concurrency.txt`, on scratch tables): C1 a second insertion of an uncommitted key of the same owner waits and inserts nothing, the same text of another owner is inserted at once; C2 two batches of one owner deadlock with keys in opposite orders and both commit with one order; C3 the review's three transactions end `deadlock detected` on the first version's statements, and on SV.R29's lock all commit: the unit, asked at 1 s behind a batch that holds 3 s, is granted at 3.030 s, and a batch that asked at 2 s at 3.033 s, after the unit; C4 a unit that waits 1 s gives up (`55P03`) and the batch behind it goes on; C5 a reference written without the lock while a unit erases is refused by the foreign key; C6, C7 at REPEATABLE READ the unit fails on the foreign key and the batch on a serialization error, at READ COMMITTED both are right; C8 a row trigger and a statement trigger both see a cascade's three rows; C9 a reference's insertion leaves the vector row's version; C10 a column added with a default writes no row; C11 the guarded `DROP NOT NULL` beside an open read: a first application ends `55P03`, a repeated one does not wait; C12 the 2-byte type takes 65,519 (as 65,504) and refuses 65,520. **A writer's batches and the erasing units:** **not yet measured** [M5-TIMED] | 32 before, 33 after the sessions (01:12 to 01:13); nothing timed |
+| M5 | The write path: what several sessions do (C1 to C12); a writer's batches; erasing units | **Several sessions** (`sample/m5-concurrency.txt`, on scratch tables): C1 a second insertion of an uncommitted key of the same owner waits and inserts nothing, the same text of another owner is inserted at once; C2 two batches of one owner deadlock with keys in opposite orders and both commit with one order; C3 the review's three transactions end `deadlock detected` on the first version's statements, and on SV.R29's lock all commit: the unit, asked at 1 s behind a batch that holds 3 s, is granted at 3.030 s, and a batch that asked at 2 s at 3.033 s, after the unit; C4 a unit that waits 1 s gives up (`55P03`) and the batch behind it goes on; C5 a reference written without the lock while a unit erases is refused by the foreign key; C6, C7 at REPEATABLE READ the unit fails on the foreign key and the batch on a serialization error, at READ COMMITTED both are right; C8 a row trigger and a statement trigger both see a cascade's three rows; C9 a reference's insertion leaves the vector row's version; C10 a column added with a default writes no row; C11 the guarded `DROP NOT NULL` beside an open read: a first application ends `55P03`, a repeated one does not wait; C12 the 2-byte type takes 65,519 (as 65,504) and refuses 65,520. **A writer's batches and the erasing units** (one client; full pages in the write-ahead log, just after a checkpoint; no `fsync`; `sample/m5.json`). A batch of 478 or 479 new texts, as SV.R6 writes it and as one insertion into today's stand-in, the order mirrored from batch to batch: 2.97 s against 2.43 s (1.22), 3.04 against 2.50 (1.22), 3.03 against 2.62 (1.16). A batch of 465 texts that the tables hold: 0.034 and 0.033 s against 1.13 and 1.47 s. It stores no vector, so what a batch of new texts takes is the storing of its vectors with their entries of the index. A cascade with its queue rows: 1,435 pieces 18 ms; 930 pieces 13 ms; 1,175 pieces of 980 texts spread over the table 186 ms. Erasing units, each the lock and one statement: 1,000 queue rows with 997 vectors erased on 275 pages, 64 ms and 0.12 MB of WAL; 435 rows, 434 erased, 32 ms; 930 rows whose vectors keep a reference, none erased, 44 ms; of the texts spread over the table 1,000 rows with 831 erased on 831 pages, 75 ms and 11.0 MB of WAL with 1,551 full pages; 175 rows, 149 erased, 21 ms and 1.9 MB. | 32 before, 33 after the sessions (01:12 to 01:13); the timed part 42.2 before, 43.8 after (02:17:40 to 02:18:01), each batch's between 39.5 and 48.7 |
 | M6 | Sizes | The sample, at 768 dimensions: the vector table 3.06 GiB (2,048 bytes a row: with an owner's id of 36 characters four rows fill a page; with one of at most 22 bytes five would, 1.64 kB a row, computed), its primary key 0.14 GiB, its vector index 3.06 GiB (today's, over the rows: 3.08 GiB); the references 0.19 GiB with 0.19 GiB of two indexes: **6.63 GiB**, where today's form holds 7.09 GiB of vectors in each of its two tables and the index. At a prefix of 256 dimensions: 0.94, 0.14 and 1.24 GiB, with the references **2.70 GiB**. Scaled to the archive's 5,937,951 search rows at the sample's share of distinct vectors (computed): **21.2 GiB at 768 dimensions and 8.6 GiB at 256**. The builds (4 workers, 16 GB): today's index over 1,858,117 rows 272 s, the texts' over 1,602,580 rows 300 s | 36 to 54 during the builds (00:15 to 00:26); 41 before, 32 after the sizes |
 | M7 | Score differences of neighbouring hits among the ten nearest, exactly | 12,915 neighbouring pairs among the ten nearest of 1,435 queries (the benchmark's reference; a score is 1 less the cosine distance). 1,794 are of one stored vector (difference 0). Of the 11,121 of two vectors: **median 0.0015**, a tenth below 0.0002, a quarter below 0.0006, three quarters below 0.0036; 88 % are below 0.0069 and 96 % below 0.0145, the median and the greatest of what two vectors of one text can differ by at most [A]. So the bound is larger than the differences between most neighbours; what was observed is smaller: 83 of the 14,350 hits have another stored vector within a cosine distance of 1.2e-4 (which two vectors of one text are; whether a near one is the same text's the script cannot know), their scores from the two differ by a **median of 0.00025** (99th percentile 0.0009), and the other vector would change the order of a hit and its neighbour of another text for 22 hits, in 12 queries | 41 (01:08); nothing timed |
 
-What they do not show: the service's own predicate (the stand-in's is one probe a piece); rows as wide as
-`ch_search_chunks`; an archive three times the sample; more than one owner or client; production's write-ahead
-settings (the cluster ran without `fsync`). The host is shared: a ratio of two sets carries its load.
+What they do not show: the service's own predicate (the stand-in's is one probe of a table of visible sessions
+for each piece); rows as wide as `ch_search_chunks` (the stand-in's have three columns); an archive three times
+the sample; more than one owner or client; production's write-ahead settings (the cluster ran without `fsync`).
+The host is shared: a ratio of two sets carries its load.
 
 ## 10. Tests
 
@@ -791,7 +784,7 @@ a trigger that holds an insertion into a vector table after its first row. The l
 | **A text that many owners hold** | Each owner that has a text has an entry for it, of equal or nearly equal value. Where more owners hold one text than a closed group needs (about 320 rows of one vector, by the finding), Q469's defect returns for that text: with one text of 330 owners the smallest reproduction is short in 30 of 40 builds [X M1]. On the team's database one owner holds everything [M 41]. Not solved. |
 | **Nearly equal vectors of different texts** | A group of 33 or more texts whose vectors are nearest to one another could close in the graph as 321 rows of one vector do today (inferred in the finding; no graph was read). On the sample such groups exist [X M4]: no two texts have one index value, but of 18,702 sampled texts 187 have another text within a cosine distance of 1e-3 and 4 have 32 or more (within 1e-2: 1,283 and 112). Whether one is closed in the graph was not read. What the index misses was measured [X M2]: with every session visible the window lacked at least one of a query's exact ten nearest pieces for 320 of 1,435 queries in the form `text` and for 352 in today's, and all ten for 2 and for 8. Not solved, and not made worse. |
 | **One text's share of a window; the refusal's text** | A text that many visible pieces have fills a window with them, as an exact ranking ranks its equal rows first today; no bound is added. The refusal of a leg that stays short still says "retry later" (`SemanticLeg.scala:27-28`), which is no remedy where a group has closed. |
-| The remedies for a slow lateral | The outline names two (the reader's corpus hashed once a statement in Search's leg; the tie order in the references' index): **not yet measured** [M3-REMEDY]. |
+| The remedies for a slow lateral (P8) | The outline names two (the reader's corpus hashed once a statement in Search's leg; the tie order in the references' index); neither was measured. A third was [X M2]: the reference's index carries its piece's session, so that the stand-in's predicate is decided before the search row is read. With a fiftieth of the sessions visible a leg then took 2.06 and 2.40 times today's, where SV.R10's statement took 3.08 and 2.71; with half, 1.20 and 1.28 (1.11 and 1.24). It takes about a third off the added cost and does not remove it. It is not specified: the service's predicate reads the search row's session, generation, revision, place and profile (`Search.scala:396`, `GenerationRows.scala:60-61`, `IndexProfiles.scala:99`), and a reference that carried them would have to be kept equal to the row and to tell a staged piece, which has no search row, from a served one. |
 | Also not | A comparison of a later call's vector with the one the owner's text has (2.5). The conversion of a `piece` space, which Q439 excludes. Two forms inside one space (P6). The guards G1 and G2 of section 15, each a change of the release before this unit. Moving a session to another owner (SV.R28). The shared index of Haystack and Manure, a later unit by Q469. Chronicle's ClickHouse storage (SV.R24). Any change of a budget, of `SemanticLeg`, or of what a `piece` space does. |
 
 ## 12. Not established
@@ -799,10 +792,11 @@ a trigger that holds an insertion into a vector table after its first row. The l
 | What | Why it is open |
 |---|---|
 | The plan and the times of SV.R10's statement in the service | The sample is a third of the archive's sessions; the stand-in's rows have three columns and its predicate is one probe; every row is of one owner. The repeats' share in the whole archive was not counted. |
-| The length of an owner's id on the team's database | Above 22 bytes a vector row of 768 dimensions takes a quarter of a page, not a fifth (M6). |
+| The length of an owner's id on the team's database | Above 22 bytes a vector row of 768 dimensions takes a quarter of a page, not a fifth (M6). No decision depends on it (P10). |
 | What the embedding service does with an input above its `maxInputTokens` | Chronicle sends at most 2,048 bytes and a prefix and asks for no cut. A service that cut silently would give two texts one vector under two keys. |
 | How many existing cases publish one text with two vectors and assert both distances | SV.R9 changes them; they were not counted. |
-| What a vacuum of a vector table's graph costs; a P2 batch's length in production against `vectorLockWait`; which processes run the maintenance pass, and whether its passes fail | [U7] 6.7 saw minutes for 10,000 dead entries; M5's batch is one client's on an idle table; the team's deployment was not read for the last two. |
+| What a vacuum of a vector table's graph costs; which processes run the maintenance pass, and whether its passes fail | [U7] 6.7 saw minutes for 10,000 dead entries; the team's deployment was not read for the other two. |
+| **How long a batch of new texts holds its owner's lock on the archive** | M5's 3.0 s is one client's, on the sample (a third of the archive's entries), without `fsync`, on a shared host. With several writers and a disk that is synced it was not measured, and it decides whether an erasing unit is granted the lock at each request (SV.R29, 6: the wait is 5 s). The building unit's rehearsal times it. |
 | SV.R23's table; the fairness of SV.R29's lock | The table is read, not run, and of a build that does not exist yet. The lock's fairness is shown on PostgreSQL 18.7 by M5 (C3, C4); its lock manager's source was not read. |
 
 ## 13. The sentences of other documents that this specification changes
@@ -904,26 +898,26 @@ T5 one for each of the trigger and the queue.
 ## 15. Put to the owner
 
 Each point where what a caller, an operator or an owner observes changes. P1, P2 and P4 are decided and are here
-for the record, with what the review made them say; P3, P5 and P6 are open, each with its options and a
-recommendation; P7 is for information. That vectors are of an owner the owner has decided (Q475, section 1).
+for the record, with what the review made them say; P3, P5, P6 and P8 are open, each with its options and a
+recommendation; P9 is of a decision that the owner took before its consequence was known; P7, P10 and P11 are
+for information.
 
 **P1. A whole window, a fixed order among a text's pieces, and one score for an owner's pieces of a text.**
 *Decided by the owner (Q469, Q475).* A semantic search whose window is short today because many pieces share a
 text gets its whole window: the smallest reproduction in 40 of 40 builds [X M1], and the sample's one query of
-1,435 that gets 330 rows today gets 1,000 [X M2]. A leg costs more [X M2]: 1.1 to 1.2 times today's time on the
-stand-in where the reader sees all or half of the sessions, about 3 times where it sees a fiftieth, as under a
-filter. An owner's pieces of one text have one score, from the first vector that a request of that owner stored
-for the text; today each piece has its own request's vector. How often that choice can change the order of two
-hits [X M7]: neighbouring hits among a query's ten nearest differ in score by a median of 0.0015; two stored
-vectors of one text gave scores a median of 0.00025 apart, and the other one would have changed the order of a
-hit and its neighbour for 22 of 14,350 hits, in 12 of 1,435 queries. The same differences are in today's
-rankings, between pieces. Among the pieces of one text every cut and ranking follows the order of exact ties.
+1,435 that gets 330 rows today gets 1,000 [X M2]. An owner's pieces of one text have one score, from the first vector
+that a request of that owner stored for the text; today each piece has its own request's vector. How often that choice
+can change the order of two hits [X M7]: neighbouring hits among a query's ten nearest differ in score by a median of
+0.0015; two stored vectors of one text gave scores a median of 0.00025 apart, and the other one would have changed the
+order of a hit and its neighbour for 22 of 14,350 hits, in 12 of 1,435 queries. The same differences are in today's
+rankings, between pieces. Among the pieces of one text every cut and ranking follows the order of exact ties. What the
+form costs and leaves is P8 to P10.
 
 **P2. Rankings from 2-byte vectors.** *Decided by the owner (Q439).* In a `text` space every ranking is from the
 stored 2-byte vectors and the query's vector as SV.R15 converts it. The benchmark compared exact rankings from
 4-byte and 2-byte storage: the ten nearest differ as a set for 5 of 1,435 queries, by one piece each, and in
-their order for 40 more (`benchmark-index-prefix.md`, section 7); that bounds nothing of the index or of P1's
-choice. Five sentences of `CONTRACT.md` change (`:188`, `:190`, `:192` twice, `:342`; section 13).
+their order for 40 more (`benchmark-index-prefix.md`, section 7). Five sentences of `CONTRACT.md` change (`:188`,
+`:190`, `:192` twice, `:342`; section 13).
 
 **P3. A purged session's last vectors: by the next pass, not at the purge's commit.** *Open.* Today a purge
 removes a session's vectors at its commit, with its rows. In a `text` space a vector belongs to an owner's text,
@@ -962,18 +956,25 @@ the earlier manifest; the sessions that the change had replaced are then embedde
 | What happens | those sessions are written with 4-byte vectors in rows, as that space's other rows are, and have the defect again. Against the letter of Q439's "vectors written from then on are 2-byte", for those rows | new rows of the old space would be `text` rows beside its `piece` rows |
 | What it costs | nothing to build | every leg of that space ranks through two indexes and merges under one limit, every count and every retirement reads both forms, and the old rows keep the defect all the same |
 
-**P7. Not solved** (section 11). A text that more owners hold than a closed group needs, and groups of nearly equal
-vectors of different texts, can still close in the graph: on the sample 4 of 18,702 sampled texts have 32 or more
-other texts within a cosine distance of 1e-3 [X M4], and in both forms the window lacks one of a query's exact ten
-nearest pieces for about a quarter of the queries [X M2]. A text that many visible pieces have fills a window with
-them, as an exact ranking does today. The refusal of a leg that stays short still says "retry later".
+**P7. Not solved** (section 11). Groups of nearly equal vectors of different texts can still close in the graph:
+on the sample 4 of 18,702 sampled texts have 32 or more other texts within a cosine distance of 1e-3 [X M4], and
+in both forms the window lacks one of a query's exact ten nearest pieces for about a quarter of the queries [X
+M2]. A text that many visible pieces have fills a window with them, as an exact ranking does today. The refusal
+of a leg that stays short still says "retry later". P9 has the text of many owners.
+
+| | The consequence | Its figure | What would remove it, and what is asked |
+|---|---|---|---|
+| P8 | **A search that sees a small share of the pieces near its query costs more than today's.** Each piece that fails the reader's predicate costs its reference's and its search row's probes first, where today's scan has the row at hand. A search under a narrow filter is such. | A leg took **2.7 to 3.1 times today's time with a fiftieth of the sessions visible** (a statement's median 1.1 s against 0.4 s, the slowest 2.1 s), 1.09 to 1.24 times with all or half [X M2]. On the stand-in, whose predicate is one probe. | *Open.* The option measured beside it: the reference's index carries what the predicate reads of the piece, so that it is decided before the search row is read. With it a leg took **2.1 to 2.4 times today's time at a fiftieth visible** and 1.20 to 1.28 times at half [X M2]: about a third of the added cost goes, the rest stays. It changes no answer; it is not specified, and in the service it is more than was measured (section 11). (a) The unit as specified, and the remedy decided when the building unit's rehearsal has timed the leg with the service's own predicate on the archive (section 12): recommended. (b) The option specified and built with the unit. |
+| P9 | **One text held by more owners than a closed group needs brings the short scan back for that text.** It is the price of the rule of Q475: each owner that has a text has its own entry, of equal or nearly equal value. | With one text of 330 owners the smallest reproduction returned the group alone in 30 of 40 builds [X M1]; it needs more than about 320 owners with one text (the finding's figure), and the team's database has one owner [M 41]. | The per-space form, one entry for a text whoever owns it, would remove it. Against that form the review found (section 1): a piece ranked by the vector of another owner's request; a purged owner's vector kept while another owner's piece refers to it; two owners' publications of one text waiting for each other. **The owner decided Q475 with this consequence not yet known**; it is put here so that the decision can be confirmed or taken again. |
+| P10 | **The archive's vectors take more than the outline computed.** | 21.2 GiB at 768 dimensions (8.6 GiB at 256) with an owner's id of 36 characters, where a vector row is four to a page; about 19 GiB with an id of at most 22 bytes (computed) [X M6]. The outline had computed 17.5 GiB without the owner in the row. | Nothing is asked. Either figure is about half of what [U7] 8.4 has for 4-byte vectors in both tables with their index (17.0 GiB twice and about 10 GiB). **No decision depends on the id's length, so no reading of it is requested.** |
+| P11 | **A session's owner can no longer be changed in the database** (SV.R28): an update of `ch_sources.owner` is refused by a trigger. No statement of the service makes one today. | none | *The coordinator's ruling.* A transfer of a session between owners would be a unit of its own (SV.R28 says what it needs). |
 
 ## 16. Changes after review
 
 The review of `bee3f6dbf` by a second model family blocked on eight findings; the coordinator took all eight
-(corrections R1 to R8) and the mutation gaps (G). Not disputed and unchanged: the membership and the counts of
-SV.R10 to SV.R14; SV.R16 and SV.R18 (no vector left unqueued for ever, none erased while referred to); the first
-registration in the start's transaction under the start lock.
+(corrections R1 to R8) with the mutation gaps (G), and ruled on this document's choices (section 1). Unchanged
+and not disputed: the membership and the counts of SV.R10 to SV.R14; SV.R16 and SV.R18 (no vector left unqueued
+for ever, none erased while referred to); the first registration under the start lock.
 
 | Finding | What changed | Where |
 |---|---|---|
@@ -987,9 +988,12 @@ registration in the start's transaction under the start lock.
 | 8. After a left space's tables were dropped the registry still named it and a maintenance unit could fail | The drop is a function that tests, drops and records; a unit and a returning start meet it on the space's row; the review's cheaper guard is G2 | SV.R30 (new), SV.R19 (step 1), SV.R21; C8; N20; E14, L7, L8 |
 | G. Mutation gaps | S1's fixture plants a wrong-profile row with a valid reference; W5's case has two vectors in one batch; the old E5 is E6, by a barrier between the snapshot and the lock; N11 is of the migration's DDL | sections 10.1, 14 |
 
-The requirement numbers of the first version are kept; SV.R28 (after SV.R5), SV.R29 (before SV.R6) and SV.R30 (after
-SV.R23) are new. The negative cases are N1 to N21; the mutations E1 to E14, T1 to T5, R1 to R3, W1 to W11, S1 to S9,
-L1 to L8 and D1 to D3. What the measurements changed: choice C4's reason (C8: a statement trigger sees a cascade's
-rows too); READ COMMITTED as a condition of SV.R6 and SV.R19 (C6, C7); SV.R13 and P1 state the leg's cost at a small
-visible share, and section 11 its remedies (M2); section 11 and P7 say what the index still misses (M2, M4); P1 has
-M7's figures; section 13's sizes are M6's, with a vector row of 768 dimensions at four to a page.
+The first version's requirement numbers are kept; SV.R28, SV.R29 and SV.R30 are new. The negative cases are N1 to N21;
+the mutations E1 to E14, T1 to T5, R1 to R3, W1 to W11, S1 to S9, L1 to L8 and D1 to D3. What the measurements
+changed: choice C4's reason (C8: a statement trigger sees a cascade's rows too); READ COMMITTED as a condition of
+SV.R6 and SV.R19 (C6, C7); SV.R13 and P8 state the leg's cost at a small visible share, and section 11 its remedies
+with the one that was measured (M2); section 11 and P7 say what the index still misses (M2, M4); P1 has M7's
+figures; section 13's sizes are M6's, with a vector row of 768 dimensions at four to a page; SV.R29's rows 5 and 6
+and section 12 have what a batch and a unit took (M5: a batch of new texts holds the lock 3.0 s, because the
+index's insertions are in it); M3 moved nothing. At the close the coordinator ruled on the choices (section 1) and
+had P8 to P11 put to the owner.

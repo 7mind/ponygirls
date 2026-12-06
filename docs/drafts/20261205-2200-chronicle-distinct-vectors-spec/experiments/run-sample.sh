@@ -6,10 +6,11 @@
 # The cluster in SV0_DIR is removed and made again with the settings the index benchmark used (unit B2,
 # scripts/embedding-benchmark/index_bench.py:43-57), so that today's form here is that report's `ann768`. Two index
 # builds over 768 dimensions and one over 256, each with four workers beside its leader; then one client. A build and
-# every timed set start only at a 1-minute load below 50: this script and measure.py look every minute for at most 30
-# minutes; a set that could not start is recorded as not measured. Before M5 one checkpoint writes the cluster's
-# changed pages (all of it, about 18 GiB for the sample), so that M5's write-ahead log holds the full pages a
-# production server writes at a page's first change after a checkpoint.
+# every timed set start only at a 1-minute load below 50: this script looks every minute for at most 30 minutes and
+# measure.py for at most 90; a set that could not start is recorded as not measured. Before M5 one checkpoint writes
+# the cluster's changed pages, so that M5's write-ahead log holds the full pages a production server writes at a
+# page's first change after a checkpoint. (On 2026-12-06 those pages, 11.9 GiB, had been written by a checkpoint
+# that dropping M1's scratch database forced; README.md says how the run went.)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 index=${1:?the directory of the prepared set}; out=${2:?output directory}

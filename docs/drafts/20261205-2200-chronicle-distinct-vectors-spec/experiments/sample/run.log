@@ -49,3 +49,9 @@ Time: 95.338 ms
 # 2026-12-06T01:13:10Z the steps that time nothing are done; M3 and M5's write path wait for the coordinator's word; load 32.82 36.45 35.17
 # 2026-12-06T01:14:03Z m2r again, with the windows' counts (by hand; counts, one process); load 65.03 43.79 37.70
 # 2026-12-06T01:17:32Z the option's table tp5 (forms-option.sql; one process); load 44.90 43.08 38.44
+# 2026-12-06T01:54:24Z after the coordinator's word: m3 (by hand); load 59.80 56.16 60.50
+# 2026-12-06T01:55:29Z the option of forms-option.sql against today's form, half and a fiftieth of the sessions visible (measure.py m2 --new-form text5 --thin 5 --shares half,fiftieth); load 44.16 52.30 58.88
+# 2026-12-06T02:17:38Z checkpoint (writes every changed page of the cluster once), with full pages in the write-ahead log from here on, as a production server has; load 44.69 36.67 42.53
+# 2026-12-06T02:17:40Z the checkpoint has ended; m5, the write path; load 42.15 36.28 42.37
+# 2026-12-06T02:18:01Z the timed steps are done; load 43.78 37.10 42.52
+# note, written afterwards from the server's log (not a step of a script): the checkpoint that wrote the cluster's changed pages was not the one above. Dropping M1's scratch database at 01:22:45Z forced a checkpoint that wrote 1559053 buffers (11.9 GiB) in 9.5 s (load 37.8 at 01:22:44Z, M1's reading); one more at 01:24:22Z wrote 3 buffers; the checkpoint of 02:17:40Z wrote 138 buffers in 0.04 s. From 02:17:38Z full_page_writes was on, so M5's write-ahead log has a full page for each page first changed after 02:17:40Z.

@@ -19,8 +19,8 @@ The form `text` is keyed by the owner and the text's key (the owner's answer Q47
 every figure is of one owner's vectors.
 
 Timed sets are mirrored: a round runs today's form and then the form `text`, the next the other way round. A timed
-set starts only when the 1-minute load is below 50: the script looks every minute, for at most 30 minutes, and
-records a set that could not start as not measured. Each set records the clock and the first three figures of
+set starts only when the 1-minute load is below 50: the script looks every minute, for at most 90 minutes, and
+records a set that could not start as not measured; after one such wait no later set waits. Each set records the clock and the first three figures of
 /proc/loadavg before and after it. Nothing is run twice for a better figure: what a set gave is what OUT holds.
 """
 import argparse
@@ -41,7 +41,8 @@ FORMS = ("today", "text")
 ALL_FORMS = ("today", "text", "text4b", "text5")
 SHARES = ("all", "half", "fiftieth")
 LOAD_LIMIT = 50.0
-LOAD_LOOKS = 30
+LOAD_LOOKS = 90
+GAVE_UP = None  # a file of OUT: once a set could not start in LOAD_LOOKS minutes, no later set waits (main sets the path)
 LOAD_LOOK_SECONDS = 60
 OWNER = "00000000-0000-4000-8000-000000000001"
 LOCK = "text-vectors:sample:" + OWNER
@@ -57,12 +58,19 @@ def load():
 
 
 def admitted():
-    """Waits for a 1-minute load below the limit: a look a minute, at most 30. False: the set is not measured."""
+    """Waits for a 1-minute load below the limit: a look a minute, at most LOAD_LOOKS. False: the set is not measured,
+    and after one such wait ran out no later set waits (the coordinator's rule: if nothing can start for ninety
+    minutes, stop waiting)."""
+    if GAVE_UP and os.path.exists(GAVE_UP):
+        return False
     for look in range(LOAD_LOOKS + 1):
         if load()[0] < LOAD_LIMIT:
             return True
         if look < LOAD_LOOKS:
             time.sleep(LOAD_LOOK_SECONDS)
+    if GAVE_UP:
+        with open(GAVE_UP, "w") as handle:
+            handle.write("%s: the 1-minute load stayed at %s or above for %d minutes\n" % (clock(), LOAD_LIMIT, LOAD_LOOKS))
     return False
 
 
@@ -188,7 +196,7 @@ def timed_set(database, form, share, operands, extra):
     for tag, operand in operands:
         script.append("\\echo @@ %s\nEXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) %s;\n" % (tag, statement(form, operand, share)))
     if not admitted():
-        return {"form": form, "share": share, "not_measured": "the 1-minute load stayed at %s or above for %d minutes" % (LOAD_LIMIT, LOAD_LOOKS), "at": clock(), "load": load()}
+        return {"form": form, "share": share, "not_measured": "the 1-minute load stayed at %s or above (a look a minute, at most %d)" % (LOAD_LIMIT, LOAD_LOOKS), "at": clock(), "load": load()}
     before, started = load(), clock()
     blocks = marked(psql(database, "".join(script)))
     figures = {tag: explained(blocks[tag], form) for tag, _ in operands}
@@ -563,6 +571,8 @@ def main():
     parser.add_argument("--thin", type=int, default=1, help="m2: under the shares 'half' and 'fiftieth' every N-th query only")
     parser.add_argument("--shares", default=",".join(SHARES), help="m2: the shares of visible sessions to measure, of all,half,fiftieth")
     arguments = parser.parse_args()
+    global GAVE_UP
+    GAVE_UP = os.path.join(arguments.out, "gave-up")
     print("# %s %s on %s; load %s" % (clock(), arguments.measurement, arguments.database, " ".join(str(value) for value in load())))
     if arguments.measurement == "m2":
         m2(arguments.database, arguments.out, arguments.queries, arguments.force_index, ("today", arguments.new_form), arguments.thin, tuple(arguments.shares.split(",")))
