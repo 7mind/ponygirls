@@ -89,25 +89,102 @@ test('only titles and claims of latest revisions are sent to the service, and th
   assert.deepEqual(service.queries, service.requests.filter(kind => kind === 'query').map(() => 'reboot web daemon'));
 });
 
-test('a text that the journal no longer has as latest when the engine asks for it is not sent; the next call indexes and embeds what replaced it', async t => {
+test('no step begins while the index holds what the journal has moved on from; the next call indexes and embeds what replaced it', async t => {
   const { journal, service, tool } = fixture(t);
   const { latency } = subjects(journal);
   const REPLACED = ['Latency of the queue', 'Latency fell when the index was rebuilt', 'A greater batch brought the latency down'];
-  // The journal moves on after the call has brought the index up to date and before the engine asks for the texts.
+  // The journal moves on after the call has brought the index up to date, while the manifest is asked for.
   service.during = kind => {
     if (kind !== 'current') return;
     service.during = () => {};
-    // Each new text is as long as the one at its place: only its digest tells the engine's question apart.
     journal.revise('session-b', latency, REPLACED[0], REPLACED.slice(1));
   };
   const first = await tool.details(hybrid('reboot web daemon', {}));
-  assert.ok(service.documentTexts.length > 0);
-  assert.ok(service.documentTexts.every(text => !text.includes('atency')), 'nothing of the episode that moved on: not what the index held, not what replaced it');
-  assert.equal(first.pending, 3, 'the three texts of the revision that the index still held');
-  assert.ok(!first.hits.some(hit => hit.episodeId === latency.episodeId));
+  assert.deepEqual([service.requests, service.documentTexts], [['current', 'query'], []], 'no text was sent');
+  assert.deepEqual([first.pending, first.unindexed, first.hits], [9, 1, []]);
   const second = await tool.details(hybrid('reboot web daemon', {}));
   assert.deepEqual([second.pending, second.unindexed], [0, 0]);
   assert.deepEqual(service.documentTexts.filter(text => text.includes('atency')).sort(), [...REPLACED].sort());
+});
+
+test('a text is not sent once the journal has moved on from it, also where the engine has it at hand from the request before', async t => {
+  const { journal, service, tool } = fixture(t);
+  const first = journal.begin('session-a', 'Old gateway', ['Restarted at noon']);
+  const other = journalIn(t, journal.directory, PROJECT);
+  const title = `title ${first.episodeId}`;
+  const given = [];
+  // One text a request: the engine asks for the claim and the title, sends the claim, and keeps the title for its next
+  // request. Another session commits the second revision while the first request is out.
+  service.perRequest = 1;
+  service.during = kind => {
+    if (kind !== 'documents') return;
+    service.during = () => {};
+    given.push(tool.hybrid.text(title, '1:1'), tool.hybrid.text(title, '1:2'));
+    other.revise('session-b', first, 'New gateway', ['Restarted at noon']);
+    given.push(tool.hybrid.text(title, '1:1'), tool.hybrid.text(title, '1:2'));
+  };
+  const answer = await tool.details(hybrid('gateway', {}));
+  assert.deepEqual(given, ['Old gateway', null, null, 'New gateway'], 'a text is given by its key and digest while the journal has it as latest');
+  assert.deepEqual(service.documentRequests, [['Restarted at noon']], 'no request for the title that was superseded');
+  assert.deepEqual([answer.hits, answer.unindexed], [[], 1], 'and nothing of the revision before is shown');
+  await settled(tool, 'gateway');
+  assert.deepEqual([...service.documentTexts].sort(), ['New gateway', 'Restarted at noon', 'Restarted at noon'], 'the texts of the second revision, and never the title before');
+});
+
+test('what was committed while a call ran took no part, and the answer says so also where no hit of its page was dropped', async t => {
+  const { journal, service, tool } = fixture(t);
+  const { gateway, disk } = subjects(journal);
+  const whole = await settled(tool, 'reboot web daemon');
+  const other = journalIn(t, journal.directory, PROJECT);
+  // A new episode is committed while the query is out.
+  service.during = kind => { if (kind === 'query') { service.during = () => {}; other.begin('session-c', 'Proxy', ['Gateway traffic now goes through the proxy']); } };
+  const appended = await tool.details(hybrid('reboot web daemon', {}));
+  assert.deepEqual([names(appended), appended.pending, appended.unindexed], [names(whole), 0, 1]);
+  await settled(tool, 'reboot web daemon');
+  // An episode is revised while the query is out, and none of its passages is on the page.
+  service.during = kind => { if (kind === 'query') { service.during = () => {}; other.revise('session-c', disk, 'Disk pressure, resolved', ['The disk was replaced']); } };
+  const revised = await tool.details(hybrid('reboot web daemon', { limit: 1 }));
+  assert.deepEqual([names(revised), revised.pending, revised.unindexed], [[`${gateway.episodeId} 1`], 0, 1]);
+});
+
+test('a session that read an earlier revision does not put it back into the index: a ranked passage is of the revision that is shown', async t => {
+  const { journal, service, tool } = fixture(t);
+  const first = journal.begin('session-a', 'Gateway', [`${'filler '.repeat(310)}needle`]);
+  // A second session has read the first revision and not yet indexed it; then the second revision is committed.
+  const behind = watchedPorts(manualClock()), third = watchedPorts(manualClock());
+  const toolBehind = toolOn(t, journal, behind.ports), toolThird = toolOn(t, journal, third.ports);
+  const readBehind = journal.store.latest();
+  journal.revise('session-a', first, 'Gateway', ['all clear']);
+  // While this session's query is out, the second one goes on with what it read, and a third one searches.
+  service.during = kind => {
+    if (kind !== 'query') return;
+    service.during = () => {};
+    const found = toolBehind.search.find(readBehind, 'words', 'needle', 0, 5);
+    assert.deepEqual([found.total, found.unindexed, behind.calls.put], [1, 1, undefined], 'it answers from the journal as it read it, and writes nothing');
+    assert.equal(toolThird.search.find(journal.store.latest(), 'words', 'clear', 0, 5).unindexed, 0);
+  };
+  const answer = await tool.details(hybrid('needle', {}));
+  assert.deepEqual(answer.hits.map(hit => [hit.matched, hit.revision, hit.excerpt]).sort(), [['claim', 2, 'all clear'], ['title', 2, undefined]]);
+  assert.deepEqual([answer.pending, answer.unindexed], [0, 0]);
+});
+
+test('a request for the journal\'s texts that the service fails refuses the mode with the reason, until the engine has asked again', async t => {
+  const { journal, clock, service, tool } = fixture(t);
+  const episode = journal.begin('session-a', 'Gateway', ['gateway restarted']);
+  const REFUSAL = "find refused: the embedding service failed a request for the journal's texts (status); the engine asks it again after its wait";
+  service.fail('documents', { kind: 'status', status: 503 }, 1);
+  assert.equal(await refusal(tool, hybrid('gateway', {})), `${JOURNAL_INTERPRETATION}\n${REFUSAL}`);
+  assert.deepEqual(service.requests, ['current', 'documents'], 'no ranking by words alone: the query is not even sent');
+  assert.equal(tool.status().split(REFUSAL).length - 1, 1, 'the status names the reason once');
+  // The engine's wait decides when the texts are asked for again.
+  assert.equal(await refusal(tool, hybrid('gateway', {})), `${JOURNAL_INTERPRETATION}\n${REFUSAL}`);
+  assert.deepEqual(service.requests, ['current', 'documents']);
+  assert.equal((await tool.details({ action: 'find', query: 'gateway' })).total, 2);
+  assert.equal((await tool.details({ action: 'read', episodeId: episode.episodeId })).claims, 1);
+  clock.time += 2_000;
+  const answer = await tool.details(hybrid('gateway', {}));
+  assert.deepEqual([answer.pending, answer.unindexed, answer.hits.length], [0, 0, 2]);
+  assert.match(tool.status(), / Search by meaning: the last find was ranked with 0 passages pending and 0 episodes unindexed\.$/);
 });
 
 test('a call ends at its budget, with what is left counted in pending; a step makes at most one request', async t => {
@@ -135,23 +212,19 @@ test('a call ends at its budget, with what is left counted in pending; a step ma
 });
 
 test('pending and unindexed say what took no part: a new revision, an episode the index does not hold, a hit under which the journal moved on', async t => {
-  const { journal, clock, service, tool } = fixture(t);
+  const { journal, service, tool } = fixture(t);
   const { gateway, disk } = subjects(journal);
   assert.equal((await settled(tool, 'reboot web daemon')).pending, 0);
 
-  // Another session commits a revision; the service fails the request for its texts: they are pending, by their number.
+  // Another session commits a revision of 21 texts; the one request that the budget of the next call allows embeds 16.
   const other = journalIn(t, journal.directory, PROJECT);
-  const revised = other.revise('session-c', disk, 'Disk pressure, resolved', ['The disk was replaced by a larger one']);
-  service.fail('documents', TRANSPORT, 1);
+  const claims = Array.from({ length: 20 }, (_, at) => `The disk was replaced by a larger one, step ${at}`);
+  const revised = other.revise('session-c', disk, 'Disk pressure, resolved', claims);
+  service.takes = HYBRID_BUDGET_MILLISECONDS;
   const behind = await tool.details(hybrid('larger disk', {}));
-  assert.deepEqual([behind.pending, behind.unindexed], [2, 0], 'the new title and the new claim');
-  assert.ok(names(behind).includes(`${disk.episodeId} 1`), 'ranked by its words meanwhile');
-  assert.ok(!behind.hits.some(hit => hit.episodeId === disk.episodeId && hit.revision !== revised.revision), 'nothing of the revision before');
-  // The engine asks again after its wait, not before.
-  const requests = service.requests.length;
-  assert.equal((await tool.details(hybrid('larger disk', {}))).pending, 2);
-  assert.deepEqual(service.requests.slice(requests), ['query'], 'no request for texts while the engine waits');
-  clock.time += 2_000;
+  assert.deepEqual([behind.pending, behind.unindexed], [1 + claims.length - CHUNKS_PER_REQUEST, 0], 'the texts of the new revision that were not embedded yet');
+  assert.ok(behind.hits.length > 0 && behind.hits.every(hit => hit.episodeId === disk.episodeId && hit.revision === revised.revision), 'the new revision is ranked, and nothing of the one before');
+  service.takes = 0;
   assert.equal((await tool.details(hybrid('larger disk', {}))).pending, 0);
 
   // The journal moves on while the query is out: the ranked passages of that episode are dropped, and counted.
@@ -162,7 +235,8 @@ test('pending and unindexed say what took no part: a new revision, an episode th
   };
   const moved = await tool.details(hybrid('reboot web daemon', {}));
   assert.ok(!moved.hits.some(hit => hit.episodeId === gateway.episodeId), 'no hit of an episode whose latest revision is another now');
-  assert.deepEqual([moved.pending, moved.hits.length], [3, 5], 'the title and the two claims that were ranked');
+  assert.ok(moved.pending >= 1, 'the claim that was ranked first, at the least');
+  assert.deepEqual([moved.pending, moved.unindexed], [10 - moved.hits.length, 1], 'what was dropped of the page, and the episode whose latest revision took no part');
   const next = await settled(tool, 'planned restart');
   assert.deepEqual(next.hits.filter(hit => hit.episodeId === gateway.episodeId).map(hit => hit.revision), [3, 3]);
 });
@@ -190,12 +264,19 @@ test('the engine\'s refusals of a question are refusals of the call, and the mod
   assert.equal(await refusal(tool, hybrid('restart', { limit: 21 })), 'limit must be a whole number from 1 to 20');
   assert.equal(await refusal(tool, { action: 'find', mode: 'semantic', query: 'restart' }), 'find mode must be one of: words, literal, hybrid');
   assert.equal((await tool.details(hybrid('restart', {}))).pending, 0);
-  assert.match(tool.status(), / Search by meaning: the last find was ranked with 0 passages pending\.$/);
+  assert.match(tool.status(), / Search by meaning: the last find was ranked with 0 passages pending and 0 episodes unindexed\.$/);
 });
 
 test('a journal without an episode is answered without the engine', async t => {
   const { service, index, semantic, tool } = fixture(t);
   assert.deepEqual(await tool.details(hybrid('anything', {})), { mode: 'hybrid', pending: 0, unindexed: 0, hits: [], nextOffset: null });
+  // What the engine refuses of a query and of a page is refused here too.
+  const REFUSED = `${JOURNAL_INTERPRETATION}\nfind refused: semantic search refused: `;
+  assert.equal(await refusal(tool, hybrid('... !', {})), `${REFUSED}the word search refuses the query (no-word)`);
+  assert.equal(await refusal(tool, hybrid('  ', {})), `${REFUSED}the query is blank`);
+  assert.equal(await refusal(tool, hybrid('gateway', { offset: 1 })), `${REFUSED}the offset 1 is beyond the 0 ranked chunks`);
+  assert.equal(await refusal(tool, hybrid('gateway', { offset: 90, limit: 20 })), `${REFUSED}a page of 20 from 90 does not lie within the best 100 of a leg`);
+  assert.equal(await refusal(tool, hybrid('a'.repeat(1025), {})), `${REFUSED}the query has 1025 UTF-16 units, above the limit of 1024`);
   assert.deepEqual([index.openings, semantic.openings, service.requests], [[], 0, []]);
   assert.match(tool.status(), / Search by meaning: not used in this session\.$/);
 });
@@ -301,6 +382,25 @@ test('a request that is out when the session ends is aborted; what it answers af
     assert.equal(semantic.calls.close, 1, 'the engine\'s half is closed');
     assert.equal(contentsOf(journal), contents);
     assert.ok(service.documentTexts.length - sent <= CHUNKS_PER_REQUEST);
+  }
+  // A service that does not heed the abort and fails its request afterwards: the rejection comes after the end.
+  {
+    const { journal, service, tool } = fixture(t);
+    subjects(journal);
+    service.ignoresAbort = true;
+    service.fail('current', TRANSPORT, 1);
+    service.wait();
+    let outcome = null;
+    tool.call(hybrid('reboot web daemon', {})).then(() => { outcome = 'answered'; }, error => { outcome = error.message; });
+    await new Promise(resolve => setImmediate(resolve));
+    tool.hybrid.close();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(outcome, null, 'the request is still out');
+    service.answer();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(outcome, `${JOURNAL_INTERPRETATION}\nfind refused: the call was cancelled, or its session ended`);
+    assert.deepEqual(service.requests, ['current'], 'what came back is not used: nothing is asked again and no failure is kept');
+    assert.match(tool.status(), / Search by meaning: not used in this session\.$/);
   }
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(unhandled, []);

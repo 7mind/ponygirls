@@ -1,8 +1,8 @@
 import {
-  SemanticRefusal, embeddingService, nodeEmbeddingDependencies, nodeSearchSettingsDependencies, openSemanticSearch, readSearchSettings,
+  LEG_WINDOW, MAX_QUERY_UNITS, SearchRefusal, SemanticRefusal, embeddingService, nodeEmbeddingDependencies, nodeSearchSettingsDependencies, openSemanticSearch, readSearchSettings,
   type EmbeddingService, type RankedPage, type SearchIndex, type SemanticParts, type SemanticSearch, type TextSource,
 } from '@ponygirls/pi-search';
-import { heldRevisions, placeOf, revisionDigest, searchedTexts, type JournalSearch, type SearchedText } from './journal-search.ts';
+import { askedForms, heldRevisions, holdsSuperseded, placeOf, revisionDigest, searchedTexts, type JournalSearch, type SearchedText } from './journal-search.ts';
 import type { Revision } from './model.ts';
 import type { JournalReader } from './store.ts';
 
@@ -41,7 +41,7 @@ export interface RankedFound {
   readonly passages: readonly RankedPassage[];
   /** The passages that could not take part by meaning, and the ranked ones that were dropped because the journal moved on under them. */
   readonly pending: number;
-  /** The episodes that took no part because the index did not hold their latest revision. */
+  /** The episodes, of the journal as it is when the call ends, whose latest revision took no part: the index did not hold it when the engine was asked. */
   readonly unindexed: number;
   readonly nextOffset: number | null;
 }
@@ -52,6 +52,27 @@ type MeaningState =
   | { readonly kind: 'failed'; readonly reason: string };
 
 const CANCELLED = 'find refused: the call was cancelled, or its session ended';
+const BLANK = /^\p{White_Space}*$/u;
+
+/** A refusal of a call that leaves the mode in use. */
+class HybridRefusal extends Error {}
+
+/**
+ * The answer over a journal without an episode, for which no index and no engine is opened: an empty first page, and
+ * the engine's refusals of a query and of a page, in the engine's order.
+ */
+function emptyPage(query: string, offset: number, limit: number): RankedFound {
+  if (query.length > MAX_QUERY_UNITS) throw new SemanticRefusal({ kind: 'query-too-long', units: query.length, limit: MAX_QUERY_UNITS });
+  if (BLANK.test(query)) throw new SemanticRefusal({ kind: 'blank-query' });
+  if (offset + limit > LEG_WINDOW) throw new SemanticRefusal({ kind: 'beyond-window', offset, limit, window: LEG_WINDOW });
+  try { askedForms(query); }
+  catch (error) {
+    if (!(error instanceof SearchRefusal)) throw error;
+    throw new SemanticRefusal({ kind: 'words-refused', refusal: error.reason });
+  }
+  if (offset > 0) throw new SemanticRefusal({ kind: 'offset-beyond-ranked', offset, ranked: 0 });
+  return { passages: [], pending: 0, unindexed: 0, nextOffset: null };
+}
 
 /** A turn of the event loop: between two steps the session does what waits for it. */
 function sessionTurn(): Promise<void> {
@@ -124,24 +145,38 @@ export class JournalHybrid implements TextSource {
     if (signal.aborted) throw new Error(CANCELLED);
     if (this.state.kind === 'failed') throw new Error(`find refused: mode hybrid failed in this session (${this.state.reason}); words and literal answer`);
     const latest = journal.latest();
-    if (latest.length === 0) return { passages: [], pending: 0, unindexed: 0, nextOffset: null };
+    if (latest.length === 0) {
+      try { return emptyPage(query, offset, limit); }
+      catch (error) { throw this.refusalOf(error); }
+    }
     const asked = this.search.ask(latest, index => index);
     if (asked === null) throw new Error(`find refused: mode hybrid needs the search index, which failed in this session (${this.search.failure()}); words and literal answer`);
     const index = asked.answer;
     this.journal = journal;
     try {
       const semantic = this.opened(index);
-      await this.stepped(semantic, signal);
+      if (await this.stepped(semantic, journal, index, signal)) {
+        // The engine waits after a request that failed. Before a manifest is adopted its own refusal of the question
+        // names the failure; after that, a ranking would be one by words because the service failed.
+        const { adopted, lastFailure } = semantic.status();
+        if (adopted !== null && lastFailure !== null) {
+          throw new HybridRefusal(`find refused: the embedding service failed a request for the journal's texts (${lastFailure.kind}); the engine asks it again after its wait`);
+        }
+      }
       // The steps took time: what the index holds is read again, just before the question.
       const held = heldRevisions(index, latest);
       const texts = new Map(latest.filter(revision => held.has(revision)).flatMap(searchedTexts).map(text => [text.key, text]));
       const page = await semantic.hybrid(query, { kind: 'keys', keys: new Set(texts.keys()) }, { limit, offset }, signal);
       if (signal.aborted) throw new Error(CANCELLED);
-      const passages = this.passagesOf(index, page, texts, journal.latest());
+      // The journal as it is now says what took no part: a revision that was committed while the call ran.
+      const latestNow = journal.latest();
+      const passages = this.passagesOf(index, page, texts, latestNow);
       const pending = page.pending + page.hits.length - passages.length;
-      this.state = { kind: 'open', index, semantic, last: `the last find was ranked with ${pending} passages pending` };
+      const ranked = new Map([...held].map(revision => [revision.episodeId, revision.revision]));
+      const unindexed = latestNow.filter(revision => ranked.get(revision.episodeId) !== revision.revision).length;
+      this.state = { kind: 'open', index, semantic, last: `the last find was ranked with ${pending} passages pending and ${unindexed} episodes unindexed` };
       const next = offset + page.hits.length;
-      return { passages, pending, unindexed: latest.length - held.size, nextOffset: next < page.ranked ? next : null };
+      return { passages, pending, unindexed, nextOffset: next < page.ranked ? next : null };
     } catch (error) {
       if (signal.aborted) throw new Error(CANCELLED);
       throw this.refusalOf(error);
@@ -159,18 +194,23 @@ export class JournalHybrid implements TextSource {
   }
 
   /**
-   * Steps until the engine has nothing left to embed, or waits after a failed request, or the budget of the call
-   * ends. A step that is running when the budget ends is waited for: its request is bounded by the deadline of the
-   * service's configuration.
+   * Steps until the engine has nothing left to embed, or waits after a failed request (the answer is true then), or
+   * the budget of the call ends. A step that is running when the budget ends is waited for: its request is bounded
+   * by the deadline of the service's configuration.
+   *
+   * No step begins while the index holds a document of a revision that the journal, read just before, no longer has
+   * as latest. The engine keeps the text it was given last and asks for it once; so it embeds only what was latest
+   * when its request began, and what the journal moved on from waits for the next bringing up to date.
    */
-  private async stepped(semantic: SemanticSearch, signal: AbortSignal): Promise<void> {
+  private async stepped(semantic: SemanticSearch, journal: JournalReader, index: SearchIndex, signal: AbortSignal): Promise<boolean> {
     const started = this.now();
     for (;;) {
       const left = HYBRID_BUDGET_MILLISECONDS - (this.now() - started);
-      if (left <= 0) return;
+      if (left <= 0 || holdsSuperseded(index, journal.latest())) return false;
       const report = await semantic.step({ vectors: STEP_GRAPH_VECTORS, milliseconds: Math.min(STEP_WORK_MILLISECONDS, left) }, signal);
       if (report.cancelled || signal.aborted) throw new Error(CANCELLED);
-      if (!report.more || report.nextAttemptAt !== null) return;
+      if (report.nextAttemptAt !== null) return true;
+      if (!report.more) return false;
       await sessionTurn();
       if (signal.aborted) throw new Error(CANCELLED);
     }
@@ -193,9 +233,10 @@ export class JournalHybrid implements TextSource {
 
   /** What a call is refused with for what the semantic half threw. A refusal of the engine leaves the mode as it is, but for a hold; anything else ends it for the session. */
   private refusalOf(error: unknown): Error {
-    if (error instanceof SemanticRefusal && error.reason.kind !== 'held') {
-      if (this.state.kind === 'open') this.state = { ...this.state, last: `the last find was refused (${error.message})` };
-      return new Error(`find refused: ${error.message}`);
+    if (error instanceof HybridRefusal || (error instanceof SemanticRefusal && error.reason.kind !== 'held')) {
+      const refusal = error instanceof HybridRefusal ? error.message : `find refused: ${error.message}`;
+      if (this.state.kind === 'open') this.state = { ...this.state, last: `the last find was refused (${refusal})` };
+      return new Error(refusal);
     }
     const reason = error instanceof Error ? error.message : String(error);
     if (this.state.kind === 'open') {

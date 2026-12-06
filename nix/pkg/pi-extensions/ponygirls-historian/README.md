@@ -405,7 +405,11 @@ with this mode.
   the engine has nothing left to embed, or while the engine waits after a failed
   request. The first call of a session opens the engine's semantic half; its graph
   over the stored vectors is built again by the steps of each session, while the
-  vectors themselves stay in the index's directory. No handler of the extension, no
+  vectors themselves stay in the index's directory. No step begins while the index
+  holds a document of a revision that the journal, read just before the step, no
+  longer has as latest: the engine keeps the text it was given last for its next
+  request, so what the journal moved on from is embedded no further and waits for
+  the next call's bringing up to date. No handler of the extension, no
   timer, no other action and no other mode opens that half or starts a step: a
   session that never asks in this mode pays nothing but the reading of the settings
   file. Two calls of one session run one after the other.
@@ -423,16 +427,24 @@ with this mode.
   of this session does not hold it yet; a text that the service's bounds refuse stays
   so), plus the ranked passages of this page that were dropped because the journal
   gained a revision of their episode while the query was out. `unindexed` is the
-  number of episodes that took no part at all because the text index did not hold
-  their latest revision yet. While either is above 0 the ranking is partial and may
-  change between calls; a later call embeds more.
+  number of episodes, of the journal as it is when the call ends, whose latest
+  revision took no part at all: the text index did not hold it when the engine was
+  asked, because it was not indexed yet or was committed while the call ran. Unlike
+  in the two other modes, these episodes are left out, not read from the journal.
+  While either is above 0 the ranking is partial and may change between calls; a
+  later call indexes and embeds more. A journal without an episode is answered with
+  an empty first page, without the index and the engine; what the engine refuses of
+  a query or of a page is refused there too.
 - **When its half fails**, the Historian and the rest of the tool are as before:
   `list`, `read`, `words` and `literal` do not use it. A call is refused with the
   reason, never answered in another mode or by words alone because the service
-  failed. The engine's refusals leave the mode in use: the service could not be
-  asked for its manifest, or the query could not be embedded (the engine asks for
-  texts again after its own wait, 2 s after the first failure, doubled up to 5
-  minutes; nothing here asks in a loop). Anything else ends the mode for the
+  failed. Three failures of the service leave the mode in use: it could not be
+  asked for its manifest, the query could not be embedded, or a request for the
+  journal's texts failed. After the last one every call is refused (`the embedding
+  service failed a request for the journal's texts (…)`) until the engine has asked
+  again with success, which it does after its own wait: 2 s after the first
+  failure, doubled up to 5 minutes; nothing here asks in a loop. Anything else ends
+  the mode for the
   session: the engine's opening throws (the USearch addon cannot be loaded), a step
   or the question throws, or the service answers under another identity than the
   one the index was bound to (a hold). The half is closed, no further request is
@@ -474,7 +486,9 @@ one that its group or others can enter.
   documents replaced and those of claims the new revision does not have removed, in
   one transaction an episode. The sessions of a project share the directory; what one
   put, another finds held, and none keeps a memory of its own of what the index
-  holds. One `find` puts at most 64 episodes (`MAX_EPISODES_INDEXED_A_CALL`) and
+  holds. A document of the index never goes back to an earlier revision: an episode
+  that the index holds under a later revision than the call read from the journal is
+  left as it is, and that call reads the episode from the journal. One `find` puts at most 64 episodes (`MAX_EPISODES_INDEXED_A_CALL`) and
   looks at no further episode once it has spent 100 ms on this
   (`INDEXING_BUDGET_MILLISECONDS`, read before each episode from a clock that is
   passed in), the newest episodes first.
