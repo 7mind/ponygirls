@@ -115,13 +115,16 @@ object StoredVector {
       s"CREATE INDEX $piecesIndex $piecesIndexDefinition",
       s"CREATE TRIGGER $trigger AFTER DELETE ON $pieces FOR EACH ROW EXECUTE FUNCTION ch_queue_text_erasure('$space')")
     /** What the catalog has of the five objects, each looked for by its name in the schema where the caller's
-      * connection makes its relations (`current_schema()`): the vector table, the state of its index (`valid`,
-      * `invalid`, `missing`), the reference table, the state of its index, the trigger. A read of the catalog: it
-      * asks for no lock of the tables. */
+      * connection makes its relations (`current_schema()`): the vector table, the state of its index, the reference
+      * table, the state of its index, the trigger. An index is the space's own only on the space's own table: its
+      * state is `valid` or `invalid` for an index of the name on that table, `elsewhere` for an index of the name on
+      * another relation, and `missing` where the schema has no index of the name. A read of the catalog: it asks
+      * for no lock of the tables. */
     private def found(c: Connection): (Boolean,String,Boolean,String,Boolean) = {
       def relation(name: String): String = s"(SELECT r.oid FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname='$name' AND n.nspname=current_schema())"
-      def state(name: String): String = s"coalesce((SELECT CASE WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=${relation(name)}),'missing')"
-      Sql.one(c,s"SELECT ${relation(vectors)} IS NOT NULL,${state(index)},${relation(pieces)} IS NOT NULL,${state(piecesIndex)},EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=${relation(pieces)} AND t.tgname='$trigger' AND NOT t.tgisinternal)")(r =>
+      def state(name: String,table: String): String =
+        s"coalesce((SELECT CASE WHEN i.indrelid IS DISTINCT FROM ${relation(table)} THEN 'elsewhere' WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=${relation(name)}),'missing')"
+      Sql.one(c,s"SELECT ${relation(vectors)} IS NOT NULL,${state(index,vectors)},${relation(pieces)} IS NOT NULL,${state(piecesIndex,pieces)},EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=${relation(pieces)} AND t.tgname='$trigger' AND NOT t.tgisinternal)")(r =>
         (r.getBoolean(1),r.getString(2),r.getBoolean(3),r.getString(4),r.getBoolean(5))).get
     }
     /** The space's five objects for a start that has registered the space, in the start's transaction (SV.R21 as
@@ -131,23 +134,26 @@ object StoredVector {
       * the five are made in one transaction and a state with some of them is a hand's work or a concurrent build
       * that failed. An index that is missing or invalid while both tables and the trigger are there:
       * `migration-required`, with the operator's concurrent build, as a start refuses for the index of a `piece`
-      * space; a start that built it would do so over a filled table under its own statement timeout. A table or the
-      * trigger missing while another of the five is there: `internal`; a reference table given back empty would
-      * leave every vector of the space without a reference, and a missing trigger the erasure's queue without its
-      * rows. Before that: a second space of the form `text` whose id begins with the same digits would be named as
-      * this one is, and is refused, `internal`. */
+      * space; a start that built it would do so over a filled table under its own statement timeout. An index of
+      * the name on another relation is not the space's, whose own is then missing: refused alike, with the drop
+      * that frees the name before the build, which would find the name taken. A table or the trigger missing while
+      * another of the five is there: `internal`; a reference table given back empty would leave every vector of the
+      * space without a reference, and a missing trigger the erasure's queue without its rows. Before that: a second
+      * space of the form `text` whose id begins with the same digits would be named as this one is, and is refused,
+      * `internal`. */
     def establish(c: Connection): Unit = {
       Sql.one(c,"SELECT id FROM ch_embedding_spaces WHERE vector_form=? AND id<>? AND left(id,?)=? ORDER BY id LIMIT 1",Text.form,space,Text.suffixDigits,suffix)(_.getString(1)).foreach { other =>
         throw DomainError("internal",s"two embedding spaces of the form text whose ids begin with the same ${Text.suffixDigits} digits: $space and $other")
       }
       val (vectorTable,vectorIndex,referenceTable,referenceIndex,queueing)=found(c)
-      val indexes=List((index,vectorIndex,indexDefinition),(piecesIndex,referenceIndex,piecesIndexDefinition))
-      if(!vectorTable && !referenceTable && !queueing && indexes.forall(_._2=="missing")) definitions.foreach(Sql.exec(c,_))
+      val indexes=List((index,vectors,vectorIndex,indexDefinition),(piecesIndex,pieces,referenceIndex,piecesIndexDefinition))
+      if(!vectorTable && !referenceTable && !queueing && indexes.forall(_._3=="missing")) definitions.foreach(Sql.exec(c,_))
       else {
         Check(vectorTable && referenceTable && queueing,"internal",s"the embedding space $space of the form text has not all of its two tables and its trigger: a start makes them together, with their indexes, and gives none of them back")
         val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
-        indexes.foreach { (name,state,definition) =>
+        indexes.foreach { (name,table,state,definition) =>
           val build=s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $name $definition"
+          Check(state!="elsewhere","migration-required",s"index $name is not an index of $table, the table of the embedding space $space that it is named for, but of another table; before starting this release, $psql DROP INDEX CONCURRENTLY $name; $build;")
           Check(state!="invalid","migration-required",s"index $name is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY $name; $build;")
           Check(state=="valid","migration-required",s"index $name of the embedding space $space is missing; before starting this release, $psql $build;")
         }
