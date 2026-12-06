@@ -62,7 +62,7 @@ export function browserEnvironment(): Environment {
     clock,
     live: { ...clock, random: () => Math.random(), nonce, open: () => socket(url) },
     notices: broadcastNotices(),
-    modelsView: () => readModelsView((input, init) => fetch(input, init)),
+    modelsView: () => readModelsView((input, init) => fetch(input, init), clock),
   };
 }
 

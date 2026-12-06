@@ -717,9 +717,13 @@ admission, its own refusals and what it measured (`http.Http`, `blabber.ServingM
   minute what the recorder held and the state of the index, under the adoption of the manifest the start recorded or
   kept ("The identity of the embedding service"); it is started when the server is ready and cancelled with the
   other loops while the pool is open. Its writes and its probe of the index run on the pool's background admission,
-  as the worker's units do, and the view's reads on the request admission; a pool without background connections
-  (`database.limits.backgroundConnections` 0, or both keys omitted with `maxConnections` below 8) has one admission,
-  so a slow write or probe then holds a connection that requests wait for too. A minute that the store does not take
+  as the worker's units do, and the view's reads on the request admission. Nothing of them is exclusive: each is a
+  transaction of its own on one connection of its admission, takes no lock of a chat transaction (the readings' own
+  tables, the record of manifests, and the probe's one `SELECT` of the index), and the loop holds one connection at a
+  time, a probe for at most 5 s. So a request waits for the loop only where they share an admission and it is full:
+  a pool without background connections (`database.limits.backgroundConnections` 0, or both keys omitted with
+  `maxConnections` below 8) has one admission, and with one background connection the worker, retention and the
+  live hints' reads wait while the loop holds it. A minute that the store does not take
   waits in memory, at most ten of them (`MaxBacklogMinutes`), and is written in the passes that follow; one beyond
   that is dropped, counted and told (`blabber: model readings: minute dropped …`), and is a gap on the page ("not
   recorded"), never a zero. A server that is told to stop finishes the
@@ -753,7 +757,8 @@ admission, its own refusals and what it measured (`http.Http`, `blabber.ServingM
 - **The dashboard** asks `GET /api/models/v1` once for each signed-in workspace of the page: only `not-found` means
   that the server has no view, and then neither the entry nor the outlet is rendered and a fragment `#models` is
   replaced by `#/rooms`, as any fragment that is no route. Any other outcome offers the entry in the user menu, and
-  the view shows its own state (`web/README.md`).
+  the view shows its own state; a question that nothing answers is ended after the view's own 15 s for a request
+  and is such an outcome (`web/README.md`).
 
 ## The live socket
 
@@ -1744,9 +1749,12 @@ controlled embedding service, the recorder it gave both clients, `ServingModels`
 measurements under a clock the case moves, and the real routes with the account layer. Its cases: a posted message
 embedded and a search by meaning, written at the minute boundary and answered (one completed call of each purpose,
 one message embedded of one); the index as the view counts it (a sender whose indexing is off in none of the four
-numbers) across a restart under another manifest; who reads (nobody; configured tokens and an issued one; a token
-beside the cookie; a session that names another version, another host or another origin; none of them reading
-anything; a session without the actor and with another account's actor; the cookie renewed, the request log's rows);
+numbers) across a restart under another manifest; who reads (nobody; every kind of credential that is no live
+browser session, each with what it is answered: an unknown token, a person's, an administrator's and a service
+account's configured token, a disabled account's, an issued token without a cookie, a revoked one, a session cookie
+with a forged value, the cookie of a session that was signed out, a token beside the cookie; a session that names
+another version, another host or another origin; none of them reading anything; a person's session without the
+actor and with another account's actor, and an administrator's; the cookie renewed, the request log's rows);
 Blabber's refusals of a path, a method, a query, a failing store and a failing answer; a session that ended while the
 readings were read, also where the read failed; the hold counted as `model-identity`; a server without an endpoint,
 which has no loop, and which reads nothing of what a server with one wrote before it. `PostgresMainSuite` holds it

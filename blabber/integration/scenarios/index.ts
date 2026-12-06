@@ -3,11 +3,10 @@
  * once it passes, the scenario fails and the next one runs (README "Between scenarios"). A limit is about four times the
  * scenario's duration observed on 2026-11-28 (at loads of 30 to 70), at least 120 s; the heartbeat's 95 s of real time
  * and the 25 s polls of part B are inside their scenarios' limits. The real embedding endpoint is the one conditional
- * scenario (listed, not run: none is configured for a run). The Models view's scenario, the last of part C, waits in
- * real time for one minute boundary of the server's clock under a deadline of its own (90 s, `scenarios/models.ts`):
- * its duration depends on where in a minute it begins (README, "Readings of the block"). Its limit was set before
- * the scenario had run, for that wait, two switches of `serve` and three rounds of posts; it is not yet held against
- * observed durations.
+ * scenario (listed, not run: none is configured for a run). The Models view's scenario, the last of part C and the
+ * one that runs alone as the check of the view's mounting, waits in real time for one minute boundary of the
+ * server's clock under one bound of its own (90 s, `scenarios/models.ts`), so its duration depends on where in a
+ * minute it begins (README, "Readings of the block"): its limit is about four times the longest that wait allows.
  */
 import type { Listed, Scenario } from "../lib/world.ts";
 import { pageThroughProxy } from "./proxy.ts";

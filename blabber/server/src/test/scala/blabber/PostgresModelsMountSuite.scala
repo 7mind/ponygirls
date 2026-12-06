@@ -282,20 +282,50 @@ final class PostgresModelsMountSuite extends ChatSuite {
     } yield ()
   }
 
-  check("who reads the view: a request without a credential is refused unauthorized and a bearer token, configured or issued, forbidden in the words of every route that serves a browser session, and a token beside the session's cookie unauthorized; a session that names another version, another host or another origin is refused as on every route; the view's reads not made for any of them; a browser session is answered without X-Account-Actor, and the same with the actor of another account, its cookie renewed and its account in the request log under the route models") { world =>
+  check("who reads the view: a request without a credential is refused unauthorized; of every kind of credential that is no live browser session, a bearer token that authenticates (a person's, an administrator's and a service account's configured one, an issued one without a cookie) is forbidden in the words of every route that serves a browser session, and an unknown, a disabled account's and a revoked token, a session cookie with a forged value, the cookie of a session that was signed out and a token beside the session's cookie are unauthorized; a session that names another version, another host or another origin is refused as on every route; the view's reads not made for any of them; a browser session is answered without X-Account-Actor, and the same with the actor of another account, its cookie renewed and its account in the request log under the route models; an administrator's session is answered the same") { world =>
     world.service.serve(First) *> serving(world, reported(world)).use { server => for {
       // The loop has done what it does at its start: nothing of the server moves.
       _ <- waiting(world, world.boundary)
       alice <- server.routes.session("alice")
       bob <- server.routes.session("bob")
-      issued <- server.routes.account(Method.POST, "/tokens", Some(alice.cookie), Some(Json.obj("name" -> Json.fromString("laptop"), "scopes" -> Json.arr(Json.fromString("api")))),
-        Routes.ActorHeader -> alice.actor).map { reply => assertEquals(reply.status, 200, "token issue"); reply.json.hcursor.get[String]("secret").fold(_ => fail("an issued token without a secret"), identity) }
+      root <- server.routes.session("root")
+      acting = (path: String, body: Json) => server.routes.account(Method.POST, path, Some(alice.cookie), Some(body), Routes.ActorHeader -> alice.actor).map { reply =>
+        assertEquals(reply.status, 200, path)
+        reply.json.hcursor
+      }
+      laptop = Json.obj("name" -> Json.fromString("laptop"), "scopes" -> Json.arr(Json.fromString("api")))
+      // Two tokens issued in the dashboard to alice's account, the second revoked; and a second session of hers, signed
+      // out (the fixture then forgets it: `alice` is her first session, which lives).
+      issued <- acting("/tokens", laptop).map(_.get[String]("secret").fold(_ => fail("an issued token without a secret"), identity))
+      revoked <- acting("/tokens", laptop).map(reply => (reply.downField("token").get[String]("id").fold(_ => fail("an issued token without an id"), identity),
+        reply.get[String]("secret").fold(_ => fail("an issued token without a secret"), identity)))
+      _ <- acting(s"/tokens/${revoked._1}/revoke", Json.obj())
+      ended <- server.routes.forget("alice") *> server.routes.session("alice")
+      _ <- server.routes.signOut(ended).map(reply => assertEquals(reply.status, 200, "the sign-out of the second session"))
+      _ <- server.routes.forget("alice")
+      // A cookie of the session's name whose value no sign-in gave: alice's own, its last character another.
+      forged = alice.cookie.init + (if (alice.cookie.last == 'A') 'B' else 'A')
       nobody <- List(Summary, Hour, ModelsPlane.Root + "/history/7d", "/api/models/other").traverse(server.signedOut(_).map(refusal))
       _ = assertEquals(nobody.distinct, List(Unauthorized))
-      tokens <- List(Accounts.Alice, Accounts.Ci, issued).flatTraverse(secret => List(Summary, Hour).traverse(server.token(secret, _).map(unrenewed)))
-      _ = assertEquals(tokens.distinct, List((403, "forbidden", "this operation needs a browser session", NoStore)))
-      both <- server.asked(Method.GET, Summary, "Cookie" -> alice.cookie, "Authorization" -> ("Bearer " + Accounts.Alice)).map(refusal)
-      _ = assertEquals(both, Unauthorized)
+      // Every kind of credential Blabber knows that is no live browser session, at the summary and at a history: what
+      // each is answered. A bearer token that authenticates is told that the route serves a browser session; one that
+      // does not, and a cookie that names no live session, are nobody.
+      needsSession = (403, "forbidden", "this operation needs a browser session", NoStore)
+      bearer = (secret: String) => "Authorization" -> ("Bearer " + secret)
+      kinds = List[(String, List[(String, String)], (Int, String, String, List[String]))](
+        ("an unknown token", List(bearer(Accounts.Unknown)), Unauthorized),
+        ("a person's configured token", List(bearer(Accounts.Alice)), needsSession),
+        ("an administrator's configured token", List(bearer(Accounts.Root)), needsSession),
+        ("a service account's configured token", List(bearer(Accounts.Ci)), needsSession),
+        ("a disabled account's configured token", List(bearer(Accounts.Mallory)), Unauthorized),
+        ("an issued token, without a cookie", List(bearer(issued)), needsSession),
+        ("an issued token that was revoked", List(bearer(revoked._2)), Unauthorized),
+        ("a session cookie with a forged value", List("Cookie" -> forged), Unauthorized),
+        ("the cookie of a session that was signed out", List("Cookie" -> ended.cookie), Unauthorized),
+        ("a token beside the session's cookie", List("Cookie" -> alice.cookie, bearer(Accounts.Alice)), Unauthorized))
+      answered <- kinds.flatTraverse { case (kind, headers, _) => List(Summary, Hour).traverse(target =>
+        server.asked(Method.GET, target, headers*).map(reply => (kind, if (reply.status == 200) (200, "answered", target, Nil) else unrenewed(reply)))) }
+      _ = assertEquals(answered, kinds.flatMap { case (kind, _, expected) => List.fill(2)((kind, expected)) })
       // The route's admission is every route's: the version, then the transport, before the credential. Each of the
       // three is looked at, so that one that is answered is named beside the others.
       elsewhere <- List(Http.VersionHeader -> "9.9.9", "Host" -> "other.test", "Origin" -> "http://evil.test").traverse(header =>
@@ -310,8 +340,12 @@ final class PostgresModelsMountSuite extends ChatSuite {
       other <- server.asked(Method.GET, Summary, "Cookie" -> alice.cookie, Routes.ActorHeader -> bob.actor)
       _ = assertEquals((other.status, other.all("Set-Cookie").exists(_.startsWith(alice.cookie + ";")), member(other.json, "embedding", "manifest", "id")), (200, true, Json.fromString(First.id)),
         "the route does not read the actor")
+      // An administrator's session is a browser session as any other: the same answer.
+      administrator <- server.signedIn(root, Summary)
+      _ = assertEquals((administrator.status, member(administrator.json, "embedding", "manifest", "id")), (200, Json.fromString(First.id)), "an administrator's session")
       rows <- server.said.map(_.drop(before).flatMap(line => io.circe.parser.parse(line).toOption).map(row => (member(row, "route"), member(row, "status"), row.hcursor.downField("userId").focus, row.hcursor.downField("tokenId").focus)))
-      _ = assertEquals(rows, Vector.fill(2)((Json.fromString("models"), Json.fromInt(200), Some(Json.fromString("alice")), Some(Json.fromString(alice.credentialId)))))
+      _ = assertEquals(rows, Vector.fill(2)((Json.fromString("models"), Json.fromInt(200), Some(Json.fromString("alice")), Some(Json.fromString(alice.credentialId)))) :+
+        (Json.fromString("models"), Json.fromInt(200), Some(Json.fromString("root")), Some(Json.fromString(root.credentialId))))
     } yield () }
   }
 

@@ -80,8 +80,11 @@ room at its message, or "Back to results" when retention removed it).
     contract and is not asked through `Api`). Only `404` means that it has none (a server on a store that keeps no
     readings: `blabber/README.md`, "The Models view"): then neither the entry nor the outlet is rendered. Every other
     outcome (an answer, a refusal, no answer) offers the view, which shows its own state and reads again by itself.
-    Until the server has answered there is no entry and no outlet. Nothing asks again on a timer; a new workspace asks
-    again. A hold has no outlet for it.
+    The question has the module's own deadline for a request (`MODELS_REQUEST_TIMEOUT_MS` of
+    `shared/models-web/models-client.js`, 15 s), on the page's clock: a request that nothing has answered by then is
+    ended by the page, and that is one of the other outcomes. Until the question has an outcome there is no entry and
+    no outlet, and a page loaded at `#models` shows its room list under that address; with the outcome the view opens
+    there by itself. Nothing asks again on a timer; a new workspace asks again. A hold has no outlet for it.
   - *The entry* is "Models" in the user menu, in a group of its own before "Sign out", a link to `#models`.
   - *The router* leaves a fragment that begins with `#models` to the module, as it leaves `#account…`, from the first
     load on and while the answer is awaited; once the server is known to have no view, such a fragment is replaced by
@@ -464,27 +467,30 @@ effect of an applied answer (helpers: `tests/participating.ts`). The Chromium ca
 keeps a typed text out of Playwright's failures, in `scenes.ts`) read what was sent from the service: its log of `say`
 requests (recipients, reply link, request id) and its own record of the room ("one message" is the service's count).
 
-The Models view (`models.browser.ts`, `tests/models-view.test.ts`, `tests/router.test.ts`). The in-memory service has no
-such view, as a server on a store without readings: it answers the path `not-found`. Where a case's server has it, the
-page's origin itself answers `/api/models/v1` and its histories with **example answers of the shared plane**
+The Models view (`models.browser.ts`, `tests/models-view.test.ts` with the question's deadline on a clock of the case,
+`tests/router.test.ts`). The in-memory service has no such view, as a server on a store without readings: it answers
+the path `not-found`. Where a case's server has it, the page's origin itself answers `/api/models/v1` and its
+histories with **example answers of the shared plane**
 (`shared/model-http/src/test/resources/models-answer-examples.json`, the file the plane's own suite holds its answers
 to; `World.models` in `harness.ts`): 401 without a live session, the named example, a refusal, or no answer. So the
 Chromium cases hold the mounting and not what a server measures: a server without the view (no entry, no outlet, one
-question, `#models` replaced, set later or loaded first); 503 and no answer (the entry all the same, the view's own
-notices); a server without an endpoint (the confirmed page "Not configured: word search only", the entry's group, no
-request for a history); a declared model (the card, the index line in messages, the range and the calls, six tiles and
-four charts drawn, no choice of a model); navigation (a first load at `#models…`, the scroll position kept across the
-view and Back, and across the view, an account page and the brand's link, which holds only in the order of the two
-modules' scripts in `index.html`; the document that scrolls over a room at a low window, the outlet the same node,
-sign-out); and the
-shared module's own scenario (`shared/models-web/tests/e2e/view.mjs`, `modelsViewFlow`) in Blabber's page. In the two
-cases that draw the view, nothing in it carries a `style` attribute and the page reports no violation of its content
-security policy. The view draws its plots in an animation frame, which the paused clock holds back: such a case runs
-the clock for a frame first. **Where the page meets a real server's answers** is the integration driver's scenario
-`models-view` (`blabber/integration/README.md`, part C): the packaged executable with the scripted embedding endpoint
-behind the rendered proxy, the page waiting in real time for one minute boundary of the server's own loop. It is run
-by hand and on the landing tree of a change of the mounting, not by a flake check. What the server answers and to whom
-is `PostgresModelsMountSuite`'s (`blabber/README.md`, "Tests").
+question, `#models` replaced, set later or loaded first); a question that is never answered (held by the case; the
+page's clock moved to the deadline: before it the room list under `#models` without entry or outlet, at it the entry,
+the outlet and the view opened on what the server answers the view); 503 and no answer (the entry all the same, the
+view's own notices); a server without an endpoint (the confirmed page "Not configured: word search only", the entry's
+group, no request for a history); a declared model (the card, the index line in messages, the range and the calls, six
+tiles and four charts drawn, no choice of a model); navigation (a first load at `#models…`, the scroll position kept
+across the view and Back, and across the view, an account page and the brand's link, which holds only in the order of
+the two modules' scripts in `index.html`; the document that scrolls over a room at a low window, the outlet the same
+node, sign-out); and the shared module's own scenario (`shared/models-web/tests/e2e/view.mjs`, `modelsViewFlow`) in
+Blabber's page. In the two cases that draw the view, nothing in it carries a `style` attribute and the page reports no
+violation of its content security policy. The view draws its plots in an animation frame, which the paused clock holds
+back: such a case runs the clock for a frame first. **Where the page meets a real server's answers** is the
+integration driver's scenario `models-view` (`blabber/integration/README.md`, part C), which runs alone as the check
+of the mounting (`blabber/integration/run.sh models-view`): the packaged executable with the scripted embedding
+endpoint behind the rendered proxy, the page waiting in real time for one minute boundary of the server's own loop. It
+is run by hand and on the landing tree of a change of the mounting, not by a flake check. What the server answers and
+to whom is `PostgresModelsMountSuite`'s (`blabber/README.md`, "Tests").
 
 A room id of the greatest length (`layout.browser.ts`): at 390 px the member's room page does not overflow sideways with
 the composer's room chip nor with "Choose the room" of a direct draft without a recipient, the chip inside its row's
