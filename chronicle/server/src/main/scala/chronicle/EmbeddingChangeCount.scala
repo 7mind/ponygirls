@@ -421,8 +421,8 @@ object EmbeddingChangeCount {
       case Missed.Lock => Field.notWalkedLock
     })
   })
-  /** The lines of the count, on standard output. They hold owners' ids, a profile's id, fixed codes of the server
-    * and counts; never a session's id, a candidate's id or text. */
+  /** The lines of the count, on standard output. They hold owners' ids ([[Lines.ownerId]]), a profile's id, fixed
+    * codes of the server and counts; never a session's id, a candidate's id or text. */
   object Lines {
     private val prefix="embedding change count"
     private def numbers(outcomes: List[Outcome]): String = {
@@ -440,8 +440,22 @@ object EmbeddingChangeCount {
         Option.when(left.atDestinationPublished>0)(s"$prefix not classified: of the atDestinationPublished sources, those that wait today (published under another embedding space, no job of their head under the destination's profile queued or running) are in none of unmatched, carriedFailedPublished, noJobPublished and otherIdentityPublished, and are counted `waiting` by the read of a reader's progress (U7.R23)")
     }
     private def indexing(on: Boolean): String = if(on) "on" else "off"
+    /** An owner's id as every line that has one holds it. An id may hold any character but U+0000
+      * (DeclaredDirectoryRule), a line feed among them: it is written as it is where each of its characters is a
+      * printable ASCII character other than the space, the double quote and the backslash, and otherwise as a JSON
+      * string, in double quotes, with every character outside printable ASCII as `\u` and four hexadecimal digits
+      * (one outside the Basic Multilingual Plane as its two surrogates). So a line is one line whatever an id
+      * holds, an id is read back from its line exactly, and no id writes what reads as another line. */
+    def ownerId(id: String): String =
+      if(id.forall(char => char>' ' && char<='~' && char!='"' && char!='\\')) id
+      else id.map {
+        case '"' => "\\\""
+        case '\\' => "\\\\"
+        case char if char>=' ' && char<='~' => char.toString
+        case char => f"\\u${char.toInt}%04x"
+      }.mkString("\"","","\"")
     /** A selected owner's line, when its last session is done. */
-    def owner(of: Owner,outcomes: List[Outcome]): String = s"$prefix owner=${of.id} indexing=${indexing(of.indexing)} ${numbers(outcomes)}"
+    def owner(of: Owner,outcomes: List[Outcome]): String = s"$prefix owner=${ownerId(of.id)} indexing=${indexing(of.indexing)} ${numbers(outcomes)}"
     /** What follows the last owner: the total of the owners that a claim would ask and the total of the others; a
       * line for each of the `candidates` candidates, in their order, by its place from 1, with the sessions whose
       * continuation was whole and in which it verified a decision, and the windows that it verified in them; a
