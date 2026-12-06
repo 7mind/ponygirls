@@ -76,10 +76,12 @@ function namedOf(row: Row): NamedGraph {
 /** The saved graphs of one index. Its statements are made when the table is there: a reader makes no table. */
 export class SavedGraphs {
   private readonly store: Store;
+  private readonly selectTable: StatementSync;
   private statements: { readonly select: StatementSync; readonly selectAll: StatementSync; readonly upsert: StatementSync; readonly deleteOrphans: StatementSync } | null = null;
 
   constructor(store: Store) {
     this.store = store;
+    this.selectTable = store.database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
   }
 
   /** Makes the table where there is none: what a writer does when it is opened. */
@@ -113,11 +115,13 @@ export class SavedGraphs {
     statements.deleteOrphans.run();
   }
 
+  /** The statements, where the table is there now: it goes with the vectors when they are removed for other
+   *  versions, and a writer that comes later makes it again. */
   private prepared(): typeof this.statements {
-    if (this.statements !== null) return this.statements;
     const database = this.store.database;
-    const held = this.store.reading(() => database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(TABLE) !== undefined);
-    if (!held) return null;
+    const held = this.store.reading(() => this.selectTable.get(TABLE) !== undefined);
+    if (!held) this.statements = null;
+    if (!held || this.statements !== null) return this.statements;
     this.statements = {
       select: database.prepare(`SELECT ${COLUMNS} FROM ${TABLE} WHERE space = ?`),
       selectAll: database.prepare(`SELECT ${COLUMNS} FROM ${TABLE}`),

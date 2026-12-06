@@ -1,8 +1,6 @@
 // A graph for a process that reads: it maps the file that the store names, never builds, and ranks the live
 // vectors that are newer than the file exactly, up to a bound. What it ranked in neither way it counts.
-import { statSync } from 'node:fs';
-import { storeOf, type Scope, type SearchIndex } from '../search-index.ts';
-import { IndexDirectoryNotPrivate } from '../errors.ts';
+import { requirePrivate, storeOf, type Scope, type SearchIndex } from '../search-index.ts';
 import { VectorRefusal } from '../vectors/errors.ts';
 import { unit } from '../vectors/stored-form.ts';
 import { MAX_NEAREST, MIN_NEAREST, type Vectors } from '../vectors/vectors.ts';
@@ -47,7 +45,6 @@ export interface VectorGraphReader {
 
 const BEFORE_EVERY_ID = 0;
 const NO_QUERY_PLACE = 0;
-const ACCESS_OF_OTHERS = 0o077;
 const NOT_FOUND = 'ENOENT';
 
 /** Opens the graph of the space of `vectors` in `index` for a process that reads. It maps what the store names
@@ -67,20 +64,15 @@ export function openVectorGraphReaderOfFormat(
   return new MappedVectorGraph(loadAddon(), counts, vectors, new SavedGraphs(store), directory, dependencies.files, format);
 }
 
-/** Whether there is such a directory. One that is not the user's own, or that its group or others can read, write
- *  or enter, is refused as the directory of an index is. */
+/** Whether there is such a directory. One that is not private is refused as the directory of an index is. */
 function privateDirectoryExists(directory: string): boolean {
-  let status;
   try {
-    status = statSync(directory);
+    requirePrivate(directory);
+    return true;
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === NOT_FOUND) return false;
     throw error;
   }
-  if (process.geteuid === undefined) throw new Error('the search index needs a platform with user ids');
-  if (status.uid !== process.geteuid()) throw new IndexDirectoryNotPrivate(directory, 'not-owned');
-  if ((status.mode & ACCESS_OF_OTHERS) !== 0) throw new IndexDirectoryNotPrivate(directory, 'accessible-to-others');
-  return true;
 }
 
 class MappedVectorGraph implements VectorGraphReader {

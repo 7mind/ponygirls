@@ -182,11 +182,11 @@ refuses a write until its body ends; `transaction` inside `read` is refused.
 **Versions.** The index records two sets of versions. Its text half records the version of its format, of the word
 rule and of the chunk rule: opening an index of other ones empties the text half, and the consumer puts its documents
 again. Its vectors record the version of their stored form and of the chunk rule: opening an index of other ones
-removes every vector and every space. So a change of the format or of the word rule empties the text and keeps the
-vectors, and a change of the chunk rule empties both. An index made before the store had vectors gains their tables
-when it is opened and loses nothing. A connection whose index was emptied, in either half, by a process of other
-versions fails each call with `IndexVersionChanged`. A database without a version record is not touched: opening it
-fails.
+removes every vector and every space, and with them the record of a saved graph (A graph as a file). So a change of
+the format or of the word rule empties the text and keeps the vectors, and a change of the chunk rule empties both. An
+index made before the store had vectors gains their tables when it is opened and loses nothing. A connection whose
+index was emptied, in either half, by a process of other versions fails each call with `IndexVersionChanged`. A
+database without a version record is not touched: opening it fails.
 
 **An index made before a document could name a group** (the engine up to commit `3ff457ff8`) gains the groups when
 it is opened and loses nothing: its table of documents gets one column, a table of group names and an index over
@@ -1107,6 +1107,7 @@ every other one `openSemanticReader`, over a graph as a file (above).
   before a manifest is adopted. **`status()`** is the status above and `graph`: the writer's `state()` (the saved
   graph, `unsaved`, `behind`, `notResumed`), null until a manifest is adopted. What `VectorGraphRefusal`
   `another-writer` means is thrown by a step and by `save()`: the caller let two writers work on one index.
+  `close()` saves nothing.
 - **The reader** answers `semantic` and `hybrid` and has no `step`: it embeds no document, adopts nothing, and
   writes nothing in the store or the directory. It is bound, at its first call that needs it, to the manifest that
   the index adopted last, whose document the index records: it does not ask the service what it serves, and its
