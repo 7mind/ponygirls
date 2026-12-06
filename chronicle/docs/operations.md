@@ -408,11 +408,14 @@ ignores the key but refuses an `indexing` section without the three capacities.
 ## Claim order columns (migration 033)
 
 - **Migration 033** (applied by the start and by `migrate`) adds `ch_jobs.waiting_since` (when a job began waiting) and
-  `ch_jobs.bulk` (bulk work: a retry-failed apply or an owner rebuild), nullable without a default (no rewrite), and four
+  `ch_jobs.bulk` (bulk work: a retry-failed apply, an owner rebuild, or a published session that is embedded again
+  after a change of the embedding model), nullable without a default (no rewrite), and four
   partial indexes (`ch_jobs_class`, `ch_jobs_age`, `ch_jobs_sized`, `ch_jobs_running`). The server writes both on every
   insert and re-queue that starts a wait, whatever the claim order configured: a revision switch keeps its queued
   predecessor's, RetryJob starts the job now as fresh work, a retry-failed apply or a rebuild starts all its jobs at one
-  time as bulk work; claims, deferrals, holds, failures and preference changes keep them. No authority check reads them.
+  time as bulk work, a start that retargets owners writes both for every job it makes
+  ([A change of the embedding model](#a-change-of-the-embedding-model-migration-040)); claims, deferrals, holds,
+  failures and preference changes keep them. No authority check reads them.
 - **An offline step.** Adding the columns takes ACCESS EXCLUSIVE on `ch_jobs` and holds it until the start transaction
   commits (index builds and the start fill included): every reader and writer of `ch_jobs` waits meanwhile. Stop or replace
   the serving release before the first start of this release on a database without 033; never run `migrate` beside a
@@ -424,11 +427,16 @@ ignores the key but refuses an `indexing` section without the three capacities.
   start fill rows=N` once the server listens; `migrate`: a stderr line `chronicle claim order start fill rows=N`), only
   after the whole start succeeded. A failed start does not report a fill count. The fill rolls back if its own transaction
   fails; a later startup failure does not undo a committed migration or fill. A job is filed bulk when it is a member of its
-  owner's current rebuild cohort (the member's run and target epoch still the job's) or was ever retried
-  (`annotation_retry_epoch` > 0: single retries before 033 are filed bulk once); every other job fresh.
+  owner's current rebuild cohort (the member's run and target epoch still the job's), or was ever retried
+  (`annotation_retry_epoch` > 0: single retries before 033 are filed bulk once), or embeds a published session again
+  (its session's published generation is of a registered profile of the job's annotation identity on another embedding
+  space: [A change of the embedding model](#a-change-of-the-embedding-model-migration-040)); every other job fresh.
 - **Reseed.** `chronicle-server reseed-claim-order CONFIG.json`, with the server stopped (it takes the start lock
   71393721), gives every unfinished job one new time and the class above and prints `claim order reseed rows=N bulk=B
-  fresh=F`. It is MANDATORY after any period in which a release older than 033 served a migrated database and retried or
+  fresh=F`. So a job that a change of the embedding model had queued as fresh work for a published session, in the
+  place of an unfinished job, is bulk work after a reseed; without that case a reseed during a change would file every
+  job that embeds again as fresh work, and new sessions would lose their precedence.
+  It is MANDATORY after any period in which a release older than 033 served a migrated database and retried or
   rebuilt jobs (a rollback window), even when the next start fill reports `rows=0`: those releases re-queue jobs without
   touching the columns, leaving stale non-NULL values the fill cannot see. The ages before the reseed are lost. It
   refuses (`migration-required`) on a database without 033.
@@ -580,7 +588,13 @@ below).
   the start asks for the same exclusion in its installation: the directory's at every start, as before this release, and
   an account's when the start ends that account's sessions (the master switch turned off). Before this release every
   start beside a stand-by also ended the session reads in flight: measured on the test host, each such start took about
-  a second and ended one authenticated request of each concurrent caller.
+  a second and ended one authenticated request of each concurrent caller. A start that retargets owners
+  ([A change of the embedding model](#a-change-of-the-embedding-model-migration-040)) is a start like any other here:
+  its retargeting adds statements to the first transaction and no other kind of failure. Ended beside a serving
+  process it has written nothing (no target is moved and no job is written); it is started again, and that start
+  retargets. The retargeting asks for the rows of the owners' targets while the start holds the tables of its
+  migrations, so a unit that holds such a row and then waits for one of those tables is one more of what can meet a
+  start that way. Which units can be in that position was not established.
 - **Cost.** Resolving a session is four statements where it was one (the directory of imperative accounts, the
   session's row, its user's fingerprint, the user's row in `ch_users`; three for an account of the imperative plane),
   and so is every check of a session inside a request: a raw download repeats it for each window. The directory's
@@ -1295,7 +1309,7 @@ An annotation model must honor the structured JSON contract in the server README
 
 Use a compatible embedding endpoint with explicit model/revision/dimensions and query/document prefixes. `dimensions` is the expected response/storage shape and is always validated. `sendDimensions=false` is the default: the optional OpenAI `dimensions` request parameter is sent only when explicitly enabled for a model supporting output truncation. A native-dimensional Nemotron endpoint can reject even `dimensions=2048`; do not invent Matryoshka metadata or silently retry a failed request without the parameter. External endpoints remain supported; optional managed vLLM is described below and is not part of the archive executable's runtime closure. The [Nemotron model card](https://huggingface.co/nvidia/llama-nemotron-embed-1b-v2) documents 2048-dimensional output and `query: `/`passage: ` prefixes; its vLLM example requires a compatible vLLM version and reviewed, pinned remote model code. For [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2), full output is 768 dimensions, with `task: search result | query: ` and `title: none | text: ` prefixes for general retrieval. Do not apply both server-side and Chronicle-side prefixes. Truncated output requires a matching dimension/profile and appropriate normalization at the embedding service.
 
-For an endpoint whose identity the configuration declares, a revision string is an operator assertion about the served weights/tokenizer/pooling. Chronicle cannot detect such a server silently replacing weights behind the same model name. Pin that deployment, or let the server report its identity ("The embedding identity" below). A revision text names an embedding space: the weights and what changes the vectors by design (the data type, the pooling, the input limit, text only or not, the width). It does not name the version of the runtime that serves them, and an unchanged text does not show that a later runtime computes vectors that fit the index an earlier one built. What covers an upgrade of the runtime is the comparison of the two runtimes on a GPU (`chronicle/scripts/compare-embedding-runtimes.py`, an on-demand check: its verdict says whether the changed runtime meets two bounds against the earlier one on 303 public texts, a smallest cosine of at least 0.9999 and the same ten nearest for at least 270 of the queries; the one upgrade measured on the benchmark of the services' own search, vLLM 0.32.0 to 0.34.0, gave 0.999913 and 280, `docs/drafts/20261205-0030-embedding-models/runtime-upgrade-comparison.md`; a runtime that does not meet the bounds owes that benchmark's comparison before it serves an index another runtime built). The check refuses a reference that is the changed runtime's own program file (by its real path, a link to it included) and cannot tell two different files that start one build apart: for such a pair its figures between the two runtimes are those between two starts of one, a smallest cosine of 1.000000 and the same ten for all 303 queries, where the one benchmarked upgrade gave 0.999913 and 280. Whoever changes the pin gives the pin before the change as the reference; the check does not establish that for them. A text in use is the name of its space and is not changed for an upgrade that the check or the benchmark's comparison covers: a deployment whose text says `vllm-0.32.0` keeps saying it under vLLM 0.34.0. A changed text is a changed identity, with what "The embedding identity" below describes. Managed roles derive their revision from the checked file manifest and result-affecting settings, and the annotation role also from its pinned runtime (the image's reference, or the native package's store path); credentials, GPU placement and ports are excluded. The embedding role's revision holds no runtime and carries a label of its own, `chronicle-embedding-profile-v2`, where the annotation role's keeps `chronicle-vllm-profile-v1`. A host that uses the managed embedding role therefore gets a new revision once, with the release that made this change. Chronicle takes it as any changed identity ("The embedding identity" below): the next start adopts it, and the affected owners keep their earlier profile until each of them rebuilds their archive index (**Rebuild archive index**), with what that section says is refused to them meanwhile: the owners must rebuild. From then on a change of the embedding runtime's image or package leaves the revision, and with it the id of the embedding space, as it is; the unchanged id shows nothing of the changed runtime's vectors, which is what the comparison above is run for. Deterministic HTTP fixtures do not establish GPU behavior or real-model quality; the separate opt-in CUDA evidence uses synthetic inputs, not production histories.
+For an endpoint whose identity the configuration declares, a revision string is an operator assertion about the served weights/tokenizer/pooling. Chronicle cannot detect such a server silently replacing weights behind the same model name. Pin that deployment, or let the server report its identity ("The embedding identity" below). A revision text names an embedding space: the weights and what changes the vectors by design (the data type, the pooling, the input limit, text only or not, the width). It does not name the version of the runtime that serves them, and an unchanged text does not show that a later runtime computes vectors that fit the index an earlier one built. What covers an upgrade of the runtime is the comparison of the two runtimes on a GPU (`chronicle/scripts/compare-embedding-runtimes.py`, an on-demand check: its verdict says whether the changed runtime meets two bounds against the earlier one on 303 public texts, a smallest cosine of at least 0.9999 and the same ten nearest for at least 270 of the queries; the one upgrade measured on the benchmark of the services' own search, vLLM 0.32.0 to 0.34.0, gave 0.999913 and 280, `docs/drafts/20261205-0030-embedding-models/runtime-upgrade-comparison.md`; a runtime that does not meet the bounds owes that benchmark's comparison before it serves an index another runtime built). The check refuses a reference that is the changed runtime's own program file (by its real path, a link to it included) and cannot tell two different files that start one build apart: for such a pair its figures between the two runtimes are those between two starts of one, a smallest cosine of 1.000000 and the same ten for all 303 queries, where the one benchmarked upgrade gave 0.999913 and 280. Whoever changes the pin gives the pin before the change as the reference; the check does not establish that for them. A text in use is the name of its space and is not changed for an upgrade that the check or the benchmark's comparison covers: a deployment whose text says `vllm-0.32.0` keeps saying it under vLLM 0.34.0. A changed text is a changed identity, with what "The embedding identity" below describes. Managed roles derive their revision from the checked file manifest and result-affecting settings, and the annotation role also from its pinned runtime (the image's reference, or the native package's store path); credentials, GPU placement and ports are excluded. The embedding role's revision holds no runtime and carries a label of its own, `chronicle-embedding-profile-v2`, where the annotation role's keeps `chronicle-vllm-profile-v1`. A host that uses the managed embedding role therefore gets a new revision once, with the release that made this change. Chronicle takes it as any changed identity ("The embedding identity" below): the next start adopts it, and that start is a change of the embedding model, which retargets the owners and embeds the archive again without a confirmation; its preconditions, the backup before a step that cannot be undone among them, are those of "A change of the embedding model" below. From then on a change of the embedding runtime's image or package leaves the revision, and with it the id of the embedding space, as it is; the unchanged id shows nothing of the changed runtime's vectors, which is what the comparison above is run for. Deterministic HTTP fixtures do not establish GPU behavior or real-model quality; the separate opt-in CUDA evidence uses synthetic inputs, not production histories.
 
 The managed embedding role reports what it serves. Its launcher starts vLLM with a middleware (`nix/pkg/chronicle/embedding_manifest.py`) that answers `GET /v1/embeddings/manifest` with an `embedding-manifest-v1` document and adds the header `X-Embedding-Space` to every `200` answer of `POST /v1/embeddings`. The document states the embedding space (model, revision, dimensions, whether they are sent with a request, both prefixes, normalization) and, as details, the model's name, the SHA-256 identity of the verified weight list, the runtime, dtype, pooling, input tokens, native dimensions and Matryoshka widths; the header carries the id of that space. With an API key the embedding manifest is refused without it exactly as an embedding request is; with an explicitly empty key both are open. For a client that reads the document and checks the header, this holds: the launcher has verified the weight files against the list whose identity the document names, and refuses to start when the document names another list or another model than vLLM serves, so the document is tied to the files loaded at that start and not to a name; the server gives vectors of the stated dimensions and refuses a request for any other, because the launcher declares the manifest's one width to vLLM for every manifest (that declaration is what makes the server refuse the others; the readiness check below only samples the started server) and does not rest on what a version of vLLM does when none is declared (for EmbeddingGemma 2, vLLM 0.32 then refused every `dimensions` request and vLLM 0.34 answers four widths); for fewer dimensions than the native ones the server keeps the leading components of every vector and normalises it, whether or not the request names the dimensions; and a change of weights or of a result-affecting setting changes the derived revision and with it the id. This does not hold: the id does not show which runtime computed the vectors, because a change of the runtime (its image or its native package) changes neither the revision nor the id, and what covers such a change is the comparison of the two runtimes described above; the prefixes are applied by the client and the server cannot check them; a request that itself asks for another output (`use_activation: false`) is answered and stamped; only `/v1/embeddings` is stamped, while vLLM's `/pooling` and `/invocations` give the same vectors unstamped and, as observed with vLLM 0.32.0 and 0.34.0, without the API key, which vLLM asks for only under `/v1` and a few other prefixes, so the loopback binding and not the key keeps the server private; and the document is read once, at start, where the middleware refuses a file whose SHA-256 is not the one the launcher states of the bytes it checked. The launcher checks the weights' identity and the served model's name, not the model's native width: a manifest that misstates the native width or the width served gives answers of another width than it states, and every service refuses such an answer by its width. A managed server is ready only when it serves the validated manifest and stamps a probe's answer: after health and the served name, the unit's readiness check asks the manifest path and requires the very bytes the launcher validated, then embeds one text as a service does and requires the answer's one stamp to be the manifest's id and its one vector to have the manifest's dimensions, finite numbers and norm 1; last it asks for the same text in the two ways a service does not ask, without `dimensions` where the manifest sends them, and with `dimensions` set to another width (the first of the manifest's Matryoshka widths that is not its dimensions; without one, half its dimensions and at least 1, so that a manifest of one dimension is asked for its own width, which shows nothing), and requires of each that no vector of another number of components than the manifest's comes back with a `200`. A server that came up without the middleware, with another width, with unnormalised vectors, or that gives another width when the dimensions are left out or another width is asked for, fails the unit's start with a line that says which. Of the two last requests these are not ready: a `200` that holds a vector of another width; no answer (none within the bound of a wait, or a connection that ends without one); and a redirect, which the readiness check follows for no request. These pass: an answer of any other status, which is what vLLM gives under the launcher's declaration; a `200` whose vectors have the manifest's width; and a `200` that holds no vector. The two requests are a check by sample of the server that was started (one other width, and the request without `dimensions`), not a proof that every other width is refused. The 60 seconds of the readiness check's requests after health and name bound each blocking socket operation of a request (the connection, the answer's head, each read of its body), not a request, and are outside `readinessTimeoutSeconds`; the check has no deadline of its own for these requests, and what bounds the whole is the unit's start timeout, `readinessTimeoutSeconds` and 30 seconds, at which the service manager stops a start that is still waiting. Chronicle reads the document and checks the header when its `embedding` block names the manifest with `manifestUrl` ("The embedding identity" below); with a block that declares the identity it asks nothing and checks nothing, for a managed endpoint too.
 
@@ -1310,7 +1324,7 @@ The `embedding` block of the server's configuration states what Chronicle embeds
 
 Both keep `endpoint`, `credentialFile`, `timeoutSeconds` and `maxResponseBytes`. A block with `manifestUrl` and any of the six keys, and a block with neither, is refused where the configuration is read (`stage=config code=config`, a message that names the keys). So is a manifest URL of another origin than the endpoint's. A declared identity is recorded as a manifest and must be within a manifest's bounds: `model` and `revision` of 1 to 512 characters, each prefix of at most 1,024, no character of U+007F to U+009F, and a document of at most 16,384 bytes. Neither kind of identity may hold U+0000 in its model, revision or prefixes: Chronicle's catalogue of embedding spaces cannot store that character, so a declared block with it is refused where the configuration is read, and a reported manifest with it fails the start (`stage=identity code=config`), before anything is written. A configuration outside them, which earlier releases accepted, is refused with a message that names the bound.
 
-**From the Nix modules.** The option `smind.services.chronicle.embedding` (NixOS) takes either kind: `model`, `revision`, `dimensions`, `queryPrefix` and `documentPrefix` (with `sendDimensions`, false unless set), or `manifestUrl` with those left unset and `sendDimensions` left false. The module refuses both at once and neither at evaluation and renders only the keys of the block's kind. A changed identity of either kind is adopted at the server's next start, after which the affected owners keep their earlier profile until they rebuild their archive index (below). Beside the managed embedding role of the same host (`models.embedding`, below) the block stays declared and `manifestUrl` is refused: the role derives the manifest it serves from the block's dimensions, `sendDimensions` and prefixes. Under Home Manager, `smind.hm.services.chronicle.settings.embedding` is written to the server's file as given, except that a `manifestUrl` whose value is null is not written (the value of the NixOS option, which a deployment may give there, holds one for a declared block), and the server refuses a mixed or an empty block at its start. A reported block is written out there with its `manifestUrl`.
+**From the Nix modules.** The option `smind.services.chronicle.embedding` (NixOS) takes either kind: `model`, `revision`, `dimensions`, `queryPrefix` and `documentPrefix` (with `sendDimensions`, false unless set), or `manifestUrl` with those left unset and `sendDimensions` left false. The module refuses both at once and neither at evaluation and renders only the keys of the block's kind. A changed identity of either kind is adopted at the server's next start, which then retargets the owners and queues their published sessions to be embedded again, with no confirmation ("A change of the embedding model" below, with its preconditions). Beside the managed embedding role of the same host (`models.embedding`, below) the block stays declared and `manifestUrl` is refused: the role derives the manifest it serves from the block's dimensions, `sendDimensions` and prefixes. Under Home Manager, `smind.hm.services.chronicle.settings.embedding` is written to the server's file as given, except that a `manifestUrl` whose value is null is not written (the value of the NixOS option, which a deployment may give there, holds one for a declared block), and the server refuses a mixed or an empty block at its start. A reported block is written out there with its `manifestUrl`.
 
 **What a start does.** Before anything is built, a start with a reported block reads the manifest it adopted last from the database, then asks the server what it serves (one request, at most 10 seconds, no transaction open):
 
@@ -1327,16 +1341,504 @@ The decision is recorded only while the ledger still holds the adoption it was m
 
 **Upgrading and switching.** The first start of this release on an existing archive creates the table and adopts the manifest of the configured block; nothing else of the embedding identity changes, and an earlier release ignores the table. (The same start applies the release's other migrations: the index over the embedding parts, with its gate, is described under "Embedding parts of ended runs".) Switching a deployment from a declared block to a reported one whose manifest states the same seven values (the six keys and cosine normalization) changes nothing: the space and profile ids are the same, the start logs `kept`, no owner's target is refused and no job is queued. Check the ids before the switch: the manifest's id is the SHA-256 that `embedding manifest adopted id=…` printed for the declared block.
 
-**After a start that adopted another manifest**, Chronicle is as after a changed `embedding` block: owners keep their target profile, their ingest (while their indexing is on), Activity reads and retries are refused, semantic and hybrid search are refused for readers who see their sources, **Switch without backfill** refuses the other embedding space, and each owner's **Rebuild archive index** is the way forward. The start says so in a second line: `embedding manifest adopted: owners whose target profile is of another embedding space keep their earlier profile until they rebuild their archive index owners=N`.
+**After a start that adopted another manifest**, as after a start with a changed `embedding` block, the owners whose profile differs from the deployment's in the embedding space alone have been retargeted by that start, and their published sessions are embedded again: "A change of the embedding model" below. Only an owner of another annotation identity (a target profile of another annotation model, revision, request policy or passage algorithm than the deployment's) and an owner whose target is not a registered profile keep their earlier profile until they rebuild their archive index. For such an owner the ingest (while its indexing is on), the Activity reads and the retries are refused, **Switch without backfill** refuses the other embedding space, and the owner's **Rebuild archive index** is the way forward. Its sessions that are published under a profile of another embedding space are in no semantic or hybrid answer; no reader is refused for them where the owner's target is a registered profile, and where it is not, semantic and hybrid search are refused for the readers who can read its sessions, as before this release. The start counts these owners in a second line, which it logs only when there is one: `embedding manifest adopted: owners whose target profile is of another embedding space keep their earlier profile until they rebuild their archive index owners=N`.
 
 **While the server runs** (reported identity only), every answer of the embedding endpoint must carry the header `X-Embedding-Space` with the id of the bound manifest, for an indexing batch and for a query alike; the server also asks the manifest again every 30 seconds, and at once after an answer with another stamp. Its log has one line for each change of what it knows (while the log does not take them, at most 64 wait, and the oldest of more are dropped):
 
-- `embedding service reports another manifest bound=… reported=… …: embedding is held; restart to adopt`. The hold: no embedding request is sent, and an indexing lane, which asks before each claim, begins none. A claim that had begun when the hold began is completed and its attempt charged. So at the beginning of a hold at most one attempt per lane is charged: the job in flight, or the one whose claim had begun (`model-identity`, stage `Embedding`). A job charged so is queued again and is claimed once the hold has ended; a job that was on its last attempt becomes `Failed`, and its owner retries it as any failed job. A process that serves without workers (`serve-standby`) holds its searches the same way. Semantic and hybrid search answer `embedding-held` ("semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected"), on the dashboard's socket and through the MCP tool, and the operation record has `outcome=embedding-held`; the server answers no other mode, and the command-line client's `search` without `--mode` then shows lexical results with a notice (`cli/README.md`). Archive search, which the dashboard's search view sends, answers `unavailable` ("query embedding unavailable") as for every failed query embedding. Lexical search, reads and ingest are unaffected, and stored vectors are not touched. Putting the earlier model back ends the hold without a restart (`embedding manifest verified again id=…`) and indexing resumes. A restart adopts the reported manifest instead, with the consequences above. The start of another process (a `migrate`, a second server) that adopts the reported manifest does not change a process that runs: it stays bound to the manifest it was started under, and holds, until it is started again.
+- `embedding service reports another manifest bound=… reported=… …: embedding is held; restart to adopt`. The hold: no embedding request is sent, and an indexing lane, which asks before each claim, begins none. A claim that had begun when the hold began is completed and its attempt charged. So at the beginning of a hold at most one attempt per lane is charged: the job in flight, or the one whose claim had begun (`model-identity`, stage `Embedding`). A job charged so is queued again and is claimed once the hold has ended; a job that was on its last attempt becomes `Failed`, and its owner retries it as any failed job. A process that serves without workers (`serve-standby`) holds its searches the same way. Semantic and hybrid search answer `embedding-held` ("semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected"), on the dashboard's socket and through the MCP tool, and the operation record has `outcome=embedding-held`; the server answers no other mode, and the command-line client's `search` without `--mode` then shows lexical results with a notice (`cli/README.md`). Archive search, which the dashboard's search view sends, answers `unavailable` ("query embedding unavailable") as for every failed query embedding. Lexical search, reads and ingest are unaffected, and stored vectors are not touched. Putting the earlier model back ends the hold without a restart (`embedding manifest verified again id=…`) and indexing resumes. A restart adopts the reported manifest instead: that start is a change of the embedding model, made without a confirmation, and its preconditions are to be met before the embedding server serves another model ("A change of the embedding model" below). The start of another process (a `migrate`, a second server) that adopts the reported manifest does not change a process that runs: it stays bound to the manifest it was started under, and holds, until it is started again; what it refuses the retargeted owners meanwhile is said there.
 - `embedding manifest unverified id=… code=…: the saved manifest stays bound`: the manifest cannot be asked for. This is no hold. Indexing and search go on, and every answer is still checked for its stamp.
 
 An answer without the stamp, or with another one, gives no vector even while the server reports the bound manifest (a proxy that drops the header, a second server behind one address). The indexing attempt then fails `model-identity` at stage `Embedding` and is charged as a model failure is: the job is `Failed` after five attempts and is retried from **Activity** once the service is corrected. A search answers `unavailable` ("semantic and hybrid search failed: an answer of the embedding service does not carry the stamp of the model the index was built with; word search is not affected"): that is no hold, the sentence says nothing of what the service reports, and the command-line client does not fall back on it. A declared identity has neither check.
 
 Chronicle's storage on ClickHouse keeps no such record.
+
+### A change of the embedding model (migration 040)
+
+An archive's *embedding space* is what its vectors were computed with: the model, its revision, the dimensions, whether
+they are sent, both prefixes and the cosine distance. A *profile* is an embedding space together with an *annotation
+identity* (the annotation model, its revision, its request policy and response bound, and the passage algorithm): two
+profiles of one annotation identity differ in the embedding space alone. The *deployment's profile* is the one that a
+process's configuration resolves to. From this release on, a start under an embedding space other than that of the
+owners' profiles changes the model of the archive, and asks for no confirmation: it moves the owners of the
+deployment's annotation identity to the deployment's profile (it *retargets* them) and queues their published sessions
+to be embedded again. An ordinary indexing job then embeds each session's pieces with the new model and takes the
+annotation decisions that the session's publication was built from: the annotation model is not asked for content
+that is published. While a session that a reader can read is still to be embedded again, that reader's semantic and
+hybrid searches are refused, with the progress in the refusal's text, and word search answers throughout. Before this
+release such a start left every owner on the earlier profile until the owner rebuilt the archive index.
+
+#### The preconditions of performing a change
+
+They are the preconditions of **every start that retargets** ("What the start does" below). They are no preconditions
+of installing this release with the identity unchanged. The server checks none of them, and nothing warns before the
+start: the `embedding` block is read, and the embedding server is asked, by a start alone.
+
+**The first start of this release is itself the change, with every precondition below, if the profile it resolves
+selects an owner.** That is so where an earlier release adopted another manifest, or was started with a changed
+`embedding` block, and left the owners on their earlier profile (its start logged `embedding manifest adopted: owners
+whose target profile is of another embedding space keep their earlier profile until they rebuild their archive index
+owners=N`), and equally where the embedding server reports another manifest, or the block states another space, for the
+first time at that start. A difference between the manifest that the database saved last and an owner's target is
+neither necessary for it nor sufficient: in the second of the two cases there is none before the start, and an owner
+whose target is of another annotation identity is not selected. Where the model was changed under an earlier
+release, the count and the backup precede the retargeting, that is, the first start of this release; they cannot
+precede the change of the model, which has happened. Otherwise this release is installed with the identity unchanged
+(the block as it was, the embedding server serving what it served): its first start then retargets nobody and logs no
+line `embedding space last changed`.
+
+1. **The count is taken.** How many sessions a change will not embed again without their owner (the jobs that will
+   fail `annotation-decision-unmatched`, below) is counted before the change, by a read-only command of the server.
+   **That command is not built.** It is specified as a unit of its own (section 15.1 of the model-change
+   specification, `docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md`), and this release has no
+   command that counts. Without it the number is learnt after the start, from the jobs that fail. Performing a change
+   waits for the command; installing this release does not.
+2. **A backup of the whole database is taken** ("Failure recovery" below), before the start that retargets. That
+   start is a one-way step for the release: after it no process of a release before this one is started on the
+   database, as a rollback, a stand-by or a second process, and there is no undo. "The one-way step" below says what
+   happens otherwise and gives the statement that tells whether a database has passed the step.
+3. **The dashboard shows the progress of the change, or the owner has waived that for this change** (the owner's
+   decision: "the refusal and the dashboard show the progress"). **This release shows the progress in the refusal
+   alone**: the server has the read of a reader's counts, and no operation and no view of the dashboard delivers it.
+   The view is another unit's and is not built for Chronicle.
+4. **The vectors of the pieces that search no longer serves are cleared, and `ch_chunks` is vacuumed**
+   ([Vectors of pieces that search no longer serves](#vectors-of-pieces-that-search-no-longer-serves-migration-039):
+   the operator's script `chronicle/scripts/clear-unserved-vectors.sql`, then the `VACUUM` of its "Afterwards"). A
+   change writes a new row of `ch_chunks` for every piece that it embeds again, and the space that the clearing and
+   the vacuum free inside the table is what those rows can use. The script is run before the change, not during it,
+   when the change's publications and retirements write the same table.
+5. **The unit that gives a new space's vectors their stored form has landed.** The owner decided that vectors written
+   from the first change of the model on are 2-byte floats, with no conversion of the existing archive. **That unit
+   is not built.** It is specified (`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`); this release
+   stores the vectors of every space as 4-byte floats, in the columns it has. A change performed before that unit
+   writes 4-byte vectors, and the decision can then be met only by the conversion that it excludes.
+6. **A change was measured, and the expected length of the refusal is stated from it.** **No measurement exists.**
+   How long a change takes on a deployment, and so for how long its readers' semantic and hybrid searches are refused,
+   is not known until one is made; "How long" below names what bounds it.
+7. **No rolling upgrade, and every process restarted.**
+   - The first start of this release on a database is made with every process of an earlier release stopped, and no
+     process of an earlier release is started on that database afterwards. A worker process of an earlier release
+     that is bound to the deployment's new profile, or comes to be (the release with the embedding identity adopts a
+     reported manifest at its start, and retargets nobody), claims the jobs that the change queued and asks the
+     annotation model for every window of them, where this release takes the published decisions; and it fails
+     `internal`, which ends its server, on a reference of this release's jobs that it cannot read ("The one-way
+     step").
+   - At a change, the start that adopts is the first step of restarting every process of the deployment. `migrate`,
+     the start of a second server and the start of a stand-by are starts: each retargets, beside whatever still
+     serves. Every other process is restarted once the first has adopted; until then it refuses the retargeted
+     owners what "A process of the earlier identity" below lists.
+   - A process with a declared identity is stopped before its endpoint changes. It asks nothing of the embedding
+     server and checks no answer: on an endpoint that was changed to another model without the stop it goes on
+     storing the new model's vectors under the profile of the earlier space, and its searches compare vectors of
+     two models ("A declared identity" below).
+
+#### The order of a change
+
+1. This release is installed with the identity unchanged, every process of an earlier release stopped first
+   (precondition 7). While no second embedding space of an annotation identity is registered, the installation is
+   rolled back like any release ("The one-way step"). Then the count is taken (precondition 1; not built).
+2. The backup (precondition 2). It precedes the start of step 10; where the model was changed under an earlier
+   release, it precedes the first start of this release.
+3. The dashboard's progress, or the owner's waiver (precondition 3; the view is not built).
+4. The word lists of migration 036 are built ([Word lists](#word-lists-migration-036)): a start of a large archive
+   refuses until they are. During a change every new search row gets its list from the trigger, as any search row
+   does.
+5. The removal of the embedding parts of ended runs has reached its end
+   ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038):
+   `chronicle/scripts/embedding-part-counts.sql` prints `EMBPARTS.removable|0`). It is independent of the change;
+   done before it, its statements do not write beside the change's.
+6. The clearing of the unserved vectors and the vacuum (precondition 4).
+7. The stored form of a new space's vectors (precondition 5; not built).
+8. The measurement (precondition 6; not made).
+9. For another number of dimensions: the vector index of the new dimensions is built concurrently, while the process
+   of the earlier identity serves ("The vector index of the configured dimensions" below). Over more than 1 GiB of
+   search rows a start refuses without it.
+10. The embedding server serves the new model (a reported identity: every serving process of Chronicle then holds),
+    or every process is stopped and the endpoint and the `embedding` block are changed (a declared identity). Then
+    the start that adopts (under the NixOS module that is the unit `chronicle-migrate`, which runs before the
+    server's), and then the restart of every other process of the deployment (precondition 7).
+11. After the change, when no return to the earlier model is intended: the index of the earlier dimensions is
+    dropped ("The vector index of the configured dimensions"), or, after a change between two spaces of the same
+    dimensions, the index is built again ("Two spaces of the same dimensions").
+
+#### What the start does
+
+- **Migration 040** (applied by every start) creates two tables and nothing else: `ch_run_continuations` (which run
+  a job continues that was put in another job's place) and `ch_embedding_space_changes` (the record of each
+  retargeting). It rewrites no row and adds no lock to a start: its foreign key asks for `ch_jobs`, which every start
+  holds exclusively from migration 003 on. An earlier release neither reads nor writes the two tables.
+- **Who is retargeted.** Every start, whatever it decided of its manifest (kept, adopted or unverified), in its
+  first transaction, once the deployment's profile is registered and every user has a target: each owner whose
+  target is a registered profile of the deployment's annotation identity on another embedding space gets the
+  deployment's profile as its target, at its next epoch. A claim taken under the earlier target writes nothing
+  afterwards. An owner whose target is a profile of another annotation identity, or a profile that is not
+  registered, is not moved; "The embedding identity" above says what such an owner is refused. The start decides on
+  stored rows: the first start of this release also moves the owners that an earlier release's adoption left behind,
+  and a start that finds no owner to move writes nothing.
+- **The jobs of their sessions.** In the same statement, for the sessions of the retargeted owners that are not
+  purged:
+  - every unfinished job of another profile than the deployment's (Queued or Running; held, deferred and leased
+    ones included) ends `Failed` with the error `embedding-space-superseded`, and the answers kept for an unfinished
+    annotation chain of it are dropped;
+  - every job of another profile that had failed at its session's head keeps its state and its error, and gets
+    another run;
+  - each session whose head revision has a job under its owner's earlier target gets the job of that head under the
+    deployment's profile, unless the session is published under the deployment's profile at its head already:
+
+    | The job under the earlier target was | The head revision is published under the deployment's annotation identity | The job under the deployment's profile |
+    |---|---|---|
+    | Queued or Running | yes or no | Queued, no attempt charged, with the earlier job's waiting time and class |
+    | Complete | yes | Queued, no attempt charged, bulk work that waits from the start's time: the session is embedded again |
+    | Complete | no | none |
+    | Failed | yes | Queued, no attempt charged, bulk work that waits from the start's time |
+    | Failed | no | Failed, with the earlier job's error, failure stage and attempts: carried, for its owner to retry |
+
+    A job that stands in the place of an unfinished or a failed one continues that job's run: it takes the decisions
+    which that run had accepted for content that is not published. A session whose head has no job under the earlier
+    target gets none. The third row arises where a session was rebuilt under another annotation identity and its
+    owner then switched back without backfill: nothing of the deployment's annotation identity is published there to
+    embed again, and it becomes a waiting session (below).
+  - Nothing else is written for the change. What is published stays published, and every stored vector stays as it
+    is until its session's own new publication replaces it. The staged generations of the ended jobs are removed by
+    the maintenance pass, and the embedding parts of the runs that the ended and the failed jobs had are removed as
+    those of any ended run ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)).
+- **All of it or nothing.** The adoption, the registered profile, the moved targets, the ended and the new jobs and
+  the record of the retargeting are written in that one transaction. A start that fails in it (a refusal, the
+  `conflict` of a start that another start's adoption overtook, a failure of the database, a deadlock beside a serving
+  process) leaves the ledger of manifests, the targets and the jobs as they were, and the start made again decides
+  anew and retargets. A start that fails after it (the projection's backfill, the last phase) leaves the retargeting
+  done: the next start finds no owner to move, and logs the record that the failed start left.
+- **Beside a serving process** a start can be ended as the victim of a deadlock before it retargets, as every start
+  can ("A start beside a serving stand-by, after the first application" under
+  [Browser sessions on the shared account tables](#browser-sessions-on-the-shared-account-tables-migration-034)). A
+  start that is ended has written nothing: its process ends with the one line of a failed start and is started again,
+  and that start retargets.
+- **The lines.** A start that succeeded logs them among its lines (`serve`: info lines `chronicle start …` once the
+  server listens, before its workers claim their first job; `migrate`: lines `chronicle …` on standard error):
+  - the adoption's line, with the adopted and the replaced manifest: `embedding manifest adopted id=… model=…
+    revision=… dimensions=… replaced=…`;
+  - after an adoption, and only where owners are left on a profile of another embedding space, or on one that is
+    not registered: `embedding manifest adopted: owners whose target profile is of another embedding space keep
+    their earlier profile until they rebuild their archive index owners=N`. `N` counts the owners that the start did
+    not move, and no retargeted one;
+  - `embedding space last changed: at=… profile=… space=… earlierProfiles=… owners=… jobsEnded=… jobsQueued=…
+    failuresCarried=… runsContinued=… chainsDropped=…`, the record of the latest retargeting that the database
+    holds. Every later start that succeeds logs it again, whether or not it retargeted, so the line is not lost when
+    the start that retargeted failed in a later phase. A database that no start retargeted logs none.
+
+  | In the line | Is |
+  |---|---|
+  | `at` | the time of the retargeting's transaction, in UTC |
+  | `profile`, `space` | the profile that the owners were moved to and its embedding space, by their ids |
+  | `earlierProfiles` | the number of distinct profiles that the retargeted owners had targeted |
+  | `owners` | the owners retargeted |
+  | `jobsEnded` | the unfinished jobs ended `embedding-space-superseded` |
+  | `jobsQueued` | the jobs queued under the new profile: the sessions that will be embedded again, or indexed, under the new space |
+  | `failuresCarried` | the failed jobs written under the new profile with their failure, for their owners to retry |
+  | `runsContinued` | the new jobs that continue the run of the unfinished or failed job in whose place they stand |
+  | `chainsDropped` | the windows whose kept answers of an unfinished annotation chain (`indexing.annotationContinuations`) were dropped with the ended jobs; each is asked whole again |
+
+  The numbers are of the moment of the retargeting, not of the progress since.
+- **The vector index of the configured dimensions.** The semantic legs go through `ch_search_hnsw_d<d>`, one index
+  for each number of dimensions `<d>`. A start builds it in its first transaction only while `ch_search_chunks`
+  measures at most 1 GiB (`pg_table_size`: the rows with their out-of-line vectors, without the indexes). The build
+  reads every stored vector, also for a number of dimensions that no row has yet, under a lock that stops every
+  writer of search rows until the start's transaction ends. Over a larger table a start that finds the index missing
+  is refused `migration-required`, with the message `ch_search_chunks has <bytes> bytes, more than the 1073741824 a
+  start builds index ch_search_hnsw_d<d> on; before starting this release, in psql as the table's owner (the serving
+  release may keep running): SET statement_timeout=0; SET lock_timeout=0; <the build>;`. A start that finds the index
+  invalid is refused at any size: `index ch_search_hnsw_d<d> is invalid (an interrupted concurrent build); before
+  starting this release, in psql as the table's owner (the serving release may keep running): SET
+  statement_timeout=0; SET lock_timeout=0; DROP INDEX CONCURRENTLY ch_search_hnsw_d<d>; <the build>;`. **The gate is
+  asked twice**: before the start's first migration, and again immediately before the build. An index dropped or left
+  invalid, or a table grown across the bound, between the two refuses the start at the second, and its transaction
+  rolls back with what its migrations did. A refused start leaves nothing: no adoption, no registered space, no
+  moved target and no record. The build, with the new space's number of dimensions for `<d>` (the refusal's message
+  holds it with the number filled in), in psql as the owner of the table, without the service's timeouts:
+
+  ```sql
+  SET statement_timeout = 0;
+  SET lock_timeout = 0;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_search_hnsw_d<d> ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec(<d>)) halfvec_cosine_ops) WHERE vector_dims(embedding)=<d>;
+  ```
+
+  So before a change to another number of dimensions the operator builds the index while the process of the earlier
+  identity still serves. A process that is restarted first refuses to start, and serves nothing until the build has
+  ended. While the build runs the index is invalid, and a start made then is refused with the message of an
+  interrupted build (inferred from the gate's check and PostgreSQL's concurrent build; no case runs a start beside a
+  build): the index is dropped only if the build was in fact interrupted. The start finds the index by its name and
+  its validity, and does not detect a valid index of that name with another definition.
+
+  No start drops an index. After a change to another number of dimensions the index of the earlier dimensions stays,
+  and no semantic leg of a process of the new identity goes through it. When no return to the earlier model is
+  intended, it is dropped, in psql as the owner of the table and with the two `SET` lines above:
+  `DROP INDEX CONCURRENTLY ch_search_hnsw_d<the earlier d>;`. A later start under a space of those dimensions needs
+  the index again, by the rule above.
+
+#### While the archive is embedded again
+
+- **The job of a session.** It is an ordinary indexing job under the new profile, claimed as any job is. It has no
+  parent publication, so it indexes every window of its revision, embeds every piece itself (it reads no embedding
+  part and no vector of the earlier generation) and publishes a whole generation. The generation that this replaces
+  keeps its text, so that its earlier views stay readable, and loses its search rows and its vectors
+  ([Vectors of pieces that search no longer serves](#vectors-of-pieces-that-search-no-longer-serves-migration-039)).
+  For a window of published content (every fragment of it is of a message of the published revision) the job takes
+  the decision that the published generation was built from, when a hash computed again from stored rows shows that
+  the decision was made for that window's input (its text and the passage carried into it); otherwise the window
+  fails `annotation-decision-unmatched` (below). For such a window it reserves no annotation attempt and sends no
+  annotation request, at any attempt. For content beyond the publication (a head ahead of its publication, a session
+  never published) it takes what a run of the session had accepted and not published, from the run it continues or by
+  the content's hash across the profiles of its annotation identity, and asks the annotation model only for a window
+  that no run decided. A job that indexes more than 100 windows is deferred to the large-job lane (`waiting`) or
+  permit (`source-id`) and runs there one at a time, so the sessions of more than 100 windows are embedded again one
+  after another.
+- **A session that gets a new revision meanwhile.** The new head's job is queued under the new profile with the
+  waiting time and the class of the queued job that it replaces, so the appended content of a session that waits as
+  bulk work waits in the same place. It continues no run; for its windows of published content it takes the
+  published decisions, as above.
+- **The claim order.** Under `indexing.claimOrder` `waiting` the jobs that the start queued for published sessions
+  are bulk work that waits from one time, so they are taken in the order of their sessions' ids; a job in the place
+  of an unfinished one keeps that job's waiting time and class; and a new session's job is fresh work, which the
+  lanes that prefer fresh work take before any bulk job. `reseed-claim-order` during a change files as bulk work
+  every unfinished job that embeds a published session again, also one that the start had queued as fresh work in
+  the place of an unfinished job ("Start fill" and "Reseed" under
+  [Claim order columns](#claim-order-columns-migration-033)). Under `source-id`, the default, there is no class: a
+  claim takes an owner's jobs in the order of their sessions' ids, and a new session waits its turn among the
+  sessions that are embedded again. **A change under `source-id` gives new sessions no precedence.**
+- **What a reader is answered.** For a reader, each session that it may read (its own, and those of the owners with
+  whom it shares a group), whose owner is enabled and has indexing on, and that is published under a registered
+  profile is one of three:
+  - *embedded*: published under a profile of the embedding space that the deployment searches;
+  - *pending*: published under a profile of another embedding space, its owner targets the deployment's profile,
+    and the job of its head revision under that profile is Queued or Running (held and deferred ones included). The
+    change is working on it;
+  - *waiting*: published under a profile of another embedding space, and not pending: the job of its head failed
+    (with `annotation-decision-unmatched`, with a carried failure or with any other error), or its head has no job
+    under the deployment's profile, or its owner targets another profile. It is embedded again only after a person
+    acts.
+
+  While one of them is pending, that reader's semantic and hybrid search (the dashboard's search, the MCP tool
+  `search_sessions`, the command-line client's `search`) and its archive search with a text operand in the Semantic
+  or the Hybrid mode are refused, under a scope of sessions as without one: `unavailable`, "semantic and hybrid
+  search are refused while the archive is embedded again after a change of the embedding model: E of T sessions that
+  you can read are embedded; word search is not affected". E is the number of the reader's embedded sessions and T
+  that of its embedded and pending ones. Every wire carries the code and the text. No client falls back to word search
+  on this refusal: the command-line client's `search` without `--mode` falls back only on a failed query embedding
+  (`model-transport`, `model-timeout`, `model-http`) and on a hold (`embedding-held`), so its user asks with `--mode
+  lexical`. The refusal ends for a reader when the last pending session that it can read is published or has failed.
+  **No reader is refused for a waiting session**, or for an owner whose target is a registered profile of another
+  embedding space. Where a session that the reader may read is published under a profile that is not registered, or
+  has an owner without a target of a registered profile, the refusal is the one of before this release, `unavailable`,
+  "visible publications or owner targets have an unknown or incompatible embedding profile", also while another
+  session is pending: waiting for jobs does not end that state.
+
+  A waiting session, in each mode. A pending one is found by its words in the same way.
+
+  | Asked by | Mode | A waiting session |
+  |---|---|---|
+  | the search | lexical | found by its words |
+  | | semantic | not found |
+  | | hybrid | not found, also not by its words: the hybrid mode's text leg reads only pieces of the embedding space that the deployment searches |
+  | the archive search, a text operand | Lexical | found: the operand is matched against the head's text |
+  | | Semantic | no member of the operand |
+  | | Hybrid | a member of the operand by its words (a piece of its published generation, or a metadata value of its head), and not by its vector |
+
+  So a negated text operand of an archive expression holds for every waiting session in the Semantic mode, and in
+  the Hybrid mode for every waiting session without the operand's words; in the Lexical mode it is exact. Nothing in
+  a search result says that waiting sessions are missing from it, and this release has no view that counts them
+  (precondition 3): their failed jobs in **Activity** are what shows them.
+- **How far the change is.** A reader reads it in the refusal's two numbers. An operator has the start's line (the
+  sessions queued at the retargeting), each owner's jobs in **Activity**, and the workers' lines (`windows accepted
+  … reusedDecisions=N`, the decisions that an attempt took from another run). The server's read of a reader's three
+  counts (embedded, pending, waiting) has no operation and no view in this release.
+- **A process of the earlier identity, until it is restarted.** It keeps the profile it was started under.
+  - *With a reported identity* it holds once the embedding server reports the other manifest ("The embedding
+    identity" above): its lanes begin no claim, and its semantic and hybrid searches answer `embedding-held`.
+  - *With a declared identity* it never holds, and its semantic and hybrid searches are not refused: "A declared
+    identity" below says what they answer once the endpoint has changed.
+  - For the retargeted owners a process of either kind refuses every ingest and upload while the owner's indexing is
+    on (`unavailable`, "retained target profile is not executable by this deployment"), so their collectors are
+    refused until the restart; it refuses their Activity reads and their retries; and the claims that it holds of
+    their jobs write nothing. Reads of sessions and word search are served.
+  - For an owner that the start did not retarget (an owner of another annotation identity) it goes on as before.
+    It still applies a **Switch without backfill** that such an owner confirms: the owner then targets that
+    process's profile, and the next start under the new space retargets that owner.
+
+  Nothing fences a process of the earlier identity: every process is restarted once the first has adopted.
+- **An owner's selection from before the start.** A rebuild or a **Switch without backfill** that a retargeted owner
+  had previewed before the start names the earlier target and epoch. Confirmed afterwards it is refused, and nothing
+  of it is applied. The rebuild's is refused `conflict` ("owner reindex selection changed; preview again"). The
+  switch's is refused `unavailable` ("incompatible embedding space for profile switch") while the owner's target is
+  of another embedding space than the profile of the process that is asked, and `conflict` ("profile switch selection
+  changed or already current") where the two are of one space again, as after a return to the earlier model. A
+  rebuild that the start interrupts reports the members that it had not completed as superseded and is asked for
+  again; the sessions' new jobs take the published decisions, and not what the rebuild had decided.
+- **How long.** Not known: no change was measured (precondition 6), and a change's duration on a deployment is not
+  known until one is. A reader who can read most of the archive is refused for about as long as the change takes.
+  What bounds it: the embedding server's rate (one request for each `indexing.embeddingBatchSize` pieces of a
+  window, at most 16); an insertion into the vector index for every piece; the large-job lane, which takes the
+  sessions of more than 100 windows one after another; new sessions, which the lanes that prefer fresh work take
+  first under `waiting`; a hold, or the back-off of a failing model server; and, after each job that fails, its
+  lane's wait of 2 s before the next claim. The sessions of the earlier revision format are the slow ones: where a
+  published head is stored without an epoch (a whole snapshot, from before the epoch layout of migration 024), the
+  job's reads of a published decision read that whole stored snapshot again for each window of published content
+  (not measured on a server; the model-change specification's amendment B12 has the sizes read on the team's
+  database).
+
+- **Space.** A change writes every piece of every session that it embeds again as new rows of `ch_chunks` and of
+  `ch_search_chunks`, with their entries in the indexes and their word lists. A session's earlier and new rows exist
+  together from its new publication's first batch until the retirement of the replaced generation has ended, and the
+  replaced generation's text stays, so every change adds the text of what it embeds again once more. The files do not
+  shrink by themselves. The model-change specification (section 8.4) has estimates for the team's database; none of
+  them is measured on a change.
+
+#### The two job errors of a change
+
+- **`embedding-space-superseded`** (no failure stage): an unfinished job of the earlier profile that the start
+  ended. Its owner has nothing to do. Where it was the job of its session's head, the job under the new profile
+  stands in its place, with its place in the claim order, and continues its run. It cannot be retried: it is no job
+  of its owner's target (`RetryJob` answers `conflict`, "job superseded by the target model profile", and **Retry
+  failed** does not select it).
+- **`annotation-decision-unmatched`** (failure stage `Annotation`): a job that embeds its session again found, for a
+  window of published content, no decision of the published generation that is verified for the window's input. The
+  code is terminal: the job is `Failed` at once, whatever its attempts, and no annotation request was sent. The
+  worker logs, as warnings, `window decision unmatched jobId=… fence=… windowOrdinal=… totalWindows=…
+  publishedGeneration=… governingVersion=… stored=own|reference|none verified=input|named|none
+  contentKey=true|false` (what the run of the published generation held at the window, a decision of its own, a
+  reference to another run's or nothing, and how far that was verified), then `window failed …` and `job failed …`;
+  its lane then waits 2 s before its next claim. The windows before the failing one were embedded, and their
+  embedding parts stay while the job is `Failed` at its session's head.
+  - *The session meanwhile.* It stays published as it was, and is a waiting session (above): word search serves its
+    published revision, semantic and hybrid search do not, and no reader is refused for it. It is indexed no
+    further: the job of a new revision has the same published content and fails at the same window, so content that
+    is appended is not published.
+  - *What its owner can do.* **Retry indexing job** and **Retry failed** queue the job again with its run: it takes
+    the windows it had taken, fails at the same window with the same code, and asks no annotation model. **Rebuild
+    archive index** lets the annotation model decide again, for the owner's whole archive: it annotates and embeds
+    every window of every session of the owner, and retires the earlier generations of the sessions it replaces,
+    whose exact pins then answer `indexed-view-retired`. No operation rebuilds one session.
+  - *Which sessions.* One class is known before any change is run, from the code and the documents of its time, and
+    was counted on no database (the model-change specification, section 4.9): a session whose published decisions
+    were accepted while its job had a profile id of model identity v1, before the legacy retirement of November
+    2026. The hash stored with such a decision holds the v1 profile id, which no stored row names any more. How
+    many sessions of an archive these are is what precondition 1 counts.
+- **A carried failure** is no error of its own: a job that had failed at a head ahead of its session's publication,
+  or of a session never published, is written under the new profile with the error, the failure stage and the
+  attempts it had. Nothing runs until its owner retries it (**Retry indexing job**, **Retry failed**); the retried
+  job takes the published decisions and what the failed run had accepted, and asks the annotation model only for a
+  window that no run decided. Until then a published session of this kind is a waiting session: before the change
+  the semantic and hybrid modes served its published revision, and after it they do not.
+- **A failure that fails many jobs** (the embedding server refusing during the change until the attempts are spent)
+  leaves their sessions waiting and their readers not refused. The jobs' states in **Activity** show it, and each
+  owner's **Retry failed** queues them again.
+
+#### A declared identity
+
+Every value of a declared `embedding` block is part of the identity: `model`, `revision`, `dimensions`,
+`sendDimensions`, `queryPrefix` and `documentPrefix`. An edit of any of them, a new revision text for the same weights
+included, is another embedding space: the next start adopts it, retargets the owners and queues every published
+session to be embedded again, with every precondition above. Nothing warns before the start: the edit is in a file
+that only a start reads. Restoring the value before any session was replaced costs nothing ("A change during a change,
+and a return" below).
+
+**The order is a precondition.** A process with a declared identity asks nothing of the embedding server and checks
+no answer. If its endpoint begins to answer with another model under the same name and the same dimensions while the
+process serves, the process goes on: it stores the vectors that the new model gives for new content under the profile
+of the earlier space, and it embeds each query with the new model and ranks that vector against the stored vectors of
+the earlier one. The hits are ranked wrongly, nothing is refused and nothing says so. A start of another process does
+not end it either: once that start has retargeted the owners, the process that still serves refuses no reader for
+them. So the order is the operator's:
+
+1. stop every process of the earlier declaration;
+2. change the endpoint and the `embedding` block;
+3. start.
+
+`migrate`, or the start of a second process, beside a serving process of another declaration is not supported. A
+reported identity needs no such order, because its process holds; the restart of every process and the one-way step
+(preconditions 7 and 2) hold for both kinds.
+
+#### A change during a change, and a return
+
+Nothing above is of a first change alone: a start decides on stored rows.
+
+- **The embedding server reports a third manifest while the archive is embedded again.** The running process holds;
+  the next start adopts the third manifest and retargets again. A session that is still published under the first
+  space has its unfinished job of the second profile ended, and the job of the third profile takes its place in the
+  order and takes the decisions of the first space's publication. A session that is published under the second space
+  is queued as bulk work and embedded a third time, from the same decisions. A carried failure is carried on. Each
+  change leaves one more generation, with its text, of every session that it embeds again.
+- **A return to the earlier model.** The earlier manifest has the id it had, so its profile is the profile it was,
+  and the start that adopts it retargets the owners again. A session that the change had not yet replaced is not
+  embedded again: it is published under the earlier profile at its head, gets no job, and is searched from that
+  start on. A session that the change had replaced is embedded again, from its decisions: its generation of the
+  earlier space lost its search rows and its vectors when it was replaced. A session whose head moved during the
+  change gets the job of its head under the earlier profile. So a return costs nothing before any session was
+  replaced, costs a change again for exactly the sessions that were, and is a whole change once the change had
+  ended. While a process only holds and has not been started again, nothing was replaced: putting the earlier model
+  back ends the hold.
+
+#### Two spaces of the same dimensions
+
+A change that keeps the number of dimensions (another revision text, another model of the same width) needs no new
+index: `ch_search_hnsw_d<d>` holds the rows of every space of `<d>` dimensions. What
+holds then: no row of another embedding space is returned, ranked or counted by a semantic leg, because every leg
+tests the row's dimensions and that its profile is a registered profile of the space that the deployment searches.
+What does not hold: that no vector of another space is compared. The first pass of a leg goes through a graph that
+both spaces share: an entry of the earlier space is visited, its row is read and then rejected, and each rejected
+entry spends the scan's budget. While rows of the earlier space are in the index (generations not yet replaced or
+retired, entries not yet vacuumed, and the pieces of waiting sessions for as long as they wait) a leg can come back
+short. A short leg is run again under the larger budget or ranked exactly, and fails if it is still short
+(`unavailable`, "semantic candidates incomplete: the vector index scan ended before it reached the nearest matching
+chunks …"): a leg is complete or refused, never partial. A search under a scope ranks the scope's pieces exactly and is
+not affected. How often a leg is short after such a change was not measured. After the change the index is built
+again from the rows that are left, in psql as the owner of the table:
+
+```sql
+SET statement_timeout = 0;
+SET lock_timeout = 0;
+REINDEX INDEX CONCURRENTLY ch_search_hnsw_d<d>;
+```
+
+The unit that gives a new space's vectors their stored form (precondition 5) is not built; with it a new space's
+vectors will have an index of their own, also at the dimensions of the earlier space.
+
+#### The one-way step
+
+- **While no second embedding space of an annotation identity is registered**, this release changes nothing that an
+  earlier release meets: no start retargets, the two tables of migration 040 (`ch_run_continuations`,
+  `ch_embedding_space_changes`) stay empty, and a job reads and records annotation decisions as the release before
+  did. The installation is then rolled back like any release: every process of this release is stopped, and the
+  earlier release is started. It needs no script; the two tables and the migration's row can stay, since an earlier
+  release neither reads nor writes them.
+- **A start that retargets is a one-way step for the release.** A second embedding space is registered by then, by
+  that start or by the start of an earlier release that adopted. No row keeps the targets that the retargeting
+  replaces, and nothing undoes it. After it no process of a release before this one is started on the database:
+  - a worker of an earlier release that claims a job whose run holds a reference to a decision of a job of another
+    profile, or to a decision without a content hash, fails `internal`, which ends its worker and with it its
+    server, at every start again for as long as that job can be claimed. After a retargeting the jobs of this
+    release record references of both kinds;
+  - an earlier release has no "the published decision, or fail". It treats every job that the retargeting queued as
+    an ordinary job without a parent publication and asks the annotation model for every window that the content
+    hash of its own profile does not find: for a session that was queued to be embedded again, every window. It
+    would publish those answers in the place of the published annotations;
+  - nothing stops a process of an earlier release that still runs when a start of this release retargets. One that
+    is bound to the earlier manifest claims nothing of the retargeted owners: its profile is their target no more.
+    One that has adopted the new manifest itself serves under the new profile, and from the retargeting's commit on
+    it claims the jobs that the retargeting queued, and annotates them. This is why every process of an earlier
+    release is stopped before the start, and not only none started after it.
+- **Whether a database has passed the step.** A row of
+
+  ```sql
+  SELECT policy,descriptor,count(DISTINCT embedding_space) FROM ch_index_profiles GROUP BY 1,2 HAVING count(DISTINCT embedding_space)>1;
+  ```
+
+  means that a second embedding space of some annotation identity is registered. The statement is also taken before
+  this release is installed: on a database where it returns a row then, the installation is itself the one-way
+  step, also where the first start retargets nobody, because the jobs of this release there take decisions across
+  the registered profiles of their annotation identity and record references that an earlier release cannot read.
+- **The way back is the backup** (precondition 2). No undo exists, and none is specified.
+
+Chronicle's storage on ClickHouse retargets nobody: it has no publications, and a start there leaves an owner of
+another embedding space as it is.
 
 ### Optional managed GPU model serving
 
@@ -1422,7 +1924,7 @@ A direct `pi` launch needs no wrapper: Pi's MCP entry resolves its Authorization
 - Review **Activity** and retry failed jobs after correcting the model/configuration. Durable leases and fencing recover interrupted workers; newer archive revisions cannot be replaced by stale workers.
 - Collector `--status` shows coverage, pending requests, quarantines and conflicts. Lost acknowledgements retry the same bytes/request ID. Resolve CAS conflicts explicitly; do not silently rewrite expected revisions.
 - Exclusions/redaction act before spool/upload. Purge an accidentally uploaded source, then drop/tombstone or exclude it locally; see the collector's `--drop` procedure. Redaction cannot guarantee recognition of arbitrary secrets in prose.
-- Changing the annotation model, revision or request policy changes the index profile. `strict-json-schema-32k` sends the same schema as `strict-json-schema`, with `max_tokens=32768` and no model-template override. Startup does not retarget existing owners. If the embedding space is unchanged, use **Maintenance → Review profile switch → Switch without backfill** to use the deployed profile for new sessions and new revisions only. This queues zero replacement jobs, stops unfinished work on obsolete profiles, and leaves existing publications and historical views intact. Use **Rebuild archive index** instead only when you want to replace the existing archive index. Verify any rebuild cohort to completion rather than treating queued work as success.
+- Changing the annotation model, revision or request policy changes the index profile. `strict-json-schema-32k` sends the same schema as `strict-json-schema`, with `max_tokens=32768` and no model-template override. Startup does not retarget existing owners for such a change; a changed embedding model is another matter, which the start itself acts on ("A change of the embedding model" under "Models"). If the embedding space is unchanged, use **Maintenance → Review profile switch → Switch without backfill** to use the deployed profile for new sessions and new revisions only. This queues zero replacement jobs, stops unfinished work on obsolete profiles, and leaves existing publications and historical views intact. Use **Rebuild archive index** instead only when you want to replace the existing archive index. Verify any rebuild cohort to completion rather than treating queued work as success.
 - Back up the **whole** database, including archive, memberships, receipts, jobs and index profiles. Use `pg_dump`/`pg_restore` or a tested PostgreSQL backup system; periodically restore into a separate database and verify raw retrieval and search. An index-only backup is insufficient.
 
 ## Verification

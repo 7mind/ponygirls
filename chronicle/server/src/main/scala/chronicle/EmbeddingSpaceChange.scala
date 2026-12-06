@@ -23,7 +23,8 @@ import scala.util.Using
   *
   * It is a one-way step for the release: no row keeps the targets that it replaces, and an earlier release would
   * treat the jobs that it queues as ordinary jobs and ask the annotation model for every window of them (the
-  * specification above, 3.2, with the preconditions of a start that retargets). */
+  * specification above, 3.2; the preconditions of a start that retargets are the operator's and are stated in
+  * docs/operations.md, "A change of the embedding model"). */
 object EmbeddingSpaceChange {
   /** The error of a job that a retargeting ended: its owner's target moved to a profile of another embedding space
     * while the job was unfinished (U7.R4). No retry takes such a job: it is of a profile that is not its owner's
@@ -148,7 +149,8 @@ object EmbeddingSpaceChange {
     * transaction is READ COMMITTED, the level a start sets its first transaction to: a connection of another level,
     * whose snapshot could be older than its locks, is refused before anything is read, `internal`. The locks are row
     * locks; beside a serving process a start waits for, or is ended at, the table locks of its migrations before it
-    * comes here (the specification above, 3.2 and 3.3), and a start that is ended has written nothing.
+    * comes here (the specification above, 3.2 and 3.3; docs/operations.md, "A start beside a serving stand-by, after
+    * the first application"), and a start that is ended has written nothing.
     *
     * With no owner selected nothing is locked and nothing is written, the record included: a start under the profile
     * that the owners target, a second start, a start whose owners are of another annotation identity. No temporary
