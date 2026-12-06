@@ -20,13 +20,18 @@ test('a bound of time is read as recall reads it, and keeps what a text says bey
     try { queryOf({ query: 'x', after: sample }, []); } catch { recall = false; }
     assert.equal(instantOf(sample) !== null, recall, sample);
   }
-  assert.deepEqual(instantOf('2026-12-06'), { milliseconds: Date.parse('2026-12-06T00:00:00Z'), beyond: 0 }, 'a date is its first instant in UTC');
-  assert.deepEqual(instantOf('2026-12-06T10:00:00+02:00'), { milliseconds: Date.parse('2026-12-06T08:00:00Z'), beyond: 0 });
+  assert.deepEqual(instantOf('2026-12-06'), { milliseconds: Date.parse('2026-12-06T00:00:00Z'), beyond: '' }, 'a date is its first instant in UTC');
+  assert.deepEqual(instantOf('2026-12-06T10:00:00+02:00'), { milliseconds: Date.parse('2026-12-06T08:00:00Z'), beyond: '' });
   // A time written finer than a millisecond is later than the millisecond it begins in, and earlier than the next.
   const [start, within, next] = [stampOf('2026-12-06T10:00:00.000Z')!, instantOf('2026-12-06T10:00:00.0001Z')!, instantOf('2026-12-06T10:00:00.001Z')!];
-  assert.deepEqual(within, { milliseconds: start.milliseconds, beyond: 0.1 });
+  assert.deepEqual(within, { milliseconds: start.milliseconds, beyond: '1' });
   assert.ok(compareInstants(start, within) < 0 && compareInstants(within, next) < 0 && compareInstants(within, within) === 0);
   assert.ok(compareInstants(instantOf('2026-12-06T10:00:00.00019Z')!, instantOf('2026-12-06T10:00:00.0002Z')!) < 0);
+  // Zeros at the end say nothing; a digit says something however far out it stands.
+  assert.equal(compareInstants(instantOf('2026-12-06T10:00:00.25Z')!, instantOf('2026-12-06T10:00:00.250000Z')!), 0);
+  const far = `2026-12-06T10:00:00.000${'0'.repeat(30)}`;
+  assert.ok(compareInstants(instantOf(`${far}1Z`)!, instantOf(`${far}2Z`)!) < 0 && compareInstants(start, instantOf(`${far}1Z`)!) < 0);
+  assert.deepEqual(instantOf('2026-12-06T10:00:00.5Z'), { milliseconds: start.milliseconds + 500, beyond: '' });
   assert.equal(stampOf('no time'), null);
 });
 
@@ -36,7 +41,7 @@ test('the parameters of a call: what is read, the defaults, and what is refused'
   const all = { project: null, session: null, after: null, before: null };
   assert.deepEqual(read({ action: 'find', query: 'a b' }), { question: { kind: 'find', query: 'a b', mode: 'words', filter: all, limit: 10, offset: 0, view: null, ...asker }, scope: 'project', offset: 0 });
   assert.deepEqual(read({ action: 'find', query: 'a b', mode: 'literal', scope: 'all', session: 's', after: '2026-12-01', before: '2026-12-02T00:00:00Z', limit: 20, offset: 40, view: 'abc', place: 'ignored', direction: 'ignored' }),
-    { question: { kind: 'find', query: 'a b', mode: 'literal', filter: { project: null, session: 's', after: { milliseconds: Date.parse('2026-12-01T00:00:00Z'), beyond: 0 }, before: { milliseconds: Date.parse('2026-12-02T00:00:00Z'), beyond: 0 } }, limit: 20, offset: 40, view: 'abc', ...asker }, scope: 'all', offset: 40 });
+    { question: { kind: 'find', query: 'a b', mode: 'literal', filter: { project: null, session: 's', after: { milliseconds: Date.parse('2026-12-01T00:00:00Z'), beyond: '' }, before: { milliseconds: Date.parse('2026-12-02T00:00:00Z'), beyond: '' } }, limit: 20, offset: 40, view: 'abc', ...asker }, scope: 'all', offset: 40 });
   assert.deepEqual(read({ action: 'list', limit: 3, query: null, mode: null }), { question: { kind: 'list', filter: all, limit: 3, offset: 0, view: null, ...asker }, scope: 'project', offset: 0 });
   assert.deepEqual(read({ action: 'read', session: 's' }), { question: { kind: 'read', session: 's', place: null, direction: 'around', ...asker }, scope: null, offset: 0 });
   assert.deepEqual(read({ action: 'read', session: 's', place: '3:40:1:7', direction: 'before', scope: 'nonsense' }).question, { kind: 'read', session: 's', place: '3:40:1:7', direction: 'before', ...asker });

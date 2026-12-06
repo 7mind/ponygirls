@@ -144,9 +144,9 @@ export function jointFilters(files: readonly Fixture[]): Array<{ name: string; f
     ...projects.map((project, at) => ({ name: `days three to nine of project ${at}`, filter: { ...all, project, after: day(2), before: day(9) } })),
     { name: 'a span that holds nothing', filter: { ...all, after: day(5), before: day(5) } },
     // A tenth of a millisecond after the start of session-4: the session started before it, and not after.
-    { name: 'from a time finer than a millisecond', filter: { ...all, after: { ...day(4), beyond: 0.1 } } },
-    { name: 'before a time finer than a millisecond', filter: { ...all, before: { ...day(4), beyond: 0.1 } } },
-    { name: 'between two times finer than a millisecond', filter: { ...all, after: { ...day(3), beyond: 0.5 }, before: { ...day(4), beyond: 0.5 } } },
+    { name: 'from a time finer than a millisecond', filter: { ...all, after: { ...day(4), beyond: '1' } } },
+    { name: 'before a time finer than a millisecond', filter: { ...all, before: { ...day(4), beyond: '1' } } },
+    { name: 'between two times finer than a millisecond', filter: { ...all, after: { ...day(3), beyond: '5' }, before: { ...day(4), beyond: '5' } } },
   ];
 }
 
@@ -173,7 +173,7 @@ export function scanned(files: readonly Fixture[], redaction: Redaction, setting
 }
 
 /** A whole millisecond as the instant a bound names. */
-export const at = (milliseconds: number): Instant => ({ milliseconds, beyond: 0 });
+export const at = (milliseconds: number): Instant => ({ milliseconds, beyond: '' });
 /** The key of the part that a hit's place names: the place without where in the part the passage is. */
 export const keyOfPlace = (place: string): string => place.split(':').slice(0, 3).join(':');
 /** What a question of a test carries beside what it asks: no view (a first page), and no session that asks. */
