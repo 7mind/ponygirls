@@ -18,7 +18,9 @@ chosen, over queries that nothing before the choice has read.
               benchmark's rule); a query is of the cohort `held-out` (first asked before the benchmark's limit, and
               held out by the benchmark's split) or `later` (first asked in the window); a query whose folded
               text, whatever its service, equals a tuning query, a query of slice S or a written training query is
-              dropped. Lays out the run `final`: the benchmark's export of the corpora, with each session's last
+              dropped. The written training queries are those of the table that the chosen run trained on, by
+              that run's own records (training_of_the_choice): --train must name that table, and another one,
+              however valid, is a refusal that names both. Lays out the run `final`: the benchmark's export of the corpora, with each session's last
               timestamp and families from the new scan, and the tables R, T and H with their candidates by the
               benchmark's rule. Its record names every file it read, with its SHA-256 then. Counts by cohort and by
               reason; nothing of a query is printed.
@@ -33,7 +35,9 @@ chosen, over queries that nothing before the choice has read.
               there. A slice's record is written after its table; a slice whose table is there without its record
               was stopped, and is written again.
     manifest  the gate, before anything is embedded, ranked or graded. What a final run consists of is a fixed list
-              (manifest_now), every member required and held by its content's SHA-256: the recorded choice; every
+              (manifest_now), every member required and held by its content's SHA-256: the recorded choice; the
+              table that the chosen run trained on, part by part as its builder read it, with the chosen run's
+              arguments and the builder's record that name it; every
               file of the chosen run's delivered directory, as student_deliver.py recorded it before the run was
               scored and as the choice recorded it; the scan's record and the files the queries were taken from,
               the benchmark's dataset and export tables, each as `queries` recorded it when it read it; the
@@ -262,12 +266,50 @@ def folded_texts(lines):
     return {student_data.folded(line["text"]) for line in lines}
 
 
+def training_of_the_choice(student):
+    """The table of written training queries that the chosen run trained on, by the run's own records: the corpus
+    that the run's arguments name (<run>/args.json: corpus), and the table that the builder's record beside that
+    corpus (manifest.json) says the corpus was built from: its directory (inputs.fq), the SHA-256 of each of its
+    parts as the builder read it (inputs.fq_files_sha256) and the number of queries the builder read
+    (fq.input_queries). Refuses unless the table's parts are those, each with that SHA-256. Returns what binds.
+
+    The table's JSON-lines twin (queries.jsonl beside the parts, which the final test reads the written queries
+    from) had no digest recorded when the run trained. It is tied to the parts by its place beside them and by
+    the builder's count of queries (exclusion_tables), and from the manifest on by its SHA-256 among the
+    exclusion tables."""
+    chosen = recorded_choice(student)["chosen"]["run"]
+    arguments = os.path.join(student, chosen, "args.json")
+    corpus = store.required_json(arguments)["corpus"]
+    built_path = os.path.join(os.path.dirname(corpus), "manifest.json")
+    built = store.required_json(built_path)
+    table, parts = os.path.realpath(built["inputs"]["fq"]), built["inputs"]["fq_files_sha256"]
+    if not os.path.isdir(table):
+        raise SystemExit("refused: %s, the table the chosen run %s trained on, is not there" % (table, chosen))
+    there = sorted(name for name in os.listdir(table) if name.endswith(".parquet"))
+    if there != sorted(parts):
+        raise SystemExit("refused: the table %s holds other parts than the builder read for the corpus the chosen run %s trained on" % (table, chosen))
+    for name in there:
+        if member(os.path.join(table, name)) != parts[name]:
+            raise SystemExit("refused: %s is not as the builder read it for the corpus the chosen run %s trained on" % (os.path.join(table, name), chosen))
+    return {"run": chosen, "arguments": member(arguments), "corpus": corpus, "built": member(built_path), "table": table, "parts": dict(sorted(parts.items())),
+            "queries_the_builder_read": built["fq"]["input_queries"]}
+
+
 def exclusion_tables(data, student, train):
     """The tables whose texts a query of the final test may not equal, each with the number of lines the record of
     the run that wrote it gives it: {name: (path, count, the record's path)} for the tuning queries of R, T and H,
-    the queries of slice S and the written training queries."""
+    the queries of slice S and the written training queries. The written training queries are the choice's: the
+    table that `train` names must be the one the chosen run trained on (training_of_the_choice), and another, however
+    valid and counted, is a refusal that names both."""
     theirs = os.path.join(data, "runs", "tuning")
     prepared_path, s_path, fq_path = os.path.join(theirs, "prepare.json"), os.path.join(theirs, "queries", "S.record.json"), os.path.join(student, train, "fq", "record.json")
+    bound, named = training_of_the_choice(student), os.path.realpath(os.path.join(student, train, "fq"))
+    if named != bound["table"]:
+        raise SystemExit("refused: --train %s names the table %s, and the chosen run %s trained on the table %s (the corpus its arguments name, %s, was built from it); "
+                         "the written training queries of the final test are those of the choice's table" % (train, named, bound["run"], bound["table"], bound["corpus"]))
+    if store.required_json(fq_path)["queries"] != bound["queries_the_builder_read"]:
+        raise SystemExit("refused: %s says %d queries, and the builder read %d for the corpus the chosen run %s trained on" % (
+            fq_path, store.required_json(fq_path)["queries"], bound["queries_the_builder_read"], bound["run"]))
     prepared = store.required_json(prepared_path)
     out = {"tuning/" + name: (os.path.join(theirs, "queries", name + ".jsonl"), prepared["slices"][name]["queries"], prepared_path) for name in ("R", "T", "H")}
     out["tuning/S"] = (os.path.join(theirs, "queries", "S.jsonl"), store.required_json(s_path)["written"], s_path)
@@ -694,7 +736,7 @@ def manifest_now(setting, student, judge_dirs, arms, rankings):
     return {"of": kind_of(setting), "window": [setting.limit, setting.end],
             "choice": {"sha256": member(os.path.join(student, "choice.json")), "recipe": chosen["recipe"], "seed": chosen["seed"], "run": chosen["run"], "recorded_at": choice["recorded_at"]},
             "delivered": {"identity": student_data.files_identity(delivered), "files": dict(sorted(delivered.items()))},
-            "inputs": inputs, "exclusion_tables": exclusion, "draw": member(draw_path), "runs": runs, "corpus": corpus, "corpus_exports": exports,
+            "inputs": inputs, "exclusion_tables": exclusion, "training": training_of_the_choice(student), "draw": member(draw_path), "runs": runs, "corpus": corpus, "corpus_exports": exports,
             "arms": list(arms), "rankings": list(rankings), "judges": judges, "prompt": benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT),
             "scripts": {"commit": scripts_commit()}}
 
@@ -762,6 +804,7 @@ def manifest(arguments):
     now = written["manifest"]
     print(json.dumps({"resumed": existed, "written_at": written["written_at"], "of": now["of"], "choice": now["choice"], "delivered_identity": now["delivered"]["identity"],
                       "delivered_files": len(now["delivered"]["files"]), "inputs": len(now["inputs"]), "exclusion_tables": len(now["exclusion_tables"]),
+                      "parts_of_the_training_table": len(now["training"]["parts"]),
                       "members_of_the_runs": {run: len(members) for run, members in now["runs"].items()}, "arms": now["arms"], "rankings": len(now["rankings"]),
                       "judges": {judge["role"]: judge["key"] for judge in now["judges"]}, "prompt": now["prompt"], "commit": now["scripts"]["commit"]}))
 
@@ -791,7 +834,7 @@ def main():
     two.add_argument("--student-dir", required=True)
     two.add_argument("--scan-dir", required=True, help="the directory scan_transcripts.py wrote to with --until the window's end")
     two.add_argument("--campaign-session", required=True, help="the id of a session of the campaign: its family's calls are removed")
-    two.add_argument("--train", required=True, help="the training directory below the student directory (its written queries)")
+    two.add_argument("--train", required=True, help="the training directory below the student directory (its written queries); it must be the one the chosen run trained on")
     three = commands.add_parser("draw")
     three.add_argument("--data-dir", required=True)
     three.add_argument("--student-dir", required=True)
