@@ -56,7 +56,8 @@ closed: the end of the session and a new session close an open pane, and are lis
 **How a pane reads.** The session's own process reads the two settings (small files, and the session's entries).
 A settings file is read in one bounded step, here and wherever a session reads its settings: a path that is no
 regular file (a pipe would hold a read for ever) and a file longer than 64 KiB (`SETTINGS_FILE_MAX_BYTES`) are
-refused as faulty, and nothing of them is read.
+refused as faulty, and nothing of them is read. For the two files of the switch that is a check before the
+shared reader reads the path, which is not one step with it.
 The catalogue and the sizes of the index's files are read in a process of its own, as a question of the tool is
 (`inProcess` in `src/asking.ts`, with `src/pane-thread.ts`), under a bound of 2 s (`PANE_READ_BOUND_MILLISECONDS`):
 on the trial's host a catalogue of 13,338 session files took 199 ms to read inside one process (245 ms at the

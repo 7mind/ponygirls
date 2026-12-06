@@ -123,7 +123,7 @@ if (mode === 'measure') {
   console.log(`the session's own process, a pane's opening: ${milliseconds(own)}`);
   console.log(`until a pane has its facts (the reading's process included): ${milliseconds(whole)}`);
   console.log(`the same reading inside one process, which the panes do not do: ${milliseconds(inside)}`);
-  console.log(`session files with a row ${reading.files}; never read to their end ${reading.neverRead}; with nothing left to read ${reading.files - reading.progress.unread.files}`);
+  console.log(`session files with a row ${reading.files}; never read once to the last whole line ${reading.neverRead}; with nothing left to read ${reading.files - reading.progress.unread.files}; with text in the figures ${reading.withText}`);
   console.log(`waiting: ${reading.progress.unread.files} files, ${megabytes(reading.progress.unread.bytes)} MB; activity to add ${reading.progress.activityMissing.files} files, ${megabytes(reading.progress.activityMissing.bytes)} MB to read again; activity to remove ${reading.progress.activityToRemove} files; gone or changed ${reading.progress.retired}`);
   console.log(`the lease: ${reading.lease === null ? 'none' : `${reading.lease.doing}, renewed ${reading.at - reading.lease.renewed} ms before the reading, expired ${reading.leaseExpired}`}; a failure recorded: ${reading.failure !== null}; on disk ${megabytes(reading.diskBytes)} MB`);
   if (figures.kind !== 'counted') throw new Error('nothing is counted yet');
