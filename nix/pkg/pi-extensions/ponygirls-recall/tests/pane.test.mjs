@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
@@ -633,9 +633,41 @@ test('real Pi: the pane\'s rows for the two local sources are what a real call o
   const [inactive] = await f.turn([{ id: 'inactive', name: 'recall', arguments: { query: 'kestrel gateway', limit: 1 } }]);
   assert.deepEqual(local(rowsNow()).map(row => [row.id, row.now, row.reason]), local(inactive.details.silent).map(source => [source.id, source.id === 'historian' ? 'hidden' : 'inactive', source.reason]));
   assert.deepEqual(local(inactive.details.silent).map(source => source.status), ['unavailable', 'unavailable']);
-  // The command in a session without a terminal interface: it answers as text, and nothing stays registered for it.
+  // The command in a session that notifies nobody: it answers as text on this process's output, and nothing stays registered for it.
   await f.session.prompt('/recall');
   const extension = f.loader.getExtensions().extensions.find(each => each.path.endsWith('ponygirls-recall'));
   assert.deepEqual([extension.handlers.size, [...extension.commands.keys()]], [0, ['recall']]);
   assert.deepEqual(f.errors, []);
+});
+
+/** Pi's own program, as the package of the SDK names it. */
+function piProgram() {
+  const root = dirname(dirname(fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent'))));
+  return join(root, JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).bin.pi);
+}
+/** How long the print run of pi may take before it is killed and the test fails. */
+const PRINT_RUN_MILLISECONDS = 40_000;
+
+test('real Pi, a print run: `pi -p /recall` says the rows, on the standard error, where pi puts what an extension writes in such a run', { timeout: 60000 }, async t => {
+  const directory = scratch(t, 'print');
+  const agentDir = join(directory, 'home', '.pi', 'agent'), cwd = join(directory, 'project');
+  mkdirSync(agentDir, { recursive: true }); mkdirSync(cwd);
+  const extensions = process.env.PI_RECALL_EXTENSIONS ?? resolve(import.meta.dirname, '../..');
+  // The program itself, with no model and no network: the command is the whole run. Nothing of this process's environment but the path.
+  // Its input ends at once: a print run reads what is piped to it.
+  const run = await new Promise(done => execFile(process.execPath, [piProgram(), '--offline', '--no-session', '--no-extensions', '--no-mcp', '--no-skills', '--no-context-files', '--no-prompt-templates',
+    ...EXTENSION_NAMES.flatMap(name => ['-e', join(extensions, name)]), '-p', '/recall'],
+  { cwd, timeout: PRINT_RUN_MILLISECONDS, killSignal: 'SIGKILL', env: { HOME: join(directory, 'home'), PATH: process.env.PATH, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: '1', PI_TELEMETRY: '0', XDG_RUNTIME_DIR: directory } },
+  (error, stdout, stderr) => done({ error, stdout, stderr })).stdin.end());
+  assert.equal(run.error, null, `${run.error}\n${run.stderr}`);
+  // Pi keeps the standard output of a print run for the model's answer, and there is none: the command is not a prompt.
+  assert.equal(run.stdout, '');
+  const written = run.stderr.split('\n');
+  const said = written.slice(written.indexOf('Recall: 1 of 2 installed sources available'));
+  assert.equal(said[0], 'Recall: 1 of 2 installed sources available', run.stderr);
+  // The rows of the two local sources as this run has them; the others are the list's, each a row.
+  assert.ok(said.includes('- Historian (historian): hidden; tool historian_recall (hidden); its tool historian_recall is withdrawn: the Historian offers it while it is on for this session or this project\'s journal has an episode'), run.stderr);
+  assert.ok(said.includes('- Context archive (archive): available; tool context_recall (direct)'), run.stderr);
+  assert.deepEqual(said.filter(line => line.startsWith('- ')).map(line => line.slice(2, line.indexOf(' ('))), [...SOURCES, ...SOURCES].map(source => source.title));
+  for (const source of SOURCES) assert.ok(said.includes(`- ${source.title} (${source.id}): 0 calls (0 ok, 0 empty, 0 failed, 0 timeout), 0 not applicable; last: never`), source.id);
 });
