@@ -2,6 +2,7 @@ package ponygirls.runtime
 
 import java.sql.{Connection, SQLException}
 import java.util.concurrent.{CompletableFuture, Executor, TimeUnit, TimeoutException}
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration.*
 import scala.util.Using
 import scala.util.control.NonFatal
@@ -10,7 +11,8 @@ import scala.util.control.NonFatal
   * `SELECT 1` returns a row. One monotonic deadline bounds every sleep, credential read, login and probe; a state that
   * passes by itself ([[JdbcTransient.connection]]) is waited out, any other failure ends the wait at once. Report lines
   * carry codes only. The connection whose probe was answered is closed ([[await]]), or it is handed to a start that
-  * reads the database before it has a pool, so that the start logs in once for both ([[connection]]). */
+  * reads the database before it has a pool, so that the start logs in once for both ([[connection]]); such a start
+  * bounds the session as the pool bounds one before it reads ([[reset]]). */
 object DatabaseWait {
   val defaultBound: FiniteDuration = 120.seconds
   /** The accepted `startWaitMs` range; its lower end leaves the first attempt its [[minimumAttempt]]. */
@@ -82,6 +84,39 @@ object DatabaseWait {
   private[runtime] def connection(config: JdbcConfig, bound: FiniteDuration, report: String => Unit, factory: JdbcConnectionFactory,
       monotonicNanos: () => Long, sleep: FiniteDuration => Unit): Connection =
     waited(config, bound, report, factory, monotonicNanos, sleep, handOver = true)
+
+  /** Bounds the session of a connection that [[connection]] returned, before the unit of work its caller runs on it,
+    * as the pool's reset bounds the session of a connection it hands a unit: the reset's statement for the statement,
+    * lock and idle-in-transaction timeouts ([[ServerTimeout.tightenSession]]; without the reset's `DISCARD ALL`, a session
+    * that has run the probe alone having nothing to discard), with the three bounds of `limits`, none set above what the
+    * role or the database gives the session. The statement has the reset's own cap, a quarter of the acquisition budget
+    * that `limits` gives a pool and at least 250 ms: at the cap the pool's watchdog aborts the connection, whatever it
+    * waits for, and a statement that ends after the cap is not accepted either. Then every read of an answer has the
+    * socket timeout again that the connection came with (the configured one, as [[connection]] hands it over). Once,
+    * on this connection: nothing is tried again and no other session is opened.
+    * A statement that fails, is aborted or ends late throws what an acquisition threw whose resets failed,
+    * `JdbcFailure("connection-unavailable", the statement's SQLSTATE if it had one)`; the connection is then good for
+    * nothing but to be closed, by its caller. */
+  def reset(connection: Connection, limits: JdbcLimits): Unit = {
+    val until = System.nanoTime() + JdbcTransactionEngine.Acquisition(JdbcTransactionEngine.acquisitionBudget(limits.connectTimeout)).resetCap.toNanos
+    def left: Long = until - System.nanoTime()
+    // Armed until the statement has ended in time or the watchdog has aborted the connection: exactly one of the two.
+    val armed = new AtomicBoolean(true)
+    val cancel = JdbcTransactionEngine.scheduledWatchdog.arm(left.nanos, () => if (armed.compareAndSet(true, false)) { try connection.abort(direct) catch { case NonFatal(_) => () } })
+    try {
+      val socketTimeout = connection.getNetworkTimeout
+      connection.setNetworkTimeout(direct, math.max(1L, TimeUnit.NANOSECONDS.toMillis(left + 999999L)).toInt)
+      Using.resource(connection.prepareStatement(ServerTimeout.tightenSession(ServerTimeout.Statement, ServerTimeout.Lock, ServerTimeout.IdleInTransaction))) { statement =>
+        statement.setLong(1, limits.statementTimeout.toMillis); statement.setLong(2, limits.lockTimeout.toMillis); statement.setLong(3, limits.idleTransactionTimeout.toMillis)
+        Using.resource(statement.executeQuery())(rows => while (rows.next()) ())
+      }
+      if (!armed.compareAndSet(true, false) || left < 0) throw JdbcFailure(JdbcTransactionEngine.UnavailableCode, None)
+      connection.setNetworkTimeout(direct, socketTimeout)
+    } catch {
+      case failure: JdbcFailure => throw failure
+      case error: SQLException => throw JdbcFailure(JdbcTransactionEngine.UnavailableCode, Option(error.getSQLState).filter(_.matches("[A-Z0-9]{5}")))
+    } finally cancel()
+  }
 
   /** Closes a connection that was handed over by its attempt and does not reach the wait's caller. */
   private def discard(connection: Connection): Unit = try connection.close() catch { case NonFatal(_) => () }

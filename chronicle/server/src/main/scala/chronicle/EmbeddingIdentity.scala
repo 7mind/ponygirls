@@ -6,7 +6,7 @@ import java.sql.{Connection,SQLException}
 import java.time.OffsetDateTime
 import ponygirls.retrieval.{AdoptedManifest,Adoption,EmbeddingGuard,EmbeddingManifest,EmbeddingService,EmbeddingTransport,HttpEmbeddingService,IdentityState,ManifestEvent,ManifestSource,RetrievalError}
 import ponygirls.retrieval.postgres.PostgresManifestLedger
-import ponygirls.runtime.{JdbcFailure,JdbcLimits,ServerTimeout}
+import ponygirls.runtime.{DatabaseWait,JdbcFailure,JdbcLimits}
 import scala.concurrent.duration.*
 
 /** What a start of the archive is told of the embedding identity its process is built under. `saved`: the adoption
@@ -53,19 +53,20 @@ object EmbeddingLedger {
     * the caller's, which closes it whatever the read's outcome: nothing here closes it or rolls back on it, and a read
     * that failed is not made again.
     *
-    * The read is bounded as a unit of the pool is. First the statement by which the pool's reset tightens a session's
-    * statement, lock and idle-in-transaction timeouts (`ServerTimeout.tightenSession`; without the reset's
-    * `DISCARD ALL`, a session that ran the wait's probe alone having nothing to discard), with the three bounds of
-    * `limits`: none is set above what the role or the database gives the session. The connection's socket timeout is
-    * the configured one, as the wait hands it over, and bounds every read of an answer. Then one transaction, which
-    * changes nothing: [[saved]] and its COMMIT.
+    * The read is bounded as a unit of the pool is. First the session is bounded as the pool's reset bounds one
+    * (`DatabaseWait.reset`): the reset's statement tightens its statement, lock and idle-in-transaction timeouts to
+    * the three bounds of `limits`, none above what the role or the database gives the session, and that statement
+    * has the reset's own cap, at which the connection is aborted whatever it waits for. Then one transaction, which
+    * changes nothing, every read of an answer under the configured socket timeout: [[saved]] and its COMMIT.
     *
-    * A failure of the database leaves as a StorageFailure, as from every unit of the PostgreSQL adapters: the driver's
-    * failure of any of these statements, under the code and with the SQLSTATE that the pool gives a failed statement
-    * of a unit. A row that the ledger did not write fails the read as it fails [[saved]]. */
+    * A failure of the database leaves as a StorageFailure, as from every unit of the PostgreSQL adapters, of the
+    * class and with the SQLSTATE that the read on a pool of its own had: a statement of the bounding that fails, is
+    * cut at its cap or loses its session, as the acquisition whose resets failed (`connection-unavailable`); the
+    * driver's failure of a statement of the transaction or of its COMMIT, as a failed statement of a unit
+    * (`database-unavailable`). A row that the ledger did not write fails the read as it fails [[saved]]. */
   def saved(connection: Connection,limits: JdbcLimits): Option[AdoptedManifest] = PostgresFailures.boundary {
+    DatabaseWait.reset(connection,limits)
     try {
-      Sql.rows(connection,ServerTimeout.tightenSession(ServerTimeout.Statement,ServerTimeout.Lock,ServerTimeout.IdleInTransaction),limits.statementTimeout.toMillis,limits.lockTimeout.toMillis,limits.idleTransactionTimeout.toMillis)(_ => ())
       connection.setAutoCommit(false)
       val found=saved(connection)
       connection.commit()

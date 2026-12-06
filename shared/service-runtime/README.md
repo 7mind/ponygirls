@@ -220,9 +220,14 @@ pooled connection's (its login's was at most the time the wait had left). From t
 and to close. A wait that returns no connection leaves none open: the bound, a refusal and an interrupt end it as they
 end `await`, and a connection whose probe was answered after the deadline, or in time while `report` throws, is closed
 by the wait. What the caller reads on it is no part of the wait and outside the pool: the wait does not repeat it, and
-the caller bounds it and reports its failure (Chronicle's stage `identity` reads its saved embedding manifest so, in one
-transaction after `ServerTimeout.tightenSession` with the configured statement, lock and idle-in-transaction timeouts,
-the statement of the pool's reset). Haystack, Manure and Blabber call `await`.
+the caller reports its failure. `DatabaseWait.reset(connection, limits)` bounds the session first, as the pool's reset
+bounds the session of a connection it hands a unit: the reset's statement (`ServerTimeout.tightenSession`) tightens
+the statement, lock and idle-in-transaction timeouts to those of `limits` and loosens none, under the reset's own cap
+(a quarter of the acquisition budget, at least 250 ms), at which the pool's watchdog aborts the connection whatever it
+waits for; then reads have the connection's socket timeout again. It runs once, on that connection, and a statement
+that fails, is aborted or ends late throws the acquisition's failure, `JdbcFailure("connection-unavailable", SQLSTATE)`.
+Chronicle's stage `identity` reads its saved embedding manifest so: `reset`, then one transaction. Haystack, Manure and
+Blabber call `await`.
 
 Migrations are append-only, namespace-scoped, ordered positive versions. The
 per-database ledger `ponygirls_runtime_migrations` records name and SHA256 of exact
