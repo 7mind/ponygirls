@@ -1,6 +1,7 @@
 // Whether the server has the dashboards' shared Models view (shared/models-web), which the section "Models" of
-// Activity mounts above its live table. The page learns it from the view's own resource, asked once for a signed-in
-// user; the view itself is the shared module's, which reads that resource again with its own client.
+// Activity mounts above its live table. The page learns it from the view's own resource: it has one answered question
+// for the user that it shows (App, `useModelsView`); the view itself is the shared module's, which reads that resource
+// again with its own client.
 export const MODELS_VIEW_PATH = '/api/models/v1';
 const NO_SUCH_PATH = 404;
 /** What a question takes of its page: the request and the timer of its deadline. A window is one. */

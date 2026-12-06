@@ -1180,3 +1180,45 @@ and printed "No step of the check's own is over an allowance." in its place. The
 in `chronicle/README.md` and in the check's Nix file ("one check that waits for a minute boundary of the real
 clock") say only that it waits, and are as they were.
 
+### R4 (finding 4): a question that is cut short
+
+**The rule, made exact** (the coordinator's ruling; the brief's rule 1, "the page asks once for a signed-in user",
+was too wide): the page has one answered question for the user that it shows. A question in flight when the page
+stops showing that user (the socket's connection is lost, or the user signs out) is given up, its request ended;
+when the same user is shown again after a reconnection it is asked again, once. The behaviour is as it was built
+(`W/src/App.tsx`, `useModelsView`: the effect's cleanup cancels the question, and an answer is kept with its user);
+no line of code changed.
+
+**The cases**, two in `W/tests-browser/activity-models.mjs` (ten now), each on a server that holds the page's first
+question while the section is not open, so that the page's questions are the plane's only requests:
+- "a question that the socket's reconnection cuts short": the socket is restarted; the request ends
+  (`net::ERR_ABORTED`); when the same user is shown again a second question is asked and answered (no view); the
+  section, opened, is today's and asks nothing; after another restart and reconnection the requests are still the
+  two summaries and the one ended request.
+- "a question that a sign-out cuts short": the user signs out by the menu; the request ends; the sign-in page
+  shows, one logout was sent, and after a minute of page time the requests are still the one summary.
+
+**Seen to fail with the behaviour broken by hand** (`C2/r4-mutations.log`; the hook changed, one case run, the change
+taken back):
+- M1, a question that is given up is not ended (the cleanup without `question.cancel()`): both cases, "Timeout
+  30000ms exceeded while waiting for event "requestfailed"".
+- M2, a question that is cut short counts as answered (the cleanup sets an answer): the first case, "the page did
+  not ask again when it showed the same user again within 392000 ms of page time".
+- M3, an answer does not stand when the page stops showing the user (it is dropped with the user): the first case,
+  "nothing is asked a third time, and no other request was ended" (four summaries for two).
+- M4, a question follows the one that was given up, whoever is shown (the cleanup asks anew): the second case, "no
+  question follows a sign-out" (two summaries for one).
+The first case as first written began its wait for the second answer before the restart without a handler, and
+under M1 that wait ended the process before the case's own failure (`C2/r4-mutation-m1-first-form.log`); the wait
+has a handler now, and the run of M1 above is of the case as committed.
+
+**The texts.** The hook's comment says the rule in the ruling's words. Three more places of this unit said "once
+for a signed-in user" and say the rule now: the comment at the head of `W/src/models-view.ts`, `W/README.md` (the
+Models section's contract), and the name of the existing case of an answered question across a reconnection ("an
+answer of the page's question stands for as long as the page shows that user: …"; its body and its assertions are
+unchanged).
+
+**Runs.** The two cases alone on the unchanged hook: 2 passed (`C2/r4-cases-present.log`). `activity-models.mjs`
+alone: 10 cases, 0 failed (`C2/r4-models-run.log`). `npm run typecheck && npm test` in `W/`: 194 tests, 0 failed
+(`C2/r4-unit.log`).
+

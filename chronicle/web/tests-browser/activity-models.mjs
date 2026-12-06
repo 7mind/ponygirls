@@ -33,6 +33,8 @@ const DRAW_LIMIT_MS = 5_000;
 // Longer than the view's shortest interval of a read (the summary's 30 s).
 const PAST_A_SUMMARY_MS = 60_000;
 const BEFORE_DEADLINE_MS = 1;
+// The heading of the page that a signed-out browser is shown.
+const SIGN_IN = /^Sign in/;
 // How far down the section a case leaves it, in pixels: the section with the view is longer than a window and this.
 const READING_PLACE = 400;
 
@@ -222,7 +224,7 @@ try {
     await context.close();
   });
 
-  await rig.run('the page asks its question once for a signed-in user: when its socket is connected again the section and the view come again and the view reads again, and the question is not asked a second time', async () => {
+  await rig.run('an answer of the page\'s question stands for as long as the page shows that user: when its socket is connected again the section and the view come again and the view reads again, and the question is not asked a second time', async () => {
     const { context, page, fixture } = await scene(rig, { route: '/activity/models', configure: fixture => { fixture.models = mock(STEADY); } });
     await modelName(page, 'embedding').getByText('EmbeddingGemma 2', { exact: true }).waitFor(); await drawn(page);
     // The question and the view's two reads (at this address the view may read before the page has asked).
@@ -233,6 +235,53 @@ try {
     await advanceClockUntil(page, async () => await modelName(page, 'embedding').count() > 0, retryBudgetMillis(connectionConfig), 'the section did not come again after the reconnection');
     await drawn(page);
     assert.deepEqual([...fixture.modelsRequests].sort(), ['history/24h', 'history/24h', 'summary', 'summary', 'summary'], 'the view read again; the page did not ask again');
+    await context.close();
+  });
+
+  await rig.run('a question that the socket\'s reconnection cuts short: the page gives it up and ends its request; when it shows the same user again it asks once more, and that answer stands: nothing is asked a third time, also after another reconnection', async () => {
+    const failed = [], ofPlane = request => new URL(request.url()).pathname === MODELS_API;
+    // A server without the view, which holds the page's first question: the section is not open, so the page's questions are the only requests of the plane.
+    const { context, page, fixture } = await scene(rig, { route: '/activity', configure: (fixture, page) => {
+      fixture.modelsQuestion = 'held';
+      page.on('requestfailed', request => { if (ofPlane(request)) failed.push(request.failure().errorText); });
+    } });
+    await fixture.waitUntil(() => fixture.modelsRequests.length === 1, 'the page did not ask whether the server has the Models view');
+    // Both waits begin before the restart; the second is asked for further down, and a failure of it is that step's.
+    const ended = page.waitForEvent('requestfailed', ofPlane), answered = page.waitForEvent('requestfinished', ofPlane);
+    answered.catch(() => {});
+    fixture.restart();
+    await ended;
+    assert.deepEqual(failed, ['net::ERR_ABORTED'], 'the page ends the request of the question that it gave up');
+    await advanceClockUntil(page, async () => fixture.modelsRequests.length === 2, retryBudgetMillis(connectionConfig), 'the page did not ask again when it showed the same user again');
+    await answered; await quiesce(page);
+    // The second answer stands: the section is today's, and its opening asks nothing.
+    await tab(page, 'Models').click();
+    const usage = region(page, 'Model usage'); await usageTable(usage).waitFor();
+    assert.deepEqual([await outlet(page).count(), fixture.modelsRequests], [0, ['summary', 'summary']]);
+    fixture.restart();
+    await usage.waitFor({ state: 'detached' });
+    await advanceClockUntil(page, async () => await usageTable(usage).count() > 0, retryBudgetMillis(connectionConfig), 'the section did not come again after the second reconnection');
+    await quiesce(page);
+    assert.deepEqual([await outlet(page).count(), fixture.modelsRequests, failed], [0, ['summary', 'summary'], ['net::ERR_ABORTED']], 'nothing is asked a third time, and no other request was ended');
+    await context.close();
+  });
+
+  await rig.run('a question that a sign-out cuts short: the page gives it up and ends its request, and no question follows', async () => {
+    const failed = [], ofPlane = request => new URL(request.url()).pathname === MODELS_API;
+    const { context, page, fixture } = await scene(rig, { route: '/activity', configure: (fixture, page) => {
+      fixture.modelsQuestion = 'held';
+      page.on('requestfailed', request => { if (ofPlane(request)) failed.push(request.failure().errorText); });
+    } });
+    await fixture.waitUntil(() => fixture.modelsRequests.length === 1, 'the page did not ask whether the server has the Models view');
+    const ended = page.waitForEvent('requestfailed', ofPlane);
+    await page.getByRole('button', { name: fixture.user.login, exact: true }).click(); await page.getByRole('menuitem', { name: 'Sign out', exact: true }).click();
+    await ended;
+    assert.deepEqual(failed, ['net::ERR_ABORTED'], 'the page ends the request of the question that it gave up');
+    await page.getByRole('heading', { name: SIGN_IN }).waitFor();
+    assert.equal(fixture.accountRequests.filter(request => request.path.endsWith('/logout')).length, 1);
+    // No user is shown: nothing is asked, however long the page stands.
+    await advanceClock(page, PAST_A_SUMMARY_MS); await quiesce(page);
+    assert.deepEqual([fixture.modelsRequests, failed], [['summary'], ['net::ERR_ABORTED']], 'no question follows a sign-out');
     await context.close();
   });
 
