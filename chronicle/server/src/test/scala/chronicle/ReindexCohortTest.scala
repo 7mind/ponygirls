@@ -7,6 +7,8 @@ import java.sql.Connection
 object CurrentIndexDatabase extends munit.Assertions {
   /** The emptied database of [[PostgresAdapter]] with the default configuration. */
   def withDatabase(run: (Config,Database,PostgresArchive) => Unit): Unit = PostgresAdapter.database(Fixtures.config())(store => run(store.config,store.db,store.postgres))
+  /** [[withDatabase]] with the configured embedding space registered in `form` (SV.R26). */
+  def withDatabase(form: SpaceForm)(run: (Config,Database,PostgresArchive) => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(store => run(store.config,store.db,store.postgres))
   def publication(claim: Claim,contextOnly: Boolean): ProblemsPublication = {
     val source=ProblemPassages.Source(claim.messages.decoded); var state=ProblemPassages.State.start(claim.sessionId,claim.runId); var builder=ProblemsPublication.empty
     var next=source.next(state.nextSource)

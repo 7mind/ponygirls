@@ -8,7 +8,9 @@ import java.nio.charset.StandardCharsets.UTF_8
 /** What only PostgreSQL has of the archive index: the SQL twins of two predicates, corpora written by SQL beyond the
   * candidate bound, and the plans of its statements. The cases that assert what the port fixes (fields, text
   * operands, column orders, cursors and their anchors, provenance) run on both stores in ArchiveIndexContract. */
-class ArchiveIndexTest extends munit.FunSuite {
+/** The cases of the Archive index over rows written by SQL, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class ArchiveIndexSqlCases(form: SpaceForm) extends munit.FunSuite {
   private def database(f: (Config,Database,PostgresArchive,PostgresArchiveIndex) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val config=Fixtures.config(); val db=Fixtures.database(config,IndexProfileCatalog.current(config)); db.initialize()
@@ -17,8 +19,9 @@ class ArchiveIndexTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
+    PostgresAdapter.formed(db,config,form)
     val archive=new PostgresArchive(db,config)
-    try f(config,db,archive,new PostgresArchiveIndex(db,archive,config)) finally db.close()
+    try f(config,db,archive,new PostgresArchiveIndex(db,archive,config)) finally { try PostgresAdapter.unformed(db,config,form) finally db.close() }
   }
   private def snapshot(texts: List[String]): IngestRequest = {
     val original=Fixtures.snapshot()
@@ -81,6 +84,12 @@ class ArchiveIndexTest extends munit.FunSuite {
         Sql.exec(c,"INSERT INTO ch_chunks SELECT cid,gid,?::jsonb || jsonb_build_object('id',cid,'sessionId',sid),to_tsvector('english','needlealpha'),'[1,0,0]'::vector,0 FROM fixture",chunk)
         Sql.exec(c,"INSERT INTO ch_search_chunks SELECT cid,gid,sid,1,?,to_tsvector('english','needlealpha'),'[1,0,0]'::vector FROM fixture",config.profile)
         Sql.exec(c,"UPDATE ch_sources s SET published=f.gid FROM fixture f WHERE s.id=f.sid")
+        PostgresAdapter.settled(c,config)
+        // On `text` the fixture's pieces are of one text, so one entry of the index has them all, and the case that
+        // switches index scans off joins that entry's references to the search rows without an index: without
+        // statistics the planner tests every search row once for each reference, and the case's statements ran
+        // beyond its time. So the rows written here are analyzed, as a case that reads a plan analyzes its fixture.
+        if(form==SpaceForm.Text) Sql.exec(c,"ANALYZE")
       }
     }
   }
@@ -172,3 +181,5 @@ class ArchiveIndexTest extends munit.FunSuite {
     assertEquals(browse(index,"a",q).rows.head.head.id,out.sessionId)
   }}
 }
+class ArchiveIndexTest extends ArchiveIndexSqlCases(SpaceForm.Piece)
+class ArchiveIndexTextTest extends ArchiveIndexSqlCases(SpaceForm.Text)

@@ -224,6 +224,59 @@ object PostgresAdapter extends StoreAdapter {
     * registry with its tables ([[unplanted]]): the suite that follows in the group's database, whose own fixture may
     * not reset the registry, starts on a space that it registers itself. */
   def database(config: Config,form: SpaceForm)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase),own,Some(form))(run) }
+  /** For a suite that has a fixture of its own (its own start, and its own emptying of the tables): the configured
+    * embedding space of `config` in the form `form`, whichever form a start registers a space in
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26). Called after the fixture's start and its
+    * emptying of the sources: where `form` is not the form of a start's registration, the space's row is put in that
+    * form in the place of the registered one ([[planted]]) and the database is started again, so that a start makes
+    * the space's tables, or its index over the search rows. The fixture calls [[unformed]] when it ends. Refused on
+    * a database that the runner's marker does not name. */
+  def formed(db: Database,config: Config,form: SpaceForm): Unit = if(form!=SpaceForm.registered(config)) {
+    db.transaction { c => admit(own,c.getMetaData.getURL); planted(c,config,form) }
+    db.initialize()
+  }
+  /** What [[formed]] planted, taken back when the fixture ends: the configured space out of the registry, with its
+    * profiles and, of the form `text`, its tables, so that the suite that follows in the group's database starts on a
+    * space that it registers itself. The store is emptied first, as [[database]] does when a case of a planted form
+    * ends: no target and no generation is left to name the profile. */
+  def unformed(db: Database,config: Config,form: SpaceForm): Unit = if(form!=SpaceForm.registered(config)) { db.transaction(c => admit(own,c.getMetaData.getURL)); empty(db,config); db.transaction(unplanted(_,config)) }
+  /** For a suite's own SQL that wrote chunks and search rows with their vectors in their rows, as a space of the form
+    * `piece` holds them: where the configured space of `config` is of the form `text`, each such vector is moved to
+    * where that form stores it (SV.R5, SV.R6, SV.R26). The first chunk of each text of an owner, in the order of
+    * generations, places and ids, gives that owner's vector of the text; every chunk that had a vector has a
+    * reference; and no row of a chunk or of a search row holds a vector. Of the form `piece` nothing is done. In the
+    * caller's transaction. */
+  def settled(c: java.sql.Connection,config: Config): Unit = {
+    admit(own,c.getMetaData.getURL)
+    val space=EmbeddingSpaceDescriptor.from(config.embedding).id
+    StoredVector.of(c,space) match {
+      case Some(text: StoredVector.Text) =>
+        val placed="FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation JOIN ch_index_profiles p ON p.profile=g.profile JOIN ch_sources s ON s.id=g.session_id WHERE p.embedding_space=? AND ch.embedding IS NOT NULL"
+        val key="sha256(convert_to(ch.value->>'text','UTF8'))"
+        Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT DISTINCT ON(s.owner,$key) s.owner,$key,ch.embedding::${text.parameter} $placed ORDER BY s.owner,$key,ch.generation,ch.ordinal,ch.id ON CONFLICT(owner,text_key) DO NOTHING",space)
+        Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) SELECT ch.id,s.owner,$key $placed ON CONFLICT(chunk) DO NOTHING",space)
+        Sql.exec(c,s"UPDATE ch_search_chunks sc SET embedding=NULL FROM ${text.pieces} r WHERE r.chunk=sc.id AND sc.embedding IS NOT NULL")
+        Sql.exec(c,s"UPDATE ch_chunks ch SET embedding=NULL FROM ${text.pieces} r WHERE r.chunk=ch.id AND ch.embedding IS NOT NULL"); ()
+      case _ => ()
+    }
+  }
+  /** In a statement of a suite's own, the stored vector of the chunk that the row `alias` is of (a row of ch_chunks or
+    * of ch_search_chunks), as the text of its type, where `stored` keeps it (SV.R5, SV.R26): of the form `piece` the
+    * row's own column; of the form `text` the vector of the chunk's owner and text that the chunk's reference names,
+    * NULL for a chunk without a reference. */
+  def vectorText(stored: StoredVector,alias: String): String = stored match {
+    case StoredVector.Piece => s"$alias.embedding::text"
+    case text: StoredVector.Text => s"(SELECT v.embedding::text FROM ${text.pieces} r JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key WHERE r.chunk=$alias.id)"
+  }
+  /** The stored vector of each chunk of `generation`, as the text of its type and in the order of the chunks' places,
+    * read where the form of the configured embedding space of `config` stores it (SV.R5, SV.R26): of the form `piece`
+    * from the chunk's own row; of the form `text` the vector of the chunk's owner and text that the chunk's reference
+    * names, and none for a chunk without a reference. In the caller's transaction. */
+  def vectors(c: java.sql.Connection,config: Config,generation: UUID): List[Option[String]] =
+    StoredVector.of(c,EmbeddingSpaceDescriptor.from(config.embedding).id).getOrElse(throw DomainError("test","the configured embedding space is not registered")) match {
+      case StoredVector.Piece => Sql.rows(c,"SELECT ch.embedding::text FROM ch_chunks ch WHERE ch.generation=? ORDER BY ch.ordinal,ch.id",generation)(r => Option(r.getString(1)))
+      case text: StoredVector.Text => Sql.rows(c,s"SELECT (SELECT v.embedding::text FROM ${text.pieces} r JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key WHERE r.chunk=ch.id) FROM ch_chunks ch WHERE ch.generation=? ORDER BY ch.ordinal,ch.id",generation)(r => Option(r.getString(1)))
+    }
   /** The stored form of the vectors of the configured embedding space of `config`, read from the space's row on `db`:
     * what a suite gives the builders of the statements of a search by meaning, which the adapters take from the read
     * that verifies the space's descriptor (IndexProfiles.semantic). */

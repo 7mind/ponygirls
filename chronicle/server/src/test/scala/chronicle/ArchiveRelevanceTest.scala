@@ -17,7 +17,9 @@ import java.util.{Base64,UUID}
   * provenance are the column-ordered page's in every mode, its pages repeat and skip nothing, a preference without a
   * text operand that is not negated changes nothing, and its cursor names its rule and is refused by any other order or
   * rule. That a malformed cursor fails before a vector is asked for is Application's, and stays here. */
-class ArchiveRelevanceTest extends munit.FunSuite {
+/** The cases of the relevance of an Archive search, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class ArchiveRelevanceCases(form: SpaceForm) extends munit.FunSuite {
   private final class QueryEmbedder extends Embedder {
     var queries=List.empty[String]
     var failure=Option.empty[DomainError]
@@ -37,10 +39,11 @@ class ArchiveRelevanceTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
+    PostgresAdapter.formed(db,config,form)
     val archive=new PostgresArchive(db,config); val embedder=new QueryEmbedder
     val index=new PostgresArchiveIndex(db,archive,config)
     val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),db,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),index,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
-    try run(Fixture(config,db,archive,index,app,embedder)) finally db.close()
+    try run(Fixture(config,db,archive,index,app,embedder)) finally { try PostgresAdapter.unformed(db,config,form) finally db.close() }
   }
   private def snapshot(texts: List[String],time: Option[String],title: String): IngestRequest = {
     val base=Fixtures.snapshot()
@@ -254,3 +257,5 @@ class ArchiveRelevanceTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](call(f,q,"a")).code,"unavailable")
   }}
 }
+class ArchiveRelevanceTest extends ArchiveRelevanceCases(SpaceForm.Piece)
+class ArchiveRelevanceTextTest extends ArchiveRelevanceCases(SpaceForm.Text)

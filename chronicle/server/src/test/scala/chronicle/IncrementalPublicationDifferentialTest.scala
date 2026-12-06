@@ -20,7 +20,9 @@ import GenerationRows.Kind
   * PostgreSQL only: it compares two code paths of the PostgreSQL archive (incremental and full) row by row, with the
   * rows each wrote, their search rows and search answers, and the statements a switch issues. That an incremental
   * generation reads as a full one through the ports is PublicationContract's, on both stores. */
-final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
+/** The cases of an incremental publication against a whole one, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class IncrementalPublicationDifferentialCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=5.minutes
   /** A finite horizon an operator may choose: sessions of a few windows reach beyond it. */
   private val horizon=4
@@ -36,9 +38,10 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
+    PostgresAdapter.formed(db,config,form)
     val incremental=new PostgresArchive(db,config)
     running=Some(db)
-    try run(Fixture(config,full,db,incremental,new PostgresArchive(db,full),new PostgresSearch(db,incremental,config),new PostgresArchiveIndex(db,incremental,config))) finally { running=None; db.close() }
+    try run(Fixture(config,full,db,incremental,new PostgresArchive(db,full),new PostgresSearch(db,incremental,config),new PostgresArchiveIndex(db,incremental,config))) finally { running=None; try PostgresAdapter.unformed(db,config,form) finally db.close() }
   }
   /** The database of the running case, for `whole`. */
   private var running=Option.empty[Database]
@@ -118,7 +121,9 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     * superseded ones are retired). */
   private def rows(f: Fixture,generation: UUID): List[String] = f.db.transaction { c =>
     def held(kind: Kind): String = GenerationRows.members(kind,s"'$generation'::uuid")
-    Sql.rows(c,s"""SELECT concat_ws('|','chunk',ch.ordinal,(ch.value-'id')::text,ch.document::text,ch.embedding::text,pc.passage_ordinal) FROM (${held(Kind.Piece)}) m
+    // A piece's vector where the form of the fixture's space stores it (SV.R5, SV.R26).
+    val vector=PostgresAdapter.vectorText(PostgresAdapter.stored(f.db,f.config),"ch")
+    Sql.rows(c,s"""SELECT concat_ws('|','chunk',ch.ordinal,(ch.value-'id')::text,ch.document::text,$vector,pc.passage_ordinal) FROM (${held(Kind.Piece)}) m
       JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=m.lo AND ch.ordinal<m.hi JOIN ch_problem_pieces pc ON pc.generation=ch.generation AND pc.chunk_id=ch.id ORDER BY ch.ordinal""")(_.getString(1))++
     Sql.rows(c,s"SELECT concat_ws('|','passage',p.ordinal,p.initial_summary,(p.value-'id')::text,p.span_count) FROM (${held(Kind.Passage)}) m JOIN ch_problem_passages p ON p.generation=m.origin AND p.ordinal>=m.lo AND p.ordinal<m.hi ORDER BY p.ordinal")(_.getString(1))++
     Sql.rows(c,s"SELECT concat_ws('|','context',x.ordinal,x.message_id,x.message_position,x.start_byte,x.end_byte) FROM (${held(Kind.Context)}) m JOIN ch_context_spans x ON x.generation=m.origin AND x.ordinal>=m.lo AND x.ordinal<m.hi ORDER BY x.ordinal")(_.getString(1))++
@@ -602,6 +607,8 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     }
     val db=new Database(next,IndexProfileCatalog.current(next))
     try {
+      // The other space is registered in the suite's form, as the fixture's is (SV.R26).
+      db.transaction(PostgresAdapter.planting(_,next,form))
       db.initialize()
       drain(ModelFixtures.worker(new PostgresArchive(db,next),annotator,wider,next,logstage.IzLogger()))
       val root=published(f,"a",session)
@@ -610,8 +617,16 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
       val made=lineage(f,root)
       assertEquals((made.lineage,made.version,made.parent,made.pieces),(root,Some(0),None,pieces),"a root, a lineage of its own, with every piece of the session")
       assertEquals(ownChunks(f,root).size.toLong,pieces,"each piece a row that this generation wrote")
-      assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT DISTINCT generation,profile,vector_dims(embedding) FROM ch_search_chunks WHERE session_id=?",session)(r => (uuid(r,1),r.getString(2),r.getInt(3)))),List((root,next.profile,width)))
-      assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT DISTINCT vector_dims(embedding) FROM ch_chunks WHERE generation=?",root)(_.getInt(1))),List(width))
+      form match {
+        case SpaceForm.Piece =>
+          assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT DISTINCT generation,profile,vector_dims(embedding) FROM ch_search_chunks WHERE session_id=?",session)(r => (uuid(r,1),r.getString(2),r.getInt(3)))),List((root,next.profile,width)))
+          assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT DISTINCT vector_dims(embedding) FROM ch_chunks WHERE generation=?",root)(_.getInt(1))),List(width))
+        case SpaceForm.Text =>
+          // The same of a space of the form `text`: the search rows are the root's alone and hold no vector, and each of
+          // its chunks has a reference to a vector of the other space's dimensions (SV.R5).
+          assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT DISTINCT generation,profile,embedding IS NULL FROM ch_search_chunks WHERE session_id=?",session)(r => (uuid(r,1),r.getString(2),r.getBoolean(3)))),List((root,next.profile,true)))
+          assertEquals(f.db.transaction(c => PostgresAdapter.vectors(c,next,root)).map(_.map(_.count(_==',')+1)).distinct,List(Some(width)))
+      }
     } finally {
       // What the case registered and built goes with it: the owners back on the fixture's profile, the other space and
       // its profile unregistered, the vector index of its dimensions dropped.
@@ -625,3 +640,5 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     }
   }}
 }
+class IncrementalPublicationDifferentialTest extends IncrementalPublicationDifferentialCases(SpaceForm.Piece)
+class IncrementalPublicationDifferentialTextTest extends IncrementalPublicationDifferentialCases(SpaceForm.Text)

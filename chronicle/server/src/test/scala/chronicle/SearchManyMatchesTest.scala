@@ -97,12 +97,18 @@ private[chronicle] final class RankedSearches(config: Config) extends AutoClosea
     } else {
       val (in,ids)=within("ch.session_id")
       val authorized=s"(SELECT true FROM ch_sources s CROSS JOIN LATERAL(${GenerationRows.publishedInfo("s.id","s.published","ch")}) r WHERE s.id=ch.session_id AND ${archive.indexVisible}$fs OFFSET 0)"
-      val dimensions=SearchPolicy.dimensions(config); val queryVector=SearchPolicy.vector(vector.get,config); val space=EmbeddingSpaceDescriptor.from(config.embedding).id
-      val nearest=s"SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}"
+      val dimensions=SearchPolicy.dimensions(config); val form=PostgresAdapter.stored(db,config); val queryVector=PostgresSearch.queryVector(form,vector.get,config); val space=EmbeddingSpaceDescriptor.from(config.embedding).id
+      // The leg through the vector index, and the join by which the lexical leg reaches a candidate's vector, as the form
+      // of the configured space stores vectors (SV.R10, SV.R11, SV.R26): the statement kept here is of the form `piece`,
+      // and of the form `text` it differs from it in these two alone.
+      val (nearest,bestVector,bestJoin)=form match {
+        case StoredVector.Piece => (s"SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}","vectors.embedding",s"JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions")
+        case kept: StoredVector.Text => (s"SELECT ch.id,ch.generation,ch.session_id,ch.revision,v.embedding FROM ${kept.nearest(s"${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)}","v.embedding",kept.referred("best.id").trim)
+      }
       val ann=s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearest) near JOIN ch_search_words list ON list.id=near.id)"
       val chosen=picked(IndexProfiles.compatibleSql("ch.profile")+" AND ",List(space))
-      val leg=s",${chosen.sql},lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT p.id,p.generation,p.session_id,p.revision,p.ordinal,list.words FROM picked p JOIN ch_search_words list ON list.id=p.id ORDER BY ts_rank_cd(list.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("p.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)"
-      SearchStatement(s"WITH $ann$leg,"+CandidateSql.rerankCtes(RetrievalMode.Hybrid,"session_id","vector",SearchPolicy.tieBreak),
+      val leg=s",${chosen.sql},lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT p.id,p.generation,p.session_id,p.revision,p.ordinal,list.words FROM picked p JOIN ch_search_words list ON list.id=p.id ORDER BY ts_rank_cd(list.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("p.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best $bestJoin),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)"
+      SearchStatement(s"WITH $ann$leg,"+CandidateSql.rerankCtes(RetrievalMode.Hybrid,"session_id",PostgresSearch.vectorType(form),SearchPolicy.tieBreak),
         (List[Sql.Param](space)++acl++ids++List(queryVector))++chosen.args++List[Sql.Param](text)++List[Sql.Param](text,text,queryVector),ann=true)
     }
   }
@@ -175,9 +181,11 @@ private[chronicle] object RankedSearches {
   * TimingDefaultsTest's. PostgreSQL only: the rule is this store's (scores are a store's own, owner decision Q254).
   * The cases are named as SearchRulesPostgresTest names the cases of the lexical statements and arrange their stores
   * through the same ports; the plans are read as GenerationLineageTest reads them. */
-final class SearchManyMatchesTest extends munit.FunSuite {
+/** The cases of the statement for many matches, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=3.minutes
-  private def database(run: (PostgresStore,RankedSearches) => Unit): Unit = PostgresAdapter.database(Fixtures.config()) { store =>
+  private def database(run: (PostgresStore,RankedSearches) => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form) { store =>
     val searches=new RankedSearches(store.config)
     try run(store,searches) finally searches.close()
   }
@@ -414,11 +422,17 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     if(q.mode==SearchMode.Lexical)
       SearchStatement(s"WITH candidates AS(SELECT $listed,ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) AS lex FROM ch_search_words ch WHERE ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in),scored AS(SELECT *,lex AS score FROM candidates),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,${SearchPolicy.tieBreakSql("")})",List[Sql.Param](text,text)++acl++ids)
     else {
-      val dimensions=SearchPolicy.dimensions(store.config); val queryVector=SearchPolicy.vector(vector.get,store.config); val space=EmbeddingSpaceDescriptor.from(store.config.embedding).id
-      val nearest=s"SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}"
+      val dimensions=SearchPolicy.dimensions(store.config); val form=PostgresAdapter.stored(store.db,store.config); val queryVector=PostgresSearch.queryVector(form,vector.get,store.config); val space=EmbeddingSpaceDescriptor.from(store.config.embedding).id
+      // The leg through the vector index, and the join by which the lexical leg reaches a candidate's vector, as the form
+      // of the configured space stores vectors (SV.R10, SV.R11, SV.R26): the statement kept here is of the form `piece`,
+      // and of the form `text` it differs from it in these two alone.
+      val (nearest,bestVector,bestJoin)=form match {
+        case StoredVector.Piece => (s"SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}","vectors.embedding",s"JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions")
+        case kept: StoredVector.Text => (s"SELECT ch.id,ch.generation,ch.session_id,ch.revision,v.embedding FROM ${kept.nearest(s"${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)}","v.embedding",kept.referred("best.id").trim)
+      }
       val ann=s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearest) near JOIN ch_search_words list ON list.id=near.id)"
-      val leg=s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)"
-      SearchStatement(s"WITH $ann$leg,"+CandidateSql.rerankCtes(RetrievalMode.Hybrid,"session_id","vector",SearchPolicy.tieBreak),
+      val leg=s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best $bestJoin),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)"
+      SearchStatement(s"WITH $ann$leg,"+CandidateSql.rerankCtes(RetrievalMode.Hybrid,"session_id",PostgresSearch.vectorType(form),SearchPolicy.tieBreak),
         (List[Sql.Param](space)++acl++ids++List(queryVector))++(List[Sql.Param](space,text)++acl++ids++List(text))++List[Sql.Param](text,text,queryVector),ann=true)
     }
   }
@@ -467,7 +481,10 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     // sessions has `CandidatePolicy.efSearch` pieces: with 200 each and the constant at 1,000 the first pass was whole.
     def turned(theta: Double,turn: Double): List[Double] = List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
     val hidden=CandidatePolicy.efSearch
-    (0 until 2).foreach(n => session(store,"c",s"passes-hidden-$n",List.tabulate(hidden)(index => s"hidden piece $index"),vector=index => turned(0.002+0.08*(n*hidden+index)/(2*hidden),index*2.399)))
+    // In a space of the form `text` an owner's pieces of one text are one entry of the index (SV.R9): there the two
+    // hidden sessions hold texts of their own, so that their pieces are twice a batch of entries as they are of rows.
+    def hiddenText(n: Int,index: Int): String = form match { case SpaceForm.Piece => s"hidden piece $index"; case SpaceForm.Text => s"hidden piece $n-$index" }
+    (0 until 2).foreach(n => session(store,"c",s"passes-hidden-$n",List.tabulate(hidden)(index => hiddenText(n,index)),vector=index => turned(0.002+0.08*(n*hidden+index)/(2*hidden),index*2.399)))
     val own=session(store,"a","passes-own",List(holding(1,"first"),holding(2,"second"),holding(3,"third")),vector=index => turned(0.3+0.001*index,index*2.399))
     store.db.transaction(c => Sql.exec(c,"ANALYZE"))
     val budget=SemanticLegBudget(1,50,10000,64,5000)
@@ -681,6 +698,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     val session=Sql.one(c,"SELECT session_id FROM ch_generations WHERE id=?",generation)(_.getObject(1,classOf[UUID])).get
     Sql.exec(c,"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) VALUES(?,?,?::jsonb,to_tsvector('english',?),?::vector,?)",id,generation,Wire.encode(Chunk.codecJson,Chunk(id,session,text,"synthetic",Nil,Nil,0.0)).noSpaces,text,east.mkString("[",",","]"),ordinal)
     assertEquals(Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE ch.id=?",id),1)
+    PostgresAdapter.settled(c,Fixtures.config())
   }
   /** Rows that a session without a lineage keeps of a generation that is not its published one (a replaced
     * publication's, not yet removed), each with a search row and a list: no piece of the published generation. */
@@ -1217,3 +1235,5 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     assertEquals(searches.unchanged("a",lexical(word))(List((0,2)),windows)((0,2))._1,16)
   }}
 }
+class SearchManyMatchesTest extends SearchManyMatchesCases(SpaceForm.Piece)
+class SearchManyMatchesTextTest extends SearchManyMatchesCases(SpaceForm.Text)

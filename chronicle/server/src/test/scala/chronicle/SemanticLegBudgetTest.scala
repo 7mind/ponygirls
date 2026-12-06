@@ -14,7 +14,12 @@ import scala.concurrent.duration.*
   * found none; the fixture therefore takes its size from the constant (two hidden sessions of
   * `CandidatePolicy.efSearch` chunks each), with which the eight cases pass at 1,000 and at 200. Reader `a` sees
   * 13 sessions (230 chunks): ten of project `main` near the query and three of project `rare` far from it. */
-class SemanticLegBudgetTest extends munit.FunSuite {
+/** The cases of the budgets of a semantic leg, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
+  /** The database on which the suite planted its form, for its end. */
+  private var formedOn=Option.empty[(Database,Config)]
+  override def afterAll(): Unit = try formedOn.foreach((db,config) => PostgresAdapter.unformed(db,config,form)) finally super.afterAll()
   override val munitTimeout=2.minutes
   private val query=List(1.0,0.0,0.0)
   private val exactLimit=50
@@ -35,6 +40,7 @@ class SemanticLegBudgetTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
+    PostgresAdapter.formed(db,config,form); formedOn=Some((db,config))
     val archive=new PostgresArchive(db,config)
     var ordinal=0
     def publish(owner: String,project: String,vectors: List[List[Double]]): UUID = {
@@ -195,3 +201,5 @@ class SemanticLegBudgetTest extends munit.FunSuite {
     assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.exactScanChunks),(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks))
   }
 }
+class SemanticLegBudgetTest extends SemanticLegBudgetCases(SpaceForm.Piece)
+class SemanticLegBudgetTextTest extends SemanticLegBudgetCases(SpaceForm.Text)

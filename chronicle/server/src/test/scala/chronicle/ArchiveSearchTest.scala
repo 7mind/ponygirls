@@ -14,7 +14,9 @@ import scala.concurrent.duration.*
 // its own charges, and the dispatch through Application. The seven cases that assert what the port fixes (the kernel,
 // literal and semantic evidence, authorization before limits, one state, the Historian capsules with their Activity
 // index) run on both stores in ArchiveIndexContract.
-class ArchiveSearchTest extends munit.FunSuite {
+/** The cases of an Archive search on PostgreSQL, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=45.seconds
   private final case class Fixture(config: Config,db: Database,archive: PostgresArchive,index: PostgresArchiveIndex) {
     def vectors(parsed: ParsedArchiveExpression): List[ArchiveVector] = if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(value => ArchiveVector(value,List(1.0,0.0,0.0)))
@@ -42,8 +44,9 @@ class ArchiveSearchTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
+    PostgresAdapter.formed(db,config,form)
     val archive=new PostgresArchive(db,config)
-    try run(Fixture(config,db,archive,new PostgresArchiveIndex(db,archive,config))) finally db.close()
+    try run(Fixture(config,db,archive,new PostgresArchiveIndex(db,archive,config))) finally { try PostgresAdapter.unformed(db,config,form) finally db.close() }
   }
   private def snapshot(texts: List[String]): IngestRequest = {
     val base=Fixtures.snapshot()
@@ -113,10 +116,12 @@ class ArchiveSearchTest extends munit.FunSuite {
   }}
   // PostgreSQL-only: a window filled by rows written beside the port, so that a published row is selected by its title alone.
   test("specified: a published row that a metadata value selected has no place of a word: only its semantic piece when its window selects it too, and no evidence when the metadata value alone selected it") { database { f =>
-    def titled(title: String): IngestRequest = { val base=snapshot(List("an unrelated source")); base.copy(metadata=base.metadata.copy(title=title)) }
+    def titled(title: String,text: String): IngestRequest = { val base=snapshot(List(text)); base.copy(metadata=base.metadata.copy(title=title)) }
     // No piece holds the word of its session's title. The first session's piece is at every operand's vector, the second's the farthest from it.
-    val near=titled("quasar notes"); val inWindow=publishPieces(f,"a",near,_ => "a passage",_ => List(1.0,0.0,0.0))
-    val far=titled("pulsar notes"); val beyondWindow=publishPieces(f,"a",far,_ => "a passage",_ => List(-1.0,0.0,0.0))
+    // In a space of the form `text` an owner's pieces of one text have one vector, the first that was stored (SV.R9):
+    // there the second session's piece is of a text of its own, so that it has the vector it is published with.
+    val near=titled("quasar notes","an unrelated source"); val inWindow=publishPieces(f,"a",near,_ => "a passage",_ => List(1.0,0.0,0.0))
+    val far=titled("pulsar notes",form match { case SpaceForm.Piece => "an unrelated source"; case SpaceForm.Text => "an unrelated origin" }); val beyondWindow=publishPieces(f,"a",far,_ => "a passage",_ => List(-1.0,0.0,0.0))
     def row(result: ArchiveSearchResult,session: UUID): (Option[ContentView],List[ArchiveSourceMatch]) =
       (result.page.rows.find(_.head.id==session).getOrElse(fail("the session is no row")).matchedView,result.evidence.find(_.sessionId==session).get.matches)
     // The title selects the row and so does the operand's window, which holds every piece of this small corpus: the
@@ -136,7 +141,7 @@ class ArchiveSearchTest extends munit.FunSuite {
   }}
   // PostgreSQL-only: the evidence of a row, and the word lists' reach. That each mode is refused or answered during a
   // change of the embedding space is EmbeddingSpaceSearchContract's.
-  test("specified: after a change of the embedding space a waiting session is a member of a text operand by its words alone: in Lexical by its text; in Semantic never; in Hybrid by a word of the operand, with the word's place as its evidence, and not without one; negated, Lexical is exact, Semantic holds for it whatever it says, and Hybrid holds exactly when it has none of the operand's words") { PostgresAdapter.database(Fixtures.config()) { first =>
+  test("specified: after a change of the embedding space a waiting session is a member of a text operand by its words alone: in Lexical by its text; in Semantic never; in Hybrid by a word of the operand, with the word's place as its evidence, and not without one; negated, Lexical is exact, Semantic holds for it whatever it says, and Hybrid holds exactly when it has none of the operand's words") { PostgresAdapter.database(Fixtures.config(),form) { first =>
     val before=Fixture(first.config,first.db,first.postgres,first.archiveIndex)
     val embedded=publish(before,"a",snapshot(List("a copper bridge"))); val waiting=publish(before,"a",snapshot(List("a copper kettle"))); val unworded=publish(before,"a",snapshot(List("an iron gate")))
     // The start under another embedding space queues the three sessions; one is embedded again and the others fail.
@@ -322,3 +327,5 @@ class ArchiveSearchTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](app.read(access,Operation.ArchiveSearch(query("mode:lexical needle"))).unsafeRunSync()).code,"unauthorized")
   }}
 }
+class ArchiveSearchTest extends ArchiveSearchCases(SpaceForm.Piece)
+class ArchiveSearchTextTest extends ArchiveSearchCases(SpaceForm.Text)
