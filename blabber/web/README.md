@@ -474,7 +474,9 @@ question, `#models` replaced, set later or loaded first); 503 and no answer (the
 notices); a server without an endpoint (the confirmed page "Not configured: word search only", the entry's group, no
 request for a history); a declared model (the card, the index line in messages, the range and the calls, six tiles and
 four charts drawn, no choice of a model); navigation (a first load at `#models…`, the scroll position kept across the
-view and Back, the document that scrolls over a room at a low window, the outlet the same node, sign-out); and the
+view and Back, and across the view, an account page and the brand's link, which holds only in the order of the two
+modules' scripts in `index.html`; the document that scrolls over a room at a low window, the outlet the same node,
+sign-out); and the
 shared module's own scenario (`shared/models-web/tests/e2e/view.mjs`, `modelsViewFlow`) in Blabber's page. In the two
 cases that draw the view, nothing in it carries a `style` attribute and the page reports no violation of its content
 security policy. The view draws its plots in an animation frame, which the paused clock holds back: such a case runs

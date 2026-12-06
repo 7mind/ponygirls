@@ -170,7 +170,7 @@ test("a server with an embedding endpoint, a declared model: the card with its i
   }, { models: DECLARED });
 });
 
-test("navigation: a first load at #models, with whatever follows the prefix, opens the view over the room list and the address stays; from a scrolled room list the view opens at the top and Back returns to the place; over a room, whose split shell does not scroll, the page under the view is a document that scrolls, and Back returns the room as it was; the outlet stays the same node under the same parent; signing out on #models leaves no outlet and asks nothing more", async () => {
+test("navigation: a first load at #models, with whatever follows the prefix, opens the view over the room list and the address stays; from a scrolled room list the view opens at the top and Back returns to the place, and so does the brand's link after an account page opened from the view (the order of the two modules' scripts); over a room, whose split shell does not scroll, the page under the view is a document that scrolls, and Back returns the room as it was; the outlet stays the same node under the same parent; signing out on #models leaves no outlet and asks nothing more", async () => {
   for (let index = 0; index < ROOMS; index++) await world.join("alice", `room-${String(index).padStart(2, "0")}`);
   await world.say("alice", "room-00", "a message of the room under the view");
   for (const hash of ["#models", "#models?range=7d"]) {
@@ -194,6 +194,17 @@ test("navigation: a first load at #models, with whatever follows the prefix, ope
     assert.equal(await page.evaluate(() => window.scrollY), 0, "the view opens at the top");
     await page.goBack();
     await closed(page);
+    await scrolledTo(page, SCROLLED);
+    // A chain through an account page, left by a link of the page: the place is the one the view was opened from.
+    // It comes out so only where the account module's listener of the fragment runs before the view's, which is the
+    // order of the two scripts in index.html (the other order leaves the list at its top).
+    await menuItem(page, "alice", "Models");
+    await opened(page);
+    await menuItem(page, "alice", "Access tokens");
+    await closed(page);
+    await page.locator("[data-account-outlet]:not([hidden])").waitFor();
+    await page.locator("a.brand").click();
+    await page.getByRole("heading", { name: "Rooms", level: 1 }).waitFor();
     await scrolledTo(page, SCROLLED);
     // Over a room: the split shell fills the window and does not scroll; under the view the page is a document.
     await page.evaluate(() => { location.hash = "#/room/room-00"; });
