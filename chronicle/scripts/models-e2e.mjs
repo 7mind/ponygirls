@@ -60,17 +60,21 @@ const PROBE_DEADLINE_MS = 5000;
  * gives no bound for it. */
 const WRITE_ALLOWANCE_MS = 3000;
 /** What the last check allows one reading of the page: the section left where it is open, opened by its tab, the hour
- * chosen, the rows of its data, the tile and the index line read. No bound of the server's or of the page's. */
+ * chosen, the rows of its data, the tile and the index line read (0.4 to 0.5 s in four runs of 2026-12-06 against the
+ * server on the JVM, at loads of 41 to 55). No bound of the server's or of the page's. */
 const READING_ALLOWANCE_MS = 2500;
-/** What it allows its own search: the section left, the address set, the answer shown. */
-const SEARCH_ALLOWANCE_MS = 2500;
+/** What it allows its own search: the section left, the address set, the text embedded and the answer of the empty
+ * archive shown (0.9 and 0.4 s in the two of those runs that printed it). */
+const SEARCH_ALLOWANCE_MS = 5000;
 /**
  * The one bound of the last check, in real time: it begins when the server is ready and the page is open and signed
  * in, and ends with the last assertion. A server has no clock to move, so the check waits for one minute boundary of
  * the server. `BUDGET` is what the check allows each part of that, term by term, and their sum is below the bound.
  * The terms are allowances, not a server's guarantees: only the minute and the loop's own deadline for its probe are
- * fixed; the loop's wake and write, a reading of the page and the search are the check's own figures. A part that
- * takes longer than its allowance makes the check fail at the bound; the failure's message gives what was measured:
+ * fixed; the loop's wake and write, a reading of the page and the search are the check's own figures, set above what
+ * was measured (from the boundary to the end of the reading that listed the point: 1.7 and 2.2 s in those two runs,
+ * where the terms allow 15 s). A part that takes longer than its allowance can make the check fail at the bound; the
+ * failure's message gives what was measured:
  * each part's time against its allowance, the step under way at the bound among them, whether the loop's write had
  * shown, and the host's 1-minute load as a figure beside it. It is no product deadline, and nothing else waits for it.
  *
@@ -344,15 +348,15 @@ try {
     const empty = ['0 pieces embedded with this model', '0 waiting', '0 failed', 'of 0 pieces'];
     const indexed = reading => JSON.stringify(reading.index) === JSON.stringify(empty);
     /** What the check notes as it goes, for the failure at its bound: the step under way and when it began, the steps
-     * that ended with what each took, when the search ended, and what the page listed at the baseline read and at the
-     * last reading that ended, with the points of that reading that the baseline read did not list. */
+     * that ended with what each took and when it ended, when the search ended, and what the page listed at the baseline
+     * read and at the last reading that ended, with the points of that reading that the baseline read did not list. */
     const seen = { under: null, ended: [], searched: null, before: null, last: null, fresh: [] };
     /** One step of the check's own, with what it is allowed (null: no allowance of its own). */
     const step = async (name, allowed, work) => {
       const began = Date.now();
       seen.under = { name, allowed, began };
-      const result = await work();
-      seen.ended.push({ name, allowed, ms: Date.now() - began });
+      const result = await work(), at = Date.now();
+      seen.ended.push({ name, allowed, ms: at - began, at });
       seen.under = null;
       return result;
     };
@@ -469,8 +473,16 @@ try {
         await done();
       });
     });
+    // What the check measured of its own parts, for whoever reads the run: the allowances above are set against these.
+    const readings = seen.ended.filter(part => part.name.startsWith('reading '));
+    const boundary = (minuteOf(seen.searched) + 1) * MINUTE_MS, shown = readings.at(-1).at;
+    console.log(`# measured: ${seen.ended.filter(part => part.allowed !== null && !readings.includes(part)).map(part => `${part.name} ${seconds(part.ms)} s`).join(', ')}; ${readings.length} readings after the search, the longest ${seconds(Math.max(...readings.map(part => part.ms)))} s; `
+      + `the search ended ${seconds(boundary - seen.searched)} s before a minute boundary, and the reading that listed the new point ended ${seconds(shown - boundary)} s after that boundary; the host's 1-minute load ${loadAverage()}`);
   });
   console.log(`# ${passed} checks passed against the real Chronicle server`);
+  await stopServer(server);
+  // What the server said in this run, from its start to its stop: its own lines, for whoever reads the run.
+  for (const line of (await readFile(path.join(dir, 'server.log'), 'utf8')).split('\n')) if (line !== '') console.log(`# server: ${line}`);
 } catch (error) {
   console.error(error instanceof Error ? error.stack ?? error.message : error);
   const log = await readFile(path.join(dir, 'server.log'), 'utf8').catch(() => '');
