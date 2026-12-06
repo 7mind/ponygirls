@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Runs a list of jobs of the student unit, each GPU job on one GPU of a given set (one job a GPU at a time, a GPU
+"""Runs a list of jobs of the student unit, each GPU job on GPUs of a given set (one job a GPU at a time, a GPU
 taken only when nvidia-smi shows no memory in use on it), the other jobs without a GPU, each after the jobs it names.
-Every job runs through env/gpu.sh or env/cpu.sh, which write logs/<name>.log and logs/<name>.status. A failed job
-stops the queue: running jobs finish, nothing new starts. The queue's own lines go to <status file>.
+A GPU job takes one GPU, or as many as its "gpus" says (a model that is loaded on two). Every job runs through
+env/gpu.sh or env/cpu.sh, which write logs/<name>.log and logs/<name>.status. A failed job stops the queue:
+running jobs finish, nothing new starts. The queue's own lines go to <status file>.
 
 Usage: gpu_queue.py <jobs.json> <gpus: 1,2,...> <status file> [<most CPU jobs at once>]
-jobs.json: [{"name": ..., "gpu": true|false, "venv": "quality"|"vllm"|"plain", "cwd": optional, "after": [names], "argv": [script, arguments...]}]
+jobs.json: [{"name": ..., "gpu": true|false, "gpus": optional number, "venv": "quality"|"vllm"|"plain", "cwd": optional, "after": [names], "argv": [script, arguments...]}]
 A job whose status file already says "exit 0" is taken as done (a restarted queue goes on where it stopped).
 A GPU can be added while the queue runs: write its number on a line of <status file>.gpus (the coordinator frees a
 GPU; the queue then uses it from its next look, about five seconds later). A GPU is never taken away this way."""
@@ -46,17 +47,18 @@ def gpu_free(gpu):
 
 
 def run(job, gpu):
+    """Runs one job; `gpu`: None, or the GPUs it has, comma-separated."""
     name = job["name"]
     environment = dict(os.environ)
     if job.get("cwd"):
         environment["GPU_CWD"] = job["cwd"]
     while True:
         if gpu is not None:
-            while not gpu_free(gpu):
+            while not all(gpu_free(one) for one in gpu.split(",")):
                 time.sleep(15)
             command = ["bash", S + "/env/gpu.sh", name, gpu, job["venv"]] + job["argv"]
         elif job["venv"] == "plain":
-            command = ["bash", S + "/plan/detached.sh", name, "env", "PYTHONDONTWRITEBYTECODE=1", "python3"] + job["argv"]
+            command = ["bash", S + "/plan/detached.sh", name, "env", "PYTHONDONTWRITEBYTECODE=1", "TMPDIR=" + S + "/tmp", "python3"] + job["argv"]
         else:
             command = ["bash", S + "/env/cpu.sh", name, job["venv"]] + job["argv"]
         subprocess.run(command, env=environment, cwd=job.get("cwd") if gpu is None and job.get("cwd") else S + "/tmp")
@@ -68,7 +70,7 @@ def run(job, gpu):
         del running[name]
         (done if code == 0 else failed).add(name)
         if gpu is not None:
-            free_gpus.append(gpu)
+            free_gpus.extend(gpu.split(","))
         else:
             cpu_running[0] -= 1
     note("%s exit %s%s" % (name, code, "" if gpu is None else " gpu " + gpu))
@@ -101,9 +103,14 @@ while True:
             if any(name not in done for name in job.get("after", [])):
                 continue
             if job["gpu"]:
-                if not free_gpus:
+                needed = job.get("gpus", 1)
+                if needed > len(known_gpus):
+                    note("%s needs %d GPUs and the queue has %d" % (job["name"], needed, len(known_gpus)))
+                    failed.add(job["name"])
+                    break
+                if len(free_gpus) < needed:
                     continue
-                gpu = free_gpus.pop(0)
+                gpu = ",".join(free_gpus.pop(0) for _ in range(needed))
             else:
                 if cpu_running[0] >= most_cpu:
                     continue
