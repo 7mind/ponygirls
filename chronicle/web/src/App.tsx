@@ -83,11 +83,13 @@ function useAccountAdmin(userId: string | null): boolean {
   return admin !== null && admin.userId === userId && admin.admin;
 }
 /**
- * Whether Activity's section Models shows the shared Models view. The page asks the server once for a signed-in user
- * (models-view.ts), and gives the question the view module's own deadline of a request. Until the server has said that it
- * has no such view the section shows it: the view then says itself what it could read, also of a server that never answered.
- * An answer stands for as long as the page shows that user: the socket's reconnection, after which the page reads who is
- * signed in again, asks nothing; a question that a reconnection cut short is asked again.
+ * Whether Activity's section Models shows the shared Models view. The page has one answered question for the user that it
+ * shows (models-view.ts), asked with the view module's own deadline of a request: an answer stands for as long as the page
+ * shows that user, also across the socket's reconnection, after which the page reads who is signed in again. A question in
+ * flight when the page stops showing that user (the socket's connection is lost, or the user signs out) is given up, its
+ * request ended; when the same user is shown again after a reconnection it is asked again, once. Until the server has said
+ * that it has no such view the section shows it: the view then says itself what it could read, also of a server that never
+ * answered.
  */
 function useModelsView(userId: string | null): boolean {
   const [answer, setAnswer] = useState<{ userId: string; view: boolean } | null>(null);
