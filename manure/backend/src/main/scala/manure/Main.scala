@@ -10,7 +10,7 @@ import manure.storage.{ConfinedDirectory,RelativeName,RootLease,RootLocked}
 import ponygirls.auth.CredentialGate
 import ponygirls.runtime.{CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{StageFailure,stage,staged,unstage}
-import ponygirls.retrieval.{Adoption,EmbeddingService,RetrievalError}
+import ponygirls.retrieval.{EmbeddingService,RetrievalError}
 import org.http4s.ember.server.EmberServerBuilder
 import scala.concurrent.duration.*
 import java.nio.file.{Files,Path,NoSuchFileException}
@@ -122,19 +122,20 @@ object Main extends IOApp:
     })))(_ => IO.unit)
     // distage Lifecycle remains scoped inside the outer resource ownership graph.
     services <- Resource.make(stage("wiring",graph.acquire))(graph.release).evalMap(inner => stage("wiring",graph.extract(inner).fold(identity,IO.pure)))
-    decision <- Resource.eval(startup(config,recover,provider,files,services.binding,services.accounts,services.artifacts,services.searchStore,services.embedding,lines))
-    _ <- services.embedding.bind(decision).adaptError(staged("embedding"))
+    opening <- Resource.eval(startup(config,recover,provider,files,services.binding,services.accounts,services.artifacts,services.searchStore,services.embedding,lines))
+    _ <- services.embedding.bind(opening).adaptError(staged("embedding"))
   yield services
   /** Start-up over the stores of a wired service, from its first use of the store to the last step before it serves,
     * in the order `buildResources` documents: the read-only observation, the verification of the payload root
     * against it, the schema, the decision about the manifest of the embedding service ([[SearchEmbedding.decide]]),
     * the unit of the binding, which after its own check of the root records that decision and opens the index under
     * it, recovery, the projection. Every start goes through it, whichever store the wiring picked. Its answer is what
-    * it decided about the manifest, for [[SearchEmbedding.bind]] once the start is done: None for a server without an
-    * embedding service.
+    * the index was opened under, with the decision about the manifest and its adoption as the unit of the binding
+    * recorded them, for [[SearchEmbedding.bind]] once the start is done: None for a server without an embedding
+    * service.
     */
   private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
-    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding): IO[Option[Adoption]] =
+    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding): IO[Option[IndexOpening]] =
     startup(config,recover,provider,files,store,accounts,artifacts,search,embedding,standardError)
   /** The line of a start whose recovery passed artifacts by because the store ended their unit of work as too long:
     * how many were left as they are, and the code ([[Artifacts.reconcile]]). */
@@ -142,7 +143,7 @@ object Main extends IOApp:
     s"manure warning stage=reconcile left=$left code=${ponygirls.storage.StorageFailureClass.UnitTooLong.code}"
   /** That start-up, with the lines it writes beside its failure given to `lines`: the process's standard error. */
   private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
-    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding,lines: String => IO[Unit]): IO[Option[Adoption]] = for
+    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding,lines: String => IO[Unit]): IO[Option[IndexOpening]] = for
     // Read-only observation: no root-owner adoption or artifact mutation may
     // precede complete imported payload verification.
     observation <- store.observe().adaptError(firstUse)
@@ -193,7 +194,7 @@ object Main extends IOApp:
     passedBy <- stage("reconcile",if recover then artifacts.initialize() else IO.pure(0))
     _ <- if passedBy > 0 then lines(passedByLine(passedBy)) else IO.unit
     _ <- stage("projection",if recover then search.reproject() else IO.unit)
-  yield opening.map(_.decision)
+  yield opening
   /** A configured asset directory that does not exist would answer every request that needs it with a JSON not-found, so `serve`
     * refuses to start. `check-config` stays free of filesystem access and does not look. */
   private def requireAssetDirectories(config: Config): IO[Unit] = IO.blocking {
@@ -206,6 +207,9 @@ object Main extends IOApp:
   def runServer(path: String): IO[Unit] = stage("config",IO.blocking { val config=Config.load(Path.of(path)); (config,listener(config)) }).flatMap { (config,address) => stage("assets",requireAssetDirectories(config)) *> resources(config).use { services =>
     val sweeper = (IO.sleep(config.sweepInterval) *> services.artifacts.sweep().void.handleErrorWith(_ => IO.unit)).foreverM
     val indexer = services.worker.run
+    // The loop that writes the models' readings: none for a lexical-only server. It is cancelled with the two above,
+    // and what it writes then is written while the pool of `resources` is open.
+    val models = services.models.loop.getOrElse(IO.never)
     // Count admitted requests THROUGH response-stream finalization using the
     // standard http4s cancellation-safe middleware, not just response creation.
     // One additional transport slot is reserved for immediate bounded rejection.
@@ -223,7 +227,7 @@ object Main extends IOApp:
         else config.apiOrigin.value
         IO(services.http.setBoundPort(port)) *>
           IO(unobserved.settle(None)) *> IO.println("MANURE_READY " + Json.obj("apiOrigin" -> Json.fromString(effective),"port" -> Json.fromInt(port),"pid" -> Json.fromLong(ProcessHandle.current().pid())).noSpaces) *>
-          stage("serve",(sweeper,indexer).parTupled.void)
+          stage("serve",(sweeper,indexer,models).parTupled.void)
       },Some(config.port))
     }
   }}

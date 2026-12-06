@@ -31,6 +31,9 @@ chronicle.DummyIndexCheckpointsTest
 chronicle.DummyPassageWorkerTest
 chronicle.DummyRebuildRetirementTest
 chronicle.DummyRunAuthorizationTest
+chronicle.EmbeddingSpaceJobDummyTest
+chronicle.EmbeddingSpaceSearchDummyTest
+chronicle.EmbeddingSpaceStartDummyTest
 chronicle.ExpressionHintContextTest
 chronicle.ExpressionHintsDummyTest
 chronicle.FailureRecordTest
@@ -60,6 +63,7 @@ chronicle.ProviderCoolDownStateTest
 chronicle.ProviderHoldDummyTest
 chronicle.ProviderUsageTest
 chronicle.PublicationDummyTest
+chronicle.PublishedDecisionDummyTest
 chronicle.ReadBudgetTest
 chronicle.ReadSourcesTest
 chronicle.RecordedYoloProfileTest

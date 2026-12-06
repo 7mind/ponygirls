@@ -314,7 +314,10 @@ before and outside its transport rule). Everything else under `/api/v1/` needs o
 request's security class (otherwise `forbidden`); `Authorization: Bearer <token>` with the scheme in any case (R49) or
 the session cookie, and two credentials (a bearer token beside a session cookie, two `Authorization` headers)
 `unauthorized` without either being evaluated (R50); for a browser session's `POST` the same-origin proof and for every
-browser-session request but `whoami` and the socket one `X-Account-Actor` naming the session's account. Every answer is
+browser-session request but `whoami`, the socket and the Models view one `X-Account-Actor` naming the session's
+account (the Models view is the third route that takes none: its answer is the whole service's, the same for every
+signed-in account, so it names no account a tab could act as, and the shared module that asks for it sends the
+session's cookie alone; "The Models view"). Every answer is
 `Cache-Control: no-store`; every `429` and every `503` carries `Retry-After` (R51; an outage's or an unserved mode's
 `503` names the account protocol's wait, 5 s).
 
@@ -332,6 +335,7 @@ browser-session request but `whoami` and the socket one `X-Account-Actor` naming
 | `GET /api/v1/live` | WebSocket of `LiveFrame` (see "The live socket") | browser session |
 | `POST /api/v1/search` | `SearchRequest` → `SearchResult` | any (owner decision Q208) |
 | `GET /api/v1/capabilities` | → `SearchCapabilities` | any |
+| `GET /api/models/v1`, `/api/models/v1/history/<range>` | the shared Models plane's own bodies ("The Models view"); no operation of `blabber.api`, and only on PostgreSQL | browser session, without `X-Account-Actor` |
 | `/api/account/v1/*` | the shared account protocol (`shared/service-auth/README.md`), its own bodies | browser session where the endpoint needs one |
 | any other `GET` outside `/api/` | a file of the web root ("The web root") | none |
 | anything else | `not-found` | — |
@@ -678,6 +682,90 @@ meaning with a configured embedding endpoint (design section 8; rulings R37 to R
 - **What leaves the machine** (design 8.2): with an endpoint, the body of each indexed message (never a handle, room
   or self-description) and the text of each semantic or hybrid query; lexical search sends nothing.
 
+## The Models view
+
+The dashboard's page "Models" (the shared module `shared/models-web`) reads `GET /api/models/v1` and
+`GET /api/models/v1/history/<range>` (`1h`, `24h`, `7d`, `30d`), which the shared plane answers
+(`ponygirls.retrieval.ModelsPlane`; `shared/model-http/README.md` states the answer member by member). Neither is an
+operation of `blabber.api`: the contract, its route table, the response shapes the dashboard reads its routes through
+and the contract suite do not know them, and no client but the dashboard asks them. Blabber gives the plane its own
+admission, its own refusals and what it measured (`http.Http`, `blabber.ServingModels`).
+
+- **Who reads.** Every signed-in person, and nobody else: a browser session, admitted as every route admits its caller
+  (the version header where one is sent, exactly one allowed `Host`, at most one allowed `Origin`, one credential;
+  "API"). A request without a credential is `unauthorized`; a bearer token that authenticates, configured or issued,
+  an agent session's among them, is `forbidden` ("this operation needs a browser session"), as on `join` and on the
+  live socket, and one that does not (unknown, of a disabled account, revoked) is `unauthorized`; a token beside a
+  session cookie is `unauthorized`. All of that is decided before anything of the readings is read. The request needs
+  no `X-Account-Actor`, and the route does not read one. The answer waits for the store, so the caller is checked
+  again when the plane has answered, whatever it answered: a session that ended meanwhile is `unauthorized`, whatever
+  was read and also where the read failed. An answer renews the session's cookie as every answer does and names the
+  account and the session in the request log (`route` `models`); a refusal does neither. Another path or method under
+  `/api/models/` is `not-found`, a query string `invalid`, a store that failed or an answer that failed otherwise
+  `unavailable` (503 with `Retry-After`), the second with one line `blabber: models plane: …` of fixed text. No read
+  is paced (posts alone are): an open view asks the summary every 30 s and a history every minute (1 h), five minutes
+  (24 h) or hour (7 d, 30 d).
+- **Whose figures.** The whole service's, the same for every reader: the counts of the index include the messages of
+  rooms the reader is no member of and direct messages between others, as numbers and nothing else, and every
+  signed-in person reads the texts of the manifest (its model, revision, two prefixes and details) as the embedding
+  service or the configuration states them. An answer holds no address, credential, account or text of a message or
+  of a query (`shared/model-http/README.md`, "What an answer does not hold"); Blabber gives the recorder, the loop
+  and the plane no account, room or handle, so none is in a series, a stored value or a line either.
+- **What is measured.** With an embedding endpoint (`retrieval.embedding`) a start draws one recorder and one writer id
+  before it makes the endpoint's two clients ("The endpoint's two admissions"), and both, the queries' and the
+  documents', tell that one recorder the marks of every call, a call the hold refused among them (`model-identity`).
+  One loop (`ModelReadingsWriter`), beside retention's sweeper, the worker and the accounts' reload, writes each
+  minute what the recorder held and the state of the index, under the adoption of the manifest the start recorded or
+  kept ("The identity of the embedding service"); it is started when the server is ready and cancelled with the
+  other loops while the pool is open. Its writes and its probe of the index run on the pool's background admission,
+  as the worker's units do, and the view's reads on the request admission. Nothing of them is exclusive: each is a
+  transaction of its own on one connection of its admission, takes no lock of a chat transaction (the readings' own
+  tables, the record of manifests, and the probe's one `SELECT` of the index), and the loop asks for one unit at a
+  time. The probe's 5 s is the bound of its one statement once it has a connection; the loop waits 5 s for the probe
+  on its own clock and then goes on without waiting for the probe's transaction to unwind, so a late probe can
+  still hold a connection while the loop's write takes another. So a request waits for the loop only where they
+  share an admission and it is full:
+  a pool without background connections (`database.limits.backgroundConnections` 0, or both keys omitted with
+  `maxConnections` below 8) has one admission, and with one background connection the worker, retention and the
+  live hints' reads wait while the loop holds it. A minute that the store does not take
+  waits in memory, at most ten of them (`MaxBacklogMinutes`), and is written in the passes that follow; one beyond
+  that is dropped, counted and told (`blabber: model readings: minute dropped …`), and is a gap on the page ("not
+  recorded"), never a zero. A server that is told to stop finishes the
+  unit of work in hand, then attempts once to write what waits and the minute in progress and waits 5 s
+  (`StopDeadline`) for it: that is the wait for the last write, not a bound of the stop. A write that has entered its
+  transaction when the wait ends can still commit; what has not begun by then is lost, as is everything a killed
+  server held in memory. A restart is another writer. `rebuilding` is never said: what is embedded again after a
+  change of manifest is seen in the index's counts. Blabber calls no annotation model.
+- **What "of N messages" counts.** The messages the index is to hold: every Chat message (system messages are not
+  indexed) whose retention has not ended at the reading (by its expiry, before any sweep, R45) and whose sender's
+  account has its messages indexed ("The preference"), in every room, archived ones too, whatever model it was last
+  prepared for. A message of an account whose indexing is off is in none of the page's four numbers, so N can be
+  below the number of messages the server holds. "Embedded" are those of them published under the profile of the
+  bound manifest, as a search by meaning's `pending` reads it; "failed" those returned by a failed attempt and
+  waiting for their retry; "waiting" the rest. The loop reads the four numbers each minute by one statement of the
+  shared library (`PostgresRetrieval.probe`), which PostgreSQL ends after 5 s: a minute in which it failed or was late
+  has no reading of the index, never a zero. The index line is the last reading under the adoption the answering
+  server is bound under, where that reading is of the last 60 minutes, and no other: after a start under another
+  manifest the page has no index line until that server's loop has written its first reading, at its first minute
+  boundary, and keeps beside the earlier model what the index held under it.
+- **Without an endpoint** a server records nothing and has no loop; the view says "Not configured: word search only",
+  and its answers read nothing. Readings of an earlier time with an endpoint then stay as they are: only a server
+  with the embedding block runs the expiry, which keeps minutes from the start of the UTC day two days back and
+  hours from the start of the UTC day thirty days back.
+- **Where it is kept.** In PostgreSQL, in the shared library's three tables `pony_retrieval_model_*` (its fifth
+  migration, which `migrate` applies), under the namespace `blabber`: minutes from the start of the UTC day two days
+  back, settled hours from the start of the UTC day thirty days back, and for each adoption the last reading of the
+  index under it, which is kept. The loop of a server with the embedding block runs that expiry; nothing is configured
+  and no option of the Home Manager module exists for it. **On ClickHouse a server has no Models view**: the readings'
+  store for that engine is not built, so there is no recorder, no loop and no route (the path is `not-found`, whoever
+  asks), the dashboard offers no entry "Models", and the server says at its start `blabber: models view: not on this
+  store`.
+- **The dashboard** asks `GET /api/models/v1` once for each signed-in workspace of the page: only `not-found` means
+  that the server has no view, and then neither the entry nor the outlet is rendered and a fragment `#models` is
+  replaced by `#/rooms`, as any fragment that is no route. Any other outcome offers the entry in the user menu, and
+  the view shows its own state; a question that nothing answers is ended after the view's own 15 s for a request
+  and is such an outcome (`web/README.md`).
+
 ## The live socket
 
 `GET /api/v1/live` (design 7.2) carries hints only: no frame holds message text, a sender, recipients or a kind, and a
@@ -987,6 +1075,9 @@ kills and starts the suites' server under a serving process, unless it says othe
   such batches: a thousand rows of accepted vectors are one answer too large, whatever the part. Between about
   1 482 and 6 700 batches a message a part is refused with a class and the storage halves it. What ends it is the
   shared adapter's reads by weight ("Retention's part" below), binding before production.
+- **No Models view.** The store for the models' readings is not built on this engine: a server here records nothing
+  of its embedding calls, the dashboard offers no entry "Models", `/api/models/v1` is `not-found`, and the server
+  says so at its start ("The Models view").
 - **The module, the native executable and a migration** are other slices ("By hand only" above). The Scala lane
   shows `Main` on this store in a JVM; nothing shows the native image on it.
 
@@ -1658,6 +1749,30 @@ two kinds of `retrieval.embedding` with their refusals. `PostgresMainSuite` and 
 with the lines of an adoption and of a kept manifest, and the hold on the wire: once the service reports another
 manifest, a semantic and a hybrid search are answered 503 with the code `unavailable` and the message "query
 embedding failed", written out in the cases, and a lexical search as before.
+
+**The Models view** ("The Models view") has `PostgresModelsMountSuite`: the start by `IndexStart` against the
+controlled embedding service, the recorder it gave both clients, `ServingModels` over the PostgreSQL storage's
+measurements under a clock the case moves, and the real routes with the account layer. Its cases: a posted message
+embedded and a search by meaning, written at the minute boundary and answered (one completed call of each purpose,
+one message embedded of one); the index as the view counts it (a sender whose indexing is off in none of the four
+numbers) across a restart under another manifest; who reads (nobody; every kind of credential that is no live
+browser session, each with what it is answered: an unknown token, a person's, an administrator's and a service
+account's configured token, a disabled account's, an issued token without a cookie, a revoked one, a session cookie
+with a forged value, the cookie of a session that was signed out, a token beside the cookie; a session that names
+another version, another host or another origin; none of them reading anything; a person's session without the
+actor and with another account's actor, and an administrator's; the cookie renewed, the request log's rows);
+Blabber's refusals of a path, a method, a query, a failing store and a failing answer; a session that ended while the
+readings were read, also where the read failed; the hold counted as `model-identity`; a server without an endpoint,
+which has no loop, and which reads nothing of what a server with one wrote before it. `PostgresMainSuite` holds it
+through `Main` in a child JVM (a start that says nothing of it, the refusals of nobody and of a token, and the minute
+in progress that a stopped server leaves, under one writer, with its worker's call and its searches'),
+`ClickHouseMainSuite` that a server on that store says that it has none and answers the paths `not-found`, with an
+endpoint too, `WebRootSuite` the three files of the shared module among the entry points, and `tests-native` the
+route on the native executable without an endpoint. What the page does with the answers is the dashboard's Chromium
+case file `models.browser.ts`, whose page origin answers with the plane's example answers; the page on a real
+server's answers, after a minute boundary of the packaged executable's own loop, is the integration driver's
+scenario `models-view` (`integration/README.md`, part C), run by hand and on the landing tree of a change of the
+mounting.
 
 The dashboard's own cases (`web/README.md`, "Tests"): its Node cases run in the build of its package
 (`nix/pkg/blabber/web.nix`), its Chromium cases in the check `blabber-browser` (`nix/tests/blabber-browser.nix`), both

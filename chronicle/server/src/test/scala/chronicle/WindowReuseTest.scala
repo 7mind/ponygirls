@@ -208,6 +208,7 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     db.transaction { c =>
       Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks CASCADE")
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
+      PostgresAdapter.unregistered(c,config)
     }
     try f(config,db,new PostgresArchive(db,config)) finally db.close()
   }
@@ -435,6 +436,124 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(1,5))
     assertEquals(job(db,stopped.sessionId,2)._3,"Complete")
     assertEquals(content(db,published(archive,stopped.sessionId)),content(db,published(archive,complete.sessionId)))
+  }}
+
+  // The rollback's claim (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R31), at the port:
+  // where one embedding space is registered, the read of a window's decision takes and records what the release
+  // before that unit selects on the same rows. That release's lookup and its check of a reference are kept here as
+  // they were (IndexCheckpoints.reusable and IndexCheckpoints.referenced at 823ba911f), and evaluated by the case.
+  private val releaseLookup="""WITH published AS (SELECT p.id,p.lineage,p.lineage_version,root.run_id AS root_run FROM ch_sources s JOIN ch_generations p ON p.id=s.published
+        JOIN ch_generations root ON root.id=CASE WHEN p.lineage_version IS NULL THEN p.id ELSE p.lineage END WHERE s.id=?)
+      SELECT k.job_id,k.run_id,k.window_ordinal,k.part,k.output_hash,k.value FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id
+      WHERE k.content_hash=? AND k.stage=? AND j.session_id=? AND j.profile=? AND (k.job_id,k.run_id)<>(?,?)
+      ORDER BY (EXISTS(SELECT 1 FROM published p JOIN ch_generations g ON g.run_id=k.run_id AND (g.id=p.id OR (p.lineage_version IS NOT NULL AND g.lineage=p.lineage AND g.lineage_version<=p.lineage_version)))
+        OR EXISTS(SELECT 1 FROM published p JOIN ch_index_checkpoint_refs r ON r.run_id=p.root_run AND r.source_job=k.job_id AND r.source_run=k.run_id AND r.source_stage=k.stage
+          AND r.source_window=k.window_ordinal AND r.source_part=k.part)) DESC,
+        j.revision DESC,k.job_id,k.run_id,k.window_ordinal,k.part LIMIT 1"""
+  private val releaseCheck="""SELECT r.input_hash=? AND coalesce(k.output_hash=r.output_hash AND k.content_hash=?,false) FROM ch_index_checkpoint_refs r
+      LEFT JOIN ch_index_checkpoints k ON k.job_id=r.source_job AND k.run_id=r.source_run AND k.stage=r.source_stage AND k.window_ordinal=r.source_window AND k.part=r.source_part
+      WHERE r.job_id=? AND r.run_id=? AND r.stage=? AND r.window_ordinal=? AND r.part=?"""
+  for(second <- List(false,true))
+  test(s"U7.R31: with one embedding space registered${if(second) ", and a second profile of the same policy and descriptor on it under which a job of the session holds a verified decision with a content hash" else ""}, a job of its publication's own profile takes and records, for a window that its publication holds as a decision with a content hash, as one without, by reference to a decision with a content hash and by reference to one without, the checkpoint that the lookup of the release before selects on the same rows, coordinate for coordinate, and nothing where that lookup selects none; every reference it records passes that release's check") { PostgresAdapter.database(Fixtures.config()) { s =>
+    import PublishedDecisionCases.{Session,input,lease,plain,value}
+    val session=new Session; val x=Vector.tabulate(4)(window => input(s"source $window","carry"))
+    val beside="a-second-profile-of-the-space"
+    // A job of the session whose run holds, for the input of window 1, a decision made as a job of the second profile
+    // makes one: its input hash and its content hash hold that profile.
+    val moved=session.next(s)
+    val under=IndexCheckpoints.key(moved.runId,beside,moved.revisionBinding.id,moved.snapshot.digest,IndexingStage.Annotation,1,0,ProblemPassages.identity,x(1)).copy(contentHash=Some(IndexCheckpoints.content(beside,x(1))))
+    s.archive.checkpoint(moved,under,value("of the second profile"))
+    // The decisions that the published run names.
+    val named=session.next(s)
+    s.archive.checkpoint(named,IndexCheckpoints.annotation(named,2,x(2)),value("named, with a content hash"))
+    s.archive.checkpoint(named,plain(named,3,x(3)),value("named, without a content hash"))
+    // The published run: window 0 a decision with a content hash, window 1 one without, window 2 by the reference
+    // that its lookup recorded, window 3 by a reference to a decision of its profile without a content hash, which
+    // the schema permits and no writer makes.
+    val q=session.next(s)
+    s.archive.checkpoint(q,IndexCheckpoints.annotation(q,0,x(0)),value("own, with a content hash"))
+    s.archive.checkpoint(q,plain(q,1,x(1)),value("own, without a content hash"))
+    assertEquals(s.archive.windowWork(q,IndexCheckpoints.annotation(q,2,x(2))),Some(WindowWork.Reused(value("named, with a content hash"))))
+    s.db.transaction(c => assertEquals(Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs(job_id,run_id,stage,window_ordinal,part,input_hash,source_job,source_run,source_stage,source_window,source_part,output_hash)
+      SELECT ?,?,'Annotation',3,0,?,k.job_id,k.run_id,k.stage,k.window_ordinal,k.part,k.output_hash FROM ch_index_checkpoints k WHERE k.job_id=? AND k.run_id=? AND k.stage='Annotation' AND k.window_ordinal=3 AND k.part=0""",
+      q.jobId,q.runId,IndexCheckpoints.annotation(q,3,x(3)).inputHash,named.jobId,named.runId),1))
+    s.storePublication(q,Nil)
+    val later=session.next(s)
+    if(second) s.db.transaction { c =>
+      assertEquals(Sql.exec(c,"INSERT INTO ch_index_profiles(profile,embedding_space,policy,descriptor) SELECT ?,embedding_space,policy,descriptor FROM ch_index_profiles WHERE profile=?",beside,later.profile),1)
+      assertEquals(Sql.exec(c,"UPDATE ch_jobs SET profile=? WHERE id=?",beside,moved.jobId),1)
+      assert(PublishedDecisions.verified(c,later,PublishedDecisions.Stored(moved.jobId,moved.runId,1,under.inputHash),x(1)))
+    }
+    assert(!s.db.transaction(PublishedDecisions.secondSpace(_,later.profile)))
+    val keys=x.indices.map(window => IndexCheckpoints.annotation(later,window,x(window))).toList
+    def selected(key: CheckpointKey): Option[(UUID,UUID,Int,Int)] = s.db.transaction(c => Sql.one(c,releaseLookup,session.id,key.contentHash.get,key.stage.toString,session.id,later.profile,later.jobId,later.runId)(r =>
+      (r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID]),r.getInt(3),r.getInt(4))))
+    val lookups=keys.map(selected)
+    assertEquals(lookups,List(Some((q.jobId,q.runId,0,0)),None,Some((named.jobId,named.runId,2,0)),None))
+    assertEquals(keys.map(s.archive.windowDecision(later,_,true)),List(WindowDecision.Reused(value("own, with a content hash")),WindowDecision.Undecided,WindowDecision.Reused(value("named, with a content hash")),WindowDecision.Undecided))
+    assertEquals(references(s.db,later.jobId,later.runId),keys.zip(lookups).collect { case (key,Some(found)) => ("Annotation",key.window,0)->found }.toMap)
+    assertEquals(keys.map(selected),lookups,"the lookup of the release before selects the same once the references are recorded")
+    def passes(of: Claim,window: Int): Option[Boolean] = { val key=IndexCheckpoints.annotation(of,window,x(window)); s.db.transaction(c => Sql.one(c,releaseCheck,key.inputHash,key.contentHash.get,of.jobId,of.runId,"Annotation",window,0)(_.getBoolean(1))) }
+    assertEquals(x.indices.map(passes(later,_)).toList,List(Some(true),None,Some(true),None))
+    assertEquals(List(passes(q,2),passes(q,3)),List(Some(true),Some(false)),"the published run's own reference passes, and the one that the fixture wrote does not")
+    assertEquals(List(0,2).map(window => s.archive.checkpoint(later,keys(window))),List("own, with a content hash","named, with a content hash").map(label => Some(value(label))))
+  }}
+
+  for(second <- List(false,true))
+  test(s"U7.R31, at the worker: with one embedding space registered${if(second) ", and a second profile of the same policy and descriptor on it under which a job of the session holds a verified decision with a content hash" else ""}, a job of its publication's own profile takes by reference, for each window, the checkpoint that the lookup of the release before selects on the same rows, and where that lookup selects none the annotation model is asked and no reference is recorded; every reference of its run then passes the check of the release before") { PostgresAdapter.database(Fixtures.config()) { s =>
+    import PublishedDecisionCases.{decisionOf,inputs,lease,plain}
+    val values=messages(0,202)
+    val windows=inputs(values,"goal"); val x=windows.map(_._2)
+    def good(window: Int): Json = decisionOf(windows(window)._1,"goal")
+    var head=Option.empty[IngestReceipt]
+    /** The session's next revision, of the same content. */
+    def revised(): IngestReceipt = {
+      s.advance((lease+1).seconds)
+      val receipt=head.fold(s.archive.ingest("a",request(values)))(earlier => s.archive.ingest("a",request(values,Some(s.headSnapshot("a",earlier.sessionId).source),earlier.revision)))
+      head=Some(receipt); receipt
+    }
+    def next(): Claim = { revised(); ArchiveStateFixtures.claim(s,"a",lease) }
+    val beside="a-second-profile-of-the-space"
+    // A job of the session whose run holds, for the input of window 1, a decision made as a job of the second profile
+    // makes one.
+    val moved=next()
+    val under=IndexCheckpoints.key(moved.runId,beside,moved.revisionBinding.id,moved.snapshot.digest,IndexingStage.Annotation,1,0,ProblemPassages.identity,x(1)).copy(contentHash=Some(IndexCheckpoints.content(beside,x(1))))
+    s.archive.checkpoint(moved,under,decisionOf(windows(1)._1,"of the second profile"))
+    // The decisions that the published run names.
+    val named=next()
+    s.archive.checkpoint(named,IndexCheckpoints.annotation(named,2,x(2)),good(2))
+    s.archive.checkpoint(named,plain(named,3,x(3)),good(3))
+    // The published run: window 0 a decision with a content hash, window 1 one without, window 2 by the reference
+    // that its lookup recorded, window 3 by a reference to a decision of its profile without a content hash.
+    val q=next()
+    s.archive.checkpoint(q,IndexCheckpoints.annotation(q,0,x(0)),good(0))
+    s.archive.checkpoint(q,plain(q,1,x(1)),good(1))
+    assertEquals(s.archive.windowWork(q,IndexCheckpoints.annotation(q,2,x(2))),Some(WindowWork.Reused(good(2))))
+    s.db.transaction(c => assertEquals(Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs(job_id,run_id,stage,window_ordinal,part,input_hash,source_job,source_run,source_stage,source_window,source_part,output_hash)
+      SELECT ?,?,'Annotation',3,0,?,k.job_id,k.run_id,k.stage,k.window_ordinal,k.part,k.output_hash FROM ch_index_checkpoints k WHERE k.job_id=? AND k.run_id=? AND k.stage='Annotation' AND k.window_ordinal=3 AND k.part=0""",
+      q.jobId,q.runId,IndexCheckpoints.annotation(q,3,x(3)).inputHash,named.jobId,named.runId),1))
+    s.storePublication(q,Nil)
+    // The next revision's job, which a worker runs.
+    val later=revised()
+    if(second) s.db.transaction { c =>
+      assertEquals(Sql.exec(c,"INSERT INTO ch_index_profiles(profile,embedding_space,policy,descriptor) SELECT ?,embedding_space,policy,descriptor FROM ch_index_profiles WHERE profile=?",beside,s.config.profile),1)
+      assertEquals(Sql.exec(c,"UPDATE ch_jobs SET profile=? WHERE id=?",beside,moved.jobId),1)
+    }
+    assert(!s.db.transaction(PublishedDecisions.secondSpace(_,s.config.profile)))
+    val run=s.run(later.jobId)
+    def selected(window: Int): Option[(UUID,UUID,Int,Int)] = s.db.transaction(c => Sql.one(c,releaseLookup,later.sessionId,IndexCheckpoints.content(s.config.profile,x(window)),"Annotation",later.sessionId,s.config.profile,later.jobId,run)(r =>
+      (r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID]),r.getInt(3),r.getInt(4))))
+    val lookups=x.indices.toList.map(selected)
+    assertEquals(lookups,List(Some((q.jobId,q.runId,0,0)),None,Some((named.jobId,named.runId,2,0)),None))
+    val lane=new EmbeddingSpaceJobCases.Lane(s,"goal")
+    assertEquals(lane.once()._1,List("s64","s192"),"the annotation model is asked exactly where the lookup of the release before selects none")
+    assertEquals((s.job(later.jobId).state,s.run(later.jobId)),(JobState.Complete,run))
+    assertEquals(references(s.db,later.jobId,run),x.indices.toList.zip(lookups).collect { case (window,Some(found)) => ("Annotation",window,0)->found }.toMap)
+    val taken=lane.claim(later.jobId)
+    if(second) assert(s.db.transaction(c => PublishedDecisions.verified(c,taken,PublishedDecisions.Stored(moved.jobId,moved.runId,1,under.inputHash),x(1))),"the decision under the second profile is one that the rule verifies, and it was not taken")
+    def passes(window: Int): Option[Boolean] = { val key=IndexCheckpoints.annotation(taken,window,x(window)); s.db.transaction(c => Sql.one(c,releaseCheck,key.inputHash,key.contentHash.get,later.jobId,run,"Annotation",window,0)(_.getBoolean(1))) }
+    assertEquals(x.indices.toList.map(passes),List(Some(true),None,Some(true),None))
+    assertEquals(EmbeddingSpaceJobCases.summaries(s,"a",later.sessionId),List("goal s0","goal s64","goal s128","goal s192"))
   }}
 }
 final class WindowReuseClickHouseTest extends WindowReuseContract(chronicle.storage.clickhouse.ClickHouseAdapter)

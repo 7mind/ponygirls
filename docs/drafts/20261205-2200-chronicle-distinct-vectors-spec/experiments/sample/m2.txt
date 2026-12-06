@@ -1,0 +1,411 @@
+# 2026-12-06T00:26:50Z m2 on sample; load 43.35 39.37 35.46
+{
+ "queries": {
+  "all": 1435,
+  "half": 287,
+  "fiftieth": 287
+ },
+ "visible_pieces": {
+  "all": 1858117,
+  "half": 964865,
+  "fiftieth": 32645
+ },
+ "every_plan_of_the_new_form_is_the_ordered_scan": true,
+ "generic_plans": {
+  "today": {
+   "plan": "Limit(Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))",
+   "ordered": true
+  },
+  "text": {
+   "plan": "Limit(Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))",
+   "ordered": true
+  }
+ },
+ "answers": {
+  "all": {
+   "short_windows": {
+    "today": [
+     330
+    ],
+    "text": []
+   },
+   "queries_short_today_and_whole_in_the_new_form": 1,
+   "queries_short_in_the_new_form_and_whole_today": 0,
+   "queries_short_in_both": 0,
+   "same_ten_nearest_in_the_same_order": 1050,
+   "same_ten_nearest_as_a_set": 1050
+  },
+  "half": {
+   "short_windows": {
+    "today": [],
+    "text": []
+   },
+   "queries_short_today_and_whole_in_the_new_form": 0,
+   "queries_short_in_the_new_form_and_whole_today": 0,
+   "queries_short_in_both": 0,
+   "same_ten_nearest_in_the_same_order": 197,
+   "same_ten_nearest_as_a_set": 197
+  },
+  "fiftieth": {
+   "short_windows": {
+    "today": [
+     941,
+     948,
+     952,
+     955,
+     984,
+     998
+    ],
+    "text": [
+     930,
+     963,
+     965,
+     968,
+     970,
+     970,
+     978
+    ]
+   },
+   "queries_short_today_and_whole_in_the_new_form": 2,
+   "queries_short_in_the_new_form_and_whole_today": 3,
+   "queries_short_in_both": 4,
+   "same_ten_nearest_in_the_same_order": 110,
+   "same_ten_nearest_as_a_set": 110
+  }
+ },
+ "ratios": [
+  {
+   "round": 1,
+   "share": "all",
+   "order": [
+    "today",
+    "text"
+   ],
+   "new_over_today": 1.227
+  },
+  {
+   "round": 1,
+   "share": "half",
+   "order": [
+    "today",
+    "text"
+   ],
+   "new_over_today": 1.108
+  },
+  {
+   "round": 1,
+   "share": "fiftieth",
+   "order": [
+    "today",
+    "text"
+   ],
+   "new_over_today": 3.082
+  },
+  {
+   "round": 2,
+   "share": "all",
+   "order": [
+    "text",
+    "today"
+   ],
+   "new_over_today": 1.087
+  },
+  {
+   "round": 2,
+   "share": "half",
+   "order": [
+    "text",
+    "today"
+   ],
+   "new_over_today": 1.238
+  },
+  {
+   "round": 2,
+   "share": "fiftieth",
+   "order": [
+    "text",
+    "today"
+   ],
+   "new_over_today": 2.712
+  }
+ ],
+ "sets": [
+  {
+   "form": "today",
+   "share": "all",
+   "round": 1,
+   "total_ms": 77186.5,
+   "median_ms": 53.54,
+   "p95_ms": 64.11,
+   "rows_least": 330,
+   "load_before": [
+    28.86,
+    32.31,
+    35.09
+   ],
+   "load_after": [
+    25.21,
+    30.43,
+    34.2
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 1435
+   }
+  },
+  {
+   "form": "text",
+   "share": "all",
+   "round": 1,
+   "total_ms": 94669.5,
+   "median_ms": 66.16,
+   "p95_ms": 81.14,
+   "rows_least": 1000,
+   "load_before": [
+    25.21,
+    30.43,
+    34.2
+   ],
+   "load_after": [
+    26.46,
+    29.55,
+    33.52
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))": 1435
+   }
+  },
+  {
+   "form": "today",
+   "share": "half",
+   "round": 1,
+   "total_ms": 25694.2,
+   "median_ms": 85.46,
+   "p95_ms": 135.93,
+   "rows_least": 1000,
+   "load_before": [
+    26.46,
+    29.55,
+    33.52
+   ],
+   "load_after": [
+    24.58,
+    28.89,
+    33.2
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   }
+  },
+  {
+   "form": "text",
+   "share": "half",
+   "round": 1,
+   "total_ms": 28459.6,
+   "median_ms": 95.66,
+   "p95_ms": 138.22,
+   "rows_least": 1000,
+   "load_before": [
+    24.58,
+    28.89,
+    33.2
+   ],
+   "load_after": [
+    22.08,
+    27.86,
+    32.72
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))": 287
+   }
+  },
+  {
+   "form": "today",
+   "share": "fiftieth",
+   "round": 1,
+   "total_ms": 105928.7,
+   "median_ms": 364.51,
+   "p95_ms": 462.38,
+   "rows_least": 941,
+   "load_before": [
+    22.08,
+    27.86,
+    32.72
+   ],
+   "load_after": [
+    26.69,
+    27.25,
+    31.95
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   }
+  },
+  {
+   "form": "text",
+   "share": "fiftieth",
+   "round": 1,
+   "total_ms": 326448.9,
+   "median_ms": 1137.33,
+   "p95_ms": 1547.98,
+   "rows_least": 930,
+   "load_before": [
+    26.69,
+    27.25,
+    31.95
+   ],
+   "load_after": [
+    24.63,
+    26.02,
+    30.1
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))": 287
+   }
+  },
+  {
+   "form": "text",
+   "share": "all",
+   "round": 2,
+   "total_ms": 90203.4,
+   "median_ms": 62.63,
+   "p95_ms": 76.81,
+   "rows_least": 1000,
+   "load_before": [
+    24.63,
+    26.02,
+    30.1
+   ],
+   "load_after": [
+    23.32,
+    25.07,
+    29.37
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))": 1435
+   }
+  },
+  {
+   "form": "today",
+   "share": "all",
+   "round": 2,
+   "total_ms": 83015.3,
+   "median_ms": 56.81,
+   "p95_ms": 74.34,
+   "rows_least": 330,
+   "load_before": [
+    23.32,
+    25.07,
+    29.37
+   ],
+   "load_after": [
+    26.54,
+    26.39,
+    29.5
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 1435
+   }
+  },
+  {
+   "form": "text",
+   "share": "half",
+   "round": 2,
+   "total_ms": 32105.3,
+   "median_ms": 105.85,
+   "p95_ms": 156.38,
+   "rows_least": 1000,
+   "load_before": [
+    26.54,
+    26.39,
+    29.5
+   ],
+   "load_after": [
+    28.95,
+    27.04,
+    29.6
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))": 287
+   }
+  },
+  {
+   "form": "today",
+   "share": "half",
+   "round": 2,
+   "total_ms": 25942.5,
+   "median_ms": 86.12,
+   "p95_ms": 123.4,
+   "rows_least": 1000,
+   "load_before": [
+    28.95,
+    27.04,
+    29.6
+   ],
+   "load_after": [
+    42.16,
+    30.28,
+    30.61
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   }
+  },
+  {
+   "form": "text",
+   "share": "fiftieth",
+   "round": 2,
+   "total_ms": 314579.4,
+   "median_ms": 1095.39,
+   "p95_ms": 1449.43,
+   "rows_least": 930,
+   "load_before": [
+    42.16,
+    30.28,
+    30.61
+   ],
+   "load_after": [
+    33.54,
+    33.33,
+    32.04
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))": 287
+   }
+  },
+  {
+   "form": "today",
+   "share": "fiftieth",
+   "round": 2,
+   "total_ms": 116013.6,
+   "median_ms": 400.51,
+   "p95_ms": 489.94,
+   "rows_least": 941,
+   "load_before": [
+    33.54,
+    33.33,
+    32.04
+   ],
+   "load_after": [
+    36.47,
+    36.61,
+    33.56
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   }
+  }
+ ]
+}
+# 2026-12-06T01:00:12Z done; load 36.47 36.61 33.56

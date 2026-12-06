@@ -2,8 +2,9 @@ package blabber.storage
 
 import blabber.auth.{BlabberAuth, DeclaredIdRecords}
 import cats.effect.IO
+import java.time.Instant
 import ponygirls.auth.{AccountStorage, DeclaredInstallation}
-import ponygirls.retrieval.RetrievalStore
+import ponygirls.retrieval.{AdoptionHistory, IndexProbe, ModelReadingsStore, RetrievalStore}
 
 /** Everything the service keeps, whatever keeps it: the composition `Main` builds for the store it was configured
   * with. Each member states its own guarantees ([[ChatStore]], `ponygirls.auth.AccountStorage`,
@@ -49,7 +50,34 @@ trait BlabberStorage {
   /** The index of the messages for the embedding worker, on the capacity of [[background]]: its jobs, leases and
     * vectors. None where the storage has no embedding profile; then nothing is embedded and search is by words. */
   def index: Option[RetrievalStore]
+  /** What the store keeps for the Models view of the dashboard ([[ModelMeasurements]]); none where the store keeps no
+    * readings of the models. PostgreSQL keeps them. The ClickHouse storage gives none, because the readings' store
+    * for that engine is not built, and the in-memory composition gives none: a server on such a store has no Models
+    * view, which is no recorder, no loop and no route, and says so at its start. */
+  def models: Option[ModelMeasurements]
   /** Brings the store to the layout this binary reads, of the chat data, the accounts and the index, or verifies it:
     * a layout this binary does not know is refused. Repeating it changes nothing. */
   def migrate: IO[Unit]
+}
+
+/** What a serving process asks of a storage for the Models view of the dashboard (`ponygirls.retrieval.ModelsPlane`,
+  * `ponygirls.retrieval.ModelReadingsWriter`; `blabber.ServingModels` composes them): where the readings of the
+  * server's model calls and of its index are kept, the history of the index's record of manifests
+  * ([[StoreOpening]]), and the state of the index. The contracts are those of the shared types the members answer
+  * with; the failures of the store are those of every unit of work of the storage. */
+trait ModelMeasurements {
+  /** The stored readings for the answers of the view: units of work that only read, on the capacity requests share. */
+  def readings: ModelReadingsStore
+  /** The same readings for the loop that writes them, once a minute: its units of work run on the capacity of
+    * [[BlabberStorage.background]], so that no request waits for capacity behind them. */
+  def recording: ModelReadingsStore
+  /** The adoptions of the index's record of manifests, the last one first, in a unit of work that only reads. */
+  def adoptions: AdoptionHistory
+  /** The state of the index for the loop, at the instant `clock` gives: the messages the index is to hold (those
+    * whose sender's account has its messages indexed and whose retention has not ended, whatever profile they were
+    * last projected for), those of them embedded under the storage's profile, those returned by a failed attempt
+    * and those that wait. It runs on the capacity of [[BlabberStorage.background]], and the store ends its statement
+    * at the loop's own wait (`ModelReadingsWriter.ProbeDeadline`). Of a storage with an embedding profile only (else
+    * `config`): a server without an endpoint has no loop to give it to. */
+  def probe(clock: IO[Instant]): IndexProbe
 }

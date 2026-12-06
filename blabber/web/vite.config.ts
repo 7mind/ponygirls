@@ -12,15 +12,20 @@ function sharedRoot(variable: string, fallback: string): string {
   return value === undefined ? fileURLToPath(new URL(fallback, import.meta.url)) : value;
 }
 
-/** The shared account module and design system, served in development and emitted beside the bundle (as Haystack's). */
+/** The shared account module, Models view and design system, served in development and emitted beside the bundle (as
+ * Haystack's). */
 function sharedAssets(): Plugin {
   const account = sharedRoot("ACCOUNT_WEB_ROOT", "../../shared/account-web/");
+  const models = sharedRoot("MODELS_WEB_ROOT", "../../shared/models-web/");
   const ui = sharedRoot("UI_WEB_ROOT", "../../shared/ui-web/");
   const file = (root: string, path: string, name: string, contentType: string): SharedAsset => ({ name, contentType, read: async () => readFileSync(join(root, path)) });
   const assets: readonly SharedAsset[] = [
     file(account, "account.js", "account.js", "text/javascript"),
     file(account, "account-client.js", "account-client.js", "text/javascript"),
     file(account, "account.css", "account.css", "text/css"),
+    file(models, "models.js", "models.js", "text/javascript"),
+    file(models, "models-client.js", "models-client.js", "text/javascript"),
+    file(models, "models.css", "models.css", "text/css"),
     file(ui, "tokens.css", "ui/tokens.css", "text/css"),
     file(ui, "components.css", "ui/components.css", "text/css"),
     file(ui, "theme-init.js", "ui/theme-init.js", "text/javascript"),

@@ -1,0 +1,7 @@
+W1 plans	started=02:24:27 UTC	load_before=47.70	load_after=51.81	seconds=2.5	status=0
+W2 walk	started=02:24:39 UTC	load_before=49.50	load_after=53.61	seconds=2911.5	status=0
+W3 reads-savepoint	started=03:13:21 UTC	load_before=48.76	load_after=47.26	seconds=6.7	status=0
+W3 reads-held	started=03:13:28 UTC	load_before=47.26	load_after=45.64	seconds=5.9	status=0
+W3 held	started=03:13:33 UTC	load_before=45.64	load_after=39.17	seconds=196.5	status=0
+W3 savepoint	started=03:16:50 UTC	load_before=39.17	load_after=32.99	seconds=193.1	status=0
+done

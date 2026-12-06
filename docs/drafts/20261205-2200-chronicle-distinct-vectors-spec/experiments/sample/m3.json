@@ -1,0 +1,352 @@
+{
+ "its_sessions": 987,
+ "its_visible_pieces": {
+  "m3-all": 3137,
+  "m3-none": 0,
+  "m3-one": 1
+ },
+ "pieces_of_the_text": 3137,
+ "sets": [
+  {
+   "buffers_hit": 23433,
+   "ended": "2026-12-06T01:55:25Z",
+   "form": "today",
+   "load_after": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "ms": [
+    121.72,
+    47.72,
+    47.72,
+    46.29,
+    46.67
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))",
+   "round": 1,
+   "rows": 1000,
+   "share": "m3-none",
+   "started": "2026-12-06T01:55:25Z"
+  },
+  {
+   "buffers_hit": 50793,
+   "ended": "2026-12-06T01:55:25Z",
+   "form": "text",
+   "load_after": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "ms": [
+    136.66,
+    57.03,
+    57.05,
+    55.98,
+    57.73
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))",
+   "round": 1,
+   "rows": 1000,
+   "share": "m3-none",
+   "started": "2026-12-06T01:55:25Z"
+  },
+  {
+   "buffers_hit": 23430,
+   "ended": "2026-12-06T01:55:26Z",
+   "form": "today",
+   "load_after": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "ms": [
+    109.22,
+    45.53,
+    45.23,
+    50.28,
+    62.01
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))",
+   "round": 1,
+   "rows": 1000,
+   "share": "m3-one",
+   "started": "2026-12-06T01:55:25Z"
+  },
+  {
+   "buffers_hit": 50794,
+   "ended": "2026-12-06T01:55:26Z",
+   "form": "text",
+   "load_after": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "ms": [
+    130.63,
+    57.44,
+    57.7,
+    57.98,
+    59.19
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))",
+   "round": 1,
+   "rows": 1000,
+   "share": "m3-one",
+   "started": "2026-12-06T01:55:26Z"
+  },
+  {
+   "buffers_hit": 19841,
+   "ended": "2026-12-06T01:55:26Z",
+   "form": "today",
+   "load_after": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "ms": [
+    121.87,
+    47.58,
+    46.84,
+    47.47,
+    47.78
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))",
+   "round": 1,
+   "rows": 1000,
+   "share": "m3-all",
+   "started": "2026-12-06T01:55:26Z"
+  },
+  {
+   "buffers_hit": 37783,
+   "ended": "2026-12-06T01:55:27Z",
+   "form": "text",
+   "load_after": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "ms": [
+    117.93,
+    48.4,
+    47.17,
+    47.17,
+    57.32
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))",
+   "round": 1,
+   "rows": 1000,
+   "share": "m3-all",
+   "started": "2026-12-06T01:55:26Z"
+  },
+  {
+   "buffers_hit": 50793,
+   "ended": "2026-12-06T01:55:27Z",
+   "form": "text",
+   "load_after": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "ms": [
+    182.47,
+    72.13,
+    71.52,
+    73.58,
+    71.83
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))",
+   "round": 2,
+   "rows": 1000,
+   "share": "m3-none",
+   "started": "2026-12-06T01:55:27Z"
+  },
+  {
+   "buffers_hit": 23433,
+   "ended": "2026-12-06T01:55:28Z",
+   "form": "today",
+   "load_after": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "ms": [
+    121.09,
+    47.8,
+    47.44,
+    46.33,
+    48.76
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))",
+   "round": 2,
+   "rows": 1000,
+   "share": "m3-none",
+   "started": "2026-12-06T01:55:27Z"
+  },
+  {
+   "buffers_hit": 50794,
+   "ended": "2026-12-06T01:55:28Z",
+   "form": "text",
+   "load_after": [
+    44.16,
+    52.3,
+    58.88
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.09,
+    52.42,
+    58.95
+   ],
+   "ms": [
+    141.06,
+    57.82,
+    63.78,
+    78.09,
+    78.88
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))",
+   "round": 2,
+   "rows": 1000,
+   "share": "m3-one",
+   "started": "2026-12-06T01:55:28Z"
+  },
+  {
+   "buffers_hit": 23430,
+   "ended": "2026-12-06T01:55:28Z",
+   "form": "today",
+   "load_after": [
+    44.16,
+    52.3,
+    58.88
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.16,
+    52.3,
+    58.88
+   ],
+   "ms": [
+    109.37,
+    45.55,
+    52.58,
+    56.93,
+    71.89
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))",
+   "round": 2,
+   "rows": 1000,
+   "share": "m3-one",
+   "started": "2026-12-06T01:55:28Z"
+  },
+  {
+   "buffers_hit": 37783,
+   "ended": "2026-12-06T01:55:29Z",
+   "form": "text",
+   "load_after": [
+    44.16,
+    52.3,
+    58.88
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.16,
+    52.3,
+    58.88
+   ],
+   "ms": [
+    133.36,
+    64.6,
+    63.2,
+    67.31,
+    63.43
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Scan using tp_text on tp, Index Scan using chunks_pkey on chunks(SubPlan: Index Only Scan using seen_pkey on seen)))))",
+   "round": 2,
+   "rows": 1000,
+   "share": "m3-all",
+   "started": "2026-12-06T01:55:28Z"
+  },
+  {
+   "buffers_hit": 19841,
+   "ended": "2026-12-06T01:55:29Z",
+   "form": "today",
+   "load_after": [
+    44.16,
+    52.3,
+    58.88
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    44.16,
+    52.3,
+    58.88
+   ],
+   "ms": [
+    120.17,
+    47.3,
+    46.76,
+    48.29,
+    46.97
+   ],
+   "plan": "Limit(InitPlan: Seq Scan on m3, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))",
+   "round": 2,
+   "rows": 1000,
+   "share": "m3-all",
+   "started": "2026-12-06T01:55:29Z"
+  }
+ ],
+ "visible_pieces": {
+  "m3-all": 1858117,
+  "m3-none": 1279944,
+  "m3-one": 1280265
+ }
+}

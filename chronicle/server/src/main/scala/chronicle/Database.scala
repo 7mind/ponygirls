@@ -84,6 +84,12 @@ object Database {
     * of [[startupCandidateIndexBytes]]. The build reads the table's main heap, which holds no accepted value (those are
     * out of line). A threshold of cost. */
   val startupEmbeddingPartIndexBytes: Long = 1024L*1024*1024
+  /** The largest ch_search_chunks, as `pg_table_size` measures it (the heap and the out-of-line values, where the
+    * stored vectors are, without the indexes), on which a start builds the vector index of the configured dimensions
+    * ([[StoredVector.index]]) inside its transaction, by the rule of [[startupCandidateIndexBytes]]. The build
+    * evaluates the index's predicate for every search row, which reads the row's vector, and holds the table against
+    * every writer of search rows until the start's transaction ends. A threshold of cost. */
+  val startupSearchIndexBytes: Long = 1024L*1024*1024
   /** The GIN index over the word lists of the search rows (migration 036), built by the operator's script or by a start
     * on a small archive. */
   val wordIndex = "ch_search_words_fts"
@@ -666,6 +672,18 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     val work=IndexCheckpoints.read(c,claim,key).map(WindowWork.Accepted(_)).orElse(IndexCheckpoints.reuse(c,claim,key).map(WindowWork.Reused(_)))
     checkpointAuthority(c,claim)
     work
+  }
+  def windowDecision(claim: Claim,key: CheckpointKey,published: Boolean): WindowDecision = db.transaction { c =>
+    checkpointAuthority(c,claim)
+    val decision=IndexCheckpoints.decision(c,claim,key,published)
+    checkpointAuthority(c,claim)
+    decision
+  }
+  def publishedContent(claim: Claim): Option[PublishedContent] = db.transaction { c =>
+    checkpointAuthority(c,claim)
+    val published=PublishedDecisions.published(c,claim)
+    checkpointAuthority(c,claim)
+    published
   }
   def discardCheckpoints(claim: Claim,stage: IndexingStage,window: Int): Int = db.transaction { c =>
     checkpointAuthority(c,claim)

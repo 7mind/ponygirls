@@ -164,6 +164,7 @@ private[chronicle] object ClaimOrderPostgres extends munit.Assertions {
     def reset(): Unit = db.transaction { x =>
       Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE")
       Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile)
+      PostgresAdapter.unregistered(x,c)
       Sql.exec(x,"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle'")
     }
     reset()
