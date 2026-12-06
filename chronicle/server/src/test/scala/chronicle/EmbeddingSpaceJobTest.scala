@@ -77,11 +77,12 @@ object EmbeddingSpaceJobCases extends munit.Assertions {
   * and the embedder were asked, what the worker said of each window and of a failure, the job as the store keeps
   * it, its run's references and what a reader then reads. The states that no port writes are
   * EmbeddingSpaceJobTest's, by SQL. What the read of one window answers in each state is
-  * PublishedDecisionContract's. */
+  * PublishedDecisionContract's. Two cases go through a sequence of spaces (U7.R24: a third space while the archive is
+  * embedded again, and a return to the earlier one), with what each reader is answered after each start. */
 abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(2.minutes)
   import ArchiveStateFixtures.claim
-  import EmbeddingSpaceCases.{annotated,space}
+  import EmbeddingSpaceCases.{annotated,kept,space}
   import EmbeddingSpaceJobCases.*
   import PublishedDecisionCases.{Session,decisionOf,inputs,lease,lineage,plain,published}
   import WindowReuseFixtures.{message,messages,request}
@@ -92,6 +93,20 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
   private def appended(s: ContractStore,owner: String,session: UUID,values: List[Message],revision: Int): IngestReceipt =
     s.archive.ingest(owner,request(values,Some(s.headSnapshot(owner,session).source),revision))
   private def root(lane: Lane,job: UUID,windows: Int): Boolean = lane.lines(job).exists(_.matches(s"publication started jobId=$job fence=\\d+ totalWindows=$windows publication=root"))
+  /** What `reader` is answered at one moment of a sequence of embedding spaces: the three counts, of which no session
+    * waits, and by a semantic search the sessions `embedded`, or the refusal with the moment's two numbers while
+    * `pending` of its sessions are still to be embedded again. */
+  private def moment(s: ContractStore,reader: String,embedded: Set[UUID],pending: Int,clue: String)(using munit.Location): Unit = {
+    import EmbeddingSpaceSearchCases.{answered,asking,hits,near,refusal}
+    assertEquals(s.search.embeddingProgress(reader),EmbeddingProgress(embedded.size,pending,0),s"$clue: the three counts of $reader")
+    assertEquals(answered(hits(s.search.search(reader,asking(SearchMode.Semantic),Some(near)))),if(pending>0) refusal(embedded.size,pending) else Right(embedded),s"$clue: the semantic search of $reader")
+  }
+  /** The read of the decision of the claim's window `index` for `input`, as a worker makes it for a window that is
+    * not of published content, which was to take a decision of another run. */
+  private def taken(s: ContractStore,of: Claim,index: Int,input: Json): Unit = s.archive.windowDecision(of,annotation(of,index,input),false) match {
+    case WindowDecision.Reused(_) => ()
+    case other => fail(s"the decision of window $index was to be taken from a run that the job continues: $other")
+  }
 
   test("U7.R13, U7.R14, U7.R16, N3: a job at the published revision takes every window's decision from the run of the published version that governs it, sends no annotation request, embeds every piece itself and publishes a root that reads as the publication did; after its switch its embedding parts are gone and its references to the decisions of the earlier profile's runs stay") { store { s =>
     val made=lineage(s)
@@ -357,6 +372,139 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(lane.once()._1,List("s64","s128"))
     assertEquals((changed.references(appendedB.jobId),incremental(appendedB.jobId,3,0,1)),(none,true))
     assertEquals(summaries(changed,"b",unkeyed.sessionId),List("goal s0","asked s64","asked s128"))
+  }}
+
+  test("U7.R24, U7.R30, a third space while the archive is embedded again: a session that was embedded again under the second space is embedded again from the references of that root's run, each followed to the decision of the first profile that it names; a session still published under the first space, whose job of the second profile was unfinished, takes the published decisions; a session that was never published takes through two links what the first profile's run had decided, by the reference of the second profile's run where that run had taken it and from the first run itself where it had not, under a content hash and without one; the annotation model is asked only for the windows that no run decided") { store { s =>
+    val first=s.config; val second=space(first,"space-2"); val third=space(first,"space-3")
+    val earlier=new Lane(s,"goal")
+    // Owner a: published under the first space, and embedded again under the second before the third comes.
+    val twice=s.archive.ingest("a",request(messages(0,128)))
+    assertEquals(earlier.once()._1,List("s0","s64"))
+    // Owner b: published under the first space; its job of the second profile is unfinished when the third comes.
+    val stale=s.archive.ingest("b",request(messages(0,128)))
+    assertEquals(earlier.once()._1,List("s0","s64"))
+    val before=List("a"->twice,"b"->stale).map((owner,receipt) => read(s,owner,receipt.sessionId))
+    // Owner c: never published. Its unfinished job decided three of its five windows, the first under a content hash.
+    val unpublished=s.archive.ingest("c",request(messages(0,266)))
+    val unfinished=claim(s,"c",lease)
+    val windows=inputs(messages(0,266),"goal")
+    assertEquals(windows.size,5)
+    s.archive.checkpoint(unfinished,annotation(unfinished,0,windows(0)._2),decisionOf(windows(0)._1,"goal"))
+    List(1,2).foreach(index => s.archive.checkpoint(unfinished,plain(unfinished,index,windows(index)._2),decisionOf(windows(index)._1,"goal")))
+
+    val middle=s.under(second)
+    List("a"->1,"b"->1,"c"->0).foreach((reader,pending) => moment(middle,reader,Set.empty,pending,"after the start under the second space"))
+    val (twice2,stale2,unpublished2)=(job(middle,twice.sessionId),job(middle,stale.sessionId),job(middle,unpublished.sessionId))
+    // The job of c under the second profile: an attempt that stopped after it had read the decisions of windows 0 and
+    // 1, which it took from the run that it continues.
+    val stopped=claim(middle,"c",lease)
+    List(0,1).foreach(index => taken(middle,stopped,index,windows(index)._2))
+    assertEquals((stopped.jobId,middle.references(unpublished2)),(unpublished2,Map((decision,0,0)->(unpublished.jobId,0,0),(decision,1,0)->(unpublished.jobId,1,0))))
+    // The job of b under the second profile runs under a lease, so the one job that a lane can claim is a's.
+    assertEquals(claim(middle,"b",lease).jobId,stale2)
+    assertEquals(new Lane(middle,"asked").once(),(Nil,8))
+    assertEquals(middle.references(twice2),Map((decision,0,0)->(twice.jobId,0,0),(decision,1,0)->(twice.jobId,1,0)))
+    moment(middle,"a",Set(twice.sessionId),0,"embedded again under the second space")
+    val runs=List(stale2,unpublished2).map(found => found->middle.run(found)).toMap
+    val links=middle.continuations
+    assertEquals(links,Map((unpublished2,runs(unpublished2))->(unpublished.jobId,unfinished.runId)))
+
+    val last=s.under(third)
+    val (twice3,stale3,unpublished3)=(job(last,twice.sessionId),job(last,stale.sessionId),job(last,unpublished.sessionId))
+    // U7.R30 after two changes: one link more for each job that stands in the place of an unfinished one, and none for
+    // the job in the place of a Complete one.
+    assertEquals(last.continuations,links++Map((stale3,last.run(stale3))->(stale2,runs(stale2)),(unpublished3,last.run(unpublished3))->(unpublished2,runs(unpublished2))))
+    List("a"->1,"b"->1,"c"->0).foreach((reader,pending) => moment(last,reader,Set.empty,pending,"after the start under the third space"))
+    val lane=new Lane(last,"asked")
+    assertEquals(lane.drained(),(List("s192","s256"),8+8+17),"requests for the two windows that no run of the session decided, and every embedding part of the three sessions")
+    assertEquals(List(twice3,stale3,unpublished3).map(last.job(_).state),List.fill(3)(JobState.Complete))
+    // Published under the second space: every window is of published content, and the reference that the run of that
+    // root holds is followed to the decision of the first profile's run.
+    assertEquals((last.references(twice3),lane.published(twice3),root(lane,twice3,2)),(Map((decision,0,0)->(twice.jobId,0,0),(decision,1,0)->(twice.jobId,1,0)),List(0->true,1->true),true))
+    // Still published under the first space: the published decisions themselves.
+    assertEquals((last.references(stale3),lane.published(stale3),root(lane,stale3,2)),(Map((decision,0,0)->(stale.jobId,0,0),(decision,1,0)->(stale.jobId,1,0)),List(0->true,1->true),true))
+    assertEquals(List(twice3,stale3).map(last.evidence(_).reservations),List(0,0),"no annotation attempt reserved")
+    assertEquals(List("a"->twice,"b"->stale).map((owner,receipt) => read(last,owner,receipt.sessionId)),before,"the passages, summaries and tags of what was published stay")
+    // Never published: windows 0 and 1 through the references of the second profile's run, window 2 from the first
+    // profile's run, two links back; each recorded as a reference to the decision itself.
+    assertEquals((last.references(unpublished3),lane.published(unpublished3)),
+      (Map((decision,0,0)->(unpublished.jobId,0,0),(decision,1,0)->(unpublished.jobId,1,0),(decision,2,0)->(unpublished.jobId,2,0)),List(0->false,1->false,2->false,3->false,4->false)))
+    assertEquals(summaries(last,"c",unpublished.sessionId),List("goal s0","goal s64","goal s128","asked s192","asked s256"))
+    List("a"->twice,"b"->stale,"c"->unpublished).foreach((reader,receipt) => moment(last,reader,Set(receipt.sessionId),0,"embedded under the third space"))
+  }}
+
+  test("U7.R24, U7.R30, a return to the earlier space: a session that the change had not replaced gets no job and is searched from the start on; a replaced one is embedded again from the references of the later generation's run with no annotation request, by its job of the earlier profile under another run; a session whose head moved during the change gets the job of its head under the earlier profile, which publishes the next version of the lineage that was never replaced; and the job of a session that was never published, written again in the place of the later profile's, continues that job's run, which continues the run that the same job had before the change: it takes what that run had decided through the later run's reference and, two links back, from the run itself, and the read ends") { store { s =>
+    val first=s.config; val second=space(first,"space-2")
+    val earlier=new Lane(s,"goal")
+    // Owner a: two sessions published under the first space, neither replaced before the return; the head of one
+    // moves during the change.
+    val untouched=s.archive.ingest("a",request(messages(0,128)))
+    assertEquals(earlier.once()._1,List("s0","s64"))
+    val moved=s.archive.ingest("a",request(messages(0,128)))
+    assertEquals(earlier.once()._1,List("s0","s64"))
+    // Owner b: published under the first space, and embedded again under the second before the return.
+    val replaced=s.archive.ingest("b",request(messages(0,128)))
+    assertEquals(earlier.once()._1,List("s0","s64"))
+    val before=List("a"->untouched,"b"->replaced).map((owner,receipt) => read(s,owner,receipt.sessionId))
+    // Owner c: never published. Its unfinished job decided two of its three windows, the first under a content hash.
+    val unpublished=s.archive.ingest("c",request(messages(0,138)))
+    val unfinished=claim(s,"c",lease)
+    val windows=inputs(messages(0,138),"goal")
+    assertEquals(windows.size,3)
+    s.archive.checkpoint(unfinished,annotation(unfinished,0,windows(0)._2),decisionOf(windows(0)._1,"goal"))
+    s.archive.checkpoint(unfinished,plain(unfinished,1,windows(1)._2),decisionOf(windows(1)._1,"goal"))
+
+    val middle=s.under(second)
+    List("a"->2,"b"->1,"c"->0).foreach((reader,pending) => moment(middle,reader,Set.empty,pending,"after the start under the later space"))
+    val (untouched2,replaced2,unpublished2)=(job(middle,untouched.sessionId),job(middle,replaced.sessionId),job(middle,unpublished.sessionId))
+    // The head of one session of a moves during the change: ten messages more.
+    val later=appended(middle,"a",moved.sessionId,messages(0,138),1)
+    // The job of c under the later profile: an attempt that stopped after it had read the decision of window 0, which
+    // it took from the run that it continues.
+    val stopped=claim(middle,"c",lease)
+    taken(middle,stopped,0,windows(0)._2)
+    assertEquals((stopped.jobId,middle.references(unpublished2)),(unpublished2,Map((decision,0,0)->(unpublished.jobId,0,0))))
+    // The jobs of a under the later profile run under leases, so the one job that a lane can claim is b's.
+    assertEquals(List.fill(2)(claim(middle,"a",lease).jobId).toSet,Set(untouched2,later.jobId))
+    assertEquals(new Lane(middle,"asked").once(),(Nil,8))
+    assertEquals(middle.references(replaced2),Map((decision,0,0)->(replaced.jobId,0,0),(decision,1,0)->(replaced.jobId,1,0)))
+    moment(middle,"b",Set(replaced.sessionId),0,"embedded again under the later space")
+    val runs=List(later.jobId,unpublished2).map(found => found->middle.run(found)).toMap
+    val (unreplaced,rewritten)=(kept(middle,untouched.jobId),middle.run(replaced.jobId))
+
+    val back=s.under(first)
+    // Not replaced: published under the earlier profile at its head. No job is written for it, and its owner's
+    // searches by meaning are answered from the start on, with it.
+    assertEquals((kept(back,untouched.jobId),EmbeddingSpaceCases.jobs(back,untouched.sessionId).keySet),(unreplaced,Set((1,first.profile),(1,second.profile))))
+    moment(back,"a",Set(untouched.sessionId,moved.sessionId),0,"after the return's start")
+    List("b"->1,"c"->0).foreach((reader,pending) => moment(back,reader,Set.empty,pending,"after the return's start"))
+    // The runs. The job of the session that was never published is the row it was before the change, under another
+    // run: the chain passes through that job twice. The job of the head that moved continues the later profile's.
+    val headMoved=job(back,moved.sessionId)
+    assertEquals(back.continuations,Map(
+      (unpublished2,runs(unpublished2))->(unpublished.jobId,unfinished.runId),
+      (unpublished.jobId,back.run(unpublished.jobId))->(unpublished2,runs(unpublished2)),
+      (headMoved,back.run(headMoved))->(later.jobId,runs(later.jobId))))
+    assert(back.run(replaced.jobId)!=rewritten,"the job of the replaced session is written again with another run")
+    val lane=new Lane(back,"asked")
+    val (requests,embedded)=lane.drained()
+    assertEquals((requests.sorted,embedded),(List("s128","s128"),8+9+5),"a request for the window that the head's move added and one for the window that no run decided; no embedding part for the session that was not replaced")
+    assertEquals(List(replaced.jobId,unpublished.jobId,headMoved).map(back.job(_).state),List.fill(3)(JobState.Complete))
+    assertEquals(kept(back,untouched.jobId),unreplaced)
+    // Replaced: every window from the references of the later generation's run, which name the decisions that this
+    // job's own run had accepted before the change.
+    assertEquals((back.references(replaced.jobId),lane.published(replaced.jobId),root(lane,replaced.jobId,2)),
+      (Map((decision,0,0)->(replaced.jobId,0,0),(decision,1,0)->(replaced.jobId,1,0)),List(0->true,1->true),true))
+    assertEquals(List("a"->untouched,"b"->replaced).map((owner,receipt) => read(back,owner,receipt.sessionId)),before,"the passages, summaries and tags of what was published stay")
+    // Never published: window 0 through the reference of the later profile's run, window 1 from the run that this job
+    // had before the change, two links back.
+    assertEquals((back.references(unpublished.jobId),lane.published(unpublished.jobId)),(Map((decision,0,0)->(unpublished.jobId,0,0),(decision,1,0)->(unpublished.jobId,1,0)),List(0->false,1->false,2->false)))
+    assertEquals(summaries(back,"c",unpublished.sessionId),List("goal s0","goal s64","asked s128"))
+    // The head that moved: the next version of the lineage of the earlier space, from its parent's last window on.
+    assert(lane.lines(headMoved).exists(_.matches(s"publication started jobId=$headMoved fence=\\d+ totalWindows=3 publication=incremental parent=[0-9a-f-]+ parentVersion=0 cutWindow=1")),lane.lines(headMoved).toString)
+    assertEquals((back.references(headMoved),summaries(back,"a",moved.sessionId)),(Map((decision,1,0)->(moved.jobId,1,0)),List("goal s0","goal s64","asked s128")))
+    moment(back,"a",Set(untouched.sessionId,moved.sessionId),0,"at the end")
+    List("b"->replaced,"c"->unpublished).foreach((reader,receipt) => moment(back,reader,Set(receipt.sessionId),0,"at the end"))
   }}
 }
 final class EmbeddingSpaceJobDummyTest extends EmbeddingSpaceJobContract(MemoryAdapter)

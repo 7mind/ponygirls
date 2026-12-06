@@ -72,7 +72,9 @@ final case class ClaimOrderReseed(rows: Int,bulk: Int) {
   *    stay as they are, and so does every job of a head;
   *  - every unfinished job that has no time since which it waits, or no class, is given the missing one (JobClaims,
   *    ''The store's clock''): it waits from this phase's one time; it is bulk work when it is a member of its owner's
-  *    current rebuild or was retried, else fresh work. A value a job has is not changed;
+  *    current rebuild, when it was retried, or when its source has an earlier publication (its published generation is
+  *    of a registered profile of the policy and descriptor of the job's profile on another embedding space: the job
+  *    embeds a published session again), else fresh work. A value a job has is not changed;
   *  - the partial answers kept for jobs that ended superseded are removed;
   *  - the declaration's profiles are registered. A registered profile or embedding space is immutable: a declaration
   *    that describes one of the same name otherwise is refused, `config`;
@@ -141,7 +143,9 @@ trait ArchiveLifecycle {
     * whatever values it has, waits from one time, this call's, and is filed bulk or fresh as a start's first phase
     * files a job without a class. One atomic unit, exclusive with the first and the last phase of a start as those
     * are with each other. It converges: a second call files every job as the first did and changes nothing but the time. It changes no
-    * job's state, fence, run or attempts. `migration-required` on a store that no start of this release prepared. */
+    * job's state, fence, run or attempts. `migration-required` on a store that no start of this release prepared.
+    * A job that a start queued as fresh work in the place of an unfinished job of a session published under another
+    * embedding space has an earlier publication, so this files it as bulk work. */
   def reseedClaimOrder(): ClaimOrderReseed
   /** How many imperative accounts are active: suspended while the deployment's imperative accounts are switched off. */
   def activeImperativeAccounts(): Int
