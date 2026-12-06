@@ -1,0 +1,298 @@
+{
+ "preparedAt": "2026-12-06T20:44:24.195Z",
+ "sessions": 45,
+ "contentSha256": "5f0bf4f23ec72fbecdfe1b66b7ec64cf4da5878f2de32fd06cc6ee9aa433382a",
+ "catalogue": {
+  "files": 45,
+  "byProject": {
+   "tallyboard": 25,
+   "ferrylog": 10,
+   "lampworks": 10
+  },
+  "subagents": 9,
+  "built": true,
+  "unreadFiles": 0,
+  "activityMissingFiles": 0,
+  "setting": "conversation-and-main-activity"
+ },
+ "buildMs": 18355,
+ "checks": [
+  {
+   "id": "c1",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "c2",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, user"
+   ]
+  },
+  {
+   "id": "c3",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "c4",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "c5",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, user"
+   ]
+  },
+  {
+   "id": "c6",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "t1",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, activity, result"
+   ]
+  },
+  {
+   "id": "t2",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, activity, result"
+   ]
+  },
+  {
+   "id": "t3",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, activity, result"
+   ]
+  },
+  {
+   "id": "t4",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, activity, result"
+   ]
+  },
+  {
+   "id": "t5",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, activity, result"
+   ]
+  },
+  {
+   "id": "t6",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, activity, result"
+   ]
+  },
+  {
+   "id": "s1",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "s2",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "s3",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "s4",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "o1",
+   "project": 0,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "o2",
+   "project": 0,
+   "all": 1,
+   "hits": [
+    "its session, activity, result"
+   ]
+  },
+  {
+   "id": "o3",
+   "project": 0,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "o4",
+   "project": 0,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "o5",
+   "project": 0,
+   "all": 1,
+   "hits": [
+    "its session, activity, result"
+   ]
+  },
+  {
+   "id": "o6",
+   "project": 0,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "g1",
+   "project": 12,
+   "all": 16
+  },
+  {
+   "id": "g2",
+   "project": 13,
+   "all": 17
+  },
+  {
+   "id": "g3",
+   "project": 16,
+   "all": 21
+  },
+  {
+   "id": "g4",
+   "project": 19,
+   "all": 24
+  },
+  {
+   "id": "n1",
+   "project": 0,
+   "all": 0,
+   "hits": []
+  },
+  {
+   "id": "n2",
+   "project": 0,
+   "all": 0,
+   "hits": []
+  },
+  {
+   "id": "n3",
+   "project": 0,
+   "all": 0,
+   "hits": []
+  },
+  {
+   "id": "n4",
+   "project": 0,
+   "all": 0,
+   "hits": []
+  },
+  {
+   "id": "n5",
+   "project": 0,
+   "all": 0,
+   "hits": []
+  },
+  {
+   "id": "n6",
+   "project": 0,
+   "all": 0,
+   "hits": []
+  },
+  {
+   "id": "n7",
+   "project": 0,
+   "all": 0,
+   "hits": []
+  },
+  {
+   "id": "n8",
+   "project": 0,
+   "all": 0,
+   "hits": []
+  },
+  {
+   "id": "i1",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, activity, result"
+   ]
+  },
+  {
+   "id": "i2",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, assistant"
+   ]
+  },
+  {
+   "id": "i3",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, conversation, user"
+   ]
+  },
+  {
+   "id": "i4",
+   "project": 1,
+   "all": 1,
+   "hits": [
+    "its session, activity, result"
+   ]
+  }
+ ],
+ "checkFaults": []
+}
