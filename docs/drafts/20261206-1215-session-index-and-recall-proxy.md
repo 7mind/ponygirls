@@ -208,19 +208,44 @@ Text by kind, in MB, with how many 2,048-byte chunks the engine would make of it
 
 At the 145 chunks a second measured on the host's embedding server, and 2-byte floats:
 
-| What is embedded | Chunks | To embed | Vectors at 768 d | at 128 d | A scan of all of them, 768 d |
-|---|---:|---:|---:|---:|---:|
-| Prose of main sessions | 149,000 | 17 min | 229 MB | 38 MB | about 0.15 s |
-| Prose of both | 339,000 | 39 min | 521 MB | 87 MB | about 0.35 s |
-| All text of both | 9,448,000 | 18 hours | 14.5 GB | 2.4 GB | about 10 s |
+| What is embedded | Chunks | To embed | Vectors at 768 d | at 128 d | Graph built at a start | One exact query |
+|---|---:|---:|---:|---:|---:|---:|
+| Prose of both | 339,000 | 39 min | 521 MB | 87 MB | 3.4 to 11 min | 2.5 to 3.4 s |
+| All text of both | 9,448,000 | 18 hours | 14.5 GB | 2.4 GB | 1.6 to 5.2 hours | 71 to 94 s |
 
-The scan times are scaled from this session's earlier measurement (about 0.1 s for 100,000 vectors of 768
-dimensions in JavaScript). The engine's graph would instead be built again at each start of each process, at
-0.6 to 1 ms a vector: three to six minutes for the prose of both, and hours for all text.
+Nothing was embedded for this table: the last two columns are scaled from the engine's own measurements (0.6
+to 1 ms to insert a vector into the graph, which every process does again at every start; an exact ranking
+that reads every vector from the store). So neither of the engine's two ways to rank by meaning fits even the
+prose as they stand. What fits is in section 4.5.
 
 ### 3.4 The engine's text index at this size
 
-To be filled from the trial (`session-census-results.md`).
+The engine's own index, as landed, filled with one document a part, newest files first
+(`scripts/experiments/session-index/index-trial.mjs`; times are median, 90th percentile and longest, in ms, for
+a first page of ten; the index lived in memory-backed storage, so a disk is not shown).
+
+| | Prose, all 497 MB | All kinds, 256 MB | 1 GB | 2 GB |
+|---|---:|---:|---:|---:|
+| Chunks | 340,000 | 245,000 | 905,000 | 1,796,000 |
+| Text put a second | 2.5 MB | 2.7 MB | 2.8 MB | 2.8 MB |
+| Index on disk | 520 MB | 340 MB | 1,186 MB | 2,278 MB |
+| `words`, two or three words of one chunk | 7 / 41 / 125 | 12 / 49 / 88 | 16 / 114 / 181 | 20 / 157 / 181 |
+| `words`, pairs of the most frequent words (median) | 366 | 309 | 1,075 | 1,976 |
+| Candidates of an exact text | 9 / 25 / 53 | 9 / 33 / 37 | 22 / 76 / 117 | 33 / 130 / 265 |
+| Exact text confirmed from the session files | 113 / 2,162 / 4,543 | 24 / 226 / 1,432 | 38 / 1,129 / 2,222 | 110 / 1,310 / 1,959 |
+
+- **The index is about 1.1 bytes a byte of text and fills at 2.8 MB a second.** All text of this host would be
+  about 12 GB and an hour; the prose is 0.5 GB and 3.5 minutes.
+- **An ordinary word query stays fast as the index grows** (20 ms at 2 GB). A query of very frequent words does
+  not: its time grows with the matches, 2 s at 2 GB and about 10 s for all text, and the engine's call does not
+  return before it ends.
+- **Opening is free**: a new process opened the 2 GB index in 1.5 ms and answered in 9 to 22 ms.
+- **Narrowing a query to a list of keys does not scale**: for the largest project (338,000 keys in the 2 GB
+  index) a word query took 644 ms at the median against 20 ms without the list.
+- **Confirming an exact text from the files is slow in the tail** (seconds at the 90th percentile), because
+  thousands of candidate texts are read back and parsed.
+- Not measured: updates while queries run, several processes at once, an index without repeated texts, and
+  whether what is found is what was sought.
 
 ## 4. The session index
 
@@ -248,7 +273,7 @@ show they differ in how well a search by meaning finds things in them.
 | | Conversation | Activity |
 |---|---|---|
 | Holds | user text, assistant text, summaries of compactions and branches | thinking, tool call arguments, tool results |
-| Size on this host | 0.5 GB, 339,000 chunks | 9.3 GB, 8.0 million chunks |
+| Size on this host | 0.5 GB, 339,000 chunks | 1.6 GB for the main sessions, 9.3 GB with the subagents' |
 | Search | words, exact text, meaning | words, exact text |
 | By default | searched | searched; its hits are listed apart |
 
@@ -281,6 +306,10 @@ show they differ in how well a search by meaning finds things in them.
 - The worker also sends the conversation's chunks to the embedding service where search by meaning is on, in
   the engine's steps.
 - When no session with the extension on is running, nothing is indexed; the next one catches up.
+- **Questions are also asked outside the session's event loop**, in a worker of the asking process, under a
+  bound of time: the engine's call does not return before it ends, and a query of frequent words takes seconds
+  (3.4). A question that runs into the bound is answered as such ("narrow the query or the scope"), never with
+  a part of the result as if it were the whole.
 
 ### 4.4 The tool
 
@@ -301,34 +330,41 @@ show they differ in how well a search by meaning finds things in them.
 - **`literal`** confirms the index's candidates against the text read from the session files, within a bound of
   time, and says how many candidates it could not check.
 
-### 4.5 Search by meaning
+### 4.5 Search by meaning: a second stage
 
+- **The first stage has `words` and `literal` only.** It is useful at once and needs nothing of the engine but
+  4.6.
 - **Only the conversation is embedded**: 339,000 chunks, 39 minutes once on this host's server, against 18
   hours and 14 GB of vectors for all text (3.3). It is also where this session measured the search by meaning
   to work best.
+- **The graph becomes a file that the worker keeps and every process maps.** Section 3.3 rules out both ways the
+  engine has now. A file fits what is already settled: the owner chose USearch's graph for the vectors (inbox
+  Q458), and the addon's facts measured for the engine say that a saved graph is opened by mapping in a few
+  milliseconds whatever its size, and that a process which mapped a file keeps answering from it after a new one
+  was renamed over it (`docs/drafts/20261205-1815-local-search-engine/usearch-addon-facts.md`). The engine left
+  its graph in memory because several processes writing one file could not be made safe in review. Here one
+  process writes, the worker of 4.3: it adds what was embedded since, saves, and renames the file into place. A
+  reader maps the newest file, ranks the few vectors newer than it exactly, and reports what has no vector.
 - **`hybrid` is what the engine's hybrid is**: for a question in a sentence, the ranking by meaning; for a few
   exact words, close to `words`. The tool's text says so and promises no more.
-- **The vectors are ranked exactly, without the graph** (decision 3). The engine's graph is built in memory by
-  each process at each start; at this size that is three to six minutes and several hundred megabytes for every
-  Pi process. An exact scan needs no start and is about a third of a second for all of today's conversation
-  at 768 dimensions, less with the 128-dimension model that is coming.
-- A change of the embedding model embeds everything again, as the engine already does.
+- It waits for the model that is coming (128 dimensions, announced for 8 December): a change of model embeds
+  everything again, and the vectors are six times smaller with it.
 
 ### 4.6 What the engine gains
 
-1. **A document can name a group** (here: its session), a query can be narrowed to a set of groups, and a
-   group can be removed. That makes the filters of 4.1 exact, where narrowing after the ranking could return
-   nothing although matches exist.
-2. **An exact ranking of a query's vector** against the stored vectors of a set of groups, as the vector leg
-   of `semantic` and `hybrid`, chosen by the consumer.
+1. **For the first stage: a document can name a group** (here: its session), a query can be narrowed to a set
+   of groups, and a group can be removed. That makes the filters of 4.1 exact, where narrowing after the ranking
+   could return nothing although matches exist, and it replaces the list of keys that does not scale (3.4).
+2. **For the second stage: the graph as a file** written by one process and mapped by the others, with the
+   vectors newer than the file ranked exactly.
 3. Nothing else: no second kind of index, no stored text.
 
 ### 4.7 Settings
 
 - The switch has the scopes session, project and global, and its default is off (`ponygirls-pi-settings`, as the
   Historian). Off: no tool, no worker, no read of the index.
-- Search by meaning follows the host's search settings (`programs.pi.search.embedding`), as the Historian's
-  mode does: with a service set, the conversation is embedded and `hybrid` is offered.
+- In the second stage, search by meaning follows the host's search settings (`programs.pi.search.embedding`),
+  as the Historian's mode does: with a service set, the conversation is embedded and `hybrid` is offered.
 - A pane `/session-index` shows the switch and the state of the index (section 6).
 
 ## 5. The recall tool
@@ -448,12 +484,63 @@ The proposal is (a), as a second unit after the search.
 
 ## 8. Units, order and verification
 
-To be written with section 4.
+Each unit is built by an agent in its own worktree from a brief that fixes what must hold and how it is tested,
+commits checkpoints at least every fifteen minutes, and is read by two reviewing models in at most two rounds,
+in which a finding blocks only with a reproduction. A unit that changes what runs on the host is merged only
+after its reviews, the checks on the merged tree and its trial on real data (numbers only).
+
+The recall tool and the session index do not wait for each other, except R3.
+
+| Unit | What | Its trial before it lands |
+|---|---|---|
+| R1 | `recall`: the core, the answer, the adapters of the two local tools | a fixture session with the real extensions |
+| R2 | adapters of Haystack, Chronicle, Manure and Blabber | isolated real servers with controlled content |
+| R3 | adapter of the session index (after X3) | with X3's |
+| R4 | `recall` reads a hit (5.4) | a fixture session |
+| R5 | the pane `/recall`, after the owner confirmed its mockup | the real pane driven in a fixture account |
+| R6 | live runs of two models with and without `recall` | is itself the trial |
+| X1 | engine: groups of documents | the trial of 3.4 again, by group |
+| X2 | the reader of session files, the catalogue, the worker with its lease | every session file of this host, numbers only |
+| X3 | `session_recall` with `words` and `literal`, the switch, the README, the Home Manager wiring | answers against a plain scan of the files |
+| X4 | the pane `/session-index`, after the owner confirmed its mockup | the real pane driven in a fixture account |
+| X5 | engine: the graph as a file; the worker embeds the conversation; `hybrid` | a check on this host's sessions against `words` |
+
+- R1 and X1 start first, side by side; X2 needs X1, X3 needs X2; R2 needs R1.
+- X5 starts when the 128-dimension model is served.
+- After a unit that changes what runs on the host has landed: push, move paddock's pin, deploy to bigvm0 and
+  verify, under the checks of the owner's standing rule for the search work, if decision 5 extends it.
 
 ## 9. Decisions for the owner
 
-To be written with section 4.
+1. **What "global off by default" means.** (a, assumed) The session index is off unless switched on for an
+   account, a project or a session; once on, it searches this project or all. (b) The index is on, and only the
+   search across all projects is off by default.
+2. **What is indexed.** Figures from section 3; the index is about 1.1 times the text.
+   (a, proposed) The conversation of every session, subagents' included, and the activity of the main sessions:
+   2.1 GB of text, 13 minutes to build, about 2 GB more a month at the present pace. Not searchable: what
+   subagents did step by step (7.7 GB), of which their tasks and answers are in the conversation.
+   (b) Everything: 10 GB of text, an hour to build, about 7 GB more a month, and a query of frequent words takes
+   about 10 s.
+   (c) The conversation only: 0.5 GB, 4 minutes; no tool call or output is searchable.
+3. **Whether `recall` also reads a hit** (5.4): (a, proposed) yes, as unit R4; (b) no, a hit names the tool.
+4. **Whether the sources' own tools stay declared to the model.** (a, proposed) Yes for now; decided again when
+   R6 has shown how models use `recall`. (b) Hide them behind `recall` once R4 has landed.
+5. **Whether the standing rule for the search work** (inbox Q474: after each landed unit the coordinator pushes
+   ponygirls, moves paddock's pin and deploys to bigvm0, under the named checks) **covers these two extensions.**
+   (a, proposed) Yes. (b) No: the coordinator stops at the merge and reports.
+
+The two panes are not decided here: each comes as a mockup of its own.
 
 ## 10. Not known
 
-To be written with section 4.
+- Whether a worker thread can keep an hour of indexing from slowing its session, or whether the worker has to
+  be a process of its own: unit X2 measures it before it chooses.
+- Whether the addon that holds the graph loads inside a worker (stage two).
+- How the index behaves on a disk, with several processes at once and while it is being filled: the trial used
+  memory-backed storage and one process.
+- Whether subagents' sessions load the extension, and what a subagent should be allowed to search.
+- What a model does with `recall`: whether it uses it, whether it stops calling the precise tools when it
+  should not. Unit R6 is there for this.
+- How the adapters hold up when a remote service changes the form of its answers between deployments.
+- The index keeps growing with the sessions: nothing here removes old sessions from it. At the proposed scope
+  that is about 2 GB a month.
