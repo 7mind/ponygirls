@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { guardedResult } from './guarded.ts';
 import type { Redaction } from './redaction.ts';
 
 /** The kinds of part, by the index that holds them. */
@@ -23,13 +24,16 @@ export interface EntryRead {
   readonly parts: readonly Part[];
   /** Parts that the redaction could not read and that are therefore not indexed. */
   readonly unreadable: number;
+  /** The entry is a tool result with text that its tool guards (`guarded.ts`): the tool's name, or `''` where
+   *  the entry names none. Its text is no part. Null for every other entry. */
+  readonly withheld: string | null;
   /** The session's name, where the entry sets it. */
   readonly name: string | null | undefined;
   readonly timestamp: string | undefined;
 }
 
 type Fields = Readonly<Record<string, unknown>>;
-const NO_ENTRY: EntryRead = { entry: false, parts: [], unreadable: 0, name: undefined, timestamp: undefined };
+const NO_ENTRY: EntryRead = { entry: false, parts: [], unreadable: 0, withheld: null, name: undefined, timestamp: undefined };
 
 function fields(value: unknown): Fields | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Fields : null;
@@ -43,6 +47,7 @@ const BLOCK_KINDS: Readonly<Record<string, Readonly<Record<string, PartKind>>>> 
   toolResult: { text: 'result' },
 };
 const SUMMARY_ENTRIES: ReadonlySet<unknown> = new Set(['compaction', 'branch_summary']);
+const RESULT_ROLE = 'toolResult';
 const WHOLE_CONTENT_PLACE = 0;
 
 export function digestOf(text: string): string {
@@ -62,6 +67,7 @@ export function readEntry(line: Buffer, redaction: Redaction): EntryRead {
   if (entry === null) return NO_ENTRY;
   const parts: Part[] = [];
   let unreadable = 0;
+  let withheld: string | null = null;
   const add = (place: number, kind: PartKind, redacted: string | null): void => {
     if (redacted === null) unreadable += 1;
     else if (redacted !== '') parts.push({ place, kind, text: redacted });
@@ -69,7 +75,14 @@ export function readEntry(line: Buffer, redaction: Redaction): EntryRead {
   if (entry.type === 'message') {
     const message = fields(entry.message);
     const kinds = message === null || typeof message.role !== 'string' ? undefined : BLOCK_KINDS[message.role];
-    if (message !== null && kinds !== undefined) {
+    if (message !== null && message.role === RESULT_ROLE && guardedResult(message.toolName, message.details)) {
+      // The text stays where the tool's extension can withhold it: it is neither redacted nor looked at further
+      // than to know that there is some.
+      const blocks: readonly unknown[] = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : Array.isArray(message.content) ? message.content : [];
+      if (blocks.some((item) => { const block = fields(item); return block !== null && block.type === 'text' && typeof block.text === 'string' && block.text !== ''; })) {
+        withheld = typeof message.toolName === 'string' ? message.toolName : '';
+      }
+    } else if (message !== null && kinds !== undefined) {
       if (typeof message.content === 'string') {
         if (kinds.text !== undefined && message.content !== '') add(WHOLE_CONTENT_PLACE, kinds.text, redaction.text(message.content));
       } else if (Array.isArray(message.content)) {
@@ -91,5 +104,5 @@ export function readEntry(line: Buffer, redaction: Redaction): EntryRead {
     add(WHOLE_CONTENT_PLACE, 'summary', redaction.text(entry.summary));
   }
   const name = entry.type !== 'session_info' ? undefined : typeof entry.name === 'string' && entry.name !== '' ? entry.name : null;
-  return { entry: true, parts, unreadable, name, timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : undefined };
+  return { entry: true, parts, unreadable, withheld, name, timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : undefined };
 }

@@ -13,6 +13,8 @@ const TAB = '\t';
  *  text with spaces and tabs is there as it was asked. */
 const quotedExcerpt = (text: string): string => `"${text.split(TAB).map((piece) => JSON.stringify(piece).slice(1, -1)).join(TAB)}"`;
 const count = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+/** What a count says where the session that asks is one of those counted: the others are one fewer. */
+const ownClause = (among: boolean, counted: number): string => !among ? '' : counted === 1 ? ' (this session)' : ', this session among them';
 
 /** What is missing of the index, a line each; none where the answer is whole. */
 function stateLines(state: IndexState): string[] {
@@ -43,7 +45,8 @@ const checkingTime = (bound: number): string => `${(bound * CHECKING_SHARE) / MI
 
 function foundText(found: Found, offset: number, bound: number): string[] {
   const lines = stateLines(found.state);
-  lines.push(found.exact ? `${count(found.sessions, 'session matches', 'sessions match')}.` : `At least ${count(found.sessions, 'session matches', 'sessions match')}: what was not compared is said below.`);
+  const matching = `${count(found.sessions, 'session matches', 'sessions match')}${ownClause(found.ownAmong, found.sessions)}`;
+  lines.push(found.exact ? `${matching}.` : `At least ${matching}: what was not compared is said below.`);
   if (found.cut) lines.push(`The search was ended after ${checkingTime(bound)}, before this page was full: the hits below are the first of it, in their order. A narrower question ends sooner: rarer words, scope "project", one session, or after and before.`);
   if (found.unchecked > 0) lines.push(`${count(found.unchecked, 'candidate of the index was', 'candidates of the index were')} not compared with the text: the comparing was ended after ${checkingTime(bound)}.`);
   if (found.unreadable > 0) lines.push(`The text of ${count(found.unreadable, 'candidate', 'candidates')} could not be read back from its session file, which changed since it was indexed: whether it holds the text is not known.`);
@@ -59,7 +62,7 @@ function foundText(found: Found, offset: number, bound: number): string[] {
 
 function listedText(listed: Listed, offset: number): string[] {
   const lines = stateLines(listed.state);
-  lines.push(`${count(listed.total, 'session', 'sessions')}, newest first by the last entry.`);
+  lines.push(`${count(listed.total, 'session', 'sessions')}${ownClause(listed.ownAmong, listed.total)}, newest first by the last entry.`);
   listed.sessions.forEach((session, at) => lines.push(`${offset + at + 1}. ${sessionLine(session)}; last entry ${session.lastEntry ?? 'unknown'}; ${session.bytes} bytes`));
   if (offset + listed.sessions.length < listed.total) lines.push(`The next page: offset ${offset + listed.sessions.length} with view ${quoted(listed.view)}.`);
   return lines;
@@ -74,6 +77,7 @@ function partLine(part: PartShown): string {
 
 function entryLines(entry: EntryShown): string[] {
   const lines = [`${entry.asked ? '>> ' : ''}place ${quoted(entry.place)}${entry.timestamp === null ? '' : `, ${entry.timestamp}`}`];
+  if (entry.withheld !== null) lines.push(`   tool result${entry.withheld === '' ? '' : ` of ${quoted(entry.withheld)}`}: withheld, because this tool guards the text of its results`);
   for (const part of entry.parts) lines.push(partLine(part));
   if (entry.partsLeftOut > 0) lines.push(`   (${count(entry.partsLeftOut, 'more part', 'more parts')} of this entry not shown)`);
   return lines;

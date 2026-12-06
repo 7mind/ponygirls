@@ -125,6 +125,11 @@ export function countedParts(path: string, redaction: Redaction, upTo: number): 
       const role = entry.message.role;
       const content = entry.message.content;
       if (role !== 'user' && role !== 'assistant' && role !== 'toolResult') continue;
+      // The rule for guarded tool results, by this count's own code: a result that says its text is guarded, or
+      // that it forwards such text, or an earlier search result of blabber, has no part.
+      const details = entry.message.details;
+      if (role === 'toolResult' && details !== null && typeof details === 'object' && !Array.isArray(details)
+        && (details.guarded === true || (Array.isArray(details.forwarded) && details.forwarded.length > 0) || (entry.message.toolName === 'blabber' && details.action === 'search'))) continue;
       if (typeof content === 'string') { if (role === 'user') add(0, 'user', redaction.text(content)); continue; }
       if (!Array.isArray(content)) continue;
       content.forEach((block: any, place: number) => {
