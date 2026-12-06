@@ -81,8 +81,14 @@ test('the texts a model reads name every source, every status and every mode tha
   assert.ok(tool.description.includes('empty, failed, timed out, unavailable, not installed, or not applicable to this query'));
   const { properties } = tool.parameters;
   assert.equal(properties.sources.description, 'Ask only these sources, of: historian, archive (default: every one)');
-  assert.ok(properties.mode.description.startsWith('lexical, semantic, hybrid, literal; '));
+  // What each source can apply is in the texts as it is in the code: a mode or a date that no source has says so.
+  assert.equal(properties.mode.description, 'One of, with the sources that have it: lexical (by words; historian, archive), semantic (by meaning; no source yet), ' +
+    "hybrid (by words and meaning; historian), literal (the exact text; historian, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
+  assert.ok(properties.after.description.endsWith('A source that cannot apply a date is not searched; those that can: no source yet'));
+  assert.equal(properties.scope.description, 'project (default) or all: applied by the sources that know a project (no source yet); every heading says what was searched');
   assert.equal(properties.limit.description, 'Hits a source (default 3, at most 10)');
+  const scripted = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) });
+  assert.ok(scripted.parameters.properties.after.description.endsWith('those that can: a, b'));
 });
 
 test('registering the extension registers the one tool and does nothing else', () => {
