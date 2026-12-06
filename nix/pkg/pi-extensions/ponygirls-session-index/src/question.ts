@@ -18,6 +18,9 @@ export const PART_BYTES = 2_000;
 export const RESULT_BYTES = 1_000;
 /** How much text `read` gives before a place and after it, and how many parts of one entry. Of the part that a
  *  place names, a quarter of its share stands before the passage. */
+/** What a withheld tool result counts for in the bytes of a way of `read`, and how much of a tool's name is shown. */
+export const WITHHELD_BYTES = 100;
+export const TOOL_NAME_CHARACTERS = 80;
 export const ANCHOR_LEAD_SHARE = 0.25;
 export const READ_BYTES_EACH_WAY = 6_000;
 export const PARTS_AN_ENTRY = 8;
@@ -94,6 +97,8 @@ export interface Found {
   readonly hits: readonly Hit[];
   /** Sessions that match: all of them where `exact`, else those found. */
   readonly sessions: number;
+  /** The session that asks is one of the `sessions` counted, on this page or another. */
+  readonly ownAmong: boolean;
   readonly exact: boolean;
   /** What the next page of this question names: the sessions given up to this page's end. */
   readonly view: string;
@@ -108,12 +113,29 @@ export interface Found {
   readonly state: IndexState;
 }
 
-export interface Listed { readonly kind: 'listed'; readonly sessions: readonly SessionShown[]; readonly total: number; readonly view: string; readonly state: IndexState }
+export interface Listed {
+  readonly kind: 'listed';
+  readonly sessions: readonly SessionShown[];
+  readonly total: number;
+  /** The session that asks is one of the `total`, on this page or another. */
+  readonly ownAmong: boolean;
+  readonly view: string;
+  readonly state: IndexState;
+}
 
 /** A part as far as it is shown: `skippedBytes` before the text and `cutBytes` after it are left out. `asked`: the
  *  part that the place names; its text is shown around the passage. */
 export interface PartShown { readonly kind: PartKind; readonly text: string; readonly skippedBytes: number; readonly cutBytes: number; readonly asked: boolean }
-export interface EntryShown { readonly place: string; readonly timestamp: string | null; readonly parts: readonly PartShown[]; readonly partsLeftOut: number; readonly asked: boolean }
+export interface EntryShown {
+  readonly place: string;
+  readonly timestamp: string | null;
+  readonly parts: readonly PartShown[];
+  readonly partsLeftOut: number;
+  readonly asked: boolean;
+  /** The entry is a tool result whose text its tool guards and the index leaves where it is: the tool's name (`''`
+   *  where the entry names none); the entry then has no parts. Null for every other entry. */
+  readonly withheld: string | null;
+}
 export interface ReadOut {
   readonly kind: 'read';
   readonly session: SessionShown;

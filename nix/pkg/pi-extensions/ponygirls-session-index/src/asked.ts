@@ -7,7 +7,7 @@ import { addressOf, groupOf, keyOf, type PartAddress } from './keys.ts';
 import { LINE_FEED, linesOf, type Line } from './lines.ts';
 import { readEntry, type Body, type PartKind } from './parts.ts';
 import {
-  ANCHOR_LEAD_SHARE, EXCERPT_CHARACTERS, PARTS_AN_ENTRY, PART_BYTES, PROMPT_CHARACTERS, PROMPT_SCAN_BYTES, READ_BYTES_EACH_WAY, RESULT_BYTES,
+  ANCHOR_LEAD_SHARE, EXCERPT_CHARACTERS, TOOL_NAME_CHARACTERS, WITHHELD_BYTES, PARTS_AN_ENTRY, PART_BYTES, PROMPT_CHARACTERS, PROMPT_SCAN_BYTES, READ_BYTES_EACH_WAY, RESULT_BYTES,
   type Answer, type Direction, type EntryShown, type Filter, type Found, type Hit, type IndexState, type Listed, type PartShown, type Question, type ReadOut, type Refused, type SessionShown,
 } from './question.ts';
 import type { Redaction } from './redaction.ts';
@@ -115,12 +115,15 @@ export function identityOfFile(path: string | null): FileIdentity | null {
  *  in more than one way. */
 export interface Asking { readonly index: SessionIndex; readonly redaction: Redaction; readonly own: FileIdentity | null }
 
+/** Whether a session file is that of the session that asks. */
+const isOwn = (asking: Asking, file: SessionFile): boolean => asking.own !== null && file.device === asking.own.device && file.inode === asking.own.inode;
+
 function shown(asking: Asking, file: SessionFile): SessionShown {
   // A name is what a user typed: it is redacted as every text is, and a name that the rules cannot read is none.
   const name = file.name === null ? null : asking.redaction.text(file.name);
   return {
     session: file.session, name, prompt: name === null ? firstPrompt(asking.index, file, asking.redaction) : null, started: file.started, lastEntry: file.lastEntry,
-    bytes: file.size, project: file.project, origin: file.origin, governing: file.governing, own: asking.own !== null && file.device === asking.own.device && file.inode === asking.own.inode,
+    bytes: file.size, project: file.project, origin: file.origin, governing: file.governing, own: isOwn(asking, file),
   };
 }
 
@@ -389,7 +392,8 @@ function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, b
       const { stale, view } = paged(before, cut);
       if (stale !== null) return stale;
       const hits = page.map(({ passage, body }) => hitOf(passage, body, search.more(passage, body, budget)));
-      return { kind: 'found', hits, sessions: bodies[0][1].size + bodies[1][1].size, exact: true, view, cut, unchecked: 0, unreadable: 0, undecided: 0, state };
+      const ownAmong = bodies.some(([, matching]) => [...matching.values()].some((file) => isOwn(asking, file)));
+      return { kind: 'found', hits, sessions: bodies[0][1].size + bodies[1][1].size, ownAmong, exact: true, view, cut, unchecked: 0, unreadable: 0, undecided: 0, state };
     }
     /** The sessions that match, in their order. */
     const matched = new Set<string>();
@@ -421,6 +425,7 @@ function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, b
     const undecided = search.undecided();
     return {
       kind: 'found', hits: page.map(({ passage, body }, at) => hitOf(passage, body, said[at] ?? null)), sessions: matched.size,
+      ownAmong: [...matched].some((group) => { const file = files.get(group); return file !== undefined && isOwn(asking, file); }),
       // A candidate that was not compared, or could not be read back, in a session that is no hit may be one more session.
       exact: conversationDone && activityDone && undecided === 0, view, cut, unchecked: search.unchecked(), unreadable: search.unreadable(), undecided, state,
     };
@@ -447,7 +452,7 @@ export function list(asking: Asking, question: Extract<Question, { kind: 'list' 
   const page = files.slice(question.offset, question.offset + question.limit);
   const before = files.slice(0, question.offset).map((file) => file.id);
   return staleView(question, before) ?? {
-    kind: 'listed', sessions: page.map((file) => shown(asking, file)), total: files.length, view: viewOf([...before, ...page.map((file) => file.id)]), state,
+    kind: 'listed', sessions: page.map((file) => shown(asking, file)), total: files.length, ownAmong: files.some((file) => isOwn(asking, file)), view: viewOf([...before, ...page.map((file) => file.id)]), state,
   };
 }
 
@@ -510,6 +515,13 @@ interface Anchor { readonly part: number; readonly at: number }
  *  there whatever stands before it; then the parts after it, then those before it. Null for an entry without a part. */
 function entryShown(file: SessionFile, line: Line, redaction: Redaction, entryAsked: boolean, anchor: Anchor | null, bytes: number): { entry: EntryShown; bytes: number } | null {
   const read = readEntry(line.bytes, redaction);
+  const place = [file.id, line.offset].join(SEPARATOR);
+  const timestamp = read.timestamp === undefined ? null : read.timestamp;
+  if (read.withheld !== null) {
+    // A tool result that its tool guards: its place in the session is shown, and of its text nothing. The name is a text of the file as any other.
+    const tool = (redaction.text(read.withheld) ?? '').slice(0, TOOL_NAME_CHARACTERS);
+    return { entry: { place, timestamp, parts: [], partsLeftOut: 0, asked: entryAsked, withheld: tool }, bytes: WITHHELD_BYTES };
+  }
   if (read.parts.length === 0) return null;
   const asked = anchor === null ? -1 : read.parts.findIndex((part) => part.place === anchor.part);
   const order = asked < 0 ? read.parts.map((_part, at) => at)
@@ -528,7 +540,7 @@ function entryShown(file: SessionFile, line: Line, redaction: Redaction, entryAs
   }
   const parts = [...taken].sort(([a], [b]) => a - b).map(([, part]) => part);
   return {
-    entry: { place: [file.id, line.offset].join(SEPARATOR), timestamp: read.timestamp === undefined ? null : read.timestamp, parts, partsLeftOut: read.parts.length - parts.length, asked: entryAsked },
+    entry: { place, timestamp, parts, partsLeftOut: read.parts.length - parts.length, asked: entryAsked, withheld: null },
     bytes: bytes - left,
   };
 }
