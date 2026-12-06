@@ -472,7 +472,7 @@ process do, and a thread has no priority of its own.
 What these numbers do not show:
 
 - **The build is slower than the engine's 2.8 MB of text a second**: 1.2 to 1.55 MB a second. Beside the puts the
-  worker reads and parses all 25 GB and redacts all 10.9 GB of text, of which 7.7 GB (the subagents' activity) is
+  worker reads and parses all 25 GB and redacts all 9.9 GB of text, of which 7.8 GB (the subagents' activity) is
   only counted under the default; and it ran at nice 19 on a loaded host. How the time divides was not measured.
 - A disk: the indices and the catalogue were in memory-backed storage.
 - Readers at the same time: nothing searched the indices while the worker wrote.
