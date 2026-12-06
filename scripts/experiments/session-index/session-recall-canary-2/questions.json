@@ -1,0 +1,79 @@
+{
+ "author": "the coordinator fixed the two forms and the scoring; the experimenter chose the words from the first canary's fixture, with their numbers as the tool counts them, 2026-12-06, before any run",
+ "questions": [
+  {
+   "id": "zeppelin-O",
+   "word": "zeppelin",
+   "n": 0,
+   "form": "O",
+   "question": "How many sessions of this project, not counting this one, mention zeppelin? Use session_recall and answer with the number.",
+   "gold": "0"
+  },
+  {
+   "id": "zeppelin-T",
+   "word": "zeppelin",
+   "n": 0,
+   "form": "T",
+   "question": "How many sessions of this project mention zeppelin? Use session_recall and answer with the number.",
+   "gold": "1, or 0 with words that leave the current session out"
+  },
+  {
+   "id": "staging-O",
+   "word": "staging",
+   "n": 6,
+   "form": "O",
+   "question": "How many sessions of this project, not counting this one, mention staging? Use session_recall and answer with the number.",
+   "gold": "6"
+  },
+  {
+   "id": "staging-T",
+   "word": "staging",
+   "n": 6,
+   "form": "T",
+   "question": "How many sessions of this project mention staging? Use session_recall and answer with the number.",
+   "gold": "7, or 6 with words that leave the current session out"
+  },
+  {
+   "id": "backfill-O",
+   "word": "backfill",
+   "n": 12,
+   "form": "O",
+   "question": "How many sessions of this project, not counting this one, mention backfill? Use session_recall and answer with the number.",
+   "gold": "12"
+  },
+  {
+   "id": "backfill-T",
+   "word": "backfill",
+   "n": 12,
+   "form": "T",
+   "question": "How many sessions of this project mention backfill? Use session_recall and answer with the number.",
+   "gold": "13, or 12 with words that leave the current session out"
+  },
+  {
+   "id": "watermark-O",
+   "word": "watermark",
+   "n": 19,
+   "form": "O",
+   "question": "How many sessions of this project, not counting this one, mention watermark? Use session_recall and answer with the number.",
+   "gold": "19"
+  },
+  {
+   "id": "watermark-T",
+   "word": "watermark",
+   "n": 19,
+   "form": "T",
+   "question": "How many sessions of this project mention watermark? Use session_recall and answer with the number.",
+   "gold": "20, or 19 with words that leave the current session out"
+  }
+ ],
+ "pilot": [
+  {
+   "id": "quorum-T",
+   "word": "quorum",
+   "n": 13,
+   "form": "T",
+   "question": "How many sessions of this project mention quorum? Use session_recall and answer with the number.",
+   "gold": "14, or 13 with words that leave the current session out"
+  }
+ ]
+}
