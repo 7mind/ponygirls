@@ -69,15 +69,17 @@ try {
   assert.ok(session.session.getActiveToolNames().includes('blabber'), 'the session is attached and has the tool');
   // The messages are embedded in the background: a ranking is whole once nothing is pending. The search is one without
   // a mode: the tool takes a mode only after it has read which modes the server serves, which its first search does.
-  const probe = BLABBER.plan(BLABBER_CASES.find(each => each.name === 'its own default').query).call;
+  const probe = BLABBER.plan(BLABBER_CASES.find(each => each.name === 'its own default').query, session.registered(BLABBER.tools)).call;
   await until('every message is embedded', async () => {
     const outcome = await session.call(probe.tool, probe.args);
     return !outcome.isError && !/not yet embedded/.test(outcome.text) ? true : null;
   });
 
+  // The tool as the session has it now, after those searches: what the adapter's plan of a chosen mode reads.
+  const registered = session.registered(BLABBER.tools);
   const cases = await recordCases(BLABBER, BLABBER_CASES, session);
-  verifyBlabber(cases);
-  writeFixture('blabber', executable, cases);
+  verifyBlabber(cases, registered);
+  writeFixture('blabber', executable, cases, registered);
   console.log(await session.recall({ query: 'kestrel gateway', sources: ['blabber'], limit: 3 }));
   assert.deepEqual(session.errors, []);
 } finally {
