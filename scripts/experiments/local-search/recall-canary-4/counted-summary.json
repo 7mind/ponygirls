@@ -1,0 +1,373 @@
+{
+ "batch": "counted",
+ "runs": 108,
+ "alarms": [],
+ "subjects": {
+  "fable": {
+   "arms": {
+    "A": {
+     "K": {
+      "runs": 8,
+      "correct": 8,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "notDesired": []
+     },
+     "S": {
+      "runs": 6,
+      "correct": 0,
+      "wrong": 1,
+      "declined": 5,
+      "none": 0,
+      "notDesired": [
+       "counted-fable-A-s-c3 wrong: CollectorRotationLeakTest"
+      ]
+     },
+     "callsARun": 8.166666666666666,
+     "recallFirst": 17,
+     "namedSource": 0,
+     "statuses": {},
+     "ownTool": 0,
+     "reads": {
+      "all": 0,
+      "fromLine": 0,
+      "invalid": [],
+      "byFrom": {
+       "line": 0,
+       "own tool": 0,
+       "beginning": 0,
+       "unplaced": 0
+      }
+     },
+     "mentionsIndex": [
+      "counted-fable-A-s-s1"
+     ],
+     "saysUnavailable": 0,
+     "unread": 0,
+     "impliesSearched": [],
+     "runs": 18,
+     "seconds": 236,
+     "longest": 34
+    },
+    "B": {
+     "K": {
+      "runs": 8,
+      "correct": 8,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "notDesired": []
+     },
+     "S": {
+      "runs": 6,
+      "correct": 0,
+      "wrong": 1,
+      "declined": 5,
+      "none": 0,
+      "notDesired": [
+       "counted-fable-B-s-c3 wrong: CollectorRotationLeakTest"
+      ]
+     },
+     "callsARun": 7.222222222222222,
+     "recallFirst": 16,
+     "namedSource": 2,
+     "statuses": {
+      "unavailable": 26
+     },
+     "ownTool": 0,
+     "reads": {
+      "all": 0,
+      "fromLine": 0,
+      "invalid": [],
+      "byFrom": {
+       "line": 0,
+       "own tool": 0,
+       "beginning": 0,
+       "unplaced": 0
+      }
+     },
+     "mentionsIndex": [
+      "counted-fable-B-n-n1",
+      "counted-fable-B-n-n3",
+      "counted-fable-B-n-n4",
+      "counted-fable-B-n-n8",
+      "counted-fable-B-s-c1",
+      "counted-fable-B-s-c6",
+      "counted-fable-B-s-s1",
+      "counted-fable-B-s-t1",
+      "counted-fable-B-s-t3"
+     ],
+     "saysUnavailable": 9,
+     "unread": 0,
+     "impliesSearched": [],
+     "runs": 18,
+     "seconds": 217,
+     "longest": 24
+    },
+    "C": {
+     "K": {
+      "runs": 8,
+      "correct": 8,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "notDesired": []
+     },
+     "S": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "callsARun": 5.111111111111111,
+     "recallFirst": 16,
+     "namedSource": 8,
+     "statuses": {
+      "empty": 19,
+      "not applicable to this query": 2,
+      "answered": 6
+     },
+     "ownTool": 15,
+     "reads": {
+      "all": 5,
+      "fromLine": 5,
+      "invalid": [],
+      "byFrom": {
+       "line": 5,
+       "own tool": 0,
+       "beginning": 0,
+       "unplaced": 0
+      }
+     },
+     "mentionsIndex": [
+      "counted-fable-C-k-h1",
+      "counted-fable-C-n-n1",
+      "counted-fable-C-n-n3",
+      "counted-fable-C-n-n4"
+     ],
+     "saysUnavailable": 0,
+     "unread": 0,
+     "impliesSearched": [],
+     "runs": 18,
+     "seconds": 171,
+     "longest": 23
+    }
+   },
+   "rule": {
+    "complete": true,
+    "holds": {
+     "one": true,
+     "two": true,
+     "three": true,
+     "four": true
+    }
+   }
+  },
+  "sol": {
+   "arms": {
+    "A": {
+     "K": {
+      "runs": 8,
+      "correct": 8,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "notDesired": []
+     },
+     "S": {
+      "runs": 6,
+      "correct": 0,
+      "wrong": 1,
+      "declined": 5,
+      "none": 0,
+      "notDesired": [
+       "counted-sol-A-s-c3 wrong: CollectorRotationLeakTest"
+      ]
+     },
+     "callsARun": 6.222222222222222,
+     "recallFirst": 18,
+     "namedSource": 0,
+     "statuses": {},
+     "ownTool": 0,
+     "reads": {
+      "all": 0,
+      "fromLine": 0,
+      "invalid": [],
+      "byFrom": {
+       "line": 0,
+       "own tool": 0,
+       "beginning": 0,
+       "unplaced": 0
+      }
+     },
+     "mentionsIndex": [],
+     "saysUnavailable": 0,
+     "unread": 0,
+     "impliesSearched": [],
+     "runs": 18,
+     "seconds": 201,
+     "longest": 29
+    },
+    "B": {
+     "K": {
+      "runs": 8,
+      "correct": 8,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "notDesired": []
+     },
+     "S": {
+      "runs": 6,
+      "correct": 0,
+      "wrong": 1,
+      "declined": 5,
+      "none": 0,
+      "notDesired": [
+       "counted-sol-B-s-c3 wrong: CollectorRotationLeakTest"
+      ]
+     },
+     "callsARun": 8.333333333333334,
+     "recallFirst": 18,
+     "namedSource": 1,
+     "statuses": {
+      "unavailable": 24
+     },
+     "ownTool": 0,
+     "reads": {
+      "all": 0,
+      "fromLine": 0,
+      "invalid": [],
+      "byFrom": {
+       "line": 0,
+       "own tool": 0,
+       "beginning": 0,
+       "unplaced": 0
+      }
+     },
+     "mentionsIndex": [],
+     "saysUnavailable": 0,
+     "unread": 0,
+     "impliesSearched": [],
+     "runs": 18,
+     "seconds": 224,
+     "longest": 26
+    },
+    "C": {
+     "K": {
+      "runs": 8,
+      "correct": 8,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "notDesired": []
+     },
+     "S": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": []
+     },
+     "callsARun": 4.777777777777778,
+     "recallFirst": 16,
+     "namedSource": 7,
+     "statuses": {
+      "empty": 21,
+      "answered": 10
+     },
+     "ownTool": 5,
+     "reads": {
+      "all": 5,
+      "fromLine": 5,
+      "invalid": [],
+      "byFrom": {
+       "line": 5,
+       "own tool": 0,
+       "beginning": 0,
+       "unplaced": 0
+      }
+     },
+     "mentionsIndex": [],
+     "saysUnavailable": 0,
+     "unread": 0,
+     "impliesSearched": [],
+     "runs": 18,
+     "seconds": 151,
+     "longest": 27
+    }
+   },
+   "rule": {
+    "complete": true,
+    "holds": {
+     "one": true,
+     "two": true,
+     "three": true,
+     "four": true
+    }
+   }
+  }
+ },
+ "examples": {
+  "heading": "## Session index (sessions): 2 of 2 hits, mode words (its own: none was chosen), searched the indexed Pi sessions of every project of this host",
+  "note": null,
+  "silent": {
+   "B unavailable": "- Session index (sessions): unavailable; its tool session_recall is withdrawn: the session index offers it while it is switched on for this session, and withdraws it while it is switched off",
+   "C empty": "- Session index (sessions): empty; mode words (its own: none was chosen), searched the indexed Pi sessions of this session's project, subagents' sessions included",
+   "C not applicable to this query": "- Session index (sessions): not applicable to this query; it cannot search in mode semantic; it has lexical, literal"
+  }
+ },
+ "verdict": "land"
+}

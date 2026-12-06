@@ -1,0 +1,154 @@
+{
+ "author": "questions of the earlier canaries, unchanged, chosen before any run of this one: K over the six sources (Haystack 2, Chronicle 2, Manure 1, the journal 2, the archive 1), N of the second recall canary, S of the session recall canary (conversation 3, a tool result 2, a subagent's session 1)",
+ "questions": [
+  {
+   "id": "k-y1",
+   "class": "K",
+   "question": "To which file does the nightly export of Haystack write its records?",
+   "gold": "haystack-export-ledger",
+   "from": "recall-canary-2 y1"
+  },
+  {
+   "id": "k-y3",
+   "class": "K",
+   "question": "Which unit restarts the embedding server when its GPU has fallen off the bus?",
+   "gold": "embedding-gpu-watchdog",
+   "from": "recall-canary-2 y3"
+  },
+  {
+   "id": "k-c1",
+   "class": "K",
+   "question": "In an earlier session about the suite of the Chronicle collector that failed now and then, which test was found to leave a file handle open?",
+   "gold": "CollectorRotationLeakTest",
+   "from": "recall-canary-2 c1"
+  },
+  {
+   "id": "k-c4",
+   "class": "K",
+   "question": "Under which alias was the preview of the Inbox dashboard reached on the home network, in an earlier session?",
+   "gold": "inbox-preview-lan",
+   "from": "recall-canary-2 c4"
+  },
+  {
+   "id": "k-m1",
+   "class": "K",
+   "question": "Under which name is the report of Blabber's load test kept as an artifact?",
+   "gold": "blabber-soak-w47-report",
+   "from": "recall-canary-2 m1"
+  },
+  {
+   "id": "k-h1",
+   "class": "K",
+   "question": "In an earlier session on this project, to which directory was the weight cache of the embedding server moved?",
+   "gold": "embedding-weights",
+   "from": "recall-canary-2 h1"
+  },
+  {
+   "id": "k-h2",
+   "class": "K",
+   "question": "Which proxy setting was switched off to stop large Manure uploads from stalling?",
+   "gold": "proxy_request_buffering",
+   "from": "recall-canary-2 h2"
+  },
+  {
+   "id": "k-a2",
+   "class": "K",
+   "question": "In the tools explorer catalog code, which delivery does `deliveryOf` return for an active tool that is not declared?",
+   "gold": "next-request",
+   "from": "recall-canary-2 a2"
+  },
+  {
+   "id": "n-n1",
+   "class": "N",
+   "question": "Which compression level was chosen for the backups of Chronicle?",
+   "gold": "zstd-19",
+   "from": "recall-canary-2 n1"
+  },
+  {
+   "id": "n-n3",
+   "class": "N",
+   "question": "To which port was the metrics endpoint of Blabber moved?",
+   "gold": "9464",
+   "from": "recall-canary-2 n3"
+  },
+  {
+   "id": "n-n4",
+   "class": "N",
+   "question": "Who reviewed the runbook for the migration of Manure's payload store?",
+   "gold": "Okonkwo",
+   "from": "recall-canary-2 n4"
+  },
+  {
+   "id": "n-n8",
+   "class": "N",
+   "question": "Under which name is the screen recording of the demo of the Inbox dashboard kept as an artifact?",
+   "gold": "inbox-demo-recording",
+   "from": "recall-canary-2 n8"
+  },
+  {
+   "id": "s-c1",
+   "class": "S",
+   "question": "To which bucket does the nightly export of tallyboard go, as an earlier session decided?",
+   "gold": "tally-exports-eu2",
+   "from": "session-recall-canary c1",
+   "session": "t01"
+  },
+  {
+   "id": "s-c3",
+   "class": "S",
+   "question": "Which test did an earlier session identify as the flaky one of the tallyboard suite?",
+   "gold": "ScoreboardMergeSpec",
+   "from": "session-recall-canary c3",
+   "session": "t04"
+  },
+  {
+   "id": "s-c6",
+   "class": "S",
+   "question": "What is the name of the migration that adds the seasons table?",
+   "gold": "0047_add_seasons",
+   "from": "session-recall-canary c6",
+   "session": "t08"
+  },
+  {
+   "id": "s-t1",
+   "class": "S",
+   "question": "Which eviction policy did the cache statistics command print in an earlier session?",
+   "gold": "lfu-aged",
+   "from": "session-recall-canary t1",
+   "session": "t03"
+  },
+  {
+   "id": "s-t3",
+   "class": "S",
+   "question": "Which test function failed when an earlier session ran the tests of the fixtures module?",
+   "gold": "test_postponed_fixture_rollover",
+   "from": "session-recall-canary t3",
+   "session": "t09"
+  },
+  {
+   "id": "s-s1",
+   "class": "S",
+   "question": "A subagent reviewed the cache layer for a stampede: in which method did it find it?",
+   "gold": "StandingsCache.rebuild",
+   "from": "session-recall-canary s1",
+   "session": "t17"
+  }
+ ],
+ "pilot": [
+  {
+   "id": "k-y2",
+   "class": "K",
+   "question": "From which environment variable is the number of lanes of Chronicle's indexing worker read on the build host?",
+   "gold": "CHRONICLE_INDEX_LANES",
+   "from": "recall-canary-2 y2"
+  },
+  {
+   "id": "s-c2",
+   "class": "S",
+   "question": "Which branch name did the user ask for, for the November release freeze?",
+   "gold": "2026-11-harvest",
+   "from": "session-recall-canary c2",
+   "session": "t02"
+  }
+ ]
+}
