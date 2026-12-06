@@ -78,6 +78,7 @@ chronicle.SessionReadsBoundaryDummyTest
 chronicle.SessionReadsDummyTest
 chronicle.StorageFailureTest
 chronicle.StorageMaintenanceDummyTest
+chronicle.StorageMaintenanceDummyTextTest
 chronicle.StoreFailureDummyTest
 chronicle.TextFoldTest
 chronicle.TimingDefaultsTest
