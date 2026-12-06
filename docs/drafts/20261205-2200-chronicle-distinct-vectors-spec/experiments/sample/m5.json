@@ -1,0 +1,359 @@
+{
+ "at": "2026-12-06T02:17:40Z",
+ "batches": [
+  {
+   "at": "2026-12-06T02:17:46Z",
+   "kind": "new texts",
+   "load_before_and_after": {
+    "text": [
+     [
+      42.15,
+      36.28,
+      42.37
+     ],
+     [
+      39.5,
+      35.83,
+      42.19
+     ]
+    ],
+    "today": [
+     [
+      42.15,
+      36.28,
+      42.37
+     ],
+     [
+      42.15,
+      36.28,
+      42.37
+     ]
+    ]
+   },
+   "order": [
+    "today",
+    "text"
+   ],
+   "rows": 479,
+   "text_ms": 2973.8,
+   "text_over_today": 1.223,
+   "today_ms": 2431.5
+  },
+  {
+   "at": "2026-12-06T02:17:51Z",
+   "kind": "new texts",
+   "load_before_and_after": {
+    "text": [
+     [
+      39.5,
+      35.83,
+      42.19
+     ],
+     [
+      48.66,
+      37.79,
+      42.79
+     ]
+    ],
+    "today": [
+     [
+      48.66,
+      37.79,
+      42.79
+     ],
+     [
+      48.66,
+      37.79,
+      42.79
+     ]
+    ]
+   },
+   "order": [
+    "text",
+    "today"
+   ],
+   "rows": 478,
+   "text_ms": 3036.0,
+   "text_over_today": 1.215,
+   "today_ms": 2499.0
+  },
+  {
+   "at": "2026-12-06T02:17:57Z",
+   "kind": "new texts",
+   "load_before_and_after": {
+    "text": [
+     [
+      46.37,
+      37.5,
+      42.67
+     ],
+     [
+      46.37,
+      37.5,
+      42.67
+     ]
+    ],
+    "today": [
+     [
+      48.66,
+      37.79,
+      42.79
+     ],
+     [
+      46.37,
+      37.5,
+      42.67
+     ]
+    ]
+   },
+   "order": [
+    "today",
+    "text"
+   ],
+   "rows": 478,
+   "text_ms": 3028.6,
+   "text_over_today": 1.155,
+   "today_ms": 2622.1
+  },
+  {
+   "at": "2026-12-06T02:17:58Z",
+   "kind": "repeated texts",
+   "load_before_and_after": {
+    "text": [
+     [
+      43.78,
+      37.1,
+      42.52
+     ],
+     [
+      43.78,
+      37.1,
+      42.52
+     ]
+    ],
+    "today": [
+     [
+      46.37,
+      37.5,
+      42.67
+     ],
+     [
+      43.78,
+      37.1,
+      42.52
+     ]
+    ]
+   },
+   "order": [
+    "today",
+    "text"
+   ],
+   "rows": 465,
+   "text_ms": 33.7,
+   "text_over_today": 0.03,
+   "today_ms": 1133.5
+  },
+  {
+   "at": "2026-12-06T02:18:00Z",
+   "kind": "repeated texts",
+   "load_before_and_after": {
+    "text": [
+     [
+      43.78,
+      37.1,
+      42.52
+     ],
+     [
+      43.78,
+      37.1,
+      42.52
+     ]
+    ],
+    "today": [
+     [
+      43.78,
+      37.1,
+      42.52
+     ],
+     [
+      43.78,
+      37.1,
+      42.52
+     ]
+    ]
+   },
+   "order": [
+    "text",
+    "today"
+   ],
+   "rows": 465,
+   "text_ms": 33.0,
+   "text_over_today": 0.022,
+   "today_ms": 1474.6
+  }
+ ],
+ "erasing_units": [
+  {
+   "at": "2026-12-06T02:18:00Z",
+   "erased": 997,
+   "load_after": [
+    43.78,
+    37.1,
+    42.52
+   ],
+   "load_before": [
+    43.78,
+    37.1,
+    42.52
+   ],
+   "ms": 63.5,
+   "pages_of_the_vector_table_the_erased_rows_were_on": 275,
+   "queue_rows_deleted": 1000,
+   "queue_rows_left": 435,
+   "queue_rows_taken": 1000,
+   "their_distinct_keys": 997,
+   "wal_bytes": 119111,
+   "wal_bytes_by_position": 123496,
+   "wal_full_pages": 1,
+   "wal_records": 2015,
+   "what": "vectors written by the batches above (adjacent rows)"
+  },
+  {
+   "at": "2026-12-06T02:18:00Z",
+   "erased": 434,
+   "load_after": [
+    43.78,
+    37.1,
+    42.52
+   ],
+   "load_before": [
+    43.78,
+    37.1,
+    42.52
+   ],
+   "ms": 31.7,
+   "pages_of_the_vector_table_the_erased_rows_were_on": 120,
+   "queue_rows_deleted": 435,
+   "queue_rows_left": 0,
+   "queue_rows_taken": 435,
+   "their_distinct_keys": 435,
+   "wal_bytes": 47834,
+   "wal_bytes_by_position": 49704,
+   "wal_full_pages": 0,
+   "wal_records": 875,
+   "what": "vectors written by the batches above (adjacent rows)"
+  },
+  {
+   "at": "2026-12-06T02:18:00Z",
+   "erased": 0,
+   "load_after": [
+    43.78,
+    37.1,
+    42.52
+   ],
+   "load_before": [
+    43.78,
+    37.1,
+    42.52
+   ],
+   "ms": 44.3,
+   "pages_of_the_vector_table_the_erased_rows_were_on": 0,
+   "queue_rows_deleted": 930,
+   "queue_rows_left": 0,
+   "queue_rows_taken": 930,
+   "their_distinct_keys": 928,
+   "wal_bytes": 50254,
+   "wal_bytes_by_position": 52248,
+   "wal_full_pages": 0,
+   "wal_records": 931,
+   "what": "vectors that keep a reference (nothing to erase)"
+  },
+  {
+   "at": "2026-12-06T02:18:01Z",
+   "erased": 831,
+   "load_after": [
+    43.78,
+    37.1,
+    42.52
+   ],
+   "load_before": [
+    43.78,
+    37.1,
+    42.52
+   ],
+   "ms": 75.4,
+   "pages_of_the_vector_table_the_erased_rows_were_on": 831,
+   "queue_rows_deleted": 1000,
+   "queue_rows_left": 175,
+   "queue_rows_taken": 1000,
+   "their_distinct_keys": 831,
+   "wal_bytes": 11020883,
+   "wal_bytes_by_position": 11063408,
+   "wal_full_pages": 1551,
+   "wal_records": 3547,
+   "what": "vectors spread over the table"
+  },
+  {
+   "at": "2026-12-06T02:18:01Z",
+   "erased": 149,
+   "load_after": [
+    43.78,
+    37.1,
+    42.52
+   ],
+   "load_before": [
+    43.78,
+    37.1,
+    42.52
+   ],
+   "ms": 21.3,
+   "pages_of_the_vector_table_the_erased_rows_were_on": 149,
+   "queue_rows_deleted": 175,
+   "queue_rows_left": 0,
+   "queue_rows_taken": 175,
+   "their_distinct_keys": 164,
+   "wal_bytes": 1906951,
+   "wal_bytes_by_position": 1914280,
+   "wal_full_pages": 269,
+   "wal_records": 593,
+   "what": "vectors spread over the table"
+  }
+ ],
+ "fsync": "off",
+ "full_page_writes": "on",
+ "load_after": [
+  43.78,
+  37.1,
+  42.52
+ ],
+ "load_before": [
+  42.15,
+  36.28,
+  42.37
+ ],
+ "removals": [
+  {
+   "chunks_deleted_with_their_references": 1435,
+   "ms": 18.4,
+   "queue_rows": 1435,
+   "queued_keys": 1431,
+   "what": "the pieces of the new texts, whose vectors nothing else refers to"
+  },
+  {
+   "chunks_deleted_with_their_references": 930,
+   "ms": 13.2,
+   "queue_rows": 930,
+   "queued_keys": 928,
+   "what": "the pieces of the repeated texts, whose vectors other pieces refer to"
+  },
+  {
+   "chunks_deleted_with_their_references": 1175,
+   "ms": 186.0,
+   "queue_rows": 1175,
+   "queued_keys": 980,
+   "what": "every piece of about 1,000 texts spread over the table"
+  }
+ ],
+ "synchronous_commit": "off",
+ "wal_level": "minimal"
+}

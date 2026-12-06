@@ -1,0 +1,57 @@
+{
+ "ended": "2026-12-06T01:07:56Z",
+ "exactly_for_texts_in_321_pieces_or_more": {
+  "most_within_1e-2": 5,
+  "most_within_1e-3": 1,
+  "most_within_1e-4": 1,
+  "texts": 19,
+  "with_32_within_1e-2": 0,
+  "with_32_within_1e-3": 0,
+  "with_32_within_1e-4": 0,
+  "with_one_within_1e-2": 14,
+  "with_one_within_1e-3": 2,
+  "with_one_within_1e-4": 1
+ },
+ "load_after": [
+  39.36,
+  37.73,
+  34.57
+ ],
+ "load_before": [
+  31.94,
+  31.56,
+  32.08
+ ],
+ "started": "2026-12-06T01:04:58Z",
+ "texts_whose_unit_2_byte_vectors_are_equal": {
+  "groups": 0,
+  "largest_group": 0,
+  "texts": 0
+ },
+ "through_the_index_nearest_64_other_texts": {
+  "texts_in_101_pieces_or_more": {
+   "most_within_1e-2": 11,
+   "most_within_1e-3": 1,
+   "most_within_1e-4": 1,
+   "texts": 61,
+   "with_32_within_1e-2": 0,
+   "with_32_within_1e-3": 0,
+   "with_32_within_1e-4": 0,
+   "with_one_within_1e-2": 34,
+   "with_one_within_1e-3": 7,
+   "with_one_within_1e-4": 5
+  },
+  "texts_whose_key_begins_with_a_byte_below_3": {
+   "most_within_1e-2": 64,
+   "most_within_1e-3": 64,
+   "most_within_1e-4": 2,
+   "texts": 18702,
+   "with_32_within_1e-2": 112,
+   "with_32_within_1e-3": 4,
+   "with_32_within_1e-4": 0,
+   "with_one_within_1e-2": 1283,
+   "with_one_within_1e-3": 187,
+   "with_one_within_1e-4": 101
+  }
+ }
+}

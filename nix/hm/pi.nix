@@ -17,6 +17,55 @@ let
   chronicleEndpointPattern = "([hH][tT][tT][pP][sS]://[^/@?#[:space:]\\\\]+|"
     + "[hH][tT][tT][pP]://([lL][oO][cC][aA][lL][hH][oO][sS][tT]|127([.][0-9]{1,3}){3}|[[]::1[]])(:[0-9]+)?)(/api/ingest|/)?";
 
+  # programs.pi.search.embedding: the block with which every service of this repository states its embedding service
+  # (nix/lib/embedding-options.nix), and the rule of its identity. The block gives its five bounds no default; here
+  # each has one, of the block's own type.
+  embeddingIdentity = import ../lib/embedding-identity.nix { inherit lib; };
+  embeddingBlockOptions = (import ../lib/embedding-options.nix { inherit lib; }).type.getSubOptions [ ];
+  # Where the defaults of the bounds come from: the values with which the configurations of this repository's services
+  # state an embedding service on the same host.
+  localServiceBounds = "the value with which this repository's services are configured for an embedding service on the same host (the embedding blocks of nix/tests/agentic-services-hm-eval.nix, nix/tests/haystack-module-config.nix, nix/tests/manure-nixos-eval.nix and of Blabber's ConfigSuite)";
+  searchEmbeddingBound = name: default: description: lib.mkOption {
+    inherit (embeddingBlockOptions.${name}) type;
+    inherit default;
+    description = "${description} The default is ${localServiceBounds}.";
+  };
+  searchEmbeddingBounds = {
+    deadlineMs = searchEmbeddingBound "deadlineMs" 30000 "The deadline of one request to the embedding operation, in milliseconds.";
+    maxBatch = searchEmbeddingBound "maxBatch" 16 "The most texts of one request. It is also the batch of Chronicle's embedder and the most chunks the search engine puts into one request.";
+    maxInputBytes = searchEmbeddingBound "maxInputBytes" 16384 "The most UTF-8 bytes of one text with its prefix. It is also the bound of Chronicle's embedder.";
+    maxRequestBytes = searchEmbeddingBound "maxRequestBytes" 1048576 "The most UTF-8 bytes of one request's body.";
+    maxResponseBytes = searchEmbeddingBound "maxResponseBytes" 1048576 "The most bytes read of one answer's body.";
+  };
+  # A file path in its one spelling (absolute, without an empty, `.` or `..` component, any of which lets a path into
+  # the store begin otherwise than the store does), outside the store, and a plain string: one that refers to a store
+  # path would make that path an input of the file this module writes.
+  runtimeFilePath = path: !(builtins.hasContext path) && builtins.match "(/[^/]+)+" path != null
+    && lib.all (part: part != "." && part != "..") (lib.splitString "/" path)
+    && path != builtins.storeDir && !(lib.hasPrefix "${builtins.storeDir}/" path);
+
+  searchEmbedding = piCfg.search.embedding;
+  # search-defaults.json as Home Manager links it: the written text, which this derivation gives out unchanged, and
+  # only when the engine that the extensions' bundle is built from reads it and the engine's client takes what was
+  # read. So what a configuration must be is stated once, in the engine, and a profile whose search settings the
+  # engine would refuse does not build; the build's log has the engine's reason. Neither the reader nor the client's
+  # check of a configuration opens the credential file or makes a request.
+  searchSettingsFile = pkgs.runCommand "search-defaults.json" {
+    nativeBuildInputs = [ pkgs.nodejs ];
+    text = builtins.toJSON { version = 1; embedding = searchEmbedding; };
+    passAsFile = [ "text" ];
+  } ''
+    mkdir agent
+    cp "$textPath" agent/search-defaults.json
+    node --input-type=module -e '
+      import { embeddingService, nodeEmbeddingDependencies, nodeSearchSettingsDependencies, readSearchSettings } from "${piSearch}/dist/index.js";
+      const { embedding } = await readSearchSettings(process.argv[1], nodeSearchSettingsDependencies());
+      if (embedding === null) throw new Error("the search settings were not written");
+      embeddingService(embedding, nodeEmbeddingDependencies());
+    ' "$PWD/agent"
+    cp "$textPath" "$out"
+  '';
+
   # Retry/timeout policy for transient provider failures (e.g. 503
   # service_overloaded): agent-level turn re-drive with exponential backoff
   # (baseDelayMs * 2^(n-1), capped by maxAgentDelayMs), plus provider-level
@@ -560,6 +609,40 @@ in
       '';
     };
 
+    programs.pi.search.embedding = import ../lib/embedding-options.nix { inherit lib; extraOptions = searchEmbeddingBounds; } // {
+      example = {
+        operationUrl = "http://127.0.0.1:47332/v1/embeddings";
+        manifestUrl = "http://127.0.0.1:47332/v1/embeddings/manifest";
+        credentialFile = "/run/user/1000/secrets/embedding-api-key";
+      };
+      description = ''
+        The embedding service of the local search engine (@ponygirls/pi-search),
+        for the extensions that search by meaning. Null: no service, and no file
+        is written. A non-null value is written, every member under its name
+        and a member that is not stated as null, to search-defaults.json in
+        {option}`programs.pi.configDir`, which the engine's readSearchSettings
+        reads. The identity is stated in one of two ways: manifestUrl alone
+        (the service reports it), or all of model, revision, dimensions,
+        sendDimensions, queryPrefix, documentPrefix and normalization (the
+        configuration declares it). credentialFile is an absolute path of a
+        runtime file outside the Nix store, never a key; an empty file means
+        that no Authorization is sent. The file holds the path only. The texts
+        that are embedded are sent to operationUrl. With it set, the Historian's
+        tool historian_recall has the mode hybrid of find, which sends there the
+        model's queries and titles and claims of a project's journal, each handed
+        over while its revision was the episode's latest, and nothing else of a
+        journal. The file is checked when
+        the profile is built: the engine reads it and its client checks the
+        configuration, without opening the credential file and without a
+        request. A configuration the engine refuses (the shape of an address,
+        a manifest address of another origin than the operation's, a bound, a
+        declared identity, the size of the file) fails the build of the
+        profile, and the build's log has the engine's reason. The file is
+        written and checked whenever the option is set, whether or not Pi or
+        the rest of this module is enabled.
+      '';
+    };
+
     programs.pi.compaction.compactAtTokens = lib.mkOption {
       type = lib.types.attrsOf lib.types.ints.positive;
       default = lib.genAttrs wideWindowModelIds (_: wideWindowCompactAtTokens);
@@ -933,6 +1016,21 @@ in
           [ "mcp__haystack__get" "mcp__haystack__search" "mcp__haystack__retrieve" ]
       );
     }
+    # The embedding service of the local search engine. The file and the two refusals follow the option alone,
+    # whatever else of this module is enabled. RO store symlink: change it in programs.pi.search.embedding.
+    (lib.mkIf (searchEmbedding != null) {
+      home.file."${piCfg.configDir}/search-defaults.json".source = searchSettingsFile;
+      assertions = [
+        {
+          assertion = embeddingIdentity.holds searchEmbedding;
+          message = "programs.pi.search.embedding ${embeddingIdentity.rule}";
+        }
+        {
+          assertion = runtimeFilePath searchEmbedding.credentialFile;
+          message = "programs.pi.search.embedding.credentialFile must be an absolute runtime file path outside ${builtins.storeDir}, a plain string without empty, . or .. components and without a reference to a store path, never a key.";
+        }
+      ];
+    })
     (lib.mkIf cfg.enable (lib.mkMerge [
     {
       programs.pi = sharedAgentWiring // {

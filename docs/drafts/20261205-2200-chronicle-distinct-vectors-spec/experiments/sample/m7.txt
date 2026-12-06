@@ -1,0 +1,72 @@
+# 2026-12-06T01:07:57Z m7 on sample; load 39.36 37.73 34.57
+{
+ "at": "2026-12-06T01:08:30Z",
+ "load": [
+  41.34,
+  38.71,
+  35.03
+ ],
+ "neighbouring_places_among_the_ten_nearest": {
+  "pairs": 12915,
+  "queries": 1435,
+  "pairs_of_one_stored_vector": 1794,
+  "pairs_below_0.0069": 11547,
+  "pairs_below_0.0097": 12043,
+  "pairs_below_0.0145": 12457,
+  "score_difference": {
+   "p01": 0.0,
+   "p05": 0.0,
+   "p10": 0.0,
+   "p25": 0.000259,
+   "p50": 0.00114,
+   "p75": 0.00312,
+   "p90": 0.007211,
+   "p95": 0.011955,
+   "p99": 0.029198
+  },
+  "largest": 0.086027
+ },
+ "of_them_pairs_of_two_stored_vectors": {
+  "pairs": 11121,
+  "below_0.0069": 9753,
+  "below_0.0097": 10249,
+  "below_0.0145": 10663,
+  "score_difference": {
+   "p01": 2e-05,
+   "p05": 9.6e-05,
+   "p10": 0.000205,
+   "p25": 0.000563,
+   "p50": 0.001524,
+   "p75": 0.003612,
+   "p90": 0.008096,
+   "p95": 0.012932,
+   "p99": 0.030702
+  },
+  "smallest": 2.9395514988816984e-07
+ },
+ "queries_with_such_a_pair_below": {
+  "0.0069": 1413,
+  "0.0145": 1420,
+  "queries": 1435
+ },
+ "hits_with_another_stored_vector_within_1.2e-4": {
+  "hits_among_the_ten_nearest": 14350,
+  "with_one": 83,
+  "their_queries": 28,
+  "score_difference_to_that_vector": {
+   "p01": 5e-05,
+   "p05": 7.3e-05,
+   "p10": 7.9e-05,
+   "p25": 0.000155,
+   "p50": 0.000247,
+   "p75": 0.000428,
+   "p90": 0.000559,
+   "p95": 0.000855,
+   "p99": 0.00086
+  },
+  "largest": 0.000883,
+  "hits_whose_order_with_a_neighbour_that_vector_would_change": 22,
+  "queries_with_such_a_hit": 12
+ }
+}
+# 2026-12-06T01:08:30Z done; load 41.34 38.71 35.03

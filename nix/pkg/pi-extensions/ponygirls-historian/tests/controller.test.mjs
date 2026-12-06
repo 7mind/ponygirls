@@ -629,6 +629,24 @@ test('a failure is notified when it starts a streak or differs from the one befo
   await pass(0); assert.equal(notices.length, 3, 'the failure that starts a new streak');
 });
 
+test('details show the validation rule with its receipt after the same batch recovers', async t => {
+  const validation = { rule: 'invalid-evidence-reference', path: '$.proposals[0].claims[0].evidence[0]' };
+  let calls = 0;
+  const { controller, entries, pass } = paced(t, async () => {
+    if (++calls === 1) throw new WorkerFailure('invalid-proposals', NO_METRICS, { ...validation, received: 'PRIVATE_RESPONSE' });
+    return scripted;
+  });
+  await pass(0); entries.push(userEntry('repeat-batch'));
+  await pass(0); await pass(9999); assert.equal(calls, 1);
+  await pass(1); assert.equal(calls, 2);
+  assert.equal(controller.statusSnapshot().attempts.recovered, 1);
+  const details = controller.status();
+  assert.match(details, /Recent response validation failures \(project; latest 10\):\n.*invalid-proposals/);
+  assert.ok(details.includes(`${validation.rule} at ${validation.path}`));
+  assert.doesNotMatch(details, /PRIVATE_RESPONSE/);
+  assert.doesNotMatch(controller.journal(), /Recent response validation failures|invalid-evidence-reference|PRIVATE_RESPONSE/);
+});
+
 test('the wait after the third failure in a row is ten minutes', () => {
   assert.equal(STEADY_RETRY_MS, TEN_MINUTES_MS);
 });

@@ -50,6 +50,18 @@ export function wordExpression(query: string): string {
   return asked.map((forms) => forms.parts === null ? allOf(forms.words) : `(${allOf(forms.words)} OR ${allOf(forms.parts)})`).join(' AND ');
 }
 
+/** The FTS5 expression of a query for a ranking by any of its words: the words of every run of word characters,
+ *  and the parts of a run where they are other words, each once, any of them enough. The refusals are those of
+ *  `wordExpression`. */
+export function anyWordExpression(query: string): string {
+  if (query.length > MAX_QUERY_UNITS) throw new SearchRefusal({ kind: 'query-too-long', units: query.length, limit: MAX_QUERY_UNITS });
+  const asked = runs(query).map(formsOf);
+  if (asked.length === 0) throw new SearchRefusal({ kind: 'no-word' });
+  // A word that is asked twice is one term: BM25 adds up the terms of an expression, and would count it twice.
+  const distinct = new Set(asked.flatMap((forms) => forms.parts === null ? forms.words : [...forms.words, ...forms.parts]));
+  return [...distinct].map(term).join(' OR ');
+}
+
 function allOf(required: readonly string[]): string {
   return `(${required.map(term).join(' AND ')})`;
 }

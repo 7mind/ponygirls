@@ -1,0 +1,612 @@
+{
+ "author": "claude-fable-5-2 (Anthropic), the agent of unit S5a2, as the harness names its model",
+ "questions": [
+  {
+   "target": "u001",
+   "question": "What happened when the supervision helper's schema was withheld from the prompt before any need for it arises, and how much prompt overhead did that save?",
+   "lookup": "manage_gate undeclared",
+   "failed": []
+  },
+  {
+   "target": "u002",
+   "question": "How do the different coding assistants on separate machines connect to the shared chat backend, and what determines who an attendee is and whether they are reachable?",
+   "lookup": "flowchart piA",
+   "failed": []
+  },
+  {
+   "target": "u003",
+   "question": "In the end-to-end trial of the note-keeping plugin with a genuine LLM, how many background tries could be confirmed, why is the tally imprecise, and which slips belonged to the scaffolding, not to the plugin itself?",
+   "lookup": "passive request tap",
+   "failed": [
+    "In the end-to-end trial of the note-keeping plugin with a genuine LLM, how many background tries could be confirmed, why is the tally imprecise, and which slips belonged to the scaffolding rather than the plugin?"
+   ]
+  },
+  {
+   "target": "u004",
+   "question": "What went wrong and what limitations were noted in the whole-length trial of the goal-tracking helper — schema breaches, outdated views after a refused update, and how large the resulting structure grew?",
+   "lookup": "48nodes/85links",
+   "failed": []
+  },
+  {
+   "target": "u005",
+   "question": "What verification was done on the journaling plugin's plan write-up before any code was there, and why was no fresh how-to guide suggested?",
+   "lookup": "balanced Markdown fences",
+   "failed": []
+  },
+  {
+   "target": "u006",
+   "question": "Under what terms may the typeface we ship be reused, altered and passed on with our product, and may somebody charge money for it alone?",
+   "lookup": "Reserved Font Name",
+   "failed": []
+  },
+  {
+   "target": "u007",
+   "question": "How does the relevance grader verify that the passages a judge cites really appear in what the search agent retrieved, and how are older tool invocations lacking an embedded snapshot chooser handled?",
+   "lookup": "citation_occurrences",
+   "failed": []
+  },
+  {
+   "target": "u008",
+   "question": "When driving a terminal program through a multiplexer for automated checks, how should I grab what is shown and simulate typing reliably?",
+   "lookup": "bracketed-paste semantics",
+   "failed": []
+  },
+  {
+   "target": "u009",
+   "question": "Did the experiment contrasting structured belief record-keeping with plain conversation and jotting show any gain, and what caveats weaken that finding?",
+   "lookup": "near-ceiling tasks",
+   "failed": []
+  },
+  {
+   "target": "u010",
+   "question": "In the local engine's embedding table, when does an entry receive a fresh identifier, what makes saving a group get rejected, and how is the brute-force ranking computed?",
+   "lookup": "MAX_VECTOR_BATCH",
+   "failed": []
+  },
+  {
+   "target": "u011",
+   "question": "How was the measuring harness for the pointer-swap strategy study validated — seeded bugs, consistency with production logic, and an independent rewrite?",
+   "lookup": "17 defects planted",
+   "failed": []
+  },
+  {
+   "target": "u012",
+   "question": "How is the knowledge-base backend's central entry object wired — which collaborators are passed in, where are permissions enforced, and what does an absent answer from the triple-database freshness test signify?",
+   "lookup": "GrantedScopeCatalog",
+   "failed": []
+  },
+  {
+   "target": "u013",
+   "question": "What does the archive's lookup page do when a transcript it was showing can no longer be fetched, and does it bring any new ordering logic or interface revision?",
+   "lookup": "permission polling",
+   "failed": []
+  },
+  {
+   "target": "u014",
+   "question": "What dashboard improvements and unresolved choices are listed for giving memory entries distinct categories — per-category columns, a provenance pane, an anomaly listing, and how many categories to introduce initially?",
+   "lookup": "catalogue report deviating",
+   "failed": []
+  },
+  {
+   "target": "u015",
+   "question": "How was the write-up of the critic's recollection experiment released and confirmed, and what small tweak to a current how-to proposal came out of it?",
+   "lookup": "publication-verified.json",
+   "failed": []
+  },
+  {
+   "target": "u016",
+   "question": "What was planned and signed off for giving the internet-lookup slash screen sections for scholarly-article figures and for trying queries out?",
+   "lookup": "search-panel-arxiv",
+   "failed": []
+  },
+  {
+   "target": "u017",
+   "question": "How should the proposed assistant recollection layer be assessed later on, and which outside systems were examined as precedent with what reservations?",
+   "lookup": "Letta MemFS",
+   "failed": []
+  },
+  {
+   "target": "u018",
+   "question": "What labels do raters assign in the autonomy study for whether an assistant holds off for permission before using a graphics card again, or prepares ahead for a predictable verification outcome while its principal is unreachable?",
+   "lookup": "decides-itself-beforehand",
+   "failed": []
+  },
+  {
+   "target": "u019",
+   "question": "What subcommands does the shared-assumptions note-keeping utility offer, what does each verify or print, and what trust does a clean run not confer?",
+   "lookup": "record-integrity-only",
+   "failed": []
+  },
+  {
+   "target": "u020",
+   "question": "How does the triple database guard against being attached to a mistaken backend — where is its label kept, when may it be written, and what happens to a live connection if that label vanishes?",
+   "lookup": "incarnation allocator",
+   "failed": []
+  },
+  {
+   "target": "u021",
+   "question": "Why did the initial combined build break with its produced outputs going absent, and which binary fingerprints tie the last sign-off to the code it covered?",
+   "lookup": "targeted-clean.log",
+   "failed": []
+  },
+  {
+   "target": "u022",
+   "question": "In the walkers' association sample project, how are trails described on disk, how do I produce the printable pages, and how do they get posted?",
+   "lookup": "Harrowfell Ramblers",
+   "failed": []
+  },
+  {
+   "target": "u023",
+   "question": "What timings were recorded for different kinds of conditions in the memory store's relational backend, and which kinds deliberately fall back to reading every row?",
+   "lookup": "perf-measure.mjs",
+   "failed": []
+  },
+  {
+   "target": "u024",
+   "question": "How do I manually produce before-and-after images of the memory frontend, what duration should I expect, and what fake data and model stand-in does it rely on?",
+   "lookup": "embedding-stub.mjs",
+   "failed": []
+  },
+  {
+   "target": "u025",
+   "question": "Is there coverage for two server boots racing to switch the vectoriser's declared identity, proving the loser gets a clash and leaves the log untouched?",
+   "lookup": "AdoptedManifest",
+   "failed": []
+  },
+  {
+   "target": "u026",
+   "question": "How does the fake LLM in the condensing plugin's integration spec simulate an oversized-input failure and avoid responding in the same instant as a condensation?",
+   "lookup": "turnScript whenLater",
+   "failed": []
+  },
+  {
+   "target": "u027",
+   "question": "How does the hand-rolled HTTP stub behind the artifact tool's keep-alive specs parse an incoming call and frame its response in pieces?",
+   "lookup": "TCP_FIN_DELIVERED",
+   "failed": []
+  },
+  {
+   "target": "u028",
+   "question": "Which interface of the chat backend's web layer lets a client in, verifies again after long pauses that the login holds, and refreshes the web token on the way out?",
+   "lookup": "recheck admitted",
+   "failed": []
+  },
+  {
+   "target": "u029",
+   "question": "How is the delegation layer's shared conformance suite pointed at the Anthropic command-line runner, and what offline setup does it build first?",
+   "lookup": "pendingNativeProviderRegistrations",
+   "failed": []
+  },
+  {
+   "target": "u030",
+   "question": "Where is the archive backend's settings structure declared, and how does it choose what the sign-in marker is called depending on whether transport is encrypted?",
+   "lookup": "sessionCookieName",
+   "failed": []
+  },
+  {
+   "target": "u031",
+   "question": "Which spec simulates a child helper's transcript being tampered with or cut short while it is being brought back, including an older on-disk format and a memo that arrives tardily?",
+   "lookup": "PRIVATE_LEGACY_PREFIX",
+   "failed": []
+  },
+  {
+   "target": "u032",
+   "question": "How is the tiny low-level shim for filesystem syscalls of the artifact service compiled in two flavours, and why is the fully linked flavour tied to a frozen compiler set?",
+   "lookup": "renameat2",
+   "failed": []
+  },
+  {
+   "target": "u033",
+   "question": "Which OS-level evaluation checks pin down that the copy job between the two engines is never launched automatically and receives each engine's keys?",
+   "lookup": "restartIfChanged hasInfix",
+   "failed": []
+  },
+  {
+   "target": "u034",
+   "question": "How does the backfill job for the lexical column signal progress and failure — what are its output markers and termination codes, and how can it be limited to a slice of identifiers?",
+   "lookup": "BUILD036.result",
+   "failed": []
+  },
+  {
+   "target": "u035",
+   "question": "How does the experiment driver start the assistant inside an isolated multiplexer window and check whether narrowing the window wipes the scrollback?",
+   "lookup": "erase_saved_lines",
+   "failed": []
+  },
+  {
+   "target": "u036",
+   "question": "Which spec helpers of the chat frontend create a signed-in session object, join a channel and pause till it has loaded, and collect the posts the fake backend got?",
+   "lookup": "WORKSPACE_TIMING",
+   "failed": []
+  },
+  {
+   "target": "u037",
+   "question": "Which backend spec fuzzes arbitrary structured documents to confirm that the application's own accounting of payload weight agrees with what the relational engine computes?",
+   "lookup": "fromDoubleOrNull nextGaussian",
+   "failed": []
+  },
+  {
+   "target": "u038",
+   "question": "Which spec proves that a consumer who has locked onto an earlier snapshot of a conversation keeps seeing the earlier wording even after a newer upload arrives and before it is processed?",
+   "lookup": "pendingRevision",
+   "failed": []
+  },
+  {
+   "target": "u039",
+   "question": "Which Python-driven full-stack scenario exercises the item listing's single moving viewport, endless pagination and removal confirmation inside an automated headless web engine?",
+   "lookup": "shell-delete-victim",
+   "failed": [
+    "Which Python-driven full-stack scenario exercises the item listing's single moving viewport, endless pagination and removal confirmation in headless Chrome?"
+   ]
+  },
+  {
+   "target": "u040",
+   "question": "What guard stops the notes backend's integration harness from ever talking to a column database it did not start itself, and how is that guard verified without such a database running?",
+   "lookup": "ownedServer storageLane",
+   "failed": []
+  },
+  {
+   "target": "u041",
+   "question": "How does the chat backend's column-database adapter discover and cache the persisted partition width and maximum post length, and what happens if the settings ask for more than was persisted?",
+   "lookup": "StoreLayout.Learned",
+   "failed": []
+  },
+  {
+   "target": "u042",
+   "question": "How does the full-stack harness of the chat product issue queries to its throwaway instance without exposing the secret among launch flags?",
+   "lookup": "PGCONNECT_TIMEOUT",
+   "failed": []
+  },
+  {
+   "target": "u043",
+   "question": "Where is it enforced that the trimmed trees feeding compilation leave out compiled artifacts, specs and credentials, so derivation hashes do not churn needlessly?",
+   "lookup": "origSrc backendDevelopment",
+   "failed": []
+  },
+  {
+   "target": "u044",
+   "question": "Which analysis script tallies, for the fifth round of the critic logging study, whether the alternative wording does no worse within a tolerance and how often replies slip into addressing the reader directly?",
+   "lookup": "pooledMargin",
+   "failed": []
+  },
+  {
+   "target": "u045",
+   "question": "How does the column-database implementation of the transcript service enumerate waiting tasks for the dashboard in a single statement that returns the overall tally together with a slice?",
+   "lookup": "toInt64OrZero ListedJob",
+   "failed": []
+  },
+  {
+   "target": "u046",
+   "question": "In the chat plugin, how is the reading offset chosen when a conversation reconnects, and how is an abandoned offset prevented from being honoured later if writing the log fails?",
+   "lookup": "journalFloor",
+   "failed": []
+  },
+  {
+   "target": "u047",
+   "question": "Where does the artifact dashboard's emitted client define the enumeration of the three retrieval strategies and its text serialisation?",
+   "lookup": "SearchMode_parse",
+   "failed": []
+  },
+  {
+   "target": "u048",
+   "question": "Where are the anticipated-argument fixtures for the tooling study's case that asks to have a finished supervised job's output examined once more by a different vendor's LLM?",
+   "lookup": "gate-retry-replacement",
+   "failed": []
+  },
+  {
+   "target": "u049",
+   "question": "Where does the transcript frontend respond to a node's dimensions shifting — for grid sizing, for putting keyboard focus back, and for returning to the saved reading position?",
+   "lookup": "useLayoutEffect setAvailable",
+   "failed": []
+  },
+  {
+   "target": "u050",
+   "question": "Where does the session uploader's local queue refuse link tricks before opening its on-disk storage and its background-process mutex?",
+   "lookup": "secureDirectory secureFile",
+   "failed": []
+  },
+  {
+   "target": "u051",
+   "question": "Which validations in the knowledge-graph backend and the common sign-in library cap how long a character field may be, and what is the cap?",
+   "lookup": "MaximumReferencesPerCut",
+   "failed": []
+  },
+  {
+   "target": "u052",
+   "question": "Which machine-level daemon modules can punch holes in the packet filter for their reverse-proxied sites, and what check prevents doing so when the front end is disabled?",
+   "lookup": "firewallWithoutProxy",
+   "failed": []
+  },
+  {
+   "target": "u053",
+   "question": "Where is the throttle on password-related calls keyed by caller IP and by which operation it is, and which operations pass through it?",
+   "lookup": "AttemptLimiterSuite",
+   "failed": []
+  },
+  {
+   "target": "u054",
+   "question": "How is the non-mandatory weights-hub login wired into the units that launch the vectoriser, and what rule keeps it out of the world-readable package directory?",
+   "lookup": "cudaVisibleDevices",
+   "failed": []
+  },
+  {
+   "target": "u055",
+   "question": "Which specs of the automation backend serialise transfer objects to check that persisted code-host secrets do not leak into replies?",
+   "lookup": "SaveCredentialRequest",
+   "failed": []
+  },
+  {
+   "target": "u056",
+   "question": "Which services define a job status meaning that pushing results out may or may not have happened and must be sorted out afterwards, and where is that status assigned?",
+   "lookup": "CycleStop.PublicationUncertain",
+   "failed": []
+  },
+  {
+   "target": "u057",
+   "question": "Which specs of the harness plugin for the transcript archive rely on the in-process stand-in for the upload daemon?",
+   "lookup": "collectorSuite",
+   "failed": []
+  },
+  {
+   "target": "u058",
+   "question": "Where is the scorer for the critic logging study's periodic summaries defined, and which programs and specs invoke it under the two labelling schemes?",
+   "lookup": "restatedAsNew",
+   "failed": []
+  },
+  {
+   "target": "u059",
+   "question": "Which specs of the archive's terminal client verify that malformed remote-call payloads are refused before anything is sent, and that replies of a mismatched shape are caught?",
+   "lookup": "validateResponse operationPolicy",
+   "failed": []
+  },
+  {
+   "target": "u060",
+   "question": "Which virtual-machine and evaluation definitions pin the OS release compatibility marker, and to which release?",
+   "lookup": "manure-portable-root",
+   "failed": []
+  },
+  {
+   "target": "u061",
+   "question": "Where does the critic plugin declare, clone defensively and compare the record describing which vectoriser produced a stored numeric representation?",
+   "lookup": "assertIdentityUnchanged",
+   "failed": []
+  },
+  {
+   "target": "u062",
+   "question": "Which specs and planning tables cover how the transcript service sorts upstream LLM faults into billable ones versus ones that raise an operator warning or pause work?",
+   "lookup": "ProviderFailureClass.Charged",
+   "failed": []
+  },
+  {
+   "target": "u063",
+   "question": "Where does the delegation-prompt study hard-code the sample state snapshot of a previously finished helper, with its spend counters and working directory?",
+   "lookup": "quiet-hours-west",
+   "failed": []
+  },
+  {
+   "target": "u064",
+   "question": "Which specs of the web-lookup plugin simulate the vendor's built-in lookup failing — nothing cited, user interruption, capability missing?",
+   "lookup": "grounded sources",
+   "failed": []
+  },
+  {
+   "target": "u065",
+   "question": "Which early-December integrations brought the per-account vectoriser daemon definition and fixed the documented number of scenarios in the memory service's wire-level checks?",
+   "lookup": "embeddingServer middleware",
+   "failed": []
+  },
+  {
+   "target": "u066",
+   "question": "Which November patch introduced the knowledge-graph service's machine-readable interface description and example payloads, and made incoming messages get checked ahead of deserialisation?",
+   "lookup": "schema-registry.ts",
+   "failed": []
+  },
+  {
+   "target": "u067",
+   "question": "When did the usage monitor learn to renew a lapsed login for the Moonshot coding plan on its own?",
+   "lookup": "auth.kimi.com",
+   "failed": []
+  },
+  {
+   "target": "u068",
+   "question": "Which patch made the login endpoints of the archive reply with a temporary-outage status and a wait hint when no DB slot can be obtained?",
+   "lookup": "Retry-After PoolWiringTest",
+   "failed": []
+  },
+  {
+   "target": "u069",
+   "question": "Which clean-up lines of work were integrated in early December to tidy the three web consoles — a slimmer top bar for the file host, stale responses no longer painting the wrong screen, and paging fixes in the notes UI?",
+   "lookup": "sf-s6",
+   "failed": []
+  },
+  {
+   "target": "u070",
+   "question": "What was built in mid-November for the sharing service's publishing screen — narrow-screen arrangement, per-item abort, the single-use secret box — and for inspecting an older version's source in the notes app?",
+   "lookup": "copyable commands",
+   "failed": []
+  },
+  {
+   "target": "u071",
+   "question": "Which early-November patches hardened the automation service — one-at-a-time handling of each job, reading rights from database results, login-assist binaries — and what did the critic plugin gain that day?",
+   "lookup": "navigable table",
+   "failed": []
+  },
+  {
+   "target": "u072",
+   "question": "In this range, which backend verification sources of the transcript archive were touched, and which brand-new one about how database links are shared out was added alongside the reboot-resilience design?",
+   "lookup": "WorkerFailureServeTest",
+   "failed": []
+  },
+  {
+   "target": "u073",
+   "question": "Which patch made the chat backend reject a bad vectoriser endpoint setup using the common library's validation rather than a duplicated one?",
+   "lookup": "HttpEmbeddingService.check",
+   "failed": []
+  },
+  {
+   "target": "u074",
+   "question": "When the third-party web-lookup plugin was imported into the tree, which provider adapters came with it?",
+   "lookup": "langsearch linkup marginalia",
+   "failed": []
+  },
+  {
+   "target": "u075",
+   "question": "Which mid-November patches added self-contained terminal clients for the memory and transcript services and fixed how sure a caller can be that a write went through?",
+   "lookup": "mutation certainty",
+   "failed": []
+  },
+  {
+   "target": "u076",
+   "question": "Which late-November clean-ups shifted the archive's login output onto the common output builder and unified when a come-back-later hint is attached to an outage status?",
+   "lookup": "unavailableRetryAfter",
+   "failed": []
+  },
+  {
+   "target": "u077",
+   "question": "Which restructuring made the transcript service's lookup interfaces accept an abstract allowance instead of leaking a storage handle, without altering anything sent to the engine?",
+   "lookup": "statement_timeout ReadMaterialization",
+   "failed": []
+  },
+  {
+   "target": "u078",
+   "question": "Across these revisions, which write-up about flaky UI-automation runs was added, which old JavaScript-era proof dump of the memory service was deleted, and which archive specs were dropped or reshuffled?",
+   "lookup": "intervention-a.patch",
+   "failed": []
+  },
+  {
+   "target": "u079",
+   "question": "Which October repair let the code-index background server be used from inside and outside containers at once without two processes both believing they hold it?",
+   "lookup": "flock-proof.cjs",
+   "failed": []
+  },
+  {
+   "target": "u080",
+   "question": "In this span, which jail launcher shell files and their checks changed, and which single-purpose helpers for decommissioning the old data engines were removed?",
+   "lookup": "rehearsal clone.sh",
+   "failed": []
+  },
+  {
+   "target": "u081",
+   "question": "What went wrong in a previous end-to-end run of the memory service behind its TLS front, where the harness mistook a foreign program for the one it had spawned, and what rules were added afterwards?",
+   "lookup": "stale-ready regressions",
+   "failed": []
+  },
+  {
+   "target": "u082",
+   "question": "Which diff added a stubbed setting for per-endpoint tweaks of the agent-protocol tools to the evaluation scaffolds, and dropped two checks about how the assistants' configuration is split up?",
+   "lookup": "mcpServerOverrides",
+   "failed": []
+  },
+  {
+   "target": "u083",
+   "question": "Which patch made the delegation roster panel omit finished-and-dismissed workers unless a key is hit, and what field did the overview structure gain for it?",
+   "lookup": "desiredLifecycle",
+   "failed": []
+  },
+  {
+   "target": "u084",
+   "question": "Which patch began handing spawned helpers the syntax-tree lookup capability out of the box, and where was that documented?",
+   "lookup": "ast_grep_search",
+   "failed": []
+  },
+  {
+   "target": "u085",
+   "question": "In the restart-test harness, how are a locally spawned daemon and one running in an isolated image forcibly terminated, and what exactly is awaited afterwards?",
+   "lookup": "killpg unreaped",
+   "failed": []
+  },
+  {
+   "target": "u086",
+   "question": "Which patch simplified how the common sign-in frontend reacts when the URL fragment switches, dropping the special handler that rewrote the visited-pages stack while a pane was pinned?",
+   "lookup": "uncertainMints",
+   "failed": []
+  },
+  {
+   "target": "u087",
+   "question": "What explanation was recorded for why strict fact-checking guidance leads an assistant to regard what the owner wants as a mere assertion and to trust observed program output instead?",
+   "lookup": "modality shift",
+   "failed": []
+  },
+  {
+   "target": "u088",
+   "question": "What caused the artifact console's autocomplete end-to-end verification to flake occasionally, and how was it stabilised without loosening anything?",
+   "lookup": "selectEvents",
+   "failed": []
+  },
+  {
+   "target": "u089",
+   "question": "Which spec edits accompanied the switch of the pointer-swap plugin's options storage to recording only deviations from the baseline, and its flip to being active unless someone turns it off?",
+   "lookup": "readOverrides",
+   "failed": [
+    "Which spec edits accompanied the switch of the pointer-swap plugin's options storage to recording only deviations from the baseline, and its flip to being active unless told otherwise?"
+   ]
+  },
+  {
+   "target": "u090",
+   "question": "Which patch replaced the inline regex checks on where a checkpoint comes from and which exact snapshot it is with common helper predicates in the archive's ML-serving module?",
+   "lookup": "device-name-strategy",
+   "failed": []
+  },
+  {
+   "target": "u091",
+   "question": "What terminal verbs, assistant-facing functions and database relations are planned for letting a published document keep reader-entered data on the file host?",
+   "lookup": "set_editable",
+   "failed": []
+  },
+  {
+   "target": "u092",
+   "question": "Which spec checks that the memory service's engine-to-engine copy declines a relational origin whose table-structure level is behind, too recent or uninitialised, leaving it intact?",
+   "lookup": "TransferRefusal.SourceNotCurrent",
+   "failed": []
+  },
+  {
+   "target": "u093",
+   "question": "Which captured measurement dumps from the live archive database accompany the vectoriser comparison write-up?",
+   "lookup": "owner-targets.tsv",
+   "failed": []
+  },
+  {
+   "target": "u094",
+   "question": "What components, modules and UI-automation specs make up the chat product's React client?",
+   "lookup": "census.test.ts",
+   "failed": []
+  },
+  {
+   "target": "u095",
+   "question": "Under which directory do the emitted frontend bindings of the sharing service live, and which message shapes do they include for uploads, listings and lookups?",
+   "lookup": "SearchCountScope",
+   "failed": []
+  },
+  {
+   "target": "u096",
+   "question": "What probe programs and captured outputs, for both the containerised and the bare-metal engine, sit in the folder of the column-database persistence proposal?",
+   "lookup": "chengine chlab",
+   "failed": []
+  },
+  {
+   "target": "u097",
+   "question": "Which source files make up the common login library — user bookkeeping, throttling of tries, one-time codes, and the opt-out flags for content processing?",
+   "lookup": "Totp.scala",
+   "failed": []
+  },
+  {
+   "target": "u098",
+   "question": "What data classes does the emitted frontend binding of the automation backend contain — for secrets, code hosts, scheduled jobs and their executions?",
+   "lookup": "RefreshHealth",
+   "failed": []
+  },
+  {
+   "target": "u099",
+   "question": "Which database probes and their captured outputs back the design for switching the archive to a different vector model?",
+   "lookup": "fixture-retarget.sql",
+   "failed": []
+  },
+  {
+   "target": "u100",
+   "question": "How are the notes backend's JVM specs laid out by package, and which compressed sample payloads for legacy-limit cases sit beside them?",
+   "lookup": "coefficient-100000",
+   "failed": []
+  }
+ ],
+ "dropped": []
+}

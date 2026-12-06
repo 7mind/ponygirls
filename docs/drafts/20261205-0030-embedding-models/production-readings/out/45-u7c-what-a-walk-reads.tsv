@@ -1,0 +1,7 @@
+read_at_utc	published_revision_of_an_epoch	published_at_head	head_continues_the_publication	sessions	messages	most_messages	message_bytes	most_message_bytes	median_message_bytes	p99_message_bytes	fragments	most_fragments	head_jobs_with_windows	windows	most_windows	median_windows	p99_windows	sessions_above_100_windows	sessions_above_1000_windows
+2026-12-06 01:37:46.898735	f	f	f	5									5	2683	1069	517	1069	3	2
+2026-12-06 01:37:46.898735	f	t	t	3115									3115	29001	911	4	92	29	0
+2026-12-06 01:37:46.898735	t	f	f	2	2	1	8060	4162	3898	4162	4	2	0					0	0
+2026-12-06 01:37:46.898735	t	f	t	10	21396	19283	68638436	58538305	518676	58538305	45240	39309	4	637	618	6	618	1	0
+2026-12-06 01:37:46.898735	t	t	t	9896	2035493	52375	7206151556	128383931	472743	4232463	4581422	90673	9896	77071	1419	5	46	30	2
+(5 rows)

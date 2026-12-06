@@ -91,10 +91,17 @@ class ArchiveLiteralWitnessTest extends munit.FunSuite {
       (s.index.sourceSearch("a",query(parsed),parsed,Nil,caller),admitted.result())
     }
     val one=lexical(words.head)
-    // Each padded title byte is one page byte per row: fill the page to within `slack` of the source budget.
+    // Each padded title byte is one page byte: fill the page to within `slack` of the source budget. The title padded is
+    // that of the lookahead row, which the page is charged for and the result does not hold: the result has a budget of
+    // its own, smaller than the sources'.
     val slack=1024L
-    val title=(ArchiveSearchPolicy.maximumSourceBytes-slack-search(one)._2.sum)/pageRows
-    s.db.transaction(c => Sql.exec(c,"UPDATE ch_revision_info SET metadata=jsonb_set(metadata,'{title}',to_jsonb(?||repeat('t',?))) WHERE metadata->>'title'=?",padded,title.toInt,padded))
+    val (plain,charged)=search(one)
+    val title=ArchiveSearchPolicy.maximumSourceBytes-slack-charged.sum
+    val lookahead=s.db.transaction(c => Sql.rows(c,"SELECT session_id FROM ch_revision_info WHERE metadata->>'title'=?",padded)(_.getObject(1,classOf[UUID]))).filterNot(plain.page.rows.map(_.head.id).toSet) match {
+      case List(id) => id
+      case other => fail(s"one lookahead row expected, got $other")
+    }
+    s.db.transaction(c => Sql.exec(c,"UPDATE ch_revision_info SET metadata=jsonb_set(metadata,'{title}',to_jsonb(?||repeat('t',?))) WHERE session_id=?",padded,title.toInt,lookahead))
     val (near,budget)=search(one)
     assert(budget.sum>ArchiveSearchPolicy.maximumSourceBytes-2*slack && budget.sum<=ArchiveSearchPolicy.maximumSourceBytes,budget)
     assertEquals(near.page.rows.size,ArchiveSearchPolicy.maximumPageSize)

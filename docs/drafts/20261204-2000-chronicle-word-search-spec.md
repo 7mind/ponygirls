@@ -1042,12 +1042,33 @@ view. One file holds a result that both sides test, `chronicle/tests/archive-sea
 appearance) and compares it with the committed file; a case of `web/tests/archive-search-source.test.ts` decodes it
 with the generated codec and passes it through that check. The file is regenerated only together with the client.
 
+**R78. What a page charges, and the search's own bound** (added with U8, section 14: R58 says how one piece is charged,
+and no requirement had added the charges of a page up). Every archive search has a source budget of its own, whatever
+its caller's: `ArchiveSearchPolicy.maximumSourceBytes`, 256 KiB of the JSON text of what the search selects. A value
+is charged before it is fetched or decoded, and every charge is passed on to the caller's budget. A page charges
+- its rows and the lookahead row, eleven for a page of ten; a row carries its tags twice (`tags`, `tag_values`);
+- for every place a returned row shows, a word's (R59) and a semantic piece's alike: the view it is read through and
+  the whole stored piece (`GenerationRows.chunks`, `GenerationRows.chunk`), whatever part of it the place needs.
+
+A page whose rows all show `maximumMatches` places therefore reads twenty pieces. At production's median sizes (a
+piece 2,659 bytes, a row 2,200) such a page charges about 80 KB; the largest of 120 pages sampled there charged 180 KB
+(section 14, "Measured on production for U8"). The serialized result has a bound of its own, `maximumResultBytes`
+(128 KiB), and a page that the source budget admits can exceed it. Both refusals are `read-budget` with nothing
+returned, each in its own words: "archive search source byte budget exceeded" and "archive search result byte budget
+exceeded". `CONTRACT.md`'s sentence on the search's admission names 256KiB (section 10, item 10).
+
 *Tests.* `WordRuleTest`: `place` on fixed values (the typed forms of R7 in a path, a camel-case name and a sentence;
 U+0130; a capital sigma; a stem-only match gives none; `toString` in `to string … toString` gives the second, and in
 `to string` alone the first). `ArchiveSearchTest` and `ArchiveLiteralWitnessTest`: hybrid
 evidence of a word in a piece's text (the exact bytes), by stem (the piece), in a summary only (the piece), with a
 semantic piece (order, no piece twice), metadata only (none); budget charges as for a semantic witness (R57 to R60).
 `ArchiveIndexContract`: section 10.
+`ArchiveSearchSourceBudgetTest` (PostgreSQL, R78): over eleven sessions whose pieces and rows have production's median
+sizes, a default search for two words is answered with the place of each word in every row, and its page charges
+eleven rows, twenty views and twenty whole pieces, more than 64 KiB and within the bound; the same sessions with
+short pieces are the control; a page over the bound, and a page within it whose result is over the result's bound,
+are refused each in its own words. `ArchiveIndexContract` (both stores): a page one byte over the bound is refused in
+the bound's words for an unrestricted caller.
 
 ## 10. The contract texts that change
 
@@ -1103,6 +1124,8 @@ Paragraphs are named by their first words: other branches edit the same files an
    text and nullable timestamp, binding the exact expression, reader, requested column tuple and UUID. A relevance
    cursor of another ranking, or the unnamed version3 cursor of a release before the word search, fails `invalid`:
    the page is asked again from its start." (R48).
+10. (U8) "`ArchiveSearchPolicy` bounds page size …": "Mandatory cumulative source/locator admission is64KiB" becomes
+    "… is256KiB" (R78).
 
 **`chronicle/web/README.md`** (U3), "The small Search syntax popover explains …": "Hybrid's unbounded exact lexical
 union" becomes "Hybrid's whole-word matching in published passages and metadata".
@@ -1398,8 +1421,10 @@ coordinator runs `scripts/verify chronicle` on the tree that lands: the unit's c
 | U5 clean-up | R24 | U3, U4 on `main`; the gate O6 | a migration of the next free number (drop `ch_search_fts`, the two columns nullable); `PassageStorage.scala` (`writePieces`, `writeSearchRows`: no `document`); `scripts/upload-bounds.py` (`PIECE_FIELDS`, below); `docs/operations.md` | everything else | — | `SearchWordsStorageTest` (no `document` written; the index gone); a start on a database of U4's release | `test.sh backend` |
 
 **Units added after this plan** (each in section 14): U2b (step 2 of the script under the start lock), U2c (a batch of
-the script reads only the lists of its range), U6 (R73) and U7 (R74 to R77). The owner ordered the last two after the
-measurement on production (decisions Q81 and Q82), and both precede the deployment. U5 keeps its gate.
+the script reads only the lists of its range), U6 (R73), U7 (R74 to R77) and U8 (R78). The owner ordered U6 and U7
+after the measurement on production (decisions Q81 and Q82), and both precede the deployment. U8 follows it: the
+deployed release refused most pages whose rows show two places, and the owner chose the correction (decision Q87).
+U5 keeps its gate.
 
 **Fixtures and harness scripts that write rows by SQL [C, read, not run].** From U2 on the trigger gives every inserted
 search row the list of its chunk JSON, and fails the insert when that JSON is outside the domain (R68). From U3
@@ -1503,6 +1528,17 @@ The trigger design keeps this campaign out of `PassageStorage.scala` and `Archiv
 - **A bound on the cost of a frequent word or phrase in the archive's statement** (R50): none is specified; the search
   fails `deadline` rather than answer in part. The MCP search has R74: it answers every word, within the limits of
   R76.
+- **Pages the search view still refuses (R78).** A page is refused, with nothing returned, when its eleven rows and the
+  pieces it shows charge more than 256 KiB, or when its serialized result is over 128 KiB. On production a row is
+  large only by its tags (its other parts stay near 2 KB), which it carries twice: of 12,989 conversations on
+  2026-12-06 one has 2,761 tags, 85 KB of its row, the next seven have 756 to 1,359, 26 to 41 KB each, and 19 are over
+  16 KB (section 14, "Measured on production for U8"). By these sizes the source budget refuses a page on which the
+  three or four conversations with the most tags stand together, and the result's bound, which holds the tags once,
+  is reached at about the same page. The largest sampled page, with the first of them, charged 180 KB. Not built, by
+  the owner's choice (decision Q87): reading only the fields a place needs, charging the tags once, a word hit
+  without a place, the place computed in the database. The result's bound counts every character of U+007F to U+009F
+  as six bytes where the charge counts one or two, so a text full of them can pass the one and fail the other; no
+  stored text was examined for it.
 - **Two costs this specification did not state** were measured on production after the rebuild (section 14, "Measured
   on production"): the semantic part of the archive statement scanned the reader's whole corpus for each of its 1,000
   candidates an operand, and the MCP search ranked every matching piece, so that one very frequent word ran into the
@@ -1835,3 +1871,69 @@ corpus scanned once (12,880 rows), 1,000 lookups of `ch_sources`, 12 of `ch_gene
 Not run: an exact pass (the product sends one only for a visible set of at most 20,000 pieces or under a scope), the
 most frequent words in hybrid mode. Not measured: generic plans of a prepared statement, a cold cache, concurrent
 load, the embedding call.
+
+**After the deployment: the search view refused pages of word places by its own byte budget (U8, 2026-12-05 and 06).**
+The owner deployed `main` with the units through U7 on 2026-12-05 at 22:47 UTC; the release started on production's
+lists and served. Its search view then answered a search for two words with "archive search source byte budget
+exceeded": the operation record has two requests of `ArchiveSearch` with the outcome `read-budget`, 2.2 s each. This
+was a defect of U3 and was not expected. Every archive search has a source budget of its own, then 64 KiB (R78).
+Before U3 the place of a literal match cost about 150 bytes of coordinates computed in the database, and a row read at
+most one whole piece, a semantic one. Since U3 the place of a word is computed in the service from the stored piece
+(R58, R59), so a row reads up to two whole pieces and a page up to twenty: 53 KB at production's median piece before
+its rows are counted. It was not seen before the deployment, for four reasons that are all the coordinator's: R58
+says how one piece is charged and no requirement added a page's charges up; the suites' pieces hold a sentence (about
+400 bytes as charged in the new suite's control, the coordinator's arithmetic from the reader's estimate of that
+page; no other suite's fixture was measured; production's median is 2,659); U3's review asked how one read is charged
+and no question asked what a page charges; and the measurements on production above ran the page statement and the
+three statements that read the page's rows after it (one of them sums the rows' charged bytes; under `EXPLAIN ANALYZE`
+it shows a time and no sum), but not the reads of the stored pieces, up to twenty a page, for which the extraction
+had no runnable script, and nobody added a request's charges up against the budget. (An earlier text of this
+paragraph said that the measurements "never carried out the reads that follow"; that was wrong for the three
+statements named here.) The owner chose among four corrections (decision Q87): the bound becomes 256 KiB and
+the results stay as they are. Not chosen: the same with a later unit that reads only the fields a place needs and
+charges the tags once; a word hit that points at its passage without a place; the place computed in the database.
+An independent reader passed the unit with two findings recorded (`…/campaign/review-u8/REVIEW-1.md`). The unit's
+tests noticed a positive control and all six entries of a list of deliberate faults, four fixed before the code
+existed and two added with the ruling, each by an assertion on an answer, on a refusal's words or on the number of
+charges, none by a failing statement (`…/campaign/evidence-u8/mutation-run-1/`). Corrections 1 closed the first
+recorded finding (U8-D) and the reader checked them (`CHECK-2-result.md`); the second, that the reproduction's third
+case is true of this correction alone, lapsed with the owner's choice. The texts below are the coordinator's and
+were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U8-A | The bound is 256 KiB (`ArchiveSearchPolicy.maximumSourceBytes`; before: 64 KiB). Nothing else of the product changes: the statements, the reads, the results and the result's bound are as they were | R78; `CONTRACT.md` | the owner's decision Q87, option 1 |
+| U8-B | `ArchiveSearchSourceBudgetTest` reproduces the defect with pieces and rows of production's median sizes: on the deployed code its two regression cases fail with production's message and its control with short pieces passes (`…/campaign/evidence-u8/01-new-suite-on-base-6bdb46397.log`). From this unit on, a unit that changes what a search reads has a test at production's sizes | R78, tests | the unit |
+| U8-C | Three existing cases held the old number or filled a page to the bound. `ArchiveSearchTest` and `ArchiveIndexContract` build their page from the constant, assertions unchanged. `ArchiveLiteralWitnessTest`, "literal positions leave the page budget as it was …", pads the title of the lookahead row alone: eleven padded titles at the new number made a result of about 237 KB, over the result's bound | tests | ruling 1 (`…/campaign/rulings/U8-RULING-1.md`) |
+| U8-D | The contract's case of the search's own bound asserts the refusal's words on both stores. At the new number the result's bound refuses the same page with the same code, so the case would have passed with the search's own bound dropped, and the in-memory store had no other holder of it | `ArchiveIndexContract` | the reader's recorded finding; corrections 1 (`…/campaign/rulings/U8-CORRECTIONS-1.md`) |
+| U8-E | A page that the source budget admits can be over the result's bound and is then refused in that bound's words. No page answered before is refused now: one bound was widened and nothing else changed | R78 | the author's reading, confirmed by the reader; a case holds both refusals |
+| U8-F | Recorded, not corrected: no test states the number 256 KiB itself. A lowering fails the reproduction; a later raise is held by the contract's sentence alone | R78 | the reader's check of the corrections |
+| U8-G | Known limit, by the owner's choice: the pages of section 13, "Pages the search view still refuses" | section 13 | the measurement on production; decision Q87 |
+| U8-H | Not verified by this unit: the corrected request on production, which the next deployment carries out first; the six-byte count of the result's bound (read in the code, no test) | | the author's report |
+
+**Measured on production for U8 (2026-12-05, 22:57 UTC, to 2026-12-06, 00:08 UTC).** Read-only, through the guarded
+wrapper, each statement planned first. The sizes are of the JSON text as the budget charges it; no stored text was
+selected (`…/out/134` to `137`). The sample pages are the product's page statement, as extracted at `f92bdf1f1`, with
+the charges added as the code adds them, a derivation of the coordinator's (`…/campaign/measure-run/budget.py`,
+`budget-pages.py`): the first 301 rows as 30 consecutive pages of ten, each with its lookahead row. The vector is a
+stored piece's, not the embedding of the typed words, so the semantic places are not those of the owner's own page.
+
+| What | Sizes in bytes |
+|---|---|
+| A stored piece as charged (9,851 sampled) | mean 2,265, median 2,659, 99th percentile 3,514, largest 3,986; in the mean the text is 1,477 of it, the summary 420, the tags 146, the spans 54 |
+| The parts of a page row (12,944 conversations) | metadata: mean 462, largest 739; source: largest 299; tags, twice: median 376, 99th percentile 5,242, largest 84,798 |
+| Conversations by their tags as charged, twice (12,989, an hour later) | over 8 KB: 71; over 16 KB: 19; over 32 KB: 2; over 64 KB: 1. The eight largest: 84,798, 41,300, 30,590, 30,012, 28,956, 26,774, 26,550, 26,004 |
+
+| Search | Pages over 64 KiB | Largest page | Pages over 256 KiB | Over 64 KiB by the accounting before U3 (estimated) |
+|---|---|---|---|---|
+| `subagent lense` | 17 of 30; 15 of the 19 pages whose rows all show two word places | 133,460 bytes | 0 | 1 |
+| `error` | 19 of 30 | 180,496 bytes, with the row of 87 KB | 0 | 5 |
+| `subagent` | 0 of 30 | 45,441 bytes | 0 | 0 |
+| `mode:semantic` | 0 of 30 | 44,869 bytes | 0 | 0 |
+
+The two refused requests took 2.2 s each up to their refusal, which comes after the page statement; the operation
+record holds no request's text. The page statement of the search the owner reported, `subagent lense`, was run on the
+deployed release between 23:55 and 00:24 UTC: 4.0, 3.0 and 3.1 s under `EXPLAIN ANALYZE`, and 4.1, 3.0 and 2.8 s with
+its per-node timing switched off, the first run of each kind reading 170,000 and 287,000 blocks from disk. So the
+instrumentation does not explain the difference, and why two requests ended sooner than this statement runs alone is
+not established; a request that is answered leaves its time in the operation record.
