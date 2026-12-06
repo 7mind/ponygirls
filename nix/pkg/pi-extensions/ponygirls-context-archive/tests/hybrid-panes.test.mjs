@@ -10,7 +10,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey } from "@earendil-works/pi-tui";
 import { SEARCH_SETTINGS_FILE, VectorGraphUnavailable } from "@ponygirls/pi-search";
 import { PLAIN_THEME } from "@ponygirls/pi-ui";
-import { registerContextArchiveOf } from "../index.ts";
+import { registerContextArchiveOf, registerContextArchiveWithPanes } from "../index.ts";
 import { RECALL_TOOL } from "../src/archive.ts";
 import { HYBRID_SWITCH_FILENAME, NO_HYBRID, readHybridSwitch, systemHybrid } from "../src/hybrid.ts";
 import { hybridFacts, hybridNote, systemHybridPanes, writeHybridSwitch } from "../src/hybrid-panes.ts";
@@ -70,7 +70,7 @@ const answered = async (run) => { try { return { value: await run() }; } catch (
 
 /**
  * One extension instance in the TUI, as pi binds it: `views` are the panes it opened, each with the component it
- * was given, and `calls` what it asked of pi. `panes` null is a registration without the switch in its panes.
+ * was given, and `calls` what it asked of pi. Without `panes` the registration is the one without the switch in its panes.
  */
 function tuiInstance(manager, hybridSource, panes, searchPorts = watchedPorts(steppingClock(0)).ports) {
   const handlers = new Map(); const commands = new Map(); const tools = new Map();
@@ -86,15 +86,21 @@ function tuiInstance(manager, hybridSource, panes, searchPorts = watchedPorts(st
     getContextUsage: () => ({ tokens: 79000, contextWindow: 80000 }), abort() { aborts++; },
     ui: {
       notify: (message, level) => notifications.push({ message, level }), setWidget() {},
+      // As pi shows a custom component: the factory is called at once, a pane closed before it has its component gets none, and a closed one is disposed.
       custom: (factory) => new Promise((resolve, reject) => {
         const record = { closed: false, component: null };
         views.push(record);
-        Promise.resolve().then(() => factory({ terminal: { rows: 40 }, requestRender() {} }, PLAIN_THEME, KEYS, () => { record.closed = true; resolve(); }))
-          .then((component) => { record.component = component; }, reject);
+        const done = () => {
+          if (record.closed) return;
+          record.closed = true; resolve();
+          if (record.component !== null && record.component.dispose !== undefined) record.component.dispose();
+        };
+        Promise.resolve(factory({ terminal: { rows: 40 }, requestRender() {} }, PLAIN_THEME, KEYS, done))
+          .then((component) => { if (!record.closed) record.component = component; }, (error) => { if (!record.closed) reject(error); });
       }),
     } };
   if (panes === undefined) registerContextArchiveOf(pi, new MemoryPreferences(), searchPorts, hybridSource);
-  else registerContextArchiveOf(pi, new MemoryPreferences(), searchPorts, hybridSource, panes);
+  else registerContextArchiveWithPanes(pi, new MemoryPreferences(), searchPorts, hybridSource, panes);
   const boundary = (name) => handlers.get(name)({ entries: [], outcome: "completed", context: { contextEntries: manager.buildSessionProjection().entries } }, ctx);
   const command = (args, context = ctx) => commands.get("context-archive").handler(args, context);
   /** Runs the command and answers the pane it opened, once the pane has its component. */
@@ -103,7 +109,14 @@ function tuiInstance(manager, hybridSource, panes, searchPorts = watchedPorts(st
     const showing = command(args);
     for (let turn = 0; turn < 50 && (views.length === before || views.at(-1).component === null); turn++) await settled();
     assert.equal(views.length, before + 1, `"/context-archive ${args}" opens one pane`);
+    views.at(-1).status = args === "status";
     return { pane: views.at(-1).component, showing };
+  };
+  /** The settings pane as it stands: the view opens it anew after each save, and a status pane opened since is not it. */
+  const settingsPane = () => {
+    const record = views.findLast((view) => view.status !== true);
+    assert.equal(record.closed, false, "the settings pane is open");
+    return record.component;
   };
   const instance = {
     ctx, notifications, calls, views, command, opened, aborts: () => aborts,
@@ -123,16 +136,18 @@ function tuiInstance(manager, hybridSource, panes, searchPorts = watchedPorts(st
     settings: async (tab = "global") => {
       const { pane, showing } = await opened("settings");
       for (const key of [DOWN, DOWN, ...(tab === "session" ? [] : tab === "project" ? [TAB] : [TAB, TAB])]) pane.handleInput(key);
-      return { showing, pane: () => views.at(-1).component, row: () => rowOf(views.at(-1).component), lines: () => views.at(-1).component.render(WIDE).map((line) => line.trimEnd()) };
+      return { showing, pane: settingsPane, row: () => rowOf(settingsPane()), lines: () => settingsPane().render(WIDE).map((line) => line.trimEnd()),
+        /** Everything the pane shows, as one text: a description that is longer than a line is whole in it. */
+        text: () => settingsPane().render(WIDE).map((line) => line.trim()).join(" ") };
     },
     /** Saves the selected tab and answers once the pane is open again, as the view opens it after an apply. */
     save: async () => {
       const before = views.length;
-      views.at(-1).component.handleInput(SAVE);
+      settingsPane().handleInput(SAVE);
       for (let turn = 0; turn < 50 && (views.length === before || views.at(-1).component === null); turn++) await settled();
       assert.equal(views.length, before + 1, "the pane is open again after the save");
     },
-    close: async (showing) => { views.at(-1).component.handleInput(ESCAPE); await showing; },
+    close: async (showing) => { settingsPane().handleInput(ESCAPE); await showing; },
     /** The facts of the status pane, by label, each value on one line; the pane is closed again. */
     facts: async () => {
       const { pane, showing } = await opened("status");
@@ -147,7 +162,7 @@ function tuiInstance(manager, hybridSource, panes, searchPorts = watchedPorts(st
 /** The row of the switch as the pane draws it: the box, the HERE cell, the EFFECTIVE cell and the note. */
 function rowOf(pane) {
   const line = pane.render(WIDE).find((candidate) => candidate.includes("Hybrid search (experiment)"));
-  const cells = /^(?:▌| ) (\[.\]) Hybrid search \(experiment\) {2}(\S+) +(\S+ · \S+)(?: {2}(.*\S))? *$/.exec(line);
+  const cells = /^(?:▌| ) (\[.\]) Hybrid search \(experiment\) {2}(\S+(?: •)?) +(\S+ · \S+)(?: {2}(.*\S))? *$/.exec(line);
   assert.notEqual(cells, null, line);
   return { box: cells[1], here: cells[2], effective: cells[3], note: cells[4] === undefined ? "" : cells[4] };
 }
@@ -324,9 +339,9 @@ test("a symbolic link at the path is shown as managed and is never replaced, rem
     assert.equal(readlinkSync(path), target);
     assert.deepEqual(content === null ? [existsSync(target), null] : [readFileSync(target, "utf8"), statSync(target).mtimeMs], [content === null ? false : content, targetBefore]);
     assert.deepEqual(readdirSync(store), content === null ? [] : ["switch.json"], "nothing was written beside the target");
-    const facts = await instance.facts();
-    assert.match(facts.Hybrid, / · set by the host's configuration$/);
-    await instance.close(settings.showing); instance.shutdown();
+    await instance.close(settings.showing);
+    assert.match((await instance.facts()).Hybrid, / · set by the host's configuration$/);
+    instance.shutdown();
   }
 
   // A link that takes the place of the file while a change is staged: the save is refused in the pane, and the link stays.
@@ -351,13 +366,13 @@ test("a faulty file is shown with the reader's own reason, the mode is off, and 
     assert.equal(read.kind, "faulty");
     const instance = tuiInstance(SessionManager.inMemory(), systemHybrid(directory), systemHybridPanes(directory));
     assert.equal(instance.tool().description, BASE_DESCRIPTION, "the session started without the mode");
+    const facts = await instance.facts();
+    assert.equal(facts.Hybrid, `off · ${HYBRID_SWITCH_FILENAME} is faulty: ${read.reason}`);
+    assert.equal(Object.hasOwn(facts, "Embedding"), false);
     const settings = await instance.settings();
     assert.deepEqual(settings.row(), { box: "[ ]", here: "inherit", effective: "off · default", note: "switch file faulty" });
     assert.ok(settings.lines().some((line) => line.startsWith(`Off: ${HYBRID_SWITCH_FILENAME} is faulty (${read.reason}); saving a value here replaces it. Experiment: `)), read.reason);
     assert.equal(settings.lines().at(-1), "↑↓ select  tab scope  space toggle  esc close", "there is no value here to inherit away");
-    const facts = await instance.facts();
-    assert.equal(facts.Hybrid, `off · ${HYBRID_SWITCH_FILENAME} is faulty: ${read.reason}`);
-    assert.equal(Object.hasOwn(facts, "Embedding"), false);
     assert.equal(readFileSync(path, "utf8"), content, "looking at it changes nothing");
     settings.pane().handleInput(SPACE); await instance.save();
     assert.deepEqual(readHybridSwitch(path), { kind: "on" });
@@ -421,7 +436,7 @@ test("the note of the row is the one of its state, for every state of the switch
     assert.deepEqual([row.box, row.here, row.effective], file === "on" ? ["[x]", "on", "on · global"] : file === "off" ? ["[ ]", "off", "off · global"] : ["[ ]", "inherit", "off · default"], name);
     seen.add(row.note);
     // The description names the service by its host, or says that there is none, or why its settings cannot be used.
-    const description = settings.lines().join("\n");
+    const description = settings.text();
     assert.equal(description.includes(`are sent to the embedding service (${HOST}). Read when a session starts`), service === "configured", name);
     assert.equal(description.includes("None is configured: programs.pi.search.embedding names one; until then mode hybrid is refused."), service === "none", name);
     assert.equal(description.includes(`Its settings cannot be used (${REFUSED}); until they can, mode hybrid is refused.`), service === "refused", name);
