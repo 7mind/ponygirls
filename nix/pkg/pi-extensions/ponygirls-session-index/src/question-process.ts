@@ -11,9 +11,9 @@ import type { Answer } from './question.ts';
 
 /** What the asking process sends. `thread`: the module that answers; `bound`: after so many milliseconds this
  *  process ends itself, whatever the question is doing. */
-export interface ProcessAsked { readonly asked: Asked; readonly thread: string; readonly bound: number; readonly heapMegabytes: number }
+export interface ProcessAsked<Given = Asked> { readonly asked: Given; readonly thread: string; readonly bound: number; readonly heapMegabytes: number }
 /** What this process answers with. */
-export type ProcessReply = { readonly answer: Answer } | { readonly failure: string };
+export type ProcessReply<Reply = Answer> = { readonly answer: Reply } | { readonly failure: string };
 
 const KILL = 'SIGKILL';
 /** The field of `/proc/self/stat` after the name's closing bracket that holds the process group: state, parent, group. */
