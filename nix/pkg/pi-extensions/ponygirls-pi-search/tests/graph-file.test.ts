@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  GRAPH_FILE_FORMAT, IndexDirectoryNotPrivate, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE, TAIL_EXACT_VECTORS, nodeGraphFiles, openSearchIndex, openVectorGraph, openVectors,
+  GRAPH_FILE_FORMAT, IndexDirectoryNotPrivate, SMALL_SCOPE_VECTORS, STALE_CHECK_MILLISECONDS, STALE_KEYS_SHARE, TAIL_EXACT_VECTORS, nodeGraphFiles, openSearchIndex,
+  openVectorGraph, openVectorGraphWriter, openVectors,
   type Scope, type VectorGraphReader,
 } from '../src/index.ts';
 import { openVectorGraphWriterOfFormat } from '../src/graph/graph.ts';
@@ -16,7 +17,9 @@ import { EVERYWHERE, Random } from './support.ts';
 import {
   STOPPED_CLOCK, TO_THE_END, assertHitsRight, clusteredVectors, graphRefusal, keyOf, putCorpus, putDocumentInGroup, scoresOf, vectorsOnly,
 } from './graph-support.ts';
-import { Died, DyingFiles, agreementOf, connect, fileOf, graphFiles, readerOf, withPlace, writerOf, type Connection, type Place, type SaveStep } from './graph-file-support.ts';
+import {
+  Died, DyingFiles, SetClock, agreementOf, connect, fileOf, graphFiles, readerOf, withPlace, writerOf, type Connection, type Place, type SaveStep,
+} from './graph-file-support.ts';
 
 const DIMENSIONS = 24;
 const SPACE = { id: 'space', dimensions: DIMENSIONS };
@@ -370,7 +373,7 @@ test('a second writer is found out at its save and at its next advance, and writ
   assert.deepEqual(graphFiles(place).length, 1);
 }));
 
-test('a writer that starts again resumes from the saved graph; a graph that is built again for its dead keys is not saved until it holds what the file holds', () => withPlace((place) => {
+test('a writer that starts again resumes from the saved graph, counts its dead keys once in the named time (a minute), and builds the graph again for them', () => withPlace((place) => {
   const count = 800;
   const given = clusteredVectors(new Random(61), count, DIMENSIONS, CLUSTERS);
   const writing = connect(place, SPACE);
@@ -383,7 +386,8 @@ test('a writer that starts again resumes from the saved graph; a graph that is b
   assert.deepEqual(built.state(), { saved: { generation: 1, frontier: count, vectors: count, bytes: statSync(fileOf(place, 1)).size }, notResumed: null, unsaved: 0, behind: false });
   built.close();
 
-  const resumed = writerOf(place, writing, nodeGraphFiles());
+  const clock = new SetClock();
+  const resumed = openVectorGraphWriter(writing.index, writing.vectors, place.graph, { clock, files: nodeGraphFiles() });
   assert.deepEqual(resumed.state(), { saved: { generation: 1, frontier: count, vectors: count, bytes: statSync(fileOf(place, 1)).size }, notResumed: null, unsaved: 0, behind: false });
   assert.equal(resumed.nearest(given[400] as Float32Array, K, EVERYWHERE).hits[0]?.chunk.key, keyOf(400), 'it answers from the graph it read, and added nothing');
   assert.equal(resumed.advance(TO_THE_END), 0);
@@ -392,6 +396,12 @@ test('a writer that starts again resumes from the saved graph; a graph that is b
   // More than the share of its keys is of vectors that are not live any more: the next advance builds it again.
   const removed = Math.floor(count * STALE_KEYS_SHARE) + 10;
   writing.index.transaction(() => { for (const document of range(0, removed)) writing.index.remove(keyOf(document)); });
+  // A writer counts its dead keys when it has not counted them for the named time: until then the graph stays.
+  assert.equal(STALE_CHECK_MILLISECONDS, 60_000);
+  clock.time = STALE_CHECK_MILLISECONDS - 1;
+  assert.equal(resumed.advance(vectorsOnly(100)), 0);
+  assert.deepEqual([resumed.state().unsaved, resumed.state().behind], [0, false]);
+  clock.time = STALE_CHECK_MILLISECONDS;
   assert.equal(resumed.advance(vectorsOnly(100)), count - removed - 100);
   assert.deepEqual([resumed.state().unsaved, resumed.state().behind], [100, true]);
   assert.equal(resumed.advance(TO_THE_END), 0);

@@ -39,3 +39,7 @@ export const TAIL_EXACT_VECTORS = 4 * GRAPH_EXPANSION_SEARCH;
 /** How often a reader outside a transaction reads the store's row again when the file it names is gone: a writer
  *  that saved meanwhile has named another one. */
 export const MAP_ATTEMPTS = 3;
+/** A writer of a saved graph counts its keys that are not live when it has not done so for this long, by the clock
+ *  it is given: the count reads every vector row up to the last one taken in, which at the size such a graph is
+ *  saved for takes longer than a step of work should. A graph in memory alone counts at every `advance`. */
+export const STALE_CHECK_MILLISECONDS = 60_000;
