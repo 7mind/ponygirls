@@ -4,7 +4,7 @@
 // off the tool and the worker go.
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -242,6 +242,21 @@ test('the switch\'s scopes: a session\'s entry before a trusted project\'s file 
   writeFileSync(join(f.agentDir, SWITCH_FILE), JSON.stringify({ version: 2, enabled: true }));
   assert.deepEqual(read(false), [true, 'global']);
   assert.deepEqual(read(true), [false, 'project']);
+  // A project's file, or its directory, that is a link to somewhere else is not the project's: it switches nothing.
+  const elsewhere = join(f.directory, 'elsewhere');
+  mkdirSync(elsewhere);
+  writeFileSync(join(elsewhere, SWITCH_FILE), JSON.stringify({ version: 1, enabled: true }));
+  rmSync(join(f.cwd, sdk.CONFIG_DIR_NAME, SWITCH_FILE));
+  symlinkSync(join(elsewhere, SWITCH_FILE), join(f.cwd, sdk.CONFIG_DIR_NAME, SWITCH_FILE));
+  assert.throws(() => read(true), /must be a real file/);
+  rmSync(join(f.cwd, sdk.CONFIG_DIR_NAME), { recursive: true });
+  symlinkSync(elsewhere, join(f.cwd, sdk.CONFIG_DIR_NAME));
+  assert.throws(() => read(true), /must be a real directory/);
+  assert.deepEqual(read(false), [true, 'global'], 'and an untrusted project\'s is not looked at');
+  rmSync(join(f.cwd, sdk.CONFIG_DIR_NAME));
+  renameSync(elsewhere, join(f.cwd, sdk.CONFIG_DIR_NAME));
+  assert.deepEqual(read(true), [true, 'project']);
+  writeFileSync(join(f.cwd, sdk.CONFIG_DIR_NAME, SWITCH_FILE), JSON.stringify({ version: 1, enabled: false }));
   f.held.pi.appendEntry(SWITCH_ENTRY, { version: 1, sessionId: f.manager.getSessionId(), enabled: true });
   assert.deepEqual(read(true), [true, 'session']);
 
