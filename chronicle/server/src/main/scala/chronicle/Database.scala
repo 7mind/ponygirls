@@ -681,7 +681,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
   }
   def publishedContent(claim: Claim): Option[PublishedContent] = db.transaction { c =>
     checkpointAuthority(c,claim)
-    val published=PublishedDecisions.published(c,claim)
+    val published=PublishedDecisions.published(c,claim.profile,claim.sessionId,claim.revision,claim.messages.count,claim.jobId,claim.runId)
     checkpointAuthority(c,claim)
     published
   }

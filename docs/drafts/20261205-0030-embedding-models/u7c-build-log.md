@@ -116,13 +116,13 @@ but the start's own two statements.
 
 | Part | Line | What it is |
 |---|---|---|
-| `Destination` (`registered`, `values`) | `:59-73` | Row 1's part with two forms. A form is two texts of one row `n` of four columns: `relation`, for a statement that names it in its `WITH`, and `joined`, the same row as a joined relation. `registered` takes one parameter, the profile's id; `values` takes four, in the relation's order, the descriptor as JSON text |
-| `selection(n: Destination)` | `:79-81` | was the `val selection`; its text with `Destination.registered` is the pinned one |
-| `publishedAtHead` | `:90` | the last condition of `heads`: published under the destination's profile at its head, by the profile's id alone |
-| `heads(scope: String)` | `:98-104` | `heads` of the statement with a scope after its last condition: `""` for the start |
-| `carried`, `rowState`, `rowHeads` | `:113-115` | ruling D1's three parts: the condition of a carried failure, the `CASE` of the row's state, and the `FROM … WHERE` of `made` |
-| `statement` | `:140-186` | composed of them; private as before |
-| `retarget` | `:209`, `:213` | `selection(Destination.registered)`; nothing else changed |
+| `Destination` (`registered`, `values`) | `:60-74` | Row 1's part with two forms. A form is two texts of one row `n` of four columns: `relation`, for a statement that names it in its `WITH`, and `joined`, the same row as a joined relation. `registered` takes one parameter, the profile's id; `values` takes four, in the relation's order, the descriptor as JSON text |
+| `selection(n: Destination)` | `:80-82` | was the `val selection`; its text with `Destination.registered` is the pinned one |
+| `publishedAtHead` | `:91` | the last condition of `heads`: published under the destination's profile at its head, by the profile's id alone |
+| `heads(scope: String)` | `:99-105` | `heads` of the statement with a scope after its last condition: `""` for the start |
+| `carried`, `rowState`, `rowHeads` | `:114-116` | ruling D1's three parts: the condition of a carried failure, the `CASE` of the row's state, and the `FROM … WHERE` of `made` |
+| `statement` | `:141-187` | composed of them; private as before |
+| `retarget` | `:204`, `:208` | `selection(Destination.registered)`; nothing else changed |
 
 All but `statement` are `private[chronicle]` or public as `selection` was, for the count's module in the same
 package.
@@ -152,3 +152,76 @@ X17 by hand: one more space inside `carried`. `EmbeddingSpaceStartPostgresTest`:
 |---|---|---|
 | `20261206T091314Z-s1-u7.log` | the plan's U7 set with `EmbeddingIdentityStartTest` and `ClaimOrderMigrationTest`: 14 suites, 184 cases, none failed. The three pins unchanged | 13.31, – |
 | `20261206T091723Z-s1-fast.log` | `test-fast.sh`: 85 suites, 1,007 cases, none failed or ignored | 19.31, 20.14 |
+
+## Slice S2: rows 3, 4, 6, 7 and 8, the read of a published decision by values (CC.R14; CC.R17)
+
+The code that a job runs for a decision of another run no longer takes a `Claim` where it reads two of its values,
+and what it reads once a source is apart from what it decides at each window. Nothing calls the new forms yet but
+the job's own read and three call sites of the test tree.
+
+### What was built, and where
+
+`chronicle/server/src/main/scala/chronicle/PublishedDecisions.scala` (lines as committed):
+
+| Part | Line | What it is |
+|---|---|---|
+| `JobValues`, `Reader`, `asking` | `:45`, `:53`, `:61` | Row 8. `Reader` gives the chain of a generation and the values of a decision's job; `asking(c)` asks the database at each call, which is what a job uses |
+| `jobValues` | `:68` | the statement that was inside `verified`, its text unchanged, as a function that only reads |
+| `noCandidates` | `:76` | what a job passes for candidates (CC.R17) |
+| `place` | `:81` | private: under which profile id a decision is verified, 0 for its job's own, n for the n-th candidate. The one place where a stored input hash is compared |
+| `verified` | `:98` | rows 3 and 8: `(reader, session, profile, candidates, decision, input)`, a Boolean as before: `place(...).nonEmpty` |
+| `publication`, `publicationJoins` | `:115`, `:121` | `publication` keeps its text, now composed of its `SELECT` and the named joins, which the count's statement will share |
+| `published` | `:134` | row 6: `(c, profile, session, revision, messages, job, run)` |
+| `Version`, `chained` | `:150`, `:153` | row 8: the chain's statement as a function that only reads (was the private `chain`); `Version` is no longer private, since a `Reader` answers it |
+| `Taken` | `:176` | ruling D2: a decision with the place of the profile id that verified it |
+| `held` | `:187` | rows 4 and 8: by values, through the reader; answers `Either[Missed,Taken]` |
+| `publishedDecision` | `:213` | rows 4 and 8: `(c, reader, session, profile, candidates, generation, window, input)`, no longer private |
+| `byContent`, `read` | `:242`, `:280` | take the reader and the candidates; `read` makes `asking(c)` and drops the place |
+
+Elsewhere: `IndexCheckpoints.scala:289` (`referenced` passes `asking(c)` and `noCandidates` to `verified`) and
+`:357` (`decision`, the job's one call of `read`, passes `noCandidates`); `Database.scala:684` (`publishedContent`
+gives `published` its six values); `ProblemPassages.scala:192` (`input(window, carry)`, row 7) with its two callers
+`Models.scala:487` and `:644`.
+
+### The changed lines of the test tree (CC.R15)
+
+Three, each the arguments of a call of `verified` and nothing that the case asserts:
+
+- `IndexCheckpointsTest.scala:339`: `PublishedDecisions.verified(_,of,named,input)` became
+  `c => PublishedDecisions.verified(PublishedDecisions.asking(c),of.sessionId,of.profile,PublishedDecisions.noCandidates,named,input)`.
+- `WindowReuseTest.scala:485`: `verified(c,later,Stored(…),x(1))` became
+  `verified(PublishedDecisions.asking(c),later.sessionId,later.profile,PublishedDecisions.noCandidates,Stored(…),x(1))`.
+- `WindowReuseTest.scala:553`: the same with `taken` in the place of `later`.
+
+### What differs from the plan, and from the specification's letter
+
+- Ruling D2 as taken: `read` has a fifth parameter; `held` and `publishedDecision` answer `Taken`.
+- **Order of evaluation, kept.** `held` still sends the row of a decision first and asks for the job's values while
+  that row is open, and for a reference only when its own input hash is the recomputed one; `publishedDecision`
+  still asks for the chain before anything else. With `asking(c)` each of these is the statement that it was: the
+  three pins pass unchanged.
+- `publicationJoins` begins at `FROM`: `publication`'s statement is its `SELECT` list, one space and that text.
+- A candidate does not change what is sent: it changes which hashes are computed from one answer. So no pin shows
+  a job that passes a candidate; CC.N9 does (X12), by what the job then takes.
+- The memory model (`MemoryPublications`) is not touched: it calls `names` and `inputHash`, which did not change.
+
+### What failed first
+
+One mutation by hand, then reverted: `asking`'s `values` gives `jobValues` the session in the job's place (two
+UUIDs, so it compiles). `EmbeddingSpaceJobTest` 12 of 19 failed and `PublishedDecisionPostgresTest` 10 of 18, both
+parts of CC.N13 among them (`20261206T092530Z-s2-swap.log`).
+
+### What the next slice must know
+
+- A `Reader` that keeps what it read is correct only where every statement of the read sees one snapshot: the
+  count's units are REPEATABLE READ; a job's units are not, and a job uses `asking`.
+- `place` returns the first profile id that matches, the job's own first: a candidate is never credited with a
+  decision that the job's own profile verifies.
+
+### Runs
+
+| Log | Result | Load before, after |
+|---|---|---|
+| `20261206T092248Z-s2-pins.log` | the three pins on the refactored read: 28, 19 and 18 cases, none failed | 13.40, – |
+| `20261206T092719Z-s2-u7.log` | the plan's U7 set and the five suites that the plan names for this slice: 17 suites, 242 cases, none failed | 22.18, – |
+| `20261206T093203Z-s2-fast.log` | `test-fast.sh`: 85 suites, 1,007 cases, none failed or ignored | 12.67, – |
