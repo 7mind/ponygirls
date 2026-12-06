@@ -10,7 +10,6 @@ import org.http4s.{Http as _,Message as _,*}
 import org.http4s.client.Client
 import ponygirls.retrieval.{AnnotationCall,AnnotationCallEnd,AnnotationPurpose,EmbeddingCall,EmbeddingCallEnd,EmbeddingGuard,EmbeddingPurpose,EmbeddingTelemetry,FailureName,IdentityState,ModelRecorder,MonotonicNanos,
   RetrievalError}
-import scala.concurrent.duration.*
 
 /** The marks of Chronicle's model calls (docs/drafts/20261205-0030-embedding-models/v3-chronicle-mounting-plan.md,
   * P1 to P4): what the shared recorder holds after calls of the embedder, the annotator and the MCP test model
@@ -176,13 +175,24 @@ final class ModelMarksTest extends munit.FunSuite {
       // The first request is held until the case lets it go; every later one is answered at once.
       app: HttpApp[IO]=cats.data.Kleisli(_.as[String].flatMap(body => arrived.complete(()).flatMap(first => IO.whenA(first)(release.get)).as(
         Response[IO](Status.Ok).withEntity(vectors(Wire.parse(body).hcursor.get[List[String]]("input").toOption.get.size,config.embedding.dimensions).noSpaces))))
-      embedder=ModelFixtures.embedder(http(app,ModelMarks.of(held),IndexingCapacity(2,1,2)),config.copy(embedding=config.embedding.copy(timeoutSeconds=60)))
+      // The recorder's marks, of which a query's `queued` is told to the case as well.
+      waits <- Deferred[IO,Unit]
+      marks=new ModelMarks(new EmbeddingTelemetry {
+        def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = held.embedding.call(purpose).map(told => if(purpose!=EmbeddingPurpose.Query) told else new EmbeddingCall {
+          def queued: IO[Unit] = told.queued *> waits.complete(()).void
+          def started: IO[Unit] = told.started
+          def left: IO[Unit] = told.left
+          def ended(end: EmbeddingCallEnd): IO[Unit] = told.ended(end)
+        })
+      },held.annotation)
+      embedder=ModelFixtures.embedder(http(app,marks,IndexingCapacity(2,1,2)),config.copy(embedding=config.embedding.copy(timeoutSeconds=60)))
       first <- embedder.documents("a",List("one")).start
       _ <- arrived.get
       second <- embedder.documents("a",List("two")).start
       cancelled <- embedder.query("a","which").start
-      // Both wait for the one slot that the first call holds; the query's caller gives up.
-      _ <- IO.sleep(200.millis) *> cancelled.cancel
+      // Both wait for the one slot that the first call holds; the query's caller gives up once the query has told
+      // that it waits.
+      _ <- waits.get *> cancelled.cancel
       waiting <- IO(drained(held))
       _ <- release.complete(()) *> first.joinWithNever *> second.joinWithNever
       ended <- IO(drained(held))
