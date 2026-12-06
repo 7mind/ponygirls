@@ -74,6 +74,12 @@ function requireSpace(space: VectorSpace): void {
   if (!Number.isSafeInteger(space.dimensions) || space.dimensions < 1) throw new VectorRefusal({ kind: 'space-not-storable', cause: 'dimensions' });
 }
 
+/** The keys of a scope that is not everything. A scope of groups is refused: no vector is ranked or counted by group. */
+export function keysOf(scope: Exclude<Scope, { readonly kind: 'all' }>): ReadonlySet<string> {
+  if (scope.kind === 'groups') throw new VectorRefusal({ kind: 'scope-of-groups' });
+  return scope.keys;
+}
+
 function requireLimit(limit: number): void {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_VECTOR_BATCH) throw new VectorRefusal({ kind: 'limit-out-of-range', limit, minimum: 1, maximum: MAX_VECTOR_BATCH });
 }
@@ -199,7 +205,7 @@ class StoredVectors implements Vectors {
     return this.store.reading(() => {
       const space = this.spaceRow();
       if (scope.kind === 'all') return { chunks: count(this.countChunksAll.get()), withVector: count(this.countVectorsAll.get(space)) };
-      const keys = scopeJson(scope.keys);
+      const keys = scopeJson(keysOf(scope));
       return { chunks: count(this.countChunksScoped.get(keys)), withVector: count(this.countVectorsScoped.get(space, keys)) };
     });
   }
@@ -209,7 +215,7 @@ class StoredVectors implements Vectors {
     const direction = unit(query, this.space.dimensions, NO_QUERY_PLACE);
     return this.store.reading(() => {
       const space = this.spaceRow();
-      const keys = scope.kind === 'all' ? null : scopeJson(scope.keys);
+      const keys = scope.kind === 'all' ? null : scopeJson(keysOf(scope));
       const nearest: VectorHit[] = [];
       for (let afterId = BEFORE_EVERY_ID; ;) {
         const page = keys === null ? this.pageAll.all(space, afterId, EXACT_PAGE_VECTORS) : this.pageScoped.all(space, afterId, keys, EXACT_PAGE_VECTORS);
