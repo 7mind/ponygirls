@@ -108,6 +108,27 @@ test('a worker whose host is killed ends by itself and leaves no lease', async (
   });
 });
 
+test('a worker that is sent a termination signal ends as one that is told to stop', async () => {
+  await withScratch(async (scratch) => {
+    const { corpus } = corpusOf(scratch);
+    const root = join(scratch, 'index');
+    const worker = startWorker({ root, agentDirectory: corpus.agentDirectory, setting: 'everything' });
+    try {
+      const index = openSessionIndex(root, repositoryRedaction());
+      try {
+        await until('the worker to hold the lease', () => index.catalogue.lease()?.pid === worker.pid);
+        process.kill(worker.pid!, 'SIGTERM');
+        assert.deepEqual(await worker.exited, { code: 0, signal: null, diagnostics: '' });
+        assert.equal(index.catalogue.lease(), null);
+      } finally {
+        index.close();
+      }
+    } finally {
+      await worker.stop();
+    }
+  });
+});
+
 test('a worker that fails ends with what it said, and the process that started it goes on', async () => {
   await withScratch(async (scratch) => {
     const { corpus } = corpusOf(scratch);
