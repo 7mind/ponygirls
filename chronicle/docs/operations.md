@@ -919,6 +919,15 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   the configuration widens the margin (a `work_mem` of 1 GB gained nothing in the measurement). The statement sorts
   the matching passages' rows in temporary files, 0.3 GB for the most frequent word then; a `temp_file_limit` has to
   allow that.
+- **A page of the search view refused by its byte budget.** One page of an archive search reads at most 256 KiB of
+  stored JSON (`CONTRACT.md`): its eleven rows, and for every passage a row shows, up to two, the whole stored
+  passage. On production on 2026-12-05 the largest of 120 sampled pages read 180 KB. The first release with the word
+  search of the search view had a bound of 64 KiB and refused 36 of them, most pages whose rows show two passages,
+  with `read-budget` and "archive search source byte budget exceeded"; the operation record (`CONTRACT.md`) shows
+  such a request with that outcome. Deploy no release of the word search whose `CONTRACT.md` still says "admission
+  is64KiB". What the bound still refuses is a page of very large rows, and a row is large by its tags, which it
+  carries twice: one conversation there has 2,761 tags (85 KB of its row), seven more have 756 to 1,359. Three or
+  four of these on one page are refused. The bound is a constant of the release, not configuration.
 - **Roles.** From the release whose searches read the lists, a database role of its own that runs the read tools
   (the MCP search under a SELECT-only role, for example) needs `SELECT` on `ch_search_words` as on the service's
   other tables. The table belongs to the owner of the service's tables, so the service's own role needs nothing.

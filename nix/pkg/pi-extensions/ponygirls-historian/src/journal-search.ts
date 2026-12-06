@@ -36,25 +36,39 @@ export interface FoundPage {
 }
 
 /** The title and the claims of a revision as documents of the index. A position holds no space, so the episode's id is all that follows it. */
-function searchedTexts(revision: Revision): SearchedText[] {
+export function searchedTexts(revision: Revision): SearchedText[] {
   return [
     { revision, claim: null, key: titleKey(revision.episodeId), text: revision.title },
     ...revision.claims.map((claim, position) => ({ revision, claim: position, key: claimKey(revision.episodeId, position), text: claim.text })),
   ];
 }
-function titleKey(episodeId: string): string { return `title ${episodeId}`; }
+const TITLE_KEY_PREFIX = 'title ';
+const CLAIM_KEY = /^claim (\d+) (.*)$/s;
+function titleKey(episodeId: string): string { return `${TITLE_KEY_PREFIX}${episodeId}`; }
 function claimKey(episodeId: string, position: number): string { return `claim ${position} ${episodeId}`; }
 /** The digest of every document of an episode names the revision they were made from. */
-function revisionDigest(revision: Revision): string { return `${DOCUMENT_SCHEME}:${revision.revision}`; }
+export function revisionDigest(revision: Revision): string { return `${DOCUMENT_SCHEME}:${revision.revision}`; }
+const DIGEST = /^(\d+):(\d+)$/;
+/** Whether a digest that the index holds names a later revision than `revision`, under this scheme of documents. */
+function ofLaterRevision(digest: string | null, revision: Revision): boolean {
+  const named = digest === null ? null : DIGEST.exec(digest);
+  return named !== null && Number(named[1]) === DOCUMENT_SCHEME && Number(named[2]) > revision.revision;
+}
+/** What a document's key names: an episode's title (`claim` null) or its claim at a position; null for a key that is none of these. */
+export function placeOf(key: string): { readonly episodeId: string; readonly claim: number | null } | null {
+  if (key.startsWith(TITLE_KEY_PREFIX)) return { episodeId: key.slice(TITLE_KEY_PREFIX.length), claim: null };
+  const claim = CLAIM_KEY.exec(key);
+  return claim === null ? null : { episodeId: claim[2], claim: Number(claim[1]) };
+}
 
 /** The engine finds chunks, each by its own words. Only a text of one chunk is found by the index whenever it holds every word. */
 function oneChunk(text: string): boolean { return Buffer.byteLength(text, UTF8) <= MAX_CHUNK_BYTES; }
 
 /** What one run of word characters of a query asks for: its words, or its parts where they are other words. */
-interface RunForms { readonly words: readonly string[]; readonly parts: readonly string[] | null }
+export interface RunForms { readonly words: readonly string[]; readonly parts: readonly string[] | null }
 function withinLimit(word: string): boolean { return Buffer.byteLength(word, UTF8) <= MAX_WORD_BYTES; }
 /** A query as the engine reads it, refused where the engine refuses it. */
-function askedForms(query: string): RunForms[] {
+export function askedForms(query: string): RunForms[] {
   if (query.length > MAX_QUERY_UNITS) throw new SearchRefusal({ kind: 'query-too-long', units: query.length, limit: MAX_QUERY_UNITS });
   const asked = runs(query).map((run): RunForms => {
     const whole = words(run), cut = parts(run);
@@ -148,6 +162,11 @@ export class JournalSearch {
     catch { /* The index is given up either way, and it is derived data. */ }
   }
 
+  /** Why the session has no index; null while none failed. */
+  failure(): string | null {
+    return this.state.kind === 'failed' ? this.state.reason : null;
+  }
+
   /** One line for the status text. */
   statusLine(): string {
     if (this.state.kind === 'failed') return `Recall search index: failed (${this.state.reason}). find reads the journal itself; the index is derived data in ${this.directory}.`;
@@ -181,10 +200,11 @@ export class JournalSearch {
 
   /**
    * Brings the index up to date within the bounds of a call, then asks it one question about the revisions it holds.
-   * What it holds is read in the transaction of the question, since another session may replace an episode's
-   * documents at any other time. Null where the session has no index; a refusal of the question itself is thrown.
+   * What it holds is read in the read transaction of the question, since another session may replace an episode's
+   * documents at any other time; a read takes no write lock, so two sessions that ask at one moment do not wait for
+   * each other. Null where the session has no index; a refusal of the question itself is thrown.
    */
-  private ask<T>(latest: readonly Revision[], question: (index: SearchIndex, held: ReadonlySet<Revision>) => T): { readonly held: ReadonlySet<Revision>; readonly answer: T } | null {
+  ask<T>(latest: readonly Revision[], question: (index: SearchIndex, held: ReadonlySet<Revision>) => T): { readonly held: ReadonlySet<Revision>; readonly answer: T } | null {
     // A journal without an episode has nothing to index, and may have no directory to keep an index in.
     if (latest.length === 0) return null;
     if (this.state.kind === 'unopened') {
@@ -196,8 +216,8 @@ export class JournalSearch {
     try { this.bringUpToDate(index, latest); }
     catch (error) { this.fail(error); return null; }
     try {
-      return index.transaction(() => {
-        const held = new Set(latest.filter(revision => holdsRevision(index, revision)));
+      return index.read(() => {
+        const held = heldRevisions(index, latest);
         return { held, answer: question(index, held) };
       });
     } catch (error) {
@@ -216,7 +236,12 @@ export class JournalSearch {
       if (holdsRevision(index, revision)) continue;
       const digest = revisionDigest(revision);
       index.transaction(() => {
-        for (const { key, text } of searchedTexts(revision)) index.put({ key, digest, text });
+        const texts = searchedTexts(revision);
+        // Another session may have read a later revision of the episode than this call did. Its documents are left as
+        // they are: a document of the index never goes back to an earlier revision, so a digest that is the same at
+        // two moments was the same in between.
+        if (texts.some(({ key }) => ofLaterRevision(index.digestOf(key), revision))) return;
+        for (const { key, text } of texts) index.put({ key, digest, text });
         // The revision that was held may have had more claims.
         let position = revision.claims.length;
         while (index.remove(claimKey(revision.episodeId, position))) position++;
@@ -235,6 +260,11 @@ export class JournalSearch {
 function holdsRevision(index: SearchIndex, revision: Revision): boolean {
   const digest = revisionDigest(revision);
   return searchedTexts(revision).every(({ key }) => index.digestOf(key) === digest);
+}
+
+/** The revisions of `latest` that the index holds. Inside a read of the caller's it is of that read's state. */
+export function heldRevisions(index: SearchIndex, latest: readonly Revision[]): ReadonlySet<Revision> {
+  return index.read(() => new Set(latest.filter(revision => holdsRevision(index, revision))));
 }
 
 /** The documents among `keys` that the index finds for a word query: all of them, read in the engine's largest pages. */
