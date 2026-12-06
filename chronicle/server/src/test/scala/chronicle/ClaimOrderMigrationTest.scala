@@ -131,6 +131,26 @@ final class ClaimOrderMigrationTest extends munit.FunSuite {
     assertEquals(jobs.map(order(db,_)),List(true,false,true,false).map(bulk => (Some(seededAt),Some(bulk))))
   }}
 
+  test("U7.R15: after a start under another embedding space the reseed files the job that embeds a published session again bulk, whatever class it had, and a new session's job fresh; the fill files a job without a class alike") { fixture { (config,db,archive,catalog) =>
+    val published=source(archive,"a")
+    assert(archive.publish(archive.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get,Nil))
+    // The start that retargets queues the published session's job under its profile; a new session comes afterwards.
+    val moved=EmbeddingSpaceCases.space(config,"space-2")
+    val fresh=Using.resource(new Database(moved,IndexProfileCatalog.current(moved))) { process => process.initialize(); source(new PostgresArchive(process,moved),"a").jobId }
+    val again=db.transaction(c => Sql.one(c,"SELECT id FROM ch_jobs WHERE session_id=? AND profile=?",published.sessionId,moved.profile)(_.getObject(1,classOf[UUID])).get)
+    assertEquals(List(again,fresh).map(order(db,_)._2),List(Some(true),Some(false)))
+    // The class is the rule's, not the stored one.
+    plant(db,again,"2001-01-01T00:00:00Z",false)
+    val reseedBefore=marker(db)
+    assertEquals(command(config,"reseed-claim-order"),(0,"claim order reseed rows=2 bulk=1 fresh=1\n"))
+    val renewed=List(again,fresh).map(order(db,_))
+    assert(renewed.map(_._1).distinct.size==1 && renewed.head._1.exists(t => !t.isBefore(reseedBefore)),renewed.toString)
+    assertEquals(renewed.map(_._2),List(Some(true),Some(false)))
+    unset(db)
+    val (rows,filledAt)=db.transaction(c => (ClaimOrderSeed.startFill(c),now(c)))
+    assertEquals((rows,List(again,fresh).map(order(db,_))),(2,List(true,false).map(bulk => (Some(filledAt),Some(bulk)))))
+  }}
+
   /** A run of the deployed entry point in process: exit code, stdout. */
   private def command(config: Config,name: String): (Int,String) = { val (exit,out,_)=captured(config,name); (exit,out) }
   /** A run of the deployed entry point in process: exit code, stdout, stderr. */

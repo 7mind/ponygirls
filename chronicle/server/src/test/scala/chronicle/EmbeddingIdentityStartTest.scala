@@ -138,7 +138,7 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
       assertEquals(List(first,second).map(receipt => job(store.db,receipt.jobId)._1),List("Complete","Complete"))
     }
   }
-  test("a start after the service's manifest changed adopts it, and then Chronicle is as after a changed embedding block: targets stay, the owners' ingest, Activity reads and retries and semantic search are refused, a switch without backfill refuses the space, a rebuild is the way forward") {
+  test("a start after the service's manifest changed adopts it and retargets the owners of its annotation identity: their targets move, the start tells the record of the retargeting, and until the job that it queued has run what is published stays, word search answers and semantic and hybrid search are refused with the change's progress; then their Activity reads and ingest are answered, a retry of the earlier profile's job is refused, the published session is queued under the adopted manifest's profile and the worker embeds it again, after which semantic search answers; a rebuild stays the owner's") {
     scenario(identity) { (config,store,stub) =>
       withoutLedger(store.db)
       val earlier=manifest(config); stub.serve(earlier)
@@ -151,25 +151,58 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
       }
       val next=revised(config,"changed-"+UUID.randomUUID()); val changed=manifest(next)
       stub.serve(changed)
-      val (kept,published)=(targets(store.db),vectors(store.db))
-      serving(file) { server =>
-        assertEquals(manifestLines(server.startLines),List(ManifestEvent.Adopted(Some(earlier.id),changed).line,EmbeddingLedger.Settled.strandedLine(3)))
+      def owners(): List[(String,Long)] = store.db.transaction(c => Sql.rows(c,"SELECT profile,epoch FROM ch_owner_targets ORDER BY owner")(r => (r.getString(1),r.getLong(2))))
+      val kept=owners()
+      assertEquals(kept.map(_._1).distinct,List(config.profile))
+      val annotated=stub.chatCalls.get
+      assert(annotated>0,"the session was annotated under the earlier profile")
+      /** The generation that the session publishes, with its profile. */
+      def publication(): Option[(UUID,String)] = store.db.transaction(c => Sql.one(c,"SELECT g.id,g.profile FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",receipt.sessionId)(r => (r.getObject(1,classOf[UUID]),r.getString(2))))
+      val published=(publication(),vectors(store.db))
+      assertEquals(published._1.map(_._2),Some(config.profile))
+      // The start that retargets is of a process without workers: no lane claims the job that it queues, so what the
+      // start left is read before that job has run.
+      standby(file) { server =>
+        // U7.R8: the adoption's line, no line of owners left behind, and the line of the retargeting's record: three
+        // owners moved, and the one published session queued to be embedded again.
+        assertEquals(manifestLines(server.startLines),List(ManifestEvent.Adopted(Some(earlier.id),changed).line))
+        assertEquals(server.startLines.filter(_.startsWith("embedding space last changed")),List(EmbeddingSpaceCases.changeLine(store.db,next,1,3,0,1,0,0,0)))
         assertEquals(ledger(store.db),List((earlier.id,"reported",true),(changed.id,"reported",true)))
         assert(registered(store.db)._1.contains(changed.id) && registered(store.db)._2.contains(next.profile))
-        assertEquals((targets(store.db),vectors(store.db)),(kept,published),"the owners keep their target, and what is published stays")
+        // U7.R1, U7.R3: every owner targets the adopted manifest's profile, at its next epoch.
+        assertEquals(owners(),kept.map((_,epoch) => (next.profile,epoch+1)))
+        // U7.R6: the start wrote nothing else. The session publishes the generation of the earlier profile that it
+        // published, every stored vector is as it was, and word search answers; semantic and hybrid search are
+        // refused while the session is to be embedded again, with the progress for its owner (U7.R19, U7.R22).
+        val queued=store.db.transaction(c => Sql.one(c,"SELECT j.id FROM ch_jobs j WHERE j.session_id=? AND j.profile=?",receipt.sessionId,next.profile)(_.getObject(1,classOf[UUID]))).getOrElse(fail("no job under the adopted manifest's profile"))
+        assertEquals((publication(),vectors(store.db)),published,"what is published stays")
+        assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
+        List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+          assertEquals(total(server.search(token,"archive",mode)),Left(("unavailable","semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: 0 of 1 sessions that you can read are embedded; word search is not affected")),mode.toString)
+        }
+        assertEquals((server.claims.get,job(store.db,queued)),(0,("Queued",0,None,None)),"the job under the adopted manifest's profile has not run")
+      }
+      serving(file) { server =>
         def refused(work: => Any): (String,String) = { val error=intercept[DomainError](work); (error.code,error.detail) }
         under(next) { (db,archive) =>
-          assertEquals(refused(archive.ingest("a",Fixtures.snapshot())),("unavailable","retained target profile is not executable by this deployment"))
-          assertEquals(refused(new PostgresActivity(db,Clock.systemUTC()).jobs("a",ActivityJobsQuery(None,ActivityJobScope.Current,"",ActivityJobSort.JobId,SortDirection.Asc,None,20))),
-            ("unavailable","retained target profile is not executable by this deployment"))
-          assertEquals(refused(archive.retry("a",receipt.jobId)),("unavailable","retained target profile is not executable by this deployment"))
-          assertEquals(refused(db.transaction(c => OwnerProfileSwitch.preview(c,"a",catalog(next)))),("unavailable","incompatible embedding space for profile switch"))
-          List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
-            assertEquals(total(server.search(token,"archive",mode)),Left(("unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")),mode.toString)
-          }
-          assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
+          // U7.R5: the session published under the earlier profile has a job under the adopted one, which the worker
+          // runs: the session is embedded again and published under the adopted manifest's profile.
+          val again=db.transaction(c => Sql.one(c,"SELECT j.id FROM ch_jobs j WHERE j.session_id=? AND j.profile=?",receipt.sessionId,next.profile)(_.getObject(1,classOf[UUID]))).getOrElse(fail("no job under the adopted manifest's profile"))
+          complete(store,again)
+          assertEquals(db.transaction(c => Sql.one(c,"SELECT g.profile FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",receipt.sessionId)(_.getString(1))),Some(next.profile))
+          // U7.R13: it took the decision that the earlier publication was built from, and asked the annotation model nothing.
+          assertEquals(stub.chatCalls.get,annotated,"no annotation request for the session that is embedded again")
+          List(SearchMode.Semantic,SearchMode.Hybrid,SearchMode.Lexical).foreach(mode => assertEquals(total(server.search(token,"archive",mode)),Right(1),mode.toString))
+          // The owners' Activity reads and ingest are answered (b's session is none that a's token reads); a retry of
+          // the earlier profile's job is refused, since it is no job of the owner's target (U7.R4); a switch's preview
+          // finds the owner on the deployment's profile.
+          assertEquals(new PostgresActivity(db,Clock.systemUTC()).jobs("a",ActivityJobsQuery(None,ActivityJobScope.Current,"",ActivityJobSort.JobId,SortDirection.Asc,None,20)).jobs.map(_.profile).distinct,List(next.profile))
+          assertEquals(archive.ingest("b",Fixtures.snapshot()).revision,1)
+          assertEquals(refused(archive.retry("a",receipt.jobId)),("conflict","job superseded by the target model profile"))
+          val selection=db.transaction(c => OwnerProfileSwitch.preview(c,"a",catalog(next)))
+          assertEquals((selection.currentProfile,selection.targetProfile),(next.profile,next.profile))
           assertEquals(job(store.db,receipt.jobId)._1,"Complete","the earlier profile's job is as it was")
-          // The way forward: the owner rebuilds their archive index; the worker indexes it under the adopted manifest.
+          // A rebuild stays the owner's: the worker indexes the session again under the adopted manifest.
           Fixtures.rebuild(db,"a")
           val rebuilt=db.transaction(c => Sql.one(c,"SELECT j.id FROM ch_jobs j WHERE j.session_id=? AND j.profile=?",receipt.sessionId,next.profile)(_.getObject(1,classOf[UUID])).get)
           complete(store,rebuilt)
@@ -230,16 +263,21 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
         assertEquals(ledger(store.db),List((served.id,"reported",true)))
         assertEquals(command("migrate",path),(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Kept(served.id).line)))
         assertEquals(command("reseed-claim-order",path),(0,"claim order reseed rows=0 bulk=0 fresh=0\n",Nil))
-        // The service reports another manifest: a migration adopts it, and says what it means for the owners.
-        val changed=manifest(revised(config,"migrated-"+UUID.randomUUID())); stub.serve(changed)
+        // The service reports another manifest: a migration adopts it and retargets the three owners, and its last line
+        // is of the record of that retargeting (U7.R8); no owner is left on another space.
+        val moved=revised(config,"migrated-"+UUID.randomUUID()); val changed=manifest(moved); stub.serve(changed)
         assertEquals(command("reseed-claim-order",path),(0,"claim order reseed rows=0 bulk=0 fresh=0\n",Nil))
         assertEquals(ledger(store.db),List((served.id,"reported",true)),"a reseed is no start: it adopts nothing")
-        assertEquals(command("migrate",path),(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Adopted(Some(served.id),changed).line,"chronicle "+EmbeddingLedger.Settled.strandedLine(3))))
+        val adopting=command("migrate",path)
+        def retargeted: String = "chronicle "+EmbeddingSpaceCases.changeLine(store.db,moved,1,3,0,0,0,0,0)
+        assertEquals(adopting,(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Adopted(Some(served.id),changed).line,retargeted)))
         assertEquals(ledger(store.db),List((served.id,"reported",true),(changed.id,"reported",true)))
-        // The service cannot be asked: the saved manifest is the identity, unverified, and nothing is written.
+        // The service cannot be asked: the saved manifest is the identity, unverified, and nothing is written. The
+        // start tells the record of the latest retargeting again.
         stub.manifest=None
-        assertEquals(command("migrate",path),(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Unverified(changed.id,"model-http").line)))
+        assertEquals(command("migrate",path),(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Unverified(changed.id,"model-http").line,retargeted)))
         assertEquals(ledger(store.db).size,2)
+        assertEquals(store.spaceChanges.size,1,"one retargeting is on record")
       }
     }
   }
@@ -278,8 +316,10 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
         assertEquals(other.get.map(_.head),Right(ManifestEvent.Adopted(Some(ma.id),mc).line),"the other process's start adopted while the service was asked")
         assertEquals(ledger(store.db).map(_._1),List(ma.id,mc.id),"the ledger is as the other start left it")
         assert(!registered(store.db)._1.contains(mb.id) && !registered(store.db)._2.contains(b.profile),"the space and the profile of the failed start's manifest are not registered")
-        // The next start decides on what it finds: C is saved, and the service reports B.
-        assertEquals(command("migrate",path),(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Adopted(Some(mc.id),mb).line,"chronicle "+EmbeddingLedger.Settled.strandedLine(3))))
+        // The next start decides on what it finds: C is saved, and the service reports B. It retargets the owners, whom
+        // the other process's start had moved to C's profile, and its last line is of that record (U7.R8).
+        val decided=command("migrate",path)
+        assertEquals(decided,(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Adopted(Some(mc.id),mb).line,"chronicle "+EmbeddingSpaceCases.changeLine(store.db,b,1,3,0,0,0,0,0))))
         assertEquals(ledger(store.db).map(_._1),List(ma.id,mc.id,mb.id))
         assert(registered(store.db)._1.contains(mb.id) && registered(store.db)._2.contains(b.profile))
       }
@@ -303,10 +343,12 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
       }
       assertEquals(before._5,Some(false),"a failed start made no index either")
       // The next start decides on what it finds, and a declared identity is decided and recorded the same way.
-      assertEquals(start(c,unasked(saved(),"model-timeout")),Right(List(ManifestEvent.Unverified(mc.id,"model-timeout").line)))
+      // A start that succeeds tells the record of the latest retargeting after its decision (U7.R8): here the one of the
+      // start that adopted C, and then the one of the start that adopts A again.
+      assertEquals(start(c,unasked(saved(),"model-timeout")),Right(List(ManifestEvent.Unverified(mc.id,"model-timeout").line,EmbeddingSpaceCases.changeLine(store.db,c,1,3,0,0,0,0,0))))
       val declared=EmbeddingResolution.declared(config,saved())
       assertEquals(start(config,declared).map(_.head),Right(ManifestEvent.Adopted(Some(mc.id),declared.manifest).line))
-      assertEquals(start(config,EmbeddingResolution.declared(config,saved())),Right(List(ManifestEvent.Kept(ma.id).line)))
+      assertEquals(start(config,EmbeddingResolution.declared(config,saved())),Right(List(ManifestEvent.Kept(ma.id).line,EmbeddingSpaceCases.changeLine(store.db,config,1,3,0,0,0,0,0))))
       assertEquals(ledger(store.db).last,(ma.id,"declared",false))
       // A start told another identity than its configuration's is a wiring fault, before anything is read.
       assertEquals(start(config,answered(b,saved())).left.map(_._1),Left("internal"))

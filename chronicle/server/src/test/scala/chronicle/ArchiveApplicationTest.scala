@@ -21,6 +21,7 @@ class ArchiveApplicationTest extends munit.FunSuite {
     db.transaction { c =>
       Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members CASCADE")
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
+      PostgresAdapter.unregistered(c,config)
     }
     val archive=new PostgresArchive(db,config); val embedder=new FailingEmbedder
     val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),db,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))

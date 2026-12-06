@@ -78,7 +78,31 @@ object IndexProfiles {
     }.getOrElse(throw DomainError("unavailable","index profile has no verified descriptor"))
   private def readSpaceSql(profileColumn: String): String =
     s"SELECT compatible.embedding_space FROM ch_index_profiles compatible WHERE compatible.profile=$profileColumn AND compatible.policy IN($executablePolicies)"
-  def semantic(c: Connection,reader: String,archive: PostgresArchive,embedding: EmbeddingSpaceDescriptor,materialization: ReadMaterialization=ReadMaterialization.unrestricted): Unit = {
+  /** What the index shows a reader of a change of the embedding space
+    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R19): `unknown`, whether one of the
+    * sources that it shows the reader has an owner without a target of a registered profile of an executable policy,
+    * or is published under a profile that is none; and the three counts of [[SearchIndex.embeddingProgress]]. */
+  final case class Visible(unknown: Boolean,progress: EmbeddingProgress)
+  /** [[Visible]] for `reader` under the deployment's profile `deployment`, whose embedding space is the configured
+    * one: one statement over the sources that the index shows the reader (`archive.indexVisible`), which reads every
+    * one of them in every state. A source's job is under way when its owner targets the deployment's profile and the
+    * job of its head revision under that profile is Queued or Running. */
+  def visible(c: Connection,reader: String,archive: PostgresArchive,deployment: IndexProfile): Visible = {
+    val space=deployment.embedding.id
+    Sql.one(c,s"""SELECT coalesce(bool_or(tp.profile IS NULL OR (g.id IS NOT NULL AND gp.profile IS NULL)),false),
+      count(*) FILTER (WHERE gp.embedding_space=?),
+      count(*) FILTER (WHERE gp.embedding_space<>? AND underway.job IS NOT NULL),
+      count(*) FILTER (WHERE gp.embedding_space<>? AND underway.job IS NULL)
+      FROM ch_sources s LEFT JOIN ch_owner_targets t ON t.owner=s.owner
+      LEFT JOIN ch_index_profiles tp ON tp.profile=t.profile AND tp.policy IN($executablePolicies)
+      LEFT JOIN ch_generations g ON g.id=s.published
+      LEFT JOIN ch_index_profiles gp ON gp.profile=g.profile AND gp.policy IN($executablePolicies)
+      LEFT JOIN LATERAL (SELECT j.id AS job FROM ch_jobs j WHERE gp.embedding_space<>? AND t.profile=?
+        AND j.session_id=s.id AND j.revision=s.revision AND j.profile=t.profile AND j.state IN('Queued','Running')) underway ON true
+      WHERE ${archive.indexVisible}""",space,space,space,space,deployment.profile,reader,reader,reader)(r => Visible(r.getBoolean(1),EmbeddingProgress(r.getLong(2),r.getLong(3),r.getLong(4)))).get
+  }
+  def semantic(c: Connection,reader: String,archive: PostgresArchive,deployment: IndexProfile,materialization: ReadMaterialization=ReadMaterialization.unrestricted): Unit = {
+    val embedding=deployment.embedding
     // A reader may search someone else's eligible index without having an eligible indexing target of their own.
     val ownIndexing=Sql.one(c,s"SELECT ${archive.ownerIndexingAllowed("u.id")} FROM ch_users u WHERE u.id=? AND u.enabled",reader)(_.getBoolean(1))
       .getOrElse(throw DomainError("unauthorized","owner disabled"))
@@ -89,10 +113,9 @@ object IndexProfiles {
     }
     verifiedSpace(embedding.id,embedding.json)
     Check(Sql.one(c,"SELECT 1 FROM ch_embedding_spaces WHERE id=? AND descriptor=?::jsonb",embedding.id,embedding.json.noSpaces)(_=>true).contains(true),"unavailable","configured embedding space descriptor is unavailable")
-    val incompatible=Sql.one(c,s"""SELECT 1 FROM ch_sources s LEFT JOIN ch_generations g ON g.id=s.published
-      LEFT JOIN ch_owner_targets t ON t.owner=s.owner
-      WHERE ${archive.indexVisible} AND (NOT ${compatibleSql("t.profile")} OR (g.id IS NOT NULL AND NOT ${compatibleSql("g.profile")})) LIMIT 1""",reader,reader,reader,embedding.id,embedding.id)(_ => true).contains(true)
-    Check(!incompatible,"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
+    val shown=visible(c,reader,archive,deployment)
+    Check(!shown.unknown,"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
+    Check(shown.progress.pending==0,"unavailable",Application.embeddingChange(shown.progress.embedded,shown.progress.pending))
   }
   /** OFFSET 0 keeps this a per-row filter: pulled up into a join, an underestimated number of profiles on the configured
     * space can make a full chunk scan the repeated inner side of a nested loop. */
