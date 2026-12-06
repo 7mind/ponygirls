@@ -12,7 +12,11 @@ ran last, at `4e0857cfd` (section 8 says what lies between the two).
 are run again once, by the coordinator's word, after the reviewer's check of the corrections, and this record is
 then written again. The serving check is not stale. Two commands below are no longer the launchers': the list of
 jobs is written by `stage3_jobs.py rehearsal <directory> <instances>` to `<directory>/jobs.json`, and a judge's
-store is written through `final_writers.py`.
+store is written through `final_writers.py`. A scan writes inside its own directory only (the reviewer's second
+check): a rehearsal's into the `scan` of the rehearsal's directory, and the final test's own into `scans/final`
+below the unit's directory, which is the one directory its command takes (no tree, no limit and no output
+directory are arguments); each must be its owner's own, with no symbolic link on the way and none in it, or the
+scan refuses, naming the path, before it lists, reads or writes anything.
 
 Marks: **[R]** read or run here; **[D]** a definition; **[I]** inferred. Counts and aggregates only: no text of a
 query, a passage or an answer is in this file.

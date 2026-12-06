@@ -27,7 +27,10 @@ Every step takes --to, the rehearsal's directory, and appends its outcome (count
                the window (held out by the made-up dataset, or not in it) and in it, and one call equal, in folded
                text, to a tuning query, one to a query of slice S and one to a written training query. Writes the
                made-up dataset (data/transcripts) and what the lay-out must count.
-    scan       scan_transcripts.py over the tree, with the rehearsal's end as its limit.
+    scan       scan_transcripts.py over the tree, with the rehearsal's end as its limit, into <to>/scan. Both must
+               be the rehearsal's own: the tree with no link in its place or in it (made_up_tree), the scan's
+               directory by the rule of the final test's scan (final_prepare.own_directory), checked before
+               anything is listed, read or written.
     queries    (a) final_prepare.lay_out_queries from that scan against the real export and the real exclusion
                tables; checks every count against what was fabricated.
     draw       final_prepare.draw_slices on the real corpus.
@@ -380,6 +383,8 @@ def made_up_tree(here):
 def scan(arguments):
     here = places(arguments.to)
     made_up_tree(here)
+    # The scan's outputs and its cache: the rehearsal's own `scan`, by the rule of the final test's scan.
+    final_prepare.own_directory(here["to"], ("scan",), "the output directory of a rehearsal's scan")
     done = subprocess.run([sys.executable, os.path.join(HERE, "scan_transcripts.py"), "--data-dir", here["scan"], "--main-root", os.path.join(here["tree"], "sessions"),
                            "--subagents-root", os.path.join(here["tree"], "subagents"), "--until", END, "--workers", str(arguments.workers), "--max-files", "100000",
                            "--max-line-bytes", str(64 * 1024 * 1024), "--deadline-seconds", "3600"], capture_output=True, text=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
