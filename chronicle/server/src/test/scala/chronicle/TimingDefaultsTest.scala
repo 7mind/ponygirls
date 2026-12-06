@@ -27,8 +27,8 @@ class TimingDefaultsTest extends munit.FunSuite {
   test("the service is wired with a one-hour lease of an upload attempt and at most 8 live attempts of an owner; an ended attempt that did not commit is kept 7 days") {
     assertEquals((wired[UploadPolicy],UploadPolicy.production,Uploads.retention),(UploadPolicy(3600.seconds,8),UploadPolicy(3600.seconds,8),7.days))
   }
-  test("the service ranks every matching piece of a search up to 200,000 and above that a session by its first 8, and takes the statement for many matches above 200,000 word lists") {
-    assertEquals((wired[LexicalRanking],LexicalRanking.production,SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces),(LexicalRanking(200000,8,200000),LexicalRanking(200000,8,200000),200000,8))
+  test("the service ranks every matching piece of a search up to 200,000 and above that a session by its first 8, takes the statement for many matches above 200,000 word lists, and looks for a session's first 8 below ordinal 64 first") {
+    assertEquals((wired[LexicalRanking],LexicalRanking.production,SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,SearchPolicy.rankedWindow),(LexicalRanking(200000,8,200000,64),LexicalRanking(200000,8,200000,64),200000,8,64))
   }
   test("the worker starts no try of a failure record that the PostgreSQL runtime would refuse for its deadline") {
     assert(Worker.Leases.production.minimumTry>=ponygirls.runtime.BlockingJdbcDatabase.minimumTry)
