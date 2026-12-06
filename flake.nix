@@ -631,7 +631,8 @@
             ln -s "$sdk/node_modules/@types" node_modules/@types
             cd ponygirls-recall
             tsc -p tsconfig.json
-            node --test tests/*.test.mjs
+            # A case that waits for ever fails at this bound instead of holding the build.
+            node --test --test-timeout=60000 tests/*.test.mjs
             touch $out
           '';
           ponygirls-inbox = pkgs.runCommand "ponygirls-inbox-test" {

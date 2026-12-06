@@ -68,6 +68,17 @@ export async function settled() {
   await new Promise(resolveNow => setImmediate(resolveNow));
 }
 
+/** What a promise came to, which must have settled by now: a call that is still out is a failure of the test, not a wait. */
+export async function finished(promise) {
+  const pending = Symbol('pending');
+  let state = pending;
+  promise.then(value => { state = { value }; }, error => { state = { error }; });
+  await settled();
+  assert.notEqual(state, pending, 'the call has not ended');
+  if ('error' in state) throw state.error;
+  return state.value;
+}
+
 const ALL_MODES = { lexical: 'own-lexical', semantic: 'own-semantic', hybrid: 'own-hybrid', literal: 'own-literal' };
 /**
  * A source whose tool a test scripts. Its tool answers with JSON `{hits: [{what, excerpt}], total}`; an answer that
