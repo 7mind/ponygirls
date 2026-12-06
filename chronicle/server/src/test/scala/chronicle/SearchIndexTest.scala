@@ -961,6 +961,21 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertScored(s.search.search("b",meaning(),Some(north)),List(second -> 1.0),"b, its own vector")
     assertScored(s.search.search("a",meaning(),Some(east)),List(first -> 1.0),"a through the index")
     assertScored(s.search.search("a",SearchQuery("",SearchMode.Hybrid,none,100,0),Some(north)),List(first -> 1.0/61),"a, hybrid: the one candidate, at rank 1 whatever its distance")
+    // After owner a's purge, before the pass that erases a's vector and after it (SV.R17, SV.R20): owner b's piece is
+    // ranked by b's vector as before, under a scope and through the index, and owner a finds nothing.
+    val both=Set("a","b").map(owner => (owner,StoredVector.key("a text of two owners")))
+    s.purge(first)
+    def after(clue: String): Unit = {
+      assertScored(s.search.search("b",meaning(),SessionScope(List(second),Nil),Some(east),ReadBudget.unrestricted),List(second -> 0.0),s"b under a scope of its session, $clue")
+      assertScored(s.search.search("b",meaning(),Some(east)),List(second -> 0.0),s"b through the index, $clue")
+      assertScored(s.search.search("b",meaning(),Some(north)),List(second -> 1.0),s"b, its own vector, $clue")
+      assertScored(s.search.search("a",meaning(),Some(east)),Nil,s"a, $clue")
+    }
+    after("after a's purge and before the pass")
+    assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both else Set.empty,"a purge erases nothing")
+    s.maintenance.deletePurged.unsafeRunSync()
+    after("after the pass")
+    assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both.filter(_._1=="b") else Set.empty,"the pass erases the purged owner's vector alone")
   }}
 
   test("N2, SV.R10: of one text in a session that a reader's search reaches and in one that it does not, only the first's piece is returned and counted: another owner's private session, a session that the reader's filter leaves out, and one outside the reader's scope") { withStore { s =>

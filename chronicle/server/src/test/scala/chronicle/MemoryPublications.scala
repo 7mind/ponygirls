@@ -397,8 +397,25 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   private val textVectors=mutable.Map.empty[(String,String,String),List[Double]]
   /** The vector that the space `text` keeps for `owner`'s text `value` once a piece of it with the newly accepted
     * vector `accepted` is written: the one it has, or `accepted` as the stored type rounds it, which it then has. */
-  def kept(text: StoredVector.Text,owner: String,value: String,accepted: Seq[Double]): List[Double] =
-    textVectors.getOrElseUpdate((text.space,owner,StoredVector.key(value)),accepted.toList.map(component => StoredVector.half(component).toDouble))
+  def kept(text: StoredVector.Text,owner: String,chunk: UUID,value: String,accepted: Seq[Double]): List[Double] = {
+    val key=(text.space,owner,StoredVector.key(value))
+    vectorReferences(chunk)=key
+    textVectors.getOrElseUpdate(key,accepted.toList.map(component => StoredVector.half(component).toDouble))
+  }
+  /** By chunk: the space, the owner and the key that the chunk's reference names (ch_text_pieces_<s>), written with
+    * the piece. A chunk has its reference for as long as it is staged or has a search entry: a retirement, a purge
+    * and the removal of a staged generation take the reference with what they remove ([[erase]] reads it so). */
+  private val vectorReferences=mutable.Map.empty[UUID,(String,String,String)]
+  /** The erasure of a maintenance pass (TextVectorErasure; SV.R19, SV.R20, SV.R24): every stored vector that no
+    * reference names goes, those of an owner's text that no staged piece and no piece with a search entry of that
+    * owner has in the space. PostgreSQL erases what its queue names, and every reference that went left its key
+    * there: the same vectors. */
+  def erase(): Unit = {
+    val live=entries.keySet.toSet++stagings.valuesIterator.flatMap(_.pieces.valuesIterator.map(_.chunk.id))
+    vectorReferences.filterInPlace((chunk,_) => live(chunk))
+    val referred=vectorReferences.valuesIterator.toSet
+    textVectors.filterInPlace((key,_) => referred(key))
+  }
   /** The owners and the keys of the texts that have a stored vector in the space `space` (ContractStore.textVectors). */
   def textVectors(space: String): Set[(String,String)] = textVectors.keysIterator.collect { case (`space`,owner,key) => (owner,key) }.toSet
   /** A batch's piece as the store keeps it. Of the form `piece`: as it is. Of the form `text`: with its owner's
@@ -408,9 +425,11 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   private def held(claim: Claim,piece: ProblemRows.Piece,stored: StoredVector): ProblemRows.Piece = stored match {
     case StoredVector.Piece => piece
     case text: StoredVector.Text => piece.embedded match {
-      case ProblemRows.Embedded.Accepted(accepted) => piece.copy(embedded=ProblemRows.Embedded.Accepted(kept(text,claim.owner,piece.chunk.text,accepted)))
+      case ProblemRows.Embedded.Accepted(accepted) => piece.copy(embedded=ProblemRows.Embedded.Accepted(kept(text,claim.owner,piece.chunk.id,piece.chunk.text,accepted)))
       case ProblemRows.Embedded.Rewritten(parent,_) =>
-        val vector=textVectors.getOrElse((text.space,claim.owner,StoredVector.key(piece.chunk.text)),throw DomainError("internal","a published piece has no reference"))
+        val key=(text.space,claim.owner,StoredVector.key(piece.chunk.text))
+        val vector=textVectors.getOrElse(key,throw DomainError("internal","a published piece has no reference"))
+        vectorReferences(piece.chunk.id)=key
         piece.copy(embedded=ProblemRows.Embedded.Rewritten(parent,Some(vector)))
     }
   }

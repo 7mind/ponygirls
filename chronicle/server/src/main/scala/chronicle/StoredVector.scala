@@ -97,7 +97,7 @@ object StoredVector {
     val parameter = s"halfvec($dimensions)"
     /** The key of the owner's lock (SV.R29): a transaction takes it as a job's staging lock is taken, by
       * `hashtextextended(key, 0)`. */
-    def lock(owner: String): String = s"text-vectors:$space:$owner"
+    def lock(owner: String): String = Text.lock(space,owner)
     /** The cosine distance between a stored vector, the SQL expression `stored`, and a query's vector: a parameter
       * of the statement, the text of [[query]]'s result, cast to the stored type (SV.R15). Every distance of the
       * space is this one: a leg's order, an exact ranking, a second ranking of candidates and an Archive operand's
@@ -229,6 +229,9 @@ object StoredVector {
     /** The digits of a space's id that name its relations: with the longest name's prefix and suffix they stay
       * within PostgreSQL's 63 bytes of an identifier. */
     private val suffixDigits = 32
+    /** The key of the owner's lock of the space whose id is `space` (SV.R29), by the space's id alone: an erasing
+      * unit asks for the lock before it reads anything, the space's row included ([[TextVectorErasure.unit]]). */
+    def lock(space: String,owner: String): String = s"text-vectors:$space:$owner"
   }
   /** The form of the space `space` as its row has it, read in the caller's transaction; None for a space without a
     * row. */

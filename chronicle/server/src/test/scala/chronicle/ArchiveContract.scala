@@ -486,7 +486,7 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     // In a space of the form `text` a chunk has its owner's vector of its text: the first that was stored for it.
     val kept=storedForm(registry._2(c.profile)._1) match {
       case StoredVector.Piece => chunks
-      case text: StoredVector.Text => chunks.map(indexed => indexed.copy(vector=publications.kept(text,c.owner,indexed.chunk.text,indexed.vector)))
+      case text: StoredVector.Text => chunks.map(indexed => indexed.copy(vector=publications.kept(text,c.owner,indexed.chunk.id,indexed.chunk.text,indexed.vector)))
     }
     publications.planted(generation,generations.collect { case (id,value) if value.sessionId==c.sessionId => id }.toSet,kept,c.jobId,c.runId)
     h.indexed=Some(c.revision); published(h.id)=(view,c.snapshot,c.profile)
@@ -891,14 +891,14 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   private def step(work: => Unit): cats.effect.IO[Unit] = cats.effect.IO(synchronized(work))
   def pruneCandidates: cats.effect.IO[Unit] = step(())
   /** The stored content of purged sources goes; the tombstone stays (`removed`). */
-  def deletePurged: cats.effect.IO[Unit] = step(purgedContent.clear())
+  def deletePurged: cats.effect.IO[Unit] = step { publications.erase(); purgedContent.clear() }
   /** Part uploads (MemoryUploads.sweep): ended leases recorded, what ended attempts received removed, old ended
     * attempts forgotten. */
   def sweepUploads: cats.effect.IO[Unit] = step(memoryUploads.sweep())
   def tune: cats.effect.IO[Unit] = step(())
   def sweepStaged: cats.effect.IO[Unit] = step(publications.sweep())
   /** Every source's retirements, completed, and the embedding parts of every ended run (StorageMaintenance.retire). */
-  def retire: cats.effect.IO[Unit] = step { sources.values.foreach(h => retireSource(h.id)); removeEndedParts(None) }
+  def retire: cats.effect.IO[Unit] = step { sources.values.foreach(h => retireSource(h.id)); publications.erase(); removeEndedParts(None) }
 
   // ArchiveLifecycle. The first phase of PostgresLifecycle.start, statement for statement where a port can tell; the
   // later phases are PostgreSQL's own. Not kept here until the accounts are (slice F5): credentials' sessions, tokens,

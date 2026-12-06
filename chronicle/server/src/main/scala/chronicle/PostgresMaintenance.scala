@@ -3,6 +3,7 @@ package chronicle
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.UUID
+import scala.concurrent.duration.FiniteDuration
 
 /** [[StorageMaintenance]] on PostgreSQL, the upkeep of the epoch layout and of the generations (append-only ingest spec
   * §3, §4.6; ingest-limits spec §5.2.4, §5.2.5, §5.6.2): clears the head-candidate mask of superseded epochs' fragments,
@@ -39,10 +40,21 @@ import java.util.UUID
   * of a revision of its epoch, behind the floors the sweeps compute; a merge that the statement timeout cuts off fails
   * the pass. The last statement of an abandoned staged generation's removal deletes its row of `ch_generations`, and
   * migration 009's trigger on that table advances the security epoch in that transaction: what the port says the
-  * security epoch tells of `sweepStaged`. No other statement of a pass fires a trigger of the epochs. */
-final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int) extends StorageMaintenance {
-  /** The production bounds of the removal of embedding parts. */
-  def this(db: Database,logger: logstage.IzLogger) = this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass)
+  * security epoch tells of `sweepStaged`. No other statement of a pass fires a trigger of the epochs.
+  *
+  * The stored vectors of a space of the form `text` to which no reference is left go in `deletePurged`, before
+  * anything else of it, and in `retire`, before the embedding parts (`eraseVectors`; [[TextVectorErasure]]). An
+  * erasing unit is one transaction for one space and one owner. It asks for the owner's lock first, exclusively,
+  * while it holds no lock of a table or a row, and waits for it a bounded time, after which the owner is passed over
+  * and the pass goes on: so it waits for that owner's publication batches in flight, and they for nothing of it.
+  * Granted the lock, it reads the space's row and then, in one statement, the queue's rows of its owner, the space's
+  * reference table and the owner's vector rows, which only that owner's batches lock, and those wait behind it. A
+  * start locks none of those tables exclusively but in the transaction that creates them (migration 042 the queue
+  * and, at its first application alone, `ch_embedding_spaces`; the start that registers a space its two tables), so a
+  * unit's order of tables crosses no order of a start's. */
+final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration) extends StorageMaintenance {
+  /** The production bounds of the removal of embedding parts and of the erasure of unreferenced vectors. */
+  def this(db: Database,logger: logstage.IzLogger) = this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait)
   import PostgresMaintenance.rowsPerStatement
   private def transaction[A](f: java.sql.Connection => A): IO[A] = IO.blocking(db.transaction(f))
   private def repeatWhile(step: IO[Boolean]): IO[Unit] = step.flatMap(more => if(more) repeatWhile(step) else IO.unit)
@@ -89,8 +101,40 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     transaction(PassageStorage.retiringLineages(_,None)).flatMap(_.traverse_(lineage => IO.blocking(PassageStorage.retireLineage(db,lineage)))) *>
       transaction(PassageStorage.retiring(_,None)).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.retire(db,generation)).flatMap(warn))) *>
       transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)).flatMap(warn))) *>
+      eraseVectors *>
       removeEndedParts
   private def warn(kept: Option[PassageStorage.Kept]): IO[Unit] = kept.traverse_(value => IO(PassageStorage.warn(logger,value,None)))
+  /** The vectors of the spaces of the form `text` to which no reference is left
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R19, SV.R20): the first work of `deletePurged`,
+    * and in `retire` after the three retirements, whose units have just queued the keys of the references they
+    * deleted, and before the embedding parts. For each space that has rows in the queue, and each owner of them, in
+    * their order: erasing units ([[TextVectorErasure.unit]]), each a transaction of its own, one after another,
+    * until one takes fewer rows of the queue than `vectorsPerStatement` (the owner has none left that it could see)
+    * or is not granted the owner's lock within `vectorLockWait`: that owner is passed over, its rows stay queued,
+    * and the call goes on with the next owner; this call's other place in the pass, and every later pass, asks for
+    * the owner again. A unit that fails has changed nothing: it fails the step, and is not made again within the
+    * call. A call that erased or kept a vector, or passed an owner over, logs one line of counts for the space, also
+    * when a later unit of the space failed. */
+  private def eraseVectors: IO[Unit] = {
+    final case class Counts(owners: Int,erased: Int,referred: Int,passedOver: Int)
+    def logged(space: String,counts: Counts): IO[Unit] = IO.whenA(counts.erased>0 || counts.referred>0 || counts.passedOver>0)(
+      IO(logger.info(s"text vectors erased space=$space owners=${counts.owners} erased=${counts.erased} referred=${counts.referred} passedOver=${counts.passedOver}")))
+    /** The units of one owner: what they erased, what they kept, and whether the owner was passed over. */
+    def units(space: String,owner: String,erased: Int,referred: Int): IO[(Int,Int,Boolean)] =
+      transaction(TextVectorErasure.unit(_,space,owner,vectorsPerStatement,vectorLockWait)).flatMap {
+        case TextVectorErasure.PassedOver => IO.pure((erased,referred,true))
+        case TextVectorErasure.Taken(queued,gone,kept) => if(queued==vectorsPerStatement) units(space,owner,erased+gone,referred+kept) else IO.pure((erased+gone,referred+kept,false))
+      }
+    def owners(space: String,left: List[String],counts: Counts): IO[Unit] = left match {
+      case Nil => logged(space,counts)
+      case owner::rest => units(space,owner,0,0).handleErrorWith(failure => logged(space,counts) *> IO.raiseError(failure)).flatMap { (erased,referred,passed) =>
+        owners(space,rest,Counts(counts.owners+1,counts.erased+erased,counts.referred+referred,counts.passedOver+(if(passed) 1 else 0)))
+      }
+    }
+    transaction(TextVectorErasure.queued).flatMap { pairs =>
+      pairs.map(_._1).distinct.traverse_(space => owners(space,pairs.collect { case (`space`,owner) => owner },Counts(0,0,0,0)))
+    }
+  }
   /** The embedding parts of every ended run, the last work of a pass's last step (a failure of it keeps no other step
     * from running): removal units (`IndexCheckpoints.removeEnded`) one after another, at most `statementsPerPass` of
     * them, until one removes fewer parts than `partsPerStatement` (none are left, or it passed some over); the next
@@ -107,7 +151,7 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
   }
 
   def deletePurged: IO[Unit] =
-    transaction(c => Sql.rows(c,"SELECT e.id,s.owner,s.source_key FROM ch_epochs e JOIN ch_sources s ON s.id=e.session_id WHERE s.tombstone ORDER BY e.id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
+    eraseVectors *> transaction(c => Sql.rows(c,"SELECT e.id,s.owner,s.source_key FROM ch_epochs e JOIN ch_sources s ON s.id=e.session_id WHERE s.tombstone ORDER BY e.id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
       .flatMap(_.traverse_(deleteEpoch))
   /** Purge deleted the source's revisions, so the delete guard allows every row. Each statement runs under the source's
     * ingest lock, and the epoch is skipped for this pass while an ingest holds it (one that started before the purge and

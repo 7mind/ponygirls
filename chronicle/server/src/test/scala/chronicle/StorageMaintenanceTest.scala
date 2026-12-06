@@ -403,6 +403,140 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     val again=uploads.open("a",other)
     assertEquals((again.phase,s.uploadRecord(again.uploadId).map(_.attempt)),(UploadPhase.Open,Some(1)))
   }}
+
+  // The stored vectors of a space of the form `text` and their erasure
+  // (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R17, SV.R19, SV.R20, SV.R24): a vector belongs
+  // to an owner's text, and a pass erases it once no piece of that owner refers to it, in `deletePurged` and in
+  // `retire`. The cases state both forms (ContractStore.form): a space of the form `piece` has no such vector at any
+  // moment, and each piece its own.
+  private val (east,north,up)=(List(1.0,0.0,0.0),List(0.0,1.0,0.0),List(0.0,0.0,1.0))
+  private val everything=SearchFilter(None,None,None,None,Nil)
+  private def pair(owner: String,text: String): (String,String) = (owner,StoredVector.key(text))
+  /** The owners' texts that have a stored vector are `pairs`, in a space of the form `text`; none in one of the form `piece`. */
+  private def assertStored(s: ContractStore,clue: String,pairs: (String,String)*): Unit = assertEquals(s.textVectors,if(s.form==SpaceForm.Text) pairs.toSet else Set.empty[(String,String)],clue)
+  private def fresh(): SourceIdentity = Fixtures.snapshot().source.copy(producerSessionId=UUID.randomUUID().toString)
+  /** The revision after `expected` of the source `identity`: one message a piece, each published with its vector. */
+  private def embedded(s: ContractStore,owner: String,identity: SourceIdentity,expected: Int,pieces: List[(String,List[Double])]): UUID = {
+    val base=Fixtures.snapshot()
+    val messages=pieces.zipWithIndex.map { case ((text,_),index) => Message(s"m$index",None,"user",text,None,index) }
+    val raw=messages.map(value => Wire.encode(Message.codecJson,value).noSpaces).mkString("","\n","\n")
+    val receipt=s.archive.ingest(owner,base.copy(source=identity,expectedRevision=expected,messages=messages,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw)))
+    val taken=claim(s,owner)
+    assertEquals(taken.sessionId,receipt.sessionId)
+    val chunks=messages.map(message => Fragments.split(List(message)).head.copy(sessionId=receipt.sessionId,summary="synthetic summary"))
+    assert(s.archive.publish(taken,chunks.zip(pieces.map(_._2)).map(IndexedChunk.apply)))
+    receipt.sessionId
+  }
+  /** The sessions that a search by meaning returns for `reader` at `vector`, each with its score to a millionth. */
+  private def nearest(s: ContractStore,reader: String,vector: List[Double]): List[(UUID,Double)] =
+    s.search.search(reader,SearchQuery("",SearchMode.Semantic,everything,100,0),Some(vector)).hits.map(hit => hit.session.id -> math.rint(hit.score*1e6)/1e6)
+
+  test("SV.R20, N4, N18: an owner's purge leaves, after one pass, no vector of the texts that only the purged session had among that owner's, and leaves the vector of a text that another session of the owner has and another owner's vector of the same text; the purge itself and the steps between erase nothing, and deletePurged and retire each do") { store { s =>
+    val one=embedded(s,"a",fresh(),0,List("a text of both sessions" -> east,"a text of the first alone" -> north))
+    val two=embedded(s,"a",fresh(),0,List("a text of both sessions" -> north,"a text of the second alone" -> up))
+    val other=embedded(s,"b",fresh(),0,List("a text of both sessions" -> up))
+    val all=List(pair("a","a text of both sessions"),pair("a","a text of the first alone"),pair("a","a text of the second alone"),pair("b","a text of both sessions"))
+    assertStored(s,"published",all*)
+    s.purge(one)
+    assertStored(s,"a purge erases nothing",all*)
+    val steps=s.maintenance
+    List(steps.pruneCandidates,steps.sweepUploads,steps.tune,steps.sweepStaged).foreach(_.unsafeRunSync())
+    assertStored(s,"no other step erases",all*)
+    steps.deletePurged.unsafeRunSync()
+    assertStored(s,"after deletePurged",pair("a","a text of both sessions"),pair("a","a text of the second alone"),pair("b","a text of both sessions"))
+    // The text that both sessions had keeps the vector that the purged one stored first (SV.R6): the second session's
+    // piece of it is ranked by that, where in a space of the form `piece` it has its own.
+    assertEquals(nearest(s,"a",east),List(two -> (if(s.form==SpaceForm.Text) 1.0 else 0.0)))
+    assertEquals(nearest(s,"b",up),List(other -> 1.0))
+    // The pass's other place: what the second purge left goes with `retire`. The other owner's vector stays.
+    s.purge(two)
+    steps.retire.unsafeRunSync()
+    assertStored(s,"after retire",pair("b","a text of both sessions"))
+    assertEquals((nearest(s,"a",east),nearest(s,"b",up)),(Nil,List(other -> 1.0)))
+    // A second pass finds nothing to erase and changes nothing.
+    pass(s)
+    assertStored(s,"after a second pass",pair("b","a text of both sessions"))
+  }}
+
+  test("N4, SV.R20: a text whose last piece is purged and which the same owner publishes again before the pass keeps its vector, and the new piece is ranked by it; purged in turn, the next pass erases it") { store { s =>
+    val first=embedded(s,"a",fresh(),0,List("a text published twice" -> east))
+    s.purge(first)
+    val again=embedded(s,"a",fresh(),0,List("a text published twice" -> north))
+    assertStored(s,"published again before the pass",pair("a","a text published twice"))
+    pass(s)
+    assertStored(s,"after the pass",pair("a","a text published twice"))
+    // The owner's earlier vector of the text ranks the new piece (SV.R6); of the form `piece` the piece's own does.
+    assertEquals((nearest(s,"a",east),nearest(s,"a",north)),if(s.form==SpaceForm.Text) (List(again -> 1.0),List(again -> 0.0)) else (List(again -> 0.0),List(again -> 1.0)))
+    s.purge(again)
+    pass(s)
+    assertStored(s,"after the second purge and a pass")
+    // The text published a third time has the vector that it is then given.
+    val third=embedded(s,"a",fresh(),0,List("a text published twice" -> up))
+    assertEquals(nearest(s,"a",up),List(third -> 1.0))
+  }}
+
+  test("SV.R17: between a purge's commit and the next pass no search of any mode and no Archive read by a reader who could read the session has a hit of it, and an exact ranking over a scope that held it neither ranks nor counts its pieces") { store { s =>
+    s.share("a","c")
+    val purged=embedded(s,"a",fresh(),0,List("a purged finding" -> east))
+    val kept=embedded(s,"a",fresh(),0,List("a kept finding" -> north))
+    s.purge(purged)
+    assertStored(s,"before the pass",pair("a","a purged finding"),pair("a","a kept finding"))
+    for(reader <- List("a","c")) {
+      for(mode <- List(SearchMode.Lexical,SearchMode.Semantic,SearchMode.Hybrid)) {
+        val found=s.search.search(reader,SearchQuery(if(mode==SearchMode.Semantic) "" else "finding",mode,everything,100,0),Option.when(mode!=SearchMode.Lexical)(east))
+        assertEquals((found.hits.map(_.session.id),found.total),(List(kept),1),s"$reader $mode")
+      }
+      val scoped=s.search.search(reader,SearchQuery("",SearchMode.Semantic,everything,100,0),SessionScope(List(purged,kept),Nil),Some(east),ReadBudget.unrestricted)
+      assertEquals((scoped.hits.map(_.session.id),scoped.total),(List(kept),1),s"$reader under a scope")
+      for(expression <- List("mode:semantic finding","finding","mode:lexical finding")) {
+        val parsed=ArchiveExpression.parse(expression)
+        val rows=s.archiveIndex.browse(reader,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,east)))
+        assertEquals(rows.rows.map(_.head.id),List(kept),s"$reader, the Archive, $expression")
+      }
+    }
+    pass(s)
+    assertStored(s,"after the pass",pair("a","a kept finding"))
+    assertEquals(nearest(s,"c",north),List(kept -> 1.0))
+  }}
+
+  test("SV.R20: a replaced generation's retirement and the removal of an abandoned staged generation leave, after the pass that makes them, no vector of the texts that only they had, and every vector that a served piece of the owner refers to") { store { s =>
+    val replacedSource=fresh()
+    val session=embedded(s,"a",replacedSource,0,List("a replaced text" -> east,"a text of both revisions" -> north))
+    // The next revision replaces the content; its publication switches, and nothing retires what it replaced.
+    val base=Fixtures.snapshot()
+    val messages=List("a text of both revisions","a new text").zipWithIndex.map((text,index) => Message(s"r$index",None,"user",text,None,index))
+    val raw=messages.map(value => Wire.encode(Message.codecJson,value).noSpaces).mkString("","\n","\n")
+    s.archive.ingest("a",base.copy(source=replacedSource,expectedRevision=1,messages=messages,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw)))
+    val replacing=claim(s,"a")
+    assert(s.archive.publish(replacing,messages.zip(List(up,east)).map((message,vector) => IndexedChunk(Fragments.split(List(message)).head.copy(sessionId=session,summary="synthetic summary"),vector))))
+    // A second owner's publication is stopped after its pieces: staged, with their vectors, and no search row.
+    val staging=s.archive.ingest("b",revision(ArchiveStateFixtures.source(),0,question))
+    val attempt=claim(s,"b")
+    s.failing(StoreFault(StoreOperation.SearchEntries(0),StorageFailureClass.DeadlineExceeded,FaultEffect.Refused,1))
+    assertEquals(try { s.archive.publishProblems(attempt,ProblemsPublication.rows(ProblemPublicationFixtures.oneProblem(attempt))); None } catch { case failed: StorageFailure => Some(failed.failureClass) },Some(StorageFailureClass.DeadlineExceeded))
+    val staged=s.staged(staging.jobId).getOrElse(fail("the stopped publication staged nothing"))
+    val ofStaged=s.textVectors.filter(_._1=="b")
+    assertEquals(ofStaged.nonEmpty,s.form==SpaceForm.Text,"the staged pieces have their vectors")
+    val ofSession=List(pair("a","a replaced text"),pair("a","a text of both revisions"),pair("a","a new text"))
+    assertStored(s,"before the pass",(ofSession++ofStaged)*)
+    // A pass while the staged generation's run may continue it: the replaced generation's text goes with `retire`, and
+    // the staged pieces' vectors stay, each named by a staged piece's reference (N13).
+    pass(s)
+    assertStored(s,"after a pass",(ofSession.tail++ofStaged)*)
+    assertEquals(s.staged(staging.jobId),Some(staged))
+    // The text of both revisions keeps the vector of the first (SV.R6).
+    assertEquals(nearest(s,"a",north).headOption,Some(session -> (if(s.form==SpaceForm.Text) 1.0 else 0.0)))
+    // The staged generation's job ends; the sweep removes the generation, and the retirement after it in the same
+    // pass erases the vectors that only its pieces referred to.
+    s.archive.fail(attempt,IndexingBudget.exceededCode)
+    pass(s)
+    assertEquals(s.staged(staging.jobId),None)
+    assertStored(s,"after the pass that removed the staged generation",ofSession.tail*)
+  }}
 }
 final class StorageMaintenanceDummyTest extends StorageMaintenanceContract(MemoryAdapter)
 final class StorageMaintenancePostgresTest extends StorageMaintenanceContract(PostgresAdapter)
+/** The same on stores whose configured embedding space is of the form `text`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26). */
+final class StorageMaintenanceDummyTextTest extends StorageMaintenanceContract(new MemoryFormAdapter(SpaceForm.Text))
+final class StorageMaintenancePostgresTextTest extends StorageMaintenanceContract(new PostgresFormAdapter(SpaceForm.Text))

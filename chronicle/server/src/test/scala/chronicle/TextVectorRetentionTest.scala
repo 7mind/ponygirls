@@ -27,7 +27,22 @@ final class TextVectorRetentionTest extends munit.FunSuite {
   }
   /** The queue of the keys to erase, in the order in which they were added: space, owner, key. */
   private def queue(f: Archive): List[(String,String,String)] = f.db.transaction(c => Sql.rows(c,"SELECT space,owner,encode(text_key,'hex') FROM ch_text_erasures ORDER BY id")(r => (r.getString(1),r.getString(2),r.getString(3))))
+  /** The rows that the queue was given while `body` ran, in the order in which they were added: space, owner, key;
+    * whatever became of them since. The pass's `retire` erases after its retirements (SV.R19) and takes off the
+    * queue what they left there, so what a retirement queued is read from a copy: a trigger of the fixture writes
+    * each row of the queue, as it is inserted and in the transaction that inserts it, into a table of the fixture. */
+  private def queuedDuring(f: Archive)(body: => Unit): List[(String,String,String)] = {
+    f.db.transaction { c =>
+      Sql.exec(c,"CREATE TABLE text_vector_test_queued(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,space text NOT NULL,owner text NOT NULL,text_key bytea NOT NULL)")
+      Sql.exec(c,"CREATE FUNCTION text_vector_test_queued() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO text_vector_test_queued(space,owner,text_key) VALUES(NEW.space,NEW.owner,NEW.text_key); RETURN NULL; END $$")
+      Sql.exec(c,"CREATE TRIGGER text_vector_test_queued AFTER INSERT ON ch_text_erasures FOR EACH ROW EXECUTE FUNCTION text_vector_test_queued()"); ()
+    }
+    try { body; f.db.transaction(c => Sql.rows(c,"SELECT space,owner,encode(text_key,'hex') FROM text_vector_test_queued ORDER BY id")(r => (r.getString(1),r.getString(2),r.getString(3)))) }
+    finally f.db.transaction { c => Sql.exec(c,"DROP TRIGGER text_vector_test_queued ON ch_text_erasures"); Sql.exec(c,"DROP FUNCTION text_vector_test_queued()"); Sql.exec(c,"DROP TABLE text_vector_test_queued"); () }
+  }
   private def vectors(f: Archive,space: StoredVector.Text): List[String] = f.db.transaction(c => Sql.rows(c,s"SELECT owner||' '||encode(text_key,'hex')||' '||embedding::text||' '||xmin::text FROM ${space.vectors} ORDER BY 1")(_.getString(1)))
+  /** The keys of the texts that have a stored vector in `space`. */
+  private def keys(f: Archive,space: StoredVector.Text): Set[String] = f.db.transaction(c => Sql.rows(c,s"SELECT encode(text_key,'hex') FROM ${space.vectors}")(_.getString(1))).toSet
   private def broken(f: Archive): List[String] = f.db.transaction(TextVectorInvariant.broken)
   private def finding(ordinal: Int): String = StoredVector.key(s"finding number $ordinal")
 
@@ -54,11 +69,13 @@ final class TextVectorRetentionTest extends munit.FunSuite {
     assertNotEquals(replacing,replaced)
     val all=(0 until 20).toList.map(ordinal => (ordinal,true,Some(finding(ordinal))))
     assertEquals((pieces(f,space,replaced),pieces(f,space,replacing),queue(f)),(all,all,Nil),"the switch changes no row of the generation that it replaces")
-    f.retire()
+    val queued=queuedDuring(f)(f.retire())
     assertEquals(pieces(f,space,replaced),(0 until 20).toList.map(ordinal => (ordinal,false,None)))
     assertEquals(pieces(f,space,replacing),all)
-    assertEquals(queue(f).sorted,(0 until 20).toList.map(ordinal => (space.space,"a",finding(ordinal))).sorted)
-    assertEquals(vectors(f,space),stored)
+    assertEquals(queued.sorted,(0 until 20).toList.map(ordinal => (space.space,"a",finding(ordinal))).sorted)
+    // SV.R19: the pass erases after its retirements. Every key that they queued is one of the replacing generation's
+    // references: the rows are taken off the queue, and no vector row is touched.
+    assertEquals((queue(f),vectors(f,space)),(Nil,stored))
     assertEquals((f.queued,broken(f)),(f.nothingQueued,Nil))
   }}
 
@@ -76,10 +93,15 @@ final class TextVectorRetentionTest extends munit.FunSuite {
     assertEquals((f.queued,broken(f)),(f.nothingQueued,Nil))
     // E2.R18: the published version holds the parent's other pieces through its lineage's segments.
     f.db.transaction { c => Sql.exec(c,"INSERT INTO ch_generation_retirements(generation,payload) VALUES(?,false)",root); () }
-    val queued=queue(f)
-    f.retire()
-    assertEquals((pieces(f,space,root),queue(f)),(parent,queued))
+    val stored=keys(f,space)
+    // The retirement's unit deletes no reference and so queues nothing. SV.R19: the pass then decides the keys that
+    // the worker's retirement left queued: a vector stays where a reference names it and goes where none does, and
+    // the queue's rows are taken off.
+    assertEquals((queuedDuring(f)(f.retire()),pieces(f,space,root)),(Nil,parent))
     assertEquals(f.warnings,List(leftQueued(root,held.size)))
+    val referred=f.db.transaction(c => Sql.rows(c,s"SELECT DISTINCT encode(text_key,'hex') FROM ${space.pieces}")(_.getString(1))).toSet
+    assert(referred.nonEmpty && referred.subsetOf(stored),s"${referred.size} keys are referred to, of ${stored.size} stored before the pass")
+    assertEquals((queue(f),keys(f,space)),(Nil,referred))
     assertEquals(broken(f),Nil)
   }}
 
@@ -97,17 +119,20 @@ final class TextVectorRetentionTest extends munit.FunSuite {
       assertNotEquals(replacing,replaced)
       def rows(generation: UUID): (Int,Int) = g.db.transaction(c => Sql.one(c,"SELECT count(*) FILTER (WHERE ch.embedding IS NOT NULL),count(*) FILTER (WHERE EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)) FROM ch_chunks ch WHERE ch.generation=?",generation)(r => (r.getInt(1),r.getInt(2))).get)
       def references(config: Config,generation: UUID): List[Option[String]] = pieces(g,space(store,config),generation).map(_._3)
-      g.retire()
+      val queued=queuedDuring(g)(g.retire())
       assertEquals(g.queued,g.nothingQueued)
       earlier match {
         case SpaceForm.Text =>
           // The replaced generation's references went, with their keys queued under its own space; the replacing one's vectors are in its rows.
           assertEquals((rows(replaced),references(store.config,replaced).flatten),((0,0),Nil))
-          assertEquals(queue(g).map(row => (row._1,row._2)).distinct,List((space(store,store.config).space,"a")))
+          assertEquals((queued.size,queued.map(row => (row._1,row._2)).distinct),(20,List((space(store,store.config).space,"a"))))
           assertEquals(rows(replacing),(20,20))
+          // SV.R19: the pass of a process whose configured space is of the form piece erases the vectors of the
+          // space that the queue names, by that space's form: no reference of it is left, and its vectors go.
+          assertEquals((queue(g),keys(g,space(store,store.config))),(Nil,Set.empty[String]))
         case SpaceForm.Piece =>
           // The replaced generation's vectors were cleared in its rows; the replacing one's are its references.
-          assertEquals((rows(replaced),queue(g)),((0,0),Nil))
+          assertEquals((rows(replaced),queued,queue(g)),((0,0),Nil,Nil))
           assertEquals((rows(replacing),references(next,replacing).flatten.size),((0,20),20))
       }
       assertEquals((g.broken,broken(g)),(Nil,Nil))
@@ -151,11 +176,13 @@ final class TextVectorRetentionTest extends munit.FunSuite {
     assertEquals(f.queued._1,List((replaced,true)),"the rebuild queued the retirement of the replaced generation's rows")
     assertEquals((pieces(f,space,replaced),pieces(f,space,rebuilt),queue(f)),(all,all,Nil),"the switch deletes nothing")
     // The maintenance's retirement runs the unit that deletes the chunks (PassageStorage.retireStep, payload).
-    f.retire()
+    val queued=queuedDuring(f)(f.retire())
     assertEquals((f.chunks(replaced),pieces(f,space,rebuilt)),(Nil,all))
     assertEquals(f.db.transaction(c => Sql.one(c,s"SELECT count(*) FROM ${space.pieces}")(_.getInt(1))),Some(6),"the references of the deleted chunks went with them")
-    assertEquals(queue(f).sorted,(0 until 6).toList.map(ordinal => (space.space,"a",finding(ordinal))).sorted)
-    assertEquals(vectors(f,space),stored)
+    assertEquals(queued.sorted,(0 until 6).toList.map(ordinal => (space.space,"a",finding(ordinal))).sorted)
+    // SV.R19: the pass erases after its retirements; the rebuilt generation refers to every key, so the queue's rows
+    // are taken off and no vector row is touched.
+    assertEquals((queue(f),vectors(f,space)),(Nil,stored))
     assertEquals((f.queued,broken(f)),(f.nothingQueued,Nil))
   }}
 
