@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import unittest
 from unittest import mock
@@ -19,6 +20,11 @@ import student_deliver
 import student_judge
 import student_rule
 import test_final_prepare
+
+try:
+    import final_writers
+except ImportError:  # The code before a store's answers were bound to their writers: the cases of Bound fail on it, each for its reason.
+    final_writers = None
 
 PROMPT = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
 COMMIT = "c0ffee0000000000000000000000000000000000"
@@ -161,12 +167,34 @@ class Laid(test_final_prepare.Fabricated):
                 os.makedirs(os.path.join(view, "runs", run))
                 for name in student_judge.SHARED:
                     os.symlink(os.path.join(self.student, "runs", run, name), os.path.join(view, "runs", run, name))
-            store.write_lines(os.path.join(view, "judge", "grades.jsonl"), [{"prompt": PROMPT, "query_id": query, "piece_id": piece_id, "grade": grade, "answer": "made up"}
-                                                                       for (query, piece_id), grade in sorted(grades.items())])
+            # The store as two gradings appended it: the whole run's pooled pairs, then those the reserved run adds.
+            store.write_lines(os.path.join(view, "judge", "grades.jsonl"), [{"prompt": PROMPT, "query_id": query, "piece_id": piece_id, "grade": grades[(query, piece_id)], "answer": "made up"}
+                                                                       for query, piece_id in sorted(whole) + sorted(later)])
             record = {"slices": "R,T,H", "prompt": PROMPT, "model": self.identities[role], "options": self.options[role], "answers_without_grade": 0}
             store.write_lines(os.path.join(view, "judge", "runs.jsonl"), [dict(record, run="final", pairs_already_graded=0, pairs_sent=len(whole)),
                                                                      dict(record, run="final-reserved", pairs_already_graded=len(whole), pairs_sent=len(later))])
         self.view = self.views[FIRST]
+        self.first_answers = (len(whole), len(later))
+        for role in self.views:
+            self.bind(role)
+
+    def bind(self, role):
+        """Writes the final run's record of what its jobs appended to a judge's store, for the store as it is: the
+        whole run's grading, the reserved run's, and behind them the answers of asking again."""
+        if final_writers is None:
+            return
+        path = final_writers.record_path(self.student, self.keys[role])
+        if os.path.exists(path):
+            os.remove(path)
+        with open(final_writers.store_path(self.views[role]), "rb") as handle:
+            lines = handle.read().splitlines(keepends=True)
+        start = 0
+        for run, kind, count in (("final", final_writers.GRADING, self.first_answers[0]), ("final-reserved", final_writers.GRADING, self.first_answers[1]),
+                                 ("final", final_writers.AGAIN, len(lines) - sum(self.first_answers))):
+            data, lines = b"".join(lines[:count]), lines[count:]
+            more = {"requests": [[line["query_id"], line["piece_id"], line["attempt"]] for line in map(json.loads, data.splitlines())]} if kind == final_writers.AGAIN else {"parts": []}
+            final_writers.write_record(self.student, self.views[role], self.judge_dirs[role], run, kind, start, data, more)
+            start += len(data)
 
     def without_a_grade(self, role, pairs):
         """The store of a judge with these pooled pairs without a grade after their further requests, and the
@@ -176,6 +204,7 @@ class Laid(test_final_prepare.Fabricated):
         store.write_lines(path, [dict(line, grade=None) if (line["query_id"], line["piece_id"]) in pairs else line for line in store.read_lines(path)] + further)
         store.append_line(os.path.join(self.views[role], "judge", "runs.jsonl"), {"run": "final", "slices": "R,T,H", "prompt": PROMPT, "model": self.identities[role],
                                                                                  "options": self.options[role], "asked_again": True, "requests": len(further)})
+        self.bind(role)
 
     def result_path(self):
         return os.path.join(self.student, "final", "final.json")
@@ -414,8 +443,10 @@ class Scoring(Laid):
         grades = os.path.join(self.view, "judge", "grades.jsonl")
         lines = store.read_lines(grades)
         store.write_lines(grades, lines[:-1] + [dict(lines[-1], grade=(lines[-1]["grade"] + 1) % 4)])
+        self.bind(FIRST)
         self.assertIn("judge/grades.jsonl", self.refused(self.score))
         store.write_lines(grades, lines)
+        self.bind(FIRST)
         self.assertEqual(sorted(self.score()["verdict"]), ["128", "256"])
 
     def test_a_pair_that_can_still_be_asked_is_refused_before_the_scoring_begins(self):
@@ -423,10 +454,12 @@ class Scoring(Laid):
             grades = os.path.join(self.views[role], "judge", "grades.jsonl")
             lines = store.read_lines(grades)
             store.write_lines(grades, lines[:-1] + [dict(lines[-1], grade=None)])
+            self.bind(role)
             message = self.refused(self.score)
             self.assertIn("can still be asked", message)
             self.assertIn(self.keys[role], message)
             store.write_lines(grades, lines)
+            self.bind(role)
         self.assertFalse(os.path.exists(os.path.join(self.student, "final", "final.started.json")))
 
     def test_a_pair_without_a_grade_is_read_under_each_grade_by_its_judge_alone_and_too_many_withhold_that_judge(self):
@@ -552,6 +585,129 @@ class Accounted(Laid):
         store.write_lines(self.log(BESIDE), records + [dict(records[0], asked_again=True, requests=3)])
         store.write_lines(grades, lines + [dict(lines[0], attempt=number) for number in (2, 3, 4)])
         self.not_admitted(BESIDE, "a pooled pair has 4 answers, more than its first and 2 further ones")
+
+
+class Bound(Laid):
+    """A store's answers are bound to the writer that appended them (the reviewer's check of the final test's code,
+    finding 4). The store's log counts answers; the final run's own record says which bytes each of its jobs
+    appended under which judge, and the scoring admits a store only by it."""
+
+    def setUp(self):
+        super().setUp()
+        self.manifest()
+        self.rank_and_judge()
+
+    def grades(self, role):
+        return os.path.join(self.views[role], "judge", "grades.jsonl")
+
+    def not_bound(self, role, what):
+        message = self.refused(self.score)
+        self.assertIn("%s (%s): %s" % (role, self.keys[role], what), message)
+        self.assertIn("its store is not admitted", message)
+        self.assertFalse(os.path.exists(self.result_path()) or os.path.exists(os.path.join(self.student, "final", "final.started.json")))
+
+    def test_one_judge_s_answers_in_another_judge_s_store_are_refused(self):
+        # The review's case: the grades file of the judge of another family replaced by the first judge's file of
+        # the same pairs and the same count; its options, its identity and its log stay as they were.
+        self.assertEqual([(line["query_id"], line["piece_id"]) for line in store.read_lines(self.grades(FIRST))], [(line["query_id"], line["piece_id"]) for line in store.read_lines(self.grades(OTHER))])
+        self.assertNotEqual(store.read_lines(self.grades(FIRST)), store.read_lines(self.grades(OTHER)))
+        shutil.copyfile(self.grades(FIRST), self.grades(OTHER))
+        self.not_bound(OTHER, "the bytes 0 to")
+
+    def test_a_further_answer_in_the_place_of_a_grade_is_refused(self):
+        # A pair that has a grade is "asked again": a further answer behind its grade, which readers take; the
+        # store's log counts one request, and the final run's record holds the appended bytes.
+        first = store.read_lines(self.grades(OTHER))[0]
+        store.append_line(self.grades(OTHER), dict(first, grade=(first["grade"] + 1) % 4, attempt=2))
+        store.append_line(os.path.join(self.views[OTHER], "judge", "runs.jsonl"), {"run": "final", "slices": "R,T,H", "prompt": PROMPT, "model": self.identities[OTHER],
+                                                                                 "options": self.options[OTHER], "asked_again": True, "requests": 1})
+        self.bind(OTHER)
+        self.not_bound(OTHER, "1 pooled pairs were asked again though an earlier answer of theirs had a grade")
+
+    def test_an_answer_that_no_recorded_job_appended_is_refused(self):
+        # A pair's first answer holds no grade, as a grading left it; a further answer with a grade stands behind
+        # it and the store's log counts one request, but no job of the final run recorded that it appended it.
+        lines = store.read_lines(self.grades(OTHER))
+        store.write_lines(self.grades(OTHER), [dict(lines[0], grade=None)] + lines[1:])
+        self.bind(OTHER)
+        store.append_line(self.grades(OTHER), dict(lines[0], grade=2, attempt=2))
+        store.append_line(os.path.join(self.views[OTHER], "judge", "runs.jsonl"), {"run": "final", "slices": "R,T,H", "prompt": PROMPT, "model": self.identities[OTHER],
+                                                                                 "options": self.options[OTHER], "asked_again": True, "requests": 1})
+        self.not_bound(OTHER, "1 answers of pooled pairs were appended by no recorded job of the final run")
+
+
+class StubJudge:
+    """In a judge model's place: a grade that is a function of the message, and none for the first message of a
+    batch at the first asking."""
+
+    version = "stub"
+    asked = 0
+
+    def __init__(self, model_dir, options):
+        pass
+
+    def answers(self, messages, sampling):
+        StubJudge.asked += 1
+        return ["no grade here" if StubJudge.asked == 1 and place == 0 else "GRADE: %d" % (len(json.dumps(message)) % 4) for place, message in enumerate(messages)]
+
+
+@unittest.skipIf(final_writers is None, "the writers of the final run's stores are not there")
+class Writers(Laid):
+    """The final run's writers (final_writers.py) around unit J2's tools as they are, with a stub in the model's
+    place: a grading in two parts, their merge, a re-asking; the final run's record of each; the admission."""
+
+    def setUp(self):
+        super().setUp()
+        self.manifest()
+        self.rank_and_judge()
+        # The store of the judge beside as it was before the reserved run was graded, and no record of that.
+        self.view = self.views[BESIDE]
+        with open(final_writers.store_path(self.view), "rb") as handle:
+            lines = handle.read().splitlines(keepends=True)
+        with open(final_writers.store_path(self.view), "wb") as handle:
+            handle.write(b"".join(lines[:self.first_answers[0]]))
+        log = os.path.join(self.view, "judge", "runs.jsonl")
+        store.write_lines(log, store.read_lines(log)[:1])
+        self.later, self.first_answers = self.first_answers[1], (self.first_answers[0], 0)
+        self.bind(BESIDE)
+        record = final_writers.record_path(self.student, self.keys[BESIDE])
+        store.write_lines(record, store.read_lines(record)[:1])
+        self.options_file = os.path.join(final_prepare.SCRIPTS_DIRECTORY, [options for role, _, _, options in final_prepare.JUDGES if role == BESIDE][0])
+        self.parts = [os.path.join(self.view, "judge", "parts", "final-reserved.%d-of-2.jsonl" % part) for part in (1, 2)]
+        StubJudge.asked = 0
+
+    def of_the_judge(self, **more):
+        return argparse.Namespace(student_dir=self.student, model_dir=self.judge_dirs[BESIDE], run="final-reserved", slices="R,T,H", **more)
+
+    def graded_in_two_parts(self):
+        with mock.patch.object(local_llm, "LocalModel", StubJudge), contextlib.redirect_stdout(io.StringIO()):
+            for part in (1, 2):
+                final_writers.grade(self.of_the_judge(options=self.options_file, part=part, of=2, out=self.parts[part - 1]))
+
+    def test_a_grading_its_merge_and_a_re_asking_are_recorded_and_the_store_is_admitted(self):
+        self.graded_in_two_parts()
+        with mock.patch.object(local_llm, "LocalModel", StubJudge), contextlib.redirect_stdout(io.StringIO()):
+            final_writers.merge(self.of_the_judge(parts=",".join(self.parts)))
+            final_writers.again(self.of_the_judge())
+        records = store.read_lines(final_writers.record_path(self.student, self.keys[BESIDE]))
+        self.assertEqual([(record["run"], record["kind"], record["lines"]) for record in records], [("final", "grading", self.first_answers[0]), ("final-reserved", "grading", self.later),
+                                                                                                  ("final-reserved", "again", 1)])
+        self.assertEqual([record["start"] for record in records[1:]], [record["end"] for record in records[:-1]])
+        self.assertEqual(len(records[2]["requests"]), 1)
+        self.assertEqual(records[2]["requests"][0][2], 2)
+        judges = {judge["role"]: judge for judge in self.stored_manifest()["judges"]}
+        self.assertEqual(student_rule.bound(self.student, self.view, judges[BESIDE], ("final", "final-reserved")),
+                         {"records_of_the_final_run_s_jobs": 3, "answers_of_pooled_pairs_bound_to_them": sum(self.first_answers) + self.later + 1})
+        self.assertEqual(sorted(self.score()["verdict"]), ["128", "256"])
+
+    def test_a_part_that_is_not_the_file_its_grading_wrote_is_not_merged(self):
+        self.graded_in_two_parts()
+        lines = store.read_lines(self.parts[1])
+        store.write_lines(self.parts[1], [dict(lines[0], grade=(lines[0]["grade"] + 1) % 4)] + lines[1:])
+        size = os.path.getsize(final_writers.store_path(self.view))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIn("is not the part 2 of 2 that this judge's grading of run final-reserved wrote", self.refused(final_writers.merge, self.of_the_judge(parts=",".join(self.parts))))
+        self.assertEqual(os.path.getsize(final_writers.store_path(self.view)), size)
 
 
 class Rehearsal(Laid):

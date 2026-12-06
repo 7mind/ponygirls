@@ -56,6 +56,7 @@ Standard output holds aggregates only.
 """
 
 import argparse
+import hashlib
 import itertools
 import json
 import multiprocessing
@@ -614,7 +615,8 @@ def final_figures(job):
 
 def what_is_read(student, views, runs):
     """What a scoring reads beside the manifest's members, by SHA-256: every ranking file and every pool of both
-    runs, and each judge's store with its log. `views`: {key: the judge's view}."""
+    runs, and each judge's store with its log and with the final run's record of what its jobs appended to it.
+    `views`: {key: the judge's view}."""
     out = {}
     for run in runs:
         for name in GRADED + ("S",):
@@ -626,11 +628,12 @@ def what_is_read(student, views, runs):
             if not os.path.isfile(path):
                 raise SystemExit("refused: %s is not there" % path)
             out["%s/pool/%s.jsonl" % (run, name)] = student_deliver.sha256_of(path)
+    import final_writers
     for key, view in sorted(views.items()):
-        for name in ("grades.jsonl", "runs.jsonl"):
-            path = os.path.join(view, "judge", name)
+        for name, path in [("judges/%s/judge/%s" % (key, name), os.path.join(view, "judge", name)) for name in ("grades.jsonl", "runs.jsonl")] + [
+                ("final/appended/%s.jsonl" % key, final_writers.record_path(student, key))]:
             if os.path.isfile(path):
-                out["judges/%s/judge/%s" % (key, name)] = student_deliver.sha256_of(path)
+                out[name] = student_deliver.sha256_of(path)
     return out
 
 
@@ -705,11 +708,66 @@ def accounted(view, judge, runs):
     return {"pooled_pairs": len(union), "gradings": gradings, "pairs_sent": pairs_sent, "records_of_asking_again": len(again), "further_answers": further}
 
 
+def bound(student, view, judge, runs):
+    """Admits a judge's store only if its answers of pooled pairs are those that the final run's own jobs appended
+    to it under this judge (final_writers.py: each merge of a grading and each re-asking records the bytes it
+    appended to the store's file, their place and their SHA-256, with the judge's model and loading options). The
+    store's log counts answers and does not say which they are: another judge's answers to the same pairs pass
+    every count. Refused, with the judge and the count, unless
+
+    - every record of the final run for this store names this judge, its model and its checked-in options;
+    - the bytes each record names are in the store's file, at that place, with that SHA-256;
+    - every answer of a pooled pair lies in such bytes: the pair's first in those of a grading, each further one in
+      those of a re-asking that names the pair and the number of the request;
+    - every answer before a pair's last holds no grade: a pair with a grade is never asked again.
+
+    Returns the counts."""
+    import final_writers
+
+    def refuse(what):
+        raise SystemExit("refused: %s (%s): %s; its store is not admitted" % (judge["role"], judge["key"], what))
+    prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
+    union = set().union(*(set(student_regrade.pooled(os.path.join(view, "runs", run), GRADED)) for run in runs))
+    records = store.required_lines(final_writers.record_path(student, judge["key"]))
+    other = sum(1 for record in records if (record["judge"], record["model"], record["options"]) != (judge["key"], judge["identity"], judge["options"]))
+    if other:
+        refuse("%d records of the final run's jobs for this store are of another judge, model or loading options" % other)
+    with open(final_writers.store_path(view), "rb") as handle:
+        data = handle.read()
+    end = 0
+    for record in records:
+        if not end <= record["start"] <= record["end"] <= len(data) or hashlib.sha256(data[record["start"]:record["end"]]).hexdigest() != record["sha256"]:
+            refuse("the bytes %d to %d of its store are not those that the final run's record of a %s of run %s says it appended" % (record["start"], record["end"], record["kind"], record["run"]))
+        end = record["end"]
+    answers, place, unrecorded, offset = {}, 0, 0, 0
+    for raw in data.splitlines(keepends=True):
+        line = json.loads(raw)
+        key = (line["query_id"], line["piece_id"])
+        if line["prompt"] == prompt and key in union:
+            while place < len(records) and records[place]["end"] <= offset:
+                place += 1
+            record = records[place] if place < len(records) and records[place]["start"] <= offset else None
+            unrecorded += record is None
+            answers.setdefault(key, []).append((line, record))
+        offset += len(raw)
+    if unrecorded:
+        refuse("%d answers of pooled pairs were appended by no recorded job of the final run" % unrecorded)
+    misplaced = sum(1 for key, each in answers.items() if each[0][1]["kind"] != final_writers.GRADING
+                    or any(record["kind"] != final_writers.AGAIN or [key[0], key[1], line.get("attempt")] not in record["requests"] for line, record in each[1:]))
+    if misplaced:
+        refuse("%d pooled pairs have a first answer that is of no recorded grading, or a further one that is of no recorded request" % misplaced)
+    replaced = sum(1 for each in answers.values() if any(line["grade"] is not None for line, _ in each[:-1]))
+    if replaced:
+        refuse("%d pooled pairs were asked again though an earlier answer of theirs had a grade" % replaced)
+    return {"records_of_the_final_run_s_jobs": len(records), "answers_of_pooled_pairs_bound_to_them": sum(len(each) for each in answers.values())}
+
+
 def admitted_view(student, setting, manifest, judge, runs):
     """A judge's view for the final reading, after the checks that it is that judge's and of these runs: its model
     is the manifest's; it was given the manifest's loading options; its store was made on the manifest's exports
     of the corpora; its runs are the unit's; and, where the setting says so (always in the final test), its log
-    accounts for every answer of a pooled pair. Returns (the view, what the log accounts for or None)."""
+    accounts for every answer of a pooled pair (accounted) and those answers are the bytes that the final run's
+    own jobs appended under this judge (bound). Returns (the view, what the log accounts for or None)."""
     who = "%s (%s)" % (judge["role"], judge["key"])
     view = judge_view(student, judge["key"])
     if store.required_json(os.path.join(view, "identity.json")) != judge["identity"]:
@@ -722,7 +780,7 @@ def admitted_view(student, setting, manifest, judge, runs):
         for name in student_judge.SHARED:
             if os.path.realpath(os.path.join(view, "runs", run, name)) != os.path.realpath(os.path.join(student, "runs", run, name)):
                 raise SystemExit("refused: the view of %s of run %s is not of the unit's run (%s)" % (who, run, name))
-    return view, accounted(view, judge, runs) if setting.accounted else None
+    return view, dict(accounted(view, judge, runs), **bound(student, view, judge, runs)) if setting.accounted else None
 
 
 def rule_outcome(figures):
@@ -756,7 +814,8 @@ def final_reading(setting, student_dir):
     nothing else for what to score: every member is computed again (final_prepare.verified_manifest); each slice
     of each run must hold a ranking of exactly the manifest's lists; the chosen model's vectors must say that they
     are of the delivered directory; each of the manifest's three judges must have its view, of its model, with
-    its checked-in loading options, of these runs, and a store that its own log accounts for (accounted); a judge
+    its checked-in loading options, of these runs, and a store that its own log accounts for (accounted) and whose
+    answers are those the final run's own jobs appended under that judge (bound); a judge
     with a pooled pair that has no answer, or one that can still be asked again, is a part that is missing, and
     a refusal. It scores the manifest's arms by each judge's grades, by one code (the reading under each grade a
     pair without one could have, for each judge by itself: no judge's grade fills another's pair). A judge with
