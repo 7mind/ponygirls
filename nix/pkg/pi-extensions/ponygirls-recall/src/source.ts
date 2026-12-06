@@ -73,8 +73,8 @@ export interface RecallSource {
   readonly place: 'local' | 'remote';
   /** The tools its calls name. All of them must be registered and callable for the source to be asked. */
   readonly tools: readonly string[];
-  /** Why its extension withdraws those tools, as that extension documents it. */
-  readonly withdrawn: string;
+  /** When its extension offers those tools and when it withdraws them, as that extension documents it. */
+  readonly offered: string;
   readonly abilities: SourceAbilities;
   /** The source's own name of the mode it searches in when the caller chose none. */
   readonly ownMode: string;

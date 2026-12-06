@@ -40,7 +40,7 @@ the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1
 
 1. **Which sources are there is read at each call** from `pi.getAllTools()` and `pi.getActiveTools()`. A source
    whose tool is not registered is *not installed*. One whose tool is registered with exposure `hidden` is
-   *unavailable*, with the reason its extension documents for withdrawing the tool. One whose tool pi lets no
+   *unavailable*, with what its extension documents about when it offers the tool. One whose tool pi lets no
    tool call (a `direct` tool that is not active, as after `--tools` without it; a `model-only` tool) is
    *unavailable* too.
 2. **A mode or a date that was chosen is never dropped.** A source that does not have the chosen mode, cannot
@@ -121,7 +121,7 @@ extension of a source is changed. The contract:
 | Member | What it says |
 |---|---|
 | `id`, `title`, `holds`, `place` | who it is; what it holds, for the tool's description; `local` or `remote`, which decides its bound |
-| `tools`, `withdrawn` | the tools its calls name, from which the core reads whether it is installed and available; why its extension withdraws them |
+| `tools`, `offered` | the tools its calls name, from which the core reads whether it is installed and available; when its extension offers them, as that extension documents it |
 | `abilities`, `ownMode` | what it can apply: for each mode of `recall` its own name of that mode or null, whether it knows a project, whether it applies dates, the longest query; and its own mode for a query without one |
 | `plan(query)` | how a query becomes a call of its tool, with what that call searches; or the reason this query cannot be put to it |
 | `read(outcome, query)` | how the outcome of that call becomes hits (each with what it is, an excerpt and its read call), how many match and whether the source searched everything; or a failure; or `unreadable` |
@@ -144,7 +144,7 @@ query length that it did not declare, so an adapter's `plan` sees only queries t
 | Dates | cannot apply | cannot apply |
 | Query | no bound | at most 128 UTF-16 units |
 | Hits a call | `limit` | `limit`, at most the 8 of the tool's page |
-| Unavailable when | the Historian is off for the session and the project's journal has no episode | the archive is off for the session and the branch has no archives |
+| Its tool is offered | while the Historian is on for the session or the project's journal has an episode | while the archive is on for the session or the branch has archives |
 | A hit is read with | `read` with the hit's `episodeId`, its `revision` and, for a claim, `offset` = `readOffset` | `read` with the hit's `entryId`, `sha256` and `offset` = `readOffset` |
 
 Each adapter reads the text of its tool's answer and checks its form; an answer in another form, or in another

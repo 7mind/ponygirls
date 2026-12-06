@@ -71,14 +71,15 @@ export function beginning(text: string, most: number): string {
 type Unasked = { readonly kind: 'unasked' } & UnaskedOutcome;
 type Planned = { readonly kind: 'planned'; readonly query: SourceQuery; readonly modeChosen: boolean; readonly tool: string; readonly args: ToolArguments; readonly searched: string };
 
-/** Whether a source's tools are there, from what the session has registered now. */
-function presence(source: RecallSource, host: ToolHost): Unasked | null {
-  const registered = host.registered();
-  const active = new Set(host.active());
+/** The session's tools as they are when a call begins. */
+interface ToolsNow { readonly registered: ReturnType<ToolHost['registered']>; readonly active: ReadonlySet<string> }
+
+/** Why a source's tools cannot be called now, or null where they can. */
+function presence(source: RecallSource, { registered, active }: ToolsNow): Unasked | null {
   for (const tool of source.tools) {
     const found = registered.find(({ name }) => name === tool);
     if (found === undefined) return { kind: 'unasked', status: 'not-installed', reason: `its tool ${tool} is not registered in this session` };
-    if (found.exposure === 'hidden') return { kind: 'unasked', status: 'unavailable', reason: `its tool ${tool} is withdrawn: ${source.withdrawn}` };
+    if (found.exposure === 'hidden') return { kind: 'unasked', status: 'unavailable', reason: `its tool ${tool} is withdrawn: ${source.offered}` };
     // Pi lets a tool call a direct tool only while it is active, and a model-only tool never.
     if (found.exposure === 'model-only') return { kind: 'unasked', status: 'unavailable', reason: `its tool ${tool} is declared to the model only, so no tool can call it` };
     if (found.exposure === 'direct' && !active.has(tool)) {
@@ -89,8 +90,8 @@ function presence(source: RecallSource, host: ToolHost): Unasked | null {
 }
 
 /** What is asked of one source, or why nothing is: a mode or a date that was chosen is applied or the source is not asked. */
-function planFor(source: RecallSource, query: RecallQuery, host: ToolHost): Unasked | Planned {
-  const absent = presence(source, host);
+function planFor(source: RecallSource, query: RecallQuery, tools: ToolsNow): Unasked | Planned {
+  const absent = presence(source, tools);
   if (absent !== null) return absent;
   const unasked = (reason: string): Unasked => ({ kind: 'unasked', status: 'not-applicable', reason });
   const { abilities } = source;
@@ -153,7 +154,8 @@ export async function recall(sources: readonly RecallSource[], query: RecallQuer
   if (signal.aborted) throw new Error(CANCELLED);
   const chosen = query.sources;
   const named = chosen === null ? sources : sources.filter(source => chosen.includes(source.id));
-  const plans = named.map(source => ({ source, plan: planFor(source, query, host) }));
+  const tools: ToolsNow = { registered: host.registered(), active: new Set(host.active()) };
+  const plans = named.map(source => ({ source, plan: planFor(source, query, tools) }));
   // Aborted with the reason that the sources still out are given up for: the call's own bound, or the caller's signal.
   const ended = new AbortController();
   const cancelBound = timers.after(bounds.callMs, () => ended.abort(`no answer within the ${bounds.callMs} ms of the whole call`));

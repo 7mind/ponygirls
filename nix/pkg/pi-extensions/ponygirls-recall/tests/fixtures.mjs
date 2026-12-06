@@ -87,7 +87,7 @@ const ALL_MODES = { lexical: 'own-lexical', semantic: 'own-semantic', hybrid: 'o
 export function scriptedSource(id, overrides = {}) {
   const tool = `${id}_tool`;
   return {
-    id, title: `Title of ${id}`, holds: `what ${id} holds`, place: 'local', tools: [tool], withdrawn: `${id} is switched off`,
+    id, title: `Title of ${id}`, holds: `what ${id} holds`, place: 'local', tools: [tool], offered: `${id} offers it while it is switched on`,
     abilities: { modes: ALL_MODES, project: true, dates: true, longestQuery: null }, ownMode: 'own-default',
     plan: query => ({ kind: 'call', call: { tool, args: { ...query } }, searched: `everything of ${id} (${query.scope})` }),
     read(outcome) {
@@ -136,9 +136,9 @@ export const EXTENSION_NAMES = ['ponygirls-historian', 'ponygirls-context-archiv
  * them, and a model that answers with the replies a test queued. `prepare(agentDir, cwd)` runs before the session
  * exists; `history(manager)` fills the session before pi opens it. `seen` lists every tool call that the `tool_call`
  * handler of another extension saw: its tool, its id, its parent's id and its input; `onToolCall` is what that
- * handler answers.
+ * handler answers. `beside` are further extensions, as factories.
  */
-export async function realSession(t, { prepare = () => null, history = () => null, extensions = EXTENSION_NAMES, onToolCall = () => undefined }) {
+export async function realSession(t, { prepare = () => null, history = () => null, extensions = EXTENSION_NAMES, onToolCall = () => undefined, beside = [] }) {
   const directory = scratch(t, 'session');
   const agentDir = join(directory, 'agent'), cwd = join(directory, 'project');
   mkdirSync(agentDir); mkdirSync(cwd);
@@ -151,7 +151,7 @@ export async function realSession(t, { prepare = () => null, history = () => nul
     extensionFactories: [pi => pi.on('tool_call', event => {
       seen.push({ tool: event.toolName, id: event.toolCallId, parent: event.parentToolCallId, input: structuredClone(event.input) });
       return onToolCall(event);
-    })],
+    }), ...beside],
     noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
   await loader.reload(); assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await sdk.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
