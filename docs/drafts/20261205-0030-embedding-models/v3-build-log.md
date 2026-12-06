@@ -875,6 +875,40 @@ page), `chronicle-models-dark-1440.png`, `chronicle-models-change-1440.png` (the
 (the tab bar). The run's audit of the page found no text below 11 px, no contrast failure and no small target at
 the three sizes, and the document as wide as the window (1440 and 390).
 
+**Two more captures, at the coordinator's word** (18:08 UTC, after the look at the six,
+`E2/coordinator-shots.md`): `chronicle-models-hold-change-1440.png` (a hold and a change in one answer: the state of
+the eighth case) and `chronicle-models-none-390.png` (a server without the view at 390 px). All eight were captured
+again in one run at 18:08 UTC (`E2/s7-capture-2.log`); the six of 16:22 are byte for byte the files of that run
+(`cmp`), so the page did not change between the two and they were left as they were; `shots/index.md` names the
+eight. Two scenes were added to `W/ui-capture/scenes-activity.mjs` for them, in the scenario
+`activity-models-states`.
+
+**Seen at 390 px and not changed: the live table.** Under "Right now" the sub-line beside the button "About usage
+measurements" stands in nine lines, and the table's eight number columns are narrower than their content. The
+capture measures it in both forms of the section (`liveTableMeasures` of the scenes; the dumps are
+`shots/inventory/activity-models-live-table-390.json` and `…-none-live-table-390.json`), and **every number is the
+same under the view and without it**: the heading row 366 px wide and not wrapping (`flex-wrap: nowrap`), its text
+125 px beside a button of 225 px, the sub-line in 9 lines; the table of fixed layout, 364 px in a card of 364 px,
+its first column 95 px and each of the eight number columns 34 px against contents of 53 to 106 px, 29 of its 45
+cells with content wider than their box. The section without the view is `main`'s markup (`section.page.page-narrow`
+with the stack, `page-head` and `usage-table`; `git diff da99d6cab` of `Activity.tsx` and `ModelUsage.tsx`), so
+this is how the table read at that width before the unit: the heading row "Right now" did not make it worse. The
+layout was not changed; it is an observation for the owner.
+
+**The capture's count of page errors.** A capture run reports console errors of the page. Two requests answer 404
+in these scenes (found by printing the address of each such error once, `E2/s7-capture-diagnostic.log`; the
+change of `ui-capture/lib.mjs` for it was taken back): `GET /api/account/v1/profile` in every scene, which the
+capture's scripted server does not answer (before this unit too), and the page's one question
+`GET /api/models/v1` in every scene whose server has no view, which is the fixture's default: one more console
+error a scene than before the unit, in every existing capture scene.
+
+**An existing capture scenario that fails, not of this unit.** `activity-states` ends at its eighth step, after
+seven captures: it waits 20 s for the button "Updated jobs · show latest" after changing a job's `lastTimestamp`.
+It fails the same way on a copy of the tree at `da99d6cab` (`E2/s7-capture-base-da99d6cab.log`). So the scenario's
+last steps do not run, and the step of them that W12 changed (the tab is "Models", the region "Model usage") was
+not exercised by a capture; the same two lines run in the scene of a server without the view. The capture is no
+member of a check.
+
 **Differs from the brief.** Rule 3's first clause, "the dashboard's router leaves a fragment that begins `#models`
 alone", does not apply to an embedded outlet (the coordinator's ruling (b) of 2026-12-06 on this group's question): the
 module's README has
@@ -885,8 +919,8 @@ default route; the second case of `activity-models.mjs` and a unit test hold it.
 
 ## Slice 6: the native check E (W14)
 
-**Built** (the script runs against the server on the JVM; **the native check itself has not been built**: its build
-is the coordinator's to allow).
+**Built** (the script was first run against the server on the JVM; the native check was built once, on the
+coordinator's word: "The native check" below).
 - `chronicle/scripts/models-e2e.mjs` (new): the selected executable in `serve` mode on the owned database of
   `with-service-postgres`, the built dashboard, one configured user, a declared embedding identity whose endpoint is
   a loopback stub of the script (one fixed vector for every text, the prompt tokens of its words), no annotation
@@ -941,9 +975,23 @@ bound was set 70 s later; its message still says 90 s.)
 a query and the plane's own 404, which the page's rule of "no view" rests on. `serve`, not `serve-standby` as the
 account check has: the mode a deployment's first process runs; no job exists, so the worker asks no model.
 
-**Not established by these runs.** Everything of the native executable (the check's own build). The index line is
-of an archive without a session: that the probe counts pieces of published sessions is the JVM suites'
-(`ModelMeasurementsTest`), not this check's.
+**The native check** (`nix build --no-link -L .#checks.x86_64-linux.chronicle-models-e2e`, on the coordinator's
+word of 17:57 UTC, once, in a session of its own; `E2/build-chronicle-models-e2e.log`, `E2/builds.log`): on the head
+`31a3cf20b` (the merge of group 1's corrections and slice 7's texts as far as they were; the tree clean), started
+17:57:45 UTC at a load of 25.8 with no checkout's whole lane running, **exit 0** at 18:01:04. It built the native
+server anew (`/nix/store/brcjq7bfv2qlhfz19ld4m84wnh3cg6kl-chronicle-native-development-artifact-0.1.0`) and ran the
+script against it in 35 s: 3 checks passed, 0 failed (the gate counts the script as one case). Measured by the
+check: the baseline read 0.4 s, its own search 0.2 s, 11 readings after the search (the longest 0.4 s); the search
+ended 21.7 s before a minute boundary, and the reading that listed the new point ended 2.6 s after that boundary;
+the host's 1-minute load was 75.5 while it ran. Nothing failed by a time bound, so nothing was built a second
+time. The native server's start lines are in the log as the script printed them. After that head the tree changed
+in the texts, in `W/README.md` and in `W/ui-capture/scenes-activity.mjs`, which are inputs of the dashboard's
+package and so of this check's derivation; no source of the server, of the page or of the script changed.
+
+**Not established.** The JVM runs after the merge of `f308fe531` were not repeated: the native check ran on the
+merged server. The index line is of an archive without a session: that the probe counts pieces of published
+sessions is the JVM suites' (`ModelMeasurementsTest`), not this check's. The check asks one process; two serving
+processes at once are the shared store's contract and no run of this unit.
 
 ## The merge of group 1's corrections, and the three sandboxed builds
 
@@ -973,10 +1021,6 @@ alone, ran in this build.
 
 ## Slice 7: the texts (P14, the shared module's texts for Chronicle, the plan as built)
 
-**Work in progress at this commit**: the texts below are written and read against the code; the log's lines that
-they quote are from the three runs named here; this section is to be completed (the native check's result, the
-screenshots, what is not established).
-
 **Written.**
 - `chronicle/docs/operations.md`: a new section "The Models view (migration 041)" under "Models", after the
   section of a change of the embedding model: who is answered; what is recorded and by which process; what a call
@@ -996,8 +1040,9 @@ screenshots, what is not established).
 - `chronicle/README.md`: the check among the members of the full verification; a paragraph that names the
   resource and the two texts; a sentence in "Storage on ClickHouse"; a sentence in "Shutdown policy".
 - `v3-chronicle-mounting-plan.md`: a line in its head and section 12, "As built".
-- `W/README.md` (W13) was written with slice 5; `MW/` (the word and the sentence, the README's host bullet) before
-  slice 5. Nothing of `MW/` changes here.
+- `W/README.md` (W13) was written with slice 5; here `activity-models.mjs` joins its list of the browser scripts of
+  `test:activity`. `MW/` (the word and the sentence, the README's host bullet) was changed before slice 5; nothing
+  of `MW/` changes here.
 
 **The log's lines, copied from runs.** Three runs of the server on the JVM (the assembly jar as built before the
 merge: the server of `da99d6cab`) against an owned PostgreSQL, each by a script of the evidence directory that is no
@@ -1023,3 +1068,37 @@ part of the repository:
 - Not seen in any run, and so described in the texts and not quoted: `index probe failed code=…`, `settle failed`,
   `expiry failed`, `model recorder: faults=…`, `models plane: an answer failed`, `chronicle models view absent: …`
   and the failure line of the stage `models`.
+
+**Changed after the first writing.** The operations text said that a minute without a reading of the index is a gap
+of the charts: the shared view marks as "not recorded" a minute that no process recorded, and gives a minute that
+was recorded without a reading no point in the chart "Waiting to be embedded" (`MW/models-client.js`, the chart
+`backlog`); the two sentences say that now. The line in flight is said of one process and of two.
+
+**Differs from the plan and the brief.**
+- P14's lines of `chronicle/README.md` are "Storage on ClickHouse" and "Shutdown policy" (`cebb29a7b:194,887`); the
+  text also names the check in "Verification" and has one paragraph that leads to the two other texts.
+- Not every fixed line of the loop is quoted: rule 6 has a line quoted only from a run, and no run of this unit
+  produced the lines listed above. They are described by what they say.
+- The shared module's README says that a host runs `tests/e2e/view.mjs` in its browser suite; Chronicle runs it in
+  the native check, against a real server (the plan's Q6), and its browser suite has cases of its own.
+
+**Not established.**
+- The three runs behind the quoted lines were of the server on the JVM, as built before the merge of `f308fe531`
+  (the server of `da99d6cab`); the merge changed no line of the loop or of the plane. On the native executable the
+  loop's and the plane's lines were not provoked: the native check logs none, since nothing fails in it.
+- What the page shows of a 503 and of a 500 in Chronicle's section was read in the shared module and is held by its
+  own browser test; no case of Chronicle's makes the route fail.
+- The sentence "after a restart of PostgreSQL the view can be without a reading of the index for some minutes" is
+  what the two figures of the reading and the deadline of 5 s give; no restart was made.
+- The stop's last write (the minutes that wait and the minute in progress, within 5 s) is the suites'
+  (`ModelsMountTest`, S5), not a run of this group; a release before this one beside the three tables was not run.
+- A deployment's first real change of the embedding model with the view open: the view's figures during a change
+  are those of the mock page and of the suites' archives.
+
+## The commits of group 2
+
+`b55e66ca4` the shared module's word and sentence; `e9dfed2f1` slice 5, `4cfdafde7` its cases against changed code
+and the captures, `ea5613d2e` asked once also across a reconnection, `aa2b773a0` a hold and a change in one answer;
+`14bd0ada0` slice 6 as written, `76e2d016c` its runs on the JVM; `fb6bad1e7` the merge of `f308fe531`; `31a3cf20b`
+slice 7's texts as first written (the head of the native check's build), and this commit, which completes them.
+Nothing was pushed; `main` was not merged.
