@@ -33,6 +33,8 @@ async function settled(what, holds) {
   }
 }
 const children = () => process.getActiveResourcesInfo().filter(resource => resource === 'ProcessWrap').length;
+/** The processes this file's own process has started before any test: a reading's process is one more until it is gone. */
+const NO_READING = children();
 
 /** A worker's clock that moves at each look, and the clock of a pane that reads `LATER_MILLISECONDS` after. */
 function clocks() {
@@ -117,7 +119,7 @@ test('on before any catalogue: the pane says so, read by the reading\'s own proc
     mkdirSync(cwd);
     writeFileSync(join(corpus.agentDirectory, SWITCH_FILE), ON);
     const h = harness({ agentDir: corpus.agentDirectory, cwd, index: readInProcess });
-    const before = listing(scratch), running = children();
+    const before = listing(scratch);
     const shown = await facts(h);
     assert.deepEqual(shown.facts, {
       State: 'on (global setting) · session_recall is offered from the end of this session\'s next turn',
@@ -143,7 +145,7 @@ test('on before any catalogue: the pane says so, read by the reading\'s own proc
     rmSync(h.root, { recursive: true });
     assert.deepEqual(listing(scratch), before);
     assert.equal(h.asked.length, 4);
-    await settled('no process of a reading is left', () => children() === running);
+    await settled('no process of a reading is left', () => children() === NO_READING);
     assert.deepEqual(h.notices, []);
   });
 });
@@ -270,5 +272,357 @@ test('up to date: every figure against a count of the files; whose worker holds 
     } finally {
       made.close();
     }
+  });
+});
+
+test('a change of the setting being carried out: what the worker still has to add or to remove, before it began and after it was stopped halfway', async () => {
+  await withScratch(async (scratch) => {
+    const { files, h, workerOf, corpus } = fixture(scratch, 3, 4, 40);
+    const text = textOf(files);
+    const saved = value => writeFileSync(join(corpus.agentDirectory, INDEXED_FILE), JSON.stringify({ version: 1, indexed: value }));
+    saved(EVERY);
+    let released = 0;
+    const made = workerOf({ observe: (step) => { if (step === 'activity-released') released += 1; } });
+    try {
+      assert.equal(made.indexer.acquire(), true);
+      assert.equal((await made.pass(EVERY)).complete, true);
+      const whole = await facts(h);
+      assert.equal(whole.facts.Indexes, 'the conversation of every session · the activity of every session');
+      assert.equal(whole.facts.Indexed, `7 of 7 session files · ${size(text[EVERY])} of text counted for this setting`);
+      assert.equal(whole.facts.Waiting, 'nothing');
+      // The account now leaves all activity out; the worker has not begun a pass under that.
+      saved(NONE);
+      const told = await facts(h);
+      assert.equal(told.facts.Indexes, 'the conversation of every session · no activity · the worker\'s last pass began under "every session"');
+      assert.equal(told.facts.Indexed, `7 of 7 session files · ${size(text[NONE])} of text counted for this setting`);
+      assert.equal(told.facts.Waiting, 'activity of 7 session files to remove');
+      assert.equal(told.wide[0], title('on · global', WIDE));
+      // The worker removes the activity of one file and is stopped.
+      assert.equal((await made.indexer.pass(NONE, { stopped: () => released > 0 })).complete, false);
+      assert.equal(released, 1);
+      const removing = await facts(h);
+      assert.equal(removing.facts.Indexes, 'the conversation of every session · no activity');
+      assert.equal(removing.facts.Waiting, 'activity of 6 session files to remove');
+      // The settings pane's row says the same, and its description that the worker is removing.
+      const { showing } = await h.settings();
+      h.keys('\x1b[B');
+      const drawn = h.settingsPane().render(WIDE).map(line => line.trimEnd());
+      assert.ok(drawn.includes('▌  ✎  Activity indexed  ·        none · global  activity to remove: 6 session files'), drawn.join('\n'));
+      assert.ok(drawn.join(' ').includes('The worker is removing what this value leaves out; answers say until then that the index is being changed. The conversation of every session is always indexed.'));
+      await h.close(showing);
+      assert.equal((await made.pass(NONE)).complete, true);
+      assert.equal((await facts(h)).facts.Waiting, 'nothing');
+      // Back to the default: the activity of the three main sessions is to be added, by reading them again.
+      saved(MAIN);
+      const mains = files.filter(file => file.origin === 'main');
+      const adding = await facts(h);
+      assert.equal(adding.facts.Indexes, 'the conversation of every session · the activity of main sessions · the worker\'s last pass began under "none"');
+      assert.equal(adding.facts.Waiting, `activity of 3 session files to add (${size(sum(mains.map(sizeOf)))} to read again)`);
+      let settled = 0;
+      const second = workerOf({ observe: (step) => { if (step === 'settled') settled += 1; }, holder: 'worker-two' });
+      second.close();
+      assert.equal((await made.indexer.pass(MAIN, { stopped: () => true })).complete, false);
+      const added = await facts(h);
+      assert.equal(added.facts.Waiting, `activity of 2 session files to add (${size(sum(mains.slice(1).map(sizeOf)))} to read again)`);
+      assert.equal(added.facts.Indexed, `7 of 7 session files · ${size(text[MAIN])} of text counted for this setting`);
+      assert.equal(settled, 0);
+    } finally {
+      made.close();
+    }
+  });
+});
+
+test('a failure: a pass that failed, after which nobody holds the lease; a file\'s failure under the worker that goes on; a failure of an earlier worker is past', async () => {
+  await withScratch(async (scratch) => {
+    const { h, worker, workerOf } = fixture(scratch, 2, 1, 10);
+    let failing = true, sleeps = 0, release = () => {}, arrived = () => {};
+    const held = [new Promise(resolve => { release = resolve; })];
+    let waiting = new Promise(resolve => { arrived = resolve; });
+    const made = workerOf({ observe: () => { if (failing) throw new Error('the pass failed\nwith a second line'); } });
+    try {
+      // The real loop: its first pass fails, it records that, gives the lease up and waits for its next try.
+      const running = made.indexer.run({ setting: () => MAIN, stopped: () => sleeps >= 2,
+        sleep: async () => { sleeps += 1; arrived(); await held[sleeps - 1]; } });
+      await waiting;
+      const failedAt = made.index.catalogue.failure().at;
+      h.state.half = { ...h.state.half, worker: process.pid };
+      const failed = await facts(h);
+      assert.equal(failed.wide[0], title('attention', WIDE));
+      assert.equal(failed.narrow[0], title('attention', NARROW));
+      assert.equal(failed.facts.Error, `failed ${Math.floor((worker.time + LATER_MILLISECONDS - failedAt) / 1000)}s ago: Error: the pass failed with a second line`);
+      assert.equal(failed.facts.Worker, `no worker holds the lease · this session's worker (pid ${process.pid}) has not taken it`);
+      assert.equal(Object.keys(failed.facts)[0], 'Error', 'the error is the first fact');
+      // It tries again and does not fail: it holds the lease anew, and the failure it recorded before is past.
+      failing = false;
+      waiting = new Promise(resolve => { arrived = resolve; });
+      held.push(new Promise(() => {}));
+      release();
+      await waiting;
+      assert.ok(made.index.catalogue.failure() !== null && made.index.catalogue.lease().acquired > failedAt);
+      const again = await facts(h);
+      assert.equal(again.facts.Error, undefined);
+      assert.equal(again.wide[0], title('on · global', WIDE));
+      assert.equal(again.facts.Indexed.startsWith('3 of 3 session files'), true);
+      assert.ok(running instanceof Promise);
+    } finally {
+      made.close();
+    }
+  });
+  await withScratch(async (scratch) => {
+    // Git cannot say the project of one directory: the worker records it and indexes on.
+    const { h, worker, workerOf } = fixture(scratch, 2, 1, 10);
+    const made = workerOf({ resolveProject: () => { throw new Error('git could not say'); } });
+    try {
+      assert.equal(made.indexer.acquire(), true);
+      assert.equal((await made.pass(MAIN)).complete, true);
+      const failure = made.index.catalogue.failure();
+      assert.ok(failure !== null && failure.at >= made.index.catalogue.lease().acquired);
+      const shown = await facts(h);
+      assert.ok(worker.time + LATER_MILLISECONDS - failure.at >= 60_000 && worker.time + LATER_MILLISECONDS - failure.at < 120_000);
+      assert.equal(shown.facts.Error, 'failed 1m ago: Error: git could not say');
+      assert.equal(shown.facts.Indexed.startsWith('3 of 3 session files'), true, 'the files are indexed all the same');
+      assert.equal(shown.facts.Worker.startsWith(`this session's worker holds the lease (pid ${process.pid}) · `), true);
+      assert.equal(shown.wide[0], title('attention', WIDE));
+    } finally {
+      made.close();
+    }
+  });
+});
+
+test('a worker of this session that ended by itself is the first fact, with whether another is started; with a recorded failure there are two', async () => {
+  await withScratch(async (scratch) => {
+    const { h, workerOf } = fixture(scratch, 1, 1, 5);
+    for (const again of [true, false]) {
+      h.state.half = { offered: true, setting: MAIN, worker: null, ended: { said: 'RootNotPrivate: the session index\'s directory is not private: /somewhere', again } };
+      const shown = await facts(h);
+      assert.deepEqual(Object.entries(shown.facts)[0], ['Error', `this session's worker ended: RootNotPrivate: the session index's directory is not private: /somewhere · ${
+        again ? 'it is started again when the settings are next read' : 'it is not started again in this session'}`]);
+      assert.equal(shown.facts.Worker, 'this session runs no worker');
+      assert.equal(shown.wide[0], title('attention', WIDE));
+    }
+    // A worker that runs again: the end of the one before it is past.
+    h.state.half = { ...h.state.half, worker: process.pid };
+    assert.equal((await facts(h)).facts.Error, undefined);
+    // Both sources of an error at once, made through the catalogue's own methods: no worker can be held so.
+    const made = workerOf({});
+    try {
+      assert.equal(made.indexer.acquire(), true);
+      made.index.catalogue.holding('worker-one', () => made.index.catalogue.setFailure({ at: DAY, text: 'Error: a\u001b[31m coloured\u0007 failure' }));
+      made.indexer.release();
+      h.state.half = { ...h.state.half, worker: null };
+      const both = await facts(h);
+      assert.equal(both.facts.Error.startsWith('this session\'s worker ended: '), true);
+      assert.equal(both.facts['Error#2'], 'failed 8s ago: Error: a [31m coloured failure', 'control characters of a recorded text are blanks');
+    } finally {
+      made.close();
+    }
+  });
+});
+
+test('a reading that is late or fails stands in place of the facts, in both panes; the reading\'s process is ended at the bound', async () => {
+  await withScratch(async (scratch) => {
+    const { corpus, cwd, h: first, workerOf } = fixture(scratch, 1, 1, 5);
+    const made = workerOf({});
+    assert.equal(made.indexer.acquire(), true);
+    await made.pass(MAIN);
+    made.close();
+    assert.equal(PANE_READ_BOUND_MILLISECONDS, 2_000);
+    assert.ok(first.root);
+    // A reading whose thread stands still for 3 s, under a bound of 300 ms.
+    const slow = harness({ agentDir: corpus.agentDirectory, cwd, index: (asked, signal) => inProcess(asked, SLOW_THREAD, 300, signal) });
+    const began = Date.now();
+    const late = await facts(slow);
+    assert.ok(Date.now() - began < 2_500, 'the pane did not wait for the reading that stood still');
+    assert.deepEqual(late.facts, {
+      State: 'on (global setting) · session_recall is offered from the end of this session\'s next turn',
+      Indexes: 'the conversation of every session · the activity of main sessions',
+      Worker: 'this session runs no worker',
+      Index: `not read in time · the catalogue gave nothing within 0.3 s · ${slow.root}`,
+    });
+    await settled('the process of the reading that was ended at the bound is gone', () => children() === NO_READING);
+    const { showing } = await slow.settings();
+    slow.keys('\t', '\t', '\x1b[B');
+    assert.ok(slow.settingsPane().render(WIDE).some(line => line.trimEnd().endsWith('main sessions · default  index not read in time')));
+    await slow.act('\r');
+    assert.deepEqual(slow.selections.at(-1).options, ['main sessions (default) · not read in time', 'every session · not read in time', 'none · not read in time']);
+    await slow.close(showing);
+    await settled('the process of the settings pane\'s reading is gone too', () => children() === NO_READING);
+    // A catalogue of another form is refused by the reader, and the pane says what the reader said.
+    const failing = harness({ agentDir: corpus.agentDirectory, cwd, index: async () => ({ kind: 'failed', reason: 'the session index\'s catalogue has format 9' }) });
+    const failed = await facts(failing);
+    assert.equal(failed.facts.Index, `could not be read · the session index's catalogue has format 9 · ${failing.root}`);
+    assert.equal(failed.facts.Indexed, undefined);
+  });
+});
+
+test('the reading\'s own process reads what the reader reads, of a catalogue that a worker keeps open, and is gone afterwards', async () => {
+  await withScratch(async (scratch) => {
+    const { h, workerOf } = fixture(scratch, 2, 2, 20);
+    const made = workerOf({});
+    try {
+      assert.equal(made.indexer.acquire(), true);
+      await made.pass(MAIN);
+      const outcome = await readInProcess({ root: h.root, setting: EVERY }, new AbortController().signal);
+      assert.equal(outcome.kind, 'answered');
+      const { at: _at, leaseExpired: _expired, ...read } = outcome.answer.reading;
+      const { at: _other, leaseExpired: _stale, ...direct } = readIndex({ root: h.root, setting: EVERY }, { now: () => 0 }).reading;
+      assert.deepEqual(read, direct);
+      assert.equal(read.files, 4);
+      assert.equal(read.progress.activityMissing.files, 2, 'under the asked setting the two subagents\' sessions lack their activity');
+      await settled('the process of the reading is gone', () => children() === NO_READING);
+      // A reading whose asker gives up is ended with its process.
+      const abort = new AbortController();
+      const cancelled = inProcess({ root: h.root, setting: MAIN }, SLOW_THREAD, 10_000, abort.signal);
+      abort.abort();
+      assert.deepEqual(await cancelled, { kind: 'failed', reason: 'the call was cancelled' });
+      await settled('the process of the cancelled reading is gone', () => children() === NO_READING);
+    } finally {
+      made.close();
+    }
+  });
+});
+
+test('the command given again closes the pane, also while its reading runs; a session\'s end closes it; nothing stays subscribed', async () => {
+  await withScratch(async (scratch) => {
+    const { corpus } = corpusOf(scratch, 1, 0, 3);
+    const cwd = join(scratch, 'project');
+    mkdirSync(cwd);
+    writeFileSync(join(corpus.agentDirectory, SWITCH_FILE), ON);
+    let answer = () => {};
+    const signals = [];
+    const h = harness({ agentDir: corpus.agentDirectory, cwd, index: (_asked, signal) => { signals.push(signal); return new Promise(resolve => { answer = () => resolve({ kind: 'answered', answer: { kind: 'none' } }); }); } });
+    assert.deepEqual(h.subscriptions(), [], 'registering subscribes to nothing');
+    assert.deepEqual([...new Set(h.used)].sort(), ['events', 'registerCommand']);
+    // Status: given again while its reading runs.
+    const first = h.command('');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.subscriptions(), [['session_shutdown', 1], ['session_start', 1]]);
+    await h.command('');
+    answer();
+    await ended(first, 'the command whose pane was closed while it read ends');
+    assert.equal(h.panes.at(-1).closed, true);
+    assert.equal(h.panes.at(-1).component, null, 'the pane that was closed before its reading came was never shown');
+    assert.equal(signals.at(-1).aborted, true, 'the reading of a pane that closed is given up');
+    assert.deepEqual(h.subscriptions(), []);
+    // Status: open, then the command again; open, then the session's end; open, then a new session.
+    for (const close of [() => h.command(''), () => h.emit('session_shutdown'), () => h.emit('session_start'), null]) {
+      const opening = h.open('');
+      await new Promise(resolve => setImmediate(resolve));
+      answer();
+      const { showing, pane } = await opening;
+      assert.notEqual(pane, null);
+      if (close === null) pane.handleInput('\x1b'); else await close();
+      await ended(showing, 'the command of a pane that was closed ends');
+      assert.deepEqual(h.subscriptions(), []);
+    }
+    // Settings: given again while its reading runs, the pane is not shown.
+    const panesBefore = h.panes.length;
+    const settings = h.command('settings');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.subscriptions(), [['session_shutdown', 1], ['session_start', 1], ['session_tree', 1]]);
+    await h.command('settings');
+    assert.equal(signals.at(-1).aborted, true);
+    answer();
+    await ended(settings, 'the command whose settings pane was given up ends');
+    assert.equal(h.panes.length, panesBefore);
+    assert.deepEqual(h.subscriptions(), []);
+    for (const close of [() => h.command('settings'), () => h.emit('session_shutdown'), () => h.emit('session_start'), () => h.emit('session_tree'), null]) {
+      const opening = h.open('settings');
+      await new Promise(resolve => setImmediate(resolve));
+      answer();
+      const { showing, pane } = await opening;
+      assert.notEqual(pane, null);
+      if (close === null) pane.handleInput('\x1b'); else await close();
+      await ended(showing, 'the command of a settings pane that was closed ends');
+      assert.equal(h.panes.at(-1).closed, true);
+      assert.deepEqual(h.subscriptions(), []);
+    }
+    assert.deepEqual(h.notices, []);
+  });
+});
+
+test('a switch that cannot be read is the command\'s failure, said once, and the command given again is not held by it', async () => {
+  await withScratch(async (scratch) => {
+    const { corpus } = corpusOf(scratch, 1, 0, 3);
+    const cwd = join(scratch, 'project');
+    mkdirSync(cwd);
+    writeFileSync(join(corpus.agentDirectory, SWITCH_FILE), '{');
+    const h = harness({ agentDir: corpus.agentDirectory, cwd });
+    for (const args of ['', 'settings', '', 'settings']) {
+      const before = h.notices.length;
+      await ended(h.command(args), 'the command ends');
+      assert.equal(h.notices.length, before + 1);
+      assert.equal(h.notices.at(-1).level, 'error');
+      assert.match(h.notices.at(-1).message, /^Session index: Invalid toggle defaults in .*session-index\.json/);
+      assert.deepEqual(h.subscriptions(), []);
+    }
+    assert.equal(h.panes.every(pane => pane.closed), true);
+    await h.command('', { ...h.ctx, mode: 'print', hasUI: false });
+    assert.match(h.written.at(-1), /^Session index: Invalid toggle defaults in /);
+  });
+});
+
+test('outside the terminal interface both commands give their rows as text: a notification where pi delivers one, the process output where it does not', async () => {
+  await withScratch(async (scratch) => {
+    const { files, h, workerOf } = fixture(scratch, 2, 1, 10);
+    const made = workerOf({});
+    try {
+      assert.equal(made.indexer.acquire(), true);
+      await made.pass(MAIN);
+      const text = textOf(files);
+      const status = ['Session index: on · global', 'State: on (global setting) · session_recall is offered',
+        'Indexes: the conversation of every session · the activity of main sessions', `Indexed: 3 of 3 session files · ${size(text[MAIN])} of text counted for this setting`, 'Waiting: nothing'];
+      const settings = ['Session index settings', 'Session index: on (global); session inherit; project inherit; global on',
+        'Activity indexed: main sessions (default); session closed (One index for the whole account: set it on the global tab.); project closed (One index for the whole account: set it on the global tab.); global inherit',
+        'Values of Activity indexed:', `- main sessions (default) · ${size(text[MAIN])} of text`, `- every session · ${size(text[EVERY])} of text`, `- none · ${size(text[NONE])} of text`];
+      for (const context of [{ ...h.ctx, mode: 'print', hasUI: false }, { ...h.ctx, mode: 'json', hasUI: false }, { ...h.ctx, mode: 'tui', hasUI: false }]) {
+        const before = h.written.length;
+        await h.command('', context); await h.command('status', context); await h.command(' Settings ', context); await h.command('on', context);
+        const [first, second, third, usage] = h.written.slice(before);
+        assert.deepEqual(first.split('\n').slice(0, 5), status);
+        assert.equal(first.endsWith('\n'), true);
+        assert.equal(second, first);
+        assert.deepEqual(third.trimEnd().split('\n'), settings);
+        assert.equal(usage, 'Usage: /session-index [status|settings]\n');
+      }
+      const rpc = { ...h.ctx, mode: 'rpc', hasUI: true };
+      const written = h.written.length;
+      await h.command('', rpc); await h.command('settings', rpc); await h.command('nothing', rpc);
+      assert.deepEqual(h.notices.slice(-3).map(notice => notice.level), ['info', 'info', 'warning']);
+      assert.deepEqual(h.notices.at(-3).message.split('\n').slice(0, 5), status);
+      assert.deepEqual(h.notices.at(-2).message.split('\n'), settings);
+      assert.equal(h.written.length, written);
+      assert.equal(h.panes.length, 0, 'no pane was opened');
+      assert.equal(h.state.reconciled, 0);
+    } finally {
+      made.close();
+    }
+  });
+});
+
+test('the entry of the /pony overview: what the session holds, without a look at a file or at the index', async () => {
+  await withScratch(async (scratch) => {
+    const { corpus } = corpusOf(scratch, 1, 0, 3);
+    const cwd = join(scratch, 'project');
+    mkdirSync(cwd);
+    writeFileSync(join(corpus.agentDirectory, SWITCH_FILE), '{');
+    const h = harness({ agentDir: corpus.agentDirectory, cwd, index: () => { throw new Error('the index was read'); } });
+    const [entry] = collectPonyEntries(h.scripted.events);
+    assert.deepEqual({ id: entry.id, title: entry.title, glyph: entry.glyph, actions: entry.actions }, { id: COMMAND, title: 'Session index', glyph: '🗂️',
+      actions: [{ key: 'enter', label: 'status', command: 'session-index' }, { key: 's', label: 'settings', command: 'session-index settings' }] });
+    assert.deepEqual(entry.summary(h.ctx), { state: { text: 'off · default', state: 'settled' },
+      facts: [[{ label: 'State', value: [{ text: 'off (default setting)', state: 'settled' }, { text: 'no tool, no worker' }] }]] });
+    h.state.found = { on: true, source: 'project' };
+    h.state.half = { offered: true, setting: EVERY, worker: 4242, ended: null };
+    assert.deepEqual(entry.summary(h.ctx), { state: { text: 'on · project', state: 'ok' }, facts: [[
+      { label: 'State', value: [{ text: 'on (project setting)', state: 'ok' }, { text: 'session_recall is offered' }] },
+      { label: 'Indexes', value: [{ text: 'the conversation of every session' }, { text: 'the activity of every session' }] },
+      { label: 'Worker', value: [{ text: 'this session\'s worker runs (pid 4242)' }] }]] });
+    h.state.half = { offered: true, setting: MAIN, worker: null, ended: { said: 'it ended with code 1', again: false } };
+    const stopped = entry.summary(h.ctx);
+    assert.deepEqual(stopped.state, { text: 'attention', state: 'attention' });
+    assert.deepEqual(stopped.facts[0][2], { label: 'Worker', value: [{ text: 'this session\'s worker ended: it ended with code 1', state: 'error' }] });
+    assert.deepEqual(h.asked, []);
+    assert.deepEqual(h.notices, []);
   });
 });

@@ -60,7 +60,7 @@ export interface PaneState {
 
 /** Text of a file or of another process, on one line of a pane. */
 function shown(text: string): string {
-  return cutText(text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim(), WORKER_TEXT_CHARACTERS);
+  return cutText(text.replace(/[\s\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim(), WORKER_TEXT_CHARACTERS);
 }
 
 const sessionFiles = (count: number): string => `${formatCount(count)} session ${count === 1 ? 'file' : 'files'}`;
