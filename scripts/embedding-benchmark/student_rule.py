@@ -23,8 +23,9 @@ amendments A5, A7, A11 and A12 of its section 12).
             the manifest (final_prepare.py manifest) and nothing else for what to score: it computes every member
             again and refuses on a difference or an absence, naming it; each slice of both runs must hold a
             ranking of exactly the manifest's lists; each of the manifest's three judges must have its view, of
-            its model and with its checked-in loading options; it scores exactly the manifest's arms, by each
-            judge's grades alone; it refuses when the result (<student-dir>/final/final.json) exists. Per judge
+            its model and with its checked-in loading options, and a store whose own log accounts for every
+            answer of a pooled pair (accounted); it scores exactly the manifest's arms, by each judge's grades
+            alone; it refuses when the result (<student-dir>/final/final.json) exists. Per judge
             and arm: the three measures with both intervals, the rule's conditions and the outcome's words read
             on the interval that resamples clusters (a real query's cluster is the family of the session that
             asked it, a written query's the session its passage is of), the interval over single queries beside;
@@ -643,10 +644,70 @@ def embedded_from(student, setting, model, directory):
                 raise SystemExit("refused: %s does not say that it was embedded from the chosen run's delivered directory" % path)
 
 
-def admitted_view(student, manifest, judge, runs):
+def accounted(view, judge, runs):
+    """Admits a judge's store only if the store's own log (judge/runs.jsonl) accounts for every answer of a pooled
+    pair of the runs: a grade that reached the store without a record (a seeded or a copied one) is bound to no
+    model and no options. `judge`: the manifest's entry. Refused, with the judge and the count, unless
+
+    - every record of the log for these runs names the judge's model and its checked-in loading options;
+    - the first grading of these runs sent every pooled pair of its run (none had an answer before), and each
+      later grading sent exactly the pooled pairs of its run that no earlier one of them sent (a record's
+      `pairs_sent`: the pooled pairs the store lacked);
+    - from that first grading on, the store held at each grading what it held at the one before and what that one
+      sent (`pairs_already_graded`: the pairs the whole store held, of any run): no pair entered between them
+      without a record;
+    - the gradings sent every pooled pair; every pooled pair has an answer in the store; the further answers of
+      pooled pairs are as many as the requests of the log's records of asking again for these runs; no pooled
+      pair has more than its first answer and the further ones the rule allows.
+
+    Returns the counts."""
+    def refuse(what):
+        raise SystemExit("refused: %s (%s): %s; its store is not admitted" % (judge["role"], judge["key"], what))
+    prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
+    pools = {run: set(student_regrade.pooled(os.path.join(view, "runs", run), GRADED)) for run in runs}
+    union = set().union(*pools.values())
+    log = store.required_lines(os.path.join(view, "judge", "runs.jsonl"))
+    of_the_runs = [record for record in log if record["run"] in runs]
+    if not of_the_runs:
+        refuse("the store's log has no record of the runs %s" % ", ".join(runs))
+    other = sum(1 for record in of_the_runs if record["model"] != judge["identity"] or record.get("options") != judge["options"])
+    if other:
+        refuse("%d records of the store's log for these runs are of another model or of other loading options" % other)
+    sent, held_before, gradings, pairs_sent = set(), None, 0, 0
+    for record in log[log.index(of_the_runs[0]):]:
+        if record.get("asked_again"):
+            continue
+        if held_before is not None and record["pairs_already_graded"] != held_before:
+            refuse("%d pairs entered the store between two gradings without a record of the log" % (record["pairs_already_graded"] - held_before))
+        held_before = record["pairs_already_graded"] + record["pairs_sent"]
+        if record["run"] in runs:
+            lacked = len(pools[record["run"]] - sent)
+            if record["pairs_sent"] != lacked:
+                refuse("%d pooled pairs of run %s had an answer that no record of the log accounts for when it was graded" % (lacked - record["pairs_sent"], record["run"]))
+            sent |= pools[record["run"]]
+            gradings += 1
+            pairs_sent += record["pairs_sent"]
+    if sent != union:
+        refuse("%d pooled pairs were sent by no grading of the log" % len(union - sent))
+    answers = student_regrade.answers_of(store.required_lines(os.path.join(view, "judge", "grades.jsonl")), prompt)
+    if any(pair not in answers for pair in union):
+        refuse("%d pooled pairs have no answer in the store" % sum(1 for pair in union if pair not in answers))
+    further = sum(answers[pair] - 1 for pair in union)
+    again = [record for record in of_the_runs if record.get("asked_again")]
+    requests = sum(record["requests"] for record in again)
+    if further != requests:
+        refuse("%d further answers of pooled pairs in the store and %d requests in the log's records of asking again: %d answers are of no record" % (further, requests, abs(further - requests)))
+    most = max(answers[pair] for pair in union)
+    if most > 1 + student_regrade.FURTHER_REQUESTS:
+        refuse("a pooled pair has %d answers, more than its first and %d further ones" % (most, student_regrade.FURTHER_REQUESTS))
+    return {"pooled_pairs": len(union), "gradings": gradings, "pairs_sent": pairs_sent, "records_of_asking_again": len(again), "further_answers": further}
+
+
+def admitted_view(student, setting, manifest, judge, runs):
     """A judge's view for the final reading, after the checks that it is that judge's and of these runs: its model
     is the manifest's; it was given the manifest's loading options; its store was made on the manifest's exports
-    of the corpora; its runs are the unit's."""
+    of the corpora; its runs are the unit's; and, where the setting says so (always in the final test), its log
+    accounts for every answer of a pooled pair. Returns (the view, what the log accounts for or None)."""
     who = "%s (%s)" % (judge["role"], judge["key"])
     view = judge_view(student, judge["key"])
     if store.required_json(os.path.join(view, "identity.json")) != judge["identity"]:
@@ -659,7 +720,7 @@ def admitted_view(student, manifest, judge, runs):
         for name in student_judge.SHARED:
             if os.path.realpath(os.path.join(view, "runs", run, name)) != os.path.realpath(os.path.join(student, "runs", run, name)):
                 raise SystemExit("refused: the view of %s of run %s is not of the unit's run (%s)" % (who, run, name))
-    return view
+    return view, accounted(view, judge, runs) if setting.accounted else None
 
 
 def rule_outcome(figures):
@@ -689,8 +750,9 @@ def final_reading(setting, student_dir):
     nothing else for what to score: every member is computed again (final_prepare.verified_manifest); each slice
     of each run must hold a ranking of exactly the manifest's lists; the chosen model's vectors must say that they
     are of the delivered directory; each of the manifest's three judges must have its view, of its model, with
-    its checked-in loading options and of these runs; a judge with a pooled pair that has no answer, or one that
-    can still be asked again, is a part that is missing, and a refusal. It scores the manifest's arms by each judge's grades, by one code (the reading under each grade a
+    its checked-in loading options, of these runs, and a store that its own log accounts for (accounted); a judge
+    with a pooled pair that has no answer, or one that can still be asked again, is a part that is missing, and
+    a refusal. It scores the manifest's arms by each judge's grades, by one code (the reading under each grade a
     pair without one could have, for each judge by itself: no judge's grade fills another's pair). A judge with
     more pairs without a grade than that reading is made for has no figures: its outcome is TOO_MANY, of its own
     kind. The outcome of the rule is named for each judge and width, and the verdict for each width: proposed
@@ -719,10 +781,10 @@ def final_reading(setting, student_dir):
                     run, name, ", ".join(sorted(wanted - ranked)) or "none", ", ".join(sorted(ranked - wanted)) or "none"))
     chosen_run = manifest["choice"]["run"]
     embedded_from(student, setting, os.path.basename(chosen_run), os.path.join(student, chosen_run, "delivered"))
-    views, states = {}, {}
+    views, logs, states = {}, {}, {}
     for judge in manifest["judges"]:
         key = judge["key"]
-        views[key] = admitted_view(student, manifest, judge, runs)
+        views[key], logs[key] = admitted_view(student, setting, manifest, judge, runs)
         states[key] = grading_state(views[key], runs, GRADED)
         # A pooled pair without an answer, or one that can still be asked again, is a part that is missing.
         if states[key]["state"] in (NOT_THERE, CAN_BE_ASKED):
@@ -749,7 +811,7 @@ def final_reading(setting, student_dir):
     for judge in manifest["judges"]:
         key, state = judge["key"], states[judge["key"]]
         entry = {"role": judge["role"], "judge": key, "decides": judge["decides"], "judge_model": judge["identity"], "options_file": judge["options_file"],
-                 "state": state["state"], "pairs_without_a_grade": len(state["pairs_without_a_grade"]),
+                 "the_log_accounts_for": logs[key], "state": state["state"], "pairs_without_a_grade": len(state["pairs_without_a_grade"]),
                  "most_pairs_the_reading_under_each_grade_is_made_for": MOST_PAIRS_WITHOUT_GRADE, "arms_the_pairs_touch": state["arms"]}
         if prepared[key] is None:
             entry.update({"withheld": True, "assignments_measured": 0, "under": None, "arms": None})
@@ -768,6 +830,7 @@ def final_reading(setting, student_dir):
            "manifest_sha256": student_deliver.sha256_of(os.path.join(student, "final", "manifest.json")), "manifest_arms": arms, "manifest_commit": manifest["scripts"]["commit"],
            "delivered_identity": manifest["delivered"]["identity"], "chosen_model": chosen, "widths": list(FINAL_WIDTHS),
            "the_rule_is_read_on": "the interval that resamples clusters (conditions_on_the_clustered_interval, outcome_on_the_clustered_interval), on the whole corpus, for the chosen model at each width",
+           "the_stores_are_admitted_by_their_logs": setting.accounted,
            "verdict": {width: verdict_of(outcomes[width]) for width in FINAL_WIDTHS}, "judges": judges}
     if os.path.exists(result):
         raise SystemExit("refused: %s exists; a run is scored once" % result)

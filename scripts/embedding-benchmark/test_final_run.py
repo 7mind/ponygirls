@@ -282,7 +282,7 @@ class Manifest(Laid):
     def test_the_arms_are_the_plan_s_nine_the_lists_every_width_of_their_models_and_the_window_the_ruling_s(self):
         self.assertEqual((final_prepare.final_arms("train/LK-s1"), final_prepare.final_rankings("train/LK-s1")), (ARMS, RANKINGS))
         self.assertEqual(len(RANKINGS), 17)
-        self.assertEqual(tuple(final_prepare.FINAL), (None, "2026-12-05T01:00:00Z", "2026-12-08T01:00:00Z", "final", "final-reserved", "final.json"))
+        self.assertEqual(tuple(final_prepare.FINAL), (None, "2026-12-05T01:00:00Z", "2026-12-08T01:00:00Z", "final", "final-reserved", "final.json", True))
 
     def test_the_scripts_commit_is_refused_while_their_directory_has_uncommitted_changes(self):
         repository = os.path.join(self.temporary.name, "repository")
@@ -466,13 +466,92 @@ class Scoring(Laid):
         self.assertEqual(outcome(dict(holds, primary=False), {"differs": [student_rule.LOSS_SHOWN, student_rule.NOT_DECIDED]}), undecided)
 
 
+class Accounted(Laid):
+    """Point 9 of the owner's decision on the judges: a judge's store is admitted only if its own log accounts for
+    every answer of a pooled pair. A grade that reached a store without a record (a seeded or a copied one) is bound
+    to no model and no loading options."""
+
+    def setUp(self):
+        super().setUp()
+        self.manifest()
+        self.rank_and_judge()
+        self.pairs = sorted({(query, piece_id) for run in self.pooled.values() for query, piece_id, _ in run})
+        self.whole = len({(query, piece_id) for query, piece_id, _ in self.pooled["final"]})
+
+    def log(self, role):
+        return os.path.join(self.views[role], "judge", "runs.jsonl")
+
+    def not_admitted(self, role, what):
+        message = self.refused(self.score)
+        self.assertIn("%s (%s): %s" % (role, self.keys[role], what), message)
+        self.assertIn("its store is not admitted", message)
+        self.assertFalse(os.path.exists(self.result_path()) or os.path.exists(os.path.join(self.student, "final", "final.started.json")))
+
+    def test_a_store_whose_log_accounts_for_every_answer_is_admitted(self):
+        judges = {judge["role"]: judge for judge in self.stored_manifest()["judges"]}
+        runs = ("final", "final-reserved")
+        self.assertEqual(student_rule.accounted(self.views[FIRST], judges[FIRST], runs),
+                         {"pooled_pairs": len(self.pairs), "gradings": 2, "pairs_sent": len(self.pairs), "records_of_asking_again": 0, "further_answers": 0})
+        # A pair asked again twice, with the record of the two requests; and a grading that found nothing to send.
+        self.without_a_grade(OTHER, self.pairs[:1])
+        records = store.read_lines(self.log(OTHER))
+        store.write_lines(self.log(OTHER), records[:2] + [dict(records[1], pairs_already_graded=len(self.pairs), pairs_sent=0)] + records[2:])
+        self.assertEqual(student_rule.accounted(self.views[OTHER], judges[OTHER], runs),
+                         {"pooled_pairs": len(self.pairs), "gradings": 3, "pairs_sent": len(self.pairs), "records_of_asking_again": 1, "further_answers": 2})
+
+    def test_a_store_seeded_with_a_pooled_pair_s_grade_is_refused(self):
+        # The grade of one pooled pair was in the store before the run was graded: the grading found it and sent
+        # one pair fewer. No record says who gave that grade.
+        for role in (FIRST, OTHER, BESIDE):
+            records = store.read_lines(self.log(role))
+            store.write_lines(self.log(role), [dict(records[0], pairs_already_graded=1, pairs_sent=self.whole - 1), records[1]])
+            self.not_admitted(role, "1 pooled pairs of run final had an answer that no record of the log accounts for when it was graded")
+            store.write_lines(self.log(role), records)
+
+    def test_a_log_with_a_record_of_another_model_or_of_other_options_is_refused(self):
+        records = store.read_lines(self.log(OTHER))
+        store.write_lines(self.log(OTHER), [records[0], dict(records[1], model=self.identities[BESIDE])])
+        self.not_admitted(OTHER, "1 records of the store's log for these runs are of another model or of other loading options")
+        store.write_lines(self.log(OTHER), [dict(record, options=dict(record["options"], max_concurrent_sequences=None)) for record in records])
+        self.not_admitted(OTHER, "2 records of the store's log for these runs are of another model or of other loading options")
+        # A record that names no options is of no checked-in options.
+        store.write_lines(self.log(OTHER), [{name: value for name, value in record.items() if name != "options"} for record in records])
+        self.not_admitted(OTHER, "2 records of the store's log for these runs are of another model or of other loading options")
+
+    def test_a_pooled_pair_with_an_answer_and_no_record_is_refused(self):
+        # A further answer of a pooled pair that no record of asking again accounts for.
+        grades = os.path.join(self.views[BESIDE], "judge", "grades.jsonl")
+        lines = store.read_lines(grades)
+        store.write_lines(grades, lines + [dict(lines[0], grade=3)])
+        self.not_admitted(BESIDE, "1 further answers of pooled pairs in the store and 0 requests in the log's records of asking again: 1 answers are of no record")
+        store.write_lines(grades, lines)
+        # A store without a log, and a log without a record of these runs.
+        records = store.read_lines(self.log(BESIDE))
+        os.remove(self.log(BESIDE))
+        self.assertIn(self.log(BESIDE), self.refused(self.score))
+        store.write_lines(self.log(BESIDE), [dict(record, run="another-run") for record in records])
+        self.not_admitted(BESIDE, "the store's log has no record of the runs final, final-reserved")
+        # One run graded and the other not: the other's pooled pairs were sent by no grading.
+        self.assertGreater(len(self.pairs), self.whole)
+        store.write_lines(self.log(BESIDE), records[:1])
+        self.not_admitted(BESIDE, "%d pooled pairs were sent by no grading of the log" % (len(self.pairs) - self.whole))
+        # A pair that entered the store between the two gradings without a record.
+        store.write_lines(self.log(BESIDE), [records[0], dict(records[1], pairs_already_graded=records[1]["pairs_already_graded"] + 1)])
+        self.not_admitted(BESIDE, "1 pairs entered the store between two gradings without a record of the log")
+        # More answers of a pair than its first and two further ones, though records of asking again count them.
+        store.write_lines(self.log(BESIDE), records + [dict(records[0], asked_again=True, requests=3)])
+        store.write_lines(grades, lines + [dict(lines[0], attempt=number) for number in (2, 3, 4)])
+        self.not_admitted(BESIDE, "a pooled pair has 4 answers, more than its first and 2 further ones")
+
+
 class Rehearsal(Laid):
-    SETTING = ("a", "2026-12-01T00:00:00Z", "2026-12-04T00:00:00Z")
+    SETTING = ("a", "2026-12-01T00:00:00Z", "2026-12-04T00:00:00Z", True)
 
     def test_a_rehearsal_has_a_window_runs_and_a_result_of_its_own(self):
         setting = final_prepare.rehearsal_setting(*self.SETTING)
         self.assertEqual((setting.whole, setting.reserved, setting.result, final_prepare.kind_of(setting)), ("rehearsal", "rehearsal-reserved", "rehearsal.json", "the rehearsal a"))
-        for arguments in (("", "2026-12-01T00:00:00Z", "2026-12-04T00:00:00Z"), ("a", "2026-12-01T00:00:00Z", final_prepare.WINDOW_END), ("a", "2026-12-04T00:00:00Z", "2026-12-04T00:00:00Z")):
+        for arguments in (("", "2026-12-01T00:00:00Z", "2026-12-04T00:00:00Z", True), ("a", "2026-12-01T00:00:00Z", final_prepare.WINDOW_END, True),
+                          ("a", "2026-12-04T00:00:00Z", "2026-12-04T00:00:00Z", True), ("a", "2026-12-01T00:00:00Z", "2026-12-04T00:00:00Z", None)):
             with self.assertRaises(ValueError):
                 final_prepare.rehearsal_setting(*arguments)
 

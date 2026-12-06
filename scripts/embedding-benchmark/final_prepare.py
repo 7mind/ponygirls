@@ -90,8 +90,11 @@ SYNTHETIC_FINAL = 3000
 S2_SEED, S2R_SEED = 20261207, 20261208
 
 # What a function of the final test works on. `rehearsal`: None for the final test, else the rehearsal's name.
-Setting = collections.namedtuple("Setting", "rehearsal limit end whole reserved result")
-FINAL = Setting(rehearsal=None, limit=LIMIT, end=WINDOW_END, whole=FINAL_RUN, reserved=FINAL_RESERVED_RUN, result="final.json")
+# `accounted`: whether a judge's store is admitted only if its own log accounts for every answer of a pooled pair
+# (always in the final test; a rehearsal that reads the tuning runs' stores, which were seeded, says no, and its
+# result says so).
+Setting = collections.namedtuple("Setting", "rehearsal limit end whole reserved result accounted")
+FINAL = Setting(rehearsal=None, limit=LIMIT, end=WINDOW_END, whole=FINAL_RUN, reserved=FINAL_RESERVED_RUN, result="final.json", accounted=True)
 REHEARSAL_MARK = "REHEARSAL"
 REHEARSAL_RUN, REHEARSAL_RESERVED_RUN = "rehearsal", "rehearsal-reserved"
 KIND_FINAL = "the final test"
@@ -103,13 +106,13 @@ EQUALS_S = "its folded text equals a query of slice S"
 EQUALS_TRAINING = "its folded text equals a written training query"
 
 
-def rehearsal_setting(name, limit, end):
+def rehearsal_setting(name, limit, end, accounted):
     """The setting of a rehearsal: its own window (ISO-8601 instants; not the final test's end, so that no scan of
-    the one passes the other's gate), runs and result. Only a rehearsal's driver calls this; no command of the
-    final test can."""
-    if not name or benchmark_data.instant_ms(end) == WINDOW_END_MS or benchmark_data.instant_ms(limit) >= benchmark_data.instant_ms(end):
+    the one passes the other's gate), runs and result, and whether its judges' stores must be accounted for by
+    their logs. Only a rehearsal's driver calls this; no command of the final test can."""
+    if not name or benchmark_data.instant_ms(end) == WINDOW_END_MS or benchmark_data.instant_ms(limit) >= benchmark_data.instant_ms(end) or not isinstance(accounted, bool):
         raise ValueError("a rehearsal has a name and a window of its own")
-    return Setting(rehearsal=name, limit=limit, end=end, whole=REHEARSAL_RUN, reserved=REHEARSAL_RESERVED_RUN, result="rehearsal.json")
+    return Setting(rehearsal=name, limit=limit, end=end, whole=REHEARSAL_RUN, reserved=REHEARSAL_RESERVED_RUN, result="rehearsal.json", accounted=accounted)
 
 
 def kind_of(setting):
