@@ -1,5 +1,5 @@
 // A worker in a process of its own, for the tests that end one from outside: it takes the lease when it can, makes
-// one pass and prints the steps it made. With a step number as its last argument it kills itself, as `kill -9`
+// one pass and prints the steps it made and when it took the lease. With a step number as its last argument it kills itself, as `kill -9`
 // would, when it has made that many steps.
 import { Indexer, SYSTEM_CLOCK, type IndexerOptions, type Step } from '../src/indexer.ts';
 import { openSessionIndex } from '../src/session-index.ts';
@@ -27,7 +27,8 @@ while (!indexer.acquire()) {
   if (Date.now() - started > WAIT_FOR_LEASE_MILLISECONDS) throw new Error('the lease did not come free');
   await new Promise((resolve) => { setTimeout(resolve, options.times.leaseExpiry); });
 }
+const acquired = index.catalogue.lease()?.acquired;
 await indexer.pass(setting, RUNNING);
 indexer.release();
 index.close();
-process.stdout.write(JSON.stringify(steps));
+process.stdout.write(JSON.stringify({ steps, acquired }));

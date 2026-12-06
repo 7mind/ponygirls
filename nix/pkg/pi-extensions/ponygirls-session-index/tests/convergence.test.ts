@@ -128,7 +128,7 @@ test('the worker killed after each of its steps and started again ends as the wo
 
     const reference = join(scratch, 'reference');
     cpSync(base, reference, { recursive: true });
-    const steps: Step[] = JSON.parse((await worker(reference, corpus.agentDirectory, 'conversation-and-main-activity', 'never', 'second')).stdout);
+    const { steps }: { steps: Step[] } = JSON.parse((await worker(reference, corpus.agentDirectory, 'conversation-and-main-activity', 'never', 'second')).stdout);
     const kinds: Step[] = ['state', 'registered', 'retired', 'removed', 'forgotten', 'activity-claimed', 'activity-released', 'conversation-put', 'activity-put', 'advanced', 'settled'];
     assert.deepEqual([...new Set(steps)].sort(), [...kinds].sort(), 'the worker that is killed makes steps of every kind');
     const referenceIndex = openSessionIndex(reference, NO_REDACTION);
