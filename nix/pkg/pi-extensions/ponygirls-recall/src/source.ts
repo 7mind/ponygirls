@@ -97,6 +97,8 @@ export type SourceReading =
   | { readonly kind: 'hits'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly mode?: string;
     readonly forwarded?: ForwardedFrom }
   | { readonly kind: 'failed'; readonly reason: string }
+  /** The tool ended the search at a bound of its own and gave nothing of a result. */
+  | { readonly kind: 'timed-out'; readonly reason: string }
   /** The outcome is no answer the adapter knows: the core reports it with the beginning of the text, and guesses nothing. */
   | { readonly kind: 'unreadable' };
 
