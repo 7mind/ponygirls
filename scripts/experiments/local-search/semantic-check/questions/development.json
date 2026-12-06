@@ -1,0 +1,314 @@
+{
+ "author": "claude-fable-5-2 (Anthropic), the agent of unit S5a, as the harness names its model",
+ "questions": [
+  {
+   "target": "t001",
+   "paraphrase": "What did the suites actually exercise for this ontology work, and what was faked on the frontend side?",
+   "lookup": "coordinator lock inversion",
+   "failed": []
+  },
+  {
+   "target": "t002",
+   "paraphrase": "What conditions does the study contrast when an agent has to patch a bug after earlier evidence was swapped for stubs, and how is success judged?",
+   "lookup": "opaque prefix nonce",
+   "failed": []
+  },
+  {
+   "target": "t003",
+   "paraphrase": "Where is the proof bundle for the login hardening audit kept, and what sort of end-to-end coverage does it lack?",
+   "lookup": "sha256sum check quiet",
+   "failed": []
+  },
+  {
+   "target": "t004",
+   "paraphrase": "How do I kick off the complete end-to-end checks against a compiled binary, and which permissions is the unprivileged app login limited to?",
+   "lookup": "CREATEDB CREATEROLE",
+   "failed": []
+  },
+  {
+   "target": "t005",
+   "paraphrase": "How does a caller keep looking at a fixed snapshot of a transcript together with its labels over successive fetches, and what comes back when that snapshot has been garbage-collected?",
+   "lookup": "indexed-view-retired",
+   "failed": []
+  },
+  {
+   "target": "t006",
+   "paraphrase": "When the coding agent's memory is deliberately wiped mid-experiment, what does it still get to keep, and how is grading kept apart from the helper process's markers?",
+   "lookup": "induced reset",
+   "failed": []
+  },
+  {
+   "target": "t007",
+   "paraphrase": "What is the lifecycle of a permission for outbound calls in this plugin — who may hand it out, how is a single invocation spent, and are broken attempts given back?",
+   "lookup": "unforgeable live object",
+   "failed": [
+    "What is the lifecycle of a permission for outbound calls in this plugin — who may hand it out, how is a single use spent, and are broken attempts given back?"
+   ]
+  },
+  {
+   "target": "t008",
+   "paraphrase": "What steps were agreed and how much has been proven up to now for introducing per-conversation directives and the denser panel arrangement in the critic plugin?",
+   "lookup": "semantically colored headers",
+   "failed": [
+    "What steps were agreed and how much has been proven so far for introducing per-conversation directives and the denser panel arrangement in the critic plugin?"
+   ]
+  },
+  {
+   "target": "t009",
+   "paraphrase": "After Postgres bounces, how does a background task that hit a temporary outage get paused and resumed — what is the delay schedule and when does it give up?",
+   "lookup": "holdTransient",
+   "failed": []
+  },
+  {
+   "target": "t010",
+   "paraphrase": "If I switch a capability of the reviewer plugin off, what happens to permissions previously handed out and to in-flight jobs, and may a mere options tweak kick off outbound requests?",
+   "lookup": "navigation epoch",
+   "failed": []
+  },
+  {
+   "target": "t011",
+   "paraphrase": "What approach is suggested so a developer no longer has to comprehend all that an assistant produces from short instructions, and which earlier findings shape that approach?",
+   "lookup": "intent ledger",
+   "failed": []
+  },
+  {
+   "target": "t012",
+   "paraphrase": "What does this bookkeeping utility deliberately leave unguaranteed, and how do I launch its automated suite?",
+   "lookup": "jointly rewritten snapshots",
+   "failed": []
+  },
+  {
+   "target": "t037",
+   "paraphrase": "How much does each of the edge-hosted categorisation models charge for prompts, and how large a prompt can each take?",
+   "lookup": "clef-omni",
+   "failed": []
+  },
+  {
+   "target": "t038",
+   "paraphrase": "Which spec verifies that payloads serialized by the frontend language survive being deserialized and written back out on the server, and that the argument definitions shipped to callers agree with the auto-produced ones?",
+   "lookup": "WireSchemaSuite",
+   "failed": [
+    "Which spec verifies that payloads serialized by the frontend language survive a parse-and-reserialize pass on the server, and that the argument definitions shipped to callers agree with the auto-produced ones?"
+   ]
+  },
+  {
+   "target": "t039",
+   "paraphrase": "In the chat extension, how is it decided why a resumed conversation begins paused — was it a user cancel or an unclean shutdown?",
+   "lookup": "holdCauseAtStart",
+   "failed": []
+  },
+  {
+   "target": "t040",
+   "paraphrase": "Why does the end-to-end launcher script bail out when the computer is busy, and how does it keep the package manager from touching my personal settings?",
+   "lookup": "LOAD_LIMIT",
+   "failed": []
+  },
+  {
+   "target": "t041",
+   "paraphrase": "In the pilot's coded transcripts, did the assistant bundle the single-case permission and the standing permission into a combined request, and did it hold back from launching graphics-card jobs until the reply came?",
+   "lookup": "rehearse.py synthetic",
+   "failed": []
+  },
+  {
+   "target": "t042",
+   "paraphrase": "Is there coverage showing that bundled frontend assets are served with a validator so a repeat conditional fetch returns not-modified with a year-long freshness lifetime?",
+   "lookup": "etag immutable",
+   "failed": []
+  },
+  {
+   "target": "t043",
+   "paraphrase": "Where does the archive's web UI build the sample invocation payloads it shows for each MCP endpoint?",
+   "lookup": "toolRequestExample",
+   "failed": []
+  },
+  {
+   "target": "t044",
+   "paraphrase": "Which code draws the histogram of prompt lengths in the spending panel, together with its colour guide and the tabular alternative?",
+   "lookup": "distLegend",
+   "failed": []
+  },
+  {
+   "target": "t045",
+   "paraphrase": "Which checks confirm that chat alerts only unlock the sandbox's terminal-multiplexer lookup when alerts are switched on with a credential, and that the credential's location gets mounted non-writable?",
+   "lookup": "allowTmuxWindowQuery",
+   "failed": []
+  },
+  {
+   "target": "t046",
+   "paraphrase": "Is there coverage proving that a follow-up assignment lined up for a supervised process does not begin while its offspring have yet to finish?",
+   "lookup": "settleOnInterrupt",
+   "failed": []
+  },
+  {
+   "target": "t047",
+   "paraphrase": "How is the per-account setup for the AI assistants organised — which separate pieces does the top-level entry pull in and what does each cover?",
+   "lookup": "thin aggregator",
+   "failed": []
+  },
+  {
+   "target": "t048",
+   "paraphrase": "Where do the messaging backend's specs define their stock participants and default quotas, and how do they fabricate a bare-bones peer description for a given connection?",
+   "lookup": "PresenceWindow RetentionDays",
+   "failed": []
+  },
+  {
+   "target": "t073",
+   "paraphrase": "Which places raise or expect the exception meaning the analytics column store never became ready before the deadline?",
+   "lookup": "clickhouse-unreadable",
+   "failed": []
+  },
+  {
+   "target": "t074",
+   "paraphrase": "Where does the delegation plugin expose, to whoever asks for a roster, that persisting its durable log has broken?",
+   "lookup": "pendingExternalBilling",
+   "failed": []
+  },
+  {
+   "target": "t075",
+   "paraphrase": "Which write-ups mention things that are obsolete or superseded, like an older page-scraping interface or a withdrawn package publication?",
+   "lookup": "htmlLabels",
+   "failed": []
+  },
+  {
+   "target": "t076",
+   "paraphrase": "In the per-account module checks, which lines cover the launch guard that skips bringing up the memory daemon while a data-move flag is present?",
+   "lookup": "noMarkUnder",
+   "failed": []
+  },
+  {
+   "target": "t077",
+   "paraphrase": "Where is the routine that derives per-conversation option tweaks from the history defined and called in the critic plugin?",
+   "lookup": "SessionPreferenceReader",
+   "failed": []
+  },
+  {
+   "target": "t078",
+   "paraphrase": "Which derivations and per-account configs mention the namespace-based jail utility that the unattended-mode launcher relies on?",
+   "lookup": "RITES_BWRAP",
+   "failed": []
+  },
+  {
+   "target": "t079",
+   "paraphrase": "Which study drivers switch off automatic re-attempts of LLM calls, and which ones allow a couple?",
+   "lookup": "maxRetryDelayMs",
+   "failed": []
+  },
+  {
+   "target": "t080",
+   "paraphrase": "Where is the operation that throws away a half-finished labelling result for a span declared, implemented per backend, and exercised?",
+   "lookup": "AnnotationContinuationPoolTest",
+   "failed": []
+  },
+  {
+   "target": "t097",
+   "paraphrase": "What got modified in the critic add-on between these two revisions, and did the delegation add-on change too?",
+   "lookup": "decisions cuckoo presentation",
+   "failed": []
+  },
+  {
+   "target": "t098",
+   "paraphrase": "When did the quota meter learn to handle corporate plans and prepaid funds lacking a visible total, and what else went in around then?",
+   "lookup": "private-overlay endpoints",
+   "failed": []
+  },
+  {
+   "target": "t099",
+   "paraphrase": "Across these revisions, which frontend sources of the memory service and which docs of the artifact host were altered?",
+   "lookup": "portable_root_probe",
+   "failed": []
+  },
+  {
+   "target": "t100",
+   "paraphrase": "Which changes in early November dealt with restyling the apps' dashboards — colour scheme and mobile-friendly arrangement?",
+   "lookup": "slate palette",
+   "failed": []
+  },
+  {
+   "target": "t101",
+   "paraphrase": "What were the latest changes to the plugin that swaps old command results for pointers — when did it gain lookup via the new engine and ranked retrieval?",
+   "lookup": "stale thinking blocks",
+   "failed": []
+  },
+  {
+   "target": "t102",
+   "paraphrase": "Which change stopped the memory backend from consuming an oversized sign-in payload sent by an anonymous client?",
+   "lookup": "RefusedBodyHttpTest",
+   "failed": []
+  },
+  {
+   "target": "t103",
+   "paraphrase": "In what sequence were the patches introduced that let each profile opt out of having its data made discoverable, and that rank queued tasks by how long they have sat?",
+   "lookup": "asciinema terminal recordings",
+   "failed": []
+  },
+  {
+   "target": "t104",
+   "paraphrase": "Which emitted frontend stubs and Python checks were added to the file-hosting service when in-place modification of stored entries arrived?",
+   "lookup": "DomainManureApiFacade",
+   "failed": []
+  },
+  {
+   "target": "t121",
+   "paraphrase": "What fix prevents the memory service's spec harness from mistaking a different program already bound to the port for the newly spawned child being up?",
+   "lookup": "ownReady signalCode",
+   "failed": []
+  },
+  {
+   "target": "t122",
+   "paraphrase": "When was the Apple-platform jail dependency made to reuse the top-level package set instead of pinning a second copy?",
+   "lookup": "neko-kai sandbox",
+   "failed": [
+    "When was the macOS jail dependency made to reuse the top-level package set instead of pinning a second copy?"
+   ]
+  },
+  {
+   "target": "t123",
+   "paraphrase": "Why was an auditing agent's sign-off turned down when it included a zero-length sequence of objections, and where was the logic loosened?",
+   "lookup": "validateGateDecision",
+   "failed": []
+  },
+  {
+   "target": "t124",
+   "paraphrase": "In the chat frontend, which of a logged-in human's pending actions survive when their token is renewed, and what makes those actions stop permanently?",
+   "lookup": "replaceCredential",
+   "failed": []
+  },
+  {
+   "target": "t125",
+   "paraphrase": "Which shell checks verify that the jail launcher hands a secret over as an isolated duplicate rather than exposing the original location or the secret's text?",
+   "lookup": "yolo OVERRIDE_FILE",
+   "failed": []
+  },
+  {
+   "target": "t126",
+   "paraphrase": "How do the CI derivations for the objective-tracking and delegation plugins wire in the harness's library before compiling and executing their specs?",
+   "lookup": "pi-subagents-test",
+   "failed": []
+  },
+  {
+   "target": "t139",
+   "paraphrase": "Which auto-emitted backend types exist for the knowledge-graph service's review-and-publish pipeline?",
+   "lookup": "CurationAuditStage",
+   "failed": []
+  },
+  {
+   "target": "t140",
+   "paraphrase": "How big are the auto-emitted protocol classes of the chat backend, counted per source?",
+   "lookup": "BaboonByteString",
+   "failed": []
+  },
+  {
+   "target": "t141",
+   "paraphrase": "What recorded vendor responses and spec modules does the quota dashboard's suite ship with?",
+   "lookup": "xai_invoice_preview",
+   "failed": []
+  },
+  {
+   "target": "t142",
+   "paraphrase": "Which container experiments were captured for the column-database persistence proposal?",
+   "lookup": "staged_fsync",
+   "failed": []
+  }
+ ],
+ "dropped": []
+}
