@@ -72,7 +72,7 @@ async function world(): Promise<World> {
   await report(peers.carol, Activity.Idle);
   await report(peers.dave, Activity.Idle);
   const markers = ["qqqqqq", "rrrrrr", "ssssss"];
-  return { scheduler, contract, service: contract.service, peers, session: { endpoint: "https://blabber.example", client: self.client, room: ROOM, sessionKey: self.key, self: self.handle, owner: "pavel", nextMarker: () => markers.shift()!,
+  return { scheduler, contract, service: contract.service, peers, session: { client: self.client, room: ROOM, sessionKey: self.key, self: self.handle, owner: "pavel", nextMarker: () => markers.shift()!,
     search: { memory: new SearchMemory(), scheduler, timing: PRODUCTION_TIMING } } };
 }
 
@@ -285,7 +285,7 @@ test("a tool call that cannot reach the server fails as unavailable; a cancelled
       ? Promise.reject(new TypeError("fetch failed: ECONNREFUSED"))
       : new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true })),
   });
-  const session: ToolSession = { endpoint: "https://blabber.example", client, room: ROOM, sessionKey: "pi:s", self: null, owner: null, nextMarker: () => "tttttt",
+  const session: ToolSession = { client, room: ROOM, sessionKey: "pi:s", self: null, owner: null, nextMarker: () => "tttttt",
     search: { memory: new SearchMemory(), scheduler, timing: PRODUCTION_TIMING } };
   const failed = async (work: Promise<unknown>): Promise<Error> => {
     try {

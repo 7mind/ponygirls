@@ -13,7 +13,6 @@ import { registerBlabber } from '../../ponygirls-blabber/index.ts';
 import { MARKER_ALPHABET } from '../../ponygirls-blabber/src/framing.ts';
 import { OWN_USER_MESSAGE_RULES, OWN_USER_MESSAGE_VARIANT } from '../../ponygirls-blabber/src/policy.ts';
 import { PRODUCTION_TIMING } from '../../ponygirls-blabber/src/timing.ts';
-import { SEARCH_WITHHELD } from '../../ponygirls-blabber/src/tool.ts';
 import { ManualScheduler, settle, TEST_EPOCH_MS } from '../../ponygirls-blabber/tests/support/manual-scheduler.ts';
 import { ScriptedService } from '../../ponygirls-blabber/tests/support/contract.ts';
 import { RECALL_FIRST_LINE, answerOf, answerText } from '../src/answer.ts';
@@ -120,7 +119,6 @@ test('an answer in another form than the adapter reads fails the source and show
     ['a line that is neither the tool\'s nor a message\'s', text(all => [...all.slice(0, 3), 'The kestrel gateway restart is done node by node.', ...all.slice(3)])],
     ['fewer hits than the first line counts', text(all => all.filter(line => !line.includes('] rank 3 ·') && !line.startsWith(`${marker}| Remember`)))],
     ['another mode than was asked for', text(all => [all[0].replace(', lexical search in ', ', hybrid search in '), ...all.slice(1)])],
-    ['the text that withholds a search', { ...good, text: SEARCH_WITHHELD }],
     ['no text', { ...good, text: '' }],
   ];
   for (const [label, outcome] of variants) {
