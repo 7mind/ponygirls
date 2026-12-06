@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Api } from "./api.ts";
 import { Connect } from "./Connect.tsx";
 import { connectionTone, Masthead, SignedOutMasthead, UiIcon, type ConnectionView } from "./Masthead.tsx";
@@ -11,7 +11,8 @@ import { RoomPage, roomArchived, UpdateNotice, type AdminView, type ConnectionBa
 import { ModerationDialog, type ModerationAct } from "./Moderation.tsx";
 import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
-import { isAccountHash, parseRoute, ROOMS_HASH, roomHash, SEARCH_HASH, type Route } from "./router.ts";
+import { isForeignHash, isModelsHash, parseRoute, ROOMS_HASH, roomHash, SEARCH_HASH, type ModelsView, type Route } from "./router.ts";
+import { readModelsView } from "./models-view.ts";
 import { SearchPage, type SearchActions } from "./SearchPage.tsx";
 import type { LiveRuntime, SocketLike } from "./live.ts";
 import { broadcastNotices, type IdentityNotices } from "./notices.ts";
@@ -27,6 +28,8 @@ export interface Environment {
   clock: Clock;
   live: LiveRuntime;
   notices: IdentityNotices;
+  /** Whether the server has a Models view (`models-view.ts`). */
+  modelsView(): Promise<boolean>;
 }
 
 /** A browser `WebSocket` seen through the connection's narrower interface. */
@@ -59,30 +62,50 @@ export function browserEnvironment(): Environment {
     clock,
     live: { ...clock, random: () => Math.random(), nonce, open: () => socket(url) },
     notices: broadcastNotices(),
+    modelsView: () => readModelsView((input, init) => fetch(input, init)),
   };
 }
 
-/** The route shown now; fragments of the account module (`#account…`) leave it as it is. `replace` replaces the fragment
- * without a history entry, and the route follows it (a replacement fires no `hashchange`). */
-function useRoute(): { route: Route; replace(hash: string): void } {
+/** The route shown now; fragments of the account module (`#account…`) and of the Models view (`#models…`, unless the
+ * server is known to have none: `modelsView`) leave it as it is. `replace` replaces the fragment without a history
+ * entry, and the route follows it (a replacement fires no `hashchange`). */
+function useRoute(modelsView: ModelsView): { route: Route; replace(hash: string): void } {
   const read = (): Route => parseRoute(location.hash) ?? { name: "home" };
   const [route, setRoute] = useState<Route>(read);
   const replace = useCallback((hash: string) => {
     history.replaceState(history.state, "", hash);
     setRoute(parseRoute(hash) ?? { name: "rooms" });
   }, []);
+  const models = useRef(modelsView);
+  models.current = modelsView;
+  const changed = useCallback(() => {
+    if (isForeignHash(location.hash, models.current)) return;
+    const parsed = parseRoute(location.hash);
+    if (parsed === null) { history.replaceState(history.state, "", ROOMS_HASH); setRoute({ name: "rooms" }); return; }
+    setRoute(parsed);
+  }, []);
   useEffect(() => {
-    const changed = () => {
-      if (isAccountHash(location.hash)) return;
-      const parsed = parseRoute(location.hash);
-      if (parsed === null) { history.replaceState(history.state, "", ROOMS_HASH); setRoute({ name: "rooms" }); return; }
-      setRoute(parsed);
-    };
     changed();
     window.addEventListener("hashchange", changed);
     return () => window.removeEventListener("hashchange", changed);
-  }, []);
+  }, [changed]);
+  // The server has answered that it has no Models view: a models fragment the page stands on, left alone until then,
+  // is read now, as every fragment that is no route. No other address is read again.
+  useEffect(() => { if (modelsView === false && isModelsHash(location.hash)) changed(); }, [modelsView, changed]);
   return { route, replace };
+}
+
+/** Whether the server has a Models view: asked once for each workspace (`serial`), never on a timer; `null` while
+ * there is no workspace and until the server has answered for this one. */
+function useModelsView(ask: () => Promise<boolean>, serial: number | null): ModelsView {
+  const [answer, setAnswer] = useState<{ serial: number; has: boolean } | null>(null);
+  useEffect(() => {
+    if (serial === null) return;
+    let current = true;
+    void ask().then((has) => { if (current) setAnswer({ serial, has }); });
+    return () => { current = false; };
+  }, [ask, serial]);
+  return answer !== null && answer.serial === serial ? answer.has : null;
 }
 
 /** A form of the account module's own session change while it submits: the password section's, or the form of a link
@@ -120,7 +143,8 @@ export function App({ environment }: { environment: Environment }) {
     return { shell, echo };
   }, [environment]);
   const state = useSyncExternalStore(shell.subscribe, shell.snapshot);
-  const { route, replace } = useRoute();
+  const modelsView = useModelsView(environment.modelsView, state.kind === "signed-in" || state.kind === "held" ? state.serial : null);
+  const { route, replace } = useRoute(modelsView);
   useEffect(() => {
     shell.identify();
     // The account module's own event (a sign-out completed here, its area torn down): this tab reads the identity and
@@ -140,15 +164,20 @@ export function App({ environment }: { environment: Environment }) {
   // Another account's workspace starts on the room list (view 3e).
   useEffect(() => { if (state.kind === "signed-in" && state.previous !== null) location.hash = ROOMS_HASH; }, [state]);
 
-  // One element for the workspace and its hold: the account outlet stays the same node when the hold begins.
-  if (state.kind === "signed-in" || state.kind === "held") return <Session key={state.serial} workspace={state.workspace}>
-    {state.kind === "held" ? <Held /> : <SignedIn workspace={state.workspace} previous={state.previous} route={route} replace={replace} now={environment.clock.now} />}
+  // One element for the workspace and its hold: the account outlet stays the same node when the hold begins. The
+  // Models view is of a signed-in page on a server that has it: a hold has no outlet for it (the view's own refused
+  // read would tell the account module to verify again, which a hold does not do).
+  const models = state.kind === "signed-in" && modelsView === true;
+  if (state.kind === "signed-in" || state.kind === "held") return <Session key={state.serial} workspace={state.workspace} models={models}>
+    {state.kind === "held" ? <Held /> : <SignedIn workspace={state.workspace} previous={state.previous} route={route} replace={replace} now={environment.clock.now} models={models} />}
   </Session>;
   return <SignedOut state={state} retry={() => shell.identify()} />;
 }
 
-/** A workspace's views and its account outlet, the outlet after them (a sibling of their `<main>`). */
-function Session({ workspace, children }: { workspace: Workspace; children: ReactNode }) {
+/** A workspace's views and its account outlet, the outlet after them (a sibling of their `<main>`); and after it,
+ * where `models`, the routed outlet of the shared Models view, a sibling of the same `<main>` under the same parent
+ * for as long as it is rendered. */
+function Session({ workspace, models, children }: { workspace: Workspace; models: boolean; children: ReactNode }) {
   const snapshot = useSyncExternalStore(workspace.subscribe, workspace.snapshot);
   // While an own operation is in flight the outlet is not replaced (its request would be aborted): the reduction's new
   // node follows at the settlement.
@@ -160,6 +189,7 @@ function Session({ workspace, children }: { workspace: Workspace; children: Reac
     {/* A new node at every reduction of authority: the shared module has no unmount of its own; it ends the area of an
         outlet that left the document (its reads aborted, nothing it rendered kept) and mounts a new one afresh. */}
     <div key={`account-outlet:${outlet}`} data-account-outlet="" data-account-user-id={snapshot.identity.userId} hidden />
+    {models && <div key="models-outlet" data-models-outlet="routed" hidden />}
   </>;
 }
 
@@ -189,7 +219,10 @@ function useBody(className: string): void {
   useEffect(() => { document.body.className = className; }, [className]);
 }
 
-function SignedIn({ workspace, previous, route, replace, now }: { workspace: Workspace; previous: string | null; route: Route; replace(hash: string): void; now: () => number }) {
+/** `models`: whether the server has a Models view, which the user menu then offers. */
+function SignedIn({ workspace, previous, route, replace, now, models }: {
+  workspace: Workspace; previous: string | null; route: Route; replace(hash: string): void; now: () => number; models: boolean;
+}) {
   const snapshot = useSyncExternalStore(workspace.subscribe, workspace.snapshot);
   const identity = snapshot.identity;
   const [lastRoom, setLastRoom] = useState<string | null>(null);
@@ -221,7 +254,19 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   const [joining, setJoining] = useState<{ room: string; instance: number; losses: number } | null>(null);
   const instances = useRef(0);
   const [focusKey, setFocusKey] = useState(0);
-  useBody(shown.name === "room" ? "split-shell bb-room" : "on-canvas");
+  // The Models page covers `<main>` as an account page does; the shared module says when it opens and closes. While it
+  // is open the page is a document that scrolls, also over a room, whose split shell does not.
+  const [modelsOpen, setModelsOpen] = useState(false);
+  useLayoutEffect(() => {
+    const onRoute = (event: Event) => {
+      if (!(event instanceof CustomEvent) || typeof event.detail !== "object" || event.detail === null || typeof event.detail.open !== "boolean")
+        throw new Error("models:route requires detail.open");
+      setModelsOpen(event.detail.open);
+    };
+    document.addEventListener("models:route", onRoute);
+    return () => document.removeEventListener("models:route", onRoute);
+  }, []);
+  useBody(shown.name === "room" && !modelsOpen ? "split-shell bb-room" : "on-canvas");
   useEffect(() => { document.title = pageTitle(snapshot.rooms.value, room); }, [snapshot.rooms.value, room]);
 
   const networkFailed = (snapshot.rooms.error?.network ?? false) || (snapshot.room?.timeline.error?.network ?? false) || (snapshot.room?.roster.error?.network ?? false);
@@ -355,7 +400,7 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   useEffect(() => { if (moderating !== null && !actOpen) setModerating(null); }, [moderating, actOpen]);
   return <>
     <a className="skip-link" href="#/" onClick={(event) => { event.preventDefault(); document.getElementById("main")?.focus(); }}>Skip to content</a>
-    <Masthead identity={identity} rooms={snapshot.rooms.value} current={room} connection={connection} now={now} search={mastSearch} />
+    <Masthead identity={identity} rooms={snapshot.rooms.value} current={room} connection={connection} now={now} search={mastSearch} models={models} />
     {page}
     {joining !== null && !dialogLost && <JoinDialog key={joining.instance} room={joining.room} limits={identity.limits} join={join} now={now}
       close={() => { const instance = joining.instance; setJoining((current) => current !== null && current.instance === instance ? null : current); }} />}

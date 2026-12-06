@@ -47,7 +47,7 @@ function ThemeMenu() {
   </div>;
 }
 
-function UserMenu({ identity }: { identity: Identity }) {
+function UserMenu({ identity, models }: { identity: Identity; models: boolean }) {
   const overlay = useOverlay();
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => { if (overlay.open) focusMenu(menu.current); }, [overlay.open]);
@@ -62,6 +62,7 @@ function UserMenu({ identity }: { identity: Identity }) {
       <button type="button" {...item} data-account-settings=""><UiIcon name="user" />Account</button>
       <button type="button" {...item} data-account-settings="tokens"><UiIcon name="key" />Access tokens</button>
       {identity.admin && <button type="button" {...item} data-account-settings="users"><UiIcon name="users" />Users</button>}
+      {models && <><div className="menu-sep" role="separator" /><a {...item} href="#models"><UiIcon name="activity" />Models</a></>}
       <div className="menu-sep" role="separator" />
       <button type="button" {...item} data-account-logout=""><UiIcon name="arrow-right" />Sign out</button>
     </div>}
@@ -148,8 +149,10 @@ function MastSearch({ offline, updateRequired, search }: { offline: boolean; upd
 
 export interface MastheadSearch { offline: boolean; updateRequired: boolean; search(query: string): void }
 
-export function Masthead({ identity, rooms, current, connection, now, search }: {
+/** `models`: whether the server has a Models view, which the user menu then offers. */
+export function Masthead({ identity, rooms, current, connection, now, search, models }: {
   identity: Identity; rooms: readonly RoomEntry[] | null; current: string | null; connection: ConnectionView; now: () => number; search: MastheadSearch;
+  models: boolean;
 }) {
   return <header className="masthead bb-masthead">
     <Brand />
@@ -159,7 +162,7 @@ export function Masthead({ identity, rooms, current, connection, now, search }: 
       <a className="btn btn-ghost btn-icon show-sm" href={SEARCH_HASH} aria-label="Search"><UiIcon name="search" /></a>
       <ConnectionIndicator view={connection} now={now} />
       <ThemeMenu />
-      <UserMenu identity={identity} />
+      <UserMenu identity={identity} models={models} />
     </div>
   </header>;
 }
