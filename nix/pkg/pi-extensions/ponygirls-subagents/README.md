@@ -312,9 +312,9 @@ otherwise); the fresh worktree is canonicalized once, so the recorded
 workdir and pool namespace name the allocation-time physical target even
 if a configured alias is later removed or retargeted. Logical repo IDs
 stay unrestricted plain strings. The
-directory must already exist; under the yolo sandbox it must also be listed
-in `smind.hm.dev.llm.yolo.extraReadWritePaths` (missing paths are skipped
-there, so an unlisted root is not persistently visible). The pooled root
+directory must already exist; under the yolo sandbox it must also have an
+`access = "rw"` grant in `smind.hm.dev.llm.yolo.mounts` (missing paths are
+skipped, so an unlisted root is not persistently visible). The pooled root
 stays hidden from sandbox tool views except the child's own workspace:
 sibling and other-session pooled content is masked even under an approved
 read root covering the pool. The mask covers retained pools too: reallocating
