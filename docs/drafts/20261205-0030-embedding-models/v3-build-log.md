@@ -613,3 +613,22 @@ C2 and C5 changed.
 **Unchanged**: the route's statuses and their table, every other member of the answers, the loop and what it
 writes, the store's statements (`IndexProfiles.archive`, `rebuilding`), `ModelMeasurements`, `ModelsTiming`, the
 mount, the migration, the log's lines.
+
+### The whole run, and the commits
+
+On the coordinator's word (16:49 UTC, for a start not before 17:00), once, on the head `c954b30a5` (the tree
+clean), inside `nix develop .#chronicle`, with no other checkout's whole Chronicle lane running and a 1-minute load
+of 33 at its start:
+
+| Lane | Result | Suites | Cases | Failed, ignored | Time | From, to (UTC) | Log |
+|---|---|---:|---:|---|---:|---|---|
+| `chronicle/scripts/test.sh backend` (16 groups, one PostgreSQL cluster each) | PASS | 262 | 2,929 | 0, 0 | 482 s | 17:00:20, 17:08:22 | `C/lane-backend.log`, `C/lane-backend.out` |
+
+The four cases more than group 1's lane are the corrections' (`ModelsMountTest` 8 for 6, `ModelMarksTest` 8 for 6).
+No case failed, by a time bound or otherwise, so nothing was run alone. The ClickHouse lane, a native build, a
+browser run, `scripts/verify` and a Nix check were not run. Every cluster of the single-suite runs was stopped and
+removed by its runner.
+
+`8678c39e6` C2; `de62b9c00` C5, `c954b30a5` its case of the order; `c5af15489` C3; `b2dc588b0` C6, `f75452774` the
+finding's own run, `cd86d5d4b` the observation narrowed to the held tables; `591abacc2` C4; `cdf68c2c6` C1;
+`421cead9c`, `8de6736aa` and this section, the log. Nothing was pushed; `main` was not merged.
