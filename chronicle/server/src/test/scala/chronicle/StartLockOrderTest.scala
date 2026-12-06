@@ -3,6 +3,7 @@ package chronicle
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import java.util.UUID
+import ponygirls.retrieval.CandidatePolicy
 import scala.util.Using
 
 /** Connections that keep the statements of each transaction apart: the text of every statement prepared on a
@@ -225,5 +226,101 @@ final class StartLockOrderTest extends munit.FunSuite {
       UploadHooks.outcome(start)
     } finally hold.release()
     assertEquals((f.queued,f.broken),(f.nothingQueued,Nil))
+  }}
+
+  // ---- The reads of the search ports (slice 5 of the unit) ----
+  // A search by meaning and an Archive read with an operand in such a mode are transactions of the release before the
+  // forms. Slice 5 changed one statement of them on a space of the form `piece` (the check of the configured space's
+  // descriptor selects the space's form: the same table, at the same place) and gave a space of the form `text`
+  // statements of its own for the leg, the exact pass and the hybrid legs, which name the space's two tables, that no
+  // start locks, beside what the statements of the form `piece` name. So on either form such a read first names the
+  // tables that a start locks in the order of `f906b4eb2`, and names no other of them (A10: "for a space of either
+  // form").
+  /** A store of a space of the form `form` on a pool that records. */
+  private def reading(form: SpaceForm)(run: (PostgresStore,Database,RecordedTransactions) => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form) { base =>
+    val transactions=new RecordedTransactions
+    Using.resource(Database.withFactory(base.config,base.catalog,transactions)) { db =>
+      val store=new PostgresStore(base.config,base.catalog,db,Some(form))
+      try run(store,db,transactions) finally store.close()
+    }
+  }
+  private val everything=SearchFilter(None,None,None,None,Nil)
+  private def turned(theta: Double,turn: Double): List[Double] = List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
+  /** A budget whose first pass meets one tuple (SemanticLegBudgetTest's device): beside another owner's pieces nearest
+    * the query a leg through the index of the search rows comes back short, and the transaction goes on to the count
+    * of the visible set and the exact pass. */
+  private val onePass=SemanticLegBudget(1,50,10000,64,5000)
+  /** What the reads below read: two sessions of another owner whose pieces are nearest the query, twice a batch of the
+    * index's scan; a session of the reader with three stored pieces, farther; a session of the reader that the worker
+    * published. Returns the reader's two sessions. */
+  private def searchable(store: PostgresStore,db: Database): (UUID,UUID) = {
+    val f=new Archive(store)
+    def session(owner: String,label: String,pieces: List[(String,List[Span],List[Double])]): UUID = {
+      val receipt=f.archive.ingest(owner,request(List(message("n0-alpha",0,s"needle $label")),None,0))
+      TestPublications.stored(db,ArchiveStateFixtures.claim(store,owner),pieces.map((text,spans,vector) => IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,text,"synthetic",Nil,spans,0.0),vector)))
+      receipt.sessionId
+    }
+    // The other owner's pieces have a text each: in a space of the form `text` they are as many entries of the index.
+    val hidden=CandidatePolicy.efSearch
+    (0 until 2).foreach(n => session("c",s"hidden $n",List.tabulate(hidden)(index => (s"needle hidden $n piece $index",Nil,turned(0.002+0.08*(n*hidden+index)/(2*hidden),index*2.399)))))
+    // The reader's pieces are the message's first word, by its span: pieces that an Archive read can show as evidence.
+    val own=session("a","own",List.tabulate(3)(index => ("needle",List(Span("n0-alpha",0,6)),turned(0.3+0.001*index,index*2.399))))
+    val worked=f.first("a",steady(6)); drain(f.worker)
+    db.transaction(c => Sql.exec(c,"ANALYZE"))
+    (own,worked)
+  }
+  /** The transactions of a read: the read itself, and the read of the indexing epoch that verifies it afterwards. Each
+    * as the tables that a start locks, in the order in which it first names them. */
+  private def orders(transactions: RecordedTransactions)(read: => Any): List[List[String]] = { transactions.taken(); read; transactions.taken().map(StartLocks.named) }
+  private val reader=List(preferences,"ch_users","ch_owner_targets","ch_index_profiles","ch_embedding_spaces","ch_sources","ch_generations","ch_jobs","ch_members")
+  /** The orders at `f906b4eb2`, by the same recording there (the unit's build log names its output). A search by
+    * meaning, whatever its mode, its filter, its scope and its budget; the oracle of the search rules, which reads the
+    * chunks and no search row; an Archive read with one operand in semantic mode, and with one or two in hybrid mode,
+    * which names the lineages' segments before the search rows; a source search, which reads its evidence after. */
+  private val searchOrder=reader++List("ch_search_chunks","ch_revision_info","ch_lineage_segments","ch_revisions","ch_chunks","ch_security_epoch")
+  private val oracleOrder=reader++List("ch_revision_info","ch_lineage_segments","ch_chunks","ch_revisions","ch_security_epoch")
+  private val browseSemanticOrder=reader++List("ch_revision_info","ch_search_chunks","ch_lineage_segments","ch_security_epoch")
+  private val browseHybridOrder=reader++List("ch_revision_info","ch_lineage_segments","ch_search_chunks","ch_security_epoch")
+  private val evidence=List("ch_revisions","ch_chunks","ch_security_epoch")
+  /** The read of the indexing epoch that follows every such read, a transaction of its own. */
+  private val verified=List("ch_security_epoch")
+  private val budgets=List("the production budget" -> SemanticLegBudget.production,"a first pass of one tuple" -> onePass)
+
+  for(form <- List(SpaceForm.Piece,SpaceForm.Text))
+  test(s"A10: a search by meaning, on a space of the form ${form.toString.toLowerCase}, asks for the tables that a start locks in the order of the release before the forms: in semantic and in hybrid mode, with a filter, under a scope, under the production budget and with a first pass of one tuple, and the oracle") { reading(form) { (store,db,transactions) =>
+    val (own,worked)=searchable(store,db)
+    val vector=Some(turned(0.0,0.0))
+    def query(text: String,mode: SearchMode,filter: SearchFilter): SearchQuery = SearchQuery(text,mode,filter,10,0)
+    val scope=SessionScope(List(own,worked),Nil)
+    val obtained=for((budget,value) <- budgets; index=new PostgresSearch(db,store.postgres,store.config,value); (name,read) <- List[(String,() => SearchResult)](
+      "semantic" -> (() => index.search("a",query("",SearchMode.Semantic,everything),vector)),
+      "hybrid" -> (() => index.search("a",query("needle",SearchMode.Hybrid,everything),vector)),
+      "hybrid with a filter" -> (() => index.search("a",query("needle",SearchMode.Hybrid,everything.copy(project=Some("project"))),vector)),
+      "semantic under a scope" -> (() => index.search("a",query("",SearchMode.Semantic,everything),scope,vector,ReadBudget.unrestricted)),
+      "hybrid under a scope" -> (() => index.search("a",query("needle",SearchMode.Hybrid,everything),scope,vector,ReadBudget.unrestricted)),
+      "the oracle, semantic" -> (() => index.searchLegacy("a",query("",SearchMode.Semantic,everything),vector)),
+      "the oracle, hybrid" -> (() => index.searchLegacy("a",query("needle",SearchMode.Hybrid,everything),vector)))) yield {
+      val taken=orders(transactions) { val found=read(); assert(found.hits.nonEmpty,s"$name, $budget: the search found nothing") }
+      s"$name, $budget" -> taken
+    }
+    val pinned=for((budget,_) <- budgets; (name,order) <- List("semantic" -> searchOrder,"hybrid" -> searchOrder,"hybrid with a filter" -> searchOrder,"semantic under a scope" -> searchOrder,"hybrid under a scope" -> searchOrder,
+      "the oracle, semantic" -> oracleOrder,"the oracle, hybrid" -> oracleOrder)) yield s"$name, $budget" -> List(order,verified)
+    assertEquals(obtained.toMap,pinned.toMap)
+  }}
+
+  for(form <- List(SpaceForm.Piece,SpaceForm.Text))
+  test(s"A10: an Archive read with operands that are ranked by meaning, on a space of the form ${form.toString.toLowerCase}, asks for the tables that a start locks in the order of the release before the forms: a browse and a source search, with one operand and with two, in semantic and in hybrid mode, with a restriction, under the production budget and with a first pass of one tuple") { reading(form) { (store,db,transactions) =>
+    searchable(store,db)
+    val vector=turned(0.0,0.0)
+    val expressions=List("mode:semantic needle" -> browseSemanticOrder,"project:project mode:semantic needle" -> browseSemanticOrder,"needle" -> browseHybridOrder,"needle own" -> browseHybridOrder)
+    val obtained=for((budget,value) <- budgets; index=new PostgresArchiveIndex(db,store.postgres,store.config,value); (expression,_) <- expressions; source <- List(false,true)) yield {
+      val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(expression)
+      val vectors=parsed.textOperands.map(ArchiveVector(_,vector))
+      val taken=orders(transactions) { if(source) assert(index.sourceSearch("a",q,parsed,vectors,ReadBudget.unrestricted).page.rows.nonEmpty,expression) else assert(index.browse("a",q,parsed,vectors).rows.nonEmpty,expression) }
+      s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> taken
+    }
+    val pinned=for((budget,_) <- budgets; (expression,order) <- expressions; source <- List(false,true)) yield
+      s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> List(if(source) order.init++evidence else order,verified)
+    assertEquals(obtained.toMap,pinned.toMap)
   }}
 }
