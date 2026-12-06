@@ -232,3 +232,25 @@ What follows, and what does not:
   sessions whose decisions were made under a profile id of "model identity v1" (the model-change specification's
   4.9) are among the sessions of that time. This reading does not say how many of them are: that needs the walk.
 - Not read: any message, any decision, the time of a session's walk.
+
+### `54`: the stored snapshots of the published heads without an epoch (2026-12-06 03:25 UTC; owner's answer Q443)
+
+One statement of counts and sizes through the same wrapper, 2.1 s with the exec (`pg_column_size` of a value stored
+out of line answers from its pointer: nothing is detoasted and no content is read), its plain plan first
+(`54a`: index scans by key and two small sequential scans); the server's statistics views saved before it on the
+reading host; restart counts zero before and after (`out/53-restarts-before.txt`, `out/54-restarts-after.txt`); one
+session of ours at the end. Asked by the measurements of the count before a change of the embedding space (unit
+U7c), which found on synthetic rows that for a published head WITHOUT an epoch the chain's statement and the
+statement of `verified` each evaluate `snapshot->>'digest'` once for each expected window, and that this was 91 %
+of a walk's time. The job of a change of the embedding space (unit U7) sends the same two statements.
+
+| File | What | Answer |
+|---|---|---|
+| `54-u7c-snapshots-of-heads-without-an-epoch` | the published heads whose revision has no epoch (its content is a snapshot of its own): how many, the stored sizes of their snapshots, their head jobs' windows, and windows times stored size | **3,115 heads, none above lineage version 0. Stored snapshots 2.35 GiB together; median 294 kB, 99th percentile 8.7 MB, largest 88.1 MB. 29,001 windows. Windows times stored size: 320 GiB in all, 73.6 GiB for the largest session; the most windows of a head 911** |
+
+What follows, and what does not. As built, a walk of the count and a job of a change read and decompress, for
+these heads, about 640 GiB of stored snapshot bytes between them (two statements a window), 147 GiB for one
+session; each statement by itself reads one snapshot (at most 88 MB stored) and is far below a statement's bound.
+The stored size is the compressed one: what a statement holds in memory is larger, by a factor this reading does
+not give. A head with an epoch (9,896 of the published) has its digest in its envelope (951 bytes on average,
+reading 47b) and has no such cost. How long the 640 GiB take on the team's server was not measured.
