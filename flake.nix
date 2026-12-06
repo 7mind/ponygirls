@@ -603,7 +603,8 @@
           # the three from the packaged tree.
           ponygirls-recall = pkgs.runCommand "ponygirls-recall-test" {
             # git: the Historian takes the session's project from the repository's common directory.
-            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git ];
+            # python3: Manure's own parser of its query expressions reads what the adapter of that source writes.
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git pkgs.python3 ];
             PI_RECALL_EXTENSIONS = "${self.packages.${system}.ponygirls-pi-extensions}";
             PI_OFFLINE = "1";
             PI_TELEMETRY = "0";
@@ -618,6 +619,9 @@
             cp -r ${./nix/pkg/pi-extensions/ponygirls-context-archive} ponygirls-context-archive
             mkdir -p ponygirls-inbox/src
             cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
+            mkdir manure-source
+            cp -r ${./manure/manure} manure-source/manure
+            export RECALL_MANURE_SOURCE=$PWD/manure-source
             mkdir -p node_modules/@ponygirls node_modules/@earendil-works
             ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/chronicle-api node_modules/@ponygirls/chronicle-api
             ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings

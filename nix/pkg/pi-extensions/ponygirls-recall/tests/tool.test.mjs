@@ -9,14 +9,14 @@ import { HISTORIAN_TOOL } from '../src/historian.ts';
 import { SOURCES } from '../src/sources.ts';
 import { RecallStatistics } from '../src/statistics.ts';
 import { DEFAULT_LIMIT, MAX_LIMIT, RECALL_TOOL, queryOf, recallTool } from '../src/tool.ts';
-import { hitsOf, manualTimers, scriptedSource } from './fixtures.mjs';
+import { SESSION_PROJECT, hitsOf, manualTimers, scriptedSource } from './fixtures.mjs';
 
 const sources = ['a', 'b'].map(id => scriptedSource(id));
 /** The tool over two scripted sources; `seen` lists the nested calls. */
 function fixture() {
   const seen = [];
   const pi = { getAllTools: () => [{ name: 'a_tool', exposure: 'direct' }, { name: 'b_tool', exposure: 'deferred' }], getActiveTools: () => ['a_tool'] };
-  const tool = recallTool(pi, { sources, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics(['a', 'b']) });
+  const tool = recallTool(pi, { sources, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics(['a', 'b']), project: () => SESSION_PROJECT });
   const ctx = { executeTool: async (name, args, options) => { seen.push({ name, args, options }); return { isError: false, result: { content: [{ type: 'text', text: hitsOf(name, 1) }] } }; } };
   return { tool, seen, call: (params, signal) => tool.execute('call', params, signal, undefined, ctx) };
 }
@@ -42,6 +42,11 @@ test('what is wrong with a call refuses it, and an unknown source id names the k
     [{ query: 'q', limit: 11 }, /^Error: limit must be a whole number from 1 to 10$/],
     [{ query: 'q', after: 'yesterday' }, /^Error: after must be a date as YYYY-MM-DD, or a date and time with its zone as 2026-12-06T10:00:00Z$/],
     [{ query: 'q', before: '2026-13-41' }, /^Error: before must be a date as /],
+    [{ query: 'q', after: '2026-02-31' }, /^Error: after must be a date as /],
+    [{ query: 'q', after: '2026-02-31T00:00:00Z' }, /^Error: after must be a date as /],
+    [{ query: 'q', before: '2026-02-30T10:00:00+01:00' }, /^Error: before must be a date as /],
+    [{ query: 'q', before: '2025-02-29' }, /^Error: before must be a date as /],
+    [{ query: 'q', after: '2026-04-31T10:00:00Z' }, /^Error: after must be a date as /],
     [{ query: 'q', before: '2026-12-06T10:00:00' }, /^Error: before must be a date as /],
   ];
   for (const [params, message] of refused) await assert.rejects(f.call(params), message, JSON.stringify(params));
@@ -66,8 +71,9 @@ test('the tool is declared to the model only, reads only, and names the tools a 
   assert.equal(tool.name, 'recall');
   assert.equal(tool.exposure, 'model-only');
   assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-  assert.deepEqual(tool.reachesTools({ query: 'q' }), [HISTORIAN_TOOL, ARCHIVE_TOOL]);
-  assert.deepEqual(tool.reachesTools({ query: 'q', sources: null }), [HISTORIAN_TOOL, ARCHIVE_TOOL]);
+  const every = ['mcp__haystack__retrieve', 'mcp__haystack__get', HISTORIAN_TOOL, 'mcp__chronicle__search_sessions', 'mcp__chronicle__read_message_context', ARCHIVE_TOOL, 'mcp__manure__search', 'mcp__manure__get_artifact'];
+  assert.deepEqual(tool.reachesTools({ query: 'q' }), every);
+  assert.deepEqual(tool.reachesTools({ query: 'q', sources: null }), every);
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['archive'] }), [ARCHIVE_TOOL]);
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['archive', 'nowhere'] }), [ARCHIVE_TOOL]);
   assert.equal(tool.parameters.additionalProperties, false);
@@ -79,13 +85,15 @@ test('the texts a model reads name every source, every status and every mode tha
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) });
   for (const source of SOURCES) assert.ok(tool.description.includes(`${source.id} (${source.holds})`), source.id);
   for (const status of ['"empty"', 'failed', 'timed out', 'unavailable', 'not installed', 'not applicable to this query']) assert.ok(tool.description.includes(status), status);
+  // Where an answer names a source without hits, as the layout has it.
+  assert.ok(tool.description.includes(' A source that failed or timed out is named first, before the groups; the others without hits are listed after the groups, each with its status. Only "empty" means that it was searched and found nothing, '));
   const { properties } = tool.parameters;
-  assert.equal(properties.sources.description, 'Ask only these sources, of: historian, archive (default: every one)');
+  assert.equal(properties.sources.description, 'Ask only these sources, of: haystack, historian, chronicle, archive, manure (default: every one)');
   // What each source can apply is in the texts as it is in the code: a mode or a date that no source has says so.
-  assert.equal(properties.mode.description, 'One of, with the sources that have it: lexical (by words; historian, archive), semantic (by meaning; no source yet), ' +
-    "hybrid (by words and meaning; historian), literal (the exact text; historian, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
-  assert.ok(properties.after.description.endsWith('A source that cannot apply a date is not searched; those that can: no source yet'));
-  assert.equal(properties.scope.description, 'project (default) or all: applied by the sources that know a project (no source yet); every heading says what was searched');
+  assert.equal(properties.mode.description, 'One of, with the sources that have it: lexical (by words; haystack, historian, chronicle, archive, manure), semantic (by meaning; haystack, chronicle, manure), ' +
+    "hybrid (by words and meaning; haystack, historian, chronicle, manure), literal (the exact text; historian, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
+  assert.ok(properties.after.description.endsWith('A source that cannot apply a date is not searched; those that can: chronicle'));
+  assert.equal(properties.scope.description, 'project (default) or all: applied by the sources that know a project (haystack, chronicle, manure); every heading says what was searched');
   assert.equal(properties.limit.description, 'Hits a source (default 3, at most 10)');
   const scripted = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) });
   assert.ok(scripted.parameters.properties.after.description.endsWith('those that can: a, b'));
