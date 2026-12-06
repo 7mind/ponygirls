@@ -301,26 +301,43 @@ export class Catalogue {
       INSERT INTO file(path, retired, device, inode, origin, session, cwd, started, project, governing, read_offset, size, head_digest, tail_digest, skipped_lines, unreadable_parts)
       VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`).run(
       file.path, file.device, file.inode, file.origin, file.session, file.cwd, file.started, file.project, file.governing, file.offset, file.size, file.headDigest, file.tailDigest, file.skippedLines);
-    // A subagent's session has the project of the session that governed it, whichever of the two was found first.
-    if (file.origin === 'main' && file.project !== null) this.#run(`UPDATE file SET project = ? WHERE governing = ? AND origin = 'subagent'`, file.project, file.session);
+    if (file.origin === 'main') this.#placeSubagentsOf(file.session);
     const registered = this.file(Number(inserted.lastInsertRowid));
     if (registered === null) throw new Error('a registered file is not in the catalogue');
     return registered;
   }
 
-  /** The project of the live main session of this id, where the catalogue has one. */
+  /** The project of the live main session files of this id, where one has a project. Several files can carry one
+   *  id (`pi --session-id` in two directories): then it is that of the file whose path sorts first by its bytes,
+   *  which does not depend on the order in which the files were found. */
   projectOfSession(session: string): string | null {
-    const row = this.#one(`SELECT project FROM file WHERE session = ? AND origin = 'main' AND ${LIVE} AND project IS NOT NULL ORDER BY id LIMIT 1`, session);
+    const row = this.#one(`SELECT project FROM file WHERE session = ? AND origin = 'main' AND ${LIVE} AND project IS NOT NULL ORDER BY path LIMIT 1`, session);
     return row === undefined ? null : text(row, 'project');
+  }
+
+  /** A subagent's session has the project of the session that governed it, whichever of the two was found
+   *  first: whenever the main files of an id change, its subagents' sessions are placed again. Where no main
+   *  file with a project is left, they stay where they are. */
+  #placeSubagentsOf(session: string): void {
+    const project = this.projectOfSession(session);
+    if (project !== null) this.#run(`UPDATE file SET project = ? WHERE governing = ? AND origin = 'subagent' AND ${LIVE}`, project, session);
+  }
+
+  #placeSubagentsOfFile(id: number): void {
+    const row = this.#one(`SELECT session FROM file WHERE id = ? AND origin = 'main'`, id);
+    if (row !== undefined) this.#placeSubagentsOf(text(row, 'session'));
   }
 
   setProject(id: number, project: string): void {
     this.#run('UPDATE file SET project = ? WHERE id = ?', project, id);
-    this.#run(`UPDATE file SET project = ?1 WHERE origin = 'subagent' AND governing = (SELECT session FROM file WHERE id = ?2 AND origin = 'main')`, project, id);
+    this.#placeSubagentsOfFile(id);
   }
 
   /** The file is gone or changed: its documents are to be removed, and nothing is read back under its id. */
-  retire(id: number): void { this.#run('UPDATE file SET retired = 1 WHERE id = ?', id); }
+  retire(id: number): void {
+    this.#run('UPDATE file SET retired = 1 WHERE id = ?', id);
+    this.#placeSubagentsOfFile(id);
+  }
 
   retireAll(): void { this.#run(`UPDATE file SET retired = 1 WHERE ${LIVE}`); }
 

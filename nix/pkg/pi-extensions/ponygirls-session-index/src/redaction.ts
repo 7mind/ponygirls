@@ -17,20 +17,26 @@ export interface Redaction {
 type Json = Parameters<ReturnType<typeof privacyPolicy>['redact']>[0];
 
 /** The sources whose bytes decide what the text of a part is, beside the collector's, whose digest its package carries. */
-const OWN_RULE_SOURCES = ['../../ponygirls-historian/src/evidence.ts', './redaction.ts', './parts.ts'];
+export const OWN_RULE_SOURCES = ['../../ponygirls-historian/src/evidence.ts', './redaction.ts', './parts.ts'];
+
+/** The identity of the rules: one digest of the collector's sources' digest and of the bytes of the other sources. */
+export function identityOf(collectorSources: string, sources: readonly Uint8Array[]): string {
+  const identity = createHash('sha256').update(collectorSources);
+  for (const source of sources) identity.update(createHash('sha256').update(source).digest());
+  return identity.digest('hex');
+}
 
 /** The repository's two sets of rules, one after the other: the Chronicle collector's policy without configured
  *  fields or literals, then the Historian's `redact`. No rule is written here. */
 export function repositoryRedaction(): Redaction {
   const policy = privacyPolicy({ fieldNames: [], textPatterns: [] });
-  const identity = createHash('sha256').update(SOURCES_SHA256);
-  for (const source of OWN_RULE_SOURCES) identity.update(readFileSync(new URL(source, import.meta.url)));
+  const identity = identityOf(SOURCES_SHA256, OWN_RULE_SOURCES.map((source) => readFileSync(new URL(source, import.meta.url))));
   const cleaned = (value: Json): Json | undefined => {
     // The collector refuses a value nested deeper than its limit; what it did not walk is not indexed.
     try { return policy.redact(value).value; } catch { return undefined; }
   };
   return {
-    identity: identity.digest('hex'),
+    identity,
     text(value) {
       const result = cleaned(value);
       return typeof result === 'string' ? redact(result) : null;

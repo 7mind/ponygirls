@@ -2,7 +2,7 @@ import { closeSync, fstatSync, openSync } from 'node:fs';
 import type { SearchIndex } from '@ponygirls/pi-search';
 import { LeaseLost, noText, type Catalogue, type SessionFile } from './catalogue.ts';
 import { sessionFiles, statusOf, type FileStatus, type FoundFile } from './discovery.ts';
-import { asHolderOf, nameHolder, putPart, removeSomeOf } from './engine.ts';
+import { asHolderOf, nameHolder, namesHolder, putPart, removeSomeOf } from './engine.ts';
 import { LINE_FEED, linesOf } from './lines.ts';
 import { bodyOf, readEntry, type Part, type PartKind } from './parts.ts';
 import { projectOf } from './projects.ts';
@@ -85,6 +85,9 @@ export interface PassResult {
   readonly complete: boolean;
 }
 
+/** The worker was told to stop: what it was doing ends here, and the catalogue says where the next worker goes on. */
+class Stopped extends Error {}
+
 interface Header { readonly session: string; readonly cwd: string | null; readonly started: string | null; readonly end: number; readonly skippedLines: number; readonly windows: Windows }
 interface Document { readonly offset: number; readonly part: Part }
 type Counter = { files: number; registered: number; retired: number; puts: number; textBytesPut: number };
@@ -149,6 +152,9 @@ export class Indexer {
     this.#holding = catalogue.acquireLease(this.#options.holder, this.#options.pid, now, this.#options.times.leaseExpiry, this.#doing);
     if (!this.#holding) return false;
     this.#renewed = now;
+    // An index that was written and names no writer was emptied (the engine does so to an index of other
+    // versions) or put anew: what the catalogue says was read is not in it, and every file is read again.
+    if (catalogue.texts() !== null && ![conversation, activity].every(namesHolder)) this.#step('state', () => this.#asHolder(() => catalogue.retireAll()));
     for (const index of [conversation, activity]) nameHolder(index, this.#options.holder);
     return true;
   }
@@ -188,6 +194,13 @@ export class Indexer {
     }
   }
 
+  /** Lets the process hear what happened meanwhile, and ends the pass where it was told to stop. Every loop of a
+   *  pass that can last comes by here: between two batches, two removals, two files. */
+  async #rest(control: Pick<Control, 'stopped'>): Promise<void> {
+    await this.#ports.breathe();
+    if (control.stopped()) throw new Stopped();
+  }
+
   #step<T>(step: Step, body: () => T): T {
     const result = body();
     this.#ports.observe(step);
@@ -205,8 +218,8 @@ export class Indexer {
     const { passInterval, leaseRenewal } = this.#options.times;
     try {
       while (!control.stopped()) {
-        if (!this.#holding && !this.acquire()) { await control.sleep(passInterval); continue; }
         try {
+          if (!this.#holding && !this.acquire()) { await control.sleep(passInterval); continue; }
           await this.pass(control.setting(), control);
           for (let waited = 0; waited < passInterval && !control.stopped(); waited += leaseRenewal) {
             await control.sleep(Math.min(leaseRenewal, passInterval - waited));
@@ -214,7 +227,13 @@ export class Indexer {
           }
         } catch (error) {
           if (error instanceof LeaseLost) continue;
+          // What failed is recorded and the lease given up, so that a worker that keeps failing does not keep
+          // another one, which may not fail, from indexing.
+          // A failure that cannot be recorded, because this worker holds no lease or the catalogue fails too,
+          // ends the worker with it.
+          if (!this.#holding) throw error;
           try { this.#failed(error); } catch (second) { if (!(second instanceof LeaseLost)) throw second; }
+          this.release();
           await control.sleep(passInterval);
         }
       }
@@ -225,8 +244,18 @@ export class Indexer {
 
   /** One look at the session files: what is new, gone or changed, then what was appended, newest files first. */
   async pass(setting: Setting, control: Pick<Control, 'stopped'>): Promise<PassResult> {
-    const { catalogue, redaction } = this.#ports;
     const counter: Counter = { files: 0, registered: 0, retired: 0, puts: 0, textBytesPut: 0 };
+    try {
+      await this.#look(setting, control, counter);
+      return { ...counter, complete: true };
+    } catch (error) {
+      if (error instanceof Stopped) return { ...counter, complete: false };
+      throw error;
+    }
+  }
+
+  async #look(setting: Setting, control: Pick<Control, 'stopped'>, counter: Counter): Promise<void> {
+    const { catalogue, redaction } = this.#ports;
     this.#beat('listing');
     if (catalogue.texts() !== redaction.identity) {
       // Texts made by other rules are not these texts: every file is read again under a new id.
@@ -244,29 +273,24 @@ export class Indexer {
       known.delete(file.path);
     }
     for (const [at, file] of found.filter((candidate) => !known.has(candidate.path)).sort(byOriginThenPath).entries()) {
-      if (at % REGISTRATIONS_A_BREATH === REGISTRATIONS_A_BREATH - 1) {
-        await this.#ports.breathe();
-        if (control.stopped()) return { ...counter, complete: false };
-      }
+      if (at % REGISTRATIONS_A_BREATH === REGISTRATIONS_A_BREATH - 1) await this.#rest(control);
       this.#beat('listing');
       const registered = this.#guarded(() => this.#registerPath(file, counter));
       if (registered !== null && registered !== undefined) known.set(file.path, registered);
     }
     const grown = found.filter((file) => { const row = known.get(file.path); return row !== undefined && row.size !== file.status.size; });
     if (grown.length > 0) this.#asHolder(() => { for (const file of grown) { const row = known.get(file.path); if (row !== undefined) catalogue.setSize(row.id, file.status.size); } });
-    if (!this.#projectsRetried) { this.#retryProjects(); this.#projectsRetried = true; }
-    this.#removeRetired();
+    if (!this.#projectsRetried) { await this.#retryProjects(control); this.#projectsRetried = true; }
+    await this.#removeRetired(control);
 
     for (const file of found.sort(byModifiedDescending)) {
-      if (control.stopped()) return { ...counter, complete: false };
       const listed = known.get(file.path);
       if (listed === undefined || !this.#needsWork(listed, file.status, setting)) continue;
       const row = catalogue.file(listed.id);
       if (row === null) continue;
-      const complete = await this.#guarded(() => this.#index(row, file, setting, control, counter));
-      if (complete === false) return { ...counter, complete: false };
+      await this.#guarded(() => this.#index(row, file, setting, control, counter));
+      await this.#rest(control);
     }
-    return { ...counter, complete: true };
   }
 
   /** A file that cannot be opened or read is recorded and passed over: the others are still indexed. */
@@ -296,18 +320,21 @@ export class Indexer {
   }
 
   /** The documents of the files that are gone or changed, then their rows. */
-  #removeRetired(): void {
+  async #removeRetired(control: Pick<Control, 'stopped'>): Promise<void> {
     const { catalogue, conversation, activity } = this.#ports;
     for (const id of catalogue.retired()) {
-      for (const index of [conversation, activity]) this.#removeFrom(index, id);
+      for (const index of [conversation, activity]) await this.#removeFrom(index, id, control);
       this.#step('forgotten', () => this.#asHolder(() => catalogue.forget(id)));
     }
   }
 
-  #removeFrom(index: SearchIndex, id: number): void {
+  /** Removes a file's documents from one index, a bounded number a call. A worker that is told to stop between
+   *  two calls leaves the rest to the next: the catalogue still says that they are to be removed. */
+  async #removeFrom(index: SearchIndex, id: number, control: Pick<Control, 'stopped'>): Promise<void> {
     for (let more = true; more;) {
       this.#beat('removing');
       more = this.#step('removed', () => this.#inIndex(index, () => removeSomeOf(index, id)));
+      await this.#rest(control);
     }
   }
 
@@ -327,10 +354,11 @@ export class Indexer {
     return project;
   }
 
-  #retryProjects(): void {
+  async #retryProjects(control: Pick<Control, 'stopped'>): Promise<void> {
     const { catalogue } = this.#ports;
     for (const file of catalogue.files()) {
       if (file.project !== null) continue;
+      await this.#rest(control);
       this.#beat('listing');
       const project = (file.governing === null ? null : catalogue.projectOfSession(file.governing)) ?? this.#project(file.cwd);
       if (project !== null) this.#asHolder(() => catalogue.setProject(file.id, project));
@@ -363,12 +391,12 @@ export class Indexer {
     return registered;
   }
 
-  /** Brings one file's documents level with the file. False where the worker was told to stop meanwhile. */
-  async #index(known: SessionFile, file: FoundFile, setting: Setting, control: Pick<Control, 'stopped'>, counter: Counter): Promise<boolean> {
+  /** Brings one file's documents level with the file. */
+  async #index(known: SessionFile, file: FoundFile, setting: Setting, control: Pick<Control, 'stopped'>, counter: Counter): Promise<void> {
     const { catalogue, activity } = this.#ports;
     let descriptor: number;
     // Gone since the listing: the next look retires it.
-    try { descriptor = openSync(file.path, 'r'); } catch (error) { if (errnoCode(error) === 'ENOENT') return true; throw error; }
+    try { descriptor = openSync(file.path, 'r'); } catch (error) { if (errnoCode(error) === 'ENOENT') return; throw error; }
     try {
       // The status is taken before anything is read: whatever changes the file later changes it against this.
       const status = statusOf(fstatSync(descriptor, { bigint: true }));
@@ -379,8 +407,8 @@ export class Indexer {
         // Not the bytes that were read: another file at this path, a shorter one, or other bytes at either end.
         this.#retire(row.id, counter);
         const registered = this.#register(file, descriptor, status, counter);
-        this.#removeRetired();
-        if (registered === null) return true;
+        await this.#removeRetired(control);
+        if (registered === null) return;
         row = registered;
         windows = Windows.read(descriptor, row.offset);
       }
@@ -389,7 +417,7 @@ export class Indexer {
         const id = row.id;
         // From here on the catalogue promises no activity document of this file, so that some may be removed.
         if (row.activityOffset !== 0) this.#step('activity-claimed', () => this.#asHolder(() => catalogue.setActivityOffset(id, 0)));
-        this.#removeFrom(activity, id);
+        await this.#removeFrom(activity, id, control);
         this.#step('activity-released', () => this.#asHolder(() => catalogue.setActivityOffset(id, null)));
       }
       let activityOffset = wanted ? row.activityOffset : null;
@@ -400,12 +428,11 @@ export class Indexer {
       }
       if (activityOffset !== null && activityOffset < row.offset) {
         // The setting came to ask for this file's activity after its conversation was read.
-        if (!await this.#read(row, descriptor, activityOffset, row.offset, 'activity', null, control, counter)) return false;
+        await this.#read(row, descriptor, activityOffset, row.offset, 'activity', null, control, counter);
       }
-      if (!await this.#read(row, descriptor, row.offset, status.size, wanted ? 'both' : 'conversation', windows, control, counter)) return false;
+      await this.#read(row, descriptor, row.offset, status.size, wanted ? 'both' : 'conversation', windows, control, counter);
       const id = row.id;
       this.#step('settled', () => this.#asHolder(() => catalogue.settle(id, status)));
-      return true;
     } finally {
       closeSync(descriptor);
     }
@@ -413,7 +440,7 @@ export class Indexer {
 
   /** Reads the lines from `from` up to `to` in batches. `what` says which parts are put: with `activity` alone
    *  only how far the activity is indexed moves, and nothing is counted, since those lines were counted before. */
-  async #read(row: SessionFile, descriptor: number, from: number, to: number, what: 'conversation' | 'both' | 'activity', windows: Windows | null, control: Pick<Control, 'stopped'>, counter: Counter): Promise<boolean> {
+  async #read(row: SessionFile, descriptor: number, from: number, to: number, what: 'conversation' | 'both' | 'activity', windows: Windows | null, control: Pick<Control, 'stopped'>, counter: Counter): Promise<void> {
     const { catalogue, conversation, activity, redaction } = this.#ports;
     const { limits } = this.#options;
     let batch = { start: from, end: from, conversation: [] as Document[], activity: [] as Document[], textBytes: 0, seen: noText(), skippedLines: 0, unreadableParts: 0, name: undefined as string | null | undefined, lastEntry: undefined as string | undefined };
@@ -455,11 +482,9 @@ export class Indexer {
       batch.end = line.end;
       if (batch.conversation.length + batch.activity.length >= limits.batchDocuments || batch.textBytes >= limits.batchTextBytes || batch.end - batch.start >= limits.batchFileBytes) {
         flush();
-        await this.#ports.breathe();
-        if (control.stopped()) return false;
+        await this.#rest(control);
       }
     }
     flush();
-    return true;
   }
 }
