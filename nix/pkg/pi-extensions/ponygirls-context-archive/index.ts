@@ -8,10 +8,11 @@ import { Check } from "typebox/value";
 import { defineTool, estimateTokens, getAgentDir, type BoundaryState, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX_LIST_ITEMS, MAX_READ_CHARS, RECALL_TOOL, ArchiveLedger, archivesOnBranch, keepingPayloads, planArchiveWith, plannedOriginals, recallArchiveHybrid, recallArchiveThrough, recallArchiveWith, restoreArchiveWith, restoreRequestWith, type FindMode, type HybridFindRequest, type PlannedOriginal, type RecallRequest } from "./src/archive.ts";
 import { ArchiveHybrid, HYBRID_SWITCH_FILENAME, NO_HYBRID, systemHybrid, type HybridSource } from "./src/hybrid.ts";
+import { hybridFacts, systemHybridPanes, type EmbeddingReading, type HybridPaneState, type HybridPanes } from "./src/hybrid-panes.ts";
 import { FileArchiveProjectStore, FilePreferenceStore, validateThresholds, type ArchiveDefaults, type ArchiveThresholds, type PreferenceStore } from "./src/preferences.ts";
 import { ArchiveSearch, SEARCH_DIRECTORY_SUFFIX, SYSTEM_SEARCH_PORTS, type SearchPorts } from "./src/search.ts";
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE } from "./src/session-settings.ts";
-import { ArchiveSettings, createArchiveSettingsController, newArchiveSettingsView, type ArchiveSettingsSnapshot } from "./src/settings.ts";
+import { ArchiveSettings, createArchiveSettingsController, createArchiveSettingsControllerWith, newArchiveSettingsView, type ArchiveSettingsSnapshot } from "./src/settings.ts";
 import { stripStaleThinking } from "./src/stale-thinking.ts";
 
 export const PREFERENCE_FILENAME = "context-archive.json";
@@ -97,14 +98,19 @@ export function archiveOverview(status: ArchiveStatus, home: string): PonySummar
   return { state, facts: groups.map((group) => group.filter((fact) => OVERVIEW_FACTS.has(fact.label))) };
 }
 
-/** What the status pane shows: the structured status and the complete text it summarises. */
-export interface ArchiveStatusContent { status: ArchiveStatus; text: string; home: string }
+/**
+ * What the status pane shows: the structured status and the complete text it summarises. `hybrid` is what the pane
+ * was given of the hybrid mode when it opened; without it the pane has the facts of before the mode was shown.
+ */
+export interface ArchiveStatusContent { status: ArchiveStatus; text: string; home: string; hybrid?: HybridPaneState }
 export type ArchiveStatusHost = Pick<FactsViewOptions, "theme" | "keys" | "rows" | "requestRender" | "close">;
 
 /** The one status pane: facts first, the complete status text behind `d`. */
 export function archiveStatusView(content: ArchiveStatusContent, host: ArchiveStatusHost): FactsView {
   const facts = archiveStatusFacts(content.status, content.home);
-  return new FactsView({ ...host, title: "Context archive", state: facts.state, facts: () => facts.groups, details: () => content.text });
+  // The experiment is a group of its own under the archive's facts, and changes neither them nor the title's state.
+  const groups = content.hybrid === undefined ? facts.groups : [...facts.groups, hybridFacts(content.hybrid)];
+  return new FactsView({ ...host, title: "Context archive", state: facts.state, facts: () => groups, details: () => content.text });
 }
 
 /** Where the search index of the session lives: beside the session file, or in memory for a session without one. */
@@ -122,8 +128,12 @@ export function registerContextArchiveWith(pi: ExtensionAPI, preferences: Prefer
   registerContextArchiveOf(pi, preferences, searchPorts, NO_HYBRID);
 }
 
-/** `hybridSource` is asked at each session start whether the hybrid mode of find is on, and with which ports. */
-export function registerContextArchiveOf(pi: ExtensionAPI, preferences: PreferenceStore, searchPorts: SearchPorts, hybridSource: HybridSource): void {
+/**
+ * `hybridSource` is asked at each session start whether the hybrid mode of find is on, and with which ports.
+ * `hybridPanes` is what the two panes show and set of the switch, asked only while one of them opens or saves;
+ * null leaves the panes as they were before the switch could be set in one.
+ */
+export function registerContextArchiveOf(pi: ExtensionAPI, preferences: PreferenceStore, searchPorts: SearchPorts, hybridSource: HybridSource, hybridPanes: HybridPanes | null = null): void {
   let statusView = new CustomViewToggle();
   let settingsView = newArchiveSettingsView();
   const configuration = new ArchiveSettings(pi, preferences, path => new FileArchiveProjectStore(path));
@@ -345,10 +355,36 @@ export function registerContextArchiveOf(pi: ExtensionAPI, preferences: Preferen
       archived, tokens, contextWindow: Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : null,
       globalPath: preferences.path, cwd: ctx.cwd, projectPath: snapshot.targets.project, projectTrusted: snapshot.projectTrusted };
   }
+  /** The host's search settings for a pane. A port that fails is an answer too: nothing of a pane's reading is thrown. */
+  async function embeddingFor(panes: HybridPanes): Promise<EmbeddingReading> {
+    try {
+      return await panes.embedding();
+    } catch (error) {
+      return { kind: "refused", reason: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  /** What the status pane shows of the hybrid mode: the switch as it stands, the session's half, and the service while either is on. */
+  async function hybridState(panes: HybridPanes): Promise<HybridPaneState> {
+    const place = panes.place();
+    const session = hybrid === null ? null : hybrid.status();
+    return { place, session, embedding: place.read.kind === "on" || session !== null ? await embeddingFor(panes) : null };
+  }
   /** Command and badge open the same pane; its content is read when it opens, not when it closes. */
   function showStatus(ctx: ExtensionContext, view: CustomViewToggle): Promise<void> {
-    return view.toggle(ctx.ui, (tui, theme, keys, done) => archiveStatusView({ status: status(ctx), text: statusText(ctx), home: homedir() },
-      { theme, keys, rows: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done }));
+    const host = (tui: { terminal: { rows: number }; requestRender(): void }, theme: ArchiveStatusHost["theme"], keys: ArchiveStatusHost["keys"], done: () => void): ArchiveStatusHost =>
+      ({ theme, keys, rows: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done });
+    if (hybridPanes === null) return view.toggle(ctx.ui, (tui, theme, keys, done) => archiveStatusView({ status: status(ctx), text: statusText(ctx), home: homedir() }, host(tui, theme, keys, done)));
+    const panes = hybridPanes;
+    return view.toggle(ctx.ui, async (tui, theme, keys, done) => {
+      // A fault of this reading is reported, and the pane opens with the archive's own facts.
+      let shown: HybridPaneState | undefined;
+      try {
+        shown = await hybridState(panes);
+      } catch (error) {
+        warn(ctx, `the hybrid switch could not be read for the status pane: ${String(error)}`);
+      }
+      return archiveStatusView({ status: status(ctx), text: statusText(ctx), home: homedir(), hybrid: shown }, host(tui, theme, keys, done));
+    });
   }
   function statusText(ctx: ExtensionContext): string {
     const enabled = mode.kind === "ready" && mode.effective.enabled;
@@ -371,7 +407,14 @@ export function registerContextArchiveOf(pi: ExtensionAPI, preferences: Preferen
     getArgumentCompletions: completeArchiveArguments,
     handler: async (args, ctx) => {
       if (args.trim().toLowerCase() === 'settings') {
-        await settingsView.show(ctx, () => createArchiveSettingsController(configuration, ctx, () => { refresh(ctx, true); }), { title: 'Context archive settings' });
+        if (hybridPanes === null || ctx.mode !== "tui" || !ctx.hasUI) {
+          await settingsView.show(ctx, () => createArchiveSettingsController(configuration, ctx, () => { refresh(ctx, true); }), { title: 'Context archive settings' });
+          return;
+        }
+        // The host's search settings are read here, when the pane opens. A session start that comes meanwhile disposes the view, which then shows nothing.
+        const view = settingsView, panes = hybridPanes;
+        const embedding = await embeddingFor(panes);
+        await view.show(ctx, () => createArchiveSettingsControllerWith(configuration, ctx, () => { refresh(ctx, true); }, { panes, embedding, sessionOn: () => hybrid !== null }), { title: 'Context archive settings' });
         return;
       }
       const scoped = parseScopedToggleCommand(args);
@@ -455,5 +498,5 @@ export function registerContextArchiveOf(pi: ExtensionAPI, preferences: Preferen
 
 export default function (pi: ExtensionAPI): void {
   const agentDirectory = getAgentDir();
-  registerContextArchiveOf(pi, new FilePreferenceStore(join(agentDirectory, PREFERENCE_FILENAME)), SYSTEM_SEARCH_PORTS, systemHybrid(agentDirectory));
+  registerContextArchiveOf(pi, new FilePreferenceStore(join(agentDirectory, PREFERENCE_FILENAME)), SYSTEM_SEARCH_PORTS, systemHybrid(agentDirectory), systemHybridPanes(agentDirectory));
 }
