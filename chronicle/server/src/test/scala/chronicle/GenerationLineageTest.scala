@@ -15,7 +15,7 @@ import GenerationRows.Kind
   * incremental publications (a version reads as the whole content; a staged version is no view; earlier versions read
   * on). The cases here work on lineage rows written by SQL and read rows, search results (the search slice's), the plans
   * of the search statements, and the down-script through psql. */
-final class GenerationLineageTest extends munit.FunSuite {
+abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=3.minutes
   private final case class Fixture(config: Config,db: Database,archive: PostgresArchive,search: PostgresSearch,index: PostgresArchiveIndex) {
     /** The stored form of the vectors of the configured space, by which a statement of a search by meaning is built. */
@@ -29,8 +29,9 @@ final class GenerationLineageTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
+    PostgresAdapter.formed(db,config,form)
     val archive=new PostgresArchive(db,config)
-    try run(Fixture(config,db,archive,new PostgresSearch(db,archive,config),new PostgresArchiveIndex(db,archive,config))) finally db.close()
+    try run(Fixture(config,db,archive,new PostgresSearch(db,archive,config),new PostgresArchiveIndex(db,archive,config))) finally { try PostgresAdapter.unformed(db,config,form) finally db.close() }
   }
   private val texts=List("apple orchard","banana grove","context bootstrap","cherry tree","date palm","elder berry","fig leaf","grape vine","honey melon")
   private def request(count: Int,source: Option[SourceIdentity]=None,revision: Int=0): IngestRequest = {
@@ -61,7 +62,7 @@ final class GenerationLineageTest extends munit.FunSuite {
     * its pieces as twins with new ids, the same texts and vectors) and one new passage of one piece (summary, tag,
     * message position); published (superseded segment rows closed, their pieces' search rows queued, the lineage's tags
     * those of the pieces it holds) or staged for `job` (its own segments invisible). */
-  private def grow(f: Fixture,session: UUID,revision: Int,summary: String,tag: String,added: Option[(String,String,Int)],staged: Option[UUID]=None): UUID = f.db.transaction { c =>
+  private def grow(f: Fixture,session: UUID,revision: Int,summary: String,tag: String,added: Option[(String,String,Int)],staged: Option[UUID]=None): UUID = { val twinVector=PostgresAdapter.vectorText(f.stored.get,"ch"); f.db.transaction { c =>
     val (parent,lineage,version,profile,passages)=Sql.one(c,"SELECT g.id,g.lineage,g.lineage_version,g.profile,g.passage_count FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",session)(r =>
       (uuid(r,1),uuid(r,2),r.getInt(3),r.getString(4),r.getInt(5))).get
     val pieces=GenerationRows.pieceCount(c,parent)
@@ -84,7 +85,7 @@ final class GenerationLineageTest extends munit.FunSuite {
         value.id,generation,Wire.encode(Chunk.codecJson,value).noSpaces,s"${value.text} ${value.summary} ${value.tags.mkString(" ")}",vector,ordinal)
       Sql.exec(c,"INSERT INTO ch_problem_pieces(generation,chunk_id,passage_ordinal,piece_ordinal) VALUES(?,?,?,?)",generation,value.id,passageOrdinal,ordinal)
     }
-    val twins=Sql.rows(c,s"""SELECT ch.ordinal,ch.value,ch.embedding::text FROM (${held(Kind.Piece)}) m JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=m.lo AND ch.ordinal<m.hi
+    val twins=Sql.rows(c,s"""SELECT ch.ordinal,ch.value,$twinVector FROM (${held(Kind.Piece)}) m JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=m.lo AND ch.ordinal<m.hi
       JOIN ch_problem_pieces pc ON pc.generation=ch.generation AND pc.chunk_id=ch.id WHERE pc.passage_ordinal=? ORDER BY ch.ordinal""",b)(r => (r.getInt(1),Wire.decode(Chunk.codecJson,Sql.json(r,"value")),r.getString(3)))
     twins.foreach((ordinal,value,vector) => piece(ordinal,value.copy(id=UUID.randomUUID(),summary=summary,tags=List(tag)),vector,b))
     added.foreach { (addedSummary,addedTag,position) =>
@@ -95,6 +96,9 @@ final class GenerationLineageTest extends munit.FunSuite {
       piece(pieces,Chunk(UUID.randomUUID(),session,texts(position),addedSummary,List(addedTag),List(Span(message,0,bytes)),0.0),"[1,0,0]",b+1)
     }
     Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=?",generation)
+    // The rows above hold their vectors as a `piece` space keeps them: of the form `text` each piece gets its
+    // reference, a twin to the vector that its owner has of its text, which is its original's.
+    PostgresAdapter.settled(c,f.config)
     Sql.exec(c,"INSERT INTO ch_generation_lineage(generation,parent,pieces) VALUES(?,?,?)",generation,parent,(pieces+added.size).toLong)
     val from=twins.map(_._1).min
     val cuts=List((Kind.Piece,0,from.toLong),(Kind.Passage,0,b.toLong),(Kind.Span,b,spanCount-1))
@@ -121,7 +125,7 @@ final class GenerationLineageTest extends munit.FunSuite {
           JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=m.lo AND ch.ordinal<m.hi CROSS JOIN LATERAL jsonb_array_elements_text(ch.value->'tags') tag GROUP BY tag""",lineage)
     }
     generation
-  }
+  } }
   private val emptyFilter=SearchFilter(None,None,None,None,Nil)
   private val vector=List(1.0,0.0,0.0)
   /** A down-script of chronicle/scripts on the fixture's database, as the operator runs it. */
@@ -266,6 +270,12 @@ final class GenerationLineageTest extends munit.FunSuite {
       lines.map(_.split('|')).collect { case Array(key,value) => key.stripPrefix("DOWN028.")->value }.toMap
     }
     def apply(token: String): (Int,List[String]) = down("mode"->"apply","apply_irreversible"->"yes","confirm_database"->name,"expect_plan"->token)
+    // The index over the search rows of the configured dimensions, which down-028 drops and gives back where the
+    // database has it: a start under a `piece` space makes it, one under a `text` space asks for none (SV.R21), so
+    // there the database has it only if an earlier store of those dimensions left it.
+    val pieceIndex=StoredVector.Piece.index(f.config.embedding.dimensions)
+    val indexed=f.db.transaction(c => Sql.one(c,"SELECT to_regclass(?) IS NOT NULL",pieceIndex)(_.getBoolean(1))).get
+    form match { case SpaceForm.Piece => assert(indexed,pieceIndex); case SpaceForm.Text => () }
     try {
       // The word lists repeat the generation and the revision that down-028 relabels: it refuses until down-036 has run.
       assertEquals(wordListsRefusal(f,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->name,"expect_plan"->"stale"),None)
@@ -307,7 +317,7 @@ final class GenerationLineageTest extends munit.FunSuite {
         assertEquals(Sql.one(c,"""SELECT concat_ws('|',to_regclass('ch_lineage_segments') IS NULL,to_regclass('ch_down028_vector_indexes') IS NULL,
           (SELECT count(*) FROM information_schema.columns WHERE table_name IN('ch_generations','ch_search_chunks') AND column_name IN('lineage','lineage_version','ordinal')),
           (SELECT count(*) FROM pg_constraint WHERE contype='f' AND conrelid IN('ch_problem_spans'::regclass,'ch_problem_pieces'::regclass)),
-          to_regclass(?) IS NOT NULL)""",s"ch_search_hnsw_d${f.config.embedding.dimensions}")(_.getString(1)),Some("t|t|0|3|t"))
+          to_regclass(?) IS NOT NULL)""",pieceIndex)(_.getString(1)),Some(s"t|t|0|3|${if(indexed) "t" else "f"}"))
       }
     } finally f.db.initialize()
     assertEquals(intercept[DomainError](f.archive.pageChunks("a",s1,0,10,Some(ContentView(2,Some(g1))))).code,"indexed-view-retired")
@@ -395,13 +405,24 @@ final class GenerationLineageTest extends munit.FunSuite {
     val job=f.db.transaction(c => Sql.one(c,"SELECT id FROM ch_jobs WHERE session_id=? ORDER BY revision DESC LIMIT 1",s1)(uuid(_,1))).get
     val staged=grow(f,s1,f.archive.session("a",s1).revision,"secret goal","t-secret",None,Some(job))
     grow(f,secret,revise(f,"c",secret,8),"revised goal","t-revised",Some(("interim goal","t-interim",7)))
+    val stored=f.stored.get
     f.db.transaction { c =>
       Sql.exec(c,"UPDATE ch_generations SET retired=true WHERE id=?",replaced)
       List((published(f,s2),200),(f.archive.session("c",secret).view.generationId.get,400)).foreach { (generation,count) =>
-        Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT x.id,?,model.value||jsonb_build_object('id',x.id),model.document,model.embedding,1000+x.i
-          FROM (SELECT i,gen_random_uuid() AS id FROM generate_series(1,?) i) x,(SELECT value,document,embedding FROM ch_chunks WHERE generation=? ORDER BY ordinal LIMIT 1) model""",generation,count,generation)
+        stored match {
+          case StoredVector.Piece =>
+            Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT x.id,?,model.value||jsonb_build_object('id',x.id),model.document,model.embedding,1000+x.i
+              FROM (SELECT i,gen_random_uuid() AS id FROM generate_series(1,?) i) x,(SELECT value,document,embedding FROM ch_chunks WHERE generation=? ORDER BY ordinal LIMIT 1) model""",generation,count,generation)
+          // Of the form `text` a copy has a text of its own: copies of one text would be one entry of the space's
+          // index, and the hidden ones are to be more entries than a first pass meets. The model's vector is read
+          // where the form keeps it.
+          case text: StoredVector.Text =>
+            Sql.exec(c,s"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT x.id,?,model.value||jsonb_build_object('id',x.id,'text',(model.value->>'text')||' copy '||x.i),model.document,model.embedding,1000+x.i
+              FROM (SELECT i,gen_random_uuid() AS id FROM generate_series(1,?) i) x,(SELECT ch.value,ch.document,${PostgresAdapter.vectorText(text,"ch")}::vector AS embedding FROM ch_chunks ch WHERE ch.generation=? ORDER BY ch.ordinal LIMIT 1) model""",generation,count,generation)
+        }
         Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=1000",generation)
       }
+      PostgresAdapter.settled(c,f.config)
     }
     val (invisible,otherOrigin,visibleOwn)=f.db.transaction { c =>
       val superseded=s"sc.session_id=? AND sc.generation NOT IN(?,?) AND NOT EXISTS(SELECT 1 FROM (${GenerationRows.members(Kind.Piece)}) m WHERE m.origin=sc.generation AND sc.ordinal>=m.lo AND sc.ordinal<m.hi)"
@@ -425,12 +446,33 @@ final class GenerationLineageTest extends munit.FunSuite {
       // The hidden rows' chunks hold the word in their summary before their search rows are inserted again: the lists are made from the
       // chunks. Not in their text, which stays the bytes of its one span, as a publication stores a piece.
       Sql.exec(c,s"UPDATE ch_chunks ch SET value=jsonb_set(ch.value,'{summary}',to_jsonb((ch.value->>'summary')||' $hiddenWord')) FROM marked WHERE marked.id=ch.id AND marked.hidden")
-      Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,document,embedding,ordinal FROM marked ORDER BY hidden DESC,k")
+      stored match {
+        case StoredVector.Piece =>
+          Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,document,embedding,ordinal FROM marked ORDER BY hidden DESC,k")
+        // Of the form `text` a search row holds no vector, and a vector is of an owner's text: a superseded or staged
+        // piece has the text, and so the vector, of the visible piece that took its place. The cone is of the
+        // entries: those all of whose pieces are hidden lie within 0.09 rad of the query, as the hidden rows of a
+        // `piece` space do, and every entry with a visible piece beyond 0.3 rad. The space's vectors are written
+        // again in that order, with the references as they were; the keys that the removal of the references queued
+        // for erasure are all referred again, and go.
+        case text: StoredVector.Text =>
+          Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,document,NULL,ordinal FROM marked ORDER BY hidden DESC,k")
+          Sql.exec(c,s"""CREATE TEMP TABLE entries ON COMMIT DROP AS SELECT owner,text_key,hidden,row_number() OVER(PARTITION BY hidden ORDER BY owner,text_key) AS k
+            FROM (SELECT r.owner,r.text_key,bool_and(coalesce(m.hidden,true)) AS hidden FROM ${text.pieces} r LEFT JOIN marked m ON m.id=r.chunk GROUP BY r.owner,r.text_key) e""")
+          Sql.exec(c,s"CREATE TEMP TABLE referred ON COMMIT DROP AS SELECT chunk,owner,text_key FROM ${text.pieces}")
+          Sql.exec(c,s"DELETE FROM ${text.pieces}")
+          Sql.exec(c,s"DELETE FROM ${text.vectors}")
+          Sql.exec(c,s"""INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT owner,text_key,ARRAY[sin(theta)*cos(k*2.399),sin(theta)*sin(k*2.399),cos(theta)]::${text.parameter}
+            FROM (SELECT owner,text_key,hidden,k,CASE WHEN hidden THEN 0.002+0.0002*k ELSE 0.3+0.001*k END AS theta FROM entries) placed ORDER BY hidden DESC,k""")
+          Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) SELECT chunk,owner,text_key FROM referred")
+          Sql.exec(c,"DELETE FROM ch_text_erasures WHERE space=?",text.space)
+      }
       assertEquals(Sql.rows(c,s"SELECT id FROM ch_search_words WHERE words @@ to_tsquery('english','$hiddenWord')")(uuid(_,1)).toSet,invisible)
       (invisible,Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation<>s.published")(_.getLong(1)).get,
         Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation=s.published AND s.owner='a'")(_.getLong(1)).get)
     }
-    f.db.transaction { c => Sql.exec(c,s"REINDEX INDEX ch_search_hnsw_d${f.config.embedding.dimensions}"); Sql.exec(c,"ANALYZE") }
+    val vectorIndex=stored match { case StoredVector.Piece => StoredVector.Piece.index(f.config.embedding.dimensions); case text: StoredVector.Text => text.index }
+    f.db.transaction { c => Sql.exec(c,s"REINDEX INDEX $vectorIndex"); Sql.exec(c,"ANALYZE") }
     Hidden(s1,s2,secret,invisible,otherOrigin,visibleOwn)
   }
 
@@ -595,3 +637,5 @@ final class GenerationLineageTest extends munit.FunSuite {
     assertEquals(ordered.map(_.map(hit => (hit._1,hit._2))),List.fill(3)(sessions.map(_ -> 0)))
   }}
 }
+class GenerationLineageTest extends GenerationLineageCases(SpaceForm.Piece)
+class GenerationLineageTextTest extends GenerationLineageCases(SpaceForm.Text)
