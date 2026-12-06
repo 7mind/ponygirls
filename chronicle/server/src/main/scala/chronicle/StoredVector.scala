@@ -22,6 +22,12 @@ sealed trait StoredVector {
   def form: String
 }
 object StoredVector {
+  /** The names of the stored forms that this release serves, as the row of an embedding space names the form of the
+    * space's vectors in `ch_embedding_spaces.vector_form` (migration 042): those of [[Piece]] and of [[Text]]. A
+    * start refuses a database in which a space of a form that is not listed here, or of no recorded form, is
+    * registered ([[PostgresLifecycle]]; the specification's section 17, A6); a release that serves a further form
+    * lists its name here. */
+  val forms: List[String] = List(Piece.form,Text.form)
   /** The form `piece`: a piece's vector is in its own rows, 4-byte floats in a column of pgvector's type `vector`,
     * of ch_chunks and of ch_search_chunks, searched through an index over the search rows' normalized 2-byte form,
     * one index for each number of dimensions. Its values are the column that holds the vector, the function that
