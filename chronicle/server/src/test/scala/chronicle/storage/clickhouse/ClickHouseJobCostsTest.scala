@@ -139,6 +139,50 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     cost("windowDecision, a reference of the run", reads ++ List("key of ch.ckpt") ++ valueRead)(assertEquals(storage.windowDecision(claim, decided, false), WindowDecision.Accepted(decision)))
   }}
 
+  test("what the read of a window's decision costs beside a registry of more profiles than one page holds: a statement more for each further page of the registry, a full last page costing the probe of the empty next one, in the read and again in the unit that records a reference; a second embedding space registered beyond the first page is found") { ClickHouseFixture { fixture =>
+    val (storage, wire) = recorded(fixture)
+    val view = store(storage)
+    def cost(what: String, expected: List[String])(work: => Unit): Unit = {
+      val sentNow = sent(wire)(work)
+      println(s"chronicle-clickhouse cost: $what: ${sentNow.size}: ${sentNow.mkString(", ")}")
+      assertEquals(sentNow, expected, what)
+    }
+    val page = List("range of ch.profile")
+    val request = Fixtures.snapshot(); storage.ingest("a", request)
+    val first = owned(storage).get
+    storage.checkpoint(first, annotation(first, 0), decision)
+    view.advance(301.seconds)
+    storage.ingest("a", again(request, 1))
+    val claim = owned(storage).get
+    val own = IndexProfileCatalog.current(config).preferred
+    /** Profiles of annotation identities of their own, one each, as starts of that many configurations register them. */
+    def plant(names: Seq[String]): Unit = names.grouped(200).foreach(group => storage.writing(unit => group.foreach(name =>
+      unit.put(ProfileRow.row(own.copy(profile = name, descriptor = Json.arr(Json.fromString("planted"), Json.fromString(name))))))))
+    def registered: Int = storage.reading(unit => Users.rest(unit, ChronicleKinds.Profile, unit.range(Registry.page)).size)
+    // One profile fewer than a page: the registry travels in the statement that reads the authority.
+    plant((1 to Users.PageRows - 2).map(index => f"planted-$index%04d"))
+    assertEquals((Users.PageRows, registered), (1000, 999))
+    cost("windowDecision, a window no run has decided, a registry of 999 profiles", reads)(assertEquals(storage.windowDecision(claim, annotation(claim, 5), true), WindowDecision.Undecided))
+    // A full page: the probe of the next page, which is empty.
+    plant(List("planted-1000"))
+    assertEquals(registered, 1000)
+    cost("windowDecision, a window no run has decided, a registry of 1,000 profiles", reads ++ page)(assertEquals(storage.windowDecision(claim, annotation(claim, 5), true), WindowDecision.Undecided))
+    // A page and a half: the second page, in the read and again in the unit that records the reference.
+    plant((1001 to 1500).map(index => f"planted-$index%04d"))
+    assertEquals(registered, 1500)
+    cost("windowDecision, a window no run has decided, a registry of 1,500 profiles", reads ++ page)(assertEquals(storage.windowDecision(claim, annotation(claim, 5), true), WindowDecision.Undecided))
+    cost("windowDecision, another run's decision taken by reference, a registry of 1,500 profiles", reads ++ page ++ List("key of ch.ckpt") ++ valueRead ++ reads ++ page ++ List("key of ch.ckpt", "block", "read-back")) {
+      assertEquals(storage.windowDecision(claim, annotation(claim, 0), true), WindowDecision.Reused(decision))
+    }
+    cost("windowWork, a window no run has accepted, a registry of 1,500 profiles", reads)(assertEquals(storage.windowWork(claim, annotation(claim, 5)), None))
+    // A profile of the claim's annotation identity on another embedding space, registered beyond the first page.
+    val second = IndexProfileCatalog.current(config.copy(embedding = config.embedding.copy(revision = "another-space"))).preferred
+    val beyond = storage.reading(unit => unit.range(Registry.page).last.key)
+    storage.writing(_.put(ProfileRow.row(second.copy(profile = "zz-a-second-space-beyond-the-first-page"))))
+    assert(ProfileRow.kind.key("zz-a-second-space-beyond-the-first-page") > beyond && ProfileRow.kind.key(own.profile) < beyond, "the claim's profile is of the first page, the second space's of the second")
+    cost("windowDecision, refused by a second space of the registry's second page", reads ++ page)(intercept[NotBuilt](storage.windowDecision(claim, annotation(claim, 5), true)))
+  }}
+
   test("how long the units of a claimed job take, one after another and from several workers at once: the medians of a renewal, a progress report, a reservation, an accepted annotation, an accepted embedding part and a claim that takes a job, and how many renewals a second one queue carries") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     val runs = 24
