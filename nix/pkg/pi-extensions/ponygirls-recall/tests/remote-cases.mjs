@@ -283,8 +283,8 @@ export function verifyBlabber(cases, registered) {
   assert.deepEqual(registered.map(tool => [tool.name, tool.parameters.properties.mode.enum]), [[BLABBER_TOOL, ['lexical', 'semantic', 'hybrid']]], 'the tool listed the modes of its server');
   const readings = readCases(BLABBER, cases, BLABBER_CASES, registered);
   const plan = name => byName(cases, name).call;
-  assert.deepEqual(plan('its own default'), { tool: BLABBER_TOOL, args: { action: 'search', query: 'kestrel gateway', limit: 3 } }, 'no mode: the tool takes its own default');
-  assert.deepEqual(plan('semantic').args, { action: 'search', query: 'restarting the kestrel gateway', mode: 'semantic', limit: 3 });
+  assert.deepEqual(plan('its own default'), { tool: BLABBER_TOOL, args: { action: 'search', query: 'kestrel gateway', limit: 10 } }, 'no mode: the tool takes its own default');
+  assert.deepEqual(plan('semantic').args, { action: 'search', query: 'restarting the kestrel gateway', mode: 'semantic', limit: 10 });
   assert.deepEqual(plan('lexical, scope all').args, { action: 'search', query: 'kestrel gateway', mode: 'lexical', limit: 10 }, 'the scope changes nothing: the tool knows no project');
 
   assert.equal(hitsOf(readings, 'its own default').mode, 'hybrid', 'the mode the tool says it answered in: its default where the server has an embedding service');
