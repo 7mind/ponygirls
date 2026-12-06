@@ -1,8 +1,8 @@
 # Pi recall
 
-One tool, `recall`, for the model of a session: it puts one query to every recall source of the session at once
-and answers with each source's hits under that source's own heading, and with a status for every source that
-gave none.
+One tool, `recall`, for the model of a session: it puts one query, at once, to those of its sources that the
+session has and that are available, and answers with each source's hits under that source's own heading, and
+with a status for every source that gave none.
 
 - **It calls the sources' own tools**, from inside its own call, through `ctx.executeTool`. It has no client, no
   address and no credential; a nested call passes the validation, the `tool_call` and `tool_result` handlers and
@@ -48,7 +48,8 @@ the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1
    reason. A mode that was not chosen is the source's own, and its heading says so.
 3. **Every source that is left is called at once, each once**, under its bound of time: 5 s for a local source,
    15 s for a remote one, 20 s for the whole call (`LOCAL_SOURCE_BOUND_MS`, `REMOTE_SOURCE_BOUND_MS`,
-   `CALL_BOUND_MS`). At a bound the source is *timed out* and its nested call's signal is aborted. An answer
+   `CALL_BOUND_MS`), measured on a clock that does not step with the time of day. At a bound the source is
+   *timed out* and its nested call's signal is aborted. An answer
    that comes at or after a bound is a timeout too, also when the timer of the bound ran late because a source
    held the event loop. Nothing is retried, and what completed is kept. A source's time counts from the start
    of the call: where pi runs tools one after another, a source that waits behind a slow one can run out of its

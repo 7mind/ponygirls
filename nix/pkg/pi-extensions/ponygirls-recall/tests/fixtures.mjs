@@ -33,12 +33,17 @@ export class Random {
   pick(items) { return items[this.below(items.length)]; }
 }
 
-/** The timers of a call on a clock that only a test moves: `advance` runs what falls due, in the order of its time. */
+/**
+ * The timers of a call on a clock that only a test moves: `advance` runs what falls due, in the order of its time.
+ * `time` is the clock that measures; the time of day is `dayOffset` ahead of it, and a test steps it by moving that.
+ */
 export function manualTimers() {
   const pending = [];
   const timers = {
     time: 0,
-    now: () => timers.time,
+    dayOffset: 0,
+    now: () => timers.dayOffset + timers.time,
+    elapsed: () => timers.time,
     after(ms, run) {
       const timer = { at: timers.time + ms, run };
       pending.push(timer);

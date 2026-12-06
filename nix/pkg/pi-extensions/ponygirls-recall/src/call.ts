@@ -13,15 +13,18 @@ export const REASON_MAX_CHARS = 300;
 export const UNREADABLE_BEGINNING_CHARS = 200;
 const CANCELLED = 'recall was cancelled';
 
-/** The clock and the timers of a call. */
+/** The clocks and the timers of a call. */
 export interface RecallTimers {
-  /** Milliseconds since the epoch. */
+  /** The time of day, in milliseconds since the epoch: the timestamp of the statistics, and nothing that is measured. */
   now(): number;
+  /** Milliseconds on a clock that never steps: what the bounds and the durations are measured with. */
+  elapsed(): number;
   /** Runs `run` once after `ms` milliseconds unless the returned function is called first. */
   after(ms: number, run: () => void): () => void;
 }
 export const SYSTEM_TIMERS: RecallTimers = {
   now: () => Date.now(),
+  elapsed: () => performance.now(),
   after: (ms, run) => { const timer = setTimeout(run, ms); return () => clearTimeout(timer); },
 };
 
@@ -132,13 +135,13 @@ function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: Rec
       cancelOwn();
       ended.removeEventListener('abort', atEnd);
       resolve({ id: source.id, title: source.title, mode: planned.query.mode, modeChosen: planned.modeChosen, searched: planned.searched,
-        durationMs: timers.now() - started, ...outcome });
+        durationMs: Math.round(timers.elapsed() - started), ...outcome });
     };
     const failed = (reason: string) => settle({ status: 'failed', reason: beginning(reason, REASON_MAX_CHARS) });
     const givenUp = (reason: string) => { settle({ status: 'timed-out', reason }); nested.abort(); };
     /** Whether a bound has passed; then the source is given up for the bound that came first. */
     const overdue = (): boolean => {
-      if (timers.now() - started < Math.min(own, bounds.callMs)) return false;
+      if (timers.elapsed() - started < Math.min(own, bounds.callMs)) return false;
       givenUp(own <= bounds.callMs ? ownReason : callBoundReason(bounds));
       return true;
     };
@@ -171,7 +174,7 @@ export async function recall(sources: readonly RecallSource[], query: RecallQuer
   const plans = named.map(source => ({ source, plan: planFor(source, query, tools) }));
   // Aborted with the reason that the sources still out are given up for: the call's own bound, or the caller's signal.
   const ended = new AbortController();
-  const started = timers.now();
+  const started = timers.elapsed();
   const cancelBound = timers.after(bounds.callMs, () => ended.abort(callBoundReason(bounds)));
   let onCancel = () => {};
   const cancelled = new Promise<never>((_resolve, reject) => {

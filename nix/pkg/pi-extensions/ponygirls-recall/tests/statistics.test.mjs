@@ -7,6 +7,7 @@ import { recallTool } from '../src/tool.ts';
 import { hitsOf, manualTimers, scriptedSource } from './fixtures.mjs';
 
 const QUERY = 'UNIQUE_QUERY_MARKER';
+const DAY = 1_800_000_000_000;
 const zero = { 'answered': 0, 'empty': 0, 'failed': 0, 'timed-out': 0, 'unavailable': 0, 'not-installed': 0, 'not-applicable': 0 };
 
 /** The tool over scripted sources, called as pi calls it: nested calls go to `answers`, by tool. */
@@ -31,6 +32,8 @@ test('the statistics count what each call came to for each source, its hits, and
   });
   assert.deepEqual(NO_CALLS, zero);
   assert.deepEqual(f.statistics.snapshot(), ['steady', 'moody', 'absent'].map(id => ({ id, calls: zero, hits: 0, last: null })), 'nothing before the first call');
+  // The time of the last call is the time of day; its duration is measured on the other clock.
+  f.timers.dayOffset = DAY;
   f.timers.time = 1_000;
   await f.call({ query: QUERY });
   failing = true;
@@ -38,9 +41,9 @@ test('the statistics count what each call came to for each source, its hits, and
   await f.call({ query: QUERY, limit: 1 });
   await f.call({ query: QUERY, sources: ['moody'] });
   assert.deepEqual(f.statistics.snapshot(), [
-    { id: 'steady', calls: { ...zero, answered: 2 }, hits: 3, last: { status: 'answered', at: 5_040, durationMs: 40 } },
-    { id: 'moody', calls: { ...zero, empty: 1, failed: 2 }, hits: 0, last: { status: 'failed', at: 5_040, durationMs: 0 } },
-    { id: 'absent', calls: { ...zero, 'not-installed': 2 }, hits: 0, last: { status: 'not-installed', at: 5_040, durationMs: null } },
+    { id: 'steady', calls: { ...zero, answered: 2 }, hits: 3, last: { status: 'answered', at: DAY + 5_040, durationMs: 40 } },
+    { id: 'moody', calls: { ...zero, empty: 1, failed: 2 }, hits: 0, last: { status: 'failed', at: DAY + 5_040, durationMs: 0 } },
+    { id: 'absent', calls: { ...zero, 'not-installed': 2 }, hits: 0, last: { status: 'not-installed', at: DAY + 5_040, durationMs: null } },
   ]);
 });
 
