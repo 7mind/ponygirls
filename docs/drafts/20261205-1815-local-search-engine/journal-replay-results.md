@@ -118,7 +118,7 @@ and the seconds of each part go to standard error. Third run, 17:31 UTC, 120 s (
 | Words, first page, median / longest, ms | 103 / 1,696 | 43 / 58 | 8.5 / 33 | 0.8 / 1.6 | 0.4 / 0.5 | 0.6 / 1.1 |
 | The same without the index | 128 / 158 | 53 / 69 | 11 / 20 | 0.5 / 1.2 | 0.2 / 0.3 | 0.3 / 0.5 |
 | Literal, through the index | 97 / 121 | 38 / 58 | 7.9 / 12 | 0.7 / 0.9 | 0.2 / 0.3 | 0.5 / 0.6 |
-| Claim hits that `read` shows at `readOffset`, of those asked | 181 / 181 | 235 / 235 | 137 / 137 | 71 / 71 | 26 / 26 | 41 / 41 |
+| Claim hits that `read` shows at `readOffset` | 181 of 181 | 235 of 235 | 137 of 137 | all 71 | all 26 | all 41 |
 
 276 of 276 whole answers equal in all three runs; no call threw; `list` joined on every journal.
 
