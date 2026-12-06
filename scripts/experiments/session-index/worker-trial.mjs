@@ -133,7 +133,8 @@ if (runtime === undefined || runtime === '') throw new Error('XDG_RUNTIME_DIR is
 const scratch = mkdtempSync(join(runtime, 'session-index-worker-trial-'));
 chmodSync(scratch, 0o700);
 const live = new Set();
-process.on('exit', () => { for (const pid of live) { try { process.kill(pid, 'SIGKILL'); } catch { /* ended already */ } } rmSync(scratch, { recursive: true, force: true }); });
+// A worker that is being killed may still write while the directory is removed: the removal is tried again.
+process.on('exit', () => { for (const pid of live) { try { process.kill(pid, 'SIGKILL'); } catch { /* ended already */ } } rmSync(scratch, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 }); });
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(1));
 const agentDirectory = join(homedir(), '.pi', 'agent');
 const began = performance.now();
