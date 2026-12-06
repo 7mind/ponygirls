@@ -247,9 +247,9 @@ is not, by key, digest, start and length, a chunk of the index now (`not-a-chunk
 
 **`missing(limit)`** is the first `limit` chunks of the index without a live vector in the space, by key (by code
 point), then start. **`counts(scope)`** is the chunks in scope and how many of them have one. `limit` is 1 to 1,024.
-`counts` looks up a document and a chunk for every chunk in scope: 0.72 s for 339,000 chunks that all have a vector
-of 768 dimensions, 0.5 s for vectors of 128, 0.28 s under groups that hold 100,000 of them, about 3 ms for 1,000
-(What a graph as a file costs, below).
+`counts` looks up a document and a chunk for every chunk in scope: about 0.7 s for 339,000 chunks that all have a
+vector of 768 dimensions, 0.5 s for vectors of 128, 0.28 s under groups that hold 100,000 of them, 3 ms under a
+group of 1,000 (A graph as a file, What a graph as a file costs).
 
 **`exact(query, k, scope)`** brings the query to unit length as it does a stored vector (and refuses what `put`
 would refuse), and gives every live vector in scope a score: the products of the query's components and the stored
@@ -280,10 +280,10 @@ one transaction or part of the caller's, and what one connection commits another
 set of keys or a set of groups.
 
 **Limits.** `exact` is a measuring instrument: 20,000 vectors of 768 dimensions took 0.15 to 0.2 s in memory, and
-339,000 took 3.3 s. It visits the vectors of every space of the index to find those of one, and those of every key
-to find those of a scope of keys. `missing` reads the chunks from the first key on at each call (40 ms for 20,000 chunks that all have
-vectors). No table of a text half of a later format may have a name that begins with `vector`: emptying the text
-half drops every table whose name does not.
+339,000 took 3 s. It visits the vectors of every space of the index to find those of one, and those of every key to
+find those of a scope of keys. `missing` reads the chunks from the first key on at each call (40 ms for 20,000 chunks
+that all have vectors). No table of a text half of a later format may have a name that begins with `vector`: emptying
+the text half drops every table whose name does not.
 
 ## The graph
 
@@ -296,19 +296,19 @@ graph.nearest(queryVector, 10, { kind: 'all' });                // { hits, lacki
 graph.close();
 ```
 
-**What it is.** A USearch graph (HNSW) over the stored vectors of one space. **The graph of `openVectorGraph` lives
-in memory only and is built from the table at each start**: `openVectorGraph` gives an empty graph, `advance` builds
-it from `Vectors.read`, and nothing of it is written to disk, for an index in a directory as for one in memory. No
-table is made for it and no file: a consumer that never asks for a file sees none. A graph that one process writes
-to a file and others map is opened by other calls (A graph as a file, below); what this section says of `nearest`,
-of `advance` and of keys that are not live holds for it too, with the differences said there. Until a graph is
-built, `lacking` says how much it does not hold yet (below). Its keys are vector ids. `vectors` must be the vectors of `index`.
-`openVectorGraph`, `nearest` and `advance` refuse a space that the index holds with other dimensions, as the
-vectors refuse it (`space-of-other-dimensions`). The settings are those of the measurement in the proposal's
-section 4.3 and are not options: inner product over the stored unit vectors, 2-byte floats, connectivity 32
-(`GRAPH_CONNECTIVITY`), 256 candidates at insertion (`GRAPH_EXPANSION_ADD`), search effort 1,024
-(`GRAPH_EXPANSION_SEARCH`). Insertion and search run on one thread: with more, the addon leaves inserted vectors
-unreachable (`docs/drafts/20261205-1815-local-search-engine/usearch-addon-facts.md`).
+**What it is.** A USearch graph (HNSW) over the stored vectors of one space. **The graph of `openVectorGraph` lives in
+memory only and is built from the table at each start**: `openVectorGraph` gives an empty graph, `advance` builds it
+from `Vectors.read`, and nothing of it is written to disk, for an index in a directory as for one in memory. No table
+is made for it and no file: a consumer that never asks for a file sees none. A graph that one process writes to a file
+and others map is opened by other calls (A graph as a file, below); what this section says of `nearest`, of `advance`
+and of keys that are not live holds for it too, with the differences said there. Until a graph is built, `lacking`
+says how much it does not hold yet (below). Its keys are vector ids. `vectors` must be the vectors of `index`.
+`openVectorGraph`, `nearest` and `advance` refuse a space that the index holds with other dimensions, as the vectors
+refuse it (`space-of-other-dimensions`). The settings are those of the measurement in the proposal's section 4.3 and
+are not options: inner product over the stored unit vectors, 2-byte floats, connectivity 32 (`GRAPH_CONNECTIVITY`),
+256 candidates at insertion (`GRAPH_EXPANSION_ADD`), search effort 1,024 (`GRAPH_EXPANSION_SEARCH`). Insertion and
+search run on one thread: with more, the addon leaves inserted vectors unreachable
+(`docs/drafts/20261205-1815-local-search-engine/usearch-addon-facts.md`).
 
 **The addon** is the flake package `usearch-node`, linked as `node_modules/usearch` of the built package. It is
 loaded by `openVectorGraph` and by nothing else, so the rest of the package works where it cannot load; there,
@@ -391,12 +391,14 @@ it put is counted in `lacking`; the graph itself is not changed there, since the
 import { nodeGraphFiles, openVectorGraphReader, openVectorGraphWriter } from '@ponygirls/pi-search';
 
 // The one process that writes:
-const writer = openVectorGraphWriter(index, vectors, '/path/to/graph', { clock: performance, files: nodeGraphFiles() });
-while (writer.advance({ vectors: 2_000, milliseconds: 500 }) > 0) await nextTurn();   // from what was saved, not from the first
+const files = nodeGraphFiles();
+const writer = openVectorGraphWriter(index, vectors, '/path/to/graph', { clock: performance, files });
+// It goes on from what was saved, not from the first vector.
+while (writer.advance({ vectors: 2_000, milliseconds: 500 }) > 0) await nextTurn();
 writer.save();                                                    // { generation, frontier, vectors, bytes }
 
 // Every other process:
-const reader = openVectorGraphReader(index, vectors, '/path/to/graph', { files: nodeGraphFiles() });
+const reader = openVectorGraphReader(index, vectors, '/path/to/graph', { files });
 reader.nearest(queryVector, 10, { kind: 'groups', groups });     // { hits, lacking, method }
 reader.state();                                                   // { mapped, unmapped, newer, lacking }
 ```
@@ -436,15 +438,16 @@ nothing and says `missing`, and the writer builds from the first vector.
 **Readers map.** `openVectorGraphReader` never builds and never writes, in the store or in the directory: it makes
 no table, and no directory. At each call (`nearest`, `state`, `look`) it reads the row of its space and, where
 that names another graph than the one mapped, maps the file (`view`: milliseconds, whatever the size). It maps a
-file only if it is what the row says:
+file only if it is what the row says; `state().unmapped` says why it is not:
 
-| `unmapped` | What was found |
-|---|---|
-| `not-saved` | The store names no graph for this space: none was saved, or the space is another one (a model adopted since has another space; a space dropped and held again is another space). |
-| `another-format` | The row is of another `GRAPH_FILE_FORMAT`. |
-| `missing` | There is no file of that generation and token (other generations in the directory are not looked at), or no directory. |
-| `cut-short` | The file is shorter than the row says. |
-| `another-graph` | The file is longer than the row says, is no graph of the addon, or has other dimensions, another connectivity or another number of keys than the row and the space say. |
+- **`not-saved`**: the store names no graph for this space. None was saved, or the space is another one: a model
+  adopted since has another space, and a space dropped and held again is another space.
+- **`another-format`**: the row is of another `GRAPH_FILE_FORMAT`.
+- **`missing`**: there is no file of that generation and token, or no directory. Files of other generations in the
+  directory are not looked at.
+- **`cut-short`**: the file is shorter than the row says.
+- **`another-graph`**: the file is longer than the row says, is no graph of the addon, or has other dimensions,
+  another connectivity or another number of keys than the row and the space say.
 
 A file of the right size, dimensions and number of keys that holds other vectors is not found out: nothing in a
 file of the addon names its space, and only the token in its name binds it to its row.
@@ -503,11 +506,52 @@ vectors, which readers then find newer than the file or not live; where it drops
 is left behind, names nothing that a reader looks at, and is removed, with its file, by the next save of a writer.
 
 **What a graph as a file costs.** Measured by `scripts/experiments/local-search/graph-file-trial.mjs` on 339,000
-synthetic vectors in 512 clusters, documents of one chunk in groups of 1,000, the index and the file in
-memory-backed storage, on a host of 128 hardware threads under a load of @LOAD@, at a lowered priority, one run
-each; medians of 40 questions for 10 chunks unless said. Read them as orders of magnitude.
+synthetic vectors in 512 clusters, documents of one chunk in groups of 1,000, the index and the file in memory-backed
+storage, on a host of 128 hardware threads under a load of 50 to 70 (137 when the runs began), at a lowered priority,
+one run each; medians of 40 questions for 10 chunks unless said. Read them as orders of magnitude.
 
-@COSTS@
+| What | 768 dimensions | 128 dimensions |
+|---|---:|---:|
+| The store with the documents (a few words each) and the vectors | 738 MB | 169 MB |
+| Building the graph from the first vector | 432 s, 1.28 ms a vector | 180 s, 0.53 ms a vector |
+| The writer's resident memory after building | 972 MB | 541 MB |
+| The file | 586 MB | 172 MB |
+| A save: the count of the dead keys, the file, its sync, the row | 1.10 s | 0.87 s |
+| One `advance` of a writer with nothing to add | 0.2 ms | 0.1 ms |
+| A writer that starts again: reading the file | 0.64 s | 0.24 s |
+| Its resident memory then | 707 MB | 293 MB |
+| Taking in 4,000 newer vectors, and the save after | 5.3 s, 1.15 s | 2.9 s, 0.67 s |
+| A reader: opening the index, mapping the file, `state()` | 88 ms | 85 ms |
+| Its resident memory then (its own, not the file's pages) | 206 MB (59 MB) | 201 MB (54 MB) |
+| Its first `nearest` | 18 ms | 13 ms |
+| `nearest`, scope `all` | 6.1 ms | 3.7 ms |
+| `nearest`, one group of 1,000 vectors (ranked exactly) | 12.6 ms | 8.5 ms |
+| `nearest`, 10 groups, 10,000 vectors | 22.9 ms | 15.5 ms |
+| `nearest`, 100 groups, 100,000 vectors | 13.5 ms | 8.5 ms |
+| `nearest` of 100 chunks: scope `all`; 100 groups; 10 groups | 8.5; 18.4; 121 ms | 4.4; 13.8; 96 ms |
+| `nearest`, scope `all`, 1,000 vectors newer than the file | 22.6 ms | 10.3 ms |
+| `nearest`, scope `all`, 4,000 vectors newer than the file | 42.3 ms | 21.5 ms |
+| A reader's resident memory after 41 questions (its own) | 704 MB (62 MB) | 286 MB (56 MB) |
+| Two readers of one file at once, each: resident; proportional | 704 MB; 356 MB | 286 MB; 143 MB |
+| `Vectors.counts`: scope `all`; 100 groups; 10 groups; 1 group | 658; 256; 26; 2.8 ms | 476; 199; 21; 2.3 ms |
+| `Vectors.exact` of 10: scope `all`; 100 groups | 2.98 s; 0.96 s | 1.92 s; 0.62 s |
+| Of the 10 nearest by `exact`, returned: scope `all`; 100 groups | 200 of 200; 200 of 200 | 200 of 200; 200 of 200 |
+
+- **Agreement** is of 20 questions, on vectors in clusters; it says that a reader answers what the graph in memory
+  answers at this size, and nothing of real embeddings.
+- **A reader's memory is mostly the file's.** The pages of a mapped file are shared by its readers and belong to
+  the system's cache: what a reader adds of its own was 54 to 62 MB after scope `all`, and 127 and 156 MB after
+  questions with 1,000 and 4,000 newer vectors of 768 dimensions. A writer holds the whole graph as its own.
+- **A scope that holds few of the vectors near the query is the dear case**, as for every graph here: 10 groups
+  hold 3 % of the vectors, so 100 chunks of them are found only among the nearest 4,096 keys, each of which is
+  looked up in the store (121 ms). A scope of at most 1,024 vectors is ranked exactly and does not pay this.
+- **The save's count** is most of a save: 0.35 s was measured for a save of the 768-dimension graph before a save
+  counted, and 0.7 s for the count alone (as the `advance` of a graph in memory makes it). A save writes the whole
+  file, here into memory; on a disk it writes 586 MB and waits for them.
+- **Other runs** of the same trial gave 505 s for the build at 768 dimensions (1.49 ms a vector), and 724 and
+  733 ms for `Vectors.counts` under scope `all`.
+- **Without a mapped graph** a reader ranks the first 4,096 vectors exactly and counts the rest, which reads every
+  vector row once: not measured here; `Vectors.counts` under scope `all` is its order.
 
 ## Where the fold differs from `TextFold`
 
@@ -597,7 +641,8 @@ exact ranking to a bound (0.97; observed 0.99867 over 300 queries on 6,000 vecto
 runs a copy of the sources from which the addon cannot be resolved.
 
 `tests/groups.test.ts` holds every search narrowed to groups to the same search without a scope with the other
-documents left out, on every page. `tests/landed.test.ts` runs the package as it was before a document could name a
+documents left out, on every page; the vectors and the graph under groups to a plain loop over the vectors of the
+groups' documents; and `semantic` and `hybrid` under groups to the same search under the keys of those documents. `tests/landed.test.ts` runs the package as it was before a document could name a
 group beside the present sources, on one index, through that package's entry point. The flake builds it from
 `tests/landed-3ff457ff8/`, which holds what the package was built from at that commit, copied byte for byte
 (`package.json`, `package.nix`, `tsconfig.build.json`, `src/`), and gives the check its path (`PI_SEARCH_LANDED`);
@@ -612,6 +657,17 @@ done
 
 The copy and its test may be deleted when an index written by that version can no longer be met: when no host
 keeps an index directory that an engine without groups wrote, and none runs such an engine.
+
+`tests/graph-file.test.ts` runs a writer and readers of a saved graph over two and more connections to one index
+in a directory. The writer's file system is passed to it, and the tests' one (`tests/graph-file-support.ts`) ends
+a save at the step a test names (before the file, with the file half written, written and not on the disk, on the
+disk and not named, named with the files before not removed) or lets another process act at that step; after each
+a new reader and a new writer are opened. The files that the store names are swapped, cut and emptied on the
+disk. `tests/semantic-file.test.ts` runs the semantic writer and readers with clocks that the tests move, and
+holds a reader's pages to the writer's. `tests/landed.test.ts` also runs the landed package on an index that holds
+a saved graph. The landed tests of the graph, of the semantic search and of the landed package are unchanged; in
+`tests/groups.test.ts` the two cases that held the refusal of a scope of groups by the vectors, the graph and the
+search by meaning are replaced by the cases of that scope.
 
 ## The embedding client
 
@@ -1011,7 +1067,9 @@ refused (`closed`).
 ### One writer and many readers
 
 ```ts
-import { GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, nodeGraphFiles, openSemanticReader, openSemanticWriter } from '@ponygirls/pi-search';
+import {
+  GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, nodeGraphFiles, openSemanticReader, openSemanticWriter,
+} from '@ponygirls/pi-search';
 
 // The one process that embeds and writes the graph:
 const writer = openSemanticWriter({
@@ -1023,8 +1081,10 @@ await writer.step({ vectors: 2_000, milliseconds: 200 }, signal);   // embeds, s
 writer.save();                                                       // now: before the process ends
 
 // A process that answers:
-const reader = openSemanticReader({ index, service, graphDirectory: '/path/to/graph', dependencies: { files: nodeGraphFiles() } });
-const page = await reader.hybrid('how the server restarts', { kind: 'groups', groups }, { limit: 10, offset: 0 }, signal);
+const files = nodeGraphFiles();
+const reader = openSemanticReader({ index, service, graphDirectory: '/path/to/graph', dependencies: { files } });
+const scope = { kind: 'groups', groups };
+const page = await reader.hybrid('how the server restarts', scope, { limit: 10, offset: 0 }, signal);
 ```
 
 `openSemanticSearch` gives an object with a graph of its own, in memory, and that is all this section has said so
@@ -1093,11 +1153,12 @@ every other one `openSemanticReader`, over a graph as a file (above).
 - **A scope of few keys is asked of the graph while the graph is behind in it**, which costs what a large scope
   costs (The graph, above); when the graph holds the scope it is ranked exactly, as before.
 - **`status()` counts in the store** and asks the graph one question to learn what it lacks. The count is
-  `Vectors.counts` under scope `all`, which looks up a document and a chunk for every chunk of the index: 40 ms at
-  20,000 chunks and 0.72 s at 339,000 (0.5 s with vectors of 128 dimensions; the lookups are the cost, not the
-  size of the vectors). A reader's `status()` leaves it out.
+  `Vectors.counts` under scope `all`, which looks up a document and a chunk for every chunk of the index: about
+  0.7 s at 339,000 chunks (0.5 s with vectors of 128 dimensions; the lookups are most of the cost, not the size of
+  the vectors). So `status()` is as dear as a small search only for a small index. A reader's `status()` leaves
+  the count out.
 - **Every page of a `SemanticSearch` and of a writer pays the same count for its scope**, for the first part of
-  `pending`: 0.72 s under scope `all` at 339,000 chunks, 0.28 s under groups that hold 100,000, @ONEGROUP@ under
+  `pending`: about 0.7 s under scope `all` at 339,000 chunks, 0.28 s under groups that hold 100,000, 3 ms under
   one group of 1,000. An index over the columns that the count reads was tried and brought it to 0.43 s and
   0.2 s, for 39 MB more in a store of 785 MB and 8 % more time for a `Vectors.put`; it is not made. A reader's
   page does not count; `unembedded(scope)` costs the same when it is asked.
