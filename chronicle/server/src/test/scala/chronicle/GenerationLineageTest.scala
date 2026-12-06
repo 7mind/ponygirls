@@ -500,8 +500,8 @@ final class GenerationLineageTest extends munit.FunSuite {
     try {
       // The fixture's ordinals: the pieces of the lineages from 0, and 200 and 400 pieces of two published generations from 1001 on.
       val windows=RankedSearches.windows(1100)
-      // A session by its first piece, by its first 8 and by its first two, and with every piece ranked.
-      val numbers=List((0,1),(0,SearchPolicy.rankedSessionPieces),(2,2),(1000,2))
+      // A session by its first piece, by its first 8, by its first two and by more than any session has, and with every piece ranked.
+      val numbers=List((0,1),(0,SearchPolicy.rankedSessionPieces),(2,2),(1000,2),(0,Int.MaxValue))
       val totals=for(reader <- List("a","c"); mode <- List(SearchMode.Lexical,SearchMode.Hybrid); text <- List("goal","alpha","final",hiddenWord)) yield
         (reader,mode,text) -> searches.unchanged(reader,SearchQuery(text,mode,emptyFilter,10,0),Nil,Option.when(mode==SearchMode.Hybrid)(hiddenVector))(numbers,windows).view.mapValues(_._1).toMap
       val found=totals.toMap

@@ -415,11 +415,13 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     *  - Not `above`: `picked` is `whole`, every piece.
     *  - `above`, two steps with W = `window` and K = `sessionPieces`. `win` is the pieces at an ordinal below W of
     *    every session of the corpus, `head` each session's first K of them. `unfinished` is the sessions of the
-    *    corpus with fewer than K in `head`, with that number (also 0). `rest` is the pieces from W on of the
-    *    unfinished sessions alone, and `picked` is `head` and, of each unfinished session, the first of `rest` up to
-    *    K together. A session's first K matching pieces by (ordinal, id) are its first K below W when it has that
-    *    many there, and otherwise all it has below W followed by its first from W on: the two steps pick what
-    *    numbering every piece picked. Both steps take the pieces from `whole` where it was made for the count
+    *    corpus with fewer than K in `head` (also with none). `rest` is the pieces from W on of the unfinished
+    *    sessions alone, and `picked` is each session's first K of `head` and `rest` numbered together. A finished
+    *    session has its first K pieces in `head` and nothing in `rest`; an unfinished one has all its pieces below
+    *    W in `head` and all from W on in `rest`, which together are all its pieces: the two steps pick what
+    *    numbering every piece picked. (`head`, at most K rows a session, is so sorted twice. No relation holds a
+    *    row a place that a session could still fill: nothing grows with K but what is picked.) Both steps take
+    *    the pieces from `whole` where it was made for the count
     *    (`tested`), so that no row is tested twice, and test the rows of `matched` themselves where it was not: the
     *    rows of another generation below W, and from W on those of the unfinished sessions; a row from W on of a
     *    session that the first step finished is never tested, sorted or numbered.
@@ -430,8 +432,9 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * its choice:
     *
     *  - No relation after `matched` joins. A step scans `matched` (or `whole`); whether a row's session is
-    *    unfinished is asked of a hashed set of their ids (`IN` inside a CASE, which is never made a join), and so
-    *    is whether a numbered row has one of the places its session has left (1 to K less what `head` has of it).
+    *    unfinished is asked of a hashed set of their ids (`IN` inside a CASE, which is never made a join; the
+    *    planner hashes the set while its estimate of the unfinished sessions, 40 bytes each, fits the hash memory:
+    *    3.3 million of them under the service's 64 MB of `work_mem`, 209,715 under PostgreSQL's default 4 MB).
     *    The sessions with fewer than K in `head` are found by grouping the corpus and `head` together.
     *  - Which branch runs is decided as the statement runs: each is gated by a scalar subquery of `many` (a
     *    one-time filter of the plan; a branch that is not taken is not executed).
@@ -474,10 +477,10 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
         s"many AS MATERIALIZED(SELECT n.own<=? AS tested,CASE WHEN n.own>? THEN true WHEN n.every<=? THEN false ELSE (SELECT count(*) FROM whole)>? END AS above FROM (SELECT count(*) FILTER(WHERE own) AS own,count(*) AS every FROM matched) n),"+
         s"win AS(SELECT ${of("m")} FROM matched m WHERE ${gate("above AND NOT tested")} AND CASE WHEN m.ordinal<$window THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gate("above AND tested")} AND w.ordinal<$window),"+
         s"head AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered("win")} WHERE x.place<=?),"+
-        s"unfinished AS MATERIALIZED(SELECT t.id,sum(t.n) AS have FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM head h) t WHERE ${gate("above")} GROUP BY t.id HAVING sum(t.n)<?),"+
+        s"unfinished AS MATERIALIZED(SELECT t.id FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM head h) t WHERE ${gate("above")} GROUP BY t.id HAVING sum(t.n)<?),"+
         s"rest AS(SELECT ${of("m")} FROM matched m WHERE ${gate("above AND NOT tested")} AND CASE WHEN m.ordinal>=$window AND ${unfinished("m")} THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gate("above AND tested")} AND CASE WHEN w.ordinal>=$window THEN ${unfinished("w")} END),"+
-        s"picked AS MATERIALIZED(SELECT $row FROM head UNION ALL SELECT ${of("x")} FROM ${numbered("rest")} WHERE CASE WHEN x.place<=? THEN (x.session_id,x.place) IN (SELECT u.id,generate_series(1,?-u.have) FROM unfinished u) END UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})",
-        readable.args++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces,sessionPieces))
+        s"picked AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered(s"(SELECT $row FROM head UNION ALL SELECT $row FROM rest)")} WHERE x.place<=? UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})",
+        readable.args++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces))
     }
     if(q.mode==SearchMode.Lexical && q.query.isEmpty) {
       SearchStatement(s"WITH candidates AS(SELECT $listed,ch.embedding,0::real AS lex FROM ch_search_chunks ch WHERE $authorized$in),$sessions",acl++ids)

@@ -881,10 +881,15 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     /** The pieces below the window (`done` 3, `open` 1, `mixed` 2), and from it on those of the sessions with fewer
       * than two below it (`open` 3, `late` 3). */
     val (below,beyond)=(6,6)
+    /** What the first step picks of the pieces below the window, two a session (`done` 2, `open` 1, `mixed` 2):
+      * numbered again with the second step's rows, for each session's first two of both. */
+    val first=5
     /** The rows of another generation that a step takes: `mixed`'s stray row below the window, and `open`'s three
       * from it on. The 7 others are rows from the window on of the two sessions that the first step finished. */
     val (probedBelow,probedBeyond)=(1,3)
     val byTwo=Map(done -> holding(2,"done 1"),open -> holding(3,"open 3"),mixed -> holding(2,"mixed 1"),late -> holding(2,"late 4"))
+    /** By every piece of a session. */
+    val whole=Map(done -> holding(8,"done 7"),open -> holding(5,"open 5"),mixed -> holding(5,"mixed 4"),late -> holding(3,"late 5"))
   }
   private def probed(store: PostgresStore): Probed = {
     val done=session(store,"a","probe-done",List.tabulate(8)(place => holding(place+1,s"done $place")))
@@ -922,14 +927,16 @@ final class SearchManyMatchesTest extends munit.FunSuite {
 
   test("specified: the statement for many matches sorts and numbers the pieces below the window and those of the unfinished sessions from it on, not every matching piece") { database { (store,searches) =>
     val s=probed(store)
-    assert(s.below+s.beyond<s.pieces)
+    assert(s.below+s.beyond<s.pieces && s.first+s.beyond<s.pieces)
     // Meant to catch a statement that numbers every matching piece (the one before the two steps: 19 rows in one
-    // sort), and a second step that takes the rows from the window on of every session (13 rows in its sort).
+    // sort), and a second step that takes the rows from the window on of every session (13 of them in its sort).
+    // The second numbering holds what the first step picked beside the second step's rows (corrections 1 of the
+    // unit: a session's first two of both together; before them it held the second step's rows alone).
     // By the own rows (no piece counted), and with the pieces counted (9 own rows, 19 pieces).
     for(ranked <- List(0,s.own,s.pieces-1); q <- List(lexical(word),hybrid(word)); generic <- plans) {
       val index=searches.index(LexicalRanking(ranked,2,-1,3))
       val sorted=RankedSearches.numbered(ran(store,many(index,"a",q),generic))
-      assertEquals((sorted.get("head"),sorted.get("picked")),(Some(s.below.toLong),Some(s.beyond.toLong)),s"$ranked ranked whole, ${q.mode}, generic plan $generic")
+      assertEquals((sorted.get("head"),sorted.get("picked")),(Some(s.below.toLong),Some(s.first.toLong+s.beyond)),s"$ranked ranked whole, ${q.mode}, generic plan $generic")
       // No other relation of a lexical statement numbers anything; hybrid numbers its candidates for the two ranks.
       if(q.mode==SearchMode.Lexical) assertEquals(sorted.keySet,Set("head","picked"),s"$ranked ranked whole, generic plan $generic")
     }
@@ -965,14 +972,62 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     // In each of the ways the pieces are counted, and with every piece ranked.
     val steps=Set("whole","many","head","unfinished","picked")
     val member="""ANY \(\(*[\w.]+ = \((hashed )?SubPlan""".r
-    for(ranked <- List(0,s.own,s.pieces,s.matching); window <- List(3,RankedSearches.wide); q <- List(lexical(word),hybrid(word)); generic <- plans) {
-      val clue=s"$ranked ranked whole, window $window, ${q.mode}, generic plan $generic"
-      val nodes=RankedSearches.placed(ran(store,many(searches.index(LexicalRanking(ranked,2,-1,window)),"a",q),generic)).collect { case (relation,node) if steps(relation) => node }
+    // The planner hashes the set while its estimate of the unfinished sessions, 40 bytes each, fits the hash memory
+    // (`work_mem` times `hash_mem_multiplier`): pinned here to the service's setting, under which it hashes up to
+    // an estimate of 3,355,443 sessions, and to PostgreSQL's default, 209,715 (measured on PostgreSQL 18.7).
+    val memory=List("the service's" -> List("SET LOCAL work_mem = '64MB'","SET LOCAL hash_mem_multiplier = 2"),"the default" -> List("SET LOCAL work_mem = '4MB'","SET LOCAL hash_mem_multiplier = 2"))
+    for((budget,settings) <- memory; ranked <- List(0,s.own,s.pieces,s.matching); window <- List(3,RankedSearches.wide); q <- List(lexical(word),hybrid(word)); generic <- plans) {
+      val clue=s"$budget memory, $ranked ranked whole, window $window, ${q.mode}, generic plan $generic"
+      val nodes=RankedSearches.placed(ran(store,many(searches.index(LexicalRanking(ranked,2,-1,window)),"a",q),generic,settings*)).collect { case (relation,node) if steps(relation) => node }
       assertEquals(nodes.flatMap(_.hcursor.get[String]("Node Type").toOption).filter(kind => kind.contains("Join") || kind.contains("Nested Loop")),Nil,clue)
-      // The second step's two sources ask for the session, the pick for the place: each of a hashed set.
+      // The second step's two sources ask for the session, each of a hashed set; nothing else is asked of a set.
       val asked=nodes.flatMap(_.hcursor.get[String]("Filter").toOption).flatMap(member.findAllMatchIn)
-      assertEquals(asked.map(_.group(1)),List.fill(3)("hashed "),clue)
+      assertEquals(asked.map(_.group(1)),List.fill(2)("hashed "),clue)
     }
+  }}
+
+  test("specified: what the statement for many matches builds does not grow with the number of pieces a session: with 100,000 a session no node of its steps returns more rows than the reader has matching rows and sessions") { database { (store,searches) =>
+    val s=probed(store)
+    session(store,"a","probe-bare",List("nothing 0","nothing 1"))
+    // Meant to catch a relation whose size is the number itself (a set of the places a session has left, a row a
+    // place: 100,000 rows a session, also for the session without a match). The bound: the reader's 20 matching
+    // rows and 5 sessions together; a step reads matching rows, and sessions to know the unfinished ones.
+    val bound=s.matching+5L
+    val steps=Set("whole","many","head","unfinished","picked")
+    for(window <- List(1,3); q <- List(lexical(word),hybrid(word)); generic <- plans) {
+      val index=searches.index(LexicalRanking(0,100000,-1,window))
+      val returned=RankedSearches.placed(ran(store,many(index,"a",q),generic)).collect { case (relation,node) if steps(relation) => RankedSearches.returned(node) }
+      assert(returned.nonEmpty && returned.max<=bound,s"window $window, ${q.mode}, generic plan $generic: a node returned ${returned.max} rows, more than $bound")
+    }
+    // No session has that many pieces: each is ranked by all it has.
+    List(1,3,RankedSearches.wide).foreach { window =>
+      val result=searches.index(LexicalRanking(0,100000,-1,window)).search("a",lexical(word),None)
+      assertEquals((pieces(result),result.total),(s.whole,4),s"window $window")
+    }
+  }}
+
+  test("specified: with the largest number of pieces a session the statement for many matches answers as the statement before the two steps, under every window") { database { (store,searches) =>
+    // The reader's one session with the word, at the ordinals 0 and 1; a session without it; another owner's.
+    val two=session(store,"a","largest-two",List(holding(1,"two 0"),holding(3,"two 1"),"nothing 2"))
+    session(store,"a","largest-bare",List("nothing 0"))
+    session(store,"c","largest-private",List(holding(4,"private 0")))
+    val q=lexical(word)
+    // Every piece is among a session's first 2,147,483,647: the session is represented by its best piece.
+    val before=searches.answered(searches.product.pageStatement(searches.manyBefore("a",q,None,None,LexicalRanking(0,Int.MaxValue,-1,RankedSearches.wide)),q))
+    assertEquals(before._1,1)
+    (RankedSearches.windows(1):+Int.MaxValue-1).foreach { window =>
+      val result=searches.index(LexicalRanking(0,Int.MaxValue,-1,window)).search("a",q,None)
+      assertEquals(searches.shown(result),before,s"window $window")
+      assertEquals((pieces(result),result.hits.map(_.score),result.total),(Map(two -> holding(3,"two 1")),List(density(3)),1),s"window $window")
+    }
+    assertEquals(searches.index(LexicalRanking(0,Int.MaxValue,-1,1)).search("a",q,None),searches.product.search("a",q,None))
+    // Hybrid's leg alike, and the sessions of the two steps with their strayed and kept rows.
+    searches.unchanged("a",hybrid(word),Nil,Some(east))(List((0,Int.MaxValue)),RankedSearches.windows(1))
+    val s=steps(store)
+    for(mode <- List(SearchMode.Lexical,SearchMode.Hybrid))
+      searches.unchanged("a",SearchQuery(word,mode,unfiltered,100,0),Nil,Option.when(mode==SearchMode.Hybrid)(east))(List((0,Int.MaxValue),(0,Int.MaxValue-1),(23,Int.MaxValue),(24,Int.MaxValue)),RankedSearches.windows(3))
+    val whole=searches.index(LexicalRanking(0,Int.MaxValue,-1,3)).search("a",q,None)
+    assertEquals((pieces(whole)(s.finished),pieces(whole)(s.strayed),pieces(whole)(s.kept),whole.total),(holding(5,"finished 3"),holding(3,"strayed 4"),holding(4,"kept 4"),9))
   }}
 
   test("specified: with two steps the lists of the pieces that neither step picks are not ranked") { database { (store,searches) =>
@@ -1116,7 +1171,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
         val matching=corpus.map(_.matching(hybridMode).size).sum
         val own=corpus.map(_.matching(hybridMode).count(_.kept==Kept.Own)).sum
         // On both sides of the number of the pieces, and of the number of the own rows, where the pieces are counted.
-        val numbers=(List(0,own-1,own,matching-1,matching).filter(_>=0).map(_ -> pieces)++List((0,1),(0,pieces+1),(own,1),(0,SearchPolicy.rankedSessionPieces))).distinct
+        // And a number of pieces a session that is larger than any session.
+        val numbers=(List(0,own-1,own,matching-1,matching).filter(_>=0).map(_ -> pieces)++List((0,1),(0,pieces+1),(own,1),(0,SearchPolicy.rankedSessionPieces),(0,Int.MaxValue),(own,Int.MaxValue))).distinct
         val q=SearchQuery(word,mode,filter,100,0)
         val answers=searches.unchanged(reader,q,within,Option.when(hybridMode)(east))(numbers,RankedSearches.windows(window),clue)
         compared+=numbers.size
@@ -1139,7 +1195,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     // Reader `a`'s rows with the word: 12 pieces of `sessions`, all own; 24 of `steps`, 22 of them own; 19 of `probed`, 9 own.
     val (matching,own)=(s.matching+24+p.pieces,s.matching+22+p.own)
     // On both sides of the number of the pieces, and at the number of the own rows, from where the pieces are counted.
-    val numbers=List((0,1),(0,2),(0,3),(own-1,2),(own,2),(matching-1,2),(matching,2),(0,SearchPolicy.rankedSessionPieces))
+    // And a number of pieces a session that is larger than any session.
+    val numbers=List((0,1),(0,2),(0,3),(own-1,2),(own,2),(matching-1,2),(matching,2),(0,SearchPolicy.rankedSessionPieces),(0,Int.MaxValue),(own,Int.MaxValue))
     for((reader,mode) <- List(("a",SearchMode.Lexical),("a",SearchMode.Hybrid),("b",SearchMode.Lexical),("c",SearchMode.Hybrid))) {
       val vector=Option.when(mode==SearchMode.Hybrid)(east)
       searches.unchanged(reader,SearchQuery(word,mode,unfiltered,100,0),Nil,vector)(numbers,windows)
