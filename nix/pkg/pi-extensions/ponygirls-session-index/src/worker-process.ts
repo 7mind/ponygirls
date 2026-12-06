@@ -1,23 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { readdirSync } from 'node:fs';
-import { constants, setPriority } from 'node:os';
+import { setPriority } from 'node:os';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { Indexer, LIMITS, SYSTEM_CLOCK, TIMES, type Control } from './indexer.ts';
 import { repositoryRedaction } from './redaction.ts';
 import { openSessionIndex } from './session-index.ts';
 import { isSetting, type Setting } from './setting.ts';
+import { WORKER_PRIORITY, type WorkerMessage } from './worker-protocol.ts';
 
 // The worker of the session index as a process of its own: started by `startWorker`, told what to do over the
-// channel to its parent, and gone when that channel is.
-
-/** The worker runs below everything a user waits for. */
-export const WORKER_PRIORITY = constants.priority.PRIORITY_LOW;
-
-/** What the parent sends. */
-export type WorkerMessage =
-  | { readonly kind: 'start'; readonly root: string; readonly agentDirectory: string; readonly setting: Setting }
-  | { readonly kind: 'setting'; readonly setting: Setting }
-  | { readonly kind: 'stop' };
+// channel to its parent, and gone when that channel is. Loading this module starts the worker: nothing imports it.
 
 function message(value: unknown): WorkerMessage | null {
   if (typeof value !== 'object' || value === null) return null;

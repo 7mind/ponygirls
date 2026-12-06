@@ -12,7 +12,7 @@ import { repositoryRedaction } from '../src/redaction.ts';
 import { openSessionIndex, type SessionIndex } from '../src/session-index.ts';
 import type { Origin } from '../src/setting.ts';
 import { STOP_GRACE_MILLISECONDS, WORKER_ENVIRONMENT, WORKER_HEAP_MEGABYTES, startWorker } from '../src/worker-host.ts';
-import { WORKER_PRIORITY } from '../src/worker-process.ts';
+import { WORKER_PRIORITY } from '../src/worker-protocol.ts';
 import { Corpus, Random, append, entries, expectedDocuments, header, stateOf, withScratch, write } from './support.ts';
 
 const POLL_MILLISECONDS = 50;
@@ -61,6 +61,7 @@ test('a started worker indexes in a process of its own at the lowest priority, f
       await until('the first build', () => documents(opened) === total('conversation-and-main-activity') && opened.catalogue.progress('conversation-and-main-activity').unread.files === 0);
       const lease = opened.catalogue.lease();
       assert.ok(lease !== null && lease.pid === worker.pid);
+      assert.notEqual(getPriority(process.pid), WORKER_PRIORITY, 'the process that started the worker keeps its own priority');
       assert.equal(getPriority(worker.pid), WORKER_PRIORITY);
       // On Linux a priority is a thread's: the runtime's own threads, the collector's among them, are lowered too.
       if (existsSync(`/proc/${worker.pid}/task`)) {
