@@ -856,7 +856,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     val accounts = new Accounts(metadata,auth,later)
     (faults,new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,
       new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None),accounts,
-      new AccountPlane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp)))
+      new AccountPlane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
   }
   /** The plane's one `Retry-After`: the account protocol's. */
   private val ComeBack = List(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)
