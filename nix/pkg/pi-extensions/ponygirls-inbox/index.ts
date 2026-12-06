@@ -71,10 +71,12 @@ export interface InboxDependencies {
 }
 
 /**
- * The script of the exchange directory that a request names, when it names one as the environment skill writes it:
- * `<directory>/<name>.sh`, directly in the directory, with a name of letters, digits and `._@+-`, and not as the
- * tail of a longer path. Nothing else is recognised (a name with a space, a subdirectory, a file `<name>.sh.bak`):
- * such a request is taken as every request was before markers.
+ * The script of the exchange directory that a request names, when it names one as the environment skill writes it.
+ * The rule is this expression and nothing more: `<directory>/<name>.sh` with a name of letters, digits and `._@+-`,
+ * where the directory is not preceded by a letter, a digit or one of `_./~-` (the tail of a longer path) and `.sh`
+ * is not followed by a letter, a digit or one of `_@+-`, nor by a dot and one of those (`<name>.sh.bak`). What it
+ * does not match (a name with a space, a subdirectory) is taken as every request was before markers; what it
+ * matches by accident (the same path at the end of a URL) costs the caller a refusal that says what to pass.
  */
 function exchangeScript(exchangeDirectory: string, texts: readonly string[]): string | null {
   const directory = exchangeDirectory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
