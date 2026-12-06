@@ -49,7 +49,7 @@ def rank(run, label, model, arms, after):
 
 def tail(run, after):
     pool = job("%s-pool" % run, False, "plain", [W + "/pool.py", "--data-dir", S, "--run", run, "--slices", "R,T,H"], after)
-    view = job("%s-judge-view" % run, False, "plain", [W + "/student_judge.py", "view", "--data-dir", B, "--student-dir", S, "--run", run, "--model-dir", JUDGE_DIR], [pool])
+    view = job("%s-judge-view" % run, False, "plain", [W + "/student_judge.py", "view", "--data-dir", B, "--student-dir", S, "--run", run, "--from", "%s/runs/%s" % (S, run), "--model-dir", JUDGE_DIR], [pool])
     judge = job("%s-judge" % run, True, "vllm", [W + "/student_judge.py", "grade", "--student-dir", S, "--run", run, "--slices", "R,T,H", "--model-dir", JUDGE_DIR], [view])
     graded = job("%s-graded" % run, False, "plain", [W + "/student_rule.py", "graded", "--student-dir", S, "--judge", JUDGE, "--run", run, "--slices", "R,T,H"], [judge])
     return job("%s-measure" % run, False, "plain", [W + "/measure.py", "--data-dir", VIEW, "--run", run, "--slices", "R,T,H,S"], [graded])

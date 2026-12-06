@@ -391,7 +391,7 @@ def write(arguments):
     recorded_choice(student)
 
     def load_model():
-        return local_llm.LocalModel(arguments.model_dir)
+        return local_llm.LocalModel(arguments.model_dir, local_llm.PLAIN_OPTIONS)
 
     print(json.dumps(write_slice(data, student, arguments.train, arguments.slice, FINAL_RUN, FINAL_RESERVED_RUN, load_model, local_llm.identity(arguments.model_dir))))
 

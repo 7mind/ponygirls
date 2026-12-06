@@ -68,7 +68,7 @@ def write(arguments):
         store.write_lines(written_path, earlier[:progress["kept"]])
         earlier, handle = store.open_appended(written_path)
     started = time.monotonic()
-    model = local_llm.LocalModel(arguments.model_dir)
+    model = local_llm.LocalModel(arguments.model_dir, local_llm.PLAIN_OPTIONS)
     progress["load_seconds"] += round(time.monotonic() - started, 1)
     progress["vllm"] = model.version
     batches = [sources[start:start + BATCH] for start in range(0, len(sources), BATCH)]
