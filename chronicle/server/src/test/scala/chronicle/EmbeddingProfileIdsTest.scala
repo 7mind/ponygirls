@@ -21,8 +21,10 @@ final class EmbeddingProfileIdsTest extends munit.FunSuite {
     def ids: Map[String,String] = { assertEquals(status,0,err); out.linesIterator.map { case s"$name $id" => name->id }.toMap }
     def refused(using munit.Location): Unit = { assertEquals((status,out),(2,""),err); assert(err.startsWith("embedding-profile-ids: refused: "),err) }
   }
-  private def run(arguments: List[(String,String)]): Ran = {
-    val command=List("python3",script.toString)++arguments.map((name,value) => s"--$name=$value")
+  private def run(arguments: List[(String,String)]): Ran = ran(arguments.map((name,value) => s"--$name=$value"))
+  /** The script with `arguments` as they are. */
+  private def ran(arguments: List[String]): Ran = {
+    val command=List("python3",script.toString)++arguments
     val (out,err)=(Files.createTempFile("profile-ids-",".out"),Files.createTempFile("profile-ids-",".err"))
     try {
       val process=new ProcessBuilder(command.asJava).redirectInput(ProcessBuilder.Redirect.from(new java.io.File("/dev/null"))).redirectOutput(out.toFile).redirectError(err.toFile).start()
@@ -88,5 +90,28 @@ final class EmbeddingProfileIdsTest extends munit.FunSuite {
     List("yes","True","1","").foreach(value => run(changed("send-dimensions",value)++inventedAddresses).refused)
     run(invented++inventedAddresses:+("embedding-endpoint-hash"->hash)).refused
     run(invented++List(inventedAddresses(1))).refused
+  }
+
+  test("the script never writes an option's value (the specification's amendment E14): an option that it does not have is refused with its name alone, an argument that is no option with its place, and an option without a value or given twice with its name; an address that it is given is in neither output, however its option is mistyped") {
+    // An address with what an address can hold: a credential, and a `=` of its own.
+    val address="https://user:secret@annotation.invalid/v1/chat/completions?key=value"
+    val members=invented.map((name,value) => s"--$name=$value"):+s"--embedding-endpoint=${inventedAddresses(0)._2}"
+    def refusal(arguments: List[String],told: String)(using munit.Location): Unit = {
+      val of=ran(arguments)
+      List("secret","annotation.invalid","key=value").foreach(part => assert(!of.err.contains(part) && !of.out.contains(part),s"the address is in an output: ${of.err}${of.out}"))
+      assertEquals((of.status,of.out,of.err),(2,"",s"embedding-profile-ids: refused: $told\n"))
+    }
+    // The review's input: the option of the annotation endpoint misspelt, with its address.
+    refusal(members:+s"--annotation-endpoin=$address","--annotation-endpoin: no option of this script")
+    refusal(members++List("--annotation-endpoin",address),"--annotation-endpoin: no option of this script")
+    // A colon where the `=` belongs: the text before the first `=` holds the address, and only the name's own characters are written.
+    refusal(members:+s"--annotation-endpoint:$address","--annotation-endpoint: no option of this script is written so (--NAME=VALUE)")
+    refusal(members:+address,s"argument ${members.size+1}: no option (--NAME=VALUE)")
+    refusal(members++List("--annotation-endpoint"),"--annotation-endpoint: no value")
+    refusal(List("--annotation-endpoint",s"--embedding-model=$address")++members,"--annotation-endpoint: no value")
+    refusal(members++List(s"--annotation-endpoint=$address",s"--annotation-endpoint=$address"),"--annotation-endpoint: given twice")
+    refusal(members.filterNot(member => member.startsWith("--dimensions=") || member.startsWith("--passage-identity="))++List("--annotation-endpoint",address),"missing: --dimensions, --passage-identity")
+    // The same members with the option spelt right, in both forms of an option.
+    assertEquals(ran(members++List("--annotation-endpoint",inventedAddresses(1)._2)).ids,run(invented++inventedAddresses).ids)
   }
 }
