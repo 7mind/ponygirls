@@ -16,3 +16,4 @@ export * from './embedding/index.ts';
 export * from './vectors/index.ts';
 export * from './graph/index.ts';
 export * from './semantic/index.ts';
+export * from './settings/index.ts';
