@@ -110,6 +110,7 @@ export function vectorSpaces(index: SearchIndex): readonly VectorSpaceCount[] {
  *  that SQLite would not keep as it is names no space, and must not reach SQLite to be taken for another. */
 export function dropVectorSpace(index: SearchIndex, spaceId: string): void {
   const store = storeOf(index);
+  store.refuseInsideRead();
   if (unstorable(spaceId) !== null) return;
   store.writing(() => {
     store.database.prepare('DELETE FROM vector WHERE space IN (SELECT id FROM vector_space WHERE name = ?)').run(spaceId);
@@ -175,6 +176,7 @@ class StoredVectors implements Vectors {
   }
 
   put(vectors: readonly ChunkVector[]): void {
+    this.store.refuseInsideRead();
     if (vectors.length > MAX_VECTOR_BATCH) throw new VectorRefusal({ kind: 'too-many-vectors', vectors: vectors.length, limit: MAX_VECTOR_BATCH });
     const stored = vectors.map((given, at) => ({ chunk: given.chunk, bytes: storedBytes(unit(given.vector, this.space.dimensions, at)) }));
     this.store.writing(() => {

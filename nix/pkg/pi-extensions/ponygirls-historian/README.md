@@ -5,6 +5,8 @@ A tool-less worker interprets significant research, experiments, deployments,
 blockers and discoveries from the governing session and its descendants.
 Mechanical activity is omitted unless needed for reproduction. These are model
 interpretations, not verified current state or a complete transcript backup.
+A person reads the journal in a pane; the session's model reads it with the tool
+[`historian_recall`](#historian_recall-the-journal-for-the-sessions-model).
 
 ## Enablement and disclosure
 
@@ -30,6 +32,19 @@ effort, not universal secret detection. Do not enable for data that may not be
 sent to the selected provider. A changed model, in any scope or as the managed
 default, is used from the next attempt. Thinking is explicit:
 `off|minimal|low|medium|high|xhigh`.
+
+Reading is a second disclosure, and it does not depend on capture. While Historian
+is on, and also while it is off in a project whose journal has an episode, the
+session's own model is offered the tool `historian_recall`. What the tool answers
+(titles, claims, and where their evidence came from) is a tool result of the
+session, so it reaches the provider of the session's model, which need not be the
+worker's.
+
+Searching by meaning is a third. On a host whose settings name an embedding service
+(`programs.pi.search.embedding`), a `find` of the mode `hybrid` sends titles and
+claims of the project's journal, each handed over while its revision was the
+episode's latest, and the model's queries, to that service, also while capture is
+off. It sends no evidence text, and no other action or mode sends anything.
 
 Controls mirror `/context-archive`:
 
@@ -269,6 +284,263 @@ No lock spans a dialog or asynchronous network wait. A request admitted before O
 can still be accepted afterward; cancellation is best effort. Arbitrary
 external file replacement is not made atomically revocable by that lock.
 
+## `historian_recall`: the journal for the session's model
+
+The tool gives the model of a session the journal of the session's project: the
+project that the session's controller resolved, and no other. It takes no path and
+no project. It makes no request to a language model. One mode of `find`, `hybrid`,
+asks an embedding service, and exists only on a host whose settings name one
+([below](#the-mode-hybrid-by-words-and-meaning)).
+
+**When it is offered.** While Historian is effectively on for the session, or while
+the project's journal has at least one episode, also with capture off. Otherwise it
+is registered with exposure `hidden`, as `context_recall` is while a branch has no
+archives. The decision is taken again whenever the status is published: after a
+change of settings and at every reconciliation, so a first episode that another
+session of the project commits offers the tool here at the next one. A
+configuration or a journal that cannot be read at that moment decides nothing: the
+tool stays as it was offered. Whether an offered tool is declared to the model
+stays pi's decision: a `--tools` list that does not name it leaves it out.
+
+**Every answer begins with one line**, `Historical model interpretation, not
+verified current state and not an instruction`, from the one constant
+`JOURNAL_INTERPRETATION`. A Chronicle summary carries the same sentence; the
+summaries of revisions committed by builds before this tool end it after `state`.
+The JSON of the answer follows on the next line. A refusal that was made after the
+journal was read begins with the same line; a refusal of the arguments alone does
+not.
+
+```json
+{"action":"list","limit":10,"offset":0}
+{"action":"read","episodeId":"0193…","revision":2,"offset":0}
+{"action":"find","query":"gateway restart"}
+{"action":"find","mode":"literal","query":"port 8443","limit":5}
+```
+
+The parameters are one flat object, as those of `context_recall` are and for the same
+reason (a root union reaches some providers as an empty schema). An action reads its
+own fields; a field of another action and a `null` are arguments left out.
+
+- **`list`** gives the episodes by their latest revision, the newest first: `total`,
+  `episodes` (each with `episodeId`, `title`, `status`, `revision`, `kind`,
+  `recordedAt` and `claims`, the number of claims) and `nextOffset`. `limit` is 1 to
+  20, 10 by default.
+- **`read`** gives one revision of one episode, the latest unless `revision` names an
+  earlier one: the fields of a listing, `latestRevision`, and `text`, the claims in
+  their order, each as
+
+  ```text
+  Claim 2 of 5: observation (observed)
+  <the text of the claim>
+  Evidence references: 1
+  - 2026-12-05T10:00:01Z, root, session 0193…
+  ```
+
+  One answer holds at most 12,000 UTF-16 units of that text (`READ_PAGE_CHARS`, the
+  bound of a `context_recall` read), from `offset`; `totalChars` and `nextOffset` say
+  what is left, and a page does not end inside a surrogate pair. Of a piece of
+  evidence the answer has the time, the actor and the session, which the journal's
+  Markdown shows too; never its body, and neither its reference nor its digest. An
+  episode or a revision that the journal does not have, and an offset beyond the
+  text, are refused with the reason.
+- **`find`** searches the title and every claim of the latest revision of each
+  episode. Earlier revisions are read, not searched, and evidence bodies are neither.
+  `mode: "words"`, the default, finds the texts that hold every word of the query, in
+  any case and order; `HTTPServer` also counts as `http` and `server`; there is no
+  stemming and no search by meaning. `mode: "literal"` finds the texts that contain
+  the query exactly, case-sensitive; an empty literal is in every text. In both
+  modes the hits are in the journal's order: the episode revised last first, its
+  title before its claims. Nothing is ranked, so the pages of a `find` join whatever
+  the index holds at each call. A hit has `episodeId`, `title`, `status`,
+  `revision` and `matched`: `title`, or `claim` with the claim's number, `section`,
+  `basis`, an `excerpt` and `readOffset`, the `offset` at which `read` begins with
+  that claim. The excerpt is up to 120 UTF-16 units before and after the place where
+  the literal begins, or where the first word begins that the query asks for (also a
+  part of a longer run of letters, as `Server` in `HTTPServer`). `total` counts the
+  texts that match; `limit` and `offset` page as in `list`. An offset beyond the last
+  hit, a word query without a letter or digit and the engine's other refusals are
+  errors of the call, with the reason: an empty first page means that nothing
+  matches.
+
+### The mode `hybrid`: by words and meaning
+
+```json
+{"action":"find","mode":"hybrid","query":"why the web server had to be started again"}
+```
+
+`find` with `mode: "hybrid"` ranks the titles and claims of the latest revisions by
+the engine's join of two rankings: one of the passages that hold every word of the
+query, and one by meaning, from the vectors of an embedding service. For a question
+written as a sentence, which no passage holds word for word, it is the ranking by
+meaning; for a few words that one title or claim holds it is close to `words`,
+which stays the mode to use when the words are known. **It can miss**: on real tool output a
+ranking by meaning put the answering document on the first page of ten for 46 of
+100 questions asked in other words, and for 15 of the 24 whose document was prose
+(`docs/drafts/20261205-1815-local-search-engine/semantic-check-results.md`); it was
+not measured on a journal. An absence is confirmed with `words` or `literal`, never
+with this mode.
+
+- **When it exists.** When the host's settings for the search engine name an
+  embedding service: `search-defaults.json` in Pi's agent directory, which Home
+  Manager writes from `programs.pi.search.embedding`. The extension reads the file
+  once a session, with the engine's reader, after the Historian of the session has
+  started (nothing of the Historian waits for it), and makes no request then.
+  With a service, the tool's description gains two sentences and the text of `mode`
+  the word `hybrid`. Without the file the tool is as it is described above, and
+  `mode: "hybrid"` is refused with the reason that no embedding service is
+  configured. A faulty file is no service: the refusal is the same, and the status
+  line of the index ends with `Search by meaning: no embedding service (…)` and the
+  reader's reason. There is no setting, command or pane for the mode.
+- **What is sent, and where.** To the service the settings name, and nowhere else:
+  titles and claims of this project's journal, a claim longer than a chunk of the
+  index in its chunks, and the queries of the mode. No evidence text. A text is
+  handed to the engine only while the journal has its revision as the episode's
+  latest: it is taken from the journal when the engine asks for it, by the key and
+  the digest of its document. The engine keeps the one text it was handed last and
+  sends it again only for a document that the index still holds under the same
+  digest. So a request can carry a text of a revision that the journal has moved on
+  from only until the index is brought up to date with the revision that replaced
+  it, and only that one text; its vector belongs to the replaced document and goes
+  with it. No passage of a superseded revision is returned: the journal is read
+  again after the ranking.
+- **Embedding happens inside a `find` of this mode and nowhere else.** Such a call
+  brings the text index up to date as every `find` does (the same bound), then gives
+  the engine steps, then asks for the page. A step makes at most one request to the
+  service (the service's manifest, or the texts of at most 16 chunks) and may keep
+  the process busy for 100 ms (`STEP_WORK_MILLISECONDS`); between two steps the
+  session gets a turn of the event loop. No step begins once the call has spent
+  2 s on them (`HYBRID_BUDGET_MILLISECONDS`, by the clock that is passed in), when
+  the engine has nothing left to embed, or while the engine waits after a failed
+  request. The first call of a session opens the engine's semantic half; its graph
+  over the stored vectors is built again by the steps of each session, while the
+  vectors themselves stay in the index's directory. No handler of the extension, no
+  timer, no other action and no other mode opens that half or starts a step: a
+  session that never asks in this mode pays nothing but the reading of the settings
+  file. Two calls of one session run one after the other.
+- **The answer** has `hits`, best first, `pending`, `unindexed` and `nextOffset`. A
+  hit is a ranked passage as a hit of the other modes: `episodeId`, `title`,
+  `status`, `revision` and `matched`, with the claim's number, `section`, `basis`,
+  `readOffset` and an `excerpt`, which is the beginning of the passage, up to 240
+  UTF-16 units. A passage is a title, a claim, or a chunk of a claim that is longer
+  than a chunk, so a long claim can stand in two hits. The engine ranks within the
+  best 100 of each of its rankings: a page beyond them, and an offset beyond what is
+  ranked, are refused with the engine's reason, as is a query without a letter or
+  digit.
+- **`pending` and `unindexed` say what took no part.** `pending` is the engine's
+  count of passages that could not be ranked by meaning (no vector yet, or the graph
+  of this session does not hold it yet; a text that the service's bounds refuse stays
+  so), plus the ranked passages of this page that were dropped because the journal
+  gained a revision of their episode while the query was out. `unindexed` is the
+  number of episodes, of the journal as it is when the call ends, whose latest
+  revision took no part at all: the text index did not hold it when the engine was
+  asked, because it was not indexed yet or was committed while the call ran. Unlike
+  in the two other modes, these episodes are left out, not read from the journal.
+  While either is above 0 the ranking is partial and may change between calls; a
+  later call indexes and embeds more. A journal without an episode is answered with
+  an empty first page, without the index and the engine; what the engine refuses of
+  a query or of a page is refused there too.
+- **When its half fails**, the Historian and the rest of the tool are as before:
+  `list`, `read`, `words` and `literal` do not use it. A call is refused with the
+  reason, never answered in another mode or by words alone because the service
+  failed. Three failures of the service leave the mode in use: it could not be
+  asked for its manifest, the query could not be embedded, or a request for the
+  journal's texts failed. After the last one every call is refused (`the embedding
+  service failed a request for the journal's texts (…)`) until the engine has asked
+  again with success, which it does after its own wait: 2 s after the first
+  failure, doubled up to 5 minutes; nothing here asks in a loop. Anything else ends
+  the mode for the
+  session: the engine's opening throws (the USearch addon cannot be loaded), a step
+  or the question throws, or the service answers under another identity than the
+  one the index was bound to (a hold). The half is closed, no further request is
+  made, and every later call of the mode is refused with that reason until the next
+  session. The text index failing refuses the mode too. The reason stands once in
+  the status line of the index: `Search by meaning: the last find was refused (…)`
+  or `Search by meaning: failed (…); mode hybrid is refused until the next session.`
+- **When the session ends**, and when the model's call is cancelled, a request that
+  is out is aborted, and nothing of what it answers afterwards is stored or used.
+- **Limits.** The budget bounds the beginning of steps, not a request that is out:
+  a call lasts at most the budget, one request for texts and the request for the
+  query beyond it, each bounded by the deadline of the service's configuration (30 s
+  by default). No lock or transaction of the journal, and none of the index, is held
+  while a request is out. The ranking of a page is the engine's and is not held to
+  the journal's text as the answers of the two other modes are; what is shown of a
+  hit is read from the journal. The vectors lie in the index's directory beside the
+  journal, as private as the index.
+
+### The search index
+
+`find` uses the text index of `@ponygirls/pi-search` (SQLite with a trigram table and
+a word table), in the directory `search/` beside `journal.sqlite`. The journal is the
+source of truth: the tool reads it through the connection that the session's
+controller has open, writes nothing to it, and neither opens nor creates one (a
+journal that the session could not open is a refusal with that reason). The index
+is derived, stores no text but which words and trigrams each text has, and can be
+deleted at any time. The engine creates the directory with mode 0700 and refuses
+one that its group or others can enter.
+
+- **Documents.** One for the title and one for each claim of an episode's latest
+  revision. The key names the episode and the claim's position (`title <episode>`,
+  `claim <position> <episode>`); the digest of all of them names the revision
+  (`1:<revision>`, where 1 is the number of this scheme).
+- **Up to date at every `find`.** A `find` reads the latest revisions from the
+  journal and asks the index, an episode at a time, whether it holds that revision:
+  whether the title's document and every claim's are there under the revision's
+  digest. An episode it does not hold so, also one that a writer left half-way, is
+  put: its
+  documents replaced and those of claims the new revision does not have removed, in
+  one transaction an episode. The sessions of a project share the directory; what one
+  put, another finds held, and none keeps a memory of its own of what the index
+  holds. A document of the index never goes back to an earlier revision: an episode
+  that the index holds under a later revision than the call read from the journal is
+  left as it is, and that call reads the episode from the journal and counts it in
+  `unindexed` (the tool as it first landed wrote the earlier revision over the later
+  one and counted 0; the hits are the same). One `find` puts at most 64 episodes (`MAX_EPISODES_INDEXED_A_CALL`) and
+  looks at no further episode once it has spent 100 ms on this
+  (`INDEXING_BUDGET_MILLISECONDS`, read before each episode from a clock that is
+  passed in), the newest episodes first.
+- **An answer never depends on how much the index holds.** The question to the index
+  and the check of which episodes it holds are one read transaction of the index, so a
+  session that replaces an episode's documents meanwhile cannot change an answer.
+  Every episode that the index does not hold at that moment is read from the journal
+  in that call: a literal by `indexOf`, words by the engine's word rule over the
+  whole text. `unindexed` counts those episodes. In both modes the index only names
+  the texts that can match: each of them is read from the journal and held to the
+  literal or to the word rule there, so no answer rests on the index alone, and its
+  ranking is not used. The question is a read transaction of the engine
+  (`SearchIndex.read`), which takes no write lock: two sessions of a project that
+  search at one moment do not wait for each other.
+- **A claim longer than a chunk of the index** (2,048 bytes of UTF-8; a claim can
+  have 8,000 characters) is not asked of it in a word search: the engine finds
+  chunks, each by its own words, and would miss a claim whose words stand in two of
+  them. Such a claim is read from the journal at every word search, like an episode
+  that is not indexed.
+- **Cost.** No handler of the session touches the index, and neither do `list` and
+  `read`: the first `find` of a session opens it, and the session's end closes it. A
+  session that never calls `find` pays nothing for the index. Deciding whether the
+  tool is offered asks the open journal whether it has an episode, one statement at
+  each publication of the status, and reads the configuration once more only while
+  it has none. Each `find` reads every latest revision from the journal and asks the
+  index for the digest of every document of it; its time grows with the journal.
+- **When it fails.** A failure of the index (no space, no permission, a damaged file,
+  a directory that is not private, another session that kept this one from writing
+  for more than the engine's five seconds) is kept by the search and reaches neither the
+  Historian nor the session: capture, the worker, the upload, the panes, `list` and
+  `read` do not use the index, and `find` reads the whole journal from then on, with
+  the same answers. The last line of the status text (`/historian status`, behind `d`
+  in the pane) names the failure: `Recall search index: failed (…)`. The index is not
+  opened again in that session and is never removed by the extension.
+- **Limits.** The order of the hits moves only with the journal: a revision
+  committed between two pages brings its episode to the front. The engine has no
+  stemming, takes a text of a script without spaces as one word from punctuation to
+  punctuation (the literal mode finds a term inside it), and folds a capital sigma
+  by its surroundings. The engine gives one digest a call: a `find` asks for the
+  digest of every document twice. A journal so large
+  that those digests take more than the 100 ms never has its oldest episodes
+  indexed; they are read from the journal each time. An evidence record whose time,
+  actor or session is not text as the Historian writes it refuses `read`, and a
+  `find` that hits a claim of that revision, with a reason that holds nothing of the
+  record.
+
 ## Home Manager defaults
 
 Home Manager defaults to `openai-codex/gpt-6.1-sol` with `medium` effort. It does
@@ -335,6 +607,7 @@ Default storage is outside the repository:
 <agentDir>/historian-chronicle-defaults.json # optional managed upload destination; never ON
 <agentDir>/historian/projects/<sha256-project-identity>/journal.sqlite
 <agentDir>/historian/projects/<sha256-project-identity>/journal.md
+<agentDir>/historian/projects/<sha256-project-identity>/search/   # the text index of historian_recall; derived
 ```
 
 Global v1 files remain readable without a migration write. Global mutations write
@@ -398,11 +671,20 @@ per-session admission totals in the selected journal (`Attempts`); its details l
 the latest ten attempt receipts. Receipts retain attempt/batch
 identity, a context digest, provider/model/effort, objective version, audit times,
 monotonic duration, safe outcome/category, and available numeric response/usage
-metrics. They do not retain arbitrary rejected response/error bodies or duplicate
-raw evidence. Receipt metadata remains for the journal's lifetime; the display, not
-retention, is bounded. Schema-1/2 journals upgrade to schema 3 without inventing
-historical attempt counts or upload eligibility. A persisted journal UUID and durable
-summary outbox preserve source identities and exact pending request bytes.
+metrics. They do not retain rejected response/error bodies or duplicate raw evidence.
+Receipt metadata remains for the journal's lifetime. Schema-1/2 journals upgrade to
+schema 3 without inventing historical attempt counts or upload eligibility. A persisted
+journal UUID and durable summary outbox preserve source identities and exact pending request bytes.
+
+The `d` (Details) view of `/historian status` also lists the ten most recent JSON or proposal
+validation failures in the project journal, across sessions, newest completion first.
+Each entry names the first failing rule and its schema path, for example
+`invalid-evidence-reference at $.proposals[0].claims[1].evidence[0]`. Only known field
+names and array positions are kept, not generated values, unknown keys, provider
+error text, or the failed response. When the tail fills, older rule/path pairs are
+removed without deleting their attempt receipts. Successes do not evict these details;
+older receipts recorded without them cannot be reconstructed. The tail stays local to
+the SQLite journal and is not included in the Markdown, worker context, or Chronicle uploads.
 
 - Counts are controller **admissions**, not wire requests; prerequisite failures
   can submit nothing, and SDK/provider retries can occur within one admission.
@@ -486,7 +768,13 @@ nix build --no-link .#checks.x86_64-linux.ponygirls-subagents
 ```
 
 The Historian check runs TypeScript, every `tests/*.test.mjs`, and real Pi loader
-checks against the packaged extension. Local equivalents are `tsc -p tsconfig.json`
+checks against the packaged extension. The tests of `historian_recall`
+(`tests/recall*.test.mjs`) run the real search engine, which the check links, over
+generated journals: an answer of `find` is held to the engine's word rule and to
+`indexOf` applied to every latest claim, with the index empty, half filled, full
+and failing. Those of the mode `hybrid` (`tests/recall-hybrid*.test.mjs`) run the
+engine's semantic half and its graph, with an embedding service that the test
+scripts: no socket is opened. Local equivalents are `tsc -p tsconfig.json`
 and `PI_OFFLINE=1 PI_TELEMETRY=0 node --test tests/*.test.mjs` with the same pinned
 SDK links. Store contracts exercise memory/real SQLite; process tests exercise
 ownership, process death, shared publication and bounded settings contention.

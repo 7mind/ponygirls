@@ -13,10 +13,10 @@ import { journalOf, type ScopedSettingsScope } from '@ponygirls/pi-settings';
 import type { HistorianSettingsSnapshot } from './scoped-values.ts';
 import { ProjectSettings, type ProjectApplyResult, type ScopedApplyResult } from './project-settings.ts';
 import { ConfigurationFence, type ConfigurationObservation } from './configuration-fence.ts';
-import { acquireSessionLock, JournalStore, LockHeld } from './store.ts';
+import { acquireSessionLock, JournalStore, LockHeld, type JournalReader } from './store.ts';
 import { JournalEntries } from './journal-entries.ts';
 import { HistorianWorker, OBJECTIVE_VERSION } from './worker.ts';
-import { WorkerFailure, type AttemptFinish, type AttemptSummary, type FailureCode } from './attempt.ts';
+import { MAX_RESPONSE_FAILURES, WorkerFailure, type AttemptFinish, type AttemptSummary, type FailureCode } from './attempt.ts';
 import { formatDuration } from './duration.ts';
 import { ChroniclePreferences, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
 import { chronicleTarget, type ChronicleBinding, type ChronicleStatus } from './chronicle-model.ts';
@@ -306,7 +306,7 @@ export class HistorianController {
               if (!finalized) {
                 const failure = error instanceof WorkerFailure ? error : new WorkerFailure('runtime-error', { responseChars: null, usage: null });
                 reported = failure;
-                try { finish({ outcome: failure.code === 'cancelled' ? 'cancelled' : 'failed', failure: failure.code, ...failure.metrics }); }
+                try { finish({ outcome: failure.code === 'cancelled' ? 'cancelled' : 'failed', failure: failure.code, ...failure.metrics, validation: failure.validation }); }
                 catch (storageError) {
                   this.failures++; this.receiptFault = storageError instanceof Error ? storageError.message : String(storageError);
                   this.fault(storageError, true); return;
@@ -519,9 +519,12 @@ export class HistorianController {
     const s = this.store.attemptSummary(this.owner);
     const recent = this.store.attempts(this.owner, 10).map(a =>
       `  ${a.id}: ${a.outcome}${a.failure === null ? '' : ` (${a.failure})`}; ${a.provider}/${a.model} (${a.thinking}); ${a.startedAt}; ${a.durationMs === null ? 'duration unknown' : `${Math.round(a.durationMs)} ms`}; batch ${a.batchId}`);
+    const failures = this.store.recentResponseFailures().map(a =>
+      `  ${a.endedAt} ${a.id}: ${a.failure} — ${a.validation.rule} at ${a.validation.path}; ${a.provider}/${a.model} (${a.thinking})`);
     return `Attempt totals: ${s.total}; validated: ${s.validated}; failed: ${s.failed}; recovered: ${s.recovered}; cancelled: ${s.cancelled}; interrupted: ${s.interrupted}; running: ${s.running}\n` +
       'This session, since diagnostics began. Admissions, not wire requests (SDK retries may occur). Validated is not published; interrupted means outcome unknown. Recovery means a later validated response for the same batch.\n' +
-      (recent.length === 0 ? '' : `Latest attempts (maximum 10):\n${recent.join('\n')}\n`);
+      (recent.length === 0 ? '' : `Latest attempts (maximum 10):\n${recent.join('\n')}\n`) +
+      (failures.length === 0 ? '' : `Recent response validation failures (project; latest ${MAX_RESPONSE_FAILURES}):\n${failures.join('\n')}\n`);
   }
   status(): string {
     let config: ScopedConfiguration;
@@ -576,6 +579,16 @@ export class HistorianController {
     return this.working === null ? 'idle' : 'working';
   }
   journal(): string { return this.open().render(); }
+  /** The project's journal as this session has it open, for a reader of its episodes; null while the project has none. Nothing is opened or created for a reader. */
+  journalReader(): JournalReader | null {
+    if (this.store !== null) return this.store;
+    if (!existsSync(join(this.directory, 'journal.sqlite'))) return null;
+    throw new Error("the project journal is not open in this session; the Historian's status reports why");
+  }
+  /** Whether the journal is offered to the model: the project's journal has an episode, or Historian is on for this session. Throws where neither can be read. */
+  recallOffered(): boolean {
+    return (this.store !== null && this.store.hasEpisode()) || this.effective().enabled;
+  }
   async dispose(): Promise<void> {
     this.disposed = true; this.projectSettings.dispose(); if (this.timer !== null) clearTimeout(this.timer); this.timer = null;
     this.unsubscribe?.(); this.unsubscribe = null; this.request?.abort(); this.uploadRequest?.abort();

@@ -1,0 +1,4162 @@
+[
+ {
+  "id": "d001",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261113-0935-cuckoo-feature-controls.md'"
+ },
+ {
+  "id": "d002",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261106-haystack-search-ux.md'"
+ },
+ {
+  "id": "d003",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261106-1326-historian-implementation.md'"
+ },
+ {
+  "id": "d004",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261116-1502-historian-lock-contention.md'"
+ },
+ {
+  "id": "d005",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1947-llm-epistemics/pilot-t-diagnostics.md'"
+ },
+ {
+  "id": "d006",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261106-1312-historian.md'"
+ },
+ {
+  "id": "d007",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261204-2030-archive-candidates-results.md'"
+ },
+ {
+  "id": "d008",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261203-1955-review-gate-submissions.md'"
+ },
+ {
+  "id": "d009",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261108-1252-live-ontology-freshness.md'"
+ },
+ {
+  "id": "d010",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261117-2300-manure-invariant-coverage.md'"
+ },
+ {
+  "id": "d011",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-0030-embedding-models/survey-blabber.md'"
+ },
+ {
+  "id": "d012",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261107-2114-objective-steward-pilot.md'"
+ },
+ {
+  "id": "d013",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1947-llm-epistemics/agent-memory-m1.md'"
+ },
+ {
+  "id": "d014",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261103-1600-unified-services-acceptance.md'"
+ },
+ {
+  "id": "d015",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261108-1503-cuckoo-pilot-results.md'"
+ },
+ {
+  "id": "d016",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261107-manure-search-ux.md'"
+ },
+ {
+  "id": "d017",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261108-search-panel-profiles.md'"
+ },
+ {
+  "id": "d018",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261106-1725-reviewer-focus.md'"
+ },
+ {
+  "id": "d019",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261109-0123-cuckoo-rules.md'"
+ },
+ {
+  "id": "d020",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261204-2220-pi-thinking-drop-diagnostics.md'"
+ },
+ {
+  "id": "d021",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261117-2040-ux-groundwork-chronicle.md'"
+ },
+ {
+  "id": "d022",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261106-1753-historian-live-validation.md'"
+ },
+ {
+  "id": "d023",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261121-1144-log-preview-repair-protocol.md'"
+ },
+ {
+  "id": "d024",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261106-2255-manure-viewers-work.md'"
+ },
+ {
+  "id": "d025",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261111-0751-ontology-wire-contract.md'"
+ },
+ {
+  "id": "d026",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261111-1447-ontology-capsules.md'"
+ },
+ {
+  "id": "d027",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1947-llm-epistemics/workflow-benefit-pilot.md'"
+ },
+ {
+  "id": "d028",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261108-2252-codex-limits-validation.md'"
+ },
+ {
+  "id": "d029",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261203-1620-agentic-memory-proposal/catalogue.md'"
+ },
+ {
+  "id": "d030",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261107-service-ui.md'"
+ },
+ {
+  "id": "d031",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261204-0030-gate-tools-reorganized.md'"
+ },
+ {
+  "id": "d032",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1947-llm-epistemics/mcp-service-intent.md'"
+ },
+ {
+  "id": "d033",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261203-1620-agentic-memory-proposal/units/haystack-server.md'"
+ },
+ {
+  "id": "d034",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261117-2040-ux-groundwork-manure.md'"
+ },
+ {
+  "id": "d035",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261109-1200-codex-portable-limits.md'"
+ },
+ {
+  "id": "d036",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261111-1702-ontology-service-boundary.md'"
+ },
+ {
+  "id": "d037",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261106-2230-pi-tmux-selection/README.md'"
+ },
+ {
+  "id": "d038",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1947-llm-epistemics/belief-dag-design.md'"
+ },
+ {
+  "id": "d039",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261112-1749-cuckoo-reflection-pilot.md'"
+ },
+ {
+  "id": "d040",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261105-2142-model-identity-migration.md'"
+ },
+ {
+  "id": "d041",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261117-2100-ux-review.md'"
+ },
+ {
+  "id": "d042",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261121-2120-cuckoo-pane-navigation.md'"
+ },
+ {
+  "id": "d043",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261113-0024-cuckoo-candidate-results.md'"
+ },
+ {
+  "id": "d044",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261203-1620-agentic-memory-proposal/units/prior-art.md'"
+ },
+ {
+  "id": "d045",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261117-2040-test-triage-manure.md'"
+ },
+ {
+  "id": "d046",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-1815-local-search-engine/unit-s2a-embedding-client.md'"
+ },
+ {
+  "id": "d047",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261111-1525-ontology-command-frontier.md'"
+ },
+ {
+  "id": "d048",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1947-llm-epistemics/cq4-node-schema.md'"
+ },
+ {
+  "id": "d049",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261108-2233-rites.md'"
+ },
+ {
+  "id": "d050",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-1815-local-search-engine/unit-s4-archive-find.md'"
+ },
+ {
+  "id": "d051",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261119-1846-cuckoo-unfinished-objectives.md'"
+ },
+ {
+  "id": "d052",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-1815-local-search-engine/unit-s2b1-vector-table.md'"
+ },
+ {
+  "id": "d053",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-1815-local-search-engine/unit-s5a-semantic-check.md'"
+ },
+ {
+  "id": "d054",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-0110-archive-replay-results.md'"
+ },
+ {
+  "id": "d055",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-0030-embedding-models/benchmark-dataset.md'"
+ },
+ {
+  "id": "d056",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261203-1620-agentic-memory-proposal/units/harness.md'"
+ },
+ {
+  "id": "d057",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-2246-posix-bridge.md'"
+ },
+ {
+  "id": "d058",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-0030-embedding-models/benchmark-results-tuning.md'"
+ },
+ {
+  "id": "d059",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261108-1547-cuckoo-history.md'"
+ },
+ {
+  "id": "d060",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261203-1620-agentic-memory-proposal/units/usage-episodes.md'"
+ },
+ {
+  "id": "d061",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261106-1315-pi-regular-mouse.md'"
+ },
+ {
+  "id": "d062",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261111-tracker-fixes.md'"
+ },
+ {
+  "id": "d063",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-1815-local-search-engine/archive-replay-results.md'"
+ },
+ {
+  "id": "d064",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-0030-embedding-models/u6-chronicle-identity-design.md'"
+ },
+ {
+  "id": "d065",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261113-1038-cuckoo-network-runtime-contract.md'"
+ },
+ {
+  "id": "d066",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261115-0015-declarative-service-accounts.md'"
+ },
+ {
+  "id": "d067",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1947-llm-epistemics/brief.md'"
+ },
+ {
+  "id": "d068",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261203-1430-tool-definition-size.md'"
+ },
+ {
+  "id": "d069",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261110-2152-ontology-implementation-plan.md'"
+ },
+ {
+  "id": "d070",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261112-2007-cuckoo-design-and-proposals.md'"
+ },
+ {
+  "id": "d071",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261111-1724-ontology-rdf-identity.md'"
+ },
+ {
+  "id": "d072",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-1815-local-search-engine/unit-s2b2-vector-graph.md'"
+ },
+ {
+  "id": "d073",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261111-0910-ontology-curation-protocol.md'"
+ },
+ {
+  "id": "d074",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261203-1605-chronicle-catalog-prompt.md'"
+ },
+ {
+  "id": "d075",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261203-1620-agentic-memory-proposal/mcp-texts.md'"
+ },
+ {
+  "id": "d076",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1947-llm-epistemics/experimental-contract-t1.md'"
+ },
+ {
+  "id": "d077",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261108-0004-steward-full-session.md'"
+ },
+ {
+  "id": "d078",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-1815-local-search-engine/unit-s3-historian-recall.md'"
+ },
+ {
+  "id": "d079",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-1815-local-search-engine/unit-s2c-semantic-search.md'"
+ },
+ {
+  "id": "d080",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-0030-embedding-models/production-readings/README.md'"
+ },
+ {
+  "id": "d081",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-1815-local-search-engine/unit-s1-text-index.md'"
+ },
+ {
+  "id": "d082",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261118-0110-browser-suite-reliability.md'"
+ },
+ {
+  "id": "d083",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1947-llm-epistemics/cq4-source-review.md'"
+ },
+ {
+  "id": "d084",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261107-1250-unified-search-validation.md'"
+ },
+ {
+  "id": "d085",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1915-unified-service-stack.md'"
+ },
+ {
+  "id": "d086",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261204-2000-archive-candidates-protocol.md'"
+ },
+ {
+  "id": "d087",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261205-1815-local-search-engine/unit-s6b-embedding-user-service.md'"
+ },
+ {
+  "id": "d088",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261102-1947-llm-epistemics/rdf-graph-evaluation.md'"
+ },
+ {
+  "id": "d089",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261110-1107-pi-compaction-transport.md'"
+ },
+ {
+  "id": "d090",
+  "kind": "prose",
+  "command": "cat 'docs/drafts/20261121-0052-context-archive-find.md'"
+ },
+ {
+  "id": "d091",
+  "kind": "prose",
+  "command": "cat 'haystack/docs/query-perf.md'"
+ },
+ {
+  "id": "d092",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/pi-search-hub/eval/REPORT.md'"
+ },
+ {
+  "id": "d093",
+  "kind": "prose",
+  "command": "cat 'chronicle/docs/drafts/20261031-1736-indexing-correction.md'"
+ },
+ {
+  "id": "d094",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/pi-claude-code-subagents/README.md'"
+ },
+ {
+  "id": "d095",
+  "kind": "prose",
+  "command": "cat 'chronicle/docs/drafts/20261030-search-dashboard.md'"
+ },
+ {
+  "id": "d096",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-codex-limits/README.md'"
+ },
+ {
+  "id": "d097",
+  "kind": "prose",
+  "command": "cat 'manure/docs/directory-browsing-validation.md'"
+ },
+ {
+  "id": "d098",
+  "kind": "prose",
+  "command": "cat 'chronicle/web/README.md'"
+ },
+ {
+  "id": "d099",
+  "kind": "prose",
+  "command": "cat 'scripts/objective-steward-pilot/results/pilot-001/P14/objectives.txt'"
+ },
+ {
+  "id": "d100",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/llm-skills/skills/tass/content.md'"
+ },
+ {
+  "id": "d101",
+  "kind": "prose",
+  "command": "cat 'haystack/web/tests-browser/README.md'"
+ },
+ {
+  "id": "d102",
+  "kind": "prose",
+  "command": "cat 'scripts/instruction-flow-pilot/CODEBOOK.md'"
+ },
+ {
+  "id": "d103",
+  "kind": "prose",
+  "command": "cat 'haystack/docs/port-contract-inventory.md'"
+ },
+ {
+  "id": "d104",
+  "kind": "prose",
+  "command": "cat 'scripts/subagent-brief-pilot/results/tables-held-out.md'"
+ },
+ {
+  "id": "d105",
+  "kind": "prose",
+  "command": "cat 'scripts/belief-workflow/README.md'"
+ },
+ {
+  "id": "d106",
+  "kind": "prose",
+  "command": "cat 'nix/hm/haystack/skills/haystack.md'"
+ },
+ {
+  "id": "d107",
+  "kind": "prose",
+  "command": "cat 'shared/lossless-json/README.md'"
+ },
+ {
+  "id": "d108",
+  "kind": "prose",
+  "command": "cat 'chronicle/web/ui-capture/README.md'"
+ },
+ {
+  "id": "d109",
+  "kind": "prose",
+  "command": "cat 'nix/hm/manure/context.md'"
+ },
+ {
+  "id": "d110",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/llm-skills/skills/query-filters/content.md'"
+ },
+ {
+  "id": "d111",
+  "kind": "prose",
+  "command": "cat 'scripts/instruction-flow-pilot/results/tables.md'"
+ },
+ {
+  "id": "d112",
+  "kind": "prose",
+  "command": "cat 'ontology/README.md'"
+ },
+ {
+  "id": "d113",
+  "kind": "prose",
+  "command": "cat 'shared/service-runtime/README.md'"
+ },
+ {
+  "id": "d114",
+  "kind": "prose",
+  "command": "cat 'manure/docs/editable-artifacts.md'"
+ },
+ {
+  "id": "d115",
+  "kind": "prose",
+  "command": "cat 'rites/tests/native/README.md'"
+ },
+ {
+  "id": "d116",
+  "kind": "prose",
+  "command": "cat 'haystack/docs/browsing.md'"
+ },
+ {
+  "id": "d117",
+  "kind": "prose",
+  "command": "cat 'manure/docs/ui-layout-validation.md'"
+ },
+ {
+  "id": "d118",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-context-archive/README.md'"
+ },
+ {
+  "id": "d119",
+  "kind": "prose",
+  "command": "cat 'scripts/belief-workflow/joint-belief-framing/references/format.md'"
+ },
+ {
+  "id": "d120",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-chronicle/README.md'"
+ },
+ {
+  "id": "d121",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/llm-contexts/worktree-workflow.md'"
+ },
+ {
+  "id": "d122",
+  "kind": "prose",
+  "command": "cat 'chronicle/scripts/ann-recall-probe.md'"
+ },
+ {
+  "id": "d123",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/llm-skills/skills/tui-testing/content.md'"
+ },
+ {
+  "id": "d124",
+  "kind": "prose",
+  "command": "cat 'manure/docs/artifact-metadata-validation.md'"
+ },
+ {
+  "id": "d125",
+  "kind": "prose",
+  "command": "cat 'haystack/docs/account-auth-validation.md'"
+ },
+ {
+  "id": "d126",
+  "kind": "prose",
+  "command": "cat 'chronicle/docs/drafts/20261101-ui-polish.md'"
+ },
+ {
+  "id": "d127",
+  "kind": "prose",
+  "command": "cat 'manure/docs/artifact-browsing-passwords-validation.md'"
+ },
+ {
+  "id": "d128",
+  "kind": "prose",
+  "command": "cat 'scripts/haystack-memory-pilot/fixtures/waymark/base/README.md'"
+ },
+ {
+  "id": "d129",
+  "kind": "prose",
+  "command": "cat 'scripts/cuckoo-record-pilot/results/batch2/summary-tools-only.md'"
+ },
+ {
+  "id": "d130",
+  "kind": "prose",
+  "command": "cat 'scripts/cuckoo-pilot/README.md'"
+ },
+ {
+  "id": "d131",
+  "kind": "prose",
+  "command": "cat 'shared/ui-web/fonts/LICENSE.txt'"
+ },
+ {
+  "id": "d132",
+  "kind": "prose",
+  "command": "cat 'scripts/haystack-memory-pilot/fixtures/waymark/dogs/README.md'"
+ },
+ {
+  "id": "d133",
+  "kind": "prose",
+  "command": "cat 'nix/hm/haystack/skills/haystack-skill-drafts.md'"
+ },
+ {
+  "id": "d134",
+  "kind": "prose",
+  "command": "cat 'manure/docs/account-auth-validation.md'"
+ },
+ {
+  "id": "d135",
+  "kind": "prose",
+  "command": "cat 'manure/backend/README.md'"
+ },
+ {
+  "id": "d136",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-pi-ui/README.md'"
+ },
+ {
+  "id": "d137",
+  "kind": "prose",
+  "command": "cat 'chronicle/docs/drafts/20261030-mcp-source-navigation.md'"
+ },
+ {
+  "id": "d138",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/llm-skills/skills/constructive-test-taxonomy/content.md'"
+ },
+ {
+  "id": "d139",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-compaction/README.md'"
+ },
+ {
+  "id": "d140",
+  "kind": "prose",
+  "command": "cat 'haystack/cli/README.md'"
+ },
+ {
+  "id": "d141",
+  "kind": "prose",
+  "command": "cat 'chronicle/docs/drafts/20261028-build-validation-cache.md'"
+ },
+ {
+  "id": "d142",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/pi-search-hub/VENDOR.md'"
+ },
+ {
+  "id": "d143",
+  "kind": "prose",
+  "command": "cat 'manure/docs/account-auth.md'"
+ },
+ {
+  "id": "d144",
+  "kind": "prose",
+  "command": "cat 'chronicle/eval/relevance/TRUSTED_WORKFLOW_V3.md'"
+ },
+ {
+  "id": "d145",
+  "kind": "prose",
+  "command": "cat 'haystack/web/ui-capture/README.md'"
+ },
+ {
+  "id": "d146",
+  "kind": "prose",
+  "command": "cat 'haystack/docs/decisions.md'"
+ },
+ {
+  "id": "d147",
+  "kind": "prose",
+  "command": "cat 'chronicle/eval/relevance/V3_ASSESSMENT.md'"
+ },
+ {
+  "id": "d148",
+  "kind": "prose",
+  "command": "cat 'chronicle/scripts/fast-suites.txt'"
+ },
+ {
+  "id": "d149",
+  "kind": "prose",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-ast-grep/README.md'"
+ },
+ {
+  "id": "d150",
+  "kind": "prose",
+  "command": "cat 'scripts/subagent-brief-pilot/results/tables-held-out-added.md'"
+ },
+ {
+  "id": "d151",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/OwnerReindexActionsTest.scala'"
+ },
+ {
+  "id": "d152",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/test/scala/ontology/RepositoryReproductions.scala'"
+ },
+ {
+  "id": "d153",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/AgentKindTest.scala'"
+ },
+ {
+  "id": "d154",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/test/scala/ontology/CurationRunnerContract.scala'"
+ },
+ {
+  "id": "d155",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/MemoryUploads.scala'"
+ },
+ {
+  "id": "d156",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/test/scala/ontology/PackagedRuntimeAcceptance.scala'"
+ },
+ {
+  "id": "d157",
+  "kind": "code",
+  "command": "cat 'shared/retrieval-postgres/src/test/scala/ponygirls/retrieval/postgres/PublicationFenceTest.scala'"
+ },
+ {
+  "id": "d158",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/test/scala/ontology/WireSchemaSuite.scala'"
+ },
+ {
+  "id": "d159",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/test/scala/blabber/storage/PostgresIndexingPreferenceSuite.scala'"
+ },
+ {
+  "id": "d160",
+  "kind": "code",
+  "command": "cat 'manure/backend/src/main/scala/manure/LaterParts.scala'"
+ },
+ {
+  "id": "d161",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/test/scala/blabber/application/OutlookContract.scala'"
+ },
+ {
+  "id": "d162",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/CursorWebSocketTest.scala'"
+ },
+ {
+  "id": "d163",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/StoreFailureHttpTest.scala'"
+ },
+ {
+  "id": "d164",
+  "kind": "code",
+  "command": "cat 'shared/retrieval-clickhouse/src/test/scala/ponygirls/retrieval/clickhouse/ClickHouseBackends.scala'"
+ },
+ {
+  "id": "d165",
+  "kind": "code",
+  "command": "cat 'haystack/server/src/test/scala/haystack/domain/DocumentCodecTest.scala'"
+ },
+ {
+  "id": "d166",
+  "kind": "code",
+  "command": "cat 'haystack/server/src/test/scala/haystack/auth/PoolWiringTest.scala'"
+ },
+ {
+  "id": "d167",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/main/scala/ontology/domain/Authoring.scala'"
+ },
+ {
+  "id": "d168",
+  "kind": "code",
+  "command": "cat 'shared/service-auth/src/test/scala/ponygirls/auth/TotpVaultSuite.scala'"
+ },
+ {
+  "id": "d169",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/main/scala/blabber/http/Http.scala'"
+ },
+ {
+  "id": "d170",
+  "kind": "code",
+  "command": "cat 'shared/model-http/src/test/scala/ponygirls/retrieval/AdoptionTest.scala'"
+ },
+ {
+  "id": "d171",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/test/scala/blabber/support/SearchScenario.scala'"
+ },
+ {
+  "id": "d172",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/main/scala/chronicle/ReindexCohort.scala'"
+ },
+ {
+  "id": "d173",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/test/scala/blabber/retrieval/ProjectionSuite.scala'"
+ },
+ {
+  "id": "d174",
+  "kind": "code",
+  "command": "cat 'shared/model-http/src/main/scala/ponygirls/retrieval/IndexingWorker.scala'"
+ },
+ {
+  "id": "d175",
+  "kind": "code",
+  "command": "cat 'shared/model-http/src/main/scala/ponygirls/retrieval/HttpEmbeddingService.scala'"
+ },
+ {
+  "id": "d176",
+  "kind": "code",
+  "command": "cat 'shared/service-auth-clickhouse/src/test/scala/ponygirls/auth/clickhouse/ClickHouseContractSuites.scala'"
+ },
+ {
+  "id": "d177",
+  "kind": "code",
+  "command": "cat 'haystack/server/src/test/scala/haystack/http/RefusedBodyHttpTest.scala'"
+ },
+ {
+  "id": "d178",
+  "kind": "code",
+  "command": "cat 'haystack/server/src/main/scala/haystack/query/Parser.scala'"
+ },
+ {
+  "id": "d179",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/ClaimOrderMigrationTest.scala'"
+ },
+ {
+  "id": "d180",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/ReadBudgetPostgresTest.scala'"
+ },
+ {
+  "id": "d181",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/JobHoldsTest.scala'"
+ },
+ {
+  "id": "d182",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/main/scala/ontology/PostgresProjectionTransactions.scala'"
+ },
+ {
+  "id": "d183",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/main/scala/chronicle/storage/clickhouse/ChronicleWorkRows.scala'"
+ },
+ {
+  "id": "d184",
+  "kind": "code",
+  "command": "cat 'haystack/server/src/test/scala/haystack/storage/IndexingPreferencesTest.scala'"
+ },
+ {
+  "id": "d185",
+  "kind": "code",
+  "command": "cat 'shared/service-runtime/src/test/scala/ponygirls/runtime/BlockingPostgresSuite.scala'"
+ },
+ {
+  "id": "d186",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/ActivitySnapshotPlanTest.scala'"
+ },
+ {
+  "id": "d187",
+  "kind": "code",
+  "command": "cat 'shared/service-runtime/src/main/scala/ponygirls/runtime/BlockingJdbcDatabase.scala'"
+ },
+ {
+  "id": "d188",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/test/scala/ontology/domain/AtomicAuthoringSuite.scala'"
+ },
+ {
+  "id": "d189",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/McpTestLimitsTest.scala'"
+ },
+ {
+  "id": "d190",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/PublicationTest.scala'"
+ },
+ {
+  "id": "d191",
+  "kind": "code",
+  "command": "cat 'shared/service-auth-clickhouse/src/main/scala/ponygirls/auth/clickhouse/ClickHouseAccountStorage.scala'"
+ },
+ {
+  "id": "d192",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/OwnerProfileSwitchHttpTest.scala'"
+ },
+ {
+  "id": "d193",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/test/scala/ontology/domain/ContextsSuite.scala'"
+ },
+ {
+  "id": "d194",
+  "kind": "code",
+  "command": "cat 'haystack/server/src/main/scala/haystack/domain/QualifiedId.scala'"
+ },
+ {
+  "id": "d195",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/ArchiveLexicalIndexTest.scala'"
+ },
+ {
+  "id": "d196",
+  "kind": "code",
+  "command": "cat 'shared/retrieval-postgres/src/main/scala/ponygirls/retrieval/postgres/PostgresManifestLedger.scala'"
+ },
+ {
+  "id": "d197",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/test/scala/blabber/application/SearchContract.scala'"
+ },
+ {
+  "id": "d198",
+  "kind": "code",
+  "command": "cat 'shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala'"
+ },
+ {
+  "id": "d199",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/WordRuleTest.scala'"
+ },
+ {
+  "id": "d200",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/test/scala/blabber/storage/BlabberStorageContract.scala'"
+ },
+ {
+  "id": "d201",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/main/scala/blabber/storage/clickhouse/BlabberKinds.scala'"
+ },
+ {
+  "id": "d202",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/test/scala/blabber/application/RefusalContract.scala'"
+ },
+ {
+  "id": "d203",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/test/scala/ontology/ProjectionFactoryContract.scala'"
+ },
+ {
+  "id": "d204",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/SharedCredentialsCheckTest.scala'"
+ },
+ {
+  "id": "d205",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/test/scala/blabber/storage/clickhouse/ClickHouseSearchSuite.scala'"
+ },
+ {
+  "id": "d206",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/ClaimOrderReplayTest.scala'"
+ },
+ {
+  "id": "d207",
+  "kind": "code",
+  "command": "cat 'shared/service-auth/src/main/scala/ponygirls/auth/boundary/Transport.scala'"
+ },
+ {
+  "id": "d208",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/test/scala/ontology/TestAuthoring.scala'"
+ },
+ {
+  "id": "d209",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/storage/clickhouse/ClickHouseJobsTest.scala'"
+ },
+ {
+  "id": "d210",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/test/scala/ontology/PostgresReviewControls.scala'"
+ },
+ {
+  "id": "d211",
+  "kind": "code",
+  "command": "cat 'shared/retrieval-clickhouse/src/main/scala/ponygirls/retrieval/clickhouse/RetrievalStatements.scala'"
+ },
+ {
+  "id": "d212",
+  "kind": "code",
+  "command": "cat 'shared/service-auth/src/main/scala/ponygirls/auth/Derivations.scala'"
+ },
+ {
+  "id": "d213",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/test/scala/blabber/application/ArchiveContract.scala'"
+ },
+ {
+  "id": "d214",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/main/scala/chronicle/ModelAdmission.scala'"
+ },
+ {
+  "id": "d215",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/QueueStore.scala'"
+ },
+ {
+  "id": "d216",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/main/scala/blabber/application/ChatService.scala'"
+ },
+ {
+  "id": "d217",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/SemanticLegBudgetTest.scala'"
+ },
+ {
+  "id": "d218",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/main/scala/chronicle/storage/clickhouse/ChronicleQueue.scala'"
+ },
+ {
+  "id": "d219",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/main/scala/blabber/Config.scala'"
+ },
+ {
+  "id": "d220",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/main/scala/chronicle/storage/clickhouse/ChronicleIngest.scala'"
+ },
+ {
+  "id": "d221",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/main/scala/ontology/domain/CurationMaterial.scala'"
+ },
+ {
+  "id": "d222",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/test/scala/blabber/support/World.scala'"
+ },
+ {
+  "id": "d223",
+  "kind": "code",
+  "command": "cat 'haystack/server/src/test/scala/haystack/query/QueryTest.scala'"
+ },
+ {
+  "id": "d224",
+  "kind": "code",
+  "command": "cat 'haystack/server/src/test/scala/haystack/auth/AuthTest.scala'"
+ },
+ {
+  "id": "d225",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/StagedGenerationTest.scala'"
+ },
+ {
+  "id": "d226",
+  "kind": "code",
+  "command": "cat 'shared/baboon-runtime/src/main/scala/BaboonAnyBinCodec.scala'"
+ },
+ {
+  "id": "d227",
+  "kind": "code",
+  "command": "cat 'shared/clickhouse-runtime/src/test/scala/ponygirls/clickhouse/Script.scala'"
+ },
+ {
+  "id": "d228",
+  "kind": "code",
+  "command": "cat 'haystack/server/src/main/scala/haystack/storage/postgres/PostgresFind.scala'"
+ },
+ {
+  "id": "d229",
+  "kind": "code",
+  "command": "cat 'shared/retrieval-clickhouse/src/test/scala/ponygirls/retrieval/clickhouse/RetrievalStatementsTest.scala'"
+ },
+ {
+  "id": "d230",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/ClaimOrderFixtures.scala'"
+ },
+ {
+  "id": "d231",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/main/scala/blabber/retrieval/SearchIndex.scala'"
+ },
+ {
+  "id": "d232",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/McpTestWireTest.scala'"
+ },
+ {
+  "id": "d233",
+  "kind": "code",
+  "command": "cat 'shared/service-auth/src/test/scala/ponygirls/auth/PostgresImperativeAccountSuite.scala'"
+ },
+ {
+  "id": "d234",
+  "kind": "code",
+  "command": "cat 'shared/retrieval-core/src/test/scala/ponygirls/retrieval/MemoryRetrievalTest.scala'"
+ },
+ {
+  "id": "d235",
+  "kind": "code",
+  "command": "cat 'blabber/server/src/main/scala/blabber/http/Callers.scala'"
+ },
+ {
+  "id": "d236",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/main/scala/chronicle/StaticTokens.scala'"
+ },
+ {
+  "id": "d237",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/test/scala/chronicle/ExpressionHintsTest.scala'"
+ },
+ {
+  "id": "d238",
+  "kind": "code",
+  "command": "cat 'ontology/server/src/test/scala/ontology/MemoryCurationClockControls.scala'"
+ },
+ {
+  "id": "d239",
+  "kind": "code",
+  "command": "cat 'shared/model-http/src/test/scala/ponygirls/retrieval/contract/PublicationFenceTest.scala'"
+ },
+ {
+  "id": "d240",
+  "kind": "code",
+  "command": "cat 'chronicle/server/src/main/scala/chronicle/ArchiveProjection.scala'"
+ },
+ {
+  "id": "d241",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-claude-code-subagents/tests/native-owner.test.ts'"
+ },
+ {
+  "id": "d242",
+  "kind": "code",
+  "command": "cat 'blabber/integration/lib/database.ts'"
+ },
+ {
+  "id": "d243",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/source-authority.ts'"
+ },
+ {
+  "id": "d244",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-tokemon/src/adapters/openrouter.ts'"
+ },
+ {
+  "id": "d245",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-blabber/src/framing.ts'"
+ },
+ {
+  "id": "d246",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-search-hub/src/extensions/papers/service.ts'"
+ },
+ {
+  "id": "d247",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-bg-tasks/tests/delivery-unit.test.ts'"
+ },
+ {
+  "id": "d248",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-codegraph/runtime.test.ts'"
+ },
+ {
+  "id": "d249",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-historian/src/project-config.ts'"
+ },
+ {
+  "id": "d250",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-search-hub/src/extensions/backends/sofya.ts'"
+ },
+ {
+  "id": "d251",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-subagents/tests/gate-controls-sdk.test.ts'"
+ },
+ {
+  "id": "d252",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/search-chain.ts'"
+ },
+ {
+  "id": "d253",
+  "kind": "code",
+  "command": "cat 'chronicle/web/tests/source-authority.test.ts'"
+ },
+ {
+  "id": "d254",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-subagents/src/scheduler.ts'"
+ },
+ {
+  "id": "d255",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-context-archive/src/stale-thinking.ts'"
+ },
+ {
+  "id": "d256",
+  "kind": "code",
+  "command": "cat 'rites/worker/main.ts'"
+ },
+ {
+  "id": "d257",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-search-hub/src/tests/engine-policy.test.ts'"
+ },
+ {
+  "id": "d258",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-pi-search/tests/vector-support.ts'"
+ },
+ {
+  "id": "d259",
+  "kind": "code",
+  "command": "cat 'blabber/web/tests/participating.ts'"
+ },
+ {
+  "id": "d260",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/mcp-trace.ts'"
+ },
+ {
+  "id": "d261",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-cuckoo/src/settings-view.ts'"
+ },
+ {
+  "id": "d262",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-pi-ui/src/badge.ts'"
+ },
+ {
+  "id": "d263",
+  "kind": "code",
+  "command": "cat 'ontology/web/tests-browser/review-reproductions.ts'"
+ },
+ {
+  "id": "d264",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-cuckoo/src/task-consent.ts'"
+ },
+ {
+  "id": "d265",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-claude-code-subagents/tests/native-portable-fixture.ts'"
+ },
+ {
+  "id": "d266",
+  "kind": "code",
+  "command": "cat 'blabber/integration/scenarios/accounts.ts'"
+ },
+ {
+  "id": "d267",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/mutations.ts'"
+ },
+ {
+  "id": "d268",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-subagents/src/sandbox.ts'"
+ },
+ {
+  "id": "d269",
+  "kind": "code",
+  "command": "cat 'chronicle/web/tests/session-find.test.ts'"
+ },
+ {
+  "id": "d270",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-pi-search/tests/support.ts'"
+ },
+ {
+  "id": "d271",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/activity/time.tsx'"
+ },
+ {
+  "id": "d272",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-subagents/tests/worker-trust-sdk.test.ts'"
+ },
+ {
+  "id": "d273",
+  "kind": "code",
+  "command": "cat 'blabber/web/tests/words.test.ts'"
+ },
+ {
+  "id": "d274",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-subagents/tests/external-r4-prepare.test.ts'"
+ },
+ {
+  "id": "d275",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-pi-search/src/search-index.ts'"
+ },
+ {
+  "id": "d276",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-codex-goals/tests/accounting.test.ts'"
+ },
+ {
+  "id": "d277",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-search-hub/src/extensions/engine/ranking.ts'"
+ },
+ {
+  "id": "d278",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-subagents/tests/notice-delivery-extension-sdk.test.ts'"
+ },
+ {
+  "id": "d279",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-claude-code-subagents/tests/backend-contract.test.ts'"
+ },
+ {
+  "id": "d280",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-search-hub/src/extensions/papers/formatters.ts'"
+ },
+ {
+  "id": "d281",
+  "kind": "code",
+  "command": "cat 'chronicle/cli/src/output.ts'"
+ },
+ {
+  "id": "d282",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/activity/list.tsx'"
+ },
+ {
+  "id": "d283",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-subagents/tests/external-usage.test.ts'"
+ },
+ {
+  "id": "d284",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-tokemon/src/status.ts'"
+ },
+ {
+  "id": "d285",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-search-hub/src/extensions/papers/identity.ts'"
+ },
+ {
+  "id": "d286",
+  "kind": "code",
+  "command": "cat 'rites/worker/run-env.ts'"
+ },
+ {
+  "id": "d287",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-pi-ui/src/rows.ts'"
+ },
+ {
+  "id": "d288",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-pi-ui/tests/operator-text.test.ts'"
+ },
+ {
+  "id": "d289",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-cuckoo/src/preferences.ts'"
+ },
+ {
+  "id": "d290",
+  "kind": "code",
+  "command": "cat 'chronicle/collector/src/passes.ts'"
+ },
+ {
+  "id": "d291",
+  "kind": "code",
+  "command": "cat 'blabber/web/src/words.ts'"
+ },
+ {
+  "id": "d292",
+  "kind": "code",
+  "command": "cat 'chronicle/collector/src/controls.ts'"
+ },
+ {
+  "id": "d293",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-tools-explorer/src/catalog.ts'"
+ },
+ {
+  "id": "d294",
+  "kind": "code",
+  "command": "cat 'chronicle/web/tests/archive-search-source.test.ts'"
+ },
+ {
+  "id": "d295",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/ExpressionEditor.tsx'"
+ },
+ {
+  "id": "d296",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-codex-goals/src/transcript.ts'"
+ },
+ {
+  "id": "d297",
+  "kind": "code",
+  "command": "cat 'blabber/contract-suite/src/suite/wire.ts'"
+ },
+ {
+  "id": "d298",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/FilterShortcuts.tsx'"
+ },
+ {
+  "id": "d299",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-subagents/tests/history.test.ts'"
+ },
+ {
+  "id": "d300",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-compaction/index.ts'"
+ },
+ {
+  "id": "d301",
+  "kind": "code",
+  "command": "cat 'chronicle/web/tests/fakes.ts'"
+ },
+ {
+  "id": "d302",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-historian/index.ts'"
+ },
+ {
+  "id": "d303",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-subagents/tests/lifecycle-propagation.test.ts'"
+ },
+ {
+  "id": "d304",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-usage-state.ts'"
+ },
+ {
+  "id": "d305",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/TableColumns.tsx'"
+ },
+ {
+  "id": "d306",
+  "kind": "code",
+  "command": "cat 'blabber/integration/lib/people.ts'"
+ },
+ {
+  "id": "d307",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-blabber/src/state.ts'"
+ },
+ {
+  "id": "d308",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-tools-explorer/tests/extension.test.ts'"
+ },
+ {
+  "id": "d309",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-pi-search/src/errors.ts'"
+ },
+ {
+  "id": "d310",
+  "kind": "code",
+  "command": "cat 'haystack/web/tests/revision-diff.test.ts'"
+ },
+ {
+  "id": "d311",
+  "kind": "code",
+  "command": "cat 'chronicle/collector/src/runtime-privacy.ts'"
+ },
+ {
+  "id": "d312",
+  "kind": "code",
+  "command": "cat 'blabber/contract-suite/src/suite/administrator.ts'"
+ },
+ {
+  "id": "d313",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/session-find.ts'"
+ },
+ {
+  "id": "d314",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-tools-explorer/tests/columns.test.ts'"
+ },
+ {
+  "id": "d315",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-context-archive/index.ts'"
+ },
+ {
+  "id": "d316",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-blabber/tests/support/pane-scenes.ts'"
+ },
+ {
+  "id": "d317",
+  "kind": "code",
+  "command": "cat 'ontology/web/tests-browser/real-backend.ts'"
+ },
+ {
+  "id": "d318",
+  "kind": "code",
+  "command": "cat 'chronicle/collector/src/unicode.ts'"
+ },
+ {
+  "id": "d319",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-blabber/tests/settings.test.ts'"
+ },
+ {
+  "id": "d320",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-context-archive/src/search.ts'"
+ },
+ {
+  "id": "d321",
+  "kind": "code",
+  "command": "cat 'chronicle/collector/src/requests.ts'"
+ },
+ {
+  "id": "d322",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-bg-tasks/src/protocol.ts'"
+ },
+ {
+  "id": "d323",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-claude-code-subagents/tests/native-bare-end.test.ts'"
+ },
+ {
+  "id": "d324",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-tokemon/src/service.ts'"
+ },
+ {
+  "id": "d325",
+  "kind": "code",
+  "command": "cat 'blabber/contract-suite/src/suite/meaning.ts'"
+ },
+ {
+  "id": "d326",
+  "kind": "code",
+  "command": "cat 'chronicle/cli/src/account.ts'"
+ },
+ {
+  "id": "d327",
+  "kind": "code",
+  "command": "cat 'chronicle/web/src/tool-examples.ts'"
+ },
+ {
+  "id": "d328",
+  "kind": "code",
+  "command": "cat 'haystack/web/src/router.ts'"
+ },
+ {
+  "id": "d329",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-subagents/tests/external-lifecycle.test.ts'"
+ },
+ {
+  "id": "d330",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-pi-ui/src/custom-view.ts'"
+ },
+ {
+  "id": "d331",
+  "kind": "code",
+  "command": "cat 'scripts/haystack-memory-pilot/sandbox.py'"
+ },
+ {
+  "id": "d332",
+  "kind": "code",
+  "command": "cat 'scripts/embedding-benchmark/rank.py'"
+ },
+ {
+  "id": "d333",
+  "kind": "code",
+  "command": "cat 'manure/tests/test_browser_path_mode.py'"
+ },
+ {
+  "id": "d334",
+  "kind": "code",
+  "command": "cat 'manure/tests/keepalive_peer.py'"
+ },
+ {
+  "id": "d335",
+  "kind": "code",
+  "command": "cat 'nix/tests/blabber-proxy-test.py'"
+ },
+ {
+  "id": "d336",
+  "kind": "code",
+  "command": "cat 'nix/postgres/backup.py'"
+ },
+ {
+  "id": "d337",
+  "kind": "code",
+  "command": "cat 'scripts/haystack-memory-pilot/embed_stub.py'"
+ },
+ {
+  "id": "d338",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261201-1717-chronicle-clickhouse-design/04_sizes.py'"
+ },
+ {
+  "id": "d339",
+  "kind": "code",
+  "command": "cat 'nix/tests/provider-credential-transport-test.py'"
+ },
+ {
+  "id": "d340",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261127-1001-code-quality-review-skill/measure.py'"
+ },
+ {
+  "id": "d341",
+  "kind": "code",
+  "command": "cat 'manure/manure/query.py'"
+ },
+ {
+  "id": "d342",
+  "kind": "code",
+  "command": "cat 'scripts/embedding-benchmark/export_chronicle.py'"
+ },
+ {
+  "id": "d343",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261201-1717-chronicle-clickhouse-design/03d_failing_delete.py'"
+ },
+ {
+  "id": "d344",
+  "kind": "code",
+  "command": "cat 'scripts/belief-workflow/tests/test_bookkeeping.py'"
+ },
+ {
+  "id": "d345",
+  "kind": "code",
+  "command": "cat 'scripts/haystack-memory-pilot/scenarios.py'"
+ },
+ {
+  "id": "d346",
+  "kind": "code",
+  "command": "cat 'scripts/haystack-memory-pilot/fixtures/waymark/dogs/lib/waymark/sheet.py'"
+ },
+ {
+  "id": "d347",
+  "kind": "code",
+  "command": "cat 'manure/tests/test_metadata_client.py'"
+ },
+ {
+  "id": "d348",
+  "kind": "code",
+  "command": "cat 'nix/pkg/codegraph/tests/mcp-pid-namespace.py'"
+ },
+ {
+  "id": "d349",
+  "kind": "code",
+  "command": "cat 'scripts/experiments/archive-policy-report.py'"
+ },
+ {
+  "id": "d350",
+  "kind": "code",
+  "command": "cat 'scripts/evidence-authority-pilot/legacy_domain.py'"
+ },
+ {
+  "id": "d351",
+  "kind": "code",
+  "command": "cat 'chronicle/eval/relevance/tests/v3_cases.py'"
+ },
+ {
+  "id": "d352",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261203-1620-agentic-memory-proposal/measurement/hayflow.py'"
+ },
+ {
+  "id": "d353",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261106-2230-pi-tmux-selection/probe.py'"
+ },
+ {
+  "id": "d354",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-bg-tasks/tests/instrumented_supervisor.py'"
+ },
+ {
+  "id": "d355",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261130-1730-clickhouse-storage-design/08_put_if_absent.py'"
+ },
+ {
+  "id": "d356",
+  "kind": "code",
+  "command": "cat 'chronicle/eval/relevance/tests/test_search_diagnostics_report.py'"
+ },
+ {
+  "id": "d357",
+  "kind": "code",
+  "command": "cat 'manure/tests/test_browser_editable.py'"
+ },
+ {
+  "id": "d358",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/session_model.py'"
+ },
+ {
+  "id": "d359",
+  "kind": "code",
+  "command": "cat 'nix/pkg/tokemon/tests/test_pacing.py'"
+ },
+ {
+  "id": "d360",
+  "kind": "code",
+  "command": "cat 'manure/tests/test_browser_search.py'"
+ },
+ {
+  "id": "d361",
+  "kind": "code",
+  "command": "cat 'rites/tests/native/client.py'"
+ },
+ {
+  "id": "d362",
+  "kind": "code",
+  "command": "cat 'manure/tests/test_mcp_protocol.py'"
+ },
+ {
+  "id": "d363",
+  "kind": "code",
+  "command": "cat 'scripts/clef-ontology-pilot/p1_experiment.py'"
+ },
+ {
+  "id": "d364",
+  "kind": "code",
+  "command": "cat 'nix/pkg/tokemon/tests/test_live_adapters.py'"
+ },
+ {
+  "id": "d365",
+  "kind": "code",
+  "command": "cat 'manure/tests/test_browser_catalogue.py'"
+ },
+ {
+  "id": "d366",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261130-1730-clickhouse-storage-design/06_commit_order.py'"
+ },
+ {
+  "id": "d367",
+  "kind": "code",
+  "command": "cat 'nix/tests/manure-privacy-check.py'"
+ },
+ {
+  "id": "d368",
+  "kind": "code",
+  "command": "cat 'nix/pkg/chronicle/embedding-lock.py'"
+ },
+ {
+  "id": "d369",
+  "kind": "code",
+  "command": "cat 'nix/pkg/tokemon/tests/test_state.py'"
+ },
+ {
+  "id": "d370",
+  "kind": "code",
+  "command": "cat 'chronicle/eval/relevance/tests/test_session_scope_fixture.py'"
+ },
+ {
+  "id": "d371",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-cuckoo/tests/rules.test.mjs'"
+ },
+ {
+  "id": "d372",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261204-2220-pi-thinking-drop-diagnostics/context-cost.mjs'"
+ },
+ {
+  "id": "d373",
+  "kind": "code",
+  "command": "cat 'manure/web/viewer/test/safety.test.mjs'"
+ },
+ {
+  "id": "d374",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-cuckoo/tests/scoped-apply-fence.test.mjs'"
+ },
+ {
+  "id": "d375",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-bg-tasks/tests/pi-runtime-probe.test.mjs'"
+ },
+ {
+  "id": "d376",
+  "kind": "code",
+  "command": "cat 'manure/web/viewer/src/markdown-width.js'"
+ },
+ {
+  "id": "d377",
+  "kind": "code",
+  "command": "cat 'haystack/server/tests-current/clickhouse-lane-interlock.mjs'"
+ },
+ {
+  "id": "d378",
+  "kind": "code",
+  "command": "cat 'haystack/server/tests-current/static.test.mjs'"
+ },
+ {
+  "id": "d379",
+  "kind": "code",
+  "command": "cat 'rites/web/tests/focus.test.mjs'"
+ },
+ {
+  "id": "d380",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-cuckoo/tests/memory-core.test.mjs'"
+ },
+ {
+  "id": "d381",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-context-archive/tests/extension.test.mjs'"
+ },
+ {
+  "id": "d382",
+  "kind": "code",
+  "command": "cat 'manure/web/dashboard/current/manure/api/SearchMode.js'"
+ },
+ {
+  "id": "d383",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-context-archive/tests/find.test.mjs'"
+ },
+ {
+  "id": "d384",
+  "kind": "code",
+  "command": "cat 'rites/worker/tests/model-config.test.mjs'"
+ },
+ {
+  "id": "d385",
+  "kind": "code",
+  "command": "cat 'scripts/cuckoo-memory-pilot/grade.mjs'"
+ },
+ {
+  "id": "d386",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-historian/tests/host.test.mjs'"
+ },
+ {
+  "id": "d387",
+  "kind": "code",
+  "command": "cat 'rites/web/tests/status.test.mjs'"
+ },
+ {
+  "id": "d388",
+  "kind": "code",
+  "command": "cat 'haystack/cli/tests/boundary.test.mjs'"
+ },
+ {
+  "id": "d389",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-compaction/tests/host.test.mjs'"
+ },
+ {
+  "id": "d390",
+  "kind": "code",
+  "command": "cat 'ontology/web/tests/json.test.mjs'"
+ },
+ {
+  "id": "d391",
+  "kind": "code",
+  "command": "cat 'scripts/subagent-brief-pilot/grade.test.mjs'"
+ },
+ {
+  "id": "d392",
+  "kind": "code",
+  "command": "cat 'scripts/tool-definition-pilot/scenarios.author.mjs'"
+ },
+ {
+  "id": "d393",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-context-archive/tests/host.test.mjs'"
+ },
+ {
+  "id": "d394",
+  "kind": "code",
+  "command": "cat 'manure/web/viewer/src/dom-fields.js'"
+ },
+ {
+  "id": "d395",
+  "kind": "code",
+  "command": "cat 'scripts/cuckoo-pilot/analyze.mjs'"
+ },
+ {
+  "id": "d396",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-extensions/ponygirls-historian/tests/upload-switch.test.mjs'"
+ },
+ {
+  "id": "d397",
+  "kind": "code",
+  "command": "cat 'scripts/cuckoo-memory-pilot/grade.test.mjs'"
+ },
+ {
+  "id": "d398",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261204-2220-pi-thinking-drop-diagnostics/replay.mjs'"
+ },
+ {
+  "id": "d399",
+  "kind": "code",
+  "command": "cat 'manure/web/viewer/src/markdown.js'"
+ },
+ {
+  "id": "d400",
+  "kind": "code",
+  "command": "cat 'scripts/cuckoo-record-pilot/batch5.mjs'"
+ },
+ {
+  "id": "d401",
+  "kind": "code",
+  "command": "cat 'manure/web/dashboard/current/manure/api/Artifact.js'"
+ },
+ {
+  "id": "d402",
+  "kind": "code",
+  "command": "cat 'manure/web/dashboard/current-protocol.js'"
+ },
+ {
+  "id": "d403",
+  "kind": "code",
+  "command": "cat 'manure/web/viewer/test/asciicast.test.mjs'"
+ },
+ {
+  "id": "d404",
+  "kind": "code",
+  "command": "cat 'scripts/tool-definition-pilot/pilot.mjs'"
+ },
+ {
+  "id": "d405",
+  "kind": "code",
+  "command": "cat 'manure/web/dashboard/current/manure/api/EvidenceField.js'"
+ },
+ {
+  "id": "d406",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-search-hub/eval/check.nix'"
+ },
+ {
+  "id": "d407",
+  "kind": "code",
+  "command": "cat 'blabber/integration/render.nix'"
+ },
+ {
+  "id": "d408",
+  "kind": "code",
+  "command": "cat 'nix/hm/service-clickhouse.nix'"
+ },
+ {
+  "id": "d409",
+  "kind": "code",
+  "command": "cat 'nix/pkg/chronicle/collector.nix'"
+ },
+ {
+  "id": "d410",
+  "kind": "code",
+  "command": "cat 'nix/pkg/yolo/default.nix'"
+ },
+ {
+  "id": "d411",
+  "kind": "code",
+  "command": "cat 'nix/tests/chronicle-hm-server.nix'"
+ },
+ {
+  "id": "d412",
+  "kind": "code",
+  "command": "cat 'nix/tests/haystack-module-config.nix'"
+ },
+ {
+  "id": "d413",
+  "kind": "code",
+  "command": "cat 'nix/tests/user-services-stub.nix'"
+ },
+ {
+  "id": "d414",
+  "kind": "code",
+  "command": "cat 'nix/hm/agentic-services-server-assertions.nix'"
+ },
+ {
+  "id": "d415",
+  "kind": "code",
+  "command": "cat 'nix/hm/dev-llm.nix'"
+ },
+ {
+  "id": "d416",
+  "kind": "code",
+  "command": "cat 'nix/tests/yolo-managed-config-eval.nix'"
+ },
+ {
+  "id": "d417",
+  "kind": "code",
+  "command": "cat 'nix/pkg/haystack/client.nix'"
+ },
+ {
+  "id": "d418",
+  "kind": "code",
+  "command": "cat 'nix/nixos/chronicle-models.nix'"
+ },
+ {
+  "id": "d419",
+  "kind": "code",
+  "command": "cat 'nix/tests/haystack-nixos-clickhouse-eval.nix'"
+ },
+ {
+  "id": "d420",
+  "kind": "code",
+  "command": "cat 'nix/hm/agentic-services-server-options.nix'"
+ },
+ {
+  "id": "d421",
+  "kind": "code",
+  "command": "cat 'nix/lib/subagents-policy.nix'"
+ },
+ {
+  "id": "d422",
+  "kind": "code",
+  "command": "cat 'nix/pkg/llm-contexts/default.nix'"
+ },
+ {
+  "id": "d423",
+  "kind": "code",
+  "command": "cat 'nix/hm/manure.nix'"
+ },
+ {
+  "id": "d424",
+  "kind": "code",
+  "command": "cat 'nix/tests/backend-source.nix'"
+ },
+ {
+  "id": "d425",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-coding-agent/package.nix'"
+ },
+ {
+  "id": "d426",
+  "kind": "code",
+  "command": "cat 'nix/tests/manure-vm.nix'"
+ },
+ {
+  "id": "d427",
+  "kind": "code",
+  "command": "cat 'nix/tests/blabber-native.nix'"
+ },
+ {
+  "id": "d428",
+  "kind": "code",
+  "command": "cat 'nix/tests/haystack-proxy.nix'"
+ },
+ {
+  "id": "d429",
+  "kind": "code",
+  "command": "cat 'nix/hm/codex.nix'"
+ },
+ {
+  "id": "d430",
+  "kind": "code",
+  "command": "cat 'nix/tests/crawl4ai-hm-eval.nix'"
+ },
+ {
+  "id": "d431",
+  "kind": "code",
+  "command": "cat 'nix/nixos/manure.nix'"
+ },
+ {
+  "id": "d432",
+  "kind": "code",
+  "command": "cat 'nix/lib/pi-codegraph-test.nix'"
+ },
+ {
+  "id": "d433",
+  "kind": "code",
+  "command": "cat 'nix/hm/haystack.nix'"
+ },
+ {
+  "id": "d434",
+  "kind": "code",
+  "command": "cat 'nix/pkg/manure/posix.nix'"
+ },
+ {
+  "id": "d435",
+  "kind": "code",
+  "command": "cat 'nix/tests/chronicle-account-e2e.nix'"
+ },
+ {
+  "id": "d436",
+  "kind": "code",
+  "command": "cat 'nix/tests/pi-providers-hm-eval.nix'"
+ },
+ {
+  "id": "d437",
+  "kind": "code",
+  "command": "cat 'nix/nixos/podman.nix'"
+ },
+ {
+  "id": "d438",
+  "kind": "code",
+  "command": "cat 'nix/pkg/manure/posix-acceptance.nix'"
+ },
+ {
+  "id": "d439",
+  "kind": "code",
+  "command": "cat 'nix/tests/notify-module.nix'"
+ },
+ {
+  "id": "d440",
+  "kind": "code",
+  "command": "cat 'nix/pkg/chronicle/embedding-runtime.nix'"
+ },
+ {
+  "id": "d441",
+  "kind": "code",
+  "command": "cat 'nix/tests/service-unit-graph-vm.nix'"
+ },
+ {
+  "id": "d442",
+  "kind": "code",
+  "command": "cat 'nix/tests/haystack-nixos-eval.nix'"
+ },
+ {
+  "id": "d443",
+  "kind": "code",
+  "command": "cat 'nix/pkg/chronicle/update-lock.nix'"
+ },
+ {
+  "id": "d444",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-search-hub/package.nix'"
+ },
+ {
+  "id": "d445",
+  "kind": "code",
+  "command": "cat 'nix/tests/subagents-policy-shape.nix'"
+ },
+ {
+  "id": "d446",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261202-0009-manure-clickhouse-design/05_postgres_body.sh'"
+ },
+ {
+  "id": "d447",
+  "kind": "code",
+  "command": "cat 'shared/clickhouse-runtime/scripts/test-power-loss.sh'"
+ },
+ {
+  "id": "d448",
+  "kind": "code",
+  "command": "cat 'manure/scripts/test-target.sh'"
+ },
+ {
+  "id": "d449",
+  "kind": "code",
+  "command": "cat 'rites/scripts/prepare-sdk.sh'"
+ },
+ {
+  "id": "d450",
+  "kind": "code",
+  "command": "cat 'nix/tests/test-rootless-podman.sh'"
+ },
+ {
+  "id": "d451",
+  "kind": "code",
+  "command": "cat 'blabber/integration/run.sh'"
+ },
+ {
+  "id": "d452",
+  "kind": "code",
+  "command": "cat 'haystack/scripts/test.sh'"
+ },
+ {
+  "id": "d453",
+  "kind": "code",
+  "command": "cat 'blabber/contract-suite/tests/run-real.sh'"
+ },
+ {
+  "id": "d454",
+  "kind": "code",
+  "command": "cat 'nix/pkg/yolo/sandbox-entrypoint.sh'"
+ },
+ {
+  "id": "d455",
+  "kind": "code",
+  "command": "cat 'nix/pkg/yolo/clipboard-confinement-test.sh'"
+ },
+ {
+  "id": "d456",
+  "kind": "code",
+  "command": "cat 'nix/pkg/yolo/llm-sandbox.sh'"
+ },
+ {
+  "id": "d457",
+  "kind": "code",
+  "command": "cat 'nix/pkg/yolo/clipboard-proxy-test.sh'"
+ },
+ {
+  "id": "d458",
+  "kind": "code",
+  "command": "cat 'nix/tests/shared-jvm.sh'"
+ },
+ {
+  "id": "d459",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261204-2220-pi-thinking-drop-diagnostics/live-test/drive.sh'"
+ },
+ {
+  "id": "d460",
+  "kind": "code",
+  "command": "cat 'chronicle/scripts/test-postgres.sh'"
+ },
+ {
+  "id": "d461",
+  "kind": "code",
+  "command": "cat 'chronicle/scripts/build-036-search-words.sql'"
+ },
+ {
+  "id": "d462",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261205-0100-chronicle-vector-retention-spec/experiments/fixture-k2.sql'"
+ },
+ {
+  "id": "d463",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261205-0900-chronicle-embedding-space-change-spec/experiments/decision-read.sql'"
+ },
+ {
+  "id": "d464",
+  "kind": "code",
+  "command": "cat 'chronicle/migrations/031_annotation_provenance.sql'"
+ },
+ {
+  "id": "d465",
+  "kind": "code",
+  "command": "cat 'chronicle/scripts/down-036-search-words.sql'"
+ },
+ {
+  "id": "d466",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261205-0900-chronicle-embedding-space-change-spec/experiments/predicates.sql'"
+ },
+ {
+  "id": "d467",
+  "kind": "code",
+  "command": "cat 'manure/backend/src/main/resources/001_metadata.sql'"
+ },
+ {
+  "id": "d468",
+  "kind": "code",
+  "command": "cat 'chronicle/migrations/027_window_reuse.sql'"
+ },
+ {
+  "id": "d469",
+  "kind": "code",
+  "command": "cat 'chronicle/scripts/down-029-transient-failures.sql'"
+ },
+ {
+  "id": "d470",
+  "kind": "code",
+  "command": "cat 'chronicle/migrations/024_epoch_layout.sql'"
+ },
+ {
+  "id": "d471",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261205-0100-chronicle-vector-retention-spec/experiments/unit-plain.sql'"
+ },
+ {
+  "id": "d472",
+  "kind": "code",
+  "command": "cat 'manure/scripts/check-legacy-free.sql'"
+ },
+ {
+  "id": "d473",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261205-0900-chronicle-embedding-space-change-spec/experiments/fixture-retarget.sql'"
+ },
+ {
+  "id": "d474",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261205-0900-chronicle-embedding-space-change-spec/experiments/retarget.sql'"
+ },
+ {
+  "id": "d475",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261205-0900-chronicle-embedding-space-change-spec/experiments/index-for-each-space.sql'"
+ },
+ {
+  "id": "d476",
+  "kind": "code",
+  "command": "cat 'scripts/instruction-flow-pilot/results/codes/opus.review-setup.part4.json'"
+ },
+ {
+  "id": "d477",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/session-001/C04/request.json'"
+ },
+ {
+  "id": "d478",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/session-001/C02/request.json'"
+ },
+ {
+  "id": "d479",
+  "kind": "code",
+  "command": "cat 'scripts/instruction-flow-pilot/results/codes/opus.second-instance.epart2.json'"
+ },
+ {
+  "id": "d480",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/pilot-001/P14/view.json'"
+ },
+ {
+  "id": "d481",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/session-001/C09/response.json'"
+ },
+ {
+  "id": "d482",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/pilot-001/P10/view.json'"
+ },
+ {
+  "id": "d483",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-coding-agent/model-data/mistral.json'"
+ },
+ {
+  "id": "d484",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-coding-agent/model-data/cloudflare-workers-ai.json'"
+ },
+ {
+  "id": "d485",
+  "kind": "code",
+  "command": "cat 'docs/drafts/20261113-0024-cuckoo-candidate-results.json'"
+ },
+ {
+  "id": "d486",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/pilot-001/P11/request.json'"
+ },
+ {
+  "id": "d487",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/session-001/C11/response.json'"
+ },
+ {
+  "id": "d488",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/session-001/C10/view.json'"
+ },
+ {
+  "id": "d489",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/pilot-001/P14/input.json'"
+ },
+ {
+  "id": "d490",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-coding-agent/model-data/openai.json'"
+ },
+ {
+  "id": "d491",
+  "kind": "code",
+  "command": "cat 'nix/pkg/pi-coding-agent/model-data/fireworks.json'"
+ },
+ {
+  "id": "d492",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/pilot-001/P07/view.json'"
+ },
+ {
+  "id": "d493",
+  "kind": "code",
+  "command": "cat 'chronicle/eval/relevance/fixtures.json'"
+ },
+ {
+  "id": "d494",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/session-001/presentation-bindings.json'"
+ },
+ {
+  "id": "d495",
+  "kind": "code",
+  "command": "cat 'scripts/objective-steward-pilot/results/pilot-001/P12/input.json'"
+ },
+ {
+  "id": "d496",
+  "kind": "prose",
+  "command": "sed -n '434,561p' 'docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md'"
+ },
+ {
+  "id": "d497",
+  "kind": "prose",
+  "command": "sed -n '192,333p' 'docs/drafts/20261204-1930-search-unification.md'"
+ },
+ {
+  "id": "d498",
+  "kind": "prose",
+  "command": "sed -n '311,475p' 'docs/drafts/20261102-1947-llm-epistemics/journal.md'"
+ },
+ {
+  "id": "d499",
+  "kind": "prose",
+  "command": "sed -n '26,163p' 'scripts/cuckoo-record-pilot/README.md'"
+ },
+ {
+  "id": "d500",
+  "kind": "prose",
+  "command": "sed -n '255,468p' 'docs/drafts/20261130-1630-annotation-pool-p4-intermittent.md'"
+ },
+ {
+  "id": "d501",
+  "kind": "prose",
+  "command": "sed -n '70,291p' 'docs/drafts/20261201-1717-chronicle-clickhouse-design.md'"
+ },
+ {
+  "id": "d502",
+  "kind": "prose",
+  "command": "sed -n '70,247p' 'docs/drafts/20261202-0009-manure-clickhouse-design.md'"
+ },
+ {
+  "id": "d503",
+  "kind": "prose",
+  "command": "sed -n '255,426p' 'docs/drafts/20261117-2140-test-overhaul-plan.md'"
+ },
+ {
+  "id": "d504",
+  "kind": "prose",
+  "command": "sed -n '4,167p' 'docs/drafts/20261204-2000-chronicle-word-search-spec.md'"
+ },
+ {
+  "id": "d505",
+  "kind": "prose",
+  "command": "sed -n '113,294p' 'nix/pkg/pi-extensions/ponygirls-pi-search/README.md'"
+ },
+ {
+  "id": "d506",
+  "kind": "prose",
+  "command": "sed -n '184,318p' 'shared/clickhouse-runtime/README.md'"
+ },
+ {
+  "id": "d507",
+  "kind": "prose",
+  "command": "sed -n '303,491p' 'docs/drafts/20261205-1815-local-search-engine.md'"
+ },
+ {
+  "id": "d508",
+  "kind": "prose",
+  "command": "sed -n '235,387p' 'docs/drafts/20261103-0017-unified-services-execution.md'"
+ },
+ {
+  "id": "d509",
+  "kind": "prose",
+  "command": "sed -n '528,679p' 'docs/drafts/20261203-1620-agentic-memory-proposal/units/haystack-types.md'"
+ },
+ {
+  "id": "d510",
+  "kind": "prose",
+  "command": "sed -n '515,693p' 'docs/drafts/20261120-1201-append-only-ingest-spec.md'"
+ },
+ {
+  "id": "d511",
+  "kind": "prose",
+  "command": "sed -n '289,473p' 'nix/pkg/pi-extensions/ponygirls-blabber/README.md'"
+ },
+ {
+  "id": "d512",
+  "kind": "prose",
+  "command": "sed -n '155,351p' 'docs/drafts/20261130-1730-clickhouse-storage-design.md'"
+ },
+ {
+  "id": "d513",
+  "kind": "prose",
+  "command": "sed -n '306,522p' 'scripts/haystack-memory-pilot/README.md'"
+ },
+ {
+  "id": "d514",
+  "kind": "prose",
+  "command": "sed -n '18,218p' 'docs/drafts/20261117-2040-test-triage-haystack-shared.md'"
+ },
+ {
+  "id": "d515",
+  "kind": "prose",
+  "command": "sed -n '70,191p' 'chronicle/CONTRACT.md'"
+ },
+ {
+  "id": "d516",
+  "kind": "prose",
+  "command": "sed -n '117,333p' 'chronicle/collector/README.md'"
+ },
+ {
+  "id": "d517",
+  "kind": "prose",
+  "command": "sed -n '376,587p' 'blabber/web/README.md'"
+ },
+ {
+  "id": "d518",
+  "kind": "prose",
+  "command": "sed -n '95,288p' 'docs/drafts/20261123-0055-restart-robustness-spec.md'"
+ },
+ {
+  "id": "d519",
+  "kind": "prose",
+  "command": "sed -n '39,257p' 'docs/drafts/20261126-1840-blabber-agent-chat-design.md'"
+ },
+ {
+  "id": "d520",
+  "kind": "prose",
+  "command": "sed -n '161,297p' 'docs/drafts/20261127-1430-blabber-product-design.md'"
+ },
+ {
+  "id": "d521",
+  "kind": "code",
+  "command": "sed -n '219,456p' 'nix/pkg/pi-extensions/ponygirls-blabber/index.ts'"
+ },
+ {
+  "id": "d522",
+  "kind": "code",
+  "command": "sed -n '571,772p' 'chronicle/server/src/test/scala/chronicle/IncrementalPublicationDifferentialTest.scala'"
+ },
+ {
+  "id": "d523",
+  "kind": "code",
+  "command": "sed -n '520,725p' 'manure/tests/test_client_realserver.py'"
+ },
+ {
+  "id": "d524",
+  "kind": "code",
+  "command": "sed -n '76,280p' 'manure/tests/browser/viewers.mjs'"
+ },
+ {
+  "id": "d525",
+  "kind": "code",
+  "command": "sed -n '260,476p' 'manure/tests/browser/search-cards.mjs'"
+ },
+ {
+  "id": "d526",
+  "kind": "code",
+  "command": "sed -n '393,519p' 'chronicle/server/src/test/scala/chronicle/SearchRulesPostgresTest.scala'"
+ },
+ {
+  "id": "d527",
+  "kind": "code",
+  "command": "sed -n '294,523p' 'scripts/experiments/archive-policy-live.mjs'"
+ },
+ {
+  "id": "d528",
+  "kind": "code",
+  "command": "sed -n '192,374p' 'nix/pkg/pi-extensions/ponygirls-subagents/tests/ui.test.ts'"
+ },
+ {
+  "id": "d529",
+  "kind": "code",
+  "command": "sed -n '184,347p' 'ontology/web/src/App.tsx'"
+ },
+ {
+  "id": "d530",
+  "kind": "code",
+  "command": "sed -n '55,205p' 'chronicle/server/src/test/scala/chronicle/SessionReadsTest.scala'"
+ },
+ {
+  "id": "d531",
+  "kind": "code",
+  "command": "sed -n '126,286p' 'blabber/integration/scenarios/sessions.ts'"
+ },
+ {
+  "id": "d532",
+  "kind": "code",
+  "command": "sed -n '293,446p' 'haystack/server/src/test/scala/haystack/storage/ClickHouseItemsTest.scala'"
+ },
+ {
+  "id": "d533",
+  "kind": "code",
+  "command": "sed -n '10,181p' 'scripts/experiments/archive-candidates/replay.mjs'"
+ },
+ {
+  "id": "d534",
+  "kind": "code",
+  "command": "sed -n '502,707p' 'blabber/server/src/test/scala/blabber/storage/clickhouse/ClickHouseStorageSuite.scala'"
+ },
+ {
+  "id": "d535",
+  "kind": "code",
+  "command": "sed -n '123,315p' 'haystack/cli/tests/cli.test.mjs'"
+ },
+ {
+  "id": "d536",
+  "kind": "code",
+  "command": "sed -n '368,560p' 'shared/service-auth/src/main/scala/ponygirls/auth/DeclarativeAccounts.scala'"
+ },
+ {
+  "id": "d537",
+  "kind": "code",
+  "command": "sed -n '599,781p' 'chronicle/server/src/main/scala/chronicle/Http.scala'"
+ },
+ {
+  "id": "d538",
+  "kind": "code",
+  "command": "sed -n '440,679p' 'manure/backend/src/test/scala/manure/EmbeddingIdentityContract.scala'"
+ },
+ {
+  "id": "d539",
+  "kind": "code",
+  "command": "sed -n '358,481p' 'chronicle/web/tests-browser/search-serp.mjs'"
+ },
+ {
+  "id": "d540",
+  "kind": "code",
+  "command": "sed -n '574,810p' 'nix/pkg/pi-extensions/ponygirls-cuckoo/src/view.ts'"
+ },
+ {
+  "id": "d541",
+  "kind": "code",
+  "command": "sed -n '197,345p' 'chronicle/server/src/main/scala/chronicle/Core.scala'"
+ },
+ {
+  "id": "d542",
+  "kind": "code",
+  "command": "sed -n '192,364p' 'shared/service-auth/src/test/scala/ponygirls/auth/http4s/ServiceCallersContract.scala'"
+ },
+ {
+  "id": "d543",
+  "kind": "code",
+  "command": "sed -n '331,527p' 'chronicle/server/src/main/scala/chronicle/Search.scala'"
+ },
+ {
+  "id": "d544",
+  "kind": "code",
+  "command": "sed -n '478,677p' 'haystack/web/tests-browser/find-controlled.mjs'"
+ },
+ {
+  "id": "d545",
+  "kind": "code",
+  "command": "sed -n '303,519p' 'shared/account-web/account.js'"
+ },
+ {
+  "id": "d546",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 4cfb9862680df19e4ed03eb4ca7243e348c7e9c0..fc3a2073a734b0fde99e74e926163971691b26e3"
+ },
+ {
+  "id": "d547",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent e16fd1f84de55d852b2288eff1b93d73ac9d4823..6eb2ae75077e6174d562f3805dbdeac0456a8002"
+ },
+ {
+  "id": "d548",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 35f2afc4b83ebaaa9f9e5ab99f5724bd0e8d008b..d2ca1d2d8c1d896beb78082022e7a21e22e21da8"
+ },
+ {
+  "id": "d549",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 2653de1380d688db5f65b0dcb3284745c05c21d2..a49e325ad5e2f00c514c33f89d6f644738ca6a36"
+ },
+ {
+  "id": "d550",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 99ac48324e2471e442113537b4e7e04bdcb33da2..6fa22fa53548a7b5da9fabc3085dd7056f250e87"
+ },
+ {
+  "id": "d551",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 5de29990e85ca1549ad6c7cbecf5d47461e650e9..179889936b15a412e7c01a6bd4109c3c20195414"
+ },
+ {
+  "id": "d552",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent a565d51f473338550867af99eb0371f6f7808e33..3cfdddf059bc56eb9b04d3db89b73e45b761c562"
+ },
+ {
+  "id": "d553",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 6574cf68d5d391e46218afc5b1641c64275fe26f..5a4e43c970abb2acf92c19b49e0ec14d6b07f83e"
+ },
+ {
+  "id": "d554",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 2448cf5a882473d0746d66d360aba537a5dcf529..04f835d3cd5cf72a6ffa3ee0f43061d0ed5383f3"
+ },
+ {
+  "id": "d555",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent df552a32465a115f87f0c35562856046d4734324..8f442a5f06ee5faca37e27e74667baea517c4d2c"
+ },
+ {
+  "id": "d556",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 07c84af55b5967d635dc9ad35bcc62437f2ec679..e1f075329277829413a41188b06e687b4a734099"
+ },
+ {
+  "id": "d557",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent d9687d784aaf5221c9dff0534edaf9bfc4b1df63..5a0d3afd425a4b70721efa53b8b416d0ae0b398c"
+ },
+ {
+  "id": "d558",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 8bdd9c642d49ed3e6ab8d33f46c46c110e183c9a..816ed97dd610728e785ef7ff796dde17aa2c8c6a"
+ },
+ {
+  "id": "d559",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent e4b78073f155f58f19b95d15eda245089a399f71..8c62313e304af49d95a83291f544ff1843428d43"
+ },
+ {
+  "id": "d560",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent b1f28d6bdd5432cce2a789ac04d87ed19b147936..c0c9431233247d62c34e58812fc4f27edbb5b1bf"
+ },
+ {
+  "id": "d561",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 9297c2861f15e5ff27ae8059fdadd82d4c4d8cac..5258decb58828406e34356752571b094a423daa2"
+ },
+ {
+  "id": "d562",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent fd2c0e5b6a7091fd9e69e8a4779b636763efd753..4e8f35698f9708de3b6ec4977c397bb2898f4e14"
+ },
+ {
+  "id": "d563",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 49d8bd36f237a3b0e80184d185e1cc07f5b7a40e..af01f86219d0c7039420a22157ddeafb2e4e75fb"
+ },
+ {
+  "id": "d564",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 6819d4346cea2aaa967fcb4f4c6af33356fdfed3..16db8fdaed32ea3949ed02a5da3e81437ff26c35"
+ },
+ {
+  "id": "d565",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 21c84c7a16e2a1eb62315857c6a175214426ebe2..ce7143a9d320ba891d9764a0c5f7a8e1f741ab2e"
+ },
+ {
+  "id": "d566",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent be1b4e2c5c5440744c089ae9e635d2afb21779c5..2cfcb57ab8ff487f17f969b2ca73c4d062ca71fe"
+ },
+ {
+  "id": "d567",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent d7bc4921b827c50c5a05da558e26b62f36f1a890..81073d4976135f68398a05c221b4dea8977c67b8"
+ },
+ {
+  "id": "d568",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 0ad267d7b9b6389f5dc30f6e45d5934fff47cee1..7d1201770ba64d64f67a8154baf267b8241ad2d6"
+ },
+ {
+  "id": "d569",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 9ad57c71f9acc5f972a13960a91814ed17be4ca5..12ee5879b6affcb63c6d39f7aa2c2dfdd0f80f07"
+ },
+ {
+  "id": "d570",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 84e7a24408911b8ae84c97d8ba98a2249f508eee..7ce41d91d29fdd7a3048fc83ceb849b92bddbfb9"
+ },
+ {
+  "id": "d571",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 171e0dd0bd6872e515abec53b82c8c79922fc11b..09616d9e57534f5946bc4a61618bb623c17a8102"
+ },
+ {
+  "id": "d572",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 6ea29af0e1931601d1e0f0ce4a62ec2783694140..031b0c2bee1ab7b5c8733050546d15cdcf21ede7"
+ },
+ {
+  "id": "d573",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 343255c845ad0a36dea801b959085e4ec72e734b..ac8c4cbf6dc6940774cfe49ca7559a3f4e4d3831"
+ },
+ {
+  "id": "d574",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 8c62313e304af49d95a83291f544ff1843428d43..e398f46fe88d991407b53f8ade4ceea2146efdec"
+ },
+ {
+  "id": "d575",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=iso-strict --first-parent 45e6ce0186de7b5b4c0963ecae326def72607e93..33d79a5e742a637b836f79e6dca1920659187a26"
+ },
+ {
+  "id": "d576",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 64b64d079082542a6f12fb6bc443a55f1c13a681..ea4b621358cd7806d54c8c4a4af5e5e79751802b"
+ },
+ {
+  "id": "d577",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 1c0a58ae39a4816f37b957973d8e2fc7f3dbcb96..df4fac5f9442326e7b127f778038173b74c14d24"
+ },
+ {
+  "id": "d578",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 f676f04107e59b95564757cb6efa969e93b53402..cc29a73d984250b3e955abc21b95eb44b468684d"
+ },
+ {
+  "id": "d579",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 950283de295a93c4924de5be1d5e56010f145a4d..b492260ddcf5af95085ba665c9ccb09d66b8f316"
+ },
+ {
+  "id": "d580",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 005018e965fcab573490494e6475c574547d62ec..b472896b45dcc4b3027c647096531e83d00f5f14"
+ },
+ {
+  "id": "d581",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 5924e36fba579decd2d4dd6d2b29c5944bed7b29..18838d4d156fbf63a1a4680bc029bdbf6c9c9f1d"
+ },
+ {
+  "id": "d582",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 5c6ac79530df415d8c866e558aacfa221cf24167..140a6d86f1958e7e9462886a0809c901a643826c"
+ },
+ {
+  "id": "d583",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 42d62ac3c1836ee95efb12ab3b8432b9ba16ec9e..10137ed8c423a65d05111174ed30e26a43d2b243"
+ },
+ {
+  "id": "d584",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 d3c80bacfa205f6c831b515480dc1fbde623d422..0742bf3361d0afb2c63ad4bbe2a84adbb1851b8c"
+ },
+ {
+  "id": "d585",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 ad14ce092e5c6b71845af1de5f288173392f6d3b..9ba311bf6afc31824e42c9cf0fd0bd76b69f32c8"
+ },
+ {
+  "id": "d586",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 036ee5176e98c0dd016c2ba75b42e76794051070..180cabb9070287f81f3ba5767aa4deae4ef7af57"
+ },
+ {
+  "id": "d587",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 46cef1181661da0facb1cdcea4a69ea7689a1cc8..30edb16822ee4b56f9c4ffafe59d69b3c6e81a6a"
+ },
+ {
+  "id": "d588",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 25cc22f5fb1dbfe26a1b3d3df2f708dd89f96f15..c86a1d15e810029fcbb88a7649ae37b342cf25e5"
+ },
+ {
+  "id": "d589",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 292dcf56c7a4191429ab7be57eaf21cc1cfb0fb0..8055ca04b85ccf90a58937da508b49c1e830e11e"
+ },
+ {
+  "id": "d590",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --oneline --abbrev=12 a6f940e52e265932505ff850fae081d46830ba2f..490415f5f3b4d5c885f31330c06b11394cf28a6c"
+ },
+ {
+  "id": "d591",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'nix/pkg/pi-extensions/ponygirls-subagents'"
+ },
+ {
+  "id": "d592",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'nix/pkg/pi-extensions/ponygirls-context-archive'"
+ },
+ {
+  "id": "d593",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'nix/pkg/yolo'"
+ },
+ {
+  "id": "d594",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'nix/hm'"
+ },
+ {
+  "id": "d595",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'nix/tests'"
+ },
+ {
+  "id": "d596",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'chronicle/server'"
+ },
+ {
+  "id": "d597",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'chronicle/web'"
+ },
+ {
+  "id": "d598",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'haystack/server'"
+ },
+ {
+  "id": "d599",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'manure'"
+ },
+ {
+  "id": "d600",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'blabber/server'"
+ },
+ {
+  "id": "d601",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'rites'"
+ },
+ {
+  "id": "d602",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'ontology/server'"
+ },
+ {
+  "id": "d603",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'shared/service-auth'"
+ },
+ {
+  "id": "d604",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'scripts/embedding-benchmark'"
+ },
+ {
+  "id": "d605",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'flake.nix'"
+ },
+ {
+  "id": "d606",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'AGENTS.md'"
+ },
+ {
+  "id": "d607",
+  "kind": "history",
+  "command": "git --no-pager log --no-color --no-decorate --date=short --abbrev=12 --format='%h %ad %an: %s' -n 30 7e2ccf62c1309dbcf981b4e9d1fcc34819b4a64f -- 'docs/drafts'"
+ },
+ {
+  "id": "d608",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 5a4e43c970abb2acf92c19b49e0ec14d6b07f83e 455be7d165baede58dca618df34e10408219778a"
+ },
+ {
+  "id": "d609",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 0c0d45cee044f68936c88385e2946ee0505c5e41 9480af4204a34dfce855ce62efa6b92e0654f262"
+ },
+ {
+  "id": "d610",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 662163580bc4d9fd8346878aecbf865a368e677f a145c96b7248b75cc0b63e14ea0049c936b8bf65"
+ },
+ {
+  "id": "d611",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 82c75fcbcf2ff2f7cad46440ffc602d3acfdb94b 730c579ea1b2ac4cad41e249701b39154de7e200"
+ },
+ {
+  "id": "d612",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 11656760aa64a2c13d17bad4a04e4f34c1ba8af4 ba991678d29e7ef425463c22a0f73b733c4e9af2"
+ },
+ {
+  "id": "d613",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 07b3a53b1f16551eafe1fde0fd2d96d3f018cb0f 19695bfedb9bdda6cf813d19a2f72dfbd834e341"
+ },
+ {
+  "id": "d614",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 292dcf56c7a4191429ab7be57eaf21cc1cfb0fb0 1536470fbd8cb4792c028726f4a189de83eec622"
+ },
+ {
+  "id": "d615",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 e49634885096ae9dd4235c7f57b0e29731db58c4 c4f319c4de2e0799c10e955fe03ece1fe9bbcaf9"
+ },
+ {
+  "id": "d616",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 6e49ece4e723193f128b1cf04a0612ab73702b22 e6d3ba5544454d0ce7fb0b6afa148a962e974db9"
+ },
+ {
+  "id": "d617",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 35f2afc4b83ebaaa9f9e5ab99f5724bd0e8d008b a6f27d160aa81f32826984c3c5072f10ce8c9d4d"
+ },
+ {
+  "id": "d618",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 f60ca11f3e8dcacb607c0106a118cefdf39795d3 c673962345e1022045d91a1acfbcbf63458a0706"
+ },
+ {
+  "id": "d619",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 0c2f7b64ba0febc560c0d2053d44313e5bcdd3c9 c13fec5d8a190c835765593c0b830402799159a2"
+ },
+ {
+  "id": "d620",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 7d387cc1adc83cf93a7d8e51eb339b7e3995fd6c 03bf4c7c598dca3d582a46ad25c39b778af8c525"
+ },
+ {
+  "id": "d621",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 6bedceb0ef9b4f1e7243f5960c25f05e39f5c476 cdf770c3cadcfb471eb3721500f7cefb1c0a60c6"
+ },
+ {
+  "id": "d622",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 0f2afcbf5a27fecceff17790925350969f501f9a 439f666c6583cddada7177b8e47e6dbd5e9a01c2"
+ },
+ {
+  "id": "d623",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 64badf17f03932f9a0c801c5ead9b2f2b77e7e4c 7af34f383e13854382eeeb95927561b3b2e11d01"
+ },
+ {
+  "id": "d624",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 1d4b7bbc37fc045cb31a5376ad775d2170b74bd7 b1defb742b0b8f7494c8c295e4383f5e6f022935"
+ },
+ {
+  "id": "d625",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 9546f73a8c53fd1f8078769c2670a5f23985cb8d 140a6d86f1958e7e9462886a0809c901a643826c"
+ },
+ {
+  "id": "d626",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 f610e4b326cc3b9e1788cce64536bce218824109 582e4045efe85b9169d46b1a1ba438db366734a6"
+ },
+ {
+  "id": "d627",
+  "kind": "history",
+  "command": "git --no-pager diff --no-color --stat=120 4b03405d8567a68e5892a0fab5233f325560dbaa 35872335bf05d95053361a53b3f3b48b414cec4d"
+ },
+ {
+  "id": "d628",
+  "kind": "patch",
+  "command": "git --no-pager diff --no-color b9e3c672438b4bf551a69ca08cc49385b96f76aa a8465ae700edfe70a5b9ddcbb910623594518588 -- 'nix/hm'"
+ },
+ {
+  "id": "d629",
+  "kind": "patch",
+  "command": "git --no-pager diff --no-color d67c3af7c0656691010a5207d480bd1e12e37142 0b3d5e799397bec03262261b687a5bac5efaf59f -- 'nix/tests'"
+ },
+ {
+  "id": "d630",
+  "kind": "patch",
+  "command": "git --no-pager diff --no-color eb436e4d6e22f9cecd3b4c2928c9c3c7dea7b67b 065348417b707915ceef797132a6c9f5222ce63f -- 'flake.nix'"
+ },
+ {
+  "id": "d631",
+  "kind": "patch",
+  "command": "git --no-pager diff --no-color acfccb2d90876ac9d0c14309eb9c7b11c5af49f3 e7ba87b3ad20fdfb49c6b5393b684f500f2a7beb -- 'nix/pkg/pi-extensions/ponygirls-subagents'"
+ },
+ {
+  "id": "d632",
+  "kind": "patch",
+  "command": "git --no-pager diff --no-color 64badf17f03932f9a0c801c5ead9b2f2b77e7e4c dfc2100aa548566d013c1736dd4d3b1e4f641903 -- 'nix/pkg/pi-extensions/ponygirls-context-archive'"
+ },
+ {
+  "id": "d633",
+  "kind": "patch",
+  "command": "git --no-pager diff --no-color 43997d00197721de3c6513505cd9189e7eb84593 c9f6c7ea0e6cc861c080c703fe11d4792dc62aff -- 'nix/pkg/yolo'"
+ },
+ {
+  "id": "d634",
+  "kind": "patch",
+  "command": "git --no-pager diff --no-color 069a9622beaed9c73b5c96eefb3eebf1dfcfd66e fcb45fdaf066fc03c60d220c5b1b703c2cc16a5f -- 'nix/hm'"
+ },
+ {
+  "id": "d635",
+  "kind": "patch",
+  "command": "git --no-pager diff --no-color b49afb411123158bfaf56677804a69cfbfe6f707 e4bc7dadbe6bbf4a053805b0989a1b237b6fb82a -- 'flake.nix'"
+ },
+ {
+  "id": "d636",
+  "kind": "patch",
+  "command": "git --no-pager diff --no-color 015d991b606b16b7d5b75619ba5feef00f921395 ffbbed9ce13466376da03cbc31e2f2f70c19f59e -- 'nix/pkg/pi-extensions/ponygirls-subagents'"
+ },
+ {
+  "id": "d637",
+  "kind": "patch",
+  "command": "git --no-pager diff --no-color 52475354cf75d4d74f8534caabf1b73206963f7b 5ba4ee48f21158d4475d4bc7e562491306e5e6cd -- 'nix/pkg/yolo'"
+ },
+ {
+  "id": "d638",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 78b36464f57a1fd3efd3ccf0eb73e12d8eae1e77"
+ },
+ {
+  "id": "d639",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict bb5706b55fd07b42f09381a92a9c70650db39f23"
+ },
+ {
+  "id": "d640",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 565fc19378632b12177ec4402a853a4edf55e5d7"
+ },
+ {
+  "id": "d641",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 2cea0bd98ffee0821f182d325c57352cd229d545"
+ },
+ {
+  "id": "d642",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 68dc671b31ff2e09bf0434e0d18f42f6a1d25fbe"
+ },
+ {
+  "id": "d643",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 942356ce8313e839a6a6453c55315fe0c2f7200c"
+ },
+ {
+  "id": "d644",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 7188abbade6029d7f0d99452bdbb9da6f9e28ba3"
+ },
+ {
+  "id": "d645",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 3e43d497cf7223f41b8ac5b5a52c06bbd038c588"
+ },
+ {
+  "id": "d646",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 569f82e25ba1beb70f16a2eea8b9ad1ee7b14e0e"
+ },
+ {
+  "id": "d647",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 19db7f32a7176a6c42010512ecfa3c1e19f77849"
+ },
+ {
+  "id": "d648",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 024934819346f97d66dffa7dcdfd2f299445e7dd"
+ },
+ {
+  "id": "d649",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 9a67e66ff365f3c84bf46c6f5424afd32929c679"
+ },
+ {
+  "id": "d650",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 8d2f7ddc30806f402f7127c613765e07159c8ed8"
+ },
+ {
+  "id": "d651",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 386c9cb5893490eb2063436c2c9d8cf9521f039b"
+ },
+ {
+  "id": "d652",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 7f780f4f3e6f003e408693bfadb860af2e57446f"
+ },
+ {
+  "id": "d653",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 6b2cf98793fc51f49568506ef2198cbd9d14441b"
+ },
+ {
+  "id": "d654",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 8c3a40afa1548523ffe409f19230f41e04cc134b"
+ },
+ {
+  "id": "d655",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict acc46d738ecb26ad3bf02dd4b92268992852110c"
+ },
+ {
+  "id": "d656",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 409d4a403835c8a190c313e5df200125fb6cddb9"
+ },
+ {
+  "id": "d657",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 60c55f2bbfd4c6ec367e38b105ad9735c4bfd31d"
+ },
+ {
+  "id": "d658",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict e13593e5a9d1742355b9e83a9afcadbf8c0ade62"
+ },
+ {
+  "id": "d659",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 2319db5a503b3e33f84d417a8e64f9a9729ae0db"
+ },
+ {
+  "id": "d660",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict dd5c4b04bf428149aaf6f6d4fc0a818de1f27257"
+ },
+ {
+  "id": "d661",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 6385a05f9ad24aa10e1f8789a38850d3b8bb774c"
+ },
+ {
+  "id": "d662",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict c51913fbe42483fee42ef868015857a81eaa88ed"
+ },
+ {
+  "id": "d663",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict e58e7d9c07cc0609e4e121b9f260c26c550b54c5"
+ },
+ {
+  "id": "d664",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 3eaad0df9412a15397092d69a2985490f7757dfb"
+ },
+ {
+  "id": "d665",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 285f1a4b43117a2011eacc38ddaea3f5b344bc8b"
+ },
+ {
+  "id": "d666",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict a32b1f030a97ca4aa60947635fe1716204960ebf"
+ },
+ {
+  "id": "d667",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict a41d8a5558e29994903a08d45214a056f12c0f8b"
+ },
+ {
+  "id": "d668",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 45543df73f5cc02437e8fe3dbdac20ec1d7871b1"
+ },
+ {
+  "id": "d669",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict d0e3fae9feb693e6690f9faead855630aee4971a"
+ },
+ {
+  "id": "d670",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict b90c6d7c84b64ac14adf8a6113351baee7e4bb73"
+ },
+ {
+  "id": "d671",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict e0c8292b4a0a5547c2295fbe24561932c3fbf6de"
+ },
+ {
+  "id": "d672",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict fd871ce9bfd7f40b782dfacb6799b981ad47dc1c"
+ },
+ {
+  "id": "d673",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict d5abe1b4e5cf88e048ae9f83186dc78d05b361b1"
+ },
+ {
+  "id": "d674",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 9a08879be123d276c820bc15b45b27d9b488b80c"
+ },
+ {
+  "id": "d675",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 7fd63879a41beb582e312d84f1e4382464b0da19"
+ },
+ {
+  "id": "d676",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict 3a538d4d7210b43c87b5325449675292fd17446f"
+ },
+ {
+  "id": "d677",
+  "kind": "history",
+  "command": "git --no-pager show --no-color --stat=120 --no-decorate --format=fuller --date=iso-strict de546ebc615071c32b9681ebf6f68bcdc69c9784"
+ },
+ {
+  "id": "d678",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict cd2e8f4f2f32391d7a9bda82682871c80bbfc2f0"
+ },
+ {
+  "id": "d679",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 5447571a8683e04e6cead78fd64803d3ebe375da"
+ },
+ {
+  "id": "d680",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 63920aade83fdf5264c2c79742bcfee2a35c6bdd"
+ },
+ {
+  "id": "d681",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 6d21a579caa5bd27eaa64b0f26776165158d702b"
+ },
+ {
+  "id": "d682",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 38c4bc0c4ef240777e06fa65752e4187edd7f585"
+ },
+ {
+  "id": "d683",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 325c40be637d26c3bf2764efb842c761a01d27f7"
+ },
+ {
+  "id": "d684",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 3dcf9958ad5343312162a5a5fba5d13035c5334c"
+ },
+ {
+  "id": "d685",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 0af9b5238b19f81bed093f1b5d9c5411b55062e9"
+ },
+ {
+  "id": "d686",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 7e304085b56f30863889fe9a60840deaa2d4022a"
+ },
+ {
+  "id": "d687",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict de43a11a8b9339afa1ba9eef78ef4f7235fd8c9e"
+ },
+ {
+  "id": "d688",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 053404b085721eb6c34669d0a0bc289cccf4110f"
+ },
+ {
+  "id": "d689",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict da6dcbec5b93fbc65bbc6f8b8e170bee15a95acd"
+ },
+ {
+  "id": "d690",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict dcf3a5eae844a4baf455884603090ae4840850ef"
+ },
+ {
+  "id": "d691",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 4db7c3de7e7c67187a391ec0cb9a903bf2d3583e"
+ },
+ {
+  "id": "d692",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 87d372f73f7d65fad8ce4f0b230e5ebefdbe3334"
+ },
+ {
+  "id": "d693",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 274f354bba62acd287148c65239c3474b3e65fe8"
+ },
+ {
+  "id": "d694",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 7ea35e9c6cc0f2f3cf3171c60b345798224e7914"
+ },
+ {
+  "id": "d695",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 86a347c4528c13a184dea9081793070c0f0515c4"
+ },
+ {
+  "id": "d696",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict d81b43d7fcb6089af06f4009158fc56145265d2e"
+ },
+ {
+  "id": "d697",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 4dfd4f48c82c19e70d8bbb8756472a2199e01d2f"
+ },
+ {
+  "id": "d698",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 878fdde216a60211f911841947cba2d8523e4ca1"
+ },
+ {
+  "id": "d699",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 058547248cfddeee2cad524c45f33d6bb1207bf7"
+ },
+ {
+  "id": "d700",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 33a925cdeaada2d0ffaa60351eba4926099861d3"
+ },
+ {
+  "id": "d701",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict fc975cbb5b33bbdd4f7a89ada8d2ca61800e64ab"
+ },
+ {
+  "id": "d702",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 92037581fa413ef7405b045b7004ac1af100ffb5"
+ },
+ {
+  "id": "d703",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict cbb1b16c7d03d3ac084aeaf42e3d4decc6b814e9"
+ },
+ {
+  "id": "d704",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict a627dfd13c0d82df8a5e17cb4e360a6e919829a2"
+ },
+ {
+  "id": "d705",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict e857d8fdc96e7e3e65caffefd807480bb52443a0"
+ },
+ {
+  "id": "d706",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 552f7ab70c1a5520c83ff56414218912f01f92da"
+ },
+ {
+  "id": "d707",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict f0de4c5757bc3a7c29538cbd9f139c0b02210281"
+ },
+ {
+  "id": "d708",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 1beb968d4b6d19004751d696f380c69be81b9723"
+ },
+ {
+  "id": "d709",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict c5c055adc5e82eb6d2ee645c88d44afaec415ccc"
+ },
+ {
+  "id": "d710",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict ea629053e951e1cebc3313da8c31ac4c69df753a"
+ },
+ {
+  "id": "d711",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 4711a085b5e83da4aa1267e5933fe6ac5275e7f4"
+ },
+ {
+  "id": "d712",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 8b278d06fa5df465241c01bf1948af3e4909acdb"
+ },
+ {
+  "id": "d713",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict b99c1dd711722999eb3a28f4b03ae46c473b289f"
+ },
+ {
+  "id": "d714",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 342ef1e9a7aee5810d75a10848982a5dbe198522"
+ },
+ {
+  "id": "d715",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 0488b1ab94a7efcc2e248c0a3d338c86819dc98b"
+ },
+ {
+  "id": "d716",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict e0baa1d59e5759b09dfa70d7c832f6eb040c6c9d"
+ },
+ {
+  "id": "d717",
+  "kind": "patch",
+  "command": "git --no-pager show --no-color --no-decorate --date=iso-strict 80ca17b55533b9344852ef9010c17736ef8d2b6a"
+ },
+ {
+  "id": "d718",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'sessionPreferences'"
+ },
+ {
+  "id": "d719",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'openFirewall' nix"
+ },
+ {
+  "id": "d720",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 2 'CheckerIdentity'"
+ },
+ {
+  "id": "d721",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'NativeSearchError'"
+ },
+ {
+  "id": "d722",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'RootDirectories'"
+ },
+ {
+  "id": "d723",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'DuplicateSessionCookie'"
+ },
+ {
+  "id": "d724",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 1 'decodeOperation'"
+ },
+ {
+  "id": "d725",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'stateVersion'"
+ },
+ {
+  "id": "d726",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'ChunkProvenance'"
+ },
+ {
+  "id": "d727",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'validateManifest'"
+ },
+ {
+  "id": "d728",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'PublicationUncertain'"
+ },
+ {
+  "id": "d729",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 2 'disableAdmission'"
+ },
+ {
+  "id": "d730",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'ProviderBackoff'"
+ },
+ {
+  "id": "d731",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'waitForText'"
+ },
+ {
+  "id": "d732",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'headRevision'"
+ },
+ {
+  "id": "d733",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 3 'CleanupOverBudget'"
+ },
+ {
+  "id": "d734",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'GitRepository'"
+ },
+ {
+  "id": "d735",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'ClickHouseWaitFailure'"
+ },
+ {
+  "id": "d736",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'useNixStoreImage'"
+ },
+ {
+  "id": "d737",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'discardPartial'"
+ },
+ {
+  "id": "d738",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'ExtensionUIContext'"
+ },
+ {
+  "id": "d739",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'gradeCheckpoint'"
+ },
+ {
+  "id": "d740",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'maxEntries'"
+ },
+ {
+  "id": "d741",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'JsonSupport'"
+ },
+ {
+  "id": "d742",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 2 'SearchIndexContract'"
+ },
+ {
+  "id": "d743",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'ProblemPassageHttp'"
+ },
+ {
+  "id": "d744",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 2 'HistorianFixtures'"
+ },
+ {
+  "id": "d745",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'CredentialEndpoint'"
+ },
+ {
+  "id": "d746",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'oauthClients'"
+ },
+ {
+  "id": "d747",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'ModelThinkingLevel'"
+ },
+ {
+  "id": "d748",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'MemoryCollector'"
+ },
+ {
+  "id": "d749",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'useFakeTimers'"
+ },
+ {
+  "id": "d750",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'storageFailure'"
+ },
+ {
+  "id": "d751",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 3 'CacheControl'"
+ },
+ {
+  "id": "d752",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'SupersessionPending'"
+ },
+ {
+  "id": "d753",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 1 'unsafeToFuture'"
+ },
+ {
+  "id": "d754",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'ExternalPasswordSecret'"
+ },
+ {
+  "id": "d755",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'hfTokenFile'"
+ },
+ {
+  "id": "d756",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'MaximumTextLength'"
+ },
+ {
+  "id": "d757",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'RateLimited'"
+ },
+ {
+  "id": "d758",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 2 'MaxQueryUnits'"
+ },
+ {
+  "id": "d759",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'CodegraphSession'"
+ },
+ {
+  "id": "d760",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'stripTerminalSequences'"
+ },
+ {
+  "id": "d761",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'cacheReadTokens'"
+ },
+ {
+  "id": "d762",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'maxRequestBodyBytes'"
+ },
+ {
+  "id": "d763",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'routeWebSocket'"
+ },
+ {
+  "id": "d764",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'searchDuckDuckGo'"
+ },
+ {
+  "id": "d765",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'sessionTtlSeconds'"
+ },
+ {
+  "id": "d766",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'documentsInOneRequest'"
+ },
+ {
+  "id": "d767",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 2 'rejectSymlinks'"
+ },
+ {
+  "id": "d768",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 2 'heartbeatInterval'"
+ },
+ {
+  "id": "d769",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 1 'includeTmuxWindow'"
+ },
+ {
+  "id": "d770",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'discoverNativeEngines'"
+ },
+ {
+  "id": "d771",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'EncoderIdentity'"
+ },
+ {
+  "id": "d772",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'maxRetries'"
+ },
+ {
+  "id": "d773",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'apiKeyFile'"
+ },
+ {
+  "id": "d774",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 2 'ResizeObserver'"
+ },
+ {
+  "id": "d775",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'maxAttempts' -g '*.ts'"
+ },
+ {
+  "id": "d776",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 2 'ExecCondition'"
+ },
+ {
+  "id": "d777",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -C 3 'splitBatches'"
+ },
+ {
+  "id": "d778",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -i 'bubblewrap' -g '*.nix'"
+ },
+ {
+  "id": "d779",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'mkEnableOption' nix/hm"
+ },
+ {
+  "id": "d780",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n -i 'deprecated' -g '*.md'"
+ },
+ {
+  "id": "d781",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'throw new Error\\(' nix/pkg/pi-extensions/ponygirls-inbox"
+ },
+ {
+  "id": "d782",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'registerTool\\(' nix/pkg/pi-extensions"
+ },
+ {
+  "id": "d783",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'registerCommand\\(' nix/pkg/pi-extensions"
+ },
+ {
+  "id": "d784",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'systemd\\.user\\.services' nix"
+ },
+ {
+  "id": "d785",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'CREATE TABLE' -g '*.sql' chronicle"
+ },
+ {
+  "id": "d786",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -n 'CREATE INDEX' -g '*.sql'"
+ },
+ {
+  "id": "d787",
+  "kind": "search",
+  "command": "rg --no-config --color never --no-heading --sort path -l 'ClickHouse' -g '*.scala'"
+ },
+ {
+  "id": "d788",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'blabber/web'"
+ },
+ {
+  "id": "d789",
+  "kind": "listing",
+  "command": "find 'docs/drafts/20261130-1730-clickhouse-storage-design/results' -type f | sort"
+ },
+ {
+  "id": "d790",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'shared/baboon-runtime' | xargs -0 wc -l"
+ },
+ {
+  "id": "d791",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'blabber/contract-suite/src'"
+ },
+ {
+  "id": "d792",
+  "kind": "listing",
+  "command": "find 'nix/pkg/pi-search-hub/src/tests' -type f | sort"
+ },
+ {
+  "id": "d793",
+  "kind": "listing",
+  "command": "ls -1R 'docs/drafts/20261130-1730-clickhouse-storage-design'"
+ },
+ {
+  "id": "d794",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'shared/model-http/src/test' | xargs -0 wc -l"
+ },
+ {
+  "id": "d795",
+  "kind": "listing",
+  "command": "find 'nix/pkg/tokemon' -maxdepth 2 | sort"
+ },
+ {
+  "id": "d796",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'nix/pkg/pi-extensions/ponygirls-subagents/src'"
+ },
+ {
+  "id": "d797",
+  "kind": "listing",
+  "command": "find 'manure/generated/scala/manure' -type f | sort"
+ },
+ {
+  "id": "d798",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'blabber/server/src/test/scala/blabber/application' | xargs -0 wc -l"
+ },
+ {
+  "id": "d799",
+  "kind": "listing",
+  "command": "find 'manure/web/dashboard' -maxdepth 2 | sort"
+ },
+ {
+  "id": "d800",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'blabber/server/src/main'"
+ },
+ {
+  "id": "d801",
+  "kind": "listing",
+  "command": "find 'blabber/server' -type f | sort"
+ },
+ {
+  "id": "d802",
+  "kind": "listing",
+  "command": "ls -1R 'haystack/server/src/test'"
+ },
+ {
+  "id": "d803",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'blabber/generated/scala' | xargs -0 wc -l"
+ },
+ {
+  "id": "d804",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'docs/drafts/20261205-0900-chronicle-embedding-space-change-spec/experiments'"
+ },
+ {
+  "id": "d805",
+  "kind": "listing",
+  "command": "find 'blabber/web/tests-browser' -type f | sort"
+ },
+ {
+  "id": "d806",
+  "kind": "listing",
+  "command": "ls -1R 'blabber/generated/typescript/blabber'"
+ },
+ {
+  "id": "d807",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'nix/pkg/pi-extensions/ponygirls-codex-goals/tests' | xargs -0 wc -l"
+ },
+ {
+  "id": "d808",
+  "kind": "listing",
+  "command": "find 'rites/generated/typescript/rites/api' -maxdepth 2 | sort"
+ },
+ {
+  "id": "d809",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'docs/drafts/20261205-0030-embedding-models/production-readings/out'"
+ },
+ {
+  "id": "d810",
+  "kind": "listing",
+  "command": "find 'manure/backend/src/main/scala' -type f | sort"
+ },
+ {
+  "id": "d811",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'shared/service-auth/src/test' | xargs -0 wc -l"
+ },
+ {
+  "id": "d812",
+  "kind": "listing",
+  "command": "find 'shared/service-auth/src/test/scala/ponygirls' -maxdepth 2 | sort"
+ },
+ {
+  "id": "d813",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'ontology/server/src/main/scala'"
+ },
+ {
+  "id": "d814",
+  "kind": "listing",
+  "command": "find 'shared/clickhouse-runtime' -type f | sort"
+ },
+ {
+  "id": "d815",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'shared/service-runtime/src/main/scala/ponygirls/runtime' | xargs -0 wc -l"
+ },
+ {
+  "id": "d816",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'shared/service-runtime/src'"
+ },
+ {
+  "id": "d817",
+  "kind": "listing",
+  "command": "find 'rites/generated/scala' -type f | sort"
+ },
+ {
+  "id": "d818",
+  "kind": "listing",
+  "command": "ls -1R 'scripts/cuckoo-record-pilot/results'"
+ },
+ {
+  "id": "d819",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'manure/backend/src' | xargs -0 wc -l"
+ },
+ {
+  "id": "d820",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'manure/backend/src/test/scala/manure'"
+ },
+ {
+  "id": "d821",
+  "kind": "listing",
+  "command": "find 'rites/server/src/main/scala/rites' -type f | sort"
+ },
+ {
+  "id": "d822",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'shared/retrieval-clickhouse' | xargs -0 wc -l"
+ },
+ {
+  "id": "d823",
+  "kind": "listing",
+  "command": "find 'nix/pkg/pi-extensions/ponygirls-chronicle' -maxdepth 2 | sort"
+ },
+ {
+  "id": "d824",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'nix/pkg/tokemon/tests'"
+ },
+ {
+  "id": "d825",
+  "kind": "listing",
+  "command": "find 'shared/service-auth/src/main' -type f | sort"
+ },
+ {
+  "id": "d826",
+  "kind": "listing",
+  "command": "ls -1R 'ontology/server/src'"
+ },
+ {
+  "id": "d827",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'blabber/server/src/test/scala/blabber/http' | xargs -0 wc -l"
+ },
+ {
+  "id": "d828",
+  "kind": "listing",
+  "command": "find 'manure/generated/typescript/manure' -maxdepth 2 | sort"
+ },
+ {
+  "id": "d829",
+  "kind": "listing",
+  "command": "git --no-pager ls-files 'ontology/generated/scala/ontology'"
+ },
+ {
+  "id": "d830",
+  "kind": "listing",
+  "command": "find 'chronicle/server/src/main/scala/chronicle' -type f | sort"
+ },
+ {
+  "id": "d831",
+  "kind": "listing",
+  "command": "ls -1R 'manure/generated/typescript'"
+ },
+ {
+  "id": "d832",
+  "kind": "listing",
+  "command": "git --no-pager ls-files -z 'scripts/tool-definition-pilot/results/gate-decide' | xargs -0 wc -l"
+ }
+]
