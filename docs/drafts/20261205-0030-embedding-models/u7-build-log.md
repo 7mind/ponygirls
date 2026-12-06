@@ -962,8 +962,8 @@ Author's task run `0dbe4ce0`, 2026-12-06, on `9ca534181` (S6's head with the cam
 specification's entries B9 to B11). The slice has two parts. **Part A** is `3f9f01ac4`: the renewal of the claim
 order and a start's fill file a job that embeds a published session again as bulk work, and the suites hold a third
 space and a return with jobs. **Part B** is `619f59bb0` and the commit of the fixtures' reset: a case of a
-PostgreSQL suite begins with the users of its own configuration alone. This section is committed after them. Runs:
-at the end of this section.
+PostgreSQL suite begins with the users of its own configuration alone (`0282b2f07`, which holds this section; the
+runs that followed it are added by the commit after). Runs: at the end of this section.
 
 ### What was built, and where
 
@@ -1196,15 +1196,15 @@ suite ran before it in the database.
 - **`moment`** (`EmbeddingSpaceJobContract`) is the short form of S6's `asked` for a sequence of spaces: the three
   counts and one semantic search of a reader.
 - **A fixture that declares a user** needs nothing more: the next case that resets removes it. A case that needs a
-  user beyond its configuration declares it itself; none was found that relied on a user of an earlier case in the
-  runs below (the whole backend: see the runs).
+  user beyond its configuration declares it itself; none was found that relied on a user of an earlier case (the
+  whole backend, the last of the runs).
 
 ### Open
 
 - U7.R26, the measurement (D16).
 - `test.sh clickhouse` and the README's leg tables: S8 (D5).
-- Whether a case of a suite that was not run here depended on a user that an earlier case declared: the whole
-  backend run, on the coordinator's second word, is the check (the runs).
+- The effect of the reset's statements on rows that no run made (above: tokens, groups, uploads, rebuild requests,
+  accounts and the rest of a user that the next configuration does not declare).
 
 ### Runs
 
@@ -1246,6 +1246,17 @@ removed; outputs in the author's scratch directory (`/tmp/em-u7-s7.qUj2TS`). The
   `StagedGenerationTest`, `WindowReuseTest`). psql after it: a, b, c; no row of `ponygirls_account_tokens`.
 - **The memory legs, with the reset's tree** (02:37 to 02:39): `chronicle/scripts/test-fast.sh`, 85 suites, 1,000
   cases, none failed (997 at S6's end, and the three new cases of the memory legs).
+- **The other suites of fixtures of their own that call the reset**, on `0282b2f07` (02:40 to 02:44), in one run
+  behind `ClaimOrderTest`: `ArchiveApplicationTest`, `ArchiveContentBoundaryTest`, `ArchiveHeadCandidateTest`,
+  `ArchiveIndexTest`, `ArchiveLiteralWitnessTest`, `ArchiveRelevanceTest`, `ArchiveSearchTest`, `BrowserWebSocketTest`,
+  `EpochReadDifferentialTest`, `EpochSchemaTest`, `GenerationLineageTest`, `IncrementalPublicationDifferentialTest`,
+  `IndexedSearchSnapshotTest`, `IndexedSearchTest`, `LiveMcpGraphTest`, `NulIngestionTest`, `OversizeGuardTest`,
+  `SearchWordsStorageTest`, `SemanticLegBudgetTest`, `StreamedPublicationDifferentialTest`, `StreamedSourceTest`,
+  `VersionedSearchTest`, and the nine suites of `ReadSourceFixture`: 32 suites, 224 cases, none failed or ignored.
+  With the run before it, every file that calls `unregistered` has had a suite run on the reset.
 - **The whole backend** (`chronicle/scripts/test.sh backend`): the one exception that the coordinator ruled for
-  this slice, since the reset is the fixture of every PostgreSQL suite; made once, on the coordinator's word, after
-  the commit of the reset. Its result is the last entry of this section.
+  this slice, since the reset is the fixture of every PostgreSQL suite; made once, on the coordinator's word, on
+  `0282b2f07`, 03:05:38 to 03:13:08 UTC, the 1-minute load 21 at its start and 56 at its end (68 on the way): PASS
+  in 450 s, 16 groups, 257 suites, 2,860 cases, none failed or ignored. No case was found that depended on a user
+  of an earlier case. Its log is `chronicle/target/test-runs/20261206T030538Z.tuT4kD/backend.log` in the worktree
+  (an ignored directory).
