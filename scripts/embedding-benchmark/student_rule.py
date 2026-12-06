@@ -820,7 +820,7 @@ def verdict_of(outcomes):
             "by": deciding, "beside": {role: outcome for role, (decides, outcome) in outcomes.items() if not decides}}
 
 
-def final_reading(setting, student_dir):
+def scoring(setting, student_dir):
     """The one scoring of a setting's two runs (final_prepare.FINAL for the final test). It reads the manifest and
     nothing else for what to score: every member is computed again (final_prepare.verified_manifest); each slice
     of each run must hold a ranking of exactly the manifest's lists; every model's vectors must say that they are of
@@ -913,6 +913,23 @@ def final_reading(setting, student_dir):
         raise SystemExit("refused: %s exists; a run is scored once" % result)
     store.write_json(result, out)
     return out
+
+
+def final_reading(setting, student_dir):
+    """scoring(), under an exclusive claim of the scoring (store.claim: <student-dir>/final/<the result's name>.claim),
+    made before anything the scoring reads is read: of two calls started together one scores and the other is
+    refused, whatever the record of a scoring that began says. The claim ends with the call, also when it refuses;
+    a claim that a killed process left is a refusal that names it. Returns the result."""
+    import final_prepare
+    directory = os.path.join(final_prepare.unit_dir(student_dir, setting), "final")
+    if not os.path.isdir(directory):
+        raise SystemExit("refused: %s is not there; nothing is scored without the manifest" % os.path.join(directory, "manifest.json"))
+    claim = os.path.join(directory, setting.result[:-len(".json")] + ".claim")
+    store.claim(claim, "the scoring of %s" % final_prepare.kind_of(setting))
+    try:
+        return scoring(setting, student_dir)
+    finally:
+        store.release(claim)
 
 
 def final(arguments):
