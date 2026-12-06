@@ -10,7 +10,7 @@ import { openVectorGraph, type GraphDependencies, type VectorGraph, type WorkBud
 import { MAX_PAGE_LIMIT, MIN_PAGE_LIMIT, storeOf, type Page, type Scope, type SearchIndex, type Store } from '../search-index.ts';
 import { VectorRefusal } from '../vectors/errors.ts';
 import { MIN_NEAREST, dropVectorSpace, openVectors, vectorSpaces, type ChunkRef, type ChunkVector, type VectorSpace, type Vectors } from '../vectors/vectors.ts';
-import { MAX_QUERY_UNITS, wordExpression } from '../word-tokens.ts';
+import { MAX_QUERY_UNITS, anyWordExpression } from '../word-tokens.ts';
 import { Adoptions } from './adoptions.ts';
 import { DocumentTexts, type TextSource } from './documents.ts';
 import { SemanticRefusal, type HoldReason, type SemanticRefusalReason } from './errors.ts';
@@ -516,12 +516,12 @@ class IndexSemanticSearch implements SemanticSearch {
     if (!Number.isSafeInteger(page.offset) || page.offset < FIRST_PAGE_OFFSET) refuse({ kind: 'offset-out-of-range', offset: page.offset });
     if (page.offset + page.limit > LEG_WINDOW) refuse({ kind: 'beyond-window', offset: page.offset, limit: page.limit, window: LEG_WINDOW });
     // The word leg says what it refuses of a query before the query is sent anywhere.
-    if (mode === 'hybrid') this.wordLeg(() => wordExpression(query));
+    if (mode === 'hybrid') this.wordLeg(() => anyWordExpression(query));
     const direction = await this.queryVector(bound, query, signal);
     return this.#store.reading(() => {
       // A step may have held this object while the query was out, and another object may have adopted.
       this.refuseHeld(bound);
-      const words = mode === 'hybrid' ? this.wordLeg(() => this.#index.words(query, scope, { limit: LEG_WINDOW, offset: FIRST_PAGE_OFFSET }).hits) : null;
+      const words = mode === 'hybrid' ? this.wordLeg(() => this.#index.anyWords(query, scope, { limit: LEG_WINDOW, offset: FIRST_PAGE_OFFSET }).hits) : null;
       const counts = bound.vectors.counts(scope);
       // Only vectors that the graph holds are ranked, also in a scope of few keys: the rest is counted.
       const nearest = bound.graph.nearestHeld(direction, LEG_WINDOW, scope);
