@@ -72,12 +72,10 @@ try {
   const probe = BLABBER.plan(BLABBER_CASES.find(each => each.name === 'its own default').query).call;
   await until('every message is embedded', async () => {
     const outcome = await session.call(probe.tool, probe.args);
-    if (process.env.RECALL_REAL_SHOW !== undefined) console.log(outcome.text);
     return !outcome.isError && !/not yet embedded/.test(outcome.text) ? true : null;
   });
 
   const cases = await recordCases(BLABBER, BLABBER_CASES, session);
-  if (process.env.RECALL_REAL_SHOW !== undefined) for (const each of cases) console.log(`== ${each.name}\n${each.outcome === null ? 'not called' : each.outcome.text}\n${each.reads.map(read => read === null ? 'no read' : read.outcome.text).join('\n--\n')}`);
   verifyBlabber(cases);
   writeFixture('blabber', executable, cases);
   console.log(await session.recall({ query: 'kestrel gateway', sources: ['blabber'], limit: 3 }));
