@@ -119,10 +119,11 @@ export function jointFixtures(corpus: Corpus, scratch: string, seed: number): Jo
 
 /** The filters alone and together: each of project, session, after and before with each other, over the files
  *  that a filter can get wrong. */
-export function jointFilters(files: readonly Fixture[]): Array<{ name: string; filter: Filter }> {
+export function jointFilters(files: readonly Fixture[]): Array<{ name: string; filter: Filter; narrowed?: boolean }> {
   const projects = [...new Set(files.map((file) => file.project))].sort();
   const all: Filter = { project: null, session: null, after: null, before: null };
   const day = (n: number) => at(FIRST_START + n * DAY);
+  const [first, second] = files.filter((file) => file.session === 'session-3').sort((a, b) => a.started - b.started).map((file) => file.project) as [string, string];
   return [
     { name: 'every project', filter: all },
     ...projects.map((project, at) => ({ name: `project ${at}`, filter: { ...all, project } })),
@@ -143,6 +144,20 @@ export function jointFilters(files: readonly Fixture[]): Array<{ name: string; f
     { name: 'before the fifth day', filter: { ...all, before: day(4) } },
     ...projects.map((project, at) => ({ name: `days three to nine of project ${at}`, filter: { ...all, project, after: day(2), before: day(9) } })),
     { name: 'a span that holds nothing', filter: { ...all, after: day(5), before: day(5) } },
+    // One bound in one project, without and with a session: each bound leaves fewer files than the filter without it.
+    ...projects.flatMap((project, at) => [
+      { name: `project ${at} from the fifth day`, filter: { ...all, project, after: day(4) }, narrowed: true },
+      { name: `project ${at} before the fifth day`, filter: { ...all, project, before: day(4) }, narrowed: true },
+    ]),
+    // session-3 is of one project and the fourth day (day(3)), and of another project and the twenty-first (day(20)).
+    { name: 'that session id in its first project from the day after its start', filter: { ...all, project: first, session: 'session-3', after: day(4) }, narrowed: true },
+    { name: 'that session id in its first project from its start', filter: { ...all, project: first, session: 'session-3', after: day(3) } },
+    { name: 'that session id in its first project before its start', filter: { ...all, project: first, session: 'session-3', before: day(3) }, narrowed: true },
+    { name: 'that session id in its first project before the day after', filter: { ...all, project: first, session: 'session-3', before: day(4) } },
+    { name: 'that session id in its second project from the day after its start', filter: { ...all, project: second, session: 'session-3', after: day(21) }, narrowed: true },
+    { name: 'that session id in its second project from its start', filter: { ...all, project: second, session: 'session-3', after: day(20) } },
+    { name: 'that session id in its second project before its start', filter: { ...all, project: second, session: 'session-3', before: day(20) }, narrowed: true },
+    { name: 'that session id in its second project before the day after', filter: { ...all, project: second, session: 'session-3', before: day(21) } },
     // A tenth of a millisecond after the start of session-4: the session started before it, and not after.
     { name: 'from a time finer than a millisecond', filter: { ...all, after: { ...day(4), beyond: '1' } } },
     { name: 'before a time finer than a millisecond', filter: { ...all, before: { ...day(4), beyond: '1' } } },
@@ -152,10 +167,13 @@ export function jointFilters(files: readonly Fixture[]): Array<{ name: string; f
 
 const wordsOf = (value: string): string[] => value.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word !== '');
 
+/** How far each body of a file is indexed, by the file's path: the scan reads the lines that end before it. */
+export type Prefixes = ReadonlyMap<string, { readonly conversation: number; readonly activity: number }>;
+
 /** Which session files a question must find, by reading the files as far as their lines are ended: those with a
  *  conversation part that holds what is asked, and those with none such and an indexed activity part that does.
  *  The files are told by their paths: a session id may be that of two. */
-export function scanned(files: readonly Fixture[], redaction: Redaction, setting: Setting, mode: 'words' | 'literal', query: string, filter: Filter): { conversation: string[]; activity: string[] } {
+export function scanned(files: readonly Fixture[], redaction: Redaction, setting: Setting, mode: 'words' | 'literal', query: string, filter: Filter, prefixes: Prefixes | null = null): { conversation: string[]; activity: string[] } {
   const asked = wordsOf(query);
   const holds = (value: string): boolean => mode === 'literal' ? value.includes(query) : asked.every((word) => wordsOf(value).includes(word));
   const conversation: string[] = [];
@@ -165,9 +183,9 @@ export function scanned(files: readonly Fixture[], redaction: Redaction, setting
     if (filter.session !== null && file.session !== filter.session) continue;
     if (filter.after !== null && compareInstants(at(file.started), filter.after) < 0) continue;
     if (filter.before !== null && compareInstants(at(file.started), filter.before) >= 0) continue;
-    const parts = countedParts(file.path, redaction, WHOLE_FILE);
-    if (parts.some((part) => isConversation(part.kind) && holds(part.text))) conversation.push(file.path);
-    else if (activityWanted(setting, file.origin) && parts.some((part) => !isConversation(part.kind) && holds(part.text))) activity.push(file.path);
+    const prefix = prefixes === null ? { conversation: WHOLE_FILE, activity: WHOLE_FILE } : prefixes.get(file.path) ?? { conversation: 0, activity: 0 };
+    if (countedParts(file.path, redaction, prefix.conversation).some((part) => isConversation(part.kind) && holds(part.text))) conversation.push(file.path);
+    else if (activityWanted(setting, file.origin) && countedParts(file.path, redaction, prefix.activity).some((part) => !isConversation(part.kind) && holds(part.text))) activity.push(file.path);
   }
   return { conversation: conversation.sort(), activity: activity.sort() };
 }
