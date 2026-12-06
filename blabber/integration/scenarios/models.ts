@@ -22,12 +22,14 @@
  *   meaning. A round that has not ended before the minute's boundary fails the scenario, with that as its message
  *   and the host's load: there is no second round;
  * - **the witness is the point of exactly that minute.** A server writes a minute at the boundary that ends it, so
- *   the point is not recorded while the round runs. Once the page lists it, its calls of the queries' client are
- *   exactly the round's one search more than the reading before the round, and its calls of the documents' client at
- *   least alice's three messages more (a server just started may embed other messages of the run in that minute);
- *   it has a median latency, the Latency chart draws the hour's points, the tile of the calls counts at least the
- *   minute's, and the index line counts in messages, its four figures add up and at least alice's messages are
- *   embedded with the model;
+ *   the server the scenario started has not recorded the point while the round runs; a server of an earlier scenario
+ *   of a whole run may have written its part of that minute when it stopped ("Why the reading before", below). Once
+ *   the page lists the point, its calls of the queries' client are exactly the round's one search more than the
+ *   reading before the round, and its calls of the documents' client at least alice's three messages more (a server
+ *   just started may embed other messages of the run in that minute), and its row has a median latency. Beside
+ *   that row the scenario reads that the Latency chart draws points of the hour (it does not tell which drawn
+ *   point is that minute's), that the tile of the calls counts at least the minute's, and that the index line
+ *   counts in messages, its four figures add up and at least alice's messages are embedded with the model;
  * - nothing in the view is styled inline (the page's content security policy, as the server sends it through the
  *   proxy: a violation is a console error, which fails a scenario).
  *
@@ -81,17 +83,27 @@ const ROUND_ALLOWANCE_MS = 8_000;
 const POLL_MS = 2_000;
 /** The server loop's own wait for its probe of the index, which precedes its write (`ModelReadingsWriter.ProbeDeadline`). */
 const PROBE_DEADLINE_MS = 5_000;
-/** What the loop is allowed beside its probe: to wake at the boundary and to write the minute, one unit of work. */
+/** What the scenario allows the loop beside its probe: to wake at the boundary and to write the minute. The server
+ * gives no bound for it: a pass writes what waits before it writes the minute, and the loop's first cycle runs its
+ * upkeep before it reads the clock for its first sleep. */
 const WRITE_ALLOWANCE_MS = 3_000;
-/** What one reading of the page is allowed: the view left and opened, the hour chosen, the rows read (0.3 to 0.4 s in
- * the same runs). */
+/** What the scenario allows one reading of the page: the view left and opened, the hour chosen, the rows read (0.3 to
+ * 0.4 s in the same runs). No bound of the server's or of the page's. */
 const READING_ALLOWANCE_MS = 2_500;
 /**
  * The one bound of the scenario's check, in real time: it begins when the server is ready and the page is open, and
  * ends with the last check. Setup is before it and keeps its own bounds (the environment's for the switch of `serve`
  * and its ready line, the page's for its opening, the scenario's limit in `scenarios/index.ts` around all). A server
- * has no clock to move, so the scenario waits for one minute boundary of the server; `BUDGET` is what that takes at
- * the most on a correct server, term by term, and is below the bound. It is no product deadline.
+ * has no clock to move, so the scenario waits for one minute boundary of the server. `BUDGET` is what the scenario
+ * allows each part of that, term by term, and their sum is below the bound. The terms are allowances, not a
+ * server's guarantees: only the minute, the round's allowance (kept by construction) and the loop's own deadline
+ * for its probe are fixed; the loop's wake and write and a reading of the page are the scenario's own figures, set
+ * above what was measured (from the boundary to a reading that listed the point: 0.4 to 2.4 s in four runs of
+ * 2026-12-06 at loads of 15 to 26, where the terms allow 15 s). A part that takes longer than its allowance on a
+ * loaded host makes the scenario fail at the bound, or on the count where the loop's pass at a boundary is so late
+ * that calls of the round fall to another minute (after the wait the round begins at a minute's start, which is when
+ * the loop takes the minute before). Both are failures by the host's load and say nothing of the view. It is no
+ * product deadline.
  *
  * What it bounds: every wait of the page, which is given what is left of it; every read of the page and every request
  * of the scenario, which is raced against what is left of it; the wait for the minute's start; and a point that shows
@@ -99,7 +111,7 @@ const READING_ALLOWANCE_MS = 2_500;
  * readings before: it reads nothing more. What is lost to it goes on until the driver closes the scenario's profile.
  */
 const RECORDED_POINT_MS = 90_000;
-/** The bound's arithmetic: the most each part takes, in the order they follow one another. */
+/** The bound's arithmetic: what the scenario allows each part, in the order they follow one another. */
 const BUDGET = {
   /** The entry in the user menu and the card of the model: one reading of the page. */
   entryAndCard: READING_ALLOWANCE_MS,
@@ -260,11 +272,14 @@ async function run(world: World, journal: Journal): Promise<void> {
   journal.check("the card of the declared model, in use, declared in configuration");
 
   // The round lies within one minute by construction: with less than its allowance left, it begins with the next.
-  const left = MINUTE_MS - Date.now() % MINUTE_MS;
+  // One reading of the clock gives both whether to wait and until when: with a second reading for the start, a
+  // boundary between the two would make it the start of the minute after the next, and the wait a minute long.
+  const clock = Date.now();
+  const left = MINUTE_MS - clock % MINUTE_MS;
+  const start = clock + left;
   const waitedForMinute = left < ROUND_ALLOWANCE_MS;
   if (waitedForMinute) {
     step(`${seconds(left)} s are left of the minute, fewer than a round is allowed (${ROUND_ALLOWANCE_MS / 1000} s): the wait for the next minute's start`);
-    const start = (minuteOf(Date.now()) + 1) * MINUTE_MS;
     // A timer may fire a moment early: the clock decides.
     while (Date.now() < start) await pause(start - Date.now());
   }
@@ -290,7 +305,7 @@ async function run(world: World, journal: Journal): Promise<void> {
   const beganAt = seconds(begun % MINUTE_MS);
   // No second round: one that a boundary cut cannot say which minute its calls are in.
   if (ended >= boundary) assert.fail(`the round did not end within the minute it began in: it began at second ${beganAt} of the minute${waitedForMinute ? ", after the wait for the minute's start," : ""} and ended ` +
-    `${seconds(ended - boundary)} s after the boundary, having taken ${seconds(ended - begun)} s where ${ROUND_ALLOWANCE_MS / 1000} s are allowed; the host's 1-minute load is ${loadAverage()}: a failure by the host's load, nothing of the view was checked`);
+    `${seconds(ended - boundary)} s after the boundary, having taken ${seconds(ended - begun)} s where ${ROUND_ALLOWANCE_MS / 1000} s are allowed; the host's 1-minute load is ${loadAverage()}: a failure by the host's load; the minute's point was not checked`);
   const minute = minuteLabel(begun);
   journal.check(`the round began at second ${beganAt} of its minute${waitedForMinute ? " (after the wait for the minute's start)" : ""} and took ${seconds(ended - begun)} s, ${seconds(boundary - ended)} s before the boundary; ` +
     `before it the page listed for the minute ${listed(before)}`);
@@ -325,7 +340,7 @@ async function run(world: World, journal: Journal): Promise<void> {
   // plot holds the line of an empty hour or a series: a point alone is a marker, which has no box to be seen by.
   await bounded((timeout) => latency.locator('svg.chart .chart-empty, svg.chart [class^="marker-"], svg.chart path.series-line').first().waitFor({ state: "attached", timeout }));
   assert.deepEqual([await bounded(() => latency.locator("svg.chart .chart-empty").count()), await bounded(() => latency.locator('svg.chart [class^="marker-"], svg.chart path.series-line').count()) > 0], [0, true],
-    "the Latency chart draws the hour's points");
+    "the Latency chart draws points of the hour");
   const tile = outlet(page).locator(".models-tiles > .tile").filter({ has: page.locator(".tile-label", { hasText: /^Calls$/ }) }).locator(".tile-value");
   assert.ok(count(await bounded((timeout) => tile.innerText({ timeout }))) >= last.Documents + last.Queries, "the tile of the calls counts at least the minute's");
   const read = await figures(page, bounded);
@@ -338,7 +353,7 @@ async function run(world: World, journal: Journal): Promise<void> {
   const whole = Date.now() - began;
   world.report(`the round began at second ${beganAt} of its minute (${waitedForMinute ? `after a wait of ${seconds(left)} s for the minute's start` : "no wait for the minute's start"}) and took ${seconds(ended - begun)} s; ` +
     `its point was listed ${seconds(waited)} s after the round; the last check ${seconds(whole)} s into the bound of ${RECORDED_POINT_MS / 1000} s`);
-  journal.check(`the index line reads ${embedded} embedded, ${waiting} waiting, ${failed} failed of ${sources} messages; the minute has a median latency and is drawn; nothing is styled inline; ${seconds(whole)} s of the bound's ${RECORDED_POINT_MS / 1000}`);
+  journal.check(`the index line reads ${embedded} embedded, ${waiting} waiting, ${failed} failed of ${sources} messages; the minute's row has a median latency; the Latency chart draws points of the hour; nothing is styled inline; ${seconds(whole)} s of the bound's ${RECORDED_POINT_MS / 1000}`);
 
   journal.step("serve switched back to the rendered unit");
   await world.env.switchServer(world.env.rendered);
@@ -346,5 +361,5 @@ async function run(world: World, journal: Journal): Promise<void> {
 
 export const modelsScenario: Scenario = {
   name: "models-view", part: "C", run,
-  criterion: "The dashboard's Models view against the real server with the scripted embedding endpoint, through the proxy. Setup (the server switched and ready; without a page the view's resource refuses nobody as unauthorized and a bearer token as forbidden; alice's tab open), then under one bound of 90 s of real time to the last check: the user menu offers Models; the view shows the card of the declared model; one round (the view's reading of the current minute, alice's three messages, their embedding, her one search by meaning) lies wholly within one minute of the clock, begun at the next minute's start where fewer seconds than a round is allowed are left, and fails the scenario if it does not; after the boundary the view lists the point of exactly that minute with exactly one call of the queries' client more than before the round and at least three of the documents', with a latency, drawn in the Latency chart; the index line counts in messages, its figures add up and at least alice's messages are embedded; nothing in the view is styled inline.",
+  criterion: "The dashboard's Models view against the real server with the scripted embedding endpoint, through the proxy. Setup (the server switched and ready; without a page the view's resource refuses nobody as unauthorized and a bearer token as forbidden; alice's tab open), then under one bound of 90 s of real time to the last check: the user menu offers Models; the view shows the card of the declared model; one round (the view's reading of the current minute, alice's three messages, their embedding, her one search by meaning) lies wholly within one minute of the clock, begun at the next minute's start where fewer seconds than a round is allowed are left, and fails the scenario if it does not; after the boundary the view lists the point of exactly that minute (its row in the Latency chart's data) with exactly one call of the queries' client more than before the round, at least three of the documents', and a median latency; the Latency chart draws points of the hour; the index line counts in messages, its figures add up and at least alice's messages are embedded; nothing in the view is styled inline.",
 };

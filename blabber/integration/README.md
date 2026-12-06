@@ -501,18 +501,27 @@ Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`, `models.ts`):
   server left of it), opens the view once more, and requires of that row: of the queries' client exactly one call
   more than before the round (only a search by meaning calls that client, and only the round searches on the server
   the scenario started), of the documents' client at least three more (a server just started may embed other
-  messages of a run in that minute), and for all calls a median latency. The Latency chart draws the hour's points,
-  the tile of the calls counts at least the minute's, the index line has its four figures in messages, they add up
-  (embedded, waiting and failed are what the index is to hold) and at least alice's messages are embedded (the index
-  holds every indexed message of a run, so the scenario states no total), and no element of the view carries a
+  messages of a run in that minute), and for all calls a median latency. Beside that row it reads that the Latency
+  chart draws points of the hour (it does not tell which drawn point is that minute's), that the tile of the calls
+  counts at least the minute's, that the index line has its four figures in messages, which add up (embedded,
+  waiting and failed are what the index is to hold), that at least alice's messages are embedded (the index holds
+  every indexed message of a run, so the scenario states no total), and that no element of the view carries a
   `style` attribute; a violation of the page's content security policy would be a console error, which fails any
-  scenario. **What the bound covers and why a correct server meets it**: each wait of the page is given what is
-  left of it, each read of the page and each request is raced against what is left of it, and its failure names the
-  step and what the page listed at the readings before (it reads nothing more). Its terms, as the scenario states
-  and adds them (`BUDGET`): the entry and the card, a reading of 2.5 s; the wait for the minute's start, below 8 s;
-  from the round's start to the boundary, 60 s; the loop's probe of the index, 5 s (its own deadline), and its wake
-  and write, 3 s; until a reading shows the point, 7 s (a reading under way, the pause of 2 s, the next reading);
-  the last reading, 2.5 s: 88 s. No product deadline, and no bound of the driver's was changed for it. The scenario
+  scenario. **What the bound covers, and what it allows**: each wait of the page is given what is left of it, each
+  read of the page and each request is raced against what is left of it, and its failure names the step and what
+  the page listed at the readings before (it reads nothing more). The scenario states what it allows each part and
+  adds it (`BUDGET`): the entry and the card, a reading of 2.5 s; the wait for the minute's start, below 8 s; from
+  the round's start to the boundary, 60 s; the loop's probe of the index, 5 s (its own deadline), and its wake and
+  write, 3 s; until a reading shows the point, 7 s (a reading under way, the pause of 2 s, the next reading); the
+  last reading, 2.5 s: 88 s. These are allowances, not a server's guarantees: only the minute, the wait (below a
+  round's allowance by construction) and the probe's deadline are fixed; the 3 s and the 2.5 s are the scenario's
+  own figures, above what was measured (a reading 0.3 to 0.4 s; from the boundary to a reading that listed the
+  point 0.4 to 2.4 s in four runs of 2026-12-06 at loads of 15 to 26), and the server gives no bound for either (a
+  pass of its loop writes what waits before the minute, and its first cycle runs its upkeep before its first
+  sleep). A part that takes longer than its allowance on a loaded host makes the scenario fail at the bound, or on
+  the count where the loop's pass at a boundary is so late that calls of the round fall to another minute; both are
+  failures by the host's load and say nothing of the view. No product deadline, and no bound of the driver's was
+  changed for it. The scenario
   reports the second of the minute its round began at, whether it waited for the minute's start, and how far into
   the bound its last check came. Lines and failures name counts only. Not shown here: which reading of the index
   the line is when the loop's probe failed at that boundary (the line is then an earlier reading of the run, or
