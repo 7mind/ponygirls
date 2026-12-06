@@ -7,7 +7,7 @@ import java.nio.file.{Files,Path}
 import java.sql.{Connection,DriverManager}
 import scala.util.Using
 import scala.jdk.CollectionConverters.*
-import manure.plugins.RuntimeTransactions
+import manure.plugins.{RuntimeTransactions,UnleasedTransactions}
 import manure.storage.*
 import ponygirls.runtime.{JdbcDatabase,JdbcConfig}
 import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,IndexProbe,ManifestLedger,ManifestSource,ModelReadingsStore,RetrievalProfile}
@@ -251,7 +251,7 @@ object BackendFixture:
   private final class PostgresBackend(database: JdbcDatabase,transactions: JdbcTransactions,lease: RootLease) extends StoreBackend:
     def stores(config: Config): Stores =
       val search = postgresSearch(config)
-      Stores.counted(Stores(new PostgresMetadata(transactions,lease,search),new PostgresSearchStore(transactions,lease,search)))
+      Stores.counted(Stores(new PostgresMetadata(transactions,lease,search),new PostgresSearchStore(transactions,lease,search,new UnleasedTransactions(database))))
     def bootstrap(config: Config): IO[Unit] = transactions.transaction(c => postgresSearch(config).initialize(c))
     def binding(config: Config): RootBindingStore = new PostgresRootBinding(database,transactions,postgresSearch(config))
   private final class MemoryBackend(lease: RootLease,choices: MemoryChoices) extends StoreBackend:
@@ -298,7 +298,7 @@ object BackendFixture:
       database <- JdbcDatabase.resource(config.database)
       transactions = new RuntimeTransactions(database,files.lease)
       index = unopenedSearch(config)
-      stores = around(StartStores(new PostgresMetadata(transactions,files.lease,index),new PostgresSearchStore(transactions,files.lease,index),
+      stores = around(StartStores(new PostgresMetadata(transactions,files.lease,index),new PostgresSearchStore(transactions,files.lease,index,new UnleasedTransactions(database)),
         new PostgresRootBinding(database,transactions,index)))
       gate <- Resource.eval(Semaphore[IO](1L))
       auth = new Auth(config.users,config.accounts)

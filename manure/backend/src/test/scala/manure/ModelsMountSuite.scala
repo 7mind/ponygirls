@@ -6,15 +6,16 @@ import cats.syntax.all.*
 import io.circe.Json
 import java.nio.file.Files
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.{AtomicInteger,AtomicReference}
 import manure.{api => wire}
 import manure.plugins.RuntimeServices
 import munit.FunSuite
-import org.http4s.{Header,Method,Request,Response,Uri}
+import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.typelevel.ci.CIString
 import ponygirls.auth.{CredentialGate,FastPasswordHasher}
 import ponygirls.retrieval.*
-import ponygirls.runtime.RuntimeFailure
+import ponygirls.runtime.{JdbcDatabase,RuntimeFailure}
 import scala.concurrent.duration.*
 
 /** The Models view of a server from its embedding client to its answers, on PostgreSQL, the one store of Manure:
@@ -131,6 +132,14 @@ final class ModelsMountPostgresSuite extends FunSuite:
       assertEquals(response.status.code,200,text)
       CurrentWire.parse(text)
     })
+    /** The view's own answer, without the routes' admission: what the plane reads of the store and answers. A
+      * request's admission reads its account, and that is a unit of work under the payload root's lease. */
+    def view(target: String): IO[Json] = unadmitted.routes(Request[IO](Method.GET,Uri.unsafeFromString(target))).flatMap(response => response.as[String].map { text =>
+      assertEquals(response.status.code,200,text)
+      CurrentWire.parse(text)
+    })
+    private lazy val unadmitted = models.plane(ModelsPlaneSettings(_ => IO.unit,(status,body) => Response[IO](status).withEntity(body.noSpaces),
+      code => Response[IO](Status.InternalServerError).withEntity(code),_ => IO.unit))
     /** The rows of the minutes' table. */
     def minutes: IO[Long] = services.database.transaction(c => Jdbc.rows(c,s"SELECT count(*) FROM $MinutesTable")(_.getLong(1)).head)
 
@@ -164,6 +173,20 @@ final class ModelsMountPostgresSuite extends FunSuite:
   private def eventually(what: String)(holds: IO[Boolean]): IO[Unit] =
     def poll: IO[Unit] = holds.flatMap(reached => if reached then IO.unit else IO.sleep(10.millis) *> poll)
     poll.timeoutTo(60.seconds,IO.raiseError(new AssertionError(s"not reached: $what")))
+  /** `work`, begun and awaited as long as [[eventually]] waits. Work that waits where it cannot be cancelled (a unit
+    * of the store behind a lock) is left at that bound and ends when what it waits for does: the case goes on to
+    * release that, and fails. */
+  private def reached[A](what: String)(work: IO[A]): IO[A] =
+    work.start.flatMap(_.joinWithNever.timeoutTo(60.seconds,IO.raiseError(new AssertionError(s"not reached: $what"))))
+  /** `body` with a latch that `held` is given held until `body` has ended, whatever its outcome: then the holder
+    * is let go and has ended before the outcome is the case's. */
+  private def holding(held: CountDownLatch => IO[Unit])(body: IO[Unit]): IO[Unit] = for
+    release <- IO(new CountDownLatch(1))
+    holder <- held(release).start
+    outcome <- body.attempt
+    _ <- IO(release.countDown()) *> holder.join
+    _ <- IO.fromEither(outcome)
+  yield ()
   private def member(json: Json,path: String*): Json = path.foldLeft(json)((at,name) => at.hcursor.downField(name).focus.getOrElse(fail(s"the answer has no ${path.mkString(".")}: ${json.noSpaces}")))
   /** How many minutes of each of the sixty points of the hour a process recorded. */
   private def covered(history: Json): List[Int] = member(history,"covered").as[List[Int]].fold(throw _,identity)
@@ -341,6 +364,53 @@ final class ModelsMountPostgresSuite extends FunSuite:
       unanswered <- started.signedIn(Summary).flatMap(refusal)
       _ <- IO(assertEquals((unanswered,started.reads.get > 0),((401,wire.ErrorCode.Unauthorized,NoStore,false),true)))
     yield () }
+  }}
+
+  test("while a unit of work of the process holds the payload root's lease, the view's reads of the readings and of the ledger are answered, and the loop's probe of the index and its write of the minute that ended are made: no unit of the view takes the lease") { world { world =>
+    world.service.serve(First) *> serving(world,world.reported).use { server => for
+      _ <- server.upload("harbour")
+      worked <- server.once
+      _ <- IO(assertEquals(worked,true))
+      _ <- waiting(world.time)
+      entered <- IO(new CountDownLatch(1))
+      // A unit of work of the process, as a request or the worker runs one: its body is inside the lease until let go.
+      _ <- holding(release => server.services.database.transaction { _ => entered.countDown(); release.await() }) { for
+        _ <- reached("a body inside the root's lease")(IO.interruptible(entered.await()))
+        before <- reached("the view's reads while the root's lease is held")((server.view(Summary),server.view(Hour)).tupled)
+        _ <- IO(assertEquals((index(before._1),covered(before._2).sum),(None,0),"nothing is written before the boundary"))
+        _ <- world.time.advance(Boundary)
+        _ <- eventually("the loop's write of the minute that ended, while the root's lease is held")(server.view(Hour).map(covered(_)(LastWritten) == 1))
+        summary <- server.view(Summary)
+        // The index's reading is the probe's: the loop asked the index at the boundary, the lease held.
+        _ <- IO(assertEquals(index(summary),Some((Minute.toString,1L,1L,0L,0L)),"the probe's reading, made while the root's lease is held"))
+      yield () }
+    yield () }
+  }}
+
+  test("while the loop's write of a minute waits for another transaction's lock on the minutes' table, a signed-in user's account read, a unit of work that takes the payload root's lease, is answered; the write is still waiting then, and is made once the lock is gone") { world { world =>
+    world.service.serve(First) *> (serving(world,world.reported),JdbcDatabase.resource(world.config.database)).tupled.use { (server,beside) =>
+      /** How many transactions wait for a lock on the minutes' table. */
+      val waiters = beside.transaction(c => Jdbc.rows(c,s"SELECT count(*) FROM pg_locks l JOIN pg_class r ON r.oid=l.relation WHERE r.relname='$MinutesTable' AND NOT l.granted")(_.getLong(1)).head)
+      for
+        _ <- server.upload("harbour")
+        worked <- server.once
+        _ <- IO(assertEquals(worked,true))
+        _ <- waiting(world.time)
+        locked <- IO(new CountDownLatch(1))
+        _ <- holding(release => beside.transaction { c => Jdbc.exec(c,s"LOCK TABLE $MinutesTable IN ACCESS EXCLUSIVE MODE"); locked.countDown(); release.await() }) { for
+          _ <- reached("another transaction's lock on the minutes' table")(IO.interruptible(locked.await()))
+          _ <- world.time.advance(Boundary)
+          _ <- eventually("the loop's write waits for the lock")(waiters.map(_ == 1L))
+          account <- reached("the account read while the loop's write waits")(server.signedIn("/api/account/v1"))
+          still <- waiters
+          _ <- IO {
+            assertEquals(account.status.code,200)
+            assertEquals(still,1L,"the loop's write is still waiting for the lock when the account read is answered")
+          }
+        yield () }
+        _ <- eventually("the write of the minute that ended, once the lock is gone")(server.answer(Hour).map(covered(_)(LastWritten) == 1))
+      yield ()
+    }
   }}
 
   test("while the embedding service reports another manifest the summary says that the binding holds, with the reported manifest beside the bound one, and a query refused by the hold is a failed call under model-identity in the minute's history") { world { world =>
