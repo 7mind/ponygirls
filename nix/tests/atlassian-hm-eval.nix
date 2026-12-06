@@ -57,8 +57,8 @@ assert !(disabled.programs.mcp.servers ? atlassian);
 assert wrapper disabled == null;
 assert hook disabled == null;
 assert linux.programs.mcp.servers.sentinel.headers.Authorization == "unchanged";
-assert builtins.elem "/run/secrets/atlassian" linux.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
-assert builtins.elem "/run/secrets/atlassian" darwin.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
+assert lib.all (cfg: lib.any (mount: mount.path == "/run/secrets/atlassian" && mount.access == "ro")
+  cfg.smind.hm.dev.llm.yolo.mounts) [ linux darwin ];
 assert hook linux != null && hook darwin != null;
 assert ownContext != [ ] && lib.all (text: lib.hasInfix text linux.smind.hm.dev.llm.merged.memoryText) ownContext;
 pkgs.runCommandLocal "atlassian-hm-eval-test" {

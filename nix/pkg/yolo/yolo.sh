@@ -14,10 +14,8 @@
 #   YOLO_MANAGED_CONFIG_HOME - home-like source of managed assets for named profiles only
 #   YOLO_PODMAN_SOCKET_PATH - rootless podman socket path (enables container forwarding)
 #   YOLO_PODMAN_SOCKET_URI  - rootless podman socket URI
-#   YOLO_EXTRA_RO_PATHS      - newline-separated list of host paths to ro-bind (missing paths are skipped)
-#   YOLO_EXTRA_RW_PATHS      - newline-separated list of host paths to rw-bind (missing paths are skipped)
-#   YOLO_EXTRA_DEV_PATHS     - newline-separated `path<TAB>tags-csv` records of host devices to --dev-bind
-#                              (e.g. GPU render nodes); a record is dropped if any tag is in --disable
+#   YOLO_MOUNTS_JSON        - configured filesystem grants with optional agent instructions
+#   YOLO_MOUNT_HELPERS      - shared library for selecting and describing configured grants
 #   YOLO_SECRET_VARS         - newline-separated NAME=/path/to/secret list (smind.hm.dev.llm.yolo.
 #                              secretSessionVariables); each readable file's content is composed into
 #                              one 0600 file, bound once, and sourced inside the sandbox (never via argv)
@@ -131,8 +129,7 @@ CPU_LIMIT_SPEC=""
 TRACE=0
 [[ "${YOLO_TRACE:-}" == "1" ]] && TRACE=1
 # Feature suppression: --disable=TAG (repeatable, comma-separated) drops every
-# device bind (extraDevicePaths), prompt fragment (promptExtensions) and host
-# pre-start hook (hooks.pre-start.host) carrying TAG. Audio is tagged "audio"
+# configured mount, prompt fragment, and hook carrying TAG. Audio is tagged "audio"
 # (on by default → `--disable=audio` mutes it); the codegraph index bootstrap is
 # tagged "codegraph" (`--disable=codegraph` skips it).
 # shellcheck disable=SC2034
@@ -142,7 +139,7 @@ ENABLE_TAGS=()
 source "$YOLO_CUSTOM_PROMPT"
 ENV_ARGS=()
 # Ad-hoc bind paths given on the CLI (`--ro PATH` / `--rw PATH`, repeatable).
-# Unlike the Nix-configured YOLO_EXTRA_{RO,RW}_PATHS these are per-invocation;
+# Unlike configured mounts, these are per-invocation;
 # both funnel through the same llm-sandbox `--ro`/`--rw` handling, which binds
 # each path at its own location (src == dst) and silently skips it if missing.
 # They are appended last — after every built-in bind (BASE_ARGS + the
@@ -194,8 +191,8 @@ Flags (must precede the subcommand):
                          every claude using PROFILE's credentials runs under
                          yolo. For pi this is its whole auth.json (every
                          provider).
-      --disable=TAG      Drop every device bind, prompt fragment and pre-start
-                         hook carrying TAG (repeatable, comma-separated).
+      --disable=TAG      Drop configured mounts, prompt fragments and pre-start
+                         hooks carrying TAG (repeatable, comma-separated).
                          Known tags: audio, codegraph, cpu-limit, display,
                          dyngpu, gpu, mem-limit, vm.
       --enable=TAG       Turn on a feature that is off by default (repeatable,
@@ -391,15 +388,6 @@ is_disabled() {
   local _t
   for _t in "${DISABLE_TAGS[@]}"; do
     [[ "$_t" == "$1" ]] && return 0
-  done
-  return 1
-}
-
-# True if ANY of the given tags is in the --disable set.
-any_disabled() {
-  local _t
-  for _t in "$@"; do
-    [[ -n "$_t" ]] && is_disabled "$_t" && return 0
   done
   return 1
 }
@@ -920,6 +908,7 @@ if [[ -n "${YOLO_SECRET_VARS:-}" || ${#TOKEN_NAMES[@]} -gt 0 ]]; then
   trap 'exit 129' HUP
 fi
 
+ANNOUNCE_MOUNTS=0
 if [[ $COWBOY_RIDE -eq 1 ]]; then
   echo 'warning: yolo --cowboy-ride provides no security isolation; host files and credentials are accessible.' >&2
   BASE_ARGS=(--cowboy-ride)
@@ -1116,40 +1105,29 @@ if tag_active dyngpu off; then
   DYNGPU_ARGS+=(--ro /sys)
 fi
 
-# Static device passthrough is configured via Nix from
-# smind.hm.dev.llm.yolo.extraDevicePaths -> YOLO_EXTRA_DEV_PATHS, one
-# `path<TAB>tags-csv` record per line. Each path is bind-mounted with device
-# access (bwrap --dev-bind); a directory exposes every device node under it.
-# These records are active by default and independent of `dyngpu`; consumers
-# commonly tag GPU paths with `gpu` plus a vendor tag and supply related
-# `/run/opengl-driver`, `/sys`, and prompt entries through the corresponding
-# Home Manager options. A record is dropped if any of its tags is disabled.
-# The llm-sandbox layer skips paths absent on this host.
-DEV_ARGS=()
-if [[ -n "${YOLO_EXTRA_DEV_PATHS:-}" ]]; then
-  while IFS=$'\t' read -r _dpath _dtags; do
-    [[ -z "$_dpath" ]] && continue
-    IFS=',' read -ra _dtagv <<< "$_dtags"
-    any_disabled "${_dtagv[@]}" && continue
-    DEV_ARGS+=(--dev-bind "$_dpath,$_dpath")
-  done <<< "$YOLO_EXTRA_DEV_PATHS"
-fi
-
-# Per-host extra bind paths (configured via Nix). The underlying llm-sandbox
-# wrapper already filters non-existent paths, so a host that doesn't have
-# the path simply contributes nothing. Appended after every built-in bind
-# (BASE_ARGS + the profile-specific EXTRA_ARGS) but before the ad-hoc CLI
-# binds, so a declarative extra overrides a built-in and the CLI overrides both.
-EXTRA_PATH_ARGS=()
-if [[ -n "${YOLO_EXTRA_RO_PATHS:-}" ]]; then
-  while IFS= read -r _p; do
-    [[ -n "$_p" ]] && EXTRA_PATH_ARGS+=(--ro "$_p")
-  done <<< "$YOLO_EXTRA_RO_PATHS"
-fi
-if [[ -n "${YOLO_EXTRA_RW_PATHS:-}" ]]; then
-  while IFS= read -r _p; do
-    [[ -n "$_p" ]] && EXTRA_PATH_ARGS+=(--rw "$_p")
-  done <<< "$YOLO_EXTRA_RW_PATHS"
+# Keep device passthrough at its existing mount phase. Ordinary grants come
+# after profile binds but before CLI overlays. llm-sandbox selects the notes
+# from the final binds, after host hooks can provision missing sources.
+DEV_ARGS=() EXTRA_PATH_ARGS=()
+if [[ -n "${YOLO_MOUNTS_JSON:-}" && "$YOLO_MOUNTS_JSON" != '[]' ]]; then
+  # shellcheck source=/dev/null
+  source "${YOLO_MOUNT_HELPERS:?must be set for configured mounts}"
+  load_mounts || usage_error 'invalid configured mounts'
+  for _i in "${!MOUNT_PATHS[@]}"; do
+    _path="${MOUNT_PATHS[_i]}"
+    _access="${MOUNT_ACCESS[_i]}"
+    _note="${MOUNT_INSTRUCTIONS[_i]}"
+    _mount_note=()
+    if [[ -n "$_note" && ( "$SUBCMD" == pi || "$SUBCMD" == claude ) ]]; then
+      ANNOUNCE_MOUNTS=1
+      _mount_note=(--mount-note "$_note")
+    fi
+    case "$_access" in
+      device) DEV_ARGS+=(--dev-bind "$_path,$_path" "${_mount_note[@]}") ;;
+      ro) EXTRA_PATH_ARGS+=(--mount-ro "$_path" "${_mount_note[@]}") ;;
+      rw) EXTRA_PATH_ARGS+=(--rw "$_path" "${_mount_note[@]}") ;;
+    esac
+  done
 fi
 
 # Secret session variables (configured via Nix from
@@ -1189,7 +1167,7 @@ case "$SUBCMD" in
   cmd) SELECTED_SANDBOX_HOOKS_JSON="${YOLO_CMD_HOOKS_JSON:-}" ;;
 esac
 if [[ -n "$SELECTED_SANDBOX_HOOKS_JSON" ]]; then
-  _hdis="$("$YOLO_JQ" -nc '$ARGS.positional' --args "${DISABLE_TAGS[@]}")"
+  _hdis="$(disabled_tags_json)"
   _hcomposed="$(
     printf '%s' "$SELECTED_SANDBOX_HOOKS_JSON" \
       | "$YOLO_JQ" -j --arg target "$SUBCMD" --argjson dis "$_hdis" '.[] | select((.tags - $dis) == .tags) | select((.targets // ["*"]) | index("*") != null or index($target) != null) | .command + "\n"'
@@ -1376,6 +1354,7 @@ BASE_ARGS=(
   --env "TMUX_PANE=$SANDBOX_TMUX_PANE"
 )
 
+[[ $ANNOUNCE_MOUNTS -eq 0 ]] || BASE_ARGS+=(--append-mount-notes)
 if [[ "$SUBCMD" == pi ]]; then
   _codegraph_disabled=0
   is_disabled codegraph && _codegraph_disabled=1
@@ -1604,7 +1583,7 @@ ensure_codex_config() {
 run_prestart_hooks() {
   [[ $COWBOY_RIDE -eq 1 || -z "${YOLO_PREHOOKS_JSON:-}" ]] && return 0
   local dis _hook
-  dis="$("$YOLO_JQ" -nc '$ARGS.positional' --args "${DISABLE_TAGS[@]}")"
+  dis="$(disabled_tags_json)"
   while IFS= read -r -d '' _hook; do
     [[ -z "$_hook" ]] && continue
     bash -c "$_hook" || echo "warning: yolo pre-start hook failed (continuing)" >&2
@@ -1735,7 +1714,7 @@ case "$SUBCMD" in
     claude_prompt_args=()
     _claude_prompt=""
     [[ $COWBOY_RIDE -eq 0 ]] && _claude_prompt="$(compose_prompt claude)"
-    [[ -n "$_claude_prompt" ]] && claude_prompt_args+=(--append-system-prompt "$_claude_prompt")
+    [[ -n "$_claude_prompt" || $ANNOUNCE_MOUNTS -eq 1 ]] && claude_prompt_args+=(--append-system-prompt "$_claude_prompt")
     EXEC_CMD=(
       claude
       --permission-mode bypassPermissions
@@ -1759,7 +1738,7 @@ case "$SUBCMD" in
     pi_prompt_args=()
     _pi_prompt=""
     [[ $COWBOY_RIDE -eq 0 ]] && _pi_prompt="$(compose_prompt pi)"
-    [[ -n "$_pi_prompt" ]] && pi_prompt_args+=(--append-system-prompt "$_pi_prompt")
+    [[ -n "$_pi_prompt" || $ANNOUNCE_MOUNTS -eq 1 ]] && pi_prompt_args+=(--append-system-prompt "$_pi_prompt")
     EXEC_CMD=(pi "${pi_prompt_args[@]}" "${CMD_ARGS[@]}")
     ;;
 
@@ -1834,10 +1813,10 @@ last_bind_covering() {
     arg="$1"
     case "$arg" in
       --rw) kind=rw; source="$2"; dest="$2"; shift 2 ;;
-      --ro) kind=ro; source="$2"; dest="$2"; shift 2 ;;
+      --ro|--mount-ro) kind=ro; source="$2"; dest="$2"; shift 2 ;;
       --bind|--dev-bind) kind=rw; source="${2%%,*}"; dest="${2#*,}"; shift 2 ;;
       --ro-bind) kind=ro; source="${2%%,*}"; dest="${2#*,}"; shift 2 ;;
-      --env|--confine-socket) shift 2; continue ;;
+      --env|--confine-socket|--mount-note) shift 2; continue ;;
       *) shift; continue ;;
     esac
     [[ -e "$source" ]] || continue
@@ -1906,9 +1885,9 @@ check_staged_credentials() {
   while [[ $# -gt 0 ]]; do
     arg="$1"
     case "$arg" in
-      --rw|--ro) source="$2"; dest="$2"; shift 2 ;;
+      --rw|--ro|--mount-ro) source="$2"; dest="$2"; shift 2 ;;
       --bind|--ro-bind|--dev-bind) source="${2%%,*}"; dest="${2#*,}"; shift 2 ;;
-      --env|--confine-socket) shift 2; continue ;;
+      --env|--confine-socket|--mount-note) shift 2; continue ;;
       *) shift; continue ;;
     esac
     [[ -e "$source" ]] || continue
