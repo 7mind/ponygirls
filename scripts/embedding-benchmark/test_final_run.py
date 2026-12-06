@@ -22,14 +22,16 @@ import test_final_prepare
 
 PROMPT = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
 COMMIT = "c0ffee0000000000000000000000000000000000"
+FIRST, OTHER, BESIDE = final_prepare.FIRST_JUDGE, final_prepare.OTHER_FAMILY_JUDGE, final_prepare.JUDGE_BESIDE
 ARMS = ["eg2-768", "eg2-256", "LK-s1-768", "LK-s1-256", "LK-s1-128", "student-256", "eg2-256>768", "reference-full", "random"]
 RANKINGS = sorted(["%s-%d" % (model, width) for model in ("eg2", "LK-s1", "student") for width in (768, 512, 256, 128)]
                   + ["eg2-256>768", "eg2-128>768", "eg2-128>256", "reference-full", "random"])
 
 
-def fabricate_rankings(run, arms):
+def fabricate_rankings(run, arms, shift):
     """Rankings and pools of a laid-out run for `arms`: an arm's top list of a query is three of its candidates,
-    which three depending on the arm. Returns the pooled pairs of the graded slices [(query id, piece id, place)]."""
+    which three depending on the arm and on `shift` (two runs with two shifts pool other pairs). Returns the pooled
+    pairs of the graded slices [(query id, piece id, place)]."""
     pairs = []
     os.makedirs(os.path.join(run, "pool"), exist_ok=True)
     for name in ("R", "T", "H", "S"):
@@ -40,7 +42,7 @@ def fabricate_rankings(run, arms):
             lines = []
             for index, query in enumerate(table):
                 candidates = query["candidates"]
-                places = [candidates[(offset + index + step) % len(candidates)] for step in range(min(3, len(candidates)))]
+                places = [candidates[(offset + index + step + shift) % len(candidates)] for step in range(min(3, len(candidates)))]
                 lines.append({"id": query["id"], "top": [[place, place, 1.0 - 0.1 * rank] for rank, place in enumerate(places)]})
                 pooled |= {(query["id"], place) for place in places}
             store.write_lines(os.path.join(run, "rankings", name, benchmark_eval.arm_file(arm)), lines)
@@ -61,14 +63,18 @@ class Laid(test_final_prepare.Fabricated):
         super().setUp()
         import student_audit
         import student_runs
-        # The judge by whose grades the choice was made.
-        self.judge_dir = os.path.join(self.temporary.name, "judge")
-        os.makedirs(self.judge_dir)
-        for name in ("config.json", "model.safetensors.index.json"):
-            with open(os.path.join(self.judge_dir, name), "w") as handle:
-                handle.write("{}")
-        self.identity = local_llm.identity(self.judge_dir)
-        self.key = student_judge.judge_key(self.identity)
+        # The three judges' model directories, each named as its model is; the first is the judge of the choice.
+        self.judge_dirs, self.identities, self.keys, self.options = {}, {}, {}, {}
+        for number, (role, name, _, options_file) in enumerate(final_prepare.JUDGES):
+            self.judge_dirs[role] = os.path.join(self.temporary.name, "models", name)
+            os.makedirs(self.judge_dirs[role])
+            for file_name in ("config.json", "model.safetensors.index.json"):
+                with open(os.path.join(self.judge_dirs[role], file_name), "w") as handle:
+                    handle.write('{"judge": %d}' % number)
+            self.identities[role] = local_llm.identity(self.judge_dirs[role])
+            self.keys[role] = student_judge.judge_key(self.identities[role])
+            self.options[role] = local_llm.read_options(os.path.join(final_prepare.OPTIONS_DIRECTORY, options_file))
+        self.judge_dir, self.identity, self.key = self.judge_dirs[FIRST], self.identities[FIRST], self.keys[FIRST]
         # The chosen run's delivered directory, and the choice that records it.
         self.chosen = os.path.join(self.student, "train", "LK-s1")
         os.makedirs(os.path.join(self.chosen, "model"))
@@ -119,34 +125,57 @@ class Laid(test_final_prepare.Fabricated):
     def manifest(self):
         # `input`: what the gate took before it had a fixed list (one unrelated file was the reviewer's whole input).
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            final_prepare.manifest(argparse.Namespace(student_dir=self.student, judge_dir=self.judge_dir, input=["unrelated=" + self.unrelated]))
+            final_prepare.manifest(argparse.Namespace(student_dir=self.student, first_judge_dir=self.judge_dirs[FIRST], other_family_judge_dir=self.judge_dirs[OTHER],
+                                                      judge_beside_dir=self.judge_dirs[BESIDE], input=["unrelated=" + self.unrelated]))
         return json.loads(out.getvalue())
 
     def stored_manifest(self):
         return store.read_json(os.path.join(self.student, "final", "manifest.json"))["manifest"]
 
-    def rank_and_judge(self, rankings=RANKINGS):
+    def rank_and_judge(self):
         """Rankings of the final test's lists in both runs, their pools, the chosen model's records of vectors,
-        and the judge's view with a grade for every pooled pair."""
-        self.view = os.path.join(self.student, "judges", self.key)
-        os.makedirs(os.path.join(self.view, "judge"), mode=0o700)
-        os.chmod(self.view, 0o700)
-        store.write_json(os.path.join(self.view, "identity.json"), self.identity)
-        store.write_json(os.path.join(self.view, "judge", "exports.json"), {"chronicle": "x", "haystack": "y"})
-        grades = {}
+        and a view of each judge: its checked-in loading options, a grade of its own for every pooled pair, and a
+        log that accounts for them (a grading of each run)."""
         delivered = os.path.join(self.chosen, "delivered")
-        for run, tables in (("final", ("chronicle/texts", "haystack/texts", "queries/R", "queries/T", "queries/H", "queries/S")), ("final-reserved", ("queries/S",))):
-            for query, piece_id, place in fabricate_rankings(os.path.join(self.student, "runs", run), rankings):
-                grades[(query, piece_id)] = (place * 7 + len(query)) % 4
+        self.pooled = {}
+        for run, shift, tables in (("final", 0, ("chronicle/texts", "haystack/texts", "queries/R", "queries/T", "queries/H", "queries/S")), ("final-reserved", 5, ("queries/S",))):
+            self.pooled[run] = fabricate_rankings(os.path.join(self.student, "runs", run), RANKINGS, shift)
             for table in tables:
                 path = os.path.join(self.student, "runs", run, "vectors", "LK-s1", table + ".json")
                 os.makedirs(os.path.dirname(os.path.realpath(path)), exist_ok=True)
                 store.write_json(path, {"table": table, "model_path": delivered})
-            os.makedirs(os.path.join(self.view, "runs", run))
-            for name in student_judge.SHARED:
-                os.symlink(os.path.join(self.student, "runs", run, name), os.path.join(self.view, "runs", run, name))
-        store.write_lines(os.path.join(self.view, "judge", "grades.jsonl"), [{"prompt": PROMPT, "query_id": query, "piece_id": piece_id, "grade": grade, "answer": "made up"}
-                                                                            for (query, piece_id), grade in sorted(grades.items())])
+        whole = {(query, piece_id) for query, piece_id, _ in self.pooled["final"]}
+        later = {(query, piece_id) for query, piece_id, _ in self.pooled["final-reserved"]} - whole
+        self.views = {}
+        for number, (role, _, _, _) in enumerate(final_prepare.JUDGES):
+            view = self.views[role] = os.path.join(self.student, "judges", self.keys[role])
+            os.makedirs(os.path.join(view, "judge"), mode=0o700)
+            os.chmod(view, 0o700)
+            store.write_json(os.path.join(view, "identity.json"), self.identities[role])
+            store.write_json(os.path.join(view, "options.json"), self.options[role])
+            store.write_json(os.path.join(view, "judge", "exports.json"), {"chronicle": "x", "haystack": "y"})
+            grades = {}
+            for run in ("final", "final-reserved"):
+                for query, piece_id, place in self.pooled[run]:
+                    grades[(query, piece_id)] = (place * 7 + len(query) + number) % 4
+                os.makedirs(os.path.join(view, "runs", run))
+                for name in student_judge.SHARED:
+                    os.symlink(os.path.join(self.student, "runs", run, name), os.path.join(view, "runs", run, name))
+            store.write_lines(os.path.join(view, "judge", "grades.jsonl"), [{"prompt": PROMPT, "query_id": query, "piece_id": piece_id, "grade": grade, "answer": "made up"}
+                                                                       for (query, piece_id), grade in sorted(grades.items())])
+            record = {"slices": "R,T,H", "prompt": PROMPT, "model": self.identities[role], "options": self.options[role], "answers_without_grade": 0}
+            store.write_lines(os.path.join(view, "judge", "runs.jsonl"), [dict(record, run="final", pairs_already_graded=0, pairs_sent=len(whole)),
+                                                                     dict(record, run="final-reserved", pairs_already_graded=len(whole), pairs_sent=len(later))])
+        self.view = self.views[FIRST]
+
+    def without_a_grade(self, role, pairs):
+        """The store of a judge with these pooled pairs without a grade after their further requests, and the
+        log's record of those requests."""
+        path = os.path.join(self.views[role], "judge", "grades.jsonl")
+        further = [{"prompt": PROMPT, "query_id": query, "piece_id": piece_id, "grade": None, "answer": "no grade", "attempt": number} for query, piece_id in pairs for number in (2, 3)]
+        store.write_lines(path, [dict(line, grade=None) if (line["query_id"], line["piece_id"]) in pairs else line for line in store.read_lines(path)] + further)
+        store.append_line(os.path.join(self.views[role], "judge", "runs.jsonl"), {"run": "final", "slices": "R,T,H", "prompt": PROMPT, "model": self.identities[role],
+                                                                                 "options": self.options[role], "asked_again": True, "requests": len(further)})
 
     def result_path(self):
         return os.path.join(self.student, "final", "final.json")
@@ -179,7 +208,13 @@ class Manifest(Laid):
         self.assertEqual(sorted(stored["inputs"]), ["dataset/queries.jsonl", "dataset/record.json", "export/chronicle/sessions.jsonl", "export/haystack/records.jsonl",
                                                     "export/prepare.json", "scan/calls.jsonl", "scan/record.json", "scan/scanned-files.jsonl", "scan/sessions.jsonl"])
         self.assertEqual(sorted(stored["delivered"]["files"]), ["model.safetensors", "tokenizer_config.json"])
-        self.assertEqual((stored["judge"]["key"], stored["judge"]["prompt"], stored["corpus_exports"]), (self.key, PROMPT, {"chronicle": "x", "haystack": "y"}))
+        self.assertEqual((stored["prompt"], stored["corpus_exports"]), (PROMPT, {"chronicle": "x", "haystack": "y"}))
+        # The three judges: the first, by whose grades the choice was made, and the judge of another family decide.
+        self.assertEqual([(judge["role"], judge["decides"], judge["key"], judge["options_file"]) for judge in stored["judges"]],
+                         [(FIRST, True, self.keys[FIRST], "Qwen__Qwen3-30B-A3B-Instruct-2507.json"), (OTHER, True, self.keys[OTHER], "mistralai__Mistral-Small-4-119B-2603.one-sequence.json"),
+                          (BESIDE, False, self.keys[BESIDE], "Qwen__Qwen3.8-27B.json")])
+        # The judge of another family is asked one sequence at a time; its options are not those of its batched use.
+        self.assertEqual([judge["options"]["max_concurrent_sequences"] for judge in stored["judges"]], [None, 1, 256])
         self.assertNotIn("unrelated", json.dumps(stored))
 
     def test_every_member_of_the_fixed_list_is_required(self):
@@ -220,8 +255,13 @@ class Manifest(Laid):
             json.dump({"model_max_length": 10 ** 30}, handle, indent=2)
             handle.write("\n")
         self.record_choice(judge="another-judge-000000000000")
-        self.assertIn("the judge is not the one", self.refused(self.manifest))
+        self.assertIn("the first judge is not the one", self.refused(self.manifest))
         self.record_choice()
+        # A directory that is not the role's model, and a judge that is not given.
+        kept = dict(self.judge_dirs)
+        self.judge_dirs[OTHER] = kept[BESIDE]
+        self.assertIn("is not its directory", self.refused(self.manifest))
+        self.judge_dirs = kept
         chosen = store.read_json(os.path.join(self.student, "choice.json"))["chosen"]
         self.record_choice(chosen=dict(chosen, delivered_identity="another"))
         self.assertIn("not the one the choice recorded", self.refused(self.manifest))
@@ -271,11 +311,26 @@ class Scoring(Laid):
     def test_the_scoring_reads_the_manifest_and_scores_its_arms(self):
         # The reviewer's case (C1): a scoring took whatever arms it was given, without the chosen arm.
         first = self.score(arms="student-256")
-        self.assertEqual(sorted(first["arms"]), sorted(arm for arm in ARMS if arm != "eg2-768"))
-        self.assertEqual((first["of"], first["verdict"]["arm"], first["manifest_commit"], first["pairs_without_a_grade"]), (final_prepare.KIND_FINAL, "LK-s1-256", COMMIT, 0))
+        self.assertEqual([(judge["role"], judge["judge"], judge["decides"], judge["withheld"], judge["pairs_without_a_grade"], judge["assignments_measured"]) for judge in first["judges"]],
+                         [(FIRST, self.keys[FIRST], True, False, 0, 1), (OTHER, self.keys[OTHER], True, False, 0, 1), (BESIDE, self.keys[BESIDE], False, False, 0, 1)])
+        for judge in first["judges"]:
+            self.assertEqual(sorted(judge["arms"]), sorted(arm for arm in ARMS if arm != "eg2-768"))
+            self.assertIn("without the queries whose text a training passage holds", judge["arms"]["LK-s1-256"]["primary_apart"])
+            self.assertEqual(sorted(judge["arms"]["LK-s1-256"]["primary_apart"])[:3], ["Chronicle's queries", "Haystack's queries", "the cohort held-out"])
+            self.assertEqual(judge["outcomes"], {width: student_rule.rule_outcome(judge["arms"]["LK-s1-" + width]["whole_corpus"]) for width in ("256", "128")})
+        # Each judge is read by its own grades: the graded measures differ between judges, the written slice's does not.
+        primary = [judge["arms"]["LK-s1-256"]["whole_corpus"]["primary"] for judge in first["judges"]]
+        confirming = [judge["arms"]["LK-s1-256"]["whole_corpus"]["confirming"] for judge in first["judges"]]
+        self.assertNotEqual(primary[0], primary[1])
+        self.assertEqual((confirming[0], confirming[0]), (confirming[1], confirming[2]))
+        self.assertEqual((first["of"], first["chosen_model"], first["manifest_commit"], first["widths"]), (final_prepare.KIND_FINAL, "LK-s1", COMMIT, ["256", "128"]))
         self.assertEqual(first["manifest_sha256"], student_deliver.sha256_of(os.path.join(self.student, "final", "manifest.json")))
-        self.assertIn("without the queries whose text a training passage holds", first["arms"]["LK-s1-256"]["primary_apart"])
-        self.assertEqual(sorted(first["arms"]["LK-s1-256"]["primary_apart"])[:3], ["Chronicle's queries", "Haystack's queries", "the cohort held-out"])
+        # The verdict of each width names the outcome by each of the two judges that decide, and the third beside.
+        for width in ("256", "128"):
+            verdict = first["verdict"][width]
+            by = {judge["role"]: judge["outcomes"][width] for judge in first["judges"]}
+            self.assertEqual((verdict["by"], verdict["beside"]), ({FIRST: by[FIRST], OTHER: by[OTHER]}, {BESIDE: by[BESIDE]}))
+            self.assertEqual(verdict["verdict"] == student_rule.PROPOSED, by[FIRST] == by[OTHER] == student_rule.THE_CONDITIONS_HOLD)
 
     def test_a_run_is_scored_once(self):
         # The reviewer's case (C1): a second scoring succeeded and replaced the first.
@@ -317,14 +372,28 @@ class Scoring(Laid):
         os.remove(record)
         self.assertIn(record, self.refused(self.score))
 
-    def test_a_judge_s_view_of_another_judge_or_of_other_runs_is_a_refusal(self):
-        store.write_json(os.path.join(self.view, "identity.json"), dict(self.identity, directory_name="another"))
-        self.assertIn("not of the manifest's judge", self.refused(self.score))
-        store.write_json(os.path.join(self.view, "identity.json"), self.identity)
-        link = os.path.join(self.view, "runs", "final", "pool")
+    def test_a_judge_without_its_view_or_with_a_view_of_another_model_other_options_or_other_runs_is_a_refusal(self):
+        # Each of the three judges is a part of the run: a part that is missing is a refusal that names the judge.
+        for role in (FIRST, OTHER, BESIDE):
+            view = self.views[role]
+            os.rename(view, view + ".kept")
+            self.assertIn(self.keys[role], self.refused(self.score))
+            os.rename(view + ".kept", view)
+            store.write_json(os.path.join(view, "identity.json"), dict(self.identities[role], directory_name="another"))
+            self.assertIn("the view of %s (%s) is not of its model" % (role, self.keys[role]), self.refused(self.score))
+            store.write_json(os.path.join(view, "identity.json"), self.identities[role])
+        # The judge of another family is asked one sequence at a time: a view with its batched options is not its.
+        batched = local_llm.read_options(os.path.join(final_prepare.OPTIONS_DIRECTORY, "mistralai__Mistral-Small-4-119B-2603.json"))
+        store.write_json(os.path.join(self.views[OTHER], "options.json"), batched)
+        self.assertIn("does not have the judge's checked-in loading options (mistralai__Mistral-Small-4-119B-2603.one-sequence.json)", self.refused(self.score))
+        os.remove(os.path.join(self.views[OTHER], "options.json"))
+        self.assertIn("options.json", self.refused(self.score))
+        store.write_json(os.path.join(self.views[OTHER], "options.json"), self.options[OTHER])
+        link = os.path.join(self.views[BESIDE], "runs", "final", "pool")
         os.remove(link)
         os.symlink(os.path.join(self.student, "runs", "final-reserved", "pool"), link)
-        self.assertIn("not of the unit's run (pool)", self.refused(self.score))
+        self.assertIn("of run final is not of the unit's run (pool)", self.refused(self.score))
+        self.assertFalse(os.path.exists(self.result_path()))
 
     def test_a_scoring_that_stopped_before_its_result_is_completed_only_over_the_files_it_began_with(self):
         original = store.write_json
@@ -343,14 +412,58 @@ class Scoring(Laid):
         store.write_lines(grades, lines[:-1] + [dict(lines[-1], grade=(lines[-1]["grade"] + 1) % 4)])
         self.assertIn("judge/grades.jsonl", self.refused(self.score))
         store.write_lines(grades, lines)
-        self.assertEqual(self.score()["verdict"]["arm"], "LK-s1-256")
+        self.assertEqual(sorted(self.score()["verdict"]), ["128", "256"])
 
     def test_a_pair_that_can_still_be_asked_is_refused_before_the_scoring_begins(self):
-        grades = os.path.join(self.view, "judge", "grades.jsonl")
-        lines = store.read_lines(grades)
-        store.write_lines(grades, lines[:-1] + [dict(lines[-1], grade=None)])
-        self.assertIn("can still be asked", self.refused(self.score))
+        for role in (OTHER, BESIDE):
+            grades = os.path.join(self.views[role], "judge", "grades.jsonl")
+            lines = store.read_lines(grades)
+            store.write_lines(grades, lines[:-1] + [dict(lines[-1], grade=None)])
+            message = self.refused(self.score)
+            self.assertIn("can still be asked", message)
+            self.assertIn(self.keys[role], message)
+            store.write_lines(grades, lines)
         self.assertFalse(os.path.exists(os.path.join(self.student, "final", "final.started.json")))
+
+    def test_a_pair_without_a_grade_is_read_under_each_grade_by_its_judge_alone_and_too_many_withhold_that_judge(self):
+        # One pair of the judge of another family has no grade after its requests: its figures are read under each
+        # of the four grades; the other judges' figures are not touched (no judge's grade fills another's pair).
+        pairs = sorted({(query, piece_id) for query, piece_id, _ in self.pooled["final"] if query != "t"})
+        self.without_a_grade(OTHER, pairs[:1])
+        # The judge beside has more such pairs than the reading under each grade is made for: its reading is withheld.
+        self.without_a_grade(BESIDE, pairs[:student_rule.MOST_PAIRS_WITHOUT_GRADE + 1])
+        out = self.score()
+        by_role = {judge["role"]: judge for judge in out["judges"]}
+        self.assertEqual([(by_role[role]["pairs_without_a_grade"], by_role[role]["assignments_measured"], by_role[role]["withheld"]) for role in (FIRST, OTHER, BESIDE)],
+                         [(0, 1, False), (1, 4, False), (student_rule.MOST_PAIRS_WITHOUT_GRADE + 1, 0, True)])
+        self.assertEqual(sorted(by_role[OTHER]["under"]), ["0", "1", "2", "3"])
+        self.assertEqual((by_role[BESIDE]["arms"], by_role[BESIDE]["outcomes"]), (None, {"256": student_rule.TOO_MANY, "128": student_rule.TOO_MANY}))
+        # Withheld is an outcome of its own kind: it stands beside here and decides nothing.
+        self.assertEqual(out["verdict"]["256"]["beside"], {BESIDE: student_rule.TOO_MANY})
+        self.assertEqual(out["verdict"]["256"]["by"], {FIRST: by_role[FIRST]["outcomes"]["256"], OTHER: by_role[OTHER]["outcomes"]["256"]})
+
+    def test_a_width_is_proposed_only_if_the_conditions_hold_by_both_judges_that_decide(self):
+        hold, undecided, loss, withheld = student_rule.THE_CONDITIONS_HOLD, student_rule.NOT_DECIDED, student_rule.LOSS_SHOWN, student_rule.TOO_MANY
+        for first, other, beside, expected in ((hold, hold, loss, student_rule.PROPOSED), (hold, hold, withheld, student_rule.PROPOSED), (hold, undecided, hold, student_rule.NOT_PROPOSED),
+                                               (undecided, hold, hold, student_rule.NOT_PROPOSED), (hold, loss, hold, student_rule.NOT_PROPOSED), (hold, withheld, hold, student_rule.NOT_PROPOSED),
+                                               (loss, loss, hold, student_rule.NOT_PROPOSED)):
+            verdict = student_rule.verdict_of({FIRST: (True, first), OTHER: (True, other), BESIDE: (False, beside)})
+            self.assertEqual(verdict, {"verdict": expected, "by": {FIRST: first, OTHER: other}, "beside": {BESIDE: beside}})
+        self.assertEqual(student_rule.verdict_of({})["verdict"], student_rule.NOT_PROPOSED)
+        # The outcome of the rule for an arm: the conditions on the clustered interval, under every grade.
+        holds = {"primary": True, "confirming": True, "guard": True}
+        words = {"primary": student_rule.HOLDS, "confirming": student_rule.HOLDS, "guard": student_rule.HOLDS}
+
+        def outcome(conditions, primary):
+            return student_rule.rule_outcome({"conditions_on_the_clustered_interval": conditions, "outcome_on_the_clustered_interval": dict(words, primary=primary)})
+
+        self.assertEqual(outcome(holds, student_rule.HOLDS), hold)
+        self.assertEqual(outcome(dict(holds, guard={"under_every_grade": False}), student_rule.HOLDS), undecided)
+        self.assertEqual(outcome(dict(holds, primary={"under_every_grade": True}), student_rule.HOLDS), hold)
+        self.assertEqual(outcome(dict(holds, primary=False), student_rule.NOT_DECIDED), undecided)
+        self.assertEqual(outcome(dict(holds, primary=False), student_rule.LOSS_SHOWN), loss)
+        # A loss that is shown under some grades only is not shown.
+        self.assertEqual(outcome(dict(holds, primary=False), {"differs": [student_rule.LOSS_SHOWN, student_rule.NOT_DECIDED]}), undecided)
 
 
 class Rehearsal(Laid):
@@ -365,7 +478,7 @@ class Rehearsal(Laid):
 
     def test_a_rehearsal_is_refused_on_the_unit_s_and_the_benchmark_s_directories(self):
         setting = final_prepare.rehearsal_setting(*self.SETTING)
-        for call in ((final_prepare.write_manifest, setting, self.student, self.judge_dir, ARMS, RANKINGS), (student_rule.final_reading, setting, self.student),
+        for call in ((final_prepare.write_manifest, setting, self.student, self.judge_dirs, ARMS, RANKINGS), (student_rule.final_reading, setting, self.student),
                      (final_prepare.lay_out_queries, setting, self.data, self.student, self.scan, "camp-sub", "train"), (final_prepare.draw_slices, setting, self.data, self.student),
                      (final_prepare.write_slice, setting, self.data, self.student, "train", "S2", None, None)):
             self.assertIn("not a rehearsal's scratch copy", self.refused(*call))

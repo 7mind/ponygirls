@@ -225,7 +225,9 @@ class UnderEachGrade(Judged):
         with self.assertRaises(SystemExit) as refusal:
             self.read()
         self.assertIn("student_regrade.py again", str(refusal.exception))
-        for pair in (("t1", "c2"), ("t2", "c3"), ("t3", "c4")):
+        # One pair more than the reading under each grade is made for, each in a top list of the whole run.
+        pooled = store.read_lines(os.path.join(self.view, "runs", "whole", "pool", "T.jsonl"))
+        for pair in sorted({(pair["query_id"], pair["piece_id"]) for pair in pooled})[:student_rule.MOST_PAIRS_WITHOUT_GRADE + 1]:
             self.without_a_grade(pair, 3)
         self.assertEqual(self.graded("whole")[0], 1)
         with self.assertRaises(SystemExit) as refusal:

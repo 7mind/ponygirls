@@ -37,8 +37,10 @@ chosen, over queries that nothing before the choice has read.
               record says, and a written slice the pieces of the draw), the audit of A2, the corpus export's
               identity; the arms (final_arms: none added, none left out) and the lists a run holds
               (final_rankings: every width the harness writes of the arms' models, as the plan's section 6 says of
-              the pool); the judge's identity, which must be that of the judge by whose grades the choice was
-              made, and the prompt's id; the commit of the repository whose scripts score, refused while the
+              the pool); the three judges (JUDGES: the first judge, who must be the judge by whose grades the
+              choice was made, and the judge of another family, by both of whose grades the rule must hold, and
+              the judge whose figures stand beside), each with its model's identity and its checked-in loading
+              options, and the prompt's id; the commit of the repository whose scripts score, refused while the
               scripts' directory has uncommitted changes. A member that is absent is a refusal that names it.
               Where the manifest exists it goes on (ends 0) only if the manifest made now is identical to it in
               every member: a resumed run. Otherwise it refuses and names what differs.
@@ -497,6 +499,15 @@ WHOLE_MEMBERS = ("queries/R.jsonl", "queries/T.jsonl", "queries/H.jsonl", "queri
 RESERVED_MEMBERS = ("queries/R.jsonl", "queries/T.jsonl", "queries/H.jsonl", "queries/S.jsonl", "queries/S.record.json", "reserve.json", "prepare.json")
 DRAW = "synthetic-draw.json"
 OCTOBER_STUDENT, TEACHER_ARM = "student", "reference-full"
+# The judges of the final test (the owner's decision of 2026-12-06T00:37:36Z, the plan's 12.8): the rule must hold
+# by the grades of the first judge, by whose grades the choice was made, and by the grades of the judge of another
+# family, asked one sequence at a time; a third judge's figures stand beside and decide nothing.
+# (role, the name of the model's directory, whether its grades decide, its loading options below judge-options/)
+FIRST_JUDGE, OTHER_FAMILY_JUDGE, JUDGE_BESIDE = "the first judge", "the judge of another family", "the judge beside"
+JUDGES = ((FIRST_JUDGE, "Qwen__Qwen3-30B-A3B-Instruct-2507", True, "Qwen__Qwen3-30B-A3B-Instruct-2507.json"),
+          (OTHER_FAMILY_JUDGE, "mistralai__Mistral-Small-4-119B-2603", True, "mistralai__Mistral-Small-4-119B-2603.one-sequence.json"),
+          (JUDGE_BESIDE, "Qwen__Qwen3.8-27B", False, "Qwen__Qwen3.8-27B.json"))
+OPTIONS_DIRECTORY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "judge-options")
 
 
 def final_arms(chosen_run):
@@ -541,14 +552,26 @@ def member(path):
     return student_deliver.sha256_of(path)
 
 
-def judge_of(judge_dir):
+def judges_of(judge_dirs):
+    """The three judges of the final test, in JUDGES' order: for each its role, whether its grades decide, its
+    model directory with the harness's identity of it and the key of its view, and its loading options (the
+    checked-in file's name and content). `judge_dirs`: {role: model directory}. A directory that is not the role's
+    model is refused."""
     import local_llm
     import student_judge
-    identity = local_llm.identity(judge_dir)
-    return {"directory": os.path.realpath(judge_dir), "identity": identity, "key": student_judge.judge_key(identity), "prompt": benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)}
+    if sorted(judge_dirs) != sorted(role for role, _, _, _ in JUDGES):
+        raise SystemExit("refused: the final test has three judges: %s" % ", ".join(role for role, _, _, _ in JUDGES))
+    out = []
+    for role, name, decides, options_file in JUDGES:
+        identity = local_llm.identity(judge_dirs[role])
+        if identity["directory_name"] != name:
+            raise SystemExit("refused: %s is %s, and %s is not its directory" % (role, name, judge_dirs[role]))
+        out.append({"role": role, "decides": decides, "directory": os.path.realpath(judge_dirs[role]), "identity": identity, "key": student_judge.judge_key(identity),
+                    "options_file": options_file, "options": local_llm.read_options(os.path.join(OPTIONS_DIRECTORY, options_file))})
+    return out
 
 
-def manifest_now(setting, student, judge_dir, arms, rankings):
+def manifest_now(setting, student, judge_dirs, arms, rankings):
     """What the setting's run consists of, as it is on the disk now: the fixed list, every member by its content's
     SHA-256. A member that is absent, a table that holds another number of lines than its record says, or a
     member that is not what an earlier step recorded of it, is a refusal that names it."""
@@ -562,9 +585,9 @@ def manifest_now(setting, student, judge_dir, arms, rankings):
     delivered = {path: entry["sha256"] for path, entry in record["files"].items()}
     if delivered != chosen["delivered_files"] or student_data.files_identity(delivered) != chosen["delivered_identity"] or record["identity"] != chosen["delivered_identity"]:
         raise SystemExit("refused: the delivered directory is not the one the choice recorded")
-    judge = judge_of(judge_dir)
-    if judge["key"] != choice["judge"] or judge["identity"] != choice["judge_model"]:
-        raise SystemExit("refused: the judge is not the one by whose grades the choice was made (%s)" % choice["judge"])
+    judges = judges_of(judge_dirs)
+    if judges[0]["key"] != choice["judge"] or judges[0]["identity"] != choice["judge_model"]:
+        raise SystemExit("refused: the first judge is not the one by whose grades the choice was made (%s)" % choice["judge"])
     if set(arms) - set(rankings) or len(set(arms)) != len(arms) or len(set(rankings)) != len(rankings) or benchmark_eval.BASELINE not in arms:
         raise SystemExit("refused: the arms are not arms of the lists the runs hold, or the baseline is not among them")
     whole, reserved = os.path.join(student, "runs", setting.whole), os.path.join(student, "runs", setting.reserved)
@@ -618,11 +641,14 @@ def manifest_now(setting, student, judge_dir, arms, rankings):
             "choice": {"sha256": member(os.path.join(student, "choice.json")), "recipe": chosen["recipe"], "seed": chosen["seed"], "run": chosen["run"], "recorded_at": choice["recorded_at"]},
             "delivered": {"identity": student_data.files_identity(delivered), "files": dict(sorted(delivered.items()))},
             "inputs": inputs, "exclusion_tables": exclusion, "draw": member(draw_path), "runs": runs, "corpus_exports": exports,
-            "arms": list(arms), "rankings": list(rankings), "judge": judge, "scripts": {"commit": scripts_commit()}}
+            "arms": list(arms), "rankings": list(rankings), "judges": judges, "prompt": benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT),
+            "scripts": {"commit": scripts_commit()}}
 
 
 def manifest_differences(earlier, now, path=""):
     """The members that differ between two manifests, as sorted paths; none when they are the same manifest."""
+    if isinstance(earlier, list) and isinstance(now, list) and len(earlier) == len(now) and any(isinstance(value, dict) for value in earlier):
+        return [line for place, (one, other) in enumerate(zip(earlier, now)) for line in manifest_differences(one, other, "%s/%d" % (path, place))]
     if isinstance(earlier, dict) and isinstance(now, dict):
         out = []
         for key in sorted(set(earlier) | set(now)):
@@ -637,11 +663,11 @@ def manifest_differences(earlier, now, path=""):
     return [] if earlier == now else ["%s: differs" % path]
 
 
-def write_manifest(setting, student_dir, judge_dir, arms, rankings):
+def write_manifest(setting, student_dir, judge_dirs, arms, rankings):
     """Writes the manifest of the setting's run, or, where one exists, goes on only if the manifest made now is
     that one in every member. Returns (what the manifest's file holds, whether it existed)."""
     student = unit_dir(student_dir, setting)
-    now = manifest_now(setting, student, judge_dir, arms, rankings)
+    now = manifest_now(setting, student, judge_dirs, arms, rankings)
     path = os.path.join(student, "final", "manifest.json")
     if os.path.exists(path):
         earlier = store.read_json(path)
@@ -667,7 +693,7 @@ def verified_manifest(setting, student_dir):
         raise SystemExit("refused: the manifest is of %s and this is %s" % (stored.get("of"), kind_of(setting)))
     if setting.rehearsal is None and (stored["arms"] != final_arms(stored["choice"]["run"]) or stored["rankings"] != final_rankings(stored["choice"]["run"])):
         raise SystemExit("refused: the manifest's arms are not the final test's")
-    differs = manifest_differences(stored, manifest_now(setting, student, stored["judge"]["directory"], stored["arms"], stored["rankings"]))
+    differs = manifest_differences(stored, manifest_now(setting, student, {judge["role"]: judge["directory"] for judge in stored["judges"]}, stored["arms"], stored["rankings"]))
     if differs:
         raise SystemExit("refused: the run is not the manifest's: %s" % json.dumps(differs))
     return stored
@@ -676,12 +702,13 @@ def verified_manifest(setting, student_dir):
 def manifest(arguments):
     student = unit_dir(arguments.student_dir, FINAL)
     chosen_run = recorded_choice(student)["chosen"]["run"]
-    written, existed = write_manifest(FINAL, student, arguments.judge_dir, final_arms(chosen_run), final_rankings(chosen_run))
+    judge_dirs = {FIRST_JUDGE: arguments.first_judge_dir, OTHER_FAMILY_JUDGE: arguments.other_family_judge_dir, JUDGE_BESIDE: arguments.judge_beside_dir}
+    written, existed = write_manifest(FINAL, student, judge_dirs, final_arms(chosen_run), final_rankings(chosen_run))
     now = written["manifest"]
     print(json.dumps({"resumed": existed, "written_at": written["written_at"], "of": now["of"], "choice": now["choice"], "delivered_identity": now["delivered"]["identity"],
                       "delivered_files": len(now["delivered"]["files"]), "inputs": len(now["inputs"]), "exclusion_tables": len(now["exclusion_tables"]),
                       "members_of_the_runs": {run: len(members) for run, members in now["runs"].items()}, "arms": now["arms"], "rankings": len(now["rankings"]),
-                      "judge": now["judge"]["key"], "commit": now["scripts"]["commit"]}))
+                      "judges": {judge["role"]: judge["key"] for judge in now["judges"]}, "prompt": now["prompt"], "commit": now["scripts"]["commit"]}))
 
 
 def ranking_arms(run, name):
@@ -697,7 +724,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     one = commands.add_parser("manifest")
     one.add_argument("--student-dir", required=True)
-    one.add_argument("--judge-dir", required=True, help="the model directory of the judge by whose grades the choice was made: the rule reads its grades")
+    one.add_argument("--first-judge-dir", required=True, help="the model directory of the judge by whose grades the choice was made")
+    one.add_argument("--other-family-judge-dir", required=True, help="the model directory of the judge of another family: the rule must hold by its grades too")
+    one.add_argument("--judge-beside-dir", required=True, help="the model directory of the judge whose figures stand beside")
     two = commands.add_parser("queries")
     two.add_argument("--data-dir", required=True, help="the benchmark's data directory")
     two.add_argument("--student-dir", required=True)

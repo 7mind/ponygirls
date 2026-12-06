@@ -19,27 +19,37 @@ amendments A5, A7, A11 and A12 of its section 12).
             the primary difference at 256 on the reserved run is at least -1.0 point; among eligible recipes the
             largest mean primary difference at 256 on the whole corpus; its seed-1 run is the chosen checkpoint.
             Writes <student-dir>/choice.json once, with the identity of the chosen run's delivered directory.
-    final   the final test's one scoring (A4, A11). It reads the manifest (final_prepare.py manifest) and nothing
-            else for what to score: it computes every member again and refuses on a difference or an absence,
-            naming it; each slice of both runs must hold a ranking of exactly the manifest's lists; it scores
-            exactly the manifest's arms; it refuses when the result (<student-dir>/final/final.json) exists. Per
-            arm: the three measures with both intervals, the rule's conditions and the outcome's words read on
-            the interval that resamples clusters (a real query's cluster is the family of the session that asked
-            it, a written query's the session its passage is of), the interval over single queries beside; the
-            primary measure apart for Chronicle's and Haystack's queries, for the held-out and the later cohort,
-            and without the queries whose text a training passage holds (A2); the guard apart for the two
-            cohorts. The verdict is the chosen checkpoint's at 256 on the whole corpus.
+    final   the final test's one scoring (A4, A11; the owner's decision on the judges, the plan's 12.8). It reads
+            the manifest (final_prepare.py manifest) and nothing else for what to score: it computes every member
+            again and refuses on a difference or an absence, naming it; each slice of both runs must hold a
+            ranking of exactly the manifest's lists; each of the manifest's three judges must have its view, of
+            its model and with its checked-in loading options; it scores exactly the manifest's arms, by each
+            judge's grades alone; it refuses when the result (<student-dir>/final/final.json) exists. Per judge
+            and arm: the three measures with both intervals, the rule's conditions and the outcome's words read
+            on the interval that resamples clusters (a real query's cluster is the family of the session that
+            asked it, a written query's the session its passage is of), the interval over single queries beside;
+            the primary measure apart for Chronicle's and Haystack's queries, for the held-out and the later
+            cohort, and without the queries whose text a training passage holds (A2); the guard apart for the two
+            cohorts. The outcome of the rule is named for each judge and for each width (256, 128) of the chosen
+            checkpoint on the whole corpus: the conditions hold; or it is not decided at this number of queries;
+            or a loss is shown; or the judge's reading is withheld (more pairs without a grade than
+            MOST_PAIRS_WITHOUT_GRADE). The verdict of a width is "proposed" only if the conditions hold by the
+            first judge's grades and by those of the judge of another family; the third judge's outcome stands
+            beside and decides nothing.
 
 A reading (read, final) measures its runs itself, with measure.py: in the judge's view when every pair has a grade.
 Where pairs stay without a grade after their requests, it measures scratch copies of the view under each assignment
 of the grades 0 to 3 to those pairs and computes every figure under each: a figure that is the same under all is
-given as it is, one that is not as {"least", "most"}; a condition, an eligibility and the choice count as held only
-if they hold under every assignment ({"under_every_grade": false} otherwise). The figures under each assignment
-stand in the output (`under`), with the number of such pairs and the arms whose top lists hold them.
+given as it is, one that is not as {"least", "most"}; a condition, an eligibility, the choice and an outcome of the
+rule count as held only if they hold under every assignment ({"under_every_grade": false} otherwise). The figures
+under each assignment stand in the output (`under`), with the number of such pairs and the arms whose top lists
+hold them. This is made for at most MOST_PAIRS_WITHOUT_GRADE such pairs of a judge (four to the power of their
+number assignments, each a measure of both runs).
 
 The benchmark's rule decides the choice (its interval over single queries); the clustered interval is reported
-beside. Every command names the judge whose grades it reads (--judge, the key of the judge's own store:
-student_judge.py); the choice is by the grades of the judge it names, and records which. Nothing here needs a GPU.
+beside. graded, read and choose name the judge whose grades they read (--judge, the key of the judge's own store:
+student_judge.py); the choice is by the grades of the judge it names, and records which. final takes its three
+judges from the manifest. Nothing here needs a GPU.
 Standard output holds aggregates only.
 """
 
@@ -73,16 +83,24 @@ LOSS_SHOWN = "a loss is shown"
 NOT_HELD = "not held"
 NO_VALUE = "no query has a value"
 
-# The reading under each grade is made for at most this many pairs without a grade (four to the power of their
-# number assignments, each a measure of both runs); with more, the verdict is withheld as the first A7 withheld it.
-MOST_PAIRS_WITHOUT_GRADE = 2
-MEASURES_AT_ONCE = 8
+# The reading under each grade is made for at most this many pairs of a judge without a grade after their further
+# requests: every assignment of four grades to them is measured in both runs (four to the power of their number,
+# times two, measures: 128 for three pairs). With more, that judge's reading is withheld, as the first A7 withheld
+# it; in the final test the outcome by that judge's grades is then "withheld", an outcome of its own kind, and a
+# width is not proposed by it (the plan's 12.7 and 12.8, declared before the run).
+MOST_PAIRS_WITHOUT_GRADE = 3
+MEASURES_AT_ONCE = 4
 
 EVERY_PAIR = "every pair has a grade"
 EXHAUSTED = "pairs without a grade after their further requests: the reading is made under each grade they could have"
 CAN_BE_ASKED = "a pair without a grade can still be asked again: run student_regrade.py again first"
 NOT_THERE = "a pair of a top list is not in the pool or not in the store"
 TOO_MANY = "withheld: more pairs without a grade than the reading under each grade is made for"
+
+# The outcome of the rule for one width by one judge's grades (the plan's section 6 and A11), and the verdict.
+THE_CONDITIONS_HOLD = "the conditions hold"
+PROPOSED, NOT_PROPOSED = "proposed", "not proposed"
+FINAL_WIDTHS = ("256", "128")
 
 
 def utc_now():
@@ -346,18 +364,15 @@ def measure_all(jobs):
             raise SystemExit("refused: the measure of run %s in %s failed" % (run, directory))
 
 
-def under_each_assignment(student, view, runs, missing, compute, job):
-    """The figures of a reading, under each assignment of grades to the pairs that stay without one.
-    `compute((data directory,) + job)` gives the figures of one measured data directory and must be a function
-    of a module (it runs in worker processes). Without such pairs the runs are measured in the view and the
-    figures are computed once. With them, a scratch copy of the view is made for each assignment of the grades 0
-    to 3 to `missing` (pairs, sorted: an assignment's label is its grades in that order), measured and read.
-    Returns (the folded figures, {label: figures} or None, the number of assignments)."""
+def assignments_of(student, view, runs, missing, name):
+    """The data directories a reading measures and reads, as [(label, directory)], and the scratch directory that
+    holds them or None. Without a pair without a grade: the view itself, its label None. With such pairs
+    (`missing`, sorted): a scratch copy of the view for each assignment of the grades 0 to 3 to them, under
+    <student>/tmp/under-each-grade-<process>-<name>; an assignment's label is its grades in the pairs' order."""
     if not missing:
-        measure_all([(view, run) for run in runs])
-        return compute((view,) + job), None, 1
+        return None, [(None, view)]
     os.makedirs(os.path.join(student, "tmp"), mode=0o700, exist_ok=True)
-    root = os.path.join(student, "tmp", "under-each-grade-%d" % os.getpid())
+    root = os.path.join(student, "tmp", "under-each-grade-%d-%s" % (os.getpid(), name))
     os.makedirs(root, mode=0o700)
     lines = store.required_lines(os.path.join(view, "judge", "grades.jsonl"))
     copies = []
@@ -365,11 +380,30 @@ def under_each_assignment(student, view, runs, missing, compute, job):
         label = "".join(str(grade) for grade in assignment)
         scratch_copy(view, runs, os.path.join(root, label), lines, dict(zip(missing, assignment)))
         copies.append((label, os.path.join(root, label)))
-    measure_all([(directory, run) for _, directory in copies for run in runs])
+    return root, copies
+
+
+def figures_of(copies, compute, job):
+    """The figures of measured directories (assignments_of's): (the folded figures, {label: figures} or None when
+    no grade is missing, the number of assignments). `compute((data directory,) + job)` gives the figures of one
+    measured data directory and must be a function of a module (it runs in worker processes)."""
+    if copies[0][0] is None:
+        return compute((copies[0][1],) + job), None, 1
     with multiprocessing.Pool(min(len(copies), MEASURES_AT_ONCE)) as workers:
         every = workers.map(compute, [(directory,) + job for _, directory in copies])
-    shutil.rmtree(root)
     return fold(every), {label: figures for (label, _), figures in zip(copies, every)}, len(copies)
+
+
+def under_each_assignment(student, view, runs, missing, compute, job):
+    """The figures of a reading of one judge's view, under each assignment of grades to the pairs that stay
+    without one: the runs are measured in the view, or in a scratch copy of it for each assignment, and read.
+    Returns (the folded figures, {label: figures} or None, the number of assignments)."""
+    root, copies = assignments_of(student, view, runs, missing, "one-judge")
+    measure_all([(directory, run) for _, directory in copies for run in runs])
+    out = figures_of(copies, compute, job)
+    if root is not None:
+        shutil.rmtree(root)
+    return out
 
 
 def read_state(view, runs):
@@ -575,20 +609,25 @@ def final_figures(job):
     return out
 
 
-def what_is_read(view, runs):
+def what_is_read(student, views, runs):
     """What a scoring reads beside the manifest's members, by SHA-256: every ranking file and every pool of both
-    runs, and the judge's store."""
-    out = {"judge/grades.jsonl": student_deliver.sha256_of(os.path.join(view, "judge", "grades.jsonl"))}
+    runs, and each judge's store with its log. `views`: {key: the judge's view}."""
+    out = {}
     for run in runs:
         for name in GRADED + ("S",):
-            directory = os.path.join(view, "runs", run, "rankings", name)
+            directory = os.path.join(student, "runs", run, "rankings", name)
             for file_name in sorted(os.listdir(directory)):
                 out["%s/rankings/%s/%s" % (run, name, file_name)] = student_deliver.sha256_of(os.path.join(directory, file_name))
         for name in GRADED:
-            path = os.path.join(view, "runs", run, "pool", name + ".jsonl")
+            path = os.path.join(student, "runs", run, "pool", name + ".jsonl")
             if not os.path.isfile(path):
                 raise SystemExit("refused: %s is not there" % path)
             out["%s/pool/%s.jsonl" % (run, name)] = student_deliver.sha256_of(path)
+    for key, view in sorted(views.items()):
+        for name in ("grades.jsonl", "runs.jsonl"):
+            path = os.path.join(view, "judge", name)
+            if os.path.isfile(path):
+                out["judges/%s/judge/%s" % (key, name)] = student_deliver.sha256_of(path)
     return out
 
 
@@ -604,45 +643,92 @@ def embedded_from(student, setting, model, directory):
                 raise SystemExit("refused: %s does not say that it was embedded from the chosen run's delivered directory" % path)
 
 
+def admitted_view(student, manifest, judge, runs):
+    """A judge's view for the final reading, after the checks that it is that judge's and of these runs: its model
+    is the manifest's; it was given the manifest's loading options; its store was made on the manifest's exports
+    of the corpora; its runs are the unit's."""
+    who = "%s (%s)" % (judge["role"], judge["key"])
+    view = judge_view(student, judge["key"])
+    if store.required_json(os.path.join(view, "identity.json")) != judge["identity"]:
+        raise SystemExit("refused: the view of %s is not of its model" % who)
+    if store.required_json(student_judge.options_path(view)) != judge["options"]:
+        raise SystemExit("refused: the view of %s does not have the judge's checked-in loading options (%s)" % (who, judge["options_file"]))
+    if store.required_json(os.path.join(view, "judge", "exports.json")) != manifest["corpus_exports"]:
+        raise SystemExit("refused: the store of %s was made on other exports of the corpora than the manifest's" % who)
+    for run in runs:
+        for name in student_judge.SHARED:
+            if os.path.realpath(os.path.join(view, "runs", run, name)) != os.path.realpath(os.path.join(student, "runs", run, name)):
+                raise SystemExit("refused: the view of %s of run %s is not of the unit's run (%s)" % (who, run, name))
+    return view
+
+
+def rule_outcome(figures):
+    """The outcome of the rule for one arm by one judge's grades, from the arm's folded figures on the whole
+    corpus (the plan's section 6 and A11): the conditions hold (all three, on the interval that resamples
+    clusters, under every grade a pair without one could have); or a loss is shown (the primary measure's
+    interval lies below -1.0 point, under every such grade); or it is not decided at this number of queries."""
+    if all(held(value) for value in figures["conditions_on_the_clustered_interval"].values()):
+        return THE_CONDITIONS_HOLD
+    if figures["outcome_on_the_clustered_interval"]["primary"] == LOSS_SHOWN:
+        return LOSS_SHOWN
+    return NOT_DECIDED
+
+
+def verdict_of(outcomes):
+    """The verdict for one width (the owner's decision, the plan's 12.8): the student is proposed only if the
+    conditions hold by the grades of each judge that decides. `outcomes`: {role: (whether the judge decides, its
+    outcome)}. Nothing is averaged or pooled across judges; the outcome of a judge that does not decide stands
+    beside."""
+    deciding = {role: outcome for role, (decides, outcome) in outcomes.items() if decides}
+    return {"verdict": PROPOSED if deciding and all(outcome == THE_CONDITIONS_HOLD for outcome in deciding.values()) else NOT_PROPOSED,
+            "by": deciding, "beside": {role: outcome for role, (decides, outcome) in outcomes.items() if not decides}}
+
+
 def final_reading(setting, student_dir):
     """The one scoring of a setting's two runs (final_prepare.FINAL for the final test). It reads the manifest and
     nothing else for what to score: every member is computed again (final_prepare.verified_manifest); each slice
     of each run must hold a ranking of exactly the manifest's lists; the chosen model's vectors must say that they
-    are of the delivered directory; the judge's view must be of the manifest's judge and of these runs. It scores
-    the manifest's arms. The result is written once: where it exists, nothing is scored.
+    are of the delivered directory; each of the manifest's three judges must have its view, of its model, with
+    its checked-in loading options and of these runs; a judge with a pooled pair that has no answer, or one that
+    can still be asked again, is a part that is missing, and a refusal. It scores the manifest's arms by each judge's grades, by one code (the reading under each grade a
+    pair without one could have, for each judge by itself: no judge's grade fills another's pair). A judge with
+    more pairs without a grade than that reading is made for has no figures: its outcome is TOO_MANY, of its own
+    kind. The outcome of the rule is named for each judge and width, and the verdict for each width: proposed
+    only if the conditions hold by the grades of both judges that decide. The result is written once: where it
+    exists, nothing is scored.
 
-    Before anything is measured, what is read beside the manifest's members (rankings, pools, the judge's store)
-    is recorded by SHA-256 in <result>.started.json. A stop between that and the result leaves that record and no
-    result; a later call then goes on only if every one of those files is as the record says. The reading is a
-    function of the manifest's members and of those files (the measures and the resamplings are seeded), so that
-    call computes the figures the first would have written: it completes the first scoring and is no second one.
-    If a file differs, it refuses and names it; what is done then is the coordinator's to say. Returns the result."""
+    Before anything is measured, what is read beside the manifest's members (rankings, pools, each judge's store
+    and its log) is recorded by SHA-256 in <result>.started.json. A stop between that and the result leaves that
+    record and no result; a later call then goes on only if every one of those files is as the record says. The
+    reading is a function of the manifest's members and of those files (the measures and the resamplings are
+    seeded), so that call computes the figures the first would have written: it completes the first scoring and
+    is no second one. If a file differs, it refuses and names it; what is done then is the coordinator's to say.
+    Returns the result."""
     import final_prepare
     student = final_prepare.unit_dir(student_dir, setting)
     result = os.path.join(student, "final", setting.result)
     if os.path.exists(result):
         raise SystemExit("refused: %s exists; a run is scored once" % result)
     manifest = final_prepare.verified_manifest(setting, student)
-    key, arms, runs = manifest["judge"]["key"], manifest["arms"], (setting.whole, setting.reserved)
-    view = judge_view(student, key)
-    if store.required_json(os.path.join(view, "identity.json")) != manifest["judge"]["identity"]:
-        raise SystemExit("refused: the judge's view is not of the manifest's judge")
-    if store.required_json(os.path.join(view, "judge", "exports.json")) != manifest["corpus_exports"]:
-        raise SystemExit("refused: the judge's store was made on other exports of the corpora than the manifest's")
+    arms, runs = manifest["arms"], (setting.whole, setting.reserved)
     for run in runs:
-        for name in student_judge.SHARED:
-            if os.path.realpath(os.path.join(view, "runs", run, name)) != os.path.realpath(os.path.join(student, "runs", run, name)):
-                raise SystemExit("refused: the judge's view of run %s is not of the unit's run (%s)" % (run, name))
         for name in GRADED + ("S",):
-            ranked, wanted = final_prepare.ranking_arms(os.path.join(view, "runs", run), name), set(manifest["rankings"])
+            ranked, wanted = final_prepare.ranking_arms(os.path.join(student, "runs", run), name), set(manifest["rankings"])
             if ranked != wanted:
                 raise SystemExit("refused: run %s, slice %s: the rankings are not the manifest's (without a ranking: %s; not in the manifest: %s)" % (
                     run, name, ", ".join(sorted(wanted - ranked)) or "none", ", ".join(sorted(ranked - wanted)) or "none"))
     chosen_run = manifest["choice"]["run"]
     embedded_from(student, setting, os.path.basename(chosen_run), os.path.join(student, chosen_run, "delivered"))
-    # A store that cannot be read yet (a pair that can still be asked) is refused before the scoring begins.
-    read_state(view, runs)
-    reads = what_is_read(view, runs)
+    views, states = {}, {}
+    for judge in manifest["judges"]:
+        key = judge["key"]
+        views[key] = admitted_view(student, manifest, judge, runs)
+        states[key] = grading_state(views[key], runs, GRADED)
+        # A pooled pair without an answer, or one that can still be asked again, is a part that is missing.
+        if states[key]["state"] in (NOT_THERE, CAN_BE_ASKED):
+            raise SystemExit("refused: %s (%s): %s (%d pairs without a grade, %d of them after their further requests)" % (
+                judge["role"], key, states[key]["state"], len(states[key]["pairs_without_a_grade"]), states[key]["of_them_after_their_further_requests"]))
+    reads = what_is_read(student, views, runs)
     started_path = result[:-len(".json")] + ".started.json"
     if os.path.exists(started_path):
         earlier = store.read_json(started_path)
@@ -654,14 +740,35 @@ def final_reading(setting, student_dir):
     whole = os.path.join(student, "runs", setting.whole)
     meta = {line["id"]: line for line in store.required_lines(os.path.join(whole, "queries", "meta.jsonl"))}
     held_by_a_passage = {line["id"] for line in store.required_lines(os.path.join(whole, "results", "audit-queries.jsonl")) if line["passages"]}
-    out = reading(student, view, key, runs, final_figures, (setting.whole, setting.reserved, [arm for arm in arms if arm != benchmark_eval.BASELINE], meta, held_by_a_passage))
-    chosen = "%s-256" % os.path.basename(chosen_run)
-    figures = out["arms"][chosen]["whole_corpus"] if chosen in out["arms"] else None
-    out.update({"of": manifest["of"], "manifest_sha256": student_deliver.sha256_of(os.path.join(student, "final", "manifest.json")), "manifest_arms": arms,
-                "manifest_commit": manifest["scripts"]["commit"], "delivered_identity": manifest["delivered"]["identity"],
-                "the_rule_is_read_on": "the interval that resamples clusters (conditions_on_the_clustered_interval, outcome_on_the_clustered_interval)",
-                "verdict": None if figures is None else {"arm": chosen, "conditions": figures["conditions_on_the_clustered_interval"], "outcome": figures["outcome_on_the_clustered_interval"],
-                                                       "every_condition_holds_under_every_grade": all(held(value) for value in figures["conditions_on_the_clustered_interval"].values())}})
+    job = (setting.whole, setting.reserved, [arm for arm in arms if arm != benchmark_eval.BASELINE], meta, held_by_a_passage)
+    # Every judge's measures side by side; then each judge's figures.
+    prepared = {key: None if states[key]["state"] == TOO_MANY else assignments_of(student, views[key], runs, states[key]["pairs_without_a_grade"], key) for key in views}
+    measure_all([(directory, run) for copies in prepared.values() if copies is not None for _, directory in copies[1] for run in runs])
+    chosen = os.path.basename(chosen_run)
+    judges, outcomes = [], {width: {} for width in FINAL_WIDTHS}
+    for judge in manifest["judges"]:
+        key, state = judge["key"], states[judge["key"]]
+        entry = {"role": judge["role"], "judge": key, "decides": judge["decides"], "judge_model": judge["identity"], "options_file": judge["options_file"],
+                 "state": state["state"], "pairs_without_a_grade": len(state["pairs_without_a_grade"]),
+                 "most_pairs_the_reading_under_each_grade_is_made_for": MOST_PAIRS_WITHOUT_GRADE, "arms_the_pairs_touch": state["arms"]}
+        if prepared[key] is None:
+            entry.update({"withheld": True, "assignments_measured": 0, "under": None, "arms": None})
+        else:
+            root, copies = prepared[key]
+            folded, under, assignments = figures_of(copies, final_figures, job)
+            if root is not None:
+                shutil.rmtree(root)
+            entry.update(dict({"withheld": False, "assignments_measured": assignments, "under": under}, **folded))
+        entry["outcomes"] = {width: TOO_MANY if entry["withheld"] else rule_outcome(entry["arms"]["%s-%s" % (chosen, width)]["whole_corpus"]) for width in FINAL_WIDTHS}
+        for width in FINAL_WIDTHS:
+            outcomes[width][judge["role"]] = (judge["decides"], entry["outcomes"][width])
+        judges.append(entry)
+    out = {"written_at": utc_now(), "of": manifest["of"], "run": setting.whole, "reserved_run": setting.reserved, "baseline": benchmark_eval.BASELINE,
+           "bootstrap": {"resamples": benchmark_eval.BOOTSTRAP_RESAMPLES, "seed": benchmark_eval.BOOTSTRAP_SEED},
+           "manifest_sha256": student_deliver.sha256_of(os.path.join(student, "final", "manifest.json")), "manifest_arms": arms, "manifest_commit": manifest["scripts"]["commit"],
+           "delivered_identity": manifest["delivered"]["identity"], "chosen_model": chosen, "widths": list(FINAL_WIDTHS),
+           "the_rule_is_read_on": "the interval that resamples clusters (conditions_on_the_clustered_interval, outcome_on_the_clustered_interval), on the whole corpus, for the chosen model at each width",
+           "verdict": {width: verdict_of(outcomes[width]) for width in FINAL_WIDTHS}, "judges": judges}
     if os.path.exists(result):
         raise SystemExit("refused: %s exists; a run is scored once" % result)
     store.write_json(result, out)
@@ -671,7 +778,7 @@ def final_reading(setting, student_dir):
 def final(arguments):
     import final_prepare
     out = final_reading(final_prepare.FINAL, arguments.student_dir)
-    print(json.dumps({key: value for key, value in out.items() if key != "under"}, indent=1))
+    print(json.dumps(dict(out, judges=[{name: value for name, value in judge.items() if name not in ("under", "arms")} for judge in out["judges"]]), indent=1))
 
 
 def choose(arguments):
