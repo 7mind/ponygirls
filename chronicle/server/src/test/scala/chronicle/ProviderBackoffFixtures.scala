@@ -171,7 +171,7 @@ object ProviderBackoffFixtures {
   /** The production ModelHttp of `config` (its statuses typed when `indexing.providerBackoff` is on) over `client`. */
   def http(client: org.http4s.client.Client[IO],config: Config): ModelHttp = {
     val clock=new JavaModelTelemetryClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO])
-    (for { telemetry <- ModelTelemetry.make(clock); admission <- ModelAdmission.make(config.indexing) } yield new ModelHttp(client,telemetry,admission,ModelHttp.Statuses.of(config))).unsafeRunSync()
+    (for { telemetry <- ModelTelemetry.make(clock); admission <- ModelAdmission.make(config.indexing) } yield new ModelHttp(client,telemetry,admission,ModelHttp.Statuses.of(config),ModelFixtures.marks)).unsafeRunSync()
   }
   /** One claim of `worker` in the configured order: today's iteration, or the first fresh lane of the waiting order. */
   def once(worker: Worker,config: Config): Boolean = ClaimOrderMode.of(config) match {

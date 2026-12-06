@@ -35,6 +35,9 @@ object ChroniclePlugin extends PluginDef {
   make[ModelUsageView]
   make[ExpressionHintIndex].from[PostgresExpressionHintIndex]
   make[ModelHttp.Statuses].from { (config: Config) => ModelHttp.Statuses.of(config) }
+  // The one recorder of the process's model calls, whose marks its three model clients tell (ModelMarks).
+  make[ponygirls.retrieval.ModelRecorder].from { () => new ponygirls.retrieval.ModelRecorder(ponygirls.retrieval.MonotonicNanos.system) }
+  make[ModelMarks].from { (recorder: ponygirls.retrieval.ModelRecorder) => ModelMarks.of(recorder) }
   make[ModelHttp]
   make[ProblemPassageAnnotator].from[OpenAIProblemPassageAnnotator]
   make[Embedder].from[OpenAIEmbedder]

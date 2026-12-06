@@ -137,7 +137,7 @@ abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSui
           .mapObject(_.add("usage",Json.obj("prompt_tokens"->Json.fromInt(1),"completion_tokens"->Json.fromInt(1))))
         Response[IO](Status.Ok).withEntity(response.noSpaces)
       }}
-      val model=new OpenAIProblemPassageAnnotator(new ModelHttp(Client.fromHttpApp(app),store,admission),config)
+      val model=new OpenAIProblemPassageAnnotator(new ModelHttp(Client.fromHttpApp(app),store,admission,ModelFixtures.marks),config)
       val worked4=new Worker(archive,model,embedding,config,catalog,admission,logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots).once.unsafeRunSync(); assert(worked4)
       if(exhaust) {
         assertEquals(requests.size,6); assertEquals(embedding.batches.flatten.size,64); assertEquals(archive.publications.size,0)

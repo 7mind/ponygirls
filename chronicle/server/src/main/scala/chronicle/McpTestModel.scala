@@ -3,6 +3,7 @@ package chronicle
 import cats.effect.IO
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
+import ponygirls.retrieval.AnnotationPurpose
 
 object McpRunLimits {
   val maximumEvents = 256
@@ -154,12 +155,14 @@ object McpToolModelCodec {
   }
 }
 
+/** Each request is one model call (`http.marks`): a reply that [[McpToolModelCodec.reply]] refuses is a failed one. */
 final class OpenAIMcpTestModel(http: ModelHttp,config: ModelConfig) extends McpTestModel {
   val metadata: McpRunModel = McpToolModelCodec.metadata(config)
   def request(messages: Vector[Json],tools: List[McpRunToolDefinition]): Json = McpToolModelCodec.request(config,messages,tools)
   def complete(owner: String,request: Json,tools: List[McpRunToolDefinition]): IO[McpModelReply] = IO.defer {
     McpRunJson.check(request,McpRunLimits.maximumRequestBytes,"mcp-context-limit")
-    http.post(ModelCallContext(owner,ModelWorkload.McpTest),config.endpoint,config.credentialFile,config.timeoutSeconds,config.maxResponseBytes.min(McpRunLimits.maximumProviderBytes),request)
-      .map(McpToolModelCodec.reply(_,tools))
+    http.marks.annotation(AnnotationPurpose.McpTest)(call =>
+      http.post(call,ModelCallContext(owner,ModelWorkload.McpTest),config.endpoint,config.credentialFile,config.timeoutSeconds,config.maxResponseBytes.min(McpRunLimits.maximumProviderBytes),request)
+        .map(McpToolModelCodec.reply(_,tools)))
   }
 }

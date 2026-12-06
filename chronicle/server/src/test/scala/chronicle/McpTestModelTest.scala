@@ -181,7 +181,7 @@ class McpTestModelTest extends munit.FunSuite {
       for {
         store <- ModelTelemetry.make(new JavaModelTelemetryClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]))
         admission <- ModelAdmission.make(IndexingCapacity.defaults)
-        model=new OpenAIMcpTestModel(new ModelHttp(Client.fromHttpApp(app),store,admission),config.copy(credentialFile=file))
+        model=new OpenAIMcpTestModel(new ModelHttp(Client.fromHttpApp(app),store,admission,ModelFixtures.marks),config.copy(credentialFile=file))
         _ <- model.complete(identity.user.id,model.request(initial,definitions),definitions)
         owner <- store.snapshot(identity.user.id)
         other <- store.snapshot("other")

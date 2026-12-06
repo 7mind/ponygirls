@@ -21,7 +21,7 @@ abstract class ModelAccountingContract extends munit.FunSuite {
   private def row(value: ModelUsageSnapshot,purpose: ModelWorkload): ModelWorkloadUsage = value.samples.find(_.purpose==purpose).get
   private val usage=Json.obj("prompt_tokens"->Json.fromInt(11),"completion_tokens"->Json.fromInt(7),"completion_tokens_details"->Json.obj("reasoning_tokens"->Json.fromInt(3)))
   private def reply(finish: String,content: String): Json = Json.obj("usage"->usage,"choices"->Json.arr(Json.obj("finish_reason"->Json.fromString(finish),"message"->Json.obj("content"->Json.fromString(content)))))
-  private def post(http: ModelHttp,config: Config,url: String,context: ModelCallContext): IO[Json] = http.post(context,url,config.annotation.credentialFile,1,65536,Json.obj())
+  private def post(http: ModelHttp,config: Config,url: String,context: ModelCallContext): IO[Json] = http.post(ModelFixtures.unmarked,context,url,config.annotation.credentialFile,1,65536,Json.obj())
 
   test("BG/GoodCommunication: actual annotation HTTP usage survives truncation and downstream schema failures without changing model policy") {
     val config=configured
@@ -39,7 +39,7 @@ abstract class ModelAccountingContract extends munit.FunSuite {
       store <- telemetry(config)
       admission <- ModelAdmission.make(config.indexing)
       _ <- connection(app,config).use { (client,url) =>
-        val service=new OpenAIProblemPassageAnnotator(new ModelHttp(client,store,admission),config.copy(annotation=config.annotation.copy(endpoint=url)))
+        val service=new OpenAIProblemPassageAnnotator(new ModelHttp(client,store,admission,ModelFixtures.marks),config.copy(annotation=config.annotation.copy(endpoint=url)))
         val messages=List(Message("u",None,"user","synthetic",None,0))
         for {
           results <- responses.traverse(_ => service.annotate("a",ProblemPassages.Source(messages).next(ProblemPassages.SourceCursor.start).get,None).attempt)
@@ -67,7 +67,7 @@ abstract class ModelAccountingContract extends munit.FunSuite {
       store <- telemetry(config)
       admission <- ModelAdmission.make(config.indexing)
       _ <- connection(app,config).use { (client,url) =>
-        val service=ModelFixtures.embedder(new ModelHttp(client,store,admission),config.copy(embedding=config.embedding.copy(endpoint=url)))
+        val service=ModelFixtures.embedder(new ModelHttp(client,store,admission,ModelFixtures.marks),config.copy(embedding=config.embedding.copy(endpoint=url)))
         for {
           _ <- service.documents("a",List("one","two"))
           _ <- service.query("b","query")
@@ -99,9 +99,9 @@ abstract class ModelAccountingContract extends munit.FunSuite {
       store <- telemetry(config)
       admission <- ModelAdmission.make(config.indexing)
       _ <- connection(app,config).use { (client,url) =>
-        val http=new ModelHttp(client,store,admission)
+        val http=new ModelHttp(client,store,admission,ModelFixtures.marks)
         List.fill(6)(ModelWorkload.values.toList).flatten.parTraverse_ { purpose =>
-          http.post(ModelCallContext("a",purpose),url,config.annotation.credentialFile,3,65536,Json.obj("embedding"->Json.fromBoolean(!purpose.hasOutput))).void
+          http.post(ModelFixtures.unmarked,ModelCallContext("a",purpose),url,config.annotation.credentialFile,3,65536,Json.obj("embedding"->Json.fromBoolean(!purpose.hasOutput))).void
         }
       }
       finalCounts <- counts.get
@@ -124,7 +124,7 @@ abstract class ModelAccountingContract extends munit.FunSuite {
       store <- telemetry(config)
       admission <- ModelAdmission.make(config.indexing)
       _ <- connection(app,config).use { (client,url) =>
-        val http=new ModelHttp(client,store,admission)
+        val http=new ModelHttp(client,store,admission,ModelFixtures.marks)
         val context=ModelCallContext("a",ModelWorkload.McpTest)
         for {
           first <- post(http,config,url,context).start
@@ -159,7 +159,7 @@ abstract class ModelAccountingContract extends munit.FunSuite {
         store <- telemetry(config)
         admission <- ModelAdmission.make(config.indexing)
         _ <- connection(app,config).use { (client,url) =>
-          val http=new ModelHttp(client,store,admission)
+          val http=new ModelHttp(client,store,admission,ModelFixtures.marks)
           val context=ModelCallContext("a",ModelWorkload.McpTest)
           for {
             fiber <- post(http,config,url,context).attempt.start
@@ -186,7 +186,7 @@ abstract class ModelAccountingContract extends munit.FunSuite {
         store <- telemetry(config)
         admission <- ModelAdmission.make(config.indexing)
         _ <- connection(app,config).use { (client,url) =>
-          new ModelHttp(client,store,admission).post(ModelCallContext("a",ModelWorkload.McpTest),url,config.annotation.credentialFile,1,bound,Json.obj()).attempt.flatMap { result =>
+          new ModelHttp(client,store,admission,ModelFixtures.marks).post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.McpTest),url,config.annotation.credentialFile,1,bound,Json.obj()).attempt.flatMap { result =>
             store.snapshot("a").map { snapshot =>
               assert(result.isLeft); val value=row(snapshot,ModelWorkload.McpTest)
               assertEquals(value.inFlight,0); assertEquals(value.finishedCalls,1L); assertEquals(value.failedCalls,1L); assertEquals(value.input.unknownCalls,1L)
@@ -213,8 +213,8 @@ class InProcessModelAccountingTest extends ModelAccountingContract {
       }
       admission <- ModelAdmission.make(config.indexing)
       app: HttpApp[IO]=cats.data.Kleisli(_ => calls.update(_+1).as(Response[IO](Status.Ok).withEntity("{}")))
-      http=new ModelHttp(Client.fromHttpApp(app),wrapped,admission)
-      request=http.post(ModelCallContext("a",ModelWorkload.McpTest),config.annotation.endpoint,config.annotation.credentialFile,1,65536,Json.obj())
+      http=new ModelHttp(Client.fromHttpApp(app),wrapped,admission,ModelFixtures.marks)
+      request=http.post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.McpTest),config.annotation.endpoint,config.annotation.credentialFile,1,65536,Json.obj())
       fiber <- request.start
       _ <- acquired.get
       cancelling <- fiber.cancel.start
@@ -238,8 +238,8 @@ class InProcessModelAccountingTest extends ModelAccountingContract {
       admission <- ModelAdmission.make(config.indexing)
       response=Response[IO](Status.Ok).withEntity("""{"usage":{"prompt_tokens":9,"completion_tokens":4}}""")
       client=Client[IO](_ => Resource.make(IO.pure(response))(_ => releasing.complete(()).void *> release.get))
-      http=new ModelHttp(client,store,admission)
-      fiber <- http.post(ModelCallContext("a",ModelWorkload.McpTest),config.annotation.endpoint,config.annotation.credentialFile,1,65536,Json.obj()).start
+      http=new ModelHttp(client,store,admission,ModelFixtures.marks)
+      fiber <- http.post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.McpTest),config.annotation.endpoint,config.annotation.credentialFile,1,65536,Json.obj()).start
       _ <- releasing.get
       cancelling <- fiber.cancel.start
       _ <- release.complete(())
