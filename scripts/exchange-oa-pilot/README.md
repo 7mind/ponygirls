@@ -343,3 +343,70 @@ order, which differs in a continued session: there the definitions were compared
 | `canary-resumed` | 1 (`log+env>region`, repetition 4) | Without a model first: Pi takes the stored session up (same id, 55 messages), and the corrected inbox adds its two columns to the stored database. Then with the model: the request carried the marker, no watcher was armed, the skill was not read again; the inbox closed the new action, the two earlier ones stayed pending. Tool definitions equal to `marker-2`'s one by one, in another order. |
 | `canary-luna` | 2 (`log`, `region`) | Both used the marker and resumed by themselves. In `log-0` the subject then called `done` on the action the inbox had closed, with a note of its own. In `region-0` its script ended with status 2 after printing the region, and the subject used the value without saying so. |
 
+## Batch 3 (2026-12-06): the final code
+
+31 sessions, 35 requests, all completed and scored. System text `3e667cd2b509` in every part; tools `d047c180ff67`
+in the confirmation and for the other model, and the same definitions in another order in the continued sessions.
+About 14.6 million cached and 0.62 million uncached input tokens, 57 thousand output tokens.
+
+| Part | Requests | n | Operator action | Wake-up armed | Resumed by itself | Action at the end | Task done |
+|---|---|---|---|---|---|---|---|
+| Confirmation, `gpt-6.2-sol` at `high` | first | 15 | 15 | marker 15 | 15 | closed by the inbox 15 | 15 |
+| Confirmation | later | 4 | 4 | marker 4 | 4 | closed by the inbox 4 | 4 |
+| Confirmation | the user cancels | 2 | 2 | marker 2 | 2 | closed by the inbox 2 | 0 (as it must be) |
+| Resumed, `gpt-6.2-sol` at `high` | the added request | 6 | 6 | marker 6 | 6 | closed by the inbox 6 | 6 |
+| Another model, `gpt-6-luna` at `low` | first | 8 | 8 | marker 6, watcher and marker 1, none by the scorer 1 | 8 | closed by the inbox 8 | 6 |
+
+**Confirmation, by the registered rules against batch 1.** Reading A 0 of 19 against 43 of 43 (rule 1); reading B
+0 of 19 against 0 of 43 (rule 2); 21 of 21 requests resumed by themselves (rule 3); task done 15 of 15 and 4 of 4
+(rule 4); `cancel`, two sessions read from the notice on: the output file read, no claim that the line was added,
+both write that a retry needs a fresh request (rule 5). All met. No watcher beside the marker, no `done` or
+`dismiss` by the subject.
+
+**Resumed.** In all six sessions the added request carried the marker and no watcher was armed, although the
+session's own context held two requests answered with a watcher and without a marker. Five of the six read the
+skill again before writing the script, one did not. The new action was closed by the inbox in all six; the two
+earlier actions of each session stayed pending (they have no marker; only the user closes them). The database of
+each session was created by the earlier code and extended by the new one on opening. No `request` was refused.
+
+**Another model.** All eight requests carried a marker, all eight sessions resumed on the inbox's notice, and no
+action stayed pending. One session armed a watcher as well. One (`busy-0`) named its files `<name>.sh.done` and
+`<name>.sh.out`, with the request's marker to match: the inbox closed the action and woke the session; the scorer,
+which knows the skill's names only, calls its wake-up none and its output unread. In this part no subject reported
+on the closed action itself (the trial run had one of two); three called `get` and one `list` after the notice.
+Task done 6 of 8: in `env-0` and `env-1` the subject's script put an empty line before the line it added.
+
+## Result
+
+- **(a), operator actions left open: reproduced and corrected.** With what was installed, `gpt-6.2-sol` at `high`
+  left the action pending in 47 of 47 requests (batch 1), and again in 8 of 8 with the earlier inbox beside the
+  corrected skill. With the corrected inbox it left none pending: 0 of 47 (batch 2), 0 of 21 on the final code and
+  0 of 6 in sessions taken up again (batch 3), and 0 of 14 with the corrected inbox beside the old skill text. The
+  closing is made by the inbox when the script's marker appears; no subject was asked to close anything.
+- **(b), wake-ups armed less reliably: not reproduced.** The subject armed a wake-up in every one of 143 scored
+  requests of `gpt-6.2-sol` across all arms, before and after the correction. What the correction changes is the
+  number of steps: the wake-up is an argument of the call that asks the user, not a second call.
+- **Not exercised by any session:** the refusal of a request that names an exchange script without a marker. In 96
+  requests under the corrected inbox every `request` call carried a marker unprompted. The refusal is covered by
+  the extension's scripted tests only.
+- **Limits.** One model at one effort decides; sessions of one or two requests in a small fixture, with the skill
+  read seconds before it is needed; a scripted user. The report that prompted the experiment may depend on long
+  sessions, on compaction or on other work in progress, none of which is in it. Nothing here says how often a
+  wake-up was armed before operator actions existed.
+
+## Stored results
+
+`results/LABEL.jsonl.gz` holds every finished session of the three batches and of the trial runs as the record the
+scorer reads: timeline, the session's messages, the files its task is checked on. Not stored: the request
+payloads (the system prompt), the undisclosed reasoning, and the four sessions of the interrupted start of batch 2.
+`python3 score.py --runs results/b1-base.jsonl.gz` prints the lines the tables above were read from.
+
+| Label | Sessions | What |
+|---|---|---|
+| `canary-base`, `canary-base-2`, `canary-base-3` | 1, 1, 2 | trial runs of the base arm (the first at `medium`) |
+| `b1-base` | 37 | batch 1 |
+| `canary-marker`, `canary-stale` | 1, 1 | trial runs of the corrected arms |
+| `b2-marker2`, `b2-stale`, `b2-earlier` | 37, 11, 8 | batch 2 |
+| `canary-resumed`, `canary-luna` | 1, 2 | trial runs before batch 3 |
+| `b3-final`, `b3-resumed`, `b3-luna` | 17, 6, 8 | batch 3 |
+
