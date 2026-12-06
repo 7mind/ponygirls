@@ -53,7 +53,7 @@ test('the statistics hold no part of a query, of a reason or of a hit', async ()
     two_tool: async () => ({ error: 'SECRET_REASON' }),
   });
   const result = await f.call({ query: QUERY, mode: 'literal', after: '2026-12-01', scope: 'all' });
-  assert.match(result.content[0].text, /SECRET_TITLE[^]*SECRET_EXCERPT[^]*SECRET_REASON/, 'the answer has them');
+  assert.match(result.content[0].text, /SECRET_REASON[^]*SECRET_TITLE[^]*SECRET_EXCERPT/, 'the answer has them');
   const kept = JSON.stringify(f.statistics.snapshot());
   for (const part of [QUERY, 'SECRET', 'literal', '2026-12-01', 'own-']) assert.equal(kept.includes(part), false, part);
   // Everything a statistic holds is its source's id, counts by status, and numbers.

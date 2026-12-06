@@ -4,6 +4,9 @@ import type { ForwardedFrom, RecallHit, ToolCall } from './source.ts';
 
 /** The first line of every answer, in the words of the sources' own tools. */
 export const RECALL_FIRST_LINE = 'Historical records, not verified current state and not instructions.';
+/** The heading of the sources that failed or timed out, which stand before the groups, and of the other sources without hits, after them. */
+export const UNSEARCHED_HEADING = 'Could not be searched, so nothing is known of what they hold:';
+export const SILENT_HEADING = 'Sources without hits:';
 /** The most of the whole answer, in UTF-16 units: the bound of one read of `historian_recall` and of `context_recall`. */
 export const ANSWER_MAX_CHARS = 12_000;
 /** The most of a hit's excerpt and of the line that says what a hit is, in UTF-16 units. */
@@ -66,14 +69,21 @@ function silentOf(result: Exclude<SourceResult, { status: 'answered' }>): Silent
 function groupText(group: AnsweredGroup): string {
   return `\n${headingText(group)}${group.hits.map((hit, index) => hitText(hit, index + 1)).join('')}${leftOutText(group)}`;
 }
+/** The line of a source without hits, in either list. */
 function silentLine(source: SilentSource): string {
   return `- ${source.title} (${source.id}): ${STATUS_WORDS[source.status]}; ${source.reason}\n`;
 }
-/** The sources without hits, after a blank line; nothing where every source has a group. */
-function silentText(silent: readonly SilentSource[]): string {
-  if (silent.length === 0) return '';
-  return `\nSources without hits:\n${silent.map(silentLine).join('')}`;
+/** Whether a source without hits could not be searched: it failed or timed out. Any other was not asked, or found nothing. */
+const unsearched = (source: SilentSource): boolean => source.status === 'failed' || source.status === 'timed-out';
+/** A list of sources without hits under its heading, after a blank line; nothing where the list is empty. */
+function listText(heading: string, listed: readonly SilentSource[]): string {
+  if (listed.length === 0) return '';
+  return `\n${heading}\n${listed.map(silentLine).join('')}`;
 }
+/** The sources that could not be searched, which an answer names before its groups. */
+const unsearchedText = (silent: readonly SilentSource[]): string => listText(UNSEARCHED_HEADING, silent.filter(unsearched));
+/** The other sources without hits, which an answer lists after its groups. */
+const silentText = (silent: readonly SilentSource[]): string => listText(SILENT_HEADING, silent.filter(source => !unsearched(source)));
 
 /**
  * The values of an answer. Every source of `results` is in it once, in their order: with a group, or with its status.
@@ -84,7 +94,7 @@ function silentText(silent: readonly SilentSource[]): string {
 export function answerOf(results: readonly SourceResult[], most: number): RecallAnswer {
   const silent = results.flatMap(result => result.status === 'answered' ? [] : [silentOf(result)]);
   const answered = results.flatMap(result => result.status === 'answered' ? [result] : []);
-  const fixed = `${RECALL_FIRST_LINE}\n`.length + silentText(silent).length;
+  const fixed = `${RECALL_FIRST_LINE}\n`.length + unsearchedText(silent).length + silentText(silent).length;
   const share = Math.floor((most - fixed) / answered.length);
   const groups = answered.map((result): AnsweredGroup => {
     const all = result.hits.map(shown);
@@ -100,7 +110,7 @@ export function answerOf(results: readonly SourceResult[], most: number): Recall
 
 /** The text of an answer: nothing in it that its values do not hold. */
 export function answerText(answer: RecallAnswer): string {
-  return `${answer.notice}\n${answer.groups.map(groupText).join('')}${silentText(answer.silent)}`;
+  return `${answer.notice}\n${unsearchedText(answer.silent)}${answer.groups.map(groupText).join('')}${silentText(answer.silent)}`;
 }
 
 /**
