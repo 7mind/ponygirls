@@ -4,12 +4,14 @@ The parts of Blabber together as the Home Manager module deploys them, for what 
 `docs/drafts/20261127-1430-blabber-product-design.md`, section 13.3, block "U19."): Chromium and (part B) real Pi
 sessions against the packaged native executable behind the listener the module renders, on an owned database, never
 the owner's instance; and (part C) the module's cutover check, search by meaning with a scripted embedding endpoint,
-and a measurement of the native password sign-in on two CPU targets (the packaged default and the oldest baseline). Not a flake check and not a member of `scripts/verify`: it is run by hand.
+a measurement of the native password sign-in on two CPU targets (the packaged default and the oldest baseline), and
+the dashboard's Models view on what the server's own loop recorded. Not a flake check and not a member of
+`scripts/verify`: it is run by hand.
 
 ```bash
 blabber/integration/run.sh browser                      # every scenario of part A (Chromium and the server)
 blabber/integration/run.sh sessions                     # every scenario of part B (real Pi sessions)
-blabber/integration/run.sh part-c                       # every scenario of part C (cutover, search by meaning, the measurement)
+blabber/integration/run.sh part-c                       # every scenario of part C (cutover, search by meaning, the measurement, the Models view)
 blabber/integration/run.sh full                         # every scenario of the unit
 blabber/integration/run.sh page-through-proxy retention-leaves-no-index-row   # named scenarios
 ```
@@ -69,7 +71,7 @@ poll (the extension's 25 s `waitMs` is its subject), and about a minute for `par
    recorder passes each request on and its answer back unchanged, and keeps the whole of every request in memory (request
    line, headers, body and every string of the body's JSON, keys included; never printed), in order of arrival, so that
    a scenario can ask which of a message's markers reached the endpoint in a range of arrivals, in any field or chunk. `serve` runs with that rendering only during
-   search-by-meaning (with an endpoint, the dashboard's automatic mode is Hybrid, which sees a message only once it is
+   search-by-meaning and models-view (with an endpoint, the dashboard's automatic mode is Hybrid, which sees a message only once it is
    embedded: the other scenarios keep the rendering without one). `environment.nix` also builds, for the measurement,
    the packaged executable's native artifact again for the oldest baseline, `-march=compatibility`, through the
    packaging's `cpuTarget` parameter (`blabber.nativeArtifact.override { cpuTarget = { march = "compatibility";
@@ -264,7 +266,7 @@ and the profile takes its session cookie (`World.signedInTab`), as the browser w
 | `lib/deadline.ts`, `lib/held.ts` | A deadline on an awaited event (its timer cleared when either side wins); answers held back from the page |
 | `lib/provider.ts`, `lib/pi.ts` | Part B: the scripted model provider; Pi sessions (RPC, terminal in tmux), their slots and ends |
 | `scenarios/index.ts` | Every scenario of U19 in `full`'s order, each with its limit; the conditional one |
-| `scenarios/*.ts` | Part A's scenarios; `sessions.ts` part B's; `cutover.ts`, `meaning.ts`, `measurement.ts` part C's |
+| `scenarios/*.ts` | Part A's scenarios; `sessions.ts` part B's; `cutover.ts`, `meaning.ts`, `measurement.ts`, `models.ts` part C's |
 | `tsconfig.json` | The type check: `node_modules/.bin/tsc -p blabber/integration/tsconfig.json` after a run linked `node_modules` (Node on `PATH`) |
 
 ## Adding a scenario
@@ -414,7 +416,7 @@ server labels only answered requests), so a refusal is attributed by its route, 
   two rooms (bob's to the operator in the session's room, the operator's to bob in the other); neither is a hit and no
   request the provider received holds its marker; nor does a message of a room alice is not in.
 
-Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`):
+Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`, `models.ts`):
 
 - **cutover-port-check.** The port is the run's backend port inside the namespace (the rendered check must name
   `127.0.0.1` and it; never 47333). "A process holding the backend port": a child of the driver (Node) listening there,
@@ -468,3 +470,38 @@ Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`):
   server writes no request line for a sign-in, so no server-side duration exists. Reported per build: median,
   quartiles, range and count; per round also the load at its start and end. It passes when every sign-in of both builds
   was answered 200.
+- **models-view** (unit V6 of the embedding models; no entry of the block). The one place where the page of the
+  Models view meets a real server's answers: the packaged executable with the scripted endpoint as its declared
+  embedding model (the second rendering, to which the scenario switches `serve` and from which it switches back), its
+  own loop writing at the minute boundaries of its clock, its plane behind its admission and the rendered proxy. The
+  dashboard's Chromium cases answer `/api/models/v1` from example answers of the shared plane
+  (`web/README.md`, "Tests"), and the server's suites have no page. Without a page first: through the proxy the
+  view's resource answers a request without a credential 401 `unauthorized` and alice's issued token 403 `forbidden`.
+  In alice's tab the user menu's items are Account, Access tokens, Models, Sign out, and the view shows the card of
+  the declared model (`contract-suite-scripted`, in use, "Declared in configuration"). "What the server recorded":
+  alice posts three messages in a room of her own (`00-models-…`), a barrier message of the operator's in
+  `<room>.index` reaches the endpoint, and her Semantic search of the room finds all of hers with `pending` 0; so the
+  documents' client and the queries' client have each called the endpoint. The store is the run's one store, and the
+  server of search-by-meaning wrote its minutes under the same adoption, the minute it stopped in among them: a
+  recorded minute with calls is therefore no evidence of this server's loop. The scenario reads, before alice posts,
+  what the hour's data lists for the current minute (the Latency chart's data, the calls chosen as Documents and as
+  Queries; 0 while the minute is not recorded) and requires more of each after the boundary. A stopped server writes
+  nothing more and a running one writes a minute only at the boundary that ends it, so an increase is this server's
+  loop having written the minute. That needs the reading before, the posts, their embedding and the search within
+  one minute of the clock (the host's, which is the server's); where a boundary passed meanwhile the scenario does
+  them again in the minute that began, at most three times (not a repeat of a check that failed: no check is made
+  until they fit). **The one wait in real time**: from the answer of the search the scenario reopens the view every
+  2 s, as a reader would, until that minute is listed with more calls of both clients, at most 90 s
+  (`RECORDED_POINT_MS`: the rest of the minute, the loop's write and a read; the bound of this wait alone, no
+  product deadline; a minute that shows after it fails the scenario as one that never shows). The duration of the
+  scenario therefore depends on where in a minute it begins; it reports the wait (`models-view: alice's minute was
+  listed … s after her search was answered`). Then, the view opened once more so that its summary was asked after the
+  write: the minute is listed for all calls with a median latency, the Latency chart draws the hour's points, the
+  tile of the calls counts at least the minute's, the index line has its four figures in messages, they add up
+  (embedded, waiting and failed are what the index is to hold) and at least alice's messages are embedded (the index
+  holds every indexed message of the run, so the scenario states no total), and no element of the view carries a
+  `style` attribute; a violation of the page's content security policy would be a console error, which fails any
+  scenario. Lines and failures name counts only. Not shown here: which reading of the index the line is when the
+  loop's probe failed at that boundary (the line is then an earlier reading of this run, or none, and the scenario
+  may fail on it); the other ranges; a hold; a server without an endpoint (the Chromium cases and the server's
+  suites).
