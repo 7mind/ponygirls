@@ -27,7 +27,7 @@ abstract class FindContract(adapter: StorageAdapter) extends ContractSuite {
   protected val Lock: List[Double] = List(0.0, 0.0, 1.0, 0.0)
   private val Apart = List(0.0, 1.0, 0.0, 0.0)
   /** Three nearest, read in pages of two. */
-  protected val Small: FindBounds = FindBounds(3, 2, 2)
+  protected val Small: FindBounds = FindBounds(3, 2)
   protected val ByKey: SearchSort = SearchSort("key", "asc")
 
   /** A record of a corpus. `title` and `lock`: the angles, in radians, of its title from `Rollback` and of its
@@ -411,48 +411,6 @@ abstract class FindContract(adapter: StorageAdapter) extends ContractSuite {
       assertEquals(held.rows.map(row => (row.summary.revision, row.evidence.map(entry => (entry.kind, entry.revision, entry.excerpt)))), Vector((2L, Vector((EvidenceKind.Meaning, 2L, "Harbour notes")))))
     } })
   }
-  /** Registered by the stores whose bounds let a read after the first carry several pages
-    * (`ItemRepository.findBounds`): bounds with such reads against bounds whose every read is a page, through the
-    * port, on a generated store. Records are nearer to `Rollback` in the order of their numbers and to `Lock` in a
-    * shuffled one; every record has the tag `all`, every second `half`, four of them `few`, and one in ten is
-    * archived. */
-  protected def laterReads(): Unit = check("X4: on a generated store, a find whose later reads of a ranking ask for several pages answers as one whose every read is a page: under contexts that few, half and all of the records pass, in the modes that read nearest sets, and where a publication without its item fails the find") {
-    val count = 48
-    val byLock = new scala.util.Random(20261205L).shuffle((1 to count).toVector)
-    val records = (1 to count).toVector.map { n =>
-      val tags = Vector("all") ++ Option.when(n % 2 == 0)("half") ++ Option.when(n % 12 == 5)("few")
-      Record(f"p:gen-$n%02d", if (n % 3 == 0) "decision" else "fact", if (n % 10 == 7) "archived" else "actual", (if (n % 3 == 1) "Release" else "Deploy") + s" note $n", 0.03 * n, 0.03 * byLock(n - 1), tags, if (n % 2 == 0) Alice else Bot)
-    }
-    val queries = for {
-      context <- Vector("tag:few", "tag:half", "tag:all", "tag:half archived:all", "type:decision tag:half", "-tag:half")
-      text <- Vector("deploy", "mode:semantic deploy", "flake lock")
-    } yield s"$context $text"
-    val asked = queries ++ Vector("(tag:few deploy) OR (tag:half flake lock)", "mode:semantic ((tag:half deploy) OR (tag:all nix) OR (tag:few release))")
-    /** Every page of each query's answer, or its refusal, under bounds of `perText` records and pages of five. */
-    def answers(storage: HaystackStorage, perText: Int, later: Int): IO[Vector[Either[Any, Vector[FindPage]]]] =
-      asked.traverse(query => pages(storage.items, input(query, limit = 7, evidence = true, bounds = FindBounds(perText, 5, later))).attempt.map(_.left.map {
-        case fault: Fault => (fault.code, fault.getMessage)
-        case other => other
-      }))
-    run(adapter.store.use { store => for {
-      storage <- loaded(store, records)
-      sound <- Vector(4, 20).traverse(perText => Vector(5, 10, 50).traverse(answers(storage, perText, _)))
-      few <- storage.items.find(input("mode:semantic tag:few deploy", bounds = FindBounds(4, 5, 50)))
-      // A publication without an item, farther from both query vectors than every record.
-      _ <- planted(storage, "p:ghost", 1L)
-      broken <- Vector(4, 20).traverse(perText => Vector(5, 10, 50).traverse(answers(storage, perText, _)))
-    } yield {
-      // The records with the tag that are not archived, nearest first: the last of them is the 37th of the ranking.
-      assertEquals(keys(few), Vector("p:gen-05", "p:gen-29", "p:gen-41"))
-      for ((byBounds, at) <- (sound ++ broken).zipWithIndex; later <- byBounds.tail; ((paged, read), query) <- byBounds.head.zip(later).zip(asked))
-        assertEquals(read, paged, s"$query, the bounds' place $at")
-      assert(sound.flatten.flatten.forall(_.isRight), "every find of the sound store is answered")
-      val refused = broken.map(_.head.count(_.isLeft))
-      assertEquals(broken.flatten.flatten.collect { case Left(refusal) => refusal }.distinct, Vector[Any](("unavailable", "invalid published projection identity")))
-      // A set that fills before the ranking's end never reaches the planted publication; the larger set fills less often.
-      assert(refused.forall(n => n > 0 && n < asked.length) && refused(1) > refused(0), refused.toString)
-    } })
-  }
   check("K1: a request without search text, and a lexical one, pass on a storage whose index fails every nearest set that is read") {
     run(adapter.store.use { store => for {
       storage <- loaded(store, Vector(harbour))
@@ -469,13 +427,11 @@ abstract class FindContract(adapter: StorageAdapter) extends ContractSuite {
 }
 
 class MemoryFindTest extends FindContract(MemoryStorageAdapter) {
-  laterReads()
   check("X3: under production's bounds 150 records with the word are 100 by meaning and by the word, and 50 by the word only") {
     val records = (1 to 150).toVector.map(n => Record(f"p:nix-$n%03d", "fact", "actual", f"Nix note $n%03d", 0.01 * n, 0.01 * n, Vector.empty, Alice))
     run(MemoryStorageAdapter.store.use { store => for {
       storage <- loaded(store, records)
-      _ = assertEquals(storage.items.findBounds, FindBounds.weighed(policy))
-      asked = FindInput(FindPlan.of("nix", Parser.parseUnified("nix")), Some(RetrievalMode.Hybrid), Map(0 -> Rollback), FindOrder.Relevance, None, FindInput.MaxLimit, true, Later, storage.items.findBounds)
+      asked = FindInput(FindPlan.of("nix", Parser.parseUnified("nix")), Some(RetrievalMode.Hybrid), Map(0 -> Rollback), FindOrder.Relevance, None, FindInput.MaxLimit, true, Later, FindBounds.Production)
       first <- storage.items.find(asked)
       second <- storage.items.find(asked.copy(after = Some(first.rows.last.position(FindOrder.Relevance))))
     } yield {

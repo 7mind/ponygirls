@@ -400,7 +400,7 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       _<-repo.commit(TestSupport.op("p:private",document=TestSupport.doc(secret)),TestSupport.Bot,TestSupport.Now)
       entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
       delayed=new ItemRepository {
-        export repo.{current,revision,history,allCurrent,commit,findBounds}
+        export repo.{current,revision,history,allCurrent,commit}
         def find(input:haystack.query.FindInput):IO[haystack.query.FindPage]=repo.find(input).flatTap(_=>entered.complete(()).void *> release.get)
       }
       ws<-WebSocketBuilder2[IO]

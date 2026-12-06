@@ -65,7 +65,6 @@ final class FailingItems(inner: ItemRepository, failures: StoreFailures) extends
   override def complete(fragment: String): IO[Vector[String]] = read(inner.complete(fragment))
   override def observedValues(field: String): IO[Vector[String]] = read(inner.observedValues(field))
   def find(input: haystack.query.FindInput): IO[haystack.query.FindPage] = read(inner.find(input))
-  def findBounds: haystack.query.FindBounds = inner.findBounds
   def commit(operation: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] =
     failures.call(StorageOperation.ItemCommit)(inner.commit(operation, principal, now))
 }

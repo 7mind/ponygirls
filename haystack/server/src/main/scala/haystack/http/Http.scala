@@ -26,7 +26,7 @@ import java.nio.file.{Files,Path}
   * search semantics live in the application/repository shared with MCP. */
 final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option[Path],retrieval:haystack.retrieval.HaystackRetrieval,accounts:AccountService) {
   private val limiter=new RateLimiter
-  private val finder=new FindService(service.find,retrieval.modes,retrieval.embedding,service.findBounds,IO.realTimeInstant)
+  private val finder=new FindService(service.find,retrieval.modes,retrieval.embedding,haystack.query.FindBounds.Production,IO.realTimeInstant)
   /** The principal a route authenticated for the response it returns. The access log labels its row with it and looks
     * the caller up itself only for a response without one. */
   private val authenticatedPrincipal:Key[domain.Principal]=Key.newKey[SyncIO,domain.Principal].unsafeRunSync()

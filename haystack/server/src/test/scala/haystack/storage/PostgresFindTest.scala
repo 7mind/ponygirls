@@ -4,8 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import haystack.query.*
 import haystack.storage.postgres.{Migrations, PostgresFind, PostgresItemRepository, Sql}
-import java.lang.reflect.{InvocationTargetException, Proxy}
-import java.sql.{Connection, PreparedStatement}
+import java.sql.Connection
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.{IndexingPolicy, IndexingService}
 import ponygirls.retrieval.*
@@ -15,7 +14,6 @@ import scala.util.Try
 import TestSupport.*
 
 class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
-  laterReads()
   private val deploys = Vector(Record("p:one", "fact", "actual", "Deploy one", nearness(1), nearness(1), Vector.empty, Alice),
     Record("p:two", "fact", "actual", "Deploy two", nearness(2), nearness(2), Vector.empty, Alice))
   private val late = Record("p:late", "fact", "actual", "Deploy late", nearness(3), nearness(3), Vector.empty, Alice)
@@ -73,58 +71,6 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
         _ = assertEquals(searches.get, 2, "the nearest set took two pages of the index, and the commits and publications ended after the first")
         after <- storage.items.find(asked)
       } yield assertEquals((scored(after), after.total, after.pending), (Vector("p:two" -> sum(1, 1), "p:late" -> sum(1, 2), "p:four" -> sum(1, 3), "p:five" -> sum(1)), Some(4L), 0L))
-    })
-  }
-  /** `c`, with every statement it prepares recorded in order: its text and the integers bound to it. */
-  private final class Recorded(c: Connection) {
-    private val prepared = Vector.newBuilder[(String, scala.collection.mutable.ArrayBuffer[Int])]
-    private def passed[A <: AnyRef](target: A, of: Class[A])(seen: (String, Array[AnyRef], AnyRef) => AnyRef): A =
-      Proxy.newProxyInstance(of.getClassLoader, Array(of), (_, method, arguments) => {
-        val values = Option(arguments).getOrElse(Array.empty[AnyRef])
-        seen(method.getName, values, try method.invoke(target, values*) catch { case e: InvocationTargetException => throw e.getCause })
-      }).asInstanceOf[A]
-    val connection: Connection = passed(c, classOf[Connection]) {
-      case ("prepareStatement", values, statement: PreparedStatement) =>
-        val integers = scala.collection.mutable.ArrayBuffer.empty[Int]
-        prepared += values(0).asInstanceOf[String] -> integers
-        passed(statement, classOf[PreparedStatement]) { (name, bound, result) => if (name == "setInt") integers += bound(1).asInstanceOf[Int]; result }
-      case (_, _, result) => result
-    }
-    /** Each statement by what it is; a page of the index's ranking with its limit and its offset. */
-    def statements: Vector[String] = prepared.result().map { (text, integers) =>
-      if (text.startsWith("SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks")) "the index's count"
-      else if (text.startsWith("WITH ann_scan AS MATERIALIZED(")) s"the index's ranking, ${integers(integers.length - 2)} hits after ${integers.last}"
-      else if (text.startsWith("SELECT (i.project_id IS NOT NULL AND i.revision>=h.revision) AS present")) "verdicts"
-      else if (text.startsWith("WITH selected AS MATERIALIZED(")) "the page"
-      else text
-    }
-  }
-  // Blackbox-GoodCommunication below the port: every statement of one find on its connection.
-  check("X5: the statements of a nearest set: the index's count and ranking for the first page, then for one read of as many hits as the bounds give a later read, and the verdicts of each page taken; with bounds of a page a read, one count and one ranking for each page") {
-    // Seven records, nearest first; the fifth and the seventh have the tag of the context.
-    val records = (1 to 7).toVector.map(n => Record(s"p:r$n", "fact", "actual", s"Deploy $n", nearness(n), nearness(n), if (n == 5 || n == 7) Vector("ops") else Vector.empty, Alice))
-    val indexing = IndexingPolicy.defaults
-    run(postgres.use { store =>
-      val index = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(CandidatePolicy.exactScanChunks))
-      def found(bounds: FindBounds): IO[(FindPage, Vector[String])] = atOneState(store) { c =>
-        val recorded = new Recorded(c)
-        PostgresFind.find(recorded.connection, input("mode:semantic tag:ops deploy", bounds = bounds), Some(index.reads(recorded.connection)), Some(indexing)) -> recorded.statements
-      }
-      def read(hits: Int, after: Int): Vector[String] = Vector("the index's count", s"the index's ranking, $hits hits after $after")
-      for {
-        storage <- loaded(store, records)
-        (atOnce, statements) <- found(FindBounds(3, 2, 6))
-        (paged, pageByPage) <- found(FindBounds(3, 2, 2))
-        throughThePort <- storage.items.find(input("mode:semantic tag:ops deploy", bounds = FindBounds(3, 2, 6)))
-      } yield {
-        assertEquals(scored(atOnce), Vector("p:r5" -> sum(1), "p:r7" -> sum(2)))
-        assertEquals(Vector(paged, throughThePort), Vector(atOnce, atOnce))
-        assertEquals(statements, read(2, 0) ++ Vector("verdicts") ++ read(6, 2) ++ Vector.fill(3)("verdicts") ++ Vector("the page"))
-        assertEquals(pageByPage, read(2, 0) ++ Vector("verdicts") ++ read(2, 2) ++ Vector("verdicts") ++ read(2, 4) ++ Vector("verdicts") ++ read(2, 6) ++ Vector("verdicts", "the page"))
-        // The bounds a service gives this repository: by the weight of the policy's chunks.
-        assertEquals(storage.items.findBounds, FindBounds.weighed(policy))
-        assertEquals(storage.items.findBounds.nearestLater, 1000)
-      }
     })
   }
   /** PostgreSQL's SQLSTATE `read_only_sql_transaction`. */
