@@ -13,7 +13,7 @@ decides, and without any it is off. The shared settings of `@ponygirls/pi-settin
 (`SharedScopedToggleConfiguration`, as the code graph's and the inbox's switches), with the Historian's rule for
 projects: a project's file counts only in a project that Pi trusts, and an untrusted project's file is never
 opened. A trusted project's file must be the project's own: where `.pi` is not a real directory or the file not
-a real file (a link to somewhere else), the switch cannot be read. No pane or command writes these yet (the pane is the next unit); until then:
+a real file (a link to somewhere else), the switch cannot be read. The settings pane writes it (below, The panes):
 
 | Scope | Where | Form |
 |---|---|---|
@@ -42,6 +42,103 @@ session that its policy's `allowedTools` name. Whether `session_recall` can reac
 examined; nothing here arranges or prevents it, and a call that came that way would be answered as the
 governing session's (its working directory, its file as "this session"). Whether a subagent should have the tool
 is not decided.
+
+## The panes
+
+`/session-index` (or `/session-index status`) opens the status pane, `/session-index settings` the settings pane;
+either command given again closes its pane. Outside the terminal interface each says its rows as text: as a
+notification where Pi delivers one (an RPC client), on the process output where it does not (a print or JSON
+run, where Pi sends it to the standard error). The `/pony` overview lists the entry `Session index`; its summary
+is what the session holds (the switch as it was last read, the setting, its worker) and reads no file.
+Nothing of the panes runs before a command or the overview asks, and nothing stays subscribed after a pane has
+closed: the end of the session and a new session close an open pane, and are listened for only while one is open.
+
+**How a pane reads.** The session's own process reads the two settings (small files, and the session's entries).
+The catalogue and the sizes of the index's files are read in a process of its own, as a question of the tool is
+(`inProcess` in `src/asking.ts`, with `src/pane-thread.ts`), under a bound of 2 s (`PANE_READ_BOUND_MILLISECONDS`)
+that the host's clock brings (`WALL_CLOCK`, which a pane passes as the tool does; a test's clock is its own):
+on the trial's host a catalogue of 13,403 session files took 227 ms to read inside one process (350 ms at the
+longest of 20), it grows with the session files, and a read waits up to 5 s for another connection's lock. So
+opening a pane keeps the session's process busy for about 1.5 ms (5.1 ms at the longest of 20, load 35 to 55),
+and the pane has its facts after about 0.5 s (0.8 s at the longest). A reading that is not there at the bound is
+ended, and the pane says `not read in time` in place of the facts; one that fails says what the reader said.
+The reader opens the catalogue for reading only (`readCatalogue`) and makes nothing: where the directory, the
+file or its tables are not there, the pane says `no catalogue yet`. A file without a table (empty, or made by a
+worker that was interrupted before its first transaction) is known from its own first bytes and is not opened,
+since the engine would put its write-ahead log beside it. Beside a catalogue that has its tables and that no
+process has open, the engine does put the two files of the log back (`catalogue.sqlite-wal`, `-shm`) and leaves
+them. The figures are of one moment (one read transaction)
+and are read when a pane opens and after a save; an open pane does not follow the worker.
+
+**Off reads nothing.** While the switch is off for the session, the status pane shows `State` and `Switch`, the
+settings pane says `not read: the session index is off in this session` where it would show figures, and neither
+starts the reading's process, opens the catalogue or makes a file, also beside an index that other sessions keep.
+
+**The status pane** is a facts pane (`FactsView`); `d` shows the same facts as the text that a print run gets.
+
+- `Error`, first, and the title then reads `attention`. Two things are errors. A worker of this session that
+  ended by itself (a root that is refused, a catalogue of another form), while no worker of the session runs:
+  what it said, and whether another one is started. And the failure that the catalogue holds: the catalogue
+  keeps the last failure only and never clears it, and a worker records one for a pass that failed (it then
+  gives the lease up and tries again 5 s later) as well as for one file or one directory's project (it then
+  goes on). So the pane shows it, as `failed 4m ago: <what was recorded>`, while nobody holds the lease or the
+  failure is not older than the present holder's taking of the lease; an older one is of an earlier worker.
+  A limit of that: once the last worker has stopped and given the lease back, the last failure is shown again,
+  however old (its age is said), until a worker takes the lease.
+- `State`: the switch as the session's entry, the project's file and the account's file say now, with the scope
+  that decides; then whether this session is offered the tool. A session follows the files at the end of its
+  next turn: until then the fact says so. While the file of `Activity indexed` is faulty, a session whose
+  switch is on keeps its tool and its worker as they are until the file is repaired or a value is saved;
+  switching off is carried out at once. The fact says the first of these where the session has no tool.
+- `Indexes`: what the account has the index hold. Where the worker last began a pass under another value, that
+  is said: the holder of the lease may be another session's worker, which follows at the end of that session's
+  next turn. Where the setting's file is faulty, its fault, and the value that this session last gave its worker.
+- `Indexed`: of the session files that have a row, those read in full (nothing of them left to read); and the
+  text counted in what was read, of whichever file, that the setting indexes (`textSeen`). While activity is
+  still to be added or removed the index holds less or more than that.
+- `Waiting`: `nothing`, or what `progress(setting)` has: files with bytes not read and those bytes; files whose
+  activity is to be added, with the bytes to read again (in a first build every main session that is not read
+  yet is among them, with its header: so `progress` counts); files whose activity is to be removed; files that
+  are gone or changed and not cleared yet. A file whose last line is not finished waits with that line.
+- `Worker`: whose worker holds the lease (this session's, by its process id, or another session's), or that
+  nobody does, or that the lease was not renewed for 30 s; what the holder was doing at its last renewal, and
+  when that was. `idle` is the worker's `waiting`. `first build` stands exactly while no pass has begun or no
+  file was settled yet, `indexing` afterwards: the catalogue records the setting when a pass begins and nothing
+  when one ends. The fact has no count of its own: `Indexed` carries the numbers.
+- `Index`: the directory, and the sizes of the files under it added up.
+
+**The settings pane** is the shared pane of three scopes (`ScopedSettingsView`).
+
+- `Session index` is the switch: a session's entry, the project's file and the account's file, in the forms of
+  the table above; `r` takes a scope's value back (the entry then says `null`, a file `{ "version": … }`). In a
+  project that Pi does not trust the project tab is closed and the project's file is not opened. Where the
+  switch cannot be read (a file that is no JSON or of another form, a trusted project's file that is a link),
+  neither pane opens, and the command says the reader's reason. The row's description says that a saved change
+  applies to this session at once, or, while the setting's file is faulty, the sentence above on what a session
+  then keeps.
+- `Activity indexed` is the account's setting, a row that is closed on the tabs session and project. Enter opens
+  Pi's selection dialog with the three values. A save writes `session-index-activity.json`; taking the value
+  back removes the file. A file that is a symbolic link is the host's: its value is shown as managed, the row
+  is closed on the global tab too, and nothing writes it. A file that cannot be read or is of another form is
+  shown with the reader's reason, in the pane and in the text outside the terminal interface, and stays as it
+  is until a value is chosen and saved, which replaces it. The row's note and description give what is left of
+  a change as `progress` has it, and only where the value the row shows, a choice staged on the selected tab
+  included, is the value the index was read for: after a change of the file from outside, and for a staged
+  choice, they say nothing of what is left.
+- **The figures of the value list are counted on the host.** Each value shows the text it indexes of what the
+  worker has seen: the conversation of every session for `none`, with the activity of the main sessions for
+  `main sessions`, with all activity for `every session` (`textSeen('main')` and `textSeen('subagent')`, which
+  count every kind whatever is indexed). Where files wait, the list says of how many files the figures are and
+  how many have more to read (`counted in 3,180 session files; 9,875 of 13,055 have more to read`): a file is in
+  the figures from its first text on, also while more of it waits (`filesWithText`). Where no value has a
+  figure, the reason is said once for all three, in the row's description, beside the list's name and in the
+  text outside the terminal interface: `not measured yet` without a catalogue and before any text was counted,
+  `not read: the session index is off in this session`, `not read in time`. No size on disk and no time to
+  build is shown for a value: neither is measured.
+- **A saved change is carried out at once in this session**, by the function that follows the settings at the
+  end of a turn (`reconcile` in `index.ts`), called after every save, also one that failed halfway: the tool is
+  offered or withdrawn, the worker started, told or stopped. Then the index is read again for the pane. Other
+  sessions follow at the end of their next turn.
 
 ## The tool `session_recall`
 
@@ -389,7 +486,16 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 - `openSessionIndex(root, redaction)` → `{ catalogue, conversation, activity, built(), read(key), close() }`
   (`src/session-index.ts`); `repositoryRedaction()` (`src/redaction.ts`) is the redaction to pass.
 - `Catalogue` (`src/catalogue.ts`): `file(id)`, `fileAt(path)`, `files()`, `filesOfProject(project)`,
-  `textSeen(origin)`, `textSeenOf(id)`, `progress(setting)`, `lease()`, `setting()`, `failure()`.
+  `textSeen(origin)`, `textSeenOf(id)`, `filesWithText()`, `progress(setting)`, `lease()`, `setting()`,
+  `failure()`.
+  `readCatalogue(root)` opens one for reading where there is one and makes nothing; `reading(body)` runs reads
+  in one transaction.
+- `inProcess(given, thread, bound, clock, signal)` (`src/asking.ts`): a module's answer from a thread of a
+  process of its own, ended when the clock brings the bound; `readInProcess` (`src/pane-command.ts`) reads an
+  index so for a pane (`readIndex` in `src/pane-reading.ts`).
+- The settings' files (`src/settings.ts`): `indexedSetting`, `savedIndexedSetting`, `indexedPlace`,
+  `writeIndexedSetting`; `registerSessionIndexPanes(pi, parts)` (`src/pane-command.ts`) registers the command
+  and the overview's entry over a session's half.
 - `addressOf(key)`, `keyOf(address)`, `groupOf(fileId)` (`src/keys.ts`): a hit's key names its file, and a set of
   file ids is a scope of groups for the engine's searches. `partDocuments(index)` (`src/engine.ts`): how many
   documents of an index are parts.
@@ -439,3 +545,19 @@ after a bound was brought, 500 ms and 2,000 ms for a question's process and its 
 that asks a real question under the production bound, there and through the tool in `tests/session.test.mjs`:
 such a question is ended at 4,000 ms, which shows as "Not answered", and stops what it can leave at 3,000 ms,
 which shows as an answer that is cut or "at least" where the test expects a whole one.
+
+The panes: the facts of the status pane at 100 and 60 columns in each state that a real worker brings a
+catalogue to (off, before any catalogue, first build, indexing, up to date, a lease of another session's worker
+and one that expired, a change of the setting before and during its carrying out, a failed pass, a file's
+failure, a worker that ended), each figure against a count of the test's files by other code
+(`tests/panes.test.mjs`; the one state made through the catalogue's own methods is named there); that off and
+before any catalogue (also beside a catalogue's file without a table) the agent directory is the same before
+and after both panes; a file whose last line is not finished; a reading that is late, fails or is given up, and
+that its process is gone (the bound is brought by a clock that the test moves; a test holds that a pane asks
+under the production bound and by `WALL_CLOCK`); the settings pane's rows, every scope's save and taking back,
+an untrusted project, links, files of another form, a change from outside while the index is read and a staged
+choice, a refused save and the value list (`tests/pane-settings.test.mjs`); in real sessions of Pi, that a
+saved change is carried out without a turn, also the switching off while the setting's file is faulty, that
+the tool is declared to the model as before the panes, and both commands in print runs of Pi's own program
+(`tests/pane-session.test.mjs`). The panes on a host's real session files, numbers only:
+`docs/drafts/20261206-1300-recall-and-session-index-panes/session-index-trial.mjs`.
