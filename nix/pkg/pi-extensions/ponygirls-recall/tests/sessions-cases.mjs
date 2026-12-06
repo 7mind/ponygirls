@@ -154,7 +154,7 @@ export function verifySessions(cases) {
   // A passage that the index holds and the file no longer does: the hit is shown, without an excerpt and without a read line.
   const stale = hits('words, a passage that can no longer be read');
   assert.deepEqual([sessionsOf(stale), stale.total, stale.hits[0].excerpt, stale.hits[0].read], [[LONG], 1, null, null]);
-  assert.match(stale.hits[0].what, new RegExp(`^session ${LONG} \\(no read line: its text can no longer be read from the session file\\): matches in the conversation; started 2026-12-04T09:00:00\\.000Z; beginning `));
+  assert.match(stale.hits[0].what, new RegExp(`^session ${LONG} \\(no read line: its text can no longer be read from the session file\\): matches in the conversation; started 2026-12-04T09:00:00\\.000Z; project "`));
   // An id of 129 characters is read like any other: the read line names it whole, and the tool gave that session's passage.
   const long = hits('words, a session whose id has 129 characters');
   assert.equal(LONG_ID.length, 129);
