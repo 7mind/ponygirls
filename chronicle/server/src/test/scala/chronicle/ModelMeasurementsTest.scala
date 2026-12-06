@@ -4,7 +4,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch,TimeUnit}
-import ponygirls.retrieval.{AdoptionKey,AdoptionReading,Aggregate,CallMeasure,IndexState,ModelPair,ModelReadingsWriter,Reading,RetrievalError,Series}
+import ponygirls.retrieval.{AdoptionKey,AdoptionReading,Aggregate,CallMeasure,IndexState,ModelPair,ModelReadingsWriter,ModelsPlane,Reading,RetrievalError,Series}
 import ponygirls.runtime.JdbcFailure
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -21,7 +21,7 @@ final class ModelMeasurementsTest extends munit.FunSuite {
   import EmbeddingSpaceSearchCases.{near,unmatched}
   import WindowReuseFixtures.{message,request}
   private def store(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
-  private def measured(s: PostgresStore): ModelMeasurements = new ModelMeasurements(s.db,s.catalog.preferred,ModelReadingsWriter.ProbeDeadline)
+  private def measured(s: PostgresStore): ModelMeasurements = new ModelMeasurements(s.db,s.catalog.preferred,ModelReadingsWriter.ProbeDeadline,ModelsPlane.ReadDeadline)
   private def publish(s: ContractStore,taken: Claim): Unit =
     assert(s.archive.publish(taken,Fragments.split(taken.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId=taken.sessionId),near))),s"the job of ${taken.sessionId} publishes")
   /** A session of `owner` of `pieces` messages, published at its head under the profile of the process of `s`: one
@@ -101,9 +101,9 @@ final class ModelMeasurementsTest extends munit.FunSuite {
     val (_,holder)=UploadHooks.started("model-measurements-lock")(s.db.transaction { c => Sql.exec(c,s"LOCK TABLE $tables IN ACCESS EXCLUSIVE MODE"); taken.countDown(); release.await(90,TimeUnit.SECONDS); () })
     try { assert(taken.await(30,TimeUnit.SECONDS),"the tables are locked"); body } finally { release.countDown(); holder.get(30,TimeUnit.SECONDS) }
   }
-  test("PostgreSQL ends the probe's statement, and a statement of a read of the readings, when it has run for its deadline and not before: the unit fails by the store, with a code") { store { s =>
+  test("PostgreSQL ends the probe's statement, and a statement of each read of an answer, when it has run for its deadline and not before: the unit fails by the store, with a code") { store { s =>
     val deadline=400.millis
-    val quick=new ModelMeasurements(s.db,s.catalog.preferred,deadline)
+    val quick=new ModelMeasurements(s.db,s.catalog.preferred,deadline,deadline)
     def refused(unit: => Any): Unit = {
       val begun=System.nanoTime()
       val failure=intercept[StorageFailure](unit)
@@ -114,14 +114,20 @@ final class ModelMeasurementsTest extends munit.FunSuite {
       assert(elapsed<10.seconds,s"ended after $elapsed")
       assert(quick.readings.failureCode(failure).nonEmpty && quick.recording.failureCode(failure).nonEmpty)
     }
-    locked(s,"ch_sources,ch_model_minutes") {
+    // Held as a start of another process holds them while it migrates: the archive's tables that the probe and
+    // `rebuilding` read, the ledger's, and the readings'.
+    locked(s,"ch_sources,ch_jobs,ch_embedding_manifests,ch_model_minutes") {
       refused(quick.probe.state.unsafeRunSync())
       refused(quick.readings.read(deadline)(_.read(0L,60L,1)).unsafeRunSync())
+      refused(quick.rebuilding.unsafeRunSync())
+      refused(quick.adoptions.last(1).unsafeRunSync())
     }
     assertEquals(quick.probe.state.unsafeRunSync(),Some(IndexState(0,0,0,0)))
     assertEquals(quick.readings.read(deadline)(_.read(0L,60L,1)).unsafeRunSync(),Nil)
+    assertEquals((quick.rebuilding.unsafeRunSync(),quick.adoptions.last(1).unsafeRunSync().size),(false,1))
     // A deadline below a millisecond is refused before anything is asked.
-    assertEquals(intercept[DomainError](new ModelMeasurements(s.db,s.catalog.preferred,999.micros)).code,"config")
+    assertEquals(intercept[DomainError](new ModelMeasurements(s.db,s.catalog.preferred,999.micros,deadline)).code,"config")
+    assertEquals(intercept[DomainError](new ModelMeasurements(s.db,s.catalog.preferred,deadline,999.micros)).code,"config")
     assertEquals(intercept[DomainError](quick.readings.read(999.micros)(_.read(0L,60L,1)).unsafeRunSync()).code,"config")
   }}
 

@@ -16,7 +16,7 @@ object ChroniclePlugin extends PluginDef {
   // The dashboard's Models view is mounted where the storage keeps the models' readings, as PostgreSQL does: its loop
   // and its plane are of the adoption that the archive's start of this process answers once it has succeeded.
   make[ModelsTiming].fromValue(ModelsTiming.production)
-  make[ModelMeasurements].from { (db: Database,catalog: IndexProfileCatalog,timing: ModelsTiming) => new ModelMeasurements(db,catalog.preferred,timing.probeDeadline) }
+  make[ModelMeasurements].from { (db: Database,catalog: IndexProfileCatalog,timing: ModelsTiming) => new ModelMeasurements(db,catalog.preferred,timing.probeDeadline,timing.readDeadline) }
   make[ServingModels].from { (measurements: ModelMeasurements,recorder: ponygirls.retrieval.ModelRecorder,identity: EmbeddingIdentity,config: Config,lifecycle: PostgresLifecycle,timing: ModelsTiming,logger: logstage.IzLogger) =>
     new ServingModels(measurements,recorder,identity,ponygirls.retrieval.AnnotationModel(config.annotation.model,config.annotation.revision,config.annotation.requestPolicy.identity),() => lifecycle.adopted,timing,
       line => IO(logger.log(izumi.logstage.api.Log.Level.Warn)(izumi.logstage.api.Log.Message.raw(line))))

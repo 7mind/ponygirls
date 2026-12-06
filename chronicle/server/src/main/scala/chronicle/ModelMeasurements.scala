@@ -16,21 +16,28 @@ import scala.concurrent.duration.FiniteDuration
   *
   * `db`: the process's pool as the requests have it. `deployment`: the profile this process embeds under.
   * `probeDeadline`: how long PostgreSQL lets the statement of the index's probe run (a process gives the writer
-  * loop's own wait, `ModelReadingsWriter.ProbeDeadline`; at least a millisecond, else `config`).
+  * loop's own wait, `ModelReadingsWriter.ProbeDeadline`). `readDeadline`: how long it lets a statement of the two
+  * reads of an answer that are no reads of the readings, [[adoptions]] and [[rebuilding]] (a process gives the
+  * deadline that the plane gives its own reads, `ModelsPlane.ReadDeadline`). Each at least a millisecond, else
+  * `config`.
   *
   * '''Which admission each unit takes.''' What an answer of the view reads ([[readings]], [[adoptions]],
   * [[rebuilding]]) runs on the requests' admission; what the writer loop does once a minute ([[recording]],
   * [[probe]]) on the background admission, beside the worker's short units. Neither takes the publication gate,
   * which long background work and the staging of a publication hold ([[Database.maintenance]],
-  * [[Database.publication]]): no unit of this class waits behind a maintenance pass or a publication.
+  * [[Database.publication]]): no unit of this class waits behind a maintenance pass or a publication. A statement
+  * of an answer's reads and of the probe still waits where another transaction holds a table of the archive
+  * against readers, as a start of another process does while it migrates: it waits at most its deadline, and then
+  * fails by the store.
   *
   * '''Failures.''' A unit that the store fails leaves as every unit of the PostgreSQL adapters does, a
   * [[StorageFailure]], and the two stores name such a failure by a fixed code ([[ModelMeasurements.failureCode]]). A
   * stored row that the readings' store did not write fails its read with an `IllegalStateException`, which is no
   * failure of the store and has no code. */
-final class ModelMeasurements(db: Database,deployment: IndexProfile,probeDeadline: FiniteDuration) {
+final class ModelMeasurements(db: Database,deployment: IndexProfile,probeDeadline: FiniteDuration,readDeadline: FiniteDuration) {
   import ModelMeasurements.*
   Check(probeDeadline.toMillis>=MinDeadlineMillis,"config","the probe of the index needs a deadline of at least a millisecond")
+  Check(readDeadline.toMillis>=MinDeadlineMillis,"config","a read of the Models view needs a deadline of at least a millisecond")
   private val stored=new PostgresModelReadings(tables,namespace)
   /** Tightens the statement timeout of the caller's transaction to `deadline`; it is never loosened. */
   private def within(c: Connection,deadline: FiniteDuration): Unit = { Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),deadline.toMillis); () }
@@ -48,13 +55,14 @@ final class ModelMeasurements(db: Database,deployment: IndexProfile,probeDeadlin
   val readings: ModelReadingsStore = units(db)
   /** The same readings for the loop that writes them, on the background admission. */
   val recording: ModelReadingsStore = units(db.background)
-  /** The ledger's adoptions, the last one first, in one transaction on the requests' admission that only reads. */
+  /** The ledger's adoptions, the last one first, in one transaction on the requests' admission that only reads,
+    * its statement ended at `readDeadline`. */
   val adoptions: AdoptionHistory = new AdoptionHistory {
-    def last(limit: Int): IO[List[AdoptedManifest]] = IO.blocking(db.transaction(c => EmbeddingLedger.history(c,limit)))
+    def last(limit: Int): IO[List[AdoptedManifest]] = IO.blocking(db.transaction { c => within(c,readDeadline); EmbeddingLedger.history(c,limit) })
   }
   /** Whether the archive is being embedded again under this process's profile ([[IndexProfiles.rebuilding]]), read
-    * anew each time it is asked, on the requests' admission. */
-  val rebuilding: IO[Boolean] = IO.blocking(db.transaction(c => IndexProfiles.rebuilding(c,db.indexingDefaultEnabled,deployment)))
+    * anew each time it is asked, on the requests' admission, its statement ended at `readDeadline`. */
+  val rebuilding: IO[Boolean] = IO.blocking(db.transaction { c => within(c,readDeadline); IndexProfiles.rebuilding(c,db.indexingDefaultEnabled,deployment) })
   /** The state of the index for the loop, in pieces of published sessions ([[IndexProfiles.archive]],
     * [[IndexProfiles.Archive.index]]): one statement in a transaction of its own on the background admission, which
     * PostgreSQL ends when it has run for `probeDeadline`, counted from the statement's start; the probe then fails

@@ -30,10 +30,11 @@ class TimingDefaultsTest extends munit.FunSuite {
   test("the service ranks every matching piece of a search up to 200,000 and above that a session by its first 8, takes the statement for many matches above 200,000 word lists, and looks for a session's first 8 below ordinal 64 first") {
     assertEquals((wired[LexicalRanking],LexicalRanking.production,SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,SearchPolicy.rankedWindow),(LexicalRanking(200000,8,200000,64),LexicalRanking(200000,8,200000,64),200000,8,64))
   }
-  test("the service's Models view is wired with the system's clock, real waits, and the loop's own 5 s wait for a probe as the deadline of the probe's statement; the loop writes each minute") {
+  test("the service's Models view is wired with the system's clock, real waits, the loop's own 5 s wait for a probe as the deadline of the probe's statement, and the plane's 5 s for a statement of an answer's own reads; the loop writes each minute") {
     val timing=wired[ModelsTiming]
     assert(timing eq ModelsTiming.production)
     assertEquals((timing.probeDeadline,ponygirls.retrieval.ModelReadingsWriter.ProbeDeadline,ponygirls.retrieval.ModelReadingsWriter.Interval),(5.seconds,5.seconds,1.minute))
+    assertEquals((timing.readDeadline,ponygirls.retrieval.ModelsPlane.ReadDeadline),(5.seconds,5.seconds))
     val (waited,told)=timing.sleep(50.millis).timed.flatMap((waited,_) => timing.clock.map(waited -> _)).unsafeRunSync()
     assert(waited>=50.millis,waited.toString)
     assert(java.time.Duration.between(told,java.time.Instant.now()).abs.compareTo(java.time.Duration.ofSeconds(5))<0,told.toString)
