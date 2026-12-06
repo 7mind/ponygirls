@@ -1,14 +1,14 @@
 // A worker that is told to stop, or that fails: it hears a stop in every loop that can last, also while it removes
 // documents, and what it leaves the next worker finishes; a pass that fails is recorded and the lease given up.
 import assert from 'node:assert/strict';
-import { openSearchIndex } from '@ponygirls/pi-search';
+import type { SearchIndex } from '@ponygirls/pi-search';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { partDocuments } from '../src/engine.ts';
 import { LIMITS, TIMES, type Control, type Limits, type Step } from '../src/indexer.ts';
 import type { Redaction } from '../src/redaction.ts';
-import { INDEX_DIRECTORIES } from '../src/session-index.ts';
+import { INDEX_DIRECTORIES, openSessionIndex, type SessionIndex } from '../src/session-index.ts';
 import type { Setting } from '../src/setting.ts';
 import { Corpus, ManualClock, NO_REDACTION, Random, bench, entries, header, holdingBench, stateOf, withScratch, write } from './support.ts';
 
@@ -131,38 +131,71 @@ test('a pass that fails is recorded, the lease is given up meanwhile, and the wo
   });
 });
 
-test('an index that was emptied, or is gone, is noticed by the worker that takes the lease, and built again', async () => {
-  for (const loss of ['emptied', 'gone'] as const) {
+/** The engine's own way to open an index as code of other versions would, which its package does not export:
+ *  the module beside the package's entry, as the engine's tests use it. */
+interface EngineVersions { readonly format: number; readonly wordRule: number; readonly chunkRule: number; readonly vectorForm: number }
+interface EngineInternals { readonly INDEX_VERSIONS: EngineVersions; openSearchIndexOfVersions(directory: string, versions: EngineVersions): SearchIndex }
+const engine: EngineInternals = await import(new URL('./search-index.js', import.meta.resolve('@ponygirls/pi-search')).href);
+
+const nothingLeft = (index: SessionIndex): boolean => {
+  const progress = index.catalogue.progress('everything');
+  return index.built() && progress.unread.files === 0 && progress.activityMissing.files === 0 && progress.activityToRemove === 0 && progress.retired === 0;
+};
+
+for (const loss of ['an engine of another format version opened it', 'an engine of another word rule opened it', 'its directory is gone'] as const) {
+  test(`an index that lost its documents (${loss}): no answer says that it is whole, and the next worker builds it again`, async () => {
     await withScratch(async (scratch) => {
       const corpus = corpusOf(scratch);
       const root = join(scratch, 'index');
-      const built = holdingBench({ root, agentDirectory: corpus.agentDirectory });
+      const built = holdingBench({ root, agentDirectory: corpus.agentDirectory, limits: SMALL });
       await built.pass('everything');
+      assert.equal(nothingLeft(built.index), true);
       const before = stateOf(built.index, corpus);
+      const documents = partDocuments(built.index.conversation) + partDocuments(built.index.activity);
       built.indexer.release();
       built.close();
 
-      // The engine empties the text half of an index of other versions; here its documents are removed one group
-      // at a time and the writer's name with them, or the directory is taken away.
       const directory = join(root, INDEX_DIRECTORIES.activity);
-      if (loss === 'gone') rmSync(directory, { recursive: true });
+      if (loss === 'its directory is gone') rmSync(directory, { recursive: true });
       else {
-        const index = openSearchIndex({ directory });
-        for (let group = 1; group <= 4; group++) while (index.removeGroup(String(group)).more) { /* until none is left */ }
-        assert.equal(index.remove('holder'), true);
-        assert.equal(index.counts().documents, 0);
-        index.close();
+        const other = loss === 'an engine of another format version opened it' ? { ...engine.INDEX_VERSIONS, format: engine.INDEX_VERSIONS.format + 1 } : { ...engine.INDEX_VERSIONS, wordRule: engine.INDEX_VERSIONS.wordRule + 1 };
+        engine.openSearchIndexOfVersions(directory, other).close();
       }
 
-      const next = holdingBench({ root, agentDirectory: corpus.agentDirectory, holder: 'next' });
+      // A reader of this version: the catalogue still holds every offset, and the index holds nothing of it.
+      const reader = openSessionIndex(root, NO_REDACTION);
       try {
-        assert.equal(next.index.catalogue.files().length, 0, 'every file is to be read again');
-        const result = await next.pass('everything');
-        assert.deepEqual({ registered: result.registered, retired: result.retired }, { registered: 4, retired: 0 });
-        assert.deepEqual(stateOf(next.index, corpus), before);
+        assert.equal(partDocuments(reader.activity), 0);
+        assert.ok(reader.catalogue.files().every((file) => file.activityOffset === file.offset && file.offset === file.size), 'the catalogue alone would say that all is read');
+        assert.equal(reader.built(), false);
+        assert.equal(nothingLeft(reader), false);
+
+        let wholeAt = 0;
+        let steps = 0;
+        const next = bench({
+          root, agentDirectory: corpus.agentDirectory, limits: SMALL, holder: 'next',
+          observe: () => {
+            steps += 1;
+            if (!nothingLeft(reader)) return;
+            // Whenever an answer may call itself whole, the indices hold every document.
+            assert.equal(partDocuments(reader.conversation) + partDocuments(reader.activity), documents);
+            if (wholeAt === 0) wholeAt = steps;
+          },
+        });
+        try {
+          assert.equal(next.indexer.acquire(), true);
+          assert.equal(nothingLeft(reader), false, 'the worker that took the lease has retired every file');
+          const result = await next.pass('everything');
+          assert.deepEqual({ registered: result.registered, retired: result.retired }, { registered: 4, retired: 0 });
+          assert.ok(wholeAt > steps - 2 && steps > 50, 'nothing called itself whole before the last file was read');
+          assert.equal(nothingLeft(reader), true);
+          assert.deepEqual(stateOf(next.index, corpus), before);
+        } finally {
+          next.close();
+        }
       } finally {
-        next.close();
+        reader.close();
       }
     });
-  }
-});
+  });
+}

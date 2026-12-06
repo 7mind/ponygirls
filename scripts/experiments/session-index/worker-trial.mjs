@@ -69,6 +69,8 @@ if (!isMainThread && workerData.role === 'recount') {
           let entry;
           try { entry = JSON.parse(line.toString('utf8')); } catch { continue; }
           if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue;
+          // The census gives a call without arguments the text `null`; the index holds no text that is not in the file.
+          if (Array.isArray(entry.message?.content)) entry.message.content = entry.message.content.filter((block) => block === null || typeof block !== 'object' || block.type !== 'toolCall' || 'arguments' in block);
           for (const part of partsOf(entry)) {
             const kind = KINDS[part.kind];
             if (kind === undefined || typeof part.text !== 'string') continue;
