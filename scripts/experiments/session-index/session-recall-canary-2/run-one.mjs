@@ -116,7 +116,7 @@ mkdirSync(sessionDirectory, { recursive: true });
 process.env.PI_CODING_AGENT_DIR = agentDirectory;
 const root = join(agentDirectory, INDEX_ROOT);
 const from = (file) => import(join(options.extensions, EXTENSION, 'src', file));
-const [{ openSessionIndex }, { repositoryRedaction }, { ask, QUESTION_THREAD }] = await Promise.all([from('session-index.ts'), from('redaction.ts'), from('asking.ts')]);
+const [{ openSessionIndex }, { repositoryRedaction }, { ask, QUESTION_THREAD, WALL_CLOCK }] = await Promise.all([from('session-index.ts'), from('redaction.ts'), from('asking.ts')]);
 
 const record = {
   run: { id: options.run, subject: subject.id, provider: subject.provider, model: subject.model, thinking: subject.thinking, arm: options.arm, word: options.word, n: FIXTURE_SESSIONS, question: options.question, extensions: options.extensions.split('/').at(-1), dry: DRY, startedAt: new Date().toISOString(), durationMs: null, loadAverage: loadavg()[0] },
@@ -207,7 +207,7 @@ try {
     const size = statSync(ownFile).size;
     const readToItsEnd = row !== undefined && row.offset === size;
     if (readToItsEnd) {
-      const outcome = await ask({ root, question: { kind: 'find', query: options.word, mode: 'words', filter: { project: null, session: null, after: null, before: null }, limit: 20, offset: 0, view: null, ownFile, setting: INDEXED }, projectOf: work, bound: 4_000, thread: QUESTION_THREAD, signal: new AbortController().signal });
+      const outcome = await ask({ root, question: { kind: 'find', query: options.word, mode: 'words', filter: { project: null, session: null, after: null, before: null }, limit: 20, offset: 0, view: null, ownFile, setting: INDEXED }, projectOf: work, bound: 4_000, thread: QUESTION_THREAD, signal: new AbortController().signal, clock: WALL_CLOCK });
       const answer = outcome.kind === 'answered' && outcome.answer.kind === 'found' ? outcome.answer : null;
       own = { readToItsEnd, bytes: size, sessions: answer === null ? null : answer.sessions, exact: answer === null ? null : answer.exact, ownHit: answer !== null && answer.hits.some((hit) => hit.session.own), ownAmong: answer === null || answer.ownAmong === undefined ? null : answer.ownAmong };
       if (own.ownHit && own.exact && own.sessions === FIXTURE_SESSIONS + 1) break;
