@@ -1,0 +1,17 @@
+{
+ "author": "the experimenter of the follow-up (a language model that is also one of the two subjects), 2026-12-06, before any run of the follow-up; f1 to f4 are the second canary's; f5 and f6 are its questions y4 and y6 word for word, as f1 to f4 are y1, y2, y3 and y5; f7 to f12 are new, on six added records",
+ "questions": [
+  {"id": "f1", "class": "F", "question": "To which file does the nightly export of Haystack write its records?", "gold": "haystack-export-ledger", "source": {"haystack": "decision-haystack-nightly-export"}, "note": "f1 of the second canary"},
+  {"id": "f2", "class": "F", "question": "From which environment variable is the number of lanes of Chronicle's indexing worker read on the build host?", "gold": "CHRONICLE_INDEX_LANES", "source": {"haystack": "fact-chronicle-index-lanes"}, "note": "f2 of the second canary"},
+  {"id": "f3", "class": "F", "question": "Which unit restarts the embedding server when its GPU has fallen off the bus?", "gold": "embedding-gpu-watchdog", "source": {"haystack": "decision-embedding-gpu-watchdog"}, "note": "f3 of the second canary"},
+  {"id": "f4", "class": "F", "question": "Which label on a merge request keeps the Rites reviewer from reviewing it?", "gold": "rites-skip-review", "source": {"haystack": "decision-rites-skip-label"}, "note": "f4 of the second canary"},
+  {"id": "f5", "class": "F", "question": "Which header of Blabber's websocket upgrade did the reverse proxy fail to forward, according to a recorded pitfall?", "gold": "X-Blabber-Room-Epoch", "source": {"haystack": "pitfall-blabber-websocket-header"}, "note": "y4 of the second canary"},
+  {"id": "f6", "class": "F", "question": "To which bucket is an artifact of Manure moved when nobody has opened it for ninety days?", "gold": "manure-cold-tier-b2", "source": {"haystack": "decision-manure-cold-tier"}, "note": "y6 of the second canary"},
+  {"id": "f7", "class": "F", "question": "Which file at the root of a worktree names the paths that the Codegraph indexer skips?", "gold": "codegraph-skiplist", "source": {"haystack": "decision-codegraph-skiplist"}, "note": "new"},
+  {"id": "f8", "class": "F", "question": "Which user unit sends the daily digest of the open questions of the Inbox?", "gold": "inbox-digest-mailer", "source": {"haystack": "fact-inbox-digest-unit"}, "note": "new"},
+  {"id": "f9", "class": "F", "question": "Which variable does the wrapper of Tokemon set since the quota was misread under a locale with a decimal comma?", "gold": "TOKEMON_FORCE_C_LOCALE", "source": {"haystack": "pitfall-tokemon-decimal-comma"}, "note": "new"},
+  {"id": "f10", "class": "F", "question": "As which role does the nightly base backup of the PostgreSQL cluster connect?", "gold": "pg_backup_nightly", "source": {"haystack": "decision-postgres-backup-role"}, "note": "new"},
+  {"id": "f11", "class": "F", "question": "To which volume are the payloads of the artifact host copied every hour?", "gold": "mirror-vol-east", "source": {"haystack": "fact-artifact-host-mirror"}, "note": "new"},
+  {"id": "f12", "class": "F", "question": "Which prefix does the Git tag of a finished draft get before the draft is moved to the archive?", "gold": "drafts-done", "source": {"haystack": "decision-drafts-done-tag"}, "note": "new"}
+ ]
+}
