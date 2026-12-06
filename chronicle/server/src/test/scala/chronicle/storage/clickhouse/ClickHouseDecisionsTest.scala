@@ -47,14 +47,14 @@ final class ClickHouseDecisionsTest extends munit.FunSuite with ClickHouseConten
   /** A session of owner `a` whose first revision's run accepted a decision for the input of each of its first three
     * windows, and the claim of its second revision's job: a read of the decision of one of those windows finds a
     * decision to take, and one of a later window finds none. */
-  private final class Scene(val storage: ClickHouseStorage) {
+  private final class Scene(val storage: ClickHouseStorage, nextLease: Int = lease) {
     val view: ClickHouseStore = store(storage)
     val first: IngestReceipt = storage.ingest("a", request(messages(0, 3)))
     val earlier: Claim = claimed(storage)
     (0 to 2).foreach(window => storage.checkpoint(earlier, decision(earlier, window), value(s"earlier $window")))
     view.advance((lease + 1).seconds)
     val second: IngestReceipt = storage.ingest("a", request(messages(0, 5), Some(view.headSnapshot("a", first.sessionId).source), 1))
-    val next: Claim = claimed(storage)
+    val next: Claim = storage.claim(storage.knownProfiles, ClaimScope.Owner("a"), nextLease).getOrElse(fail("no job of a to claim"))
     /** The reference of the next run to the earlier run's decision of `window`, as a read records it. */
     def reference(window: Int): StoredReference = StoredReference(next.jobId, next.runId, IndexingStage.Annotation, window, 0, decision(next, window).inputHash, first.jobId, earlier.runId,
       IndexingStage.Annotation, window, 0, IndexCheckpoints.hash(value(s"earlier $window")))
@@ -235,6 +235,24 @@ final class ClickHouseDecisionsTest extends munit.FunSuite with ClickHouseConten
     assertEquals((taken(fixture), references(storage, next.jobId)), (0, Vector.empty))
     assertEquals(intercept[NotBuilt](storage.windowDecision(next, decision(next, 0), true)).getMessage, notBuilt)
     assertEquals((taken(fixture), references(storage, next.jobId)), (0, Vector.empty))
+  }}
+
+  test("a second embedding space of another annotation identity is none of the claim's: where a profile of another annotation identity is registered on another embedding space, and that identity has two spaces, a claim of the suite's own profile reads a window's decision as windowWork reads it, and a claim of that other identity is refused") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    // Another annotation identity on the suite's embedding space and on another one: the start of each of its two
+    // deployments registers its profile. The suite's own identity keeps its one space.
+    val other = started(fixture, fixture.engine(), annotated)
+    started(fixture, fixture.engine(), annotated.copy(embedding = annotated.embedding.copy(revision = "another-space")))
+    val scene = new Scene(storage); import scene.{next, reference, view}
+    assertEquals(storage.windowDecision(next, decision(next, 7), true), WindowDecision.Undecided)
+    assertEquals(storage.windowDecision(next, decision(next, 0), false), WindowDecision.Reused(value("earlier 0")))
+    assertEquals(references(storage, next.jobId), Vector(reference(0)))
+    // A job of the other identity, on the suite's space: its identity has a second space.
+    view.retarget("b", annotated.profile)
+    val receipt = other.ingest("b", request(messages(0, 3)))
+    val foreign = claimed(other, "b")
+    assertEquals((foreign.jobId, foreign.profile), (receipt.jobId, annotated.profile))
+    assertEquals(intercept[NotBuilt](other.windowDecision(foreign, decision(foreign, 0), true)).getMessage, notBuilt)
   }}
 
   test("a worker's attempt of a job whose annotation identity has a second embedding space registered ends at the read of its first window's decision: the refusal reaches the worker as the storage raised it, no model is called, nothing is authorized and no reference recorded, and the attempt is recorded as the worker's own fault") { ClickHouseFixture { fixture =>
