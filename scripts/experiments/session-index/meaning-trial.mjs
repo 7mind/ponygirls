@@ -140,7 +140,6 @@ let index = null;
 let indexedAt = null;
 let indexedBytes = 0;
 let embeddingFrom = null;
-let waitingPolls = 0;
 const resident = [];
 let state = null;
 for (let polls = 1; ; polls++) {
@@ -160,17 +159,16 @@ for (let polls = 1; ; polls++) {
     console.log(`\n1. the conversation indexed: ${files.length} session files; ${seconds(indexedAt - began)} s; index directory ${megabytes(indexedBytes)} MB; worker peak resident ${megabytes(cost.peakBytes)} MB, processor ${cost.cpuSeconds.toFixed(0)} s; unread then ${progress.unread.files} files; load ${load()}`);
     state = await meaningState(root, redaction, sources);
     if (state === null || state.service !== true) throw new Error('the search settings of the agent directory name no embedding service: nothing would be embedded');
-    embeddingFrom = { at: performance.now(), withVector: state.withVector };
+    embeddingFrom = { at: performance.now(), withVector: state.withVector ?? 0 };
   }
   const cost = processCost(worker.pid);
-  if (lease !== null && lease.doing === 'embedding') { resident.push(cost.residentBytes); waitingPolls = 0; }
-  else if (lease !== null && lease.doing === 'waiting') waitingPolls += 1;
+  if (lease !== null && lease.doing === 'embedding') resident.push(cost.residentBytes);
   if (polls % STATE_EVERY_POLLS === 0) {
     state = await meaningState(root, redaction, sources);
-    console.log(`   ${since()} s: ${state.withVector} of ${state.chunks} chunks have a vector; worker resident ${megabytes(cost.residentBytes)} MB; saved graph ${state.graph === null || state.graph.saved === null ? 'none' : `${state.graph.saved.vectors} vectors`}; load ${load()}`);
+    console.log(`   ${since()} s: ${state.withVector} of ${state.chunks} chunks have a vector; worker resident ${megabytes(cost.residentBytes)} MB; saved graph ${state.graph === null || state.graph.saved === null ? 'none' : `${state.graph.saved.vectors} vectors`}; the worker's last count ${state.recorded.unembedded} without a vector; load ${load()}`);
   }
-  // Twice in a row: the worker's word is as old as its last renewal of the lease.
-  if (waitingPolls >= 6) break;
+  // The worker's own word, recorded under its lease: a step found nothing left to embed.
+  if (index.catalogue.embedding().complete) break;
 }
 const embeddedAt = performance.now();
 state = await meaningState(root, redaction, sources);
@@ -183,7 +181,7 @@ console.log(`\n2. the conversation embedded: ${state.withVector} of ${state.chun
 console.log(`   ${embedded} chunks in ${embeddedSeconds.toFixed(0)} s (${(embeddedSeconds / 60).toFixed(1)} min): ${(embedded / embeddedSeconds).toFixed(1)} chunks a second; load ${load()}`);
 console.log(`   on disk: the conversation index ${megabytes(conversationBytes)} MB, of which ${megabytes(conversationBytes - indexedBytes)} MB came with the vectors; the saved graph ${megabytes(graphBytes)} MB (${state.graph.saved === null ? 'none saved' : `${state.graph.saved.vectors} vectors, ${megabytes(state.graph.saved.bytes)} MB`}); ${state.graph.newer} vectors newer than it`);
 console.log(`   the worker: resident while it embedded median ${megabytes(median(resident))} MB, largest ${megabytes(Math.max(...resident))} MB, peak ${megabytes(embedCost.peakBytes)} MB; processor ${embedCost.cpuSeconds.toFixed(0)} s`);
-console.log(`   the last failure of embedding that the worker recorded: ${state.failure === null ? 'none' : 'one'}`);
+console.log(`   what the worker recorded: complete ${state.recorded.complete}, ${state.recorded.unembedded} chunks without a vector at its last count, a failure of embedding ${state.recorded.failure === null ? 'none' : 'one'}`);
 histogram.disable();
 const hostCpu = process.cpuUsage(hostBefore);
 console.log(`   the process that hosts the worker, from the start to here: event loop late by ms ${delaysOf(histogram)}; processor ${((hostCpu.user + hostCpu.system) / 1e6).toFixed(1)} s (with this trial's polling); resident ${megabytes(process.memoryUsage().rss)} MB`);

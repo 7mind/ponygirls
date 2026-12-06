@@ -60,6 +60,12 @@ function foundText(found: Found, offset: number, bound: number): string[] {
   return lines;
 }
 
+const SECOND = 1_000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+/** An age in the largest unit that it fills twice: seconds, minutes or hours. */
+const ageWords = (milliseconds: number): string => milliseconds < 2 * MINUTE ? `${Math.round(milliseconds / SECOND)} s` : milliseconds < 2 * HOUR ? `${Math.round(milliseconds / MINUTE)} min` : `${Math.round(milliseconds / HOUR)} h`;
+
 function rankedHitLines(hit: RankedHit, at: number): string[] {
   const passage = hit.excerpt === null ? 'its text can no longer be read from the session file' : `${hit.kind === null ? '' : `${KIND_NAMES[hit.kind]}: `}${quotedExcerpt(hit.excerpt)}`;
   return [`${at}. ${sessionLine(hit.session)}`, `   its best passage; ${passage}`,
@@ -70,7 +76,11 @@ function rankedText(ranked: Ranked, offset: number): string[] {
   const lines = stateLines(ranked.state);
   lines.push(`Ranked by meaning and by words together (mode "${RANKING_MODE}"), in the conversation only: what the user and the assistant wrote and summaries of compactions.`);
   lines.push(`A ranking, not a count of matches: the best ${count(ranked.passages, 'passage is', 'passages are')} of ${count(ranked.sessions, 'session', 'sessions')}${ownClause(ranked.ownAmong, ranked.sessions)}, each placed by its best passage; ${ranked.hits.length} of them on this page. At most ${ranked.window} passages are ranked.`);
-  if (ranked.withoutVector > 0) lines.push(`${count(ranked.withoutVector, 'passage of the sessions asked about has', 'passages of the sessions asked about have')} no vector of the model yet, or one that the saved graph does not hold: the ranking by meaning was made without them.`);
+  if (ranked.notRanked > 0) lines.push(`${count(ranked.notRanked, 'passage of the sessions asked about has', 'passages of the sessions asked about have')} a vector that the saved graph does not hold yet: the ranking by meaning was made without them.`);
+  const { complete, unembedded, countedAgo } = ranked.embedding;
+  const counted = unembedded === null || countedAgo === null ? null : `${count(unembedded, 'passage', 'passages')} of the whole conversation, of every session and not only of those asked about, had no vector ${ageWords(countedAgo)} ago`;
+  if (!complete) lines.push(`The embedding of the conversation is not complete: ${counted ?? 'how many passages have no vector has not been counted yet'}. A passage without a vector is ranked by its words only.`);
+  else if (unembedded !== null && unembedded > 0 && counted !== null) lines.push(`${counted}, and cannot be embedded: their text can no longer be read from the session files. They are ranked by their words only.`);
   ranked.hits.forEach((hit, at) => lines.push(...rankedHitLines(hit, offset + at + 1)));
   if (offset + ranked.hits.length < ranked.sessions) lines.push(`The next page: offset ${offset + ranked.hits.length} with view ${quoted(ranked.view)}.`);
   return lines;

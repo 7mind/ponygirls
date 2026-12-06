@@ -6,7 +6,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmS
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, nodeGraphFiles, type EmbeddingConfiguration, type EmbeddingService, type SearchIndex } from '@ponygirls/pi-search';
-import { GRAPH_DIRECTORY, STEP_BUDGET, conversationEmbedding, type Embedding, type EmbeddingPorts } from '../src/embedding.ts';
+import { COUNT_INTERVAL_MILLISECONDS, GRAPH_DIRECTORY, STEP_BUDGET, conversationEmbedding, type Embedding, type EmbeddingPorts } from '../src/embedding.ts';
 import { partDocuments } from '../src/engine.ts';
 import { Indexer, LIMITS, TIMES, type Clock, type Control, type IndexerOptions, type IndexerPorts, type Limits, type PassResult, type Step, type Times } from '../src/indexer.ts';
 import { groupOf } from '../src/keys.ts';
@@ -165,7 +165,7 @@ export function embeddingOf(index: SessionIndex, root: string, brought: Partial<
     service: brought.service ?? ((_configuration: EmbeddingConfiguration): EmbeddingService => { throw new Error('no embedding service is configured in this test'); }),
     conversation: index.conversation, read: index.read, graphDirectory: join(root, GRAPH_DIRECTORY),
     save: brought.save ?? { afterVectors: GRAPH_SAVE_AFTER_VECTORS, intervalMilliseconds: GRAPH_SAVE_INTERVAL_MILLISECONDS },
-    budget: STEP_BUDGET, clocks: brought.clocks ?? { wall: Date, work: performance }, files: brought.files ?? nodeGraphFiles(),
+    budget: STEP_BUDGET, countEvery: COUNT_INTERVAL_MILLISECONDS, clocks: brought.clocks ?? { wall: Date, work: performance }, files: brought.files ?? nodeGraphFiles(),
     halted: brought.halted ?? new AbortController().signal,
   });
 }

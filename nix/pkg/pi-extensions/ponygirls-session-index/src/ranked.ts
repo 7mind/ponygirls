@@ -26,6 +26,8 @@ export interface Meaning {
   readonly files: GraphFiles;
   /** Aborted when the time is over in which the embedding service may answer the query. */
   readonly expired: AbortSignal;
+  /** Milliseconds since the epoch: the age of the worker's last count is told by it. */
+  readonly now: () => number;
 }
 
 /** What a ranking needs of a Node process: the search settings of `agentDirectory`, the engine's client, the
@@ -35,7 +37,7 @@ export function nodeMeaning(agentDirectory: string, root: string, expired: Abort
   return {
     configured: async () => (await readSearchSettings(agentDirectory, settings)).embedding,
     service: (configuration) => embeddingService(configuration, nodeEmbeddingDependencies()),
-    root, files: nodeGraphFiles(), expired,
+    root, files: nodeGraphFiles(), expired, now: () => Date.now(),
   };
 }
 
@@ -101,17 +103,18 @@ export async function rank(asking: Asking, question: Extract<Question, { kind: '
       return status.failure === null ? notYet('nothing of the conversation is embedded so far')
         : unavailable(`the configured embedding service cannot be asked as the model that the index was embedded with (${status.failure.kind})`);
     }
-    const embedded = `${status.withVector} of the ${status.chunks} passages of the conversation have a vector`;
     if (status.graph === null || status.graph.mapped === null) {
-      const graph = status.graph === null || status.graph.unmapped === null || status.graph.unmapped === 'not-saved' ? 'no graph of the vectors is saved yet' : `the saved graph of the vectors cannot be used (${status.graph.unmapped})`;
-      return notYet(`${graph} (${embedded})`);
+      return notYet(status.graph === null || status.graph.unmapped === null || status.graph.unmapped === 'not-saved' ? 'no graph of the vectors is saved yet' : `the saved graph of the vectors cannot be used (${status.graph.unmapped})`);
     }
+    // What the worker recorded of the embedding: no question counts the passages without a vector.
+    const recorded = index.catalogue.embedding();
+    const embedding = { complete: recorded.complete, unembedded: recorded.unembedded, countedAgo: recorded.countedAt === null ? null : Math.max(0, meaning.now() - recorded.countedAt) };
     const model = status.adopted.manifest.space.model;
     const files = new Map(eligible.map((file) => [groupOf(file.id), file]));
     // A filter that names no session is answered as the other modes answer it, and nothing is sent anywhere.
     if (files.size === 0) {
       const stale = staleView(question, []);
-      return stale ?? { kind: 'ranked', hits: [], sessions: 0, passages: 0, window: LEG_WINDOW, ownAmong: false, view: viewOf([]), withoutVector: 0, model, state };
+      return stale ?? { kind: 'ranked', hits: [], sessions: 0, passages: 0, window: LEG_WINDOW, ownAmong: false, view: viewOf([]), notRanked: 0, embedding, model, state };
     }
     const page = await reader.hybrid(question.query, { kind: 'groups', groups: new Set(files.keys()) }, { limit: LEG_WINDOW, offset: FIRST }, meaning.expired);
     const sessions = sessionsRanked(page.hits, files);
@@ -134,7 +137,7 @@ export async function rank(asking: Asking, question: Extract<Question, { kind: '
     });
     return {
       kind: 'ranked', hits, sessions: sessions.length, passages: page.ranked, window: LEG_WINDOW, ownAmong: sessions.some(({ file }) => isOwn(asking, file)),
-      view: viewOf([...before, ...shownOnPage.map(({ file }) => file.id)]), withoutVector: page.pending, model, state,
+      view: viewOf([...before, ...shownOnPage.map(({ file }) => file.id)]), notRanked: page.pending, embedding, model, state,
     };
   } catch (error) {
     if (!(error instanceof SemanticRefusal)) throw error;

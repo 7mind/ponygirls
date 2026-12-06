@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { SearchSettingsError, VectorGraphUnavailable, openSemanticReader, type EmbeddingConfiguration, type SavedGraph, type UnusableGraphFile } from '@ponygirls/pi-search';
-import { CATALOGUE_FILE_NAME, type Failure } from './catalogue.ts';
+import { CATALOGUE_FILE_NAME, type EmbeddingState } from './catalogue.ts';
 import { GRAPH_DIRECTORY, settingsWords } from './embedding.ts';
 import type { Meaning } from './ranked.ts';
 import type { Redaction } from './redaction.ts';
@@ -21,16 +21,18 @@ export interface MeaningState {
   /** The model that the index adopted last, as the embedding service named it, and when; null where it adopted
    *  none, and where no service is configured: without one the vectors are not looked at. */
   readonly model: { readonly name: string; readonly revision: string; readonly dimensions: number; readonly adoptedAt: number } | null;
-  /** The passages (chunks) of the conversation index, and how many of them have a vector of that model. */
+  /** The passages (chunks) of the conversation index, and how many of them have a vector of that model, counted
+   *  now: the count reads every chunk. `withVector` is null where no model is adopted or looked at. */
   readonly chunks: number;
-  readonly withVector: number;
+  readonly withVector: number | null;
   /** The graph that the worker saved last and a question maps; null where the index has adopted no model.
    *  `saved`: null where none is saved or the saved one cannot be used (`unusable` says which). `newer`: the
    *  vectors that the saved graph does not hold, which a question ranks one by one; `lacking`: those of them
    *  beyond what a question ranks so, which a ranking under scope `all` is made without. */
   readonly graph: { readonly saved: SavedGraph | null; readonly unusable: 'not-saved' | UnusableGraphFile | null; readonly newer: number; readonly lacking: number } | null;
-  /** What the worker's embedding failed at last, and when; null where its last request succeeded. */
-  readonly failure: Failure | null;
+  /** What the worker recorded under its lease: whether the embedding is complete, its last count of the passages
+   *  without a vector and when, and what its embedding failed at last. */
+  readonly recorded: EmbeddingState;
 }
 
 /** The state of the search by meaning of the index under `root`, or null where there is no index there. */
@@ -48,8 +50,8 @@ export async function meaningState(root: string, redaction: Redaction, sources: 
   }
   const index = openSessionIndex(root, redaction);
   try {
-    const failure = index.catalogue.embeddingFailure();
-    const none = { model: null, chunks: index.conversation.counts().chunks, withVector: 0, graph: null, failure };
+    const recorded = index.catalogue.embedding();
+    const none = { model: null, chunks: index.conversation.counts().chunks, withVector: null, graph: null, recorded };
     if (unreadable !== null) return { ...none, service: null, unavailable: unreadable };
     if (configuration === null) return { ...none, service: false, unavailable: null };
     let reader;
@@ -65,7 +67,7 @@ export async function meaningState(root: string, redaction: Redaction, sources: 
       const { space } = status.adopted.manifest;
       return {
         service: true, unavailable: null, model: { name: space.model, revision: space.revision, dimensions: space.dimensions, adoptedAt: status.adopted.adoptedAt },
-        chunks: status.chunks, withVector: status.withVector, failure,
+        chunks: status.chunks, withVector: status.chunks - reader.unembedded({ kind: 'all' }), recorded,
         graph: status.graph === null ? null : { saved: status.graph.mapped, unusable: status.graph.unmapped, newer: status.graph.newer, lacking: status.graph.lacking },
       };
     } finally {
