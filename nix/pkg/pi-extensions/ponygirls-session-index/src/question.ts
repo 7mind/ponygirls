@@ -2,7 +2,7 @@ import type { Instant } from './dates.ts';
 import type { PartKind, Body } from './parts.ts';
 import type { Origin, Setting } from './setting.ts';
 
-// What the tool asks of the index and what it gets: plain data, since a question is answered in a thread of its own.
+// What the tool asks of the index and what it gets: plain data, since a question is answered in a process of its own.
 
 /** A question that has not ended after this long is ended, and answered as such. */
 export const QUESTION_BOUND_MILLISECONDS = 4_000;

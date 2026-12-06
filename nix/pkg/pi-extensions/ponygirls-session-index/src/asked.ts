@@ -14,7 +14,7 @@ import type { Redaction } from './redaction.ts';
 import type { PartRead, SessionIndex } from './session-index.ts';
 import type { Setting } from './setting.ts';
 
-// What a question finds in an open index. Everything here is synchronous and runs in the question's own thread.
+// What a question finds in an open index. Everything here is synchronous and runs in the question's own process.
 
 /** Whether the time is over in which a question may begin more work that it can leave undone. */
 export interface Budget { over(): boolean }
