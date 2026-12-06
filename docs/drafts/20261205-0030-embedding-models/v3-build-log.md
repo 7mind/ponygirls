@@ -356,3 +356,25 @@ added, `E/s4-pass.log`: `ModelsMountTest` 6 cases (17 s), `StaticHttpTest` 29, `
   serve without its start, the failure line `chronicle failure stage=models code=internal …`.
 - **The tables**: `ch_model_minutes` (kept 2 days), `ch_model_hours` (30 days), `ch_model_adoptions` (kept), all
   under the namespace `chronicle`; `chronicle/models` (the model manifests' directory) gains nothing.
+
+## The two whole lanes
+
+On the coordinator's word (15:06 UTC), once each, one after the other, on the head `161e7710c` (the tree clean),
+inside `nix develop .#chronicle`; the 1-minute load was 23 and 32 at their starts, and no other checkout's whole
+Chronicle lane ran beside them (another session's ClickHouse lane was waited for, nine and a half minutes, and had
+ended by itself).
+
+| Lane | Result | Suites | Cases | Failed, ignored | Time | From, to (UTC) | Log |
+|---|---|---:|---:|---|---:|---|---|
+| `chronicle/scripts/test.sh backend` (16 groups, one PostgreSQL cluster each) | PASS | 262 | 2,925 | 0, 0 | 455 s | 15:13:39, 15:21:14 | `E/lane-backend.log`, `E/lane-backend.out` |
+| `chronicle/scripts/test.sh clickhouse` | PASS | 34 | 248 | 0, 0 | 861 s | 15:21:35, 15:35:56 | `E/lane-clickhouse.log`, `E/lane-clickhouse.out` |
+
+No case failed, by a time bound or otherwise, so nothing was run alone. Every cluster of the unit's single-suite
+runs was stopped and removed by its runner; the first run of the day, which a tool's end had killed, left one
+cluster, which was stopped by its pid file and removed (11:35 UTC).
+
+## The commits of group 1
+
+`0180e0218` slice 1; `4565d8bf4` slice 2; `6ab2408a7` slice 3; `0203a8e86` slice 4 (work in progress),
+`b57d6e799` its build log, `161e7710c` the read deadline of the ledger's history and of `rebuilding`; then this log's
+last sections. Nothing was pushed; `main` was not merged again.
