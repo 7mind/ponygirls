@@ -254,3 +254,23 @@ session; each statement by itself reads one snapshot (at most 88 MB stored) and 
 The stored size is the compressed one: what a statement holds in memory is larger, by a factor this reading does
 not give. A head with an epoch (9,896 of the published) has its digest in its envelope (951 bytes on average,
 reading 47b) and has no such cost. How long the 640 GiB take on the team's server was not measured.
+
+### `55`: references under the runs that published the heads without an epoch (2026-12-06 03:51 UTC; owner's answer Q443)
+
+One statement of counts through the same wrapper, 1.5 s with the exec, its plain plan first (`55a`: the joins of
+reading 54 and one index-only probe of the references' primary key for each head); in the same set as reading 54
+(the statistics views were saved before that set); restart counts zero before and after
+(`out/55-restarts-*.txt`); one session of ours at the end. Asked by the last check of the specification of the
+count before a change (unit U7c): the read of a REFERENCE reads the holding job's revision's digest, which for a
+head without an epoch is taken from the whole snapshot, once for each reference that is compared; the
+specification's "once in a session's unit" covers the chain and the values of a decision's job, not that read.
+
+| File | What | Answer |
+|---|---|---|
+| `55-u7c-references-of-published-heads-without-an-epoch` | of the 3,115 published heads without an epoch: those whose generation has no recorded run; those with a reference of stage `Annotation` under the run that published them; the references | **none without a run; none with such a reference; 0 references** |
+
+What follows, and what does not: on the team's database today the published decisions of these heads are their
+runs' own, so a walk before the first change reads no reference of them and the holder's read costs nothing
+there. After a first change every session that was embedded again has a publication whose decisions are
+references (the job records one for each window it takes), so before a second change that read is made at every
+window of such a head. Heads with an epoch were not counted here: their digest is in the envelope.
