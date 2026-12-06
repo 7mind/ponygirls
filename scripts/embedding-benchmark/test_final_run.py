@@ -744,6 +744,19 @@ class StubJudge:
         return ["no grade here" if StubJudge.asked == 1 and place == 0 else "GRADE: %d" % (len(json.dumps(message)) % 4) for place, message in enumerate(messages)]
 
 
+class JudgeByOptions:
+    """In a judge model's place: a grade that is a function of the message, in an answer that says by which loading
+    options the model was loaded."""
+
+    version = "stub"
+
+    def __init__(self, model_dir, options):
+        self.sequences = options["max_concurrent_sequences"]
+
+    def answers(self, messages, sampling):
+        return ["GRADE: %d (loaded for %s sequences at once)" % (len(json.dumps(message)) % 4, self.sequences) for message in messages]
+
+
 class Writers(Laid):
     """The final run's writers (final_writers.py) around unit J2's tools as they are, with a stub in the model's
     place: a grading in two parts, their merge, a re-asking; the final run's record of each; the admission."""
@@ -798,8 +811,83 @@ class Writers(Laid):
         store.write_lines(self.parts[1], [dict(lines[0], grade=(lines[0]["grade"] + 1) % 4)] + lines[1:])
         size = os.path.getsize(final_writers.store_path(self.view))
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertIn("is not the part 2 of 2 that this judge's grading of run final-reserved wrote", self.refused(final_writers.merge, self.of_the_judge(parts=",".join(self.parts))))
+            self.assertEqual("refused: %s is not merged: its bytes are not those that its grading wrote" % self.parts[1],
+                             self.refused(final_writers.merge, self.of_the_judge(parts=",".join(self.parts))))
         self.assertEqual(os.path.getsize(final_writers.store_path(self.view)), size)
+
+    def graded_by(self, options_file, part, out):
+        with mock.patch.object(local_llm, "LocalModel", JudgeByOptions), contextlib.redirect_stdout(io.StringIO()):
+            final_writers.grade(self.of_the_judge(options=options_file, part=part, of=2, out=out))
+
+    def graded_with_other_options(self):
+        """Part 1 graded by other loading options than the store's, at the part's place: its answers, the record of
+        unit J2's tool and the writers' record of it. Such a grading passes while the view and its log say those
+        options; they say the store's own again afterwards. Returns the other options."""
+        others = os.path.join(self.temporary.name, "other-options.json")
+        with open(self.options_file) as handle:
+            store.write_json(others, dict(json.load(handle), max_concurrent_sequences=1))
+        said, log = student_judge.options_path(self.view), os.path.join(self.view, "judge", "runs.jsonl")
+        kept = {}
+        for path in (said, log):
+            with open(path, "rb") as handle:
+                kept[path] = handle.read()
+        store.write_json(said, local_llm.read_options(others))
+        store.write_lines(log, [dict(record, options=local_llm.read_options(others)) for record in store.read_lines(log)])
+        self.graded_by(others, 1, self.parts[0])
+        for path, data in kept.items():
+            with open(path, "wb") as handle:
+                handle.write(data)
+        self.assertNotEqual(local_llm.read_options(others), local_llm.read_options(said))
+        return local_llm.read_options(others)
+
+    def merged_or_refused(self):
+        """Calls the merge of the two parts; returns (its refusal or None, the lines the store gained, the records
+        the final run gained)."""
+        path, record = final_writers.store_path(self.view), final_writers.record_path(self.student, self.keys[BESIDE])
+        size, records, refusal = os.path.getsize(path), len(store.read_lines(record)), None
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                final_writers.merge(self.of_the_judge(parts=",".join(self.parts)))
+        except SystemExit as refused:
+            refusal = str(refused)
+        with open(path, "rb") as handle:
+            handle.seek(size)
+            return refusal, [json.loads(line) for line in handle.read().splitlines()], store.read_lines(record)[records:]
+
+    def test_a_part_graded_with_other_options_is_not_merged_with_the_record_of_another_grading(self):
+        # The reviewer's second check, Y1. The same part is graded twice, by the store's loading options and by
+        # others. The record that unit J2's tool wrote of the grading with the store's options, put beside the
+        # other grading's answers and that grading's own record of the writers, let the merge append the other
+        # grading's answers under the store's identity and options; no digest was forged.
+        self.graded_with_other_options()
+        right = os.path.join(self.temporary.name, "the-store-s-options", os.path.basename(self.parts[0]))
+        self.graded_by(self.options_file, 1, right)
+        self.graded_by(self.options_file, 2, self.parts[1])
+        shutil.copyfile(right + ".json", self.parts[0] + ".json")
+        refusal, gained, recorded = self.merged_or_refused()
+        others = sum(1 for line in gained if "loaded for 1 sequences" in line["answer"])
+        self.assertEqual(others, 0, "%d answers of a grading with other loading options were appended to the store under its own options (the merge %s)" % (
+            others, "was not refused" if refusal is None else "was refused: " + refusal))
+        self.assertEqual((gained, recorded), ([], []))
+        self.assertEqual(refusal, "refused: %s is not merged: the record beside it, %s.json, is not the one that its grading wrote" % (self.parts[0], self.parts[0]))
+
+    def test_a_part_whose_grading_was_not_by_the_store_s_options_is_not_merged(self):
+        # The three files of one grading, which was by other loading options than the store's.
+        self.graded_with_other_options()
+        self.graded_by(self.options_file, 2, self.parts[1])
+        refusal, gained, recorded = self.merged_or_refused()
+        self.assertEqual((gained, recorded), ([], []))
+        self.assertEqual(refusal, "refused: %s is not merged: the model or the loading options of its grading are not the store's" % self.parts[0])
+
+    def test_a_part_at_another_place_than_its_grading_s_is_not_merged(self):
+        self.graded_in_two_parts()
+        refusal = None
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                final_writers.merge(self.of_the_judge(parts=",".join(reversed(self.parts))))
+        except SystemExit as refused:
+            refusal = str(refused)
+        self.assertEqual(refusal, "refused: %s is not merged: it is not part 1 of 2 of a grading of run final-reserved" % self.parts[1])
 
 
 class Rehearsal(Laid):
