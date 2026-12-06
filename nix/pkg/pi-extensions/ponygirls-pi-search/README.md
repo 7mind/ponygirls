@@ -417,7 +417,8 @@ above U+FFFF are among its characters).
   chunks, three times: 5,101 calls and about 357 s together; a call took 1.2 ms at the median, 108 ms at the 90th
   percentile and 1.1 s at the 99th, the longest 1.4 s; none took the 5 s that another writer waits. In earlier
   runs with 64 chunks a call the longest was 2.7 s, with 256 it was 7.7 s. A transaction of 256 `put`s on that
-  index held the lock for 133 ms at the median and 0.9 s at the longest. A document of very many chunks holds the lock for as long as its `remove` would.
+  index held the lock for 133 ms at the median and 0.9 s at the longest. A document of very many chunks holds the
+  lock for as long as its `remove` would.
   Each call is its own transaction, so the lock is free between two calls, but SQLite keeps no queue for it: a
   caller that calls again at once leaves another connection's writer a gap of microseconds, and that writer, which
   looks for the lock every few milliseconds, can miss every gap and fail after its 5 s. A caller that removes a
