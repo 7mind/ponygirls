@@ -199,6 +199,8 @@ export async function realSession(t, { prepare = () => null, history = () => nul
   t.after(async () => {
     await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
     await session.abort(); session.dispose();
+    // The session wrote its file once more as it ended, after the scratch directory's own removal had run.
+    rmSync(directory, { recursive: true, force: true });
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
   });
   /** The result message of the model's tool call `id`. */
