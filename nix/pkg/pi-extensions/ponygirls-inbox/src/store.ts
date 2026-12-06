@@ -185,9 +185,9 @@ function validateAsk(project: string, input: AskInput): void {
 function validateMarker(marker: unknown): void {
 	if (marker === null) return;
 	text(marker, "marker", INBOX_LIMITS.marker, true);
-	// One line in every reader's eyes: no control character and no Unicode line or paragraph separator.
-	if (!marker.startsWith("/") || marker.endsWith("/") || /[\u0000-\u001f\u007f\u2028\u2029]/.test(marker)) {
-		throw new InboxStoreError("validation", "marker must be the absolute path of a file, on one line");
+	// The path is shown inside the texts the model reads: no control character (C0, DEL, C1) and no line or paragraph separator.
+	if (!marker.startsWith("/") || marker.endsWith("/") || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(marker)) {
+		throw new InboxStoreError("validation", "marker must be the absolute path of a file, without control characters or line separators");
 	}
 }
 
