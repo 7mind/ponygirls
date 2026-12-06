@@ -572,7 +572,60 @@ The suite's own first run with the three cases passed.
 | `20261206T141647Z-s7-around.log` | `EmbeddingChangeCountTest` 20, `EmbeddingIdentityStartTest` 15, `StartFailureLineTest` 2, `ClaimOrderMigrationTest` 6, `ArchiveLifecyclePostgresTest` 11, the three pins' suites 65: 8 suites, 119 cases, none failed | 40.91 |
 | `20261206T142032Z-s7-fast.log` | `test-fast.sh`: 85 suites, none failed | 25.87 |
 
+## Slice S8: the script of the profile ids (CC.R18; CC.N14)
+
+### What was built, and where
+
+- `chronicle/scripts/embedding-profile-ids.py`: from the members of a profile's and its embedding space's registry
+  rows and, for each of the two endpoints, the address or its hash, it prints `v1-space`, `v1-profile`, `v2-space`
+  and `v2-profile`, a line each. It reads no database and no file. A member is one option (`--embedding-model=…`,
+  …, `--passage-identity=…`); an endpoint is `--embedding-endpoint=ADDRESS` or `--embedding-endpoint-hash=HASH`,
+  one of the two, and so for the annotation's. A refusal is status 2, a line on standard error, nothing on
+  standard output. The JSON text of a member is the member between two quotes, which holds for the characters
+  that the script admits; no JSON library decides a character's text.
+- `chronicle/server/src/test/pinned/embedding-change/v1-ids.json`: the pinned vector for invented values (the hash
+  of the embedding endpoint's address, the v1 space's id, the v1 profile's id). `v1-ids.sql` beside it is the
+  statement that made it, once: the two functions of the retirement's SQL at the tag `legacy-retirement-tooling`
+  (`scripts/one-off/legacy-retirement/sql/chronicle/30-identity.sql:24-40`, character for character; compared by a
+  script) and the expressions of its checks of a v1 space (`:81`) and of a v1 profile (`:114`). It was run by psql
+  on this unit's cluster (PostgreSQL 18.7), database `postgres`; its output is `v1-ids.psql.out` in the evidence
+  directory, and its first line is the file.
+- `chronicle/server/src/test/scala/chronicle/EmbeddingProfileIdsTest.scala`: three cases, no database. The
+  script's v2 ids for two configurations (the fixtures' own, and one with other values, prefixes with spaces and
+  punctuation among them) equal `EmbeddingSpaceDescriptor.from(…).id` and `IndexProfileCatalog.current(…)`'s
+  profile; its v1 ids for the invented values equal the vector's, with both addresses and again with the vector's
+  hash in the embedding address's place; and the refusals of CC.R18.
+- `nix/pkg/chronicle/source.nix`: the script joins the scripts of the test source (D5).
+  `chronicle/scripts/fast-suites.txt`: the suite is in the fast list, between its neighbours in the list's order.
+
+### What differs from the plan, and from the specification's letter
+
+- **The suite is in the fast list.** It has no database, and both checks that run suites have python3
+  (`nix/pkg/chronicle/backend-validation.nix:6`, `nix/tests/sbt-suite.nix:8`); the full lane runs it too, as it
+  runs every suite.
+- **Refused beyond CC.R18's list:** an endpoint given both as an address and as a hash, or not at all; a member
+  that is missing (the option parser's own refusal, status 2); an option that is abbreviated. Dimensions are an
+  integer in its shortest form (`03` is refused): another form would be another JSON text.
+- **The script was first run by hand** against the vector, before its suite existed: it gave the vector's two ids
+  at its first run.
+
+### What failed first
+
+| | The mutation as made | Cases failed | Log |
+|---|---|---|---|
+| X20 | the v1 space is hashed with the label `embedding-space-v2` | CC.N14, the vector | `20261206T142544Z-mut-X20.log` |
+| X27 | an address is digested between two quotes | CC.N14, the vector (the v2 ids still equal the catalog's) | `20261206T142604Z-mut-X27.log` |
+
+The suite's first form did not compile (`given` is a word of the language; two names were changed).
+
+### Runs
+
+| Log | Result | Load before |
+|---|---|---|
+| `20261206T142316Z-s8-ids.log` | `EmbeddingProfileIdsTest`, 3 cases, none failed | 36.43 |
+| `20261206T142731Z-s8-fast.log` | `test-fast.sh`: 86 suites, none failed | 36.91 |
+
 ## Where the build stands (kept current at every commit)
 
-- Committed and run: S0 to S7. **S8 (the script of the profile ids and its suite) is next.** The script and the pinned vector are committed (`7bd1a6a6a`), run by hand only; its suite is a draft outside the tree (`.local/embedding-models-20261205/evidence/U7c-build/drafts/EmbeddingProfileIdsTest.scala.draft`), and the script's line in `nix/pkg/chronicle/source.nix` and the suite's in `fast-suites.txt` are not written.
-- Then: the line for the word for S9 (the measurement and the native build), the merge of `main` before the texts (D8), S10. This unit's cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it).
+- Committed and run: S0 to S8. **Next: the line to the coordinator for the word for S9** (the generator, the two measurement runs, the native build), then the merge of `main` before the texts (D8) and S10.
+- This unit's cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it).
