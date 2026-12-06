@@ -353,6 +353,14 @@ object EmbeddingChangeCountCases extends munit.Assertions {
     hold(taken,inputs(values,"goal")); s.storePublication(taken,Nil)
     receipt.sessionId
   }
+  /** The command as a process runs it, in process (`Main.run`), for the file of `config` with its identity declared:
+    * `chronicle-server count-embedding-change CONFIG.json CANDIDATE…`. The exit status, the lines of standard output
+    * and the lines of standard error. */
+  def commanded(config: Config,candidates: String*): (Int,List[String],List[String]) =
+    IdentityCases.written(IdentityCases.json(config,IdentityCases.declared(config))) { path =>
+      val (status,out,err)=IdentityCases.command(("count-embedding-change"::path::candidates.toList)*)
+      (status,out.linesIterator.toList,err)
+    }
   /** A session's class without what a continuation under candidates gave, which is no part of the class. */
   def classOf(outcome: Outcome): Outcome = outcome match {
     case Outcome.Unmatched(reason,keyed,_) => Outcome.Unmatched(reason,keyed,Continued.Without)
@@ -825,5 +833,92 @@ final class EmbeddingChangeCountTest extends munit.FunSuite {
     val without=counted(s,s.config)
     assertEquals(without.classes,Map(timedOut->Outcome.Unmatched(Reason.Own,false,Continued.Without),undecodable->Outcome.Unmatched(Reason.Own,false,Continued.Without)))
     assertEquals(without.owner("a"),s"embedding change count owner=a indexing=on ${stated("sessions"->2,"unmatched"->2,"unmatchedOwn"->2)}")
+  }}
+
+  test("CC.N2: nothing is written, in the whole command: over the archive of CC.N1 and the configuration of the next space, whose manifest is not the saved one and whose profile no row registers, the rows of the decisions, the references, the jobs, the targets, the sources, the registry, the ledger of adoptions, the continued runs and the records of a retargeting are the same before the command and after it; the command ends as a count, with the last line complete, the status of success and no line of a failed command; each unit is read-only at repeatable read; and the output holds no id of a session and no id of a candidate") { database { first =>
+    val made=archive(first,space(wide(first.config),"space-2"),false,ended)
+    val db=made.base.db
+    val tables=List("ch_index_checkpoints","ch_index_checkpoint_refs","ch_jobs","ch_owner_targets","ch_sources","ch_index_profiles","ch_embedding_spaces","ch_embedding_manifests","ch_run_continuations","ch_embedding_space_changes")
+    /** Each table's rows by content: their number, and a digest of their texts in the order of the texts. */
+    def stored(): Map[String,(Long,String)] = db.transaction(c => tables.map(table => table -> Sql.one(c,s"SELECT count(*),coalesce(md5(string_agg(t::text,E'\\n' ORDER BY t::text)),'') FROM $table t")(r => (r.getLong(1),r.getString(2))).get).toMap)
+    val before=stored()
+    assert(tables.take(8).forall(before(_)._1>0),s"the archive holds rows of every table that a count could write: $before")
+    assertEquals(db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_profiles WHERE profile=?",made.next.profile)(_.getInt(1))),Some(0),"no row registers the resolved profile")
+    val (status,out,err)=commanded(made.next,candidateA)
+    assertEquals(stored(),before,"no row of the ten tables differs after the command")
+    assertEquals((status,err),(0,Nil),"the status of success, and no line of a failed command")
+    assertEquals(out.head,s"embedding change count: counted=pending profile=${made.next.profile} identity=adopted candidates=1 owners=4 sessions=${made.sources.size}")
+    assert(out.last.matches(s"embedding change count complete: ${made.sources.size} of ${made.sources.size} sessions walked in \\d+ s"),out.last)
+    assertEquals(out.filter(_.startsWith("embedding change count owner=a ")),List(s"embedding change count owner=a indexing=on ${ofA(false)}"))
+    val sessions=db.transaction(c => Sql.rows(c,"SELECT id::text FROM ch_sources")(_.getString(1)))
+    assert(sessions.size>=made.sources.size && !out.exists(line => (candidateA::sessions).exists(line.contains)),"no line holds a session's id or the candidate's")
+    // Each unit of the same count, as the walk's observer finds it after its first statement.
+    def transaction(c: java.sql.Connection): (String,String) = (Sql.one(c,"SHOW transaction_read_only")(_.getString(1)).get,Sql.one(c,"SHOW transaction_isolation")(_.getString(1)).get)
+    val units=new ConcurrentLinkedQueue[(String,String)]()
+    val again=counted(made.base,made.next,{
+      case Moment.Listing(c) => units.add(transaction(c)); ()
+      case Moment.Begun(_,c) => units.add(transaction(c)); ()
+      case _ => ()
+    },candidates=List(candidateA))
+    assertEquals((units.size,units.asScala.toSet),(made.sources.size+1,Set(("on","repeatable read"))),"the list's unit and each session's are read-only at repeatable read")
+    assertEquals(again.lines.init,out.init,"the command prints the lines of the count")
+    assertEquals(stored(),before,"no row of the ten tables differs after the second count")
+  }}
+
+  test("CC.N11: on a database without the two tables of migration 040 and without its row of the ledger of migrations the command prints the lines that it prints with them, those of CC.N1's second run; without row 33 of that ledger it refuses migration-required with the reseed's message, and no unit follows the check") { database { first =>
+    val made=archive(first,space(wide(first.config),"space-2"),true,ended)
+    val db=made.base.db
+    /** The command's lines, the seconds of the last one apart. */
+    def lines(): List[String] = { val (status,out,err)=commanded(made.next); assertEquals((status,err),(0,Nil)); out.init:+out.last.replaceFirst("in \\d+ s$","in N s") }
+    val migrated=lines()
+    assertEquals(migrated.take(3).map(_.take(60)),List(s"embedding change count: counted=pending profile=${made.next.profile} identity=adopted candidates=0 owners=3 sessions=${made.sources.size}",made.unselected,
+      "embedding change count not classified: of the atDestinationPublished sources, those that wait today").map(_.take(60)))
+    assertEquals(migrated.filter(_.startsWith("embedding change count owner=a ")),List(s"embedding change count owner=a indexing=on ${ofA(true)}"))
+    assertEquals(migrated.last,s"embedding change count complete: ${made.sources.size} of ${made.sources.size} sessions walked in N s")
+    try {
+      db.transaction { c => Sql.exec(c,"DROP TABLE ch_run_continuations"); Sql.exec(c,"DROP TABLE ch_embedding_space_changes"); assertEquals(Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=40"),1) }
+      assertEquals(lines(),migrated,"the same lines on a database that no start of migration 040 has migrated")
+      assertEquals(db.transaction(c => Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=33")),1)
+      assertEquals(commanded(made.next),(1,Nil,List("chronicle failure stage=count-embedding-change code=migration-required error=DomainError message=\"migration 033 is not applied; start this release (or run migrate) first\"")))
+      val moments=new ConcurrentLinkedQueue[String]()
+      running(made.base,made.next,moment => { moments.add(moment.toString.takeWhile(_!='(')); () }) { run =>
+        val refused=intercept[Throwable](run.io.unsafeRunSync())
+        assertEquals(ponygirls.runtime.StartFailure.unstage(refused)._3 match { case failed: DomainError => Some((failed.code,failed.detail)); case _ => None },Some(("migration-required",EmbeddingChangeCount.migrationRequired)))
+        assertEquals((run.lines,moments.asScala.toList),(Nil,Nil),"no line, and no unit after the check")
+      }
+    } finally db.transaction { c =>
+      // What the case took away is put back by the migration itself, which every start runs.
+      Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(33) ON CONFLICT DO NOTHING")
+      scala.util.Using.resource(c.createStatement())(_.execute(java.nio.file.Files.readString(java.nio.file.Path.of("migrations","040_embedding_space_change.sql")))); ()
+    }
+    assertEquals(lines(),migrated,"and the same lines again once both are back")
+  }}
+
+  test("CC.N15: a candidate that is no profile id of 64 lower-case hexadecimal digits, and one given twice, are refused invalid before the configuration's database is read; the first line has the number of candidates and the word of how the identity was decided: kept, adopted, or unverified where the embedding service cannot be asked") { IdentityCases.scenario(identity) { (config,store,stub) =>
+    import IdentityCases.{command,declared,json,manifest,reported,written}
+    val refused=(1,"",List("chronicle failure stage=count-embedding-change code=invalid error=DomainError message=\"invalid\""))
+    // A file whose database does not answer: a command that read it would wait for it, and fail otherwise.
+    val nowhere=config.copy(jdbcUrl="jdbc:postgresql://127.0.0.1:1/nowhere")
+    written(json(nowhere,declared(nowhere))) { path =>
+      for(arguments <- List(List("not-an-id"),List(candidateA.toUpperCase),List(candidateA.dropRight(1)),List(candidateA+"0"),List("g"+candidateA.drop(1)),List(""),List(candidateA,candidateB,candidateA)))
+        assertEquals(command(("count-embedding-change"::path::arguments)*),refused,arguments.toString)
+    }
+    def first(run: (Int,String,List[String])): String = { assertEquals((run._1,run._3),(0,Nil),run.toString); run._2.linesIterator.next() }
+    def line(profile: String,word: String,identity: String,candidates: Int): String = s"embedding change count: counted=$word profile=$profile identity=$identity candidates=$candidates owners=3 sessions=0"
+    written(json(config,declared(config))) { path =>
+      assertEquals(first(command("count-embedding-change",path)),line(config.profile,"new-space","kept",0))
+      assertEquals(first(command("count-embedding-change",path,candidateA,candidateB)),line(config.profile,"new-space","kept",2))
+    }
+    val next=space(config,"space-2")
+    written(json(next,declared(next)))(path => assertEquals(first(command("count-embedding-change",path,candidateC)),line(next.profile,"pending","adopted",1)))
+    // A reported identity: a start adopts what the service reports; then the service cannot be asked, and the count
+    // is of the saved manifest, unverified.
+    written(json(config,reported(config,stub.manifestUrl))) { path =>
+      stub.serve(manifest(config))
+      assertEquals(command("migrate",path)._1,0)
+      assertEquals(first(command("count-embedding-change",path)),line(config.profile,"new-space","kept",0))
+      stub.manifest=None
+      assertEquals(first(command("count-embedding-change",path,candidateA)),line(config.profile,"new-space","unverified",1))
+    }
   }}
 }

@@ -92,8 +92,14 @@ final class EmbeddingChangeCount(db: Database,config: Config,resolution: Embeddi
     Unselected(of("atDestination")._1,of("atDestination")._2,of("otherIdentity")._1,of("otherIdentity")._2,of("unknown")._1,of("unknown")._2)
   }
   /** The list's unit: the destination, the selected owners with their live sources, and the owners that are not
-    * selected. A source that arrives after it is not counted. */
+    * selected. A source that arrives after it is not counted. Before anything of the archive is read it refuses,
+    * `migration-required`, a database whose ledger of migrations has no row 33: the count runs no migration and
+    * takes no start lock, and reads the ledger as it is. */
   private def listed(observe: Moment => Unit): Listed = unit { c =>
+    // The newest migration that the count's statements need: the retargeting's heads read the claim order's columns.
+    val migrated=Sql.one(c,"SELECT to_regclass('ch_schema_migrations') IS NOT NULL")(_.getBoolean(1)).contains(true) &&
+      Sql.one(c,"SELECT EXISTS(SELECT 1 FROM ch_schema_migrations WHERE version=33)")(_.getBoolean(1)).contains(true)
+    Check(migrated,"migration-required",migrationRequired)
     observe(Moment.Listing(c))
     val known=Destination(resolved.profile,resolved.embedding.id,resolved.policy.toString,resolved.descriptor.noSpaces,true)
     val pending=selected(c,known)
@@ -255,6 +261,16 @@ object EmbeddingChangeCount {
       jobs.getOrElse((profile,job,session),{ val read=asked.values(profile,job,session); jobs+=(profile,job,session)->read; read })
   }
   val readOnly = "a unit of the count before a change of the embedding space is a read-only transaction at REPEATABLE READ"
+  /** The refusal of a database below migration 033, in the words of the reseed of the claim order (ClaimOrderSeed). */
+  val migrationRequired = "migration 033 is not applied; start this release (or run migrate) first"
+  /** The candidates of the command's arguments: each a profile id of 64 lower-case hexadecimal digits, and none
+    * given twice; `invalid` otherwise. Nothing is read to tell: the command judges its arguments before it reads
+    * its configuration or the database. */
+  def candidates(arguments: List[String]): List[String] = {
+    Check(arguments.forall(_.matches("[0-9a-f]{64}")),"invalid","a candidate is a profile id of 64 lower-case hexadecimal digits")
+    Check(arguments.distinct.size==arguments.size,"invalid","a candidate is given once")
+    arguments
+  }
   /** The command's admission of a large message's decode: at once, inside the unit. */
   private val admitted=new LargeDecodes { def apply[A](decode: => A): A = decode }
   /** The profile that the counted change moves owners to, by its four values, the descriptor as its JSON text;

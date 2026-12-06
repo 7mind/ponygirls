@@ -506,6 +506,6 @@ The suite's own first run with the two cases passed.
 
 ## Where the build stands (kept current at every commit)
 
-- Committed and run: S0 to S6. **S7 (the command) is next**; nothing of it is in the tree.
+- Committed and run: S0 to S6. **S7 (the command) is in hand:** `Main`'s case, `PostgresLifecycle.Command.count`, the candidates' judgment, the floor of migration 033 and the three cases (CC.N2, CC.N11, CC.N15) are committed as work in progress and pass (`EmbeddingChangeCountTest`, 20 cases); its mutations (X1, X19, X22), the suites around `Main`, `test-fast.sh` and its section of this log are still to do.
 - S8 is in progress, committed apart (`7bd1a6a6a`): the script and the pinned vector, run by hand only; its suite is a draft outside the tree (`.local/embedding-models-20261205/evidence/U7c-build/drafts/EmbeddingProfileIdsTest.scala.draft`), and the script's line in `nix/pkg/chronicle/source.nix` and the suite's in `fast-suites.txt` are not written.
 - Then: the line for the word for S9 (the measurement and the native build), the merge of `main` before the texts (D8), S10. This unit's cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it).
