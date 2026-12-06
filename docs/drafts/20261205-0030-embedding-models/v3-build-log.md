@@ -539,7 +539,8 @@ default route; the second case of `activity-models.mjs` and a unit test hold it.
 
 ## Slice 6: the native check E (W14)
 
-**Built** (work in progress at this commit: written, the flake evaluates with it, **nothing of it has run**).
+**Built** (the script runs against the server on the JVM; **the native check itself has not been built**: its build
+is the coordinator's to allow).
 - `chronicle/scripts/models-e2e.mjs` (new): the selected executable in `serve` mode on the owned database of
   `with-service-postgres`, the built dashboard, one configured user, a declared embedding identity whose endpoint is
   a loopback stub of the script (one fixed vector for every text, the prompt tokens of its words), no annotation
@@ -550,3 +551,50 @@ default route; the second case of `activity-models.mjs` and a unit test hold it.
   around the script's own bounds.
 - `flake.nix`: the check, and its place among the members of `verify chronicle` (19 where there were 18;
   `nix-store --query --references` of the aggregate's derivation lists it).
+
+**The three checks.**
+1. The route (rule 4, on the executable): a signed-in browser session (the cookie the page signed in with) is
+   answered the summary (version 1, `source` and `identity` `declared`, the stub's manifest, `adopted` of that id,
+   no `earlier`, no `rebuilding`, the annotation model's three texts) and the four histories (60, 288, 168 and 180
+   points), each with one `Cache-Control: no-store` and no `Set-Cookie`. Refused, each with the server's `Failure`:
+   no cookie and a forged cookie 401 `unauthorized`; a token issued to the same user (through the account API),
+   without a cookie, beside the session cookie and on a history, 403 `forbidden`; the token with a query, and the
+   session with a query, 400 `invalid` (the account boundary asks for the query first, the coordinator's note);
+   the session on a path the plane does not have, 404 `not-found` with a `Failure` (which the page does not take
+   for a server without the view). The token is then shown to be a working credential: `ping` of `/mcp` is 200.
+2. `modelsViewFlow` (`MW/tests/e2e/view.mjs`), mode `embedded`, on a page whose clock was installed before the
+   dashboard loaded: opened by the tab, the declared model's title, the range of seven days, left by the tab
+   Overview, the clock moved two hours, no request of the plane after it was left. This is the step that found the
+   page asking again after a reconnection (slice 5).
+3. The real minute (rule 5), under its one bound of 90 s (`RECORDED_POINT_MS`), after Haystack's scenario: a baseline
+   reading of the section at the hour (the recorded points with their calls, the tile, the index line); one search by
+   meaning through the page, which the stub is seen to answer (`["query: harbour"]`); then a reading every two
+   seconds until one lists a recorded point with a call that the baseline did not list beside the index line of an
+   empty archive (`0 pieces embedded with this model`, `0 waiting`, `0 failed`, `of 0 pieces`). The bound's terms
+   come to 82.5 s (a reading 2.5 s, the search 5 s, the minute, the probe's 5 s, the write 3 s, the readings that show
+   it 7 s). The check prints what it measured, and after the checks the script prints what the server said.
+
+**Runs, against the server on the JVM** (the assembly jar of `chronicle/README.md`, built in the worktree by one
+`sbt assembly`, 9 s, every compile step from sbt's cache; the dashboard built in the worktree; the owned PostgreSQL
+of `with-service-postgres`; `E2/e2e-jvm.sh`). They are the script's inner loop, not the check's evidence:
+- `E2/s6-jvm-run1.log` (17:02 UTC, load 55): 3 checks passed at the first run, 26 s.
+- `E2/s6-jvm-run2.log` (17:03, load 51): 3 passed, 73 s; measured: the baseline read 0.5 s, the search 0.9 s, 25
+  readings (the longest 0.5 s), the search 56.8 s before a boundary, the new point listed 1.7 s after it.
+- `E2/s6-jvm-run3.log` (17:08, load 41; the script as committed): 3 passed, 67 s; the search 0.4 s, 23 readings, the
+  point listed 2.2 s after the boundary.
+
+**The real minute against a changed script** (`E2/s6-jvm-mutant-recorded-before.log`; a copy of the script, removed
+after the run): a search made and written by the loop **before** the baseline reading, and no search of the check's
+own. The check does not pass on it. It ends at its bound: "the last reading that ended lists no recorded point with
+a call that the baseline read did not list: the loop's write had not shown at that reading … At the baseline read:
+Calls 1, the recorded points [["Dec 6 17:05",1]] … At the last reading that ended: Calls 1, the recorded points
+[["Dec 6 17:07",0],["Dec 6 17:06",0],["Dec 6 17:05",1]]". (The changed copy waited 66 s before its baseline, so its
+bound was set 70 s later; its message still says 90 s.)
+
+**Differs from the plan.** The plan's W14 has "the route's answers (200, 401, 403)": the check also has the 400 of
+a query and the plane's own 404, which the page's rule of "no view" rests on. `serve`, not `serve-standby` as the
+account check has: the mode a deployment's first process runs; no job exists, so the worker asks no model.
+
+**Not established by these runs.** Everything of the native executable (the check's own build). The index line is
+of an archive without a session: that the probe counts pieces of published sessions is the JVM suites'
+(`ModelMeasurementsTest`), not this check's.
