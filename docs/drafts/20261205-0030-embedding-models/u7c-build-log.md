@@ -442,3 +442,9 @@ unit followed each other at once.
 | `20261206T105002Z-s5-count.log` | the suite, 15 cases, none failed; the stall above | 18.82 |
 | `20261206T111953Z-s5-count-u7.log` | `EmbeddingChangeCountTest` 15, U7's twelve suites 163: 13 suites, 178 cases, none failed | 10.38 |
 | `20261206T112306Z-s5-fast.log` | `test-fast.sh`: 85 suites, none failed | 5.62 |
+
+## Where the build stands (2026-12-06, 11:28 UTC; the task run was ended for the coordinator's restart)
+
+- Committed and run: S0 to S5 (`94ca086e5`). **Slice S6 (candidates) is the slice in hand, and nothing of it is in the tree:** its design is in this run's notes only (a savepoint of its own for the continuation; `Outcome.Unmatched` gets what the continuation gave; a line for each candidate; `Moment.Continuing` for CC.N16's hook; mutations X11, X12, X25).
+- Work in progress of S8, committed apart: `chronicle/scripts/embedding-profile-ids.py` and the pinned vector with its statement (`server/src/test/pinned/embedding-change/v1-ids.json`, `v1-ids.sql`); run by hand only (the script's v1 ids equal the vector that the retirement's SQL made). Its suite is a draft outside the tree, not compiled: `.local/embedding-models-20261205/evidence/U7c-build/drafts/EmbeddingProfileIdsTest.scala.draft`; the script's line in `nix/pkg/chronicle/source.nix` and the suite's in `fast-suites.txt` are not written.
+- Next: start a cluster again (`cluster.sh start`), S6, then S7 (the command; the coordinator's two notices of 2026-12-06 stand: the fewest lines of `Main.scala` and `PostgresLifecycle.scala`, no runtime beyond what a command opens today), S8, then the word for S9. No cluster of this unit is running; its last `server.log` is `cluster-server-20261206.log` in the evidence directory.
