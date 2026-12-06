@@ -139,8 +139,9 @@ Selection uses Pi's canonical, branch-local, compaction-aware projection:
 - Never rewrite user/system/custom content, assistant prose/reasoning, signed or
   malformed calls, errors, images, labeled tool groups, incomplete/ambiguous
   call/result groups, recovery-tool results, or entries another edit touched.
-- Never archive a guarded tool result. The contract, in the words of the
-  extensions that mark such results (`ponygirls-blabber`, `ponygirls-recall`):
+- Never archive a guarded tool result. The contract, in the same words as in
+  the README of `ponygirls-blabber`, which marks its search results so
+  (`ponygirls-recall` marks the text of other tools that its answers hold):
   A tool result whose `details.guarded` is `true` holds text that its tool's
   extension may withhold from a provider; a result whose `details.forwarded` is
   a non-empty array holds such text of other tools. Whoever copies a tool
